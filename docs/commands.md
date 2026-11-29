@@ -4267,7 +4267,7 @@ workflow.
 | `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes). |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export, passed as `--otel-logs` to the check |
 | `review-agent-trace-records` | none | Agent Trace records file, passed as `--agent-trace-records` to the check and to cognitive debt |
-| `review-note` | `true` | With `review` and no session in `trace-dir`: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |
+| `review-note` | `true` | With `review` and no session in `trace-dir` linked to the PR: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |
 | `review-commits` | none | Git revision range for [external evidence](evidence-health.md#external-evidence), such as `origin/${{ github.base_ref }}..HEAD`. Needs `fetch-depth: 0`. Also the commit messages the disclosure check reads. |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export in the workspace, for external evidence |
 | `review-disclosure` | none | With `review`: `off`, `report`, or `check`, the [disclosure check](review.md#disclosure). `check` also fails on `evidence_not_declared` or `agent_signoff`. Empty uses the config file, then `off`. |

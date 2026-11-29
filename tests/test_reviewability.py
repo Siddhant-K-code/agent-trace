@@ -52,7 +52,7 @@ from agent_trace.reviewability import (
     render_markdown,
     runner_summaries,
 )
-from agent_trace.review_note import NOTE_LEAD, NOTES_REF, TRUST_TEXT
+from agent_trace.review_note import NOTE_LEAD, NOTES_REF, TRUST_TEXT, report_with_note
 from agent_trace.line_attribution import NOTES_REF as GIT_AI_REF
 from agent_trace.store import TraceStore
 
@@ -1462,10 +1462,13 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertIn("(1 of 2): `src/api.py`", render_markdown(report))
 
     def test_overlap_on_another_branch_is_weak_and_capped(self):
-        self.session("other0000001", "src/auth.py", start=HEAD_TIME - 10, branch="feature/one")
+        self.session("other0000001", "src/auth.py", start=HEAD_TIME - 10, branch="feature/one",
+                     repo="https://github.com/owner/repo")
         changed = pr_changed_files(self.range)
         linked = self.link(changed=changed)
         self.assertEqual(linked, [LinkedSession("other0000001", "file_overlap_other_branch")])
+        # With no branch given, the checked-out branch is used, as for the time link.
+        self.assertEqual(link_sessions(self.store, changed_files=changed), linked)
         report = build_report(self.store, linked, Threshold(), branch=BRANCH,
                               changed_files=changed)
         self.assertEqual(report.to_dict()["evidence"], "weak")
@@ -1504,6 +1507,22 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual(payload["sessions"],
                          [{"session_id": "near00000001", "link": "commit_time"}])
 
+    def test_relative_writes_with_dot_components_link(self):
+        changed = pr_changed_files(self.range)
+        b = _Builder(self.store, "dots00000001", branch="", start=HEAD_TIME - 10,
+                     attribution={"git_repo": "https://github.com/owner/repo"})
+        b.events[0].data["cwd"] = str(self.repo / "src" / "pkg")
+        b.prompt()
+        b.tool("Edit", file_path="../auth.py")
+        b.tool("Write", file_path="./sub/../../api.py", content="x")
+        b.save()
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("dots00000001", "file_overlap")])
+        report = build_report(self.store, linked, Threshold(), branch=BRANCH,
+                              changed_files=changed)
+        scope = self.finding(report, "scope")
+        self.assertEqual(scope.facts["pr_files_not_written"], [])
+
     def test_overlap_without_a_known_repository_is_weak(self):
         self.session("unkn00000001", "src/auth.py", start=HEAD_TIME - 10)
         changed = pr_changed_files(self.range)
@@ -1514,6 +1533,14 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual(report.to_dict()["evidence"], "weak")
         self.assertEqual({f.confidence for f in report.findings}, {"low"})
         self.assertIn("not known to be from this repository", render_markdown(report))
+        # --from-note with a linked session skips the note; the weak link is still explained.
+        noted = report_with_note(self.store, linked, Threshold(), branch=BRANCH,
+                                 changed_files=changed)
+        self.assertEqual(noted.note.state, "skipped")
+        self.assertIn("not known to be from this repository", render_markdown(noted))
+        text = io.StringIO()
+        format_text(noted, text)
+        self.assertIn("not known to be from this repository", text.getvalue())
         # A fork has the same repository name, so it is not known to be another one.
         self.session("fork00000001", "src/auth.py", start=HEAD_TIME - 5,
                      repo="https://github.com/someone/repo")
@@ -1602,6 +1629,22 @@ class TestFileOverlapLinking(_StoreCase):
         with patch("agent_trace.reviewability.os", windows_os):
             found = _pr_files_written(written, ["README.md", "src/Auth.py"], "C:/Repo")
         self.assertEqual(found, {"README.md", "src/Auth.py"})
+
+    def test_relative_writes_match_whole_trailing_components(self):
+        changed = ["a/__init__.py", "b/__init__.py", "a/b/__init__.py", "src/auth.py"]
+        cases = {
+            "__init__.py": {"a/__init__.py", "b/__init__.py", "a/b/__init__.py"},
+            "b/__init__.py": {"b/__init__.py", "a/b/__init__.py"},
+            "a/b/__init__.py": {"a/b/__init__.py"},
+            "th.py": set(), "rc/auth.py": set(), "x/src/auth.py": set(),
+        }
+        for written, expected in cases.items():
+            with self.subTest(written=written):
+                self.assertEqual(_pr_files_written([written], changed), expected)
+        # Many files with one name are matched without comparing every pair.
+        changed = [f"pkg{i}/__init__.py" for i in range(10_000)]
+        written = [f"pkg{i}/__init__.py" for i in range(0, 10_000, 2)]
+        self.assertEqual(len(_pr_files_written(written, changed)), 5_000)
 
     def test_time_link_stays_when_capture_shows_no_writes(self):
         self.session("bash00000001", "", start=HEAD_TIME - 10)
@@ -1868,6 +1911,10 @@ class TestActionScript(unittest.TestCase):
         rows = [json.loads(line) for line in self.log.read_text().splitlines()]
         return [row for row in rows if command in row]
 
+    def check_calls(self) -> list[list[str]]:
+        """The check's review runs, without the probe for a linked session."""
+        return [row for row in self.calls("review") if "--evidence-packet" in row]
+
     def test_full_flow_with_spaces_and_unknown_cognitive_status(self):
         _good_session(self.store)
         prepared = self.run_script("prepare")
@@ -1967,7 +2014,7 @@ class TestActionScript(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertEqual(self.outputs()["review-result"], "error")
         self.assertEqual(self.outputs()["passed"], "false")
-        self.assertTrue(all(row.count(payload) == 2 for row in self.calls("review")))
+        self.assertTrue(all(row.count(payload) == 2 for row in self.check_calls()))
 
     def test_comment_posts_once_and_skips_forks(self):
         _good_session(self.store)
@@ -2152,7 +2199,7 @@ class TestActionScript(unittest.TestCase):
         self.assertEqual(report["disclosure"]["state"], "evidence_not_declared")
         self.assertEqual(report["review_result"], "pass")
         self.assertIn("**Disclosure** (check)", self.summary.read_text())
-        self.assertTrue(all("--disclosure" in row for row in self.calls("review")))
+        self.assertTrue(all("--disclosure" in row for row in self.check_calls()))
 
         event.write_text(json.dumps({"pull_request": {"body": "Assisted-by: Claude Code"}}))
         self.assertEqual(self.run_script("check", **env).returncode, 0)
@@ -2192,11 +2239,17 @@ class TestActionScript(unittest.TestCase):
         self.assertIn("Evidence packet: not generated.", body)
         self.assertNotIn("### What the agent did", body)
 
-    def publish_note_to(self, remote: Path) -> str:
+    def publish_note_to(self, remote: Path, changed: str = "") -> str:
         """Publish a note from an author clone and push it, as the docs say."""
         self.init_repo()
         self.git("checkout", "-q", "-b", BRANCH)
-        self.git("commit", "-q", "--allow-empty", "-m", "agent change")
+        if changed:
+            (self.work / changed).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / changed).write_text("x\n")
+            self.git("add", changed)
+            self.git("commit", "-q", "-m", "agent change")
+        else:
+            self.git("commit", "-q", "--allow-empty", "-m", "agent change")
         author = TraceStore(str(Path(self.tmp.name) / "author traces"))
         _good_session(author)
         published = subprocess.run(
@@ -2215,6 +2268,34 @@ class TestActionScript(unittest.TestCase):
         event.write_text(json.dumps({"pull_request": {"head": {"sha": head}}}))
         self.env["GITHUB_EVENT_PATH"] = str(event)
         return head
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_review_note_when_no_trace_session_is_linked(self):
+        origin = Path(self.tmp.name) / "origin.git"
+        self.publish_note_to(origin, changed="src/auth.py")
+        self.git("remote", "add", "origin", str(origin))
+        env = {"REVIEW_COMMITS": f"{self.git('rev-list', '--max-parents=0', 'HEAD')}..HEAD"}
+        # A recorded session that wrote none of the PR's files is not linked.
+        b = _Builder(self.store, "other0000001", branch="", start=1000.0)
+        b.prompt()
+        b.tool("Edit", file_path=f"{CWD}/src/other.py")
+        b.save()
+        checked = self.run_script("check", **env)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn(f"Fetched {NOTES_REF} from origin.", checked.stdout)
+        self.assertIn("--from-note", self.calls("review")[-1])
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual((report["note"]["state"], report["evidence"]), ("used", "linked"))
+        # A session that wrote them is linked, and the note is not read.
+        b = _Builder(self.store, "mine00000001", branch="", start=900.0)
+        b.prompt()
+        b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        b.save()
+        self.assertEqual(self.run_script("check", **env).returncode, 0)
+        self.assertNotIn("--from-note", self.calls("review")[-1])
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual([item["session_id"] for item in report["sessions"]], ["mine00000001"])
+        self.assertNotIn("note", report)
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_review_note_from_origin(self):
