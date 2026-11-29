@@ -374,6 +374,26 @@ class TestCommits(unittest.TestCase):
         self.assertEqual(pr_only.state, "evidence_not_declared")
         self.assertEqual(set(pr_only.signals), {"assisted_by", "generated_by", "agent_coauthor"})
 
+    def test_commit_declarations_alone_say_the_commits_declare(self):
+        self.commit("feat: a\n\nAssisted-by: Claude Code\n")
+        self.commit(f"feat: b\n\n{AGENT_COAUTHOR}\n")
+        result = self.assess(body="no ai here", sources=("pr_body",))
+        self.assertEqual((result.state, result.fails_check), ("evidence_not_declared", True))
+        self.assertTrue(result.detail.startswith(
+            "The commits declare agent assistance (Copilot cloud agent co-author and Assisted-by "
+            "trailer), and the PR description has no matching declaration."
+        ), result.detail)
+        self.assertNotIn("evidence was found", result.detail)
+        self.assertEqual(dict(result.lines())["Observed"],
+                         "commit declaration lines (Copilot cloud agent co-author, Assisted-by trailer)")
+        self.assertEqual(result.to_dict()["observed"]["declaration_signals"],
+                         [SOURCE_COPILOT, "assisted_by"])
+        self.commit(f"feat: c\n\nAgent-Logs-Url: {SESSION_URL}\n")
+        mixed = self.assess(body="no ai here", sources=("pr_body",))
+        self.assertTrue(mixed.detail.startswith("Agent evidence was found"), mixed.detail)
+        self.assertEqual(dict(mixed.lines())["Observed"],
+                         "Copilot agent logs; commit declaration lines (Assisted-by trailer)")
+
     def test_co_author_alone_is_a_declaration_not_evidence(self):
         self.commit(f"feat: a\n\n{AGENT_COAUTHOR}\n")
         result = self.assess()

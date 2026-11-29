@@ -304,7 +304,10 @@ the Copilot signal that rests only on a co-author line. A commit that carries
 its own evidence is both: a Copilot cloud agent author or a `Claude-Session`,
 `Agent-Logs-Url` or `Entire-Checkpoint` trailer is evidence, and a
 declaration for that commit. When only `pr_body` is a source, commit lines are
-not read as declarations, so those signals count as observed.
+not read as declarations, so those signals count as observed. If they are all
+that was observed, the finding says the commits declare agent assistance and
+the PR description has no matching declaration, and `Observed` lists them as
+commit declaration lines.
 
 ### Agent Signed-off-by
 
@@ -345,7 +348,9 @@ Disclosure:      evidence, not declared (check)  FAIL
 
 JSON adds a top-level `disclosure` object: `mode`, `state`, `label`,
 `comparison`, `fails_check`, `detail`, `declared` (per source: what was read
-and matched), `observed` (`sessions`, `weak_sessions`, `signals`), `not_read`
+and matched), `observed` (`sessions`, `weak_sessions`, `signals`, and
+`declaration_signals`, the signals that rest only on a commit declaration
+line), `not_read`
 and `agent_signoffs` (`commit`, `agent` label and display `name`).
 `review_result` stays the findings result, and `result`
 also counts the disclosure check.

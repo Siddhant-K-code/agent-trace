@@ -152,6 +152,13 @@ _DECLARATION_LABELS = {item.kind: item.label for item in COMMIT_DECLARATIONS}
 _DECLARATION_ONLY_SOURCES = frozenset({
     SOURCE_ASSISTED_BY, SOURCE_GENERATED_BY, SOURCE_AGENT_COAUTHOR,
 })
+# The commit line each declaration-only signal rests on.
+_DECLARATION_SIGNAL_LABELS = {
+    SOURCE_ASSISTED_BY: _DECLARATION_LABELS["assisted_by"],
+    SOURCE_GENERATED_BY: _DECLARATION_LABELS["generated_by"],
+    SOURCE_AGENT_COAUTHOR: _DECLARATION_LABELS["agent_coauthor"],
+    SOURCE_COPILOT: _DECLARATION_LABELS["copilot_coauthor"],
+}
 
 
 def agent_name(label: str) -> str:
@@ -491,6 +498,9 @@ class DisclosureResult:
     signals: tuple[str, ...] = ()
     unread: tuple[str, ...] = ()
     config_source: str = "default"
+    # Observed signals that rest only on a commit declaration line. Counted
+    # only while commit messages are not a declared source.
+    declaration_signals: tuple[str, ...] = ()
 
     @property
     def label(self) -> str:
@@ -512,6 +522,15 @@ class DisclosureResult:
     @property
     def shows_agent(self) -> bool:
         return bool(self.sessions or self.signals)
+
+    @property
+    def only_commit_declarations(self) -> bool:
+        """True when every observed signal is a commit declaration line."""
+        return (
+            not self.sessions
+            and bool(self.signals)
+            and all(name in self.declaration_signals for name in self.signals)
+        )
 
     @property
     def signoffs(self) -> tuple[tuple[str, str], ...]:
@@ -559,6 +578,13 @@ class DisclosureResult:
                 "read. Inconclusive: evidence can live elsewhere, such as a session that was "
                 "not recorded."
             )
+        if self.state == "evidence_not_declared" and self.only_commit_declarations:
+            lines = _join([_DECLARATION_SIGNAL_LABELS[name] for name in self.signals])
+            return (
+                f"The commits declare agent assistance ({lines}), and the PR description has "
+                "no matching declaration. Commit messages are not a disclosure source in this "
+                "project's settings, so only the PR description counts."
+            )
         if self.state == "evidence_not_declared":
             return (
                 "Agent evidence was found, and no declaration matched the project's disclosure "
@@ -596,8 +622,15 @@ class DisclosureResult:
         observed: list[str] = []
         if self.sessions:
             observed.append(_plural(len(self.sessions), "linked session"))
-        if self.signals:
-            observed.append(", ".join(SOURCE_LABELS.get(name, name) for name in self.signals))
+        evidence = [name for name in self.signals if name not in self.declaration_signals]
+        declarations = [name for name in self.signals if name in self.declaration_signals]
+        if evidence:
+            observed.append(", ".join(SOURCE_LABELS.get(name, name) for name in evidence))
+        if declarations:
+            observed.append(
+                "commit declaration lines ("
+                + ", ".join(_DECLARATION_SIGNAL_LABELS[name] for name in declarations) + ")"
+            )
         if not observed:
             observed.append("none found")
         if self.weak_sessions:
@@ -640,6 +673,7 @@ class DisclosureResult:
                 "sessions": list(self.sessions),
                 "weak_sessions": list(self.weak_sessions),
                 "signals": list(self.signals),
+                "declaration_signals": list(self.declaration_signals),
             },
             "not_read": list(self.unread),
             "agent_signoffs": [
@@ -670,9 +704,15 @@ def assess_disclosure(
     sessions = tuple(item.session_id for item in linked if item.link in _STRONG_LINKS)
     weak = tuple(item.session_id for item in linked if item.link not in _STRONG_LINKS)
     signals: list[str] = []
+    declaration_signals: list[str] = []
     for signal in external.signals if external is not None else ():
-        if not signal.shows_agent or (commit_source and declaration_only(signal)):
+        if not signal.shows_agent:
             continue
+        if declaration_only(signal):
+            if commit_source:
+                continue
+            if signal.source not in declaration_signals:
+                declaration_signals.append(signal.source)
         if signal.source not in signals:
             signals.append(signal.source)
 
@@ -697,6 +737,7 @@ def assess_disclosure(
         config.mode, state, comparison, config.sources, config.patterns,
         pr_read, config.pr_body_from if pr_read else "", config.pr_body_truncated and pr_read,
         matched, commits, sessions, weak, tuple(signals), tuple(unread), config.source,
+        tuple(name for name in declaration_signals if name in signals),
     )
 
 
