@@ -1618,9 +1618,11 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     """True when the session ran in this repository, False when it ran in another.
 
     The session's recorded ``git_repo`` remote or ``working_dir`` decides.
-    A remote that matches none of this checkout's remotes but has the same
-    repository name, such as a fork, is not known to be another repository.
-    None means unknown.
+    A remote with a repository name none of this checkout's remotes has is
+    another repository, even when the working directory is inside this
+    checkout, as in a nested clone or a submodule. A remote that matches
+    none of this checkout's remotes but has the same repository name, such
+    as a fork, is not known to be another repository. None means unknown.
     """
     attribution = usable_object(meta.attribution)
     remote = attribution.get("git_repo")
@@ -1628,13 +1630,13 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     working_dir = attribution.get("working_dir")
     if identity and identity in checkout.remotes:
         return True
+    names = {remote_name.rsplit("/", 1)[-1] for remote_name in checkout.remotes}
+    if identity and names and identity.rsplit("/", 1)[-1] not in names:
+        return False
     if isinstance(working_dir, str) and working_dir and checkout.root:
         real_dir, real_root = _real(working_dir), _real(checkout.root)
         if real_dir and real_root and _inside(real_dir, real_root):
             return True
-    names = {remote_name.rsplit("/", 1)[-1] for remote_name in checkout.remotes}
-    if identity and names and identity.rsplit("/", 1)[-1] not in names:
-        return False
     return None
 
 

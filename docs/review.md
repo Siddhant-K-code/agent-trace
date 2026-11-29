@@ -246,7 +246,8 @@ Whether a session belongs to this repository comes from its recorded
   branch equal to the PR branch.
 - A session recorded on another branch is `file_overlap_other_branch`.
 - A remote with a repository name that none of this checkout's remotes has
-  is another repository: the session is skipped.
+  is another repository, even when the working directory is inside this
+  checkout (a nested clone or a submodule): the session is skipped.
 - Anything else, such as no recorded remote or a fork with the same
   repository name, is `file_overlap_unverified`.
 

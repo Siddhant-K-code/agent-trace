@@ -1397,9 +1397,11 @@ class TestFileOverlapLinking(_StoreCase):
         ).stdout.strip()
 
     def session(self, session_id: str, path: str, *, start: float, branch: str = "",
-                repo: str = "", **edit) -> str:
+                repo: str = "", working_dir: str = "", **edit) -> str:
+        attribution = {key: value for key, value in
+                       (("git_repo", repo), ("working_dir", working_dir)) if value}
         b = _Builder(self.store, session_id, branch=branch, start=start,
-                     attribution={"git_repo": repo} if repo else None)
+                     attribution=attribution or None)
         b.prompt()
         if edit:
             b.tool("apply_patch", **edit)
@@ -1526,6 +1528,16 @@ class TestFileOverlapLinking(_StoreCase):
         changed = pr_changed_files(self.range)
         self.assertEqual(self.link(), [LinkedSession("else00000001", "commit_time")])
         self.assertEqual(self.link(changed=changed), [])
+        # A nested clone or submodule inside this checkout is still another repository.
+        nested = str(self.repo / "vendor" / "foreign")
+        self.session("nest00000001", "src/auth.py", start=HEAD_TIME - 5,
+                     repo="https://github.com/other/foreign", working_dir=nested)
+        self.assertEqual(self.link(changed=changed), [])
+        # A working directory inside this checkout, with no remote, is this repository.
+        self.session("here00000001", "src/auth.py", start=HEAD_TIME - 30,
+                     working_dir=str(self.repo / "src"))
+        self.assertEqual(self.link(changed=changed),
+                         [LinkedSession("here00000001", "file_overlap")])
 
     def test_absolute_path_inside_the_checkout_counts(self):
         self.session("abs000000001", str(self.repo / "src" / "auth.py"), start=HEAD_TIME - 10)
