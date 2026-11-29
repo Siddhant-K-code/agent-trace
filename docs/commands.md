@@ -4227,6 +4227,15 @@ steps:
       github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
+The Action runs the direct `eval` on the latest session in `trace-dir`. Save
+its baseline with `agent-strace eval --save-baseline .agent-evals-baseline.json`
+and commit the file. The Action compares a criterion only when the baseline
+holds its name, and `eval ci --save-baseline` writes scorer names, so do not
+use that file here. `.agent-traces/` ignores itself in git, so commit a session
+with `git add -f`, or restore sessions into `trace-dir` before the step. See
+[examples/ci/agent-eval.yml](../examples/ci/agent-eval.yml) for a full
+workflow.
+
 | Input | Default | Description |
 |---|---|---|
 | `config` | `.agent-evals.yaml` | Eval config file |
