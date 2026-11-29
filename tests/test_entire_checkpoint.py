@@ -311,6 +311,19 @@ class TestReadCheckpoint(_EntireRepo):
             with self.subTest(path=path):
                 self.assertEqual(scrub.text(f"open {path}"), f"open {scrubbed}")
 
+    def test_colliding_keys_get_suffixes_in_linear_time(self):
+        scrub = entire_checkpoint._Scrubber("", redact=False)
+        many = {f"/home/user{n}/a.py": n for n in range(30_000)}
+        started = time.monotonic()
+        keys = list(scrub.value(many))
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(keys[:3], ["~/a.py", "~/a.py (2)", "~/a.py (3)"])
+        self.assertEqual(keys[-1], "~/a.py (30000)")
+        # A key that already ends in a suffix is still never overwritten.
+        mixed = scrub.value({"/home/a/x.py": 1, "~/x.py (2)": 2, "/home/b/x.py": 3,
+                             "/home/c/x.py": 4})
+        self.assertEqual(mixed, {"~/x.py": 1, "~/x.py (2)": 2, "~/x.py (3)": 3, "~/x.py (4)": 4})
+
     def test_cache_tokens_are_counted_once(self):
         usage = {"cache_read_tokens": 100, "cache_write_tokens": 20,
                  "cache_write_5m_tokens": 7, "cache_write_1h_tokens": 13}

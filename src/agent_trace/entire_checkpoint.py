@@ -411,11 +411,19 @@ class _Scrubber:
             return [self.value(item) for item in value]
         if isinstance(value, dict):
             scrubbed: dict[Any, Any] = {}
+            # The next suffix to try per scrubbed name, so many keys that scrub
+            # to one name (/home/a/x.py, /home/b/x.py) take linear time.
+            suffixes: dict[Any, int] = {}
             for key, item in value.items():
                 name = self.key(key) if isinstance(key, str) else key
-                unique, suffix = name, 2
-                while unique in scrubbed:
-                    unique, suffix = f"{name} ({suffix})", suffix + 1
+                unique = name
+                if unique in scrubbed:
+                    suffix = suffixes.get(name, 2)
+                    unique = f"{name} ({suffix})"
+                    while unique in scrubbed:
+                        suffix += 1
+                        unique = f"{name} ({suffix})"
+                    suffixes[name] = suffix + 1
                 scrubbed[unique] = self.value(item)
             return scrubbed
         return value
