@@ -100,19 +100,22 @@ def _is_event_stream(content_type: str | None) -> bool:
     return media_type.strip().lower() == "text/event-stream"
 
 
+# A line break in a relayed header value and the spaces and tabs after it:
+# the CRLF RWS of an obs-fold, as http.client keeps it.
+_OBS_FOLD = re.compile(r"(?:\r\n|\r|\n)[ \t]*")
+
+
 def _unfolded(value: str) -> str:
     """Return an upstream header value with each obs-fold made one space.
 
     http.client keeps a folded header's continuation lines in the value,
     each after a CRLF, an LF or a lone CR. RFC 9112 section 5.2 has a proxy
-    replace each obs-fold with SP before it forwards the field. A value
-    with no line break is returned unchanged.
+    replace each obs-fold with SP before it forwards the field. Only the
+    line break and the whitespace after it are replaced: whitespace before
+    the break is kept, as it may sit inside a quoted string. A value with
+    no line break is returned unchanged.
     """
-    if "\r" not in value and "\n" not in value:
-        return value
-    lines = value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    parts = (line.strip(" \t") for line in lines)
-    return " ".join(part for part in parts if part)
+    return _OBS_FOLD.sub(" ", value)
 
 
 # Ends a line of an event stream: CRLF, LF or a lone CR.

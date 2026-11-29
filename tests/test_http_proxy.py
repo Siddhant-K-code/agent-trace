@@ -2275,12 +2275,15 @@ class TestHTTPProxyStreamableHTTP(unittest.TestCase):
     def test_a_folded_reply_header_reaches_the_client_on_one_line(self):
         # http.client keeps an obs-fold in the header value, line break and
         # all. RFC 9112 section 5.2: a proxy replaces each one with SP.
+        # Whitespace before the line break is kept: it may sit inside a
+        # quoted string.
         folded = [
             ("X-Crlf", "a\r\n\tSet-Cookie: x=1"),
             ("X-Lf", "a\n b"),
             ("X-Cr", "a\r\tb"),
             ("X-Blank-Line", "a \r\n  \r\n\tb"),
             ("X-Trailing", "a\r\n "),
+            ("X-Quoted", 'attachment; filename="a \r\n b.txt"'),
         ]
         self.upstream.reply = lambda handler, request: _reply(handler, 202, headers=folded)
         port = self._proxy().server_address[1]
@@ -2297,8 +2300,9 @@ class TestHTTPProxyStreamableHTTP(unittest.TestCase):
                 b"X-Crlf: a Set-Cookie: x=1",
                 b"X-Lf: a b",
                 b"X-Cr: a b",
-                b"X-Blank-Line: a b",
-                b"X-Trailing: a",
+                b"X-Blank-Line: a   b",
+                b"X-Trailing: a ",
+                b'X-Quoted: attachment; filename="a  b.txt"',
             ],
         )
         for line in lines:
