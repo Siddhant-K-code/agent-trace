@@ -28,6 +28,7 @@ from .event_data import (
     UnusableTimestampError,
     change_paths,
     event_paths,
+    patch_paths,
     tool_arguments,
     require_object_event_data,
     require_usable_timestamps,
@@ -135,11 +136,21 @@ def _is_apply_patch(event: TraceEvent) -> bool:
     )
 
 
+# Arguments that hold ``apply_patch`` text; hooked Codex calls use ``command``.
+_PATCH_TEXT_KEYS = ("command", "input", "patch")
+
+
 def _patch_targets(event: TraceEvent) -> list[str]:
-    """Files an ``apply_patch`` call writes: patch text paths, path
-    arguments and an imported Codex ``changes`` argument."""
+    """Files an ``apply_patch`` call writes: paths in its patch text (the
+    whole arguments, or a ``command``, ``input`` or ``patch`` argument),
+    path arguments and an imported Codex ``changes`` argument."""
     paths = event_paths(event, "apply_patch")
-    paths.extend(change_paths(tool_arguments(event)[0].get("changes")))
+    args = tool_arguments(event)[0]
+    for key in _PATCH_TEXT_KEYS:
+        text = args.get(key)
+        if isinstance(text, str):
+            paths.extend(patch_paths(text))
+    paths.extend(change_paths(args.get("changes")))
     return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
 
 
@@ -206,6 +217,8 @@ def session_file_activity(events: list[TraceEvent]) -> FileActivity:
     read = set(reads)
     written = set(writes)
     for event in events:
+        if _is_apply_patch(event):
+            continue
         read.update(shell_reads(event, cwd))
         written.update(shell_writes(event, cwd))
     read.discard("")

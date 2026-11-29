@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import ntpath
 import os
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 try:
@@ -31,6 +33,7 @@ from agent_trace.pr_comment import (
 )
 from agent_trace.reviewability import (
     FINDINGS,
+    _pr_files_written,
     Artifacts,
     LinkedSession,
     ReviewConfigError,
@@ -1547,6 +1550,39 @@ class TestFileOverlapLinking(_StoreCase):
                              repo="https://github.com/owner/repo", **edit)
                 self.assertEqual(self.link(changed=changed),
                                  [LinkedSession(session_id, "file_overlap")])
+
+    def test_hooked_codex_patch_text_is_a_write(self):
+        # Codex hooks store apply_patch as {"command": patch text}. Its "->"
+        # and ">" are patch content, not shell redirections.
+        patch_text = (
+            "*** Begin Patch\n*** Update File: src/auth.py\n@@\n-def f():\n"
+            "+def f() -> int:\n+    return 1 if a > b else 2\n*** End Patch\n"
+        )
+        self.session("hook00000001", "", start=HEAD_TIME - 10, command=patch_text)
+        changed = pr_changed_files(self.range)
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("hook00000001", "file_overlap_unverified")])
+        report = build_report(self.store, [LinkedSession("hook00000001", "explicit")],
+                              Threshold(), branch=BRANCH, changed_files=changed)
+        self.assertEqual(self.finding(report, "scope").facts["pr_files_not_written"],
+                         ["src/api.py"])
+        # A patch after the last test run is one changed file, and no shell command.
+        b = _Builder(self.store, "hook00000002", start=HEAD_TIME - 5)
+        b.prompt()
+        b.tool("Bash", result="{'stdout': 'ok', 'exit_code': 0}", command="python -m pytest -q")
+        b.tool("apply_patch", command=patch_text)
+        b.save()
+        report = build_report(self.store, [LinkedSession("hook00000002", "explicit")],
+                              Threshold(), branch=BRANCH)
+        facts = self.finding(report, "validation").facts
+        self.assertEqual((facts["shell_commands"], facts["writes_after_last_run"]), (1, 1))
+
+    def test_windows_paths_in_the_checkout_keep_their_case(self):
+        windows_os = SimpleNamespace(path=ntpath, sep=ntpath.sep)
+        written = ["C:/Repo/README.md", "c:/repo/src/Auth.py", "C:/Other/README.md"]
+        with patch("agent_trace.reviewability.os", windows_os):
+            found = _pr_files_written(written, ["README.md", "src/Auth.py"], "C:/Repo")
+        self.assertEqual(found, {"README.md", "src/Auth.py"})
 
     def test_time_link_stays_when_capture_shows_no_writes(self):
         self.session("bash00000001", "", start=HEAD_TIME - 10)

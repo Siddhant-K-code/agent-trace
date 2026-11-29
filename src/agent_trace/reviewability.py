@@ -68,6 +68,8 @@ from .pr_comment import (
     PRCommentError,
     _display_path,
     _file_activity,
+    _is_apply_patch,
+    _patch_targets,
     _path_from_event,
     _safe_code_text,
     _table_text,
@@ -1173,6 +1175,10 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
             key = (float(session.events[done].timestamp), rank, done)
             if event.event_type == EventType.TOOL_CALL:
                 tool_calls += 1
+            if _is_apply_patch(event):
+                # A hooked Codex patch keeps its text in ``command``; it is not a shell run.
+                writes.extend((key, _normalise_path(path, cwd)) for path in _patch_targets(event))
+                continue
             if _is_write(event):
                 writes.append((key, _normalise_path(_path_from_event(event), cwd)))
             if not _is_shell_call(event):
@@ -1543,21 +1549,28 @@ def _checkout(cwd: str | Path) -> _Checkout:
 
 def _real(path: str) -> str:
     try:
-        return os.path.normcase(os.path.realpath(path))
+        return os.path.realpath(path)
     except (OSError, ValueError):
         return ""
 
 
+def _inside(path: str, root: str) -> bool:
+    """True when real *path* is *root* or under it, ignoring case where the OS does."""
+    try:
+        common = os.path.commonpath([path, root])
+    except ValueError:
+        return False
+    return os.path.normcase(common) == os.path.normcase(root)
+
+
 def _repo_path(written: str, root: str) -> str:
-    """Return an absolute *written* path relative to *root*, or "" when it is outside."""
+    """Return an absolute *written* path relative to *root*, or "" when it is outside.
+
+    The result keeps the case of *written*, so it compares with git's paths.
+    """
     real_root = _real(root) if root else ""
     real_path = _real(written)
-    if not real_root or not real_path:
-        return ""
-    try:
-        if os.path.commonpath([real_path, real_root]) != real_root:
-            return ""
-    except ValueError:
+    if not real_root or not real_path or not _inside(real_path, real_root):
         return ""
     relative = os.path.relpath(real_path, real_root)
     return "" if relative == "." else relative.replace(os.sep, "/")
@@ -1617,11 +1630,8 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
         return True
     if isinstance(working_dir, str) and working_dir and checkout.root:
         real_dir, real_root = _real(working_dir), _real(checkout.root)
-        try:
-            if real_dir and real_root and os.path.commonpath([real_dir, real_root]) == real_root:
-                return True
-        except ValueError:
-            pass
+        if real_dir and real_root and _inside(real_dir, real_root):
+            return True
     names = {remote_name.rsplit("/", 1)[-1] for remote_name in checkout.remotes}
     if identity and names and identity.rsplit("/", 1)[-1] not in names:
         return False
