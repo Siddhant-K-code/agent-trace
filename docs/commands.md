@@ -401,6 +401,12 @@ agent-strace replay [session-id] [--format terminal|html] [--live] [--speed N]
 
 Both HTML outputs show event text and session ids as plain text.
 
+When stdout and stderr are both terminals and the session recorded a git
+branch or commit, `replay` ends with one line on stderr that names the next
+step: `Review what this session proved before you open a PR: agent-strace review <id>`.
+It adds `--trace-dir` when the store is not the default one. `--diff` prints
+no such line. Piped or redirected output never has it.
+
 Codex runs subagents inside the parent session. Replay tags each of their
 tool events with `[subagent <agent_type> <last 8 characters of agent_id>]`,
 shows the full `agent=<agent_id>` on `subagent_start`/`subagent_stop`, and
@@ -704,7 +710,7 @@ agent-strace health <session-id> --format json | jq '.reasons[] | select(.kind =
 ```
 agent-strace explain [session-id]
 ```
-Plain-English phase breakdown: what the agent did, files touched, retries, wasted time. Each phase lists the Codex subagents that ran in it with their tool counts. No LLM required.
+Plain-English phase breakdown: what the agent did, files touched, retries, wasted time. Each phase lists the Codex subagents that ran in it with their tool counts. No LLM required. On a terminal, it ends with the same `agent-strace review <id>` line as [`replay`](#replay).
 
 ### `timeline`
 ```

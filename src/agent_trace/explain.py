@@ -20,6 +20,7 @@ from .event_data import (
 )
 from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_number
+from .review_hint import maybe_print_review_hint
 from .store import TraceStore
 from .subagent import describe_subagent, in_session_subagents
 
@@ -312,4 +313,5 @@ def cmd_explain(args: argparse.Namespace) -> int:
     require_usable_timestamps(events)
     result = explain_session(store, full_id)
     format_explain(result)
+    maybe_print_review_hint(store, full_id, args.trace_dir)
     return 0

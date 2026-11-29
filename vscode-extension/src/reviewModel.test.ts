@@ -7,7 +7,9 @@ import {
   buildReviewModel,
   loadStoredReview,
   renderMinimizedReviewHtml,
+  REVIEW_HINT,
   ReviewAnnotation,
+  ReviewHintTarget,
 } from "./reviewModel";
 import { SessionMeta, TraceEvent } from "./traceStore";
 
@@ -108,6 +110,85 @@ test("representative fixture projects review evidence", () => {
         `${entry.event_id} summary ${JSON.stringify(review.items[index].summary)} lacks ${JSON.stringify(fact)}`,
       );
     }
+  }
+});
+
+test("a session with git context points at agent-strace review", () => {
+  const events = fixtureEvents();
+  const hint = (
+    attribution: unknown,
+    sessionId: unknown = "fixture-review-001",
+    target?: ReviewHintTarget,
+  ) =>
+    buildReviewModel({
+      session_id: sessionId as string,
+      started_at: events[0].timestamp,
+      tool_calls: 0,
+      errors: 0,
+      total_tokens: 0,
+      attribution,
+    }, events, [], undefined, target).review_hint;
+
+  assert.deepEqual(hint({ git_branch: "feature/login" }), {
+    text: REVIEW_HINT,
+    command: "agent-strace review fixture-review-001",
+  });
+  assert.equal(hint({ git_branch: "HEAD", git_commit: "abc123" })?.command,
+    "agent-strace review fixture-review-001");
+  assert.equal(hint({ git_branch: "old id" }, "old id")?.command, "agent-strace review 'old id'");
+  for (const attribution of [undefined, null, "main", ["git_branch"], {},
+    { git_branch: "HEAD" }, { git_branch: " ", git_commit: "" }, { git_branch: 7 }]) {
+    assert.equal(hint(attribution), null, JSON.stringify(attribution));
+  }
+});
+
+test("the review hint names a non-default trace dir and the trusted session ID", () => {
+  const events = fixtureEvents();
+  const branch = { git_branch: "feature/login" };
+  const hint = (sessionId: unknown, target?: ReviewHintTarget) =>
+    buildReviewModel({
+      session_id: sessionId as string,
+      started_at: events[0].timestamp,
+      tool_calls: 0,
+      errors: 0,
+      total_tokens: 0,
+      attribution: branch,
+    }, events, [], undefined, target).review_hint?.command;
+
+  for (const setting of [".agent-traces", "./.agent-traces", ".agent-traces/"]) {
+    assert.equal(hint("s1", { traceDirSetting: setting }), "agent-strace review s1", setting);
+  }
+  assert.equal(hint("s1", { traceDirSetting: "traces" }),
+    "agent-strace --trace-dir traces review s1");
+  assert.equal(hint("s1", { traceDirSetting: "my traces" }),
+    "agent-strace --trace-dir 'my traces' review s1");
+  assert.equal(hint("other", { sessionId: "s1" }), "agent-strace review s1");
+  for (const sessionId of [{}, ["a b"], null, undefined, "", 7]) {
+    assert.equal(hint(sessionId), undefined, JSON.stringify(sessionId));
+  }
+  assert.equal(hint({}, { sessionId: "s1" }), "agent-strace review s1");
+});
+
+test("a stored review names the configured trace dir", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trace-hint-"));
+  try {
+    const sessionId = "hint-session";
+    fs.mkdirSync(path.join(root, sessionId));
+    fs.writeFileSync(path.join(root, sessionId, "meta.json"), JSON.stringify({
+      session_id: sessionId,
+      started_at: 1000,
+      tool_calls: 0,
+      errors: 0,
+      total_tokens: 0,
+      attribution: { git_commit: "abc123" },
+    }));
+    fs.writeFileSync(path.join(root, sessionId, "events.ndjson"), "");
+    assert.equal(loadStoredReview(root, sessionId).review_hint?.command,
+      "agent-strace review hint-session");
+    assert.equal(loadStoredReview(root, sessionId, undefined, "traces").review_hint?.command,
+      "agent-strace --trace-dir traces review hint-session");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

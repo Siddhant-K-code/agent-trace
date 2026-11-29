@@ -34,6 +34,7 @@ from .models import (
     usable_text,
     usable_time,
 )
+from .review_hint import maybe_print_review_hint
 from .store import TraceStore
 
 MAX_DEPTH = 5  # configurable guard against runaway recursion
@@ -643,6 +644,7 @@ def cmd_replay_tree(args: argparse.Namespace) -> int:
         require_tree_timestamps(tree, expand=expand)
         format_tree(tree, expand=expand)
 
+    maybe_print_review_hint(store, full_id, args.trace_dir)
     return 0
 
 

@@ -39,7 +39,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const watchdogBar = new WatchdogStatusBar();
   const decorations = new DecorationManager();
   const pauseManager = new PauseManager(traceDir);
-  const panel = new EventStreamPanel(context.extensionUri, traceDir);
+  const panel = new EventStreamPanel(context.extensionUri, traceDir, traceDirSetting);
   const postMortem = new PostMortemManager(traceDir);
   const liveStream = new LiveStreamPanel(context.extensionUri);
   const sessionTree = new SessionTreeProvider(traceDir);

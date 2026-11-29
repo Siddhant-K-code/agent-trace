@@ -117,6 +117,8 @@ tr:hover td{{background:#252a3a}}
 .identity-cell{{border-top:1px solid #30364c;padding-top:9px;min-width:0}}
 .identity-label{{display:block;color:#6f7f9d;font-size:.72rem;margin-bottom:3px}}
 .identity-value{{display:block;color:#e5edf9;font-size:.84rem;overflow-wrap:anywhere}}
+.review-hint{{margin-top:16px;color:#cbd5e1;font-size:.84rem;overflow-wrap:anywhere}}
+.review-hint code{{color:#7dd3fc;user-select:all}}
 .gap-summary{{margin-top:16px;border-top:1px solid #30364c;padding-top:12px}}
 .gap-summary summary{{cursor:pointer;color:#fbbf24;font-size:.82rem}}
 .gap-list{{margin:10px 0 0 18px;color:#cbd5e1;font-size:.8rem}}.gap-list li{{margin:5px 0}}
@@ -307,6 +309,7 @@ _DETAIL_BODY = """\
     </div>
   </div>
   <div class="identity-grid" id="identity-grid"></div>
+  <p class="review-hint" id="review-hint" hidden></p>
   <details class="gap-summary" id="gap-summary">
     <summary id="gap-title">Capture gaps</summary>
     <ul class="gap-list" id="gap-list"></ul>
@@ -387,6 +390,15 @@ function renderHeader(review){
         : 'Not available for this provider'
     )
   );
+  const hint=document.getElementById('review-hint');
+  const reviewHint=review.review_hint;
+  if(reviewHint&&reviewHint.command){
+    hint.replaceChildren(document.createTextNode(`${reviewHint.text} `),node('code','mono',reviewHint.command));
+    hint.hidden=false;
+  }else{
+    hint.replaceChildren();
+    hint.hidden=true;
+  }
   const gaps=review.capture_gaps||[];
   document.getElementById('gap-title').textContent=`Capture gaps and limits (${gaps.length})`;
   const gapList=document.getElementById('gap-list');
