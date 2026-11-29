@@ -1750,10 +1750,17 @@ if command == "cognitive-debt" and os.environ.get("SHIM_COGNITIVE_STATUS"):
 if command == "pr-comment" and os.environ.get("SHIM_COMMENT_DRY_RUN"):
     args = args + ["--dry-run"]
 elif command == "pr-comment":
+    if os.environ.get("SHIM_COMMENT_POSTED"):
+        print("Created agent-trace comment on PR #1.")
     sys.exit(int(os.environ.get("SHIM_COMMENT_EXIT", "0")))
 from agent_trace.cli import main
 sys.argv = ["agent-strace"] + args
-main()
+try:
+    main()
+finally:
+    if "--dry-run" in args:
+        # Stands in for a post, which prints this line.
+        print("Created agent-trace comment on PR #1.")
 """
 
 
@@ -2021,6 +2028,25 @@ class TestActionScript(unittest.TestCase):
         failed = self.run_script("check", **{**env, "PR_COMMENT_FAILURE": "error"})
         self.assertEqual(failed.returncode, 1)
         self.assertIn("::error::The PR comment was not posted.", failed.stdout)
+        self.assertEqual(self.outputs()["passed"], "false")
+
+    def test_comment_failure_is_reported_when_the_review_also_fails(self):
+        _good_session(self.store)
+        env = {"SHIM_COGNITIVE_STATUS": "unknown", "COGNITIVE_DEBT_MODE": "check",
+               "REVIEW_POST_COMMENT": "true", "PR_BASE_REPOSITORY": "o/r",
+               "PR_HEAD_REPOSITORY": "o/r", "SHIM_COMMENT_EXIT": "1"}
+        self.run_script("prepare", **env)
+        for failure in ("warning", "error"):
+            with self.subTest(failure=failure):
+                checked = self.run_script("check", PR_COMMENT_FAILURE=failure, **env)
+                self.assertEqual(checked.returncode, 1, checked.stderr)
+                self.assertIn(f"::{failure}::The PR comment was not posted.", checked.stdout)
+                self.assertEqual(self.outputs()["review-result"], "fail")
+        posted = self.run_script("check", PR_COMMENT_FAILURE="warning", SHIM_COMMENT_POSTED="1",
+                                 **env)
+        self.assertEqual(posted.returncode, 1, posted.stderr)
+        self.assertIn("Created agent-trace comment on PR #1.", posted.stdout)
+        self.assertNotIn("was not posted", posted.stdout)
         self.assertEqual(self.outputs()["passed"], "false")
 
     def git(self, *args: str, env: dict | None = None) -> str:

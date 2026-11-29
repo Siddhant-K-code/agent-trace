@@ -377,8 +377,14 @@ check() {
         echo "::notice::No agent-trace sessions found; posting the PR comment because the disclosure check failed."
       fi
       post_status=0
-      agent-strace --trace-dir "$trace_dir" pr-comment --review "${args[@]}" || post_status=$?
-      if [ "$post_status" -ne 0 ] && [ "$post_status" -ne "$status" ]; then
+      post_out="$(agent-strace --trace-dir "$trace_dir" pr-comment --review "${args[@]}")" || post_status=$?
+      if [ -n "$post_out" ]; then
+        printf '%s\n' "$post_out"
+      fi
+      # pr-comment exits 1 both when posting fails and when it posts a failing
+      # review, so its success line tells the two apart.
+      if [ "$post_status" -ne 0 ] \
+        && ! printf '%s\n' "$post_out" | grep -qE '^(Created|Updated) agent-trace comment on '; then
         if [ "${PR_COMMENT_FAILURE:-error}" = "warning" ]; then
           echo "::warning::The PR comment was not posted. Give the job pull-requests: write, or set post-pr-comment to false."
         else
