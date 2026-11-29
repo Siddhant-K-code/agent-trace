@@ -92,12 +92,14 @@ and literal-path rules. They only ground a written file. They never add a
 written file or raise confidence. Operands of `grep`, `sed`, `awk`, and other
 tools are not read.
 
-The session summary above the Reviewability table in the PR comment counts
-files read and modified from the same evidence: file and edit tool events plus
-the shell read and write targets described here. Its paths are relative to the
-session working directory, as in Scope. Its cost row shows an estimate only
-when the trace records a model name or token usage, and says `not captured`
-otherwise. See [`pr-comment`](commands.md#pr-comment).
+The session summary in the PR comment counts files read and modified from the
+same evidence: file and edit tool events plus the shell read and write targets
+described here. Its paths are relative to the session working directory, as in
+Scope. Its cost row shows an estimate only when the trace records a model name
+or token usage. In the review comment, the summary sits in a collapsed
+**Session details** block below the findings, and the Cost and Model rows are
+left out when no linked session captured them. See
+[`pr-comment`](commands.md#pr-comment).
 
 Validation uses the last run of each check across all linked sessions. Sessions
 are ordered by start time, then ID. A check that passed before a later file
@@ -469,14 +471,17 @@ jobs:
         with:
           run-eval: "false"
           review: "true"
-          cognitive-debt: report                 # false, report, or check
+          cognitive-debt: auto                   # off on pull_request; false, report, or check
           post-pr-comment: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-The step posts or updates one PR comment with the session summary and the
-reviewability table. When `trace-dir` has no session, it posts only if a
-[review note](#review-notes) was used, or if the
+The step posts or updates one PR comment. It leads with the check result and
+why, then the evidence headline, each linked session with its source (an
+agent-trace session, a review note, or an Entire checkpoint) and how it was
+linked, and the five findings. The session summary, flags, and replay commands
+follow in a collapsed **Session details** block. When `trace-dir` has no
+session, it posts only if a [review note](#review-notes) was used, or if the
 external evidence from `review-commits`, `review-otel-logs` or
 `review-agent-trace-records` shows agent
 involvement: `shows_agent` is `true` in `review.json` (see
@@ -540,7 +545,9 @@ then `off`.
 
 ### Artifacts
 
-With `review: "true"`, the Action takes the first linked session and writes:
+With `review: "true"`, the Action takes the first linked session and writes
+the files below. `share` writes one session per packet, so with several linked
+sessions the review names the session the packet covers.
 
 | File | Artifact | Made by |
 |---|---|---|
@@ -575,6 +582,13 @@ never reads the badge color.
 
 `unknown` means review coverage could not be measured. It is never a pass. With
 `report`, the result is shown and does not change the exit code.
+
+The `cognitive-debt` input defaults to `auto`: `false` on `pull_request` and
+`pull_request_target`, `report` on any other event. Cognitive debt reads
+GitHub reviews of merged pull requests only, so before merge it cannot see the
+review of the pull request it runs on, and the result is unreviewed or
+unknown. Run it on the default branch after merge or on a schedule. An explicit
+`report` or `check` still runs it on a pull request.
 
 ## Review notes
 
@@ -674,9 +688,19 @@ Where both machines noted the same commit, `-s ours` keeps your note.
 ## Sample comment section
 
 Two linked sessions. The second edits a file after the first ran its checks.
+In the PR comment, this section follows `## agent-trace review`, and a
+collapsed **Session details** block with the session table, flags, and replay
+commands follows it.
 
 ```markdown
 ### Reviewability
+
+Check: **pass**. No finding fails the threshold. Threshold fails on `missing` at `medium` or higher confidence (default).
+
+**Linked sessions**
+
+- `3f9c2a71b0d4` (agent-trace session), linked by `branch`: session git branch matches the PR branch
+- `8e1d5b6c4a20` (agent-trace session), linked by `branch`: session git branch matches the PR branch
 
 | Finding | Status | Confidence | Evidence | Source |
 |---|---|---|---|---|
@@ -688,10 +712,8 @@ Two linked sessions. The second edits a file after the first ran its checks.
 
 **Artifacts**
 
-- Evidence packet: `evidence-packet.html` in the [workflow artifact](https://github.com/OWNER/REPO/actions/runs/123/artifacts/456). Metadata only.
+- Evidence packet: `evidence-packet.html` in the [workflow artifact](https://github.com/OWNER/REPO/actions/runs/123/artifacts/456). Metadata only. Covers session `3f9c2a71b0d4` only (1 of 2 linked sessions).
 - Cognitive debt: `unknown`, review coverage unknown. Unavailable, not a pass. (report only)
-
-Check: **pass**. Threshold fails on `missing` at `medium` or higher confidence (default).
 ```
 
 ## Limits

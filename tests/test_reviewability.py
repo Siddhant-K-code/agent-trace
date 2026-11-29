@@ -1316,15 +1316,22 @@ class TestCommands(_StoreCase):
         b.save()
         code, out, _ = self._run(["pr-comment", "--dry-run", "--review"])
         self.assertEqual(code, 1)
-        self.assertTrue(out.startswith(COMMENT_MARKER))
+        self.assertTrue(out.startswith(f"{COMMENT_MARKER}\n## agent-trace review\n\nCheck: **fail**."))
         self.assertEqual(out.count(COMMENT_MARKER), 1)
-        self.assertIn("### Reviewability", out)
         self.assertIn("**missing** (fails)", out)
-        self.assertLess(out.index("### Reviewability"), out.index("### What the agent did"))
+        self.assertIn("- `notest000002` (agent-trace session), linked by `branch`: session git "
+                      "branch matches the PR branch\n", out)
+        order = [out.index(text) for text in (
+            "Check: **fail**", "**Linked sessions**", "| Finding |",
+            "<summary>Session details</summary>", "| **Session** |", "### What the agent did",
+            "agent-strace replay notest000002", "</details>")]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("## agent-trace session summary", out)
 
         code, out, _ = self._run(["pr-comment", "--dry-run"])
         self.assertEqual(code, 0)
-        self.assertNotIn("### Reviewability", out)
+        self.assertTrue(out.startswith(f"{COMMENT_MARKER}\n## agent-trace session summary\n"))
+        self.assertNotIn("Check: **", out)
 
         code, _, _ = self._run(["pr-comment", "--dry-run", "--review", "--fail-on", "none"])
         self.assertEqual(code, 0)
@@ -1346,7 +1353,7 @@ class TestCommands(_StoreCase):
         self.assertEqual(code, 1)
         self.assertIn("Created agent-trace comment on PR #7", out)
         self.assertIn("reviewability check failed", err)
-        self.assertIn("### Reviewability", posted["body"])
+        self.assertIn("## agent-trace review\n\nCheck: **fail**.", posted["body"])
 
 
 _CI_ENV = ("GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GITHUB_EVENT_PATH",
@@ -1707,8 +1714,10 @@ class TestFileOverlapLinking(_StoreCase):
         with redirect_stdout(out), redirect_stderr(io.StringIO()):
             cmd_review(args)
         self.assertTrue(out.getvalue().startswith(
-            "## agent-trace reviewability\n\n**No session evidence.** No recorded agent session"
-        ))
+            "## agent-trace reviewability\n\nCheck: **pass**. No finding fails the threshold."
+            " Threshold "
+        ), out.getvalue())
+        self.assertIn("\n\n**No session evidence.** No recorded agent session", out.getvalue())
 
 
 class TestArtifacts(_StoreCase):
@@ -1786,6 +1795,103 @@ class TestArtifacts(_StoreCase):
         self.assertEqual(report.to_dict()["result"], "fail")
         self.assertEqual(report.to_dict()["review_result"], "pass")
         self.assertIn("**Fails the check.**", render_markdown(report))
+
+    def test_packet_names_the_session_it_covers(self):
+        packet = self._write("evidence-packet.html",
+                             "<html><head><title>agent-trace: one</title></head></html>")
+        both = (LinkedSession("one", "branch"), LinkedSession("two", "file_overlap"))
+        cases = {
+            both: "Covers session `one` only (1 of 2 linked sessions).",
+            (LinkedSession("two", "branch"),): "Covers session `one`, not a linked session.",
+            (LinkedSession("one", "branch"),): None,
+        }
+        for sessions, expected in cases.items():
+            with self.subTest(sessions=sessions):
+                report = ReviewReport("b", sessions, (), Threshold(), artifacts=Artifacts(packet))
+                markdown = render_markdown(report)
+                if expected is None:
+                    self.assertNotIn("Covers session", markdown)
+                else:
+                    self.assertIn(f"(local file, not uploaded). Metadata only. {expected}", markdown)
+                    self.assertIn(expected.replace("`", ""), _text(report))
+        report = ReviewReport("b", both, (), Threshold(), artifacts=Artifacts(
+            self._write("other.html", "<html></html>")))
+        self.assertNotIn("Covers session", render_markdown(report))
+
+    def test_packet_names_a_legacy_session_id(self):
+        from agent_trace.share import render_html
+
+        # Older stores kept IDs that create_session now refuses: spaces,
+        # Unicode, and markup that share escapes in the packet title.
+        legacy = "old run \u00fc & 'x'"
+        session_dir = self.store.base_dir / legacy
+        session_dir.mkdir(parents=True)
+        (session_dir / "meta.json").write_text(
+            SessionMeta(session_id=legacy).to_json(), encoding="utf-8")
+        (session_dir / "events.ndjson").write_text("", encoding="utf-8")
+        packet = Path(self.tmp.name) / "evidence-packet.html"
+        packet.write_text(render_html(self.store, legacy), encoding="utf-8")
+        both = (LinkedSession(legacy, "branch"), LinkedSession("two", "branch"))
+        report = ReviewReport("b", both, (), Threshold(), artifacts=Artifacts(str(packet)))
+        self.assertEqual(report.artifacts.packet_session, legacy)
+        self.assertIn(
+            "Covers session `old run \u00fc &amp; 'x'` only (1 of 2 linked sessions).",
+            render_markdown(report))
+        self.assertIn(f"Covers session {legacy} only (1 of 2 linked sessions).", _text(report))
+        long_id = "a" * 200
+        packet.write_text(f"<title>agent-trace: {long_id}</title>", encoding="utf-8")
+        self.assertEqual(Artifacts(str(packet)).packet_session, long_id)
+        # A title with a control character names no session.
+        packet.write_text("<title>agent-trace: a\x1b[31m</title>", encoding="utf-8")
+        self.assertEqual(Artifacts(str(packet)).packet_session, "")
+
+
+class TestMarkdownLayout(unittest.TestCase):
+    def test_check_result_leads_and_says_what_fails(self):
+        finding = Finding("validation", "missing", "medium", "src", "detail")
+        report = ReviewReport("b", (LinkedSession("s1", "branch"),), (finding,), Threshold())
+        markdown = render_markdown(report, heading="## agent-trace reviewability")
+        lines = markdown.split("\n")
+        self.assertEqual(lines[:2], ["## agent-trace reviewability", ""])
+        self.assertEqual(lines[2], (
+            "Check: **fail**. Fails: Validation is `missing` at medium confidence. "
+            "Threshold fails on `missing` at `medium` or higher confidence (default)."))
+        self.assertLess(markdown.index("**Linked sessions**"), markdown.index("| Finding |"))
+        self.assertEqual(markdown.count("Check: **"), 1)
+        self.assertTrue(markdown.rstrip("\n").endswith("</sub>"))
+        self.assertTrue(render_markdown(report, heading="").startswith("Check: **fail**."))
+
+        finding = Finding("validation", "present", "high", "src", "detail")
+        report = ReviewReport("b", (), (finding,), Threshold(),
+                              artifacts=Artifacts(cognitive_debt_mode="check"))
+        self.assertIn("Check: **fail**. Fails: cognitive debt is not a pass. Threshold",
+                      render_markdown(report))
+        report = ReviewReport("b", (), (finding,), Threshold())
+        self.assertIn("Check: **pass**. No finding fails the threshold. Threshold",
+                      render_markdown(report))
+
+    def test_linked_sessions_name_their_source_and_link(self):
+        sessions = (
+            LinkedSession("a1", "branch"), LinkedSession("n1", "note_commit"),
+            LinkedSession("e1", "entire_checkpoint"), LinkedSession("t1", "commit_time"),
+        )
+        markdown = render_markdown(ReviewReport("b", sessions, (), Threshold()))
+        for line in (
+            "- `a1` (agent-trace session), linked by `branch`: session git branch matches "
+            "the PR branch",
+            "- `n1` (review note), linked by `note_commit`: review note on an older commit "
+            "of the branch",
+            "- `e1` (Entire checkpoint), linked by `entire_checkpoint`",
+            "- `t1` (agent-trace session), linked by `commit_time`: closest session start to "
+            "the head commit time (no branch match)",
+        ):
+            self.assertIn(f"\n{line}\n", markdown)
+        many = tuple(LinkedSession(f"s{index:02d}", "branch") for index in range(12))
+        markdown = render_markdown(ReviewReport("b", many, (), Threshold()))
+        self.assertIn("- `s09` (", markdown)
+        self.assertNotIn("- `s10` (", markdown)
+        self.assertIn("\n- +2 more\n", markdown)
+        self.assertNotIn("Linked sessions", render_markdown(ReviewReport("b", (), (), Threshold())))
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1996,6 +2102,40 @@ class TestActionScript(unittest.TestCase):
         self.assertNotIn("cognitive_debt", Path(out["review-json-path"]).read_text())
         bad = self.run_script("prepare", COGNITIVE_DEBT_MODE="maybe")
         self.assertEqual(bad.returncode, 2)
+        self.assertIn("cognitive-debt must be false, report, check, or auto.", bad.stdout)
+
+    def test_cognitive_debt_auto_is_off_on_pull_request_events(self):
+        _good_session(self.store)
+        for env in ({}, {"COGNITIVE_DEBT_MODE": "auto"}):
+            for event in ("pull_request", "pull_request_target"):
+                with self.subTest(event=event, env=env):
+                    self.log.unlink(missing_ok=True)
+                    prepared = self.run_script("prepare", GITHUB_EVENT_NAME=event, **env)
+                    self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                    self.assertIn(f"Cognitive debt is off on {event}", prepared.stdout)
+                    self.assertEqual(self.calls("cognitive-debt"), [])
+                    self.assertNotIn("cognitive-debt-json-path", self.outputs())
+                    checked = self.run_script("check", GITHUB_EVENT_NAME=event, **env)
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+                    self.assertNotIn("cognitive-debt-result", self.outputs())
+                    self.assertTrue(self.calls("review"))
+                    for row in self.calls("review"):
+                        self.assertNotIn("--cognitive-debt", row)
+        # An explicit mode still runs on a pull request.
+        self.log.unlink(missing_ok=True)
+        self.run_script("prepare", GITHUB_EVENT_NAME="pull_request", COGNITIVE_DEBT_MODE="report")
+        self.assertTrue(self.calls("cognitive-debt"))
+
+    def test_cognitive_debt_auto_reports_on_other_events(self):
+        _good_session(self.store)
+        env = {"GITHUB_EVENT_NAME": "push", "SHIM_COGNITIVE_STATUS": "unknown"}
+        self.assertEqual(self.run_script("prepare", **env).returncode, 0)
+        self.assertTrue(self.calls("cognitive-debt"))
+        checked = self.run_script("check", **env)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(self.outputs()["cognitive-debt-result"], "unavailable")
+        row = self.calls("review")[-1]
+        self.assertEqual(row[row.index("--cognitive-debt-mode") + 1], "report")
 
     def test_shell_values_are_not_executed(self):
         _good_session(self.store)
@@ -2141,7 +2281,8 @@ class TestActionScript(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stderr)
         body = checked.stdout
         self.assertIn(COMMENT_MARKER, body)
-        self.assertIn("No agent-trace session was linked to this branch", body)
+        self.assertEqual(body.count("No session evidence"), 1)
+        self.assertNotIn("No agent-trace session was linked to this branch", body)
         self.assertIn("| Evidence health | inconclusive | low |", body)
         self.assertIn("- Copilot agent logs: inconclusive (medium).", body)
         self.assertIn("Evidence packet: not generated.", body)
@@ -2440,6 +2581,8 @@ RENDER_MARKDOWN_CASES = [
     ("finding detail", PAYLOAD_MARKDOWN, lambda v: _report(detail=v)),
     ("path not named or read", _escapes.PAYLOAD_FREE, _edited_report),
     ("finding source", PAYLOAD_MARKDOWN, lambda v: _report(source=v)),
+    ("linked session ID", _escapes.PAYLOAD_FREE,
+     lambda v: ReviewReport("plain", (LinkedSession(v, "branch"),), (), Threshold())),
 ]
 
 
