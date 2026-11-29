@@ -60,6 +60,44 @@ read-only, but the local check still runs. See the
 [reviewability guide](review.md#github-action) for the workflow and output
 contract.
 
+## Without CI
+
+With no workflow, the review can go in the pull request body. Before the pull
+request is opened, the author runs these commands on the branch, or the agent
+runs them through the plugin skill or the [MCP `review` tool](mcp.md#review):
+
+```bash
+agent-strace list
+agent-strace share SESSION_ID --dry-run
+agent-strace share SESSION_ID --output evidence-packet.html
+agent-strace review --format markdown --commits origin/main..HEAD \
+  --evidence-packet evidence-packet.html
+```
+
+Paste the `review` output into the pull request body as printed, including a
+`fail` result. `review` links sessions by the current git branch; pass
+`--branch NAME` for another branch. `--commits` is optional and adds commit
+trailer evidence. `share --dry-run` prints category counts and writes nothing.
+`share` then writes the metadata-only packet to the `--output` path, or to
+`session-<id>.html` in the current directory. Send that file to the reviewer;
+the review table lists it as a local file, not uploaded. With no linked
+session, every finding is `inconclusive` at `low` confidence and the table
+says no session is linked. Paste that result too.
+
+The author supplies both the change and the evidence, and can edit the pasted
+text. That is the same trust level as committed traces: treat the table as the
+author's claim. The [GitHub Action](review.md#github-action) run in CI is the
+stronger path. CI renders the table from the trace files, so it does not
+depend on pasted text, though it still reads only the traces the author
+provides.
+
+To review a pasted table, read each row as described in
+[Findings](review.md#findings). In the evidence health row, a link of
+`commit time` or `latest` is a [weak link](review.md#how-sessions-are-linked)
+and can name an unrelated session. Validation counts only runs inside the
+session, not CI. If the traces are committed, run `review` on the branch
+yourself and compare.
+
 ## Local evidence review
 
 The [session evidence review](session-review-projection.md) is shipped in the
