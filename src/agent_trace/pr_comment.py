@@ -755,11 +755,12 @@ NO_SESSION_NOTE = (
 )
 
 
-def render_review_comment(review_section: str) -> str:
+def render_review_comment(review_section: str, lead: str | None = None) -> str:
     """Render the PR comment for ``pr-comment --review`` when no session exists.
 
     It carries the same marker as :func:`render_comment`, so a later run with
-    a session updates the same comment.
+    a session updates the same comment. *lead* replaces the no-session
+    paragraph, as when the findings come from a review note.
     """
 
     if not review_section:
@@ -768,7 +769,7 @@ def render_review_comment(review_section: str) -> str:
         COMMENT_MARKER,
         "## agent-trace reviewability",
         "",
-        NO_SESSION_NOTE,
+        lead or NO_SESSION_NOTE,
         "",
         review_section.rstrip("\n"),
         "",
@@ -1128,8 +1129,13 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
     requested = getattr(args, "session_id", None)
     branch = current_branch()
     review = bool(getattr(args, "review", False))
+    from_note = bool(getattr(args, "from_note", False))
     review_exit = 0
+    lead = None
 
+    if from_note and not review:
+        sys.stderr.write("pr-comment: --from-note needs --review\n")
+        return 2
     if review:
         from .external_evidence import ExternalEvidenceError, external_from_args
         from .reviewability import ReviewConfigError, artifacts_from_args, threshold_from_args
@@ -1161,14 +1167,20 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         if review:
             from .reviewability import LinkedSession, build_report, render_markdown
 
-            report = build_report(
-                store,
-                [LinkedSession(session_id, link) for session_id in session_ids],
-                threshold,
-                branch=branch,
-                artifacts=artifacts,
-                external=external,
-            )
+            linked = [LinkedSession(session_id, link) for session_id in session_ids]
+            if from_note:
+                from .review_note import comment_lead, report_with_note
+
+                report = report_with_note(
+                    store, linked, threshold, branch=branch, artifacts=artifacts,
+                    external=external,
+                )
+                lead = comment_lead(report)
+            else:
+                report = build_report(
+                    store, linked, threshold, branch=branch, artifacts=artifacts,
+                    external=external,
+                )
             review_section = render_markdown(
                 report, heading="### Reviewability" if summaries else "### Findings"
             )
@@ -1178,7 +1190,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                 summaries, share_url=share_url, review_section=review_section
             )
         else:
-            body = render_review_comment(review_section)
+            body = render_review_comment(review_section, lead)
 
         if getattr(args, "dry_run", False):
             sys.stdout.write(body)

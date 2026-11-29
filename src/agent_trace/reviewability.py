@@ -77,6 +77,10 @@ LINK_LABELS = {
     "branch": "session git branch matches the PR branch",
     "commit_time": "closest session start to the head commit time (no branch match)",
     "latest": "latest session (no branch or commit to match)",
+    "note": "review note on the head commit",
+    "note_rewritten": "review note copied to the head from another commit",
+    "note_commit": "review note on an older commit of the branch",
+    "note_patch_id": "review note on a commit with the same patch ID",
     "none": "no session linked",
 }
 DEFAULT_CONFIG_PATHS = (".agent-strace.yaml", ".agent-strace.yml", ".agent-strace.json")
@@ -389,6 +393,8 @@ class ReviewReport:
     threshold: Threshold
     artifacts: Artifacts | None = None
     external: ExternalEvidence | None = None
+    # A review_note.NoteEvidence when --from-note was given.
+    note: Any = None
 
     @property
     def failing(self) -> tuple[Finding, ...]:
@@ -426,6 +432,8 @@ class ReviewReport:
             payload["external"] = self.external.to_dict()
         if self.artifacts is not None:
             payload["artifacts"] = self.artifacts.to_dict()
+        if self.note is not None:
+            payload["note"] = self.note.to_dict()
         return payload
 
 
@@ -1412,10 +1420,16 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
     w(f"Branch:    {inert(report.branch or 'unknown')}\n")
     if report.sessions:
         for linked in report.sessions:
-            w(f"Session:   {linked.session_id} ({LINK_LABELS[linked.link]})\n")
+            w(f"Session:   {inert(linked.session_id)} ({LINK_LABELS[linked.link]})\n")
     else:
         w(f"Session:   none ({LINK_LABELS['none']})\n")
     w(f"Threshold: {report.threshold.describe().replace('`', '')} ({report.threshold.source})\n\n")
+    if report.note is not None:
+        lines = report.note.text_lines()
+        w(f"{lines[0]}\n")
+        for line in lines[1:]:
+            w(f"  {line}\n")
+        w("\n")
     for finding in report.findings:
         mark = "  FAIL" if report.threshold.fails(finding) else ""
         w(f"{finding.label:<16} {finding.status:<13} {finding.confidence:<7}{mark}\n")
@@ -1431,7 +1445,7 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             named = ", ".join(inert(path) for path in shown)
             w(f"  {_NOT_CAPTURED} (not graded): {named}{more}\n")
-        w(f"  Source: {finding.source}\n")
+        w(f"  Source: {inert(finding.source)}\n")
     if report.external is not None:
         w(f"\nExternal evidence ({report.external.inputs()}):\n")
         for line in signal_lines(report.external):
@@ -1490,6 +1504,8 @@ def _markdown_line(text: str) -> str:
 def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability") -> str:
     """Render a compact Markdown section for a PR comment or step summary."""
     lines = [heading, ""]
+    if report.note is not None and report.note.state != "skipped":
+        lines.extend([" ".join(report.note.markdown_lines()), ""])
     lines.extend([
         "| Finding | Status | Confidence | Evidence | Source |",
         "|---|---|---|---|---|",
@@ -1624,13 +1640,36 @@ def cmd_review(args: argparse.Namespace) -> int:
         sys.stderr.write(f"review: {exc}\n")
         return 2
 
+    publish = bool(getattr(args, "publish_note", False))
+    from_note = bool(getattr(args, "from_note", False))
+    if publish and from_note:
+        sys.stderr.write("review: --publish-note and --from-note cannot be combined\n")
+        return 2
+
     store = TraceStore(args.trace_dir)
     branch = getattr(args, "branch", "") or current_branch()
     try:
         linked = link_sessions(store, getattr(args, "session_id", None) or (), branch=branch)
-        report = build_report(
-            store, linked, threshold, branch=branch, artifacts=artifacts, external=external
-        )
+        if from_note:
+            from .review_note import report_with_note
+
+            report = report_with_note(
+                store, linked, threshold, branch=branch, artifacts=artifacts, external=external
+            )
+        else:
+            report = build_report(
+                store, linked, threshold, branch=branch, artifacts=artifacts, external=external
+            )
+        if publish:
+            from .review_note import PUSH_HINT, publish_note
+
+            head, size = publish_note(
+                store, report, commits_range=external.commits if external else ""
+            )
+            sys.stderr.write(
+                f"review: published the review note for {head[:12]} ({size} bytes). "
+                f"Push it with: {PUSH_HINT}\n"
+            )
     except (NonObjectEventDataError, UnusableTimestampError):
         raise
     except (PRCommentError, OSError, ValueError) as exc:
