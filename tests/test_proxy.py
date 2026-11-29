@@ -193,13 +193,17 @@ def _deep_call(request_id):
     """A tools/call whose arguments are nested too deep to store."""
     return (
         '{"jsonrpc": "2.0", "id": ' + str(request_id) + ', "method": "tools/call", '
-        '"params": {"name": "deep", "arguments": {"rows": ' + _deep_text(DEEP) + "}}}"
+        '"params": {"name": "deep", "arguments": {"rows": '
+        + _deep_text(TOO_DEEP_TO_STORE) + "}}}"
     )
 
 
 # json.loads cannot read a list nested this deep on Python 3.10 and 3.11,
 # and no Python can store an event that holds one.
 DEEP = 2000
+# Every Python reads a list nested this deep, but the store refuses an event
+# that nests more than 128 levels.
+TOO_DEEP_TO_STORE = 200
 
 UNTRACED_LOG = "agent-strace: could not trace a message ({}). It was still forwarded.\n"
 
@@ -580,7 +584,7 @@ class StdioProxyRelayTest(unittest.TestCase):
         deep = _deep_call(7)
         lines, stderr = self._relay(deep.encode() + b"\n" + _line(_call(8)), "agent_to_server")
         self.assertEqual(lines, [deep.encode(), json.dumps(_call(8)).encode()])
-        self.assertEqual(stderr, UNTRACED_LOG.format("RecursionError"))
+        self.assertEqual(stderr, UNTRACED_LOG.format("ValueError"))
         self.assertEqual(self._request_ids(EventType.TOOL_CALL), [8])
         # Its result will not link to a call the trace does not have.
         self.assertEqual(list(self.proxy._calls.pending()), [8])

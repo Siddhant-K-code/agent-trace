@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import agent_trace
 from agent_trace.fileutil import lock_descriptor, unlock_descriptor
-from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.models import MAX_EVENT_DEPTH, EventType, SessionMeta, TraceEvent
 from agent_trace.store import (
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
@@ -1508,6 +1508,14 @@ def event_line(**fields) -> str:
     return json.dumps(record)
 
 
+def deep_event_line(levels: int) -> str:
+    """Return an event line that nests ``levels`` objects, the event included."""
+    return (
+        '{"event_type":"tool_call","timestamp":1.0,"event_id":"deep","data":'
+        + nested(levels - 1) + "}"
+    )
+
+
 def write_session_lines(
     store: TraceStore, lines: list[str | bytes], *, tenant_id: str = "", started_at: float = 1.0
 ) -> str:
@@ -1592,6 +1600,8 @@ class TestRefusedSessions(unittest.TestCase):
             ("{not json", "is not valid JSON"),
             ("   ", "is not valid JSON"),
             ("[" * TOO_DEEP_FOR_JSON + "]" * TOO_DEEP_FOR_JSON, "is nested too deeply"),
+            (deep_event_line(MAX_EVENT_DEPTH + 1), "is nested too deeply"),
+            (deep_event_line(TOO_DEEP_TO_COPY), "is nested too deeply"),
             ("[1, 2]", "is an array, not an object"),
             ('"made_up"', "is a string, not an object"),
             ("5", "is a number, not an object"),
@@ -1707,6 +1717,62 @@ class TestRefusedSessions(unittest.TestCase):
                     )
                     self.assertEqual(tree_snapshot(self.store.base_dir), before)
 
+    def test_an_event_at_the_depth_limit_loads_and_round_trips(self):
+        line = deep_event_line(MAX_EVENT_DEPTH)
+        session_id = write_session_lines(self.store, [event_line(), line])
+        events = self.store.load_events(session_id)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(json.loads(events[1].to_json())["data"], json.loads(line)["data"])
+        self.assertEqual(TraceEvent.from_json(events[1].to_json()).data, events[1].data)
+
+    def test_from_json_refuses_an_event_nested_too_deeply(self):
+        for line in (
+            deep_event_line(MAX_EVENT_DEPTH + 1),
+            deep_event_line(TOO_DEEP_TO_COPY),
+            "[" * TOO_DEEP_FOR_JSON + "]" * TOO_DEEP_FOR_JSON,
+        ):
+            with self.subTest(length=len(line)):
+                with self.assertRaisesRegex(
+                    ValueError, f"^event nests more than {MAX_EVENT_DEPTH} levels$"
+                ):
+                    TraceEvent.from_json(line)
+
+    def test_writers_refuse_an_event_nested_too_deeply_and_write_nothing(self):
+        def event(levels):
+            # Built in Python: json.loads cannot read 3,000 levels on 3.10 and 3.11.
+            data = "x"
+            for _ in range(levels - 1):
+                data = {"a": data}
+            return TraceEvent(EventType.TOOL_CALL, timestamp=1.0, data=data, tenant_id="")
+
+        writers = {
+            "append_event": lambda session_id, e: self.store.append_event(session_id, e),
+            "append_events": lambda session_id, e: self.store.append_events(session_id, [e]),
+            "to_json": lambda session_id, e: e.to_json(),
+        }
+        for levels in (MAX_EVENT_DEPTH + 1, TOO_DEEP_TO_COPY):
+            for name, write in writers.items():
+                with self.subTest(levels=levels, writer=name):
+                    session_id = write_session_lines(self.store, [event_line()])
+                    before = tree_snapshot(self.store.base_dir)
+                    with self.assertRaisesRegex(
+                        ValueError, f"^event nests more than {MAX_EVENT_DEPTH} levels$"
+                    ):
+                        write(session_id, event(levels))
+                    self.assertEqual(tree_snapshot(self.store.base_dir), before)
+        session_id = write_session_lines(self.store, [event_line()])
+        self.store.append_event(session_id, event(MAX_EVENT_DEPTH))
+        self.assertEqual(len(self.store.load_events(session_id)), 2)
+
+    def test_tag_session_refuses_an_event_nested_too_deeply_before_it_writes(self):
+        session_id = write_session_lines(
+            self.store, [event_line(), deep_event_line(MAX_EVENT_DEPTH + 1)]
+        )
+        before = tree_snapshot(self.store.base_dir)
+        with self.assertRaisesRegex(ValueError, "event nests more than"):
+            self.store.tag_session(session_id, "team-a")
+        self.assertEqual(tree_snapshot(self.store.base_dir), before)
+
 
 class TestRefusedSessionCommands(unittest.TestCase):
     """Read commands print one Error line for a refused session and write nothing."""
@@ -1748,6 +1814,10 @@ class TestRefusedSessionCommands(unittest.TestCase):
              [["replay"]])
         case("unknown-event-type", [event_line(event_type="made_up")],
              "line 1 of events.ndjson has an unknown event_type", [["replay"]])
+        # json.loads parses this line, but to_json once ran out of stack on it.
+        case("too-deep", [good, deep_event_line(TOO_DEEP_TO_COPY)],
+             "line 2 of events.ndjson is nested too deeply",
+             single + [["share"], ["export", "--format", "otlp"]])
 
         env = without_telemetry({
             key: value

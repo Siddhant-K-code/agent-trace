@@ -41,7 +41,14 @@ from .fileutil import lock_descriptor as _lock_descriptor
 from .fileutil import split_lf_lines as _split_lf_lines
 from .fileutil import unlock_descriptor as _unlock_descriptor
 from .fileutil import write_atomic as _write_atomic
-from .models import EventType, SessionMeta, TraceEvent, usable_time
+from .models import (
+    MAX_EVENT_DEPTH,
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    event_nests_too_deep,
+    usable_time,
+)
 from .redact import redact_data_with_status, redaction_enabled
 
 DEFAULT_TRACE_DIR = ".agent-traces"
@@ -385,6 +392,9 @@ def _read_event_record(line: str) -> tuple[dict, str]:
         # json.loads raises a plain ValueError for an integer with more
         # digits than int() accepts.
         return {}, "has a number with too many digits"
+    # Parsed, but deeper than to_json and the exporters can recurse.
+    if event_nests_too_deep(record):
+        return {}, "is nested too deeply"
     if not isinstance(record, dict):
         return {}, f"is {_json_type_phrase(record)}, not an object"
     if "event_type" not in record:
@@ -413,6 +423,16 @@ def _refuse_non_finite_timestamp(event: TraceEvent) -> None:
     """
     if isinstance(event.timestamp, float) and not math.isfinite(event.timestamp):
         raise ValueError("event timestamp must be a finite number")
+
+
+def _refuse_unwritable_event(event: TraceEvent) -> None:
+    """Raise ValueError for an event the store would write but not read back.
+
+    The depth is checked before redaction, which recurses too.
+    """
+    _refuse_non_finite_timestamp(event)
+    if event.nests_too_deep():
+        raise ValueError(f"event nests more than {MAX_EVENT_DEPTH} levels")
 
 
 def _lock_file(file_obj) -> None:
@@ -1242,7 +1262,7 @@ class TraceStore:
             return d
 
     def append_event(self, session_id: str, event: TraceEvent) -> None:
-        _refuse_non_finite_timestamp(event)
+        _refuse_unwritable_event(event)
         try:
             session_id = validate_session_id(session_id)
         except ValueError:
@@ -1315,7 +1335,7 @@ class TraceStore:
         # Check the whole batch first. The tenant branch below writes the
         # events one at a time.
         for event in events:
-            _refuse_non_finite_timestamp(event)
+            _refuse_unwritable_event(event)
         for event in events:
             event.tenant_id = validate_optional_tenant_id(event.tenant_id)
         if any(event.tenant_id for event in events):

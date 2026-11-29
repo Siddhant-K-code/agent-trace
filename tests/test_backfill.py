@@ -690,7 +690,7 @@ class TestCli(_Base):
 
         sessions = self._apply()
 
-        self.assert_unparseable(sessions, "b1", "line 2: RecursionError")
+        self.assert_unparseable(sessions, "b1", "line 2: ValueError")
         for session_id in ("a1", "c1"):
             self.assertEqual(sessions[session_id]["status"], "written")
             self.assertTrue((self.root / session_id / "meta.json").exists())

@@ -2055,6 +2055,9 @@ FALSY_ERRORS = [0, False, "", [], {}]
 # json.loads cannot read a list nested this deep on Python 3.10 and 3.11,
 # and no Python can store an event that holds one.
 DEEP = 2000
+# Every Python reads a list nested this deep, but the store refuses an event
+# that nests more than 128 levels.
+TOO_DEEP_TO_STORE = 200
 
 UNTRACED_LOG = "agent-strace: could not trace a message ({}). It was still forwarded.\n"
 
@@ -2765,10 +2768,15 @@ class TestHTTPProxyStreamableHTTP(unittest.TestCase):
         self.assertEqual(server.pending_calls, {})
 
     def test_a_post_body_the_tracer_cannot_read_is_forwarded(self):
-        # Arguments this deep cannot be stored, and on Python 3.10 and 3.11
-        # json.loads cannot read them.
+        # Every Python reads the first body, but the store refuses an event
+        # that nests more than 128 levels. Python 3.10 and 3.11 cannot read
+        # the second, and later versions refuse it as the first.
         bodies = [(
-            "RecursionError",
+            "ValueError",
+            '{"jsonrpc": "2.0", "id": 40, "method": "tools/call", "params": {"name": "deep", '
+            '"arguments": {"rows": ' + _deep_text(TOO_DEEP_TO_STORE) + "}}}",
+        ), (
+            "RecursionError" if sys.version_info < (3, 12) else "ValueError",
             '{"jsonrpc": "2.0", "id": 41, "method": "tools/call", "params": {"name": "deep", '
             '"arguments": {"rows": ' + _deep_text(DEEP) + "}}}",
         )]
