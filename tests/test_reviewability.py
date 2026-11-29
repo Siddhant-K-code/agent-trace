@@ -90,7 +90,8 @@ MULTI_LINE_SCRIPT = (
 
 class _Builder:
     def __init__(self, store: TraceStore, session_id: str, *, branch: str = BRANCH,
-                 agent: str = "claude-code", start: float = 1000.0):
+                 agent: str = "claude-code", start: float = 1000.0,
+                 attribution: dict | None = None):
         self.store = store
         self.session_id = session_id
         self.ts = start
@@ -99,7 +100,7 @@ class _Builder:
             started_at=start,
             ended_at=start + 500,
             agent_name="claude-code",
-            attribution={"git_branch": branch},
+            attribution={"git_branch": branch, **(attribution or {})},
         ))
         self.events: list[TraceEvent] = []
         self.add(EventType.SESSION_START, mode=f"{agent}-hooks", cwd=CWD,
@@ -1373,6 +1374,7 @@ class TestFileOverlapLinking(_StoreCase):
         (self.repo / "src").mkdir(parents=True)
         os.chdir(self.repo)
         self.git("init", "-q", "-b", "main")
+        self.git("remote", "add", "origin", "https://github.com/owner/repo")
         (self.repo / "src" / "old.py").write_text("old\n")
         self.git("add", "src")
         self.git("commit", "-q", "-m", "base")
@@ -1391,10 +1393,15 @@ class TestFileOverlapLinking(_StoreCase):
             capture_output=True, text=True, check=True,
         ).stdout.strip()
 
-    def session(self, session_id: str, path: str, *, start: float, branch: str = "") -> str:
-        b = _Builder(self.store, session_id, branch=branch, start=start)
+    def session(self, session_id: str, path: str, *, start: float, branch: str = "",
+                repo: str = "", **edit) -> str:
+        b = _Builder(self.store, session_id, branch=branch, start=start,
+                     attribution={"git_repo": repo} if repo else None)
         b.prompt()
-        b.tool("Edit", file_path=f"{CWD}/{path}")
+        if edit:
+            b.tool("apply_patch", **edit)
+        elif path:
+            b.tool("Edit", file_path=path if path.startswith("/") else f"{CWD}/{path}")
         b.tool("Bash", result="{'stdout': 'ok', 'exit_code': 0}", command="python -m pytest -q")
         return b.save()
 
@@ -1424,7 +1431,8 @@ class TestFileOverlapLinking(_StoreCase):
 
     def test_file_overlap_beats_a_closer_session(self):
         self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)
-        self.session("far000000001", "src/auth.py", start=HEAD_TIME - 5000)
+        self.session("far000000001", "src/auth.py", start=HEAD_TIME - 5000,
+                     repo="git@github.com:Owner/repo.git")
         changed = pr_changed_files(self.range)
         linked = self.link(changed=changed)
         self.assertEqual(linked, [LinkedSession("far000000001", "file_overlap")])
@@ -1463,7 +1471,8 @@ class TestFileOverlapLinking(_StoreCase):
 
     def test_review_command(self):
         self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)
-        self.session("far000000001", "src/auth.py", start=HEAD_TIME - 5000)
+        self.session("far000000001", "src/auth.py", start=HEAD_TIME - 5000,
+                     repo="https://github.com/owner/repo")
 
         def run(*argv):
             args = build_parser().parse_args(["--trace-dir", self.tmp.name, "review", *argv])
@@ -1483,6 +1492,101 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual(payload["evidence"], "weak")
         self.assertEqual(payload["sessions"],
                          [{"session_id": "near00000001", "link": "commit_time"}])
+
+    def test_overlap_without_a_known_repository_is_weak(self):
+        self.session("unkn00000001", "src/auth.py", start=HEAD_TIME - 10)
+        changed = pr_changed_files(self.range)
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("unkn00000001", "file_overlap_unverified")])
+        report = build_report(self.store, linked, Threshold(), branch=BRANCH,
+                              changed_files=changed)
+        self.assertEqual(report.to_dict()["evidence"], "weak")
+        self.assertEqual({f.confidence for f in report.findings}, {"low"})
+        # A fork has the same repository name, so it is not known to be another one.
+        self.session("fork00000001", "src/auth.py", start=HEAD_TIME - 5,
+                     repo="https://github.com/someone/repo")
+        self.assertEqual(self.link(changed=changed),
+                         [LinkedSession("fork00000001", "file_overlap_unverified")])
+        # A session recorded in this repository wins with fewer files.
+        self.session("mine00000001", "src/api.py", start=HEAD_TIME - 9000,
+                     repo="https://github.com/owner/repo")
+        self.session("more00000001", "", start=HEAD_TIME - 20,
+                     changes={"src/auth.py": {"add": {}}, "src/api.py": {"add": {}}})
+        self.assertEqual(self.link(changed=changed),
+                         [LinkedSession("mine00000001", "file_overlap")])
+
+    def test_another_repository_never_links(self):
+        # Same file names, but recorded in another repository or outside this checkout.
+        self.session("else00000001", "src/auth.py", start=HEAD_TIME - 10,
+                     repo="https://github.com/other/elsewhere")
+        self.session("abs000000001", "/elsewhere/other-repo/src/auth.py", start=HEAD_TIME - 20)
+        changed = pr_changed_files(self.range)
+        self.assertEqual(self.link(), [LinkedSession("else00000001", "commit_time")])
+        self.assertEqual(self.link(changed=changed), [])
+
+    def test_absolute_path_inside_the_checkout_counts(self):
+        self.session("abs000000001", str(self.repo / "src" / "auth.py"), start=HEAD_TIME - 10)
+        changed = pr_changed_files(self.range)
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("abs000000001", "file_overlap_unverified")])
+        report = build_report(self.store, linked, Threshold(), branch=BRANCH,
+                              changed_files=changed)
+        self.assertEqual(self.finding(report, "scope").facts["pr_files_not_written"],
+                         ["src/api.py"])
+
+    def test_codex_apply_patch_changes_are_writes(self):
+        changed = pr_changed_files(self.range)
+        shapes = {
+            "rollout": {"changes": {"src/auth.py": {"update": {"unified_diff": "@@"}}}},
+            "app-server": {"changes": [{"path": "src/api.py", "kind": {"type": "add"}}]},
+        }
+        for start, (name, edit) in enumerate(shapes.items()):
+            with self.subTest(shape=name):
+                session_id = f"codex{start:07d}"
+                self.session(session_id, "", start=HEAD_TIME - 10 + start,
+                             repo="https://github.com/owner/repo", **edit)
+                self.assertEqual(self.link(changed=changed),
+                                 [LinkedSession(session_id, "file_overlap")])
+
+    def test_time_link_stays_when_capture_shows_no_writes(self):
+        self.session("bash00000001", "", start=HEAD_TIME - 10)
+        changed = pr_changed_files(self.range)
+        self.assertEqual(self.link(changed=changed),
+                         [LinkedSession("bash00000001", "commit_time")])
+        report = build_report(self.store, self.link(changed=changed), Threshold(),
+                              branch=BRANCH, changed_files=changed)
+        self.assertEqual(report.to_dict()["evidence"], "weak")
+        # Not when it was recorded in another repository.
+        self.session("bash00000002", "", start=HEAD_TIME - 5,
+                     repo="https://github.com/other/elsewhere")
+        self.assertEqual(self.link(changed=changed), [])
+
+    def test_lists_and_scans_are_bounded(self):
+        for index in range(60):
+            (self.repo / "src" / f"m{index:02d}.py").write_text("x\n")
+        self.git("add", "src")
+        self.git("commit", "-q", "-m", "many")
+        changed = pr_changed_files(self.range)
+        self.assertEqual(len(changed), 62)
+        self.session("mine00000001", "src/auth.py", start=HEAD_TIME - 10,
+                     repo="https://github.com/owner/repo")
+        linked = self.link(changed=changed)
+        report = build_report(self.store, linked, Threshold(), branch=BRANCH,
+                              changed_files=changed)
+        facts = self.finding(report, "scope").facts
+        self.assertEqual(len(facts["pr_files_not_written"]), 50)
+        self.assertEqual(facts["pr_files_not_written_count"], 61)
+        out = io.StringIO()
+        format_text(report, out)
+        self.assertIn("(61 of 62)", out.getvalue())
+        self.assertIn("(+56 more)", out.getvalue())
+        self.assertIn("+56 more", render_markdown(report))
+        with patch("agent_trace.reviewability._MAX_PR_FILES", 61):
+            self.assertIsNone(pr_changed_files(self.range))
+        # Only the newest sessions are read.
+        self.session("newer0000001", "src/other.py", start=HEAD_TIME + 10)
+        with patch("agent_trace.reviewability._MAX_LINK_SCAN", 1):
+            self.assertEqual(self.link(changed=changed), [])
 
     def test_no_session_headline_names_the_agent(self):
         self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)
