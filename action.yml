@@ -124,7 +124,7 @@ runs:
         echo "upload=$upload" >> "$GITHUB_OUTPUT"
 
     - name: Set up Python
-      uses: actions/setup-python@v7
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -170,7 +170,7 @@ runs:
 
     - name: Upload trace artifacts
       if: ${{ always() && steps.trace-upload.outputs.upload == 'true' }}
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: agent-traces
         path: ${{ inputs.trace-dir }}
@@ -206,7 +206,7 @@ runs:
       id: upload-evidence
       if: ${{ always() && inputs.review == 'true' && steps.evidence.outputs.artifacts-dir != '' }}
       continue-on-error: true
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: agent-trace-pr-evidence
         path: |
@@ -236,7 +236,7 @@ runs:
     - name: Upload review report
       if: ${{ always() && inputs.review == 'true' && (steps.review.outputs.review-json-path != '' || steps.review.outputs.review-markdown-path != '') }}
       continue-on-error: true
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: agent-trace-pr-review
         path: |
