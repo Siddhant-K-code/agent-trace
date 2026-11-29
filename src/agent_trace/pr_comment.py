@@ -755,12 +755,20 @@ NO_SESSION_NOTE = (
 )
 
 
+ENTIRE_LEAD = (
+    "No agent-trace session was linked to this branch, so the findings below "
+    "read the Entire checkpoints named in this pull request's commits. "
+    "Checkpoints are reported by the author, not derived in CI."
+)
+
+
 def render_review_comment(review_section: str, lead: str | None = None) -> str:
     """Render the PR comment for ``pr-comment --review`` when no session exists.
 
     It carries the same marker as :func:`render_comment`, so a later run with
     a session updates the same comment. *lead* replaces the no-session
-    paragraph, as when the findings come from a review note.
+    paragraph, as when the findings come from a review note or Entire
+    checkpoints.
     """
 
     if not review_section:
@@ -1130,21 +1138,32 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
     branch = current_branch()
     review = bool(getattr(args, "review", False))
     from_note = bool(getattr(args, "from_note", False))
+    use_entire = bool(getattr(args, "entire", False))
+    rev_range = getattr(args, "commits", "") or ""
     review_exit = 0
     lead = None
 
-    if from_note and not review:
-        sys.stderr.write("pr-comment: --from-note needs --review\n")
-        return 2
+    for flag, given in (("--from-note", from_note), ("--entire", use_entire)):
+        if given and not review:
+            sys.stderr.write(f"pr-comment: {flag} needs --review\n")
+            return 2
     if review:
         from .external_evidence import ExternalEvidenceError, external_from_args
         from .reviewability import (
             ReviewConfigError,
             artifacts_from_args,
             disclosure_from_args,
+            evidence_args_error,
             threshold_from_args,
         )
 
+        error = evidence_args_error(
+            use_entire=use_entire, rev_range=rev_range, from_note=from_note,
+            note_flags="--from-note",
+        )
+        if error:
+            sys.stderr.write(f"pr-comment: {error}\n")
+            return 2
         try:
             threshold = threshold_from_args(args)
             disclosure = disclosure_from_args(args)
@@ -1171,22 +1190,22 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         )
         review_section = ""
         if review:
-            from .reviewability import LinkedSession, build_report, render_markdown
+            from .review_note import comment_lead
+            from .reviewability import LinkedSession, render_markdown, report_by_evidence_order
 
             linked = [LinkedSession(session_id, link) for session_id in session_ids]
-            if from_note:
-                from .review_note import comment_lead, report_with_note
-
-                report = report_with_note(
-                    store, linked, threshold, branch=branch, artifacts=artifacts,
-                    external=external, disclosure=disclosure,
-                )
+            report, source = report_by_evidence_order(
+                store, linked, threshold, branch=branch, artifacts=artifacts,
+                external=external, disclosure=disclosure, use_entire=use_entire,
+                from_note=from_note, rev_range=rev_range, prog="pr-comment",
+            )
+            if source == "entire":
+                # The findings did not read the sessions picked here, so the
+                # comment does not summarize them.
+                summaries = []
+                lead = ENTIRE_LEAD
+            elif source == "note":
                 lead = comment_lead(report)
-            else:
-                report = build_report(
-                    store, linked, threshold, branch=branch, artifacts=artifacts,
-                    external=external, disclosure=disclosure,
-                )
             review_section = render_markdown(
                 report, heading="### Reviewability" if summaries else "### Findings"
             )

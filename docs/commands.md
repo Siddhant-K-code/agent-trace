@@ -3232,7 +3232,7 @@ agent-strace pr-comment [SESSION_ID] [--dry-run] [--platform github|gitlab]
                            [--artifact-url URL]
                            [--commits RANGE] [--otel-logs FILE]
                            [--agent-trace-records FILE]
-                           [--from-note]
+                           [--from-note | --entire]
                            [--disclosure off|report|check] [--pr-body FILE]
 ```
 Post a structured session summary to the current branch's open pull request or
@@ -3282,6 +3282,7 @@ on macOS); paths outside it keep only their last three components.
 | `--otel-logs FILE` | With `--review`: add external evidence from a Claude Code OpenTelemetry export. Ignored without `--review`. |
 | `--agent-trace-records FILE` | With `--review`: add external evidence from [Agent Trace](git-ai-and-agent-trace.md) records. Ignored without `--review`. |
 | `--from-note` | With `--review` and no session linked: read the findings from the [review note](review.md#review-notes) on the head commit. The comment says they were reported by the author's machine. Exits 2 without `--review`. |
+| `--entire` | With `--review`, when no session is linked by name or branch: read the findings from the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, as [`review --entire`](#entire-checkpoints-in-review) does. The comment says the findings read the Entire checkpoints named in the pull request's commits, which the author reports, and quotes no transcript text. When no checkpoint can be read, the comment is the one without `--entire`. Needs `--review` and `--commits`; cannot be combined with `--from-note`. Exits 2 otherwise. |
 | `--disclosure off\|report\|check` | With `--review`: the [disclosure check](review.md#disclosure). See [`review`](#review). |
 | `--pr-body FILE` | With `--review` and the disclosure check: the PR description to match. See [`review`](#review). |
 
@@ -3387,7 +3388,10 @@ and how a session is graded.
 A session named on the command line or matched by branch takes precedence:
 the checkpoints are not read, and stderr says so. When no Entire session is
 read, stderr names any checkpoint not in the clone with the fetch command, and
-the review falls back to agent-trace sessions. A checkpoint that cannot be
+the review falls back to agent-trace sessions. `pr-comment --review --entire`
+builds its findings the same way. In the GitHub Action,
+`review-fetch-agent-refs` fetches the checkpoints a pull request names; see
+[evidence order](review.md#evidence-order). A checkpoint that cannot be
 read, such as one whose `metadata.json` is not a JSON object or holds a file
 over 64 MiB, is skipped and named on stderr with the reason; the other
 checkpoints are still read. An invalid `--commits` range exits `2`.
@@ -4256,14 +4260,15 @@ steps:
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
-| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but a review note was used, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
+| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
 | `github-token` | none | Token for PR comments; pass `${{ secrets.GITHUB_TOKEN }}` |
 | `run-eval` | `true` | Run `agent-strace eval`. Set `false` for a review-only job. |
 | `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when `run-eval` is `true`, so a review-only job uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
 | `review` | `false` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. |
 | `review-fail-on` | none | Statuses that fail the check. Empty uses the config file, then `missing`. |
 | `review-min-confidence` | none | Lowest confidence that can fail. Empty uses the config file, then `medium`. |
-| `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes). |
+| `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes), and the Entire checkpoints its trailers name, unless `review-fetch-agent-refs` is `false`. |
+| `review-fetch-agent-refs` | `auto` | With `review` and `review-commits`: read-only fetch of agent evidence refs from the PR head repository, `refs/notes/ai` and the Entire checkpoints that `Entire-Checkpoint` trailers in the range name, so the check reads the checkpoints when no agent-trace session is linked. See [evidence order](review.md#evidence-order). `auto` and `true` fetch; `true` without `review-commits` adds a notice. `false` fetches neither. Never fails the job; any other value fails the step. |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export, passed as `--otel-logs` to the check |
 | `review-agent-trace-records` | none | Agent Trace records file, passed as `--agent-trace-records` to the check and to cognitive debt |
 | `review-note` | `true` | With `review` and no session in `trace-dir`: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |

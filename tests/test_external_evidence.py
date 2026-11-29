@@ -948,6 +948,11 @@ class TestActionPassthrough(unittest.TestCase):
         self.assertIn('debt_commits="${REVIEW_COMMITS:-}"', script)
         self.assertIn('debt_records="${REVIEW_AGENT_TRACE_RECORDS:-}"', script)
         self.assertIn('args+=(--disclosure "$REVIEW_DISCLOSURE")', script)
+        # Both steps fetch agent evidence refs for review-commits.
+        self.assertIn("  review-fetch-agent-refs:\n", action)
+        self.assertEqual(
+            action.count("REVIEW_FETCH_AGENT_REFS: ${{ inputs.review-fetch-agent-refs }}"), 2)
+        self.assertIn('fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"', script)
 
 
 if __name__ == "__main__":

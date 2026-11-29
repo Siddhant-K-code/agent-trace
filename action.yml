@@ -31,7 +31,7 @@ inputs:
     description: agent-strace version to install from PyPI, such as 0.108.1. Empty installs the version of the Action ref, vX.Y.Z from PyPI, any other ref from the Action checkout.
     default: ""
   post-pr-comment:
-    description: Post or update an agent session summary on the pull request. With review, a pull request with no session gets a comment only when a review note was used, review-commits or review-otel-logs evidence shows agent involvement, or the review-disclosure check fails.
+    description: Post or update an agent session summary on the pull request. With review, a pull request with no session gets a comment only when a review note or Entire checkpoints were read, review-commits or review-otel-logs evidence shows agent involvement, or the review-disclosure check fails.
     default: "false"
   github-token:
     description: GitHub token used only when post-pr-comment is true
@@ -52,8 +52,11 @@ inputs:
     description: Lowest confidence that can fail the check (low, medium, high). Empty uses config, then medium.
     default: ""
   review-commits:
-    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud agent authors and git-ai notes from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Fetches refs/notes/ai from the pull request head repository. Reported, not graded, except by review-disclosure; cognitive debt also counts the agent lines the git-ai notes name.
+    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud agent authors and git-ai notes from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Fetches refs/notes/ai and the Entire checkpoints the trailers name from the pull request head repository, unless review-fetch-agent-refs is false. Reported, not graded, except by review-disclosure; cognitive debt also counts the agent lines the git-ai notes name.
     default: ""
+  review-fetch-agent-refs:
+    description: Read-only fetch of agent evidence refs (Entire checkpoints and git-ai notes) for the review-commits range from the pull request head repository, so review reads the Entire checkpoints when no agent-trace session is linked. Never fails the job. auto or true fetch them when review-commits is set; false fetches nothing.
+    default: "auto"
   review-otel-logs:
     description: Path to a Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read safety_event from. Reported, not graded.
     default: ""
@@ -210,6 +213,7 @@ runs:
         AGENT_TRACE_DIR: ${{ inputs.trace-dir }}
         COGNITIVE_DEBT_MODE: ${{ inputs.cognitive-debt }}
         REVIEW_COMMITS: ${{ inputs.review-commits }}
+        REVIEW_FETCH_AGENT_REFS: ${{ inputs.review-fetch-agent-refs }}
         REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}
         PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         PR_BASE_REPOSITORY: ${{ github.repository }}
@@ -238,6 +242,7 @@ runs:
         REVIEW_FAIL_ON: ${{ inputs.review-fail-on }}
         REVIEW_MIN_CONFIDENCE: ${{ inputs.review-min-confidence }}
         REVIEW_COMMITS: ${{ inputs.review-commits }}
+        REVIEW_FETCH_AGENT_REFS: ${{ inputs.review-fetch-agent-refs }}
         REVIEW_OTEL_LOGS: ${{ inputs.review-otel-logs }}
         REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}
         REVIEW_NOTE: ${{ inputs.review-note }}

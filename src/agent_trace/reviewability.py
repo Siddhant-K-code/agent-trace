@@ -1760,13 +1760,14 @@ def _entire_report(
     artifacts: Artifacts | None,
     external: ExternalEvidence | None,
     disclosure: DisclosureConfig | None = None,
+    prog: str = "review",
 ) -> ReviewReport | None:
     """Review the Entire checkpoints the range links to. None if none was read."""
     with entire_store(rev_range) as (store, read):
         for note in read.notes():
-            sys.stderr.write(f"review: {note}\n")
+            sys.stderr.write(f"{prog}: {note}\n")
         if not read.sessions:
-            sys.stderr.write("review: no Entire session was read; reviewing agent-trace sessions\n")
+            sys.stderr.write(f"{prog}: no Entire session was read; reviewing agent-trace sessions\n")
             return None
         linked = [
             LinkedSession(session.meta.session_id, "entire_checkpoint") for session in read.sessions
@@ -1775,6 +1776,67 @@ def _entire_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure,
         )
+
+
+def evidence_args_error(
+    *, use_entire: bool, rev_range: str, publish: bool = False, from_note: bool = False,
+    note_flags: str = "--publish-note or --from-note",
+) -> str | None:
+    """Return why the evidence flags of ``review`` or ``pr-comment --review`` conflict."""
+    if publish and from_note:
+        return "--publish-note and --from-note cannot be combined"
+    if use_entire and (publish or from_note):
+        return f"--entire cannot be combined with {note_flags}"
+    if use_entire and not rev_range:
+        return "--entire needs --commits RANGE"
+    return None
+
+
+def report_by_evidence_order(
+    store: TraceStore,
+    linked: Sequence[LinkedSession],
+    threshold: Threshold,
+    *,
+    branch: str,
+    artifacts: Artifacts | None,
+    external: ExternalEvidence | None,
+    disclosure: DisclosureConfig | None = None,
+    use_entire: bool = False,
+    from_note: bool = False,
+    rev_range: str = "",
+    prog: str = "review",
+) -> tuple[ReviewReport, str]:
+    """Build the report from the first evidence that can be read.
+
+    The order is: agent-trace sessions linked by name or branch, then, with
+    *use_entire*, the Entire checkpoints the range names, then, with
+    *from_note*, the review note. Returns the report and its source:
+    ``"entire"``, ``"note"`` or ``"sessions"``.
+    """
+    if use_entire and any(item.link in _STRONG_LINKS for item in linked):
+        sys.stderr.write(
+            f"{prog}: an agent-trace session is linked, so Entire checkpoints are not read\n"
+        )
+    elif use_entire:
+        report = _entire_report(
+            rev_range, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure, prog=prog,
+        )
+        if report is not None:
+            return report, "entire"
+    if from_note:
+        from .review_note import report_with_note
+
+        report = report_with_note(
+            store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure,
+        )
+        return report, "note"
+    report = build_report(
+        store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+        disclosure=disclosure,
+    )
+    return report, "sessions"
 
 
 def cmd_review(args: argparse.Namespace) -> int:
@@ -1792,44 +1854,22 @@ def cmd_review(args: argparse.Namespace) -> int:
     from_note = bool(getattr(args, "from_note", False))
     use_entire = bool(getattr(args, "entire", False))
     rev_range = getattr(args, "commits", "") or ""
-    if publish and from_note:
-        sys.stderr.write("review: --publish-note and --from-note cannot be combined\n")
-        return 2
-    if use_entire and (publish or from_note):
-        sys.stderr.write(
-            "review: --entire cannot be combined with --publish-note or --from-note\n"
-        )
-        return 2
-    if use_entire and not rev_range:
-        sys.stderr.write("review: --entire needs --commits RANGE\n")
+    error = evidence_args_error(
+        use_entire=use_entire, rev_range=rev_range, publish=publish, from_note=from_note,
+    )
+    if error:
+        sys.stderr.write(f"review: {error}\n")
         return 2
 
     store = TraceStore(args.trace_dir)
     branch = getattr(args, "branch", "") or current_branch()
     try:
         linked = link_sessions(store, getattr(args, "session_id", None) or (), branch=branch)
-        report = None
-        if use_entire and any(item.link in _STRONG_LINKS for item in linked):
-            sys.stderr.write(
-                "review: an agent-trace session is linked, so Entire checkpoints are not read\n"
-            )
-        elif use_entire:
-            report = _entire_report(
-                rev_range, threshold, branch=branch, artifacts=artifacts, external=external,
-                disclosure=disclosure,
-            )
-        if report is None and from_note:
-            from .review_note import report_with_note
-
-            report = report_with_note(
-                store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
-                disclosure=disclosure,
-            )
-        elif report is None:
-            report = build_report(
-                store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
-                disclosure=disclosure,
-            )
+        report, _ = report_by_evidence_order(
+            store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure, use_entire=use_entire, from_note=from_note,
+            rev_range=rev_range,
+        )
         if publish:
             from .review_note import PUSH_HINT, publish_note
 
@@ -1874,11 +1914,13 @@ __all__ = [
     "classify_validation",
     "cmd_review",
     "disclosure_from_args",
+    "evidence_args_error",
     "link_sessions",
     "load_disclosure",
     "load_threshold",
     "read_cognitive_debt",
     "render_markdown",
+    "report_by_evidence_order",
     "runner_summaries",
     "threshold_from_args",
 ]

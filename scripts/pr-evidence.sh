@@ -13,7 +13,10 @@
 #   REVIEW_FAIL_ON           --fail-on value, empty uses config
 #   REVIEW_MIN_CONFIDENCE    --min-confidence value, empty uses config
 #   REVIEW_COMMITS           --commits range for the check and cognitive debt;
-#                            refs/notes/ai is fetched for its git-ai notes
+#                            refs/notes/ai is fetched for its git-ai notes, and
+#                            the Entire checkpoints its trailers name (check)
+#   REVIEW_FETCH_AGENT_REFS  auto (default), true, or false: false fetches neither
+#                            refs/notes/ai nor Entire checkpoints
 #   REVIEW_OTEL_LOGS         --otel-logs Claude Code OTel export (check)
 #   REVIEW_AGENT_TRACE_RECORDS
 #                            --agent-trace-records file for the check and
@@ -36,8 +39,15 @@ dir="${PR_EVIDENCE_DIR:-$base_tmp/agent-trace-pr-evidence}"
 output_file="${GITHUB_OUTPUT:-/dev/null}"
 cognitive_mode="${COGNITIVE_DEBT_MODE:-report}"
 note_mode="${REVIEW_NOTE:-true}"
+fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"
 notes_ref="refs/notes/agent-strace"
 git_ai_ref="refs/notes/ai"
+entire_prefix="refs/entire/checkpoints/"
+entire_v1="refs/heads/entire/checkpoints/v1"
+entire_v1_fetched="refs/remotes/agent-strace-pr/entire/checkpoints/v1"
+entire_max=50
+entire_list=""
+fetch_from=""
 
 packet="$dir/evidence-packet.html"
 debt_json="$dir/cognitive-debt.json"
@@ -136,6 +146,19 @@ sys.exit(0 if state == "used" else 1)
 ' "$1"
 }
 
+# Succeed when review JSON was built from Entire checkpoints.
+entire_used() {
+  python3 -c '
+import json, sys
+try:
+    sessions = json.load(open(sys.argv[1], encoding="utf-8"))["sessions"]
+    used = any(item.get("link") == "entire_checkpoint" for item in sessions)
+except Exception:
+    used = False
+sys.exit(0 if used else 1)
+' "$1"
+}
+
 check_note_mode() {
   case "$note_mode" in
     true | false) ;;
@@ -146,30 +169,197 @@ check_note_mode() {
   esac
 }
 
-# Fetch a notes ref ($1, described as $2) from the repository the pull
-# request head came from: the fork for a fork pull request, else origin. A
-# failed fetch is not an error; the reader then reports that it found none.
-fetch_notes() {
-  local ref="$1" what="$2" source head_repo server
+check_fetch_mode() {
+  case "$fetch_mode" in
+    auto | true | false) ;;
+    *)
+      echo "::error::review-fetch-agent-refs must be auto, true, or false."
+      exit 2
+      ;;
+  esac
+}
+
+# Succeed when agent evidence refs are fetched for review-commits.
+fetch_agent_refs() {
+  [ "$fetch_mode" != "false" ] && [ -n "${REVIEW_COMMITS:-}" ]
+}
+
+# Set fetch_from to the repository the pull request head came from: the fork
+# for a fork pull request, else origin. When the head repository name is not
+# valid, warn that the $1 is not fetched, clear fetch_from, and fail.
+fetch_source() {
+  local head_repo server
   head_repo="${PR_HEAD_REPOSITORY:-}"
-  source=origin
+  fetch_from=origin
   if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
     server="${GITHUB_SERVER_URL:-https://github.com}"
     if ! [[ "$head_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "/$head_repo/" == */./* || "/$head_repo/" == */../* ]] \
       || ! [[ "$server" =~ ^https://[A-Za-z0-9.:-]+$ ]]; then
-      echo "::warning::Not fetching the $what: the head repository name is not valid."
+      echo "::warning::Not fetching the $1: the head repository name is not valid."
+      fetch_from=""
+      return 1
+    fi
+    fetch_from="$server/$head_repo.git"
+  fi
+}
+
+# Run a read-only git command against a remote: protocol v2, no prompt, and
+# at most 120 seconds when timeout exists.
+remote_git() {
+  local cmd=(git -c protocol.version=2 "$@")
+  if command -v timeout > /dev/null 2>&1; then
+    cmd=(timeout 120 "${cmd[@]}")
+  fi
+  GIT_TERMINAL_PROMPT=0 "${cmd[@]}"
+}
+
+# Fetch the exact refspecs $2... (the $1) from the repository the pull
+# request head came from, without tags and never shallow. Fails when the
+# source is not valid or the fetch fails; neither is an error for the job.
+fetch_refs() {
+  local what="$1"
+  shift
+  fetch_source "$what" || return 1
+  remote_git fetch --quiet --no-tags "$fetch_from" "$@" > /dev/null 2>&1
+}
+
+# Fetch a notes ref ($1, described as $2). A failed fetch is not an error;
+# the reader then reports that it found none.
+fetch_notes() {
+  local ref="$1" what="$2"
+  if fetch_refs "$what" "+$ref:$ref"; then
+    echo "Fetched $ref from $fetch_from."
+  elif [ -n "$fetch_from" ]; then
+    echo "No $what fetched: $fetch_from has no $ref, or it could not be read."
+  fi
+}
+
+# Print the Entire checkpoint IDs that Entire-Checkpoint trailers in
+# review-commits name: valid IDs only, each once, at most entire_max.
+entire_ids() {
+  local id seen=" " count=0
+  local legacy_re='^[0123456789abcdef]{12}$'
+  local ulid_re='^[01234567][0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25}$'
+  # A range git log reads as a revision, never as an option.
+  case "$REVIEW_COMMITS" in
+    "" | -* | *[!A-Za-z0-9._/~^@{}+-]*) return 0 ;;
+  esac
+  [ "${#REVIEW_COMMITS}" -le 256 ] || return 0
+  while IFS= read -r id; do
+    if ! [[ "$id" =~ $legacy_re || "$id" =~ $ulid_re ]]; then
+      continue
+    fi
+    case "$seen" in
+      *" $id "*) continue ;;
+    esac
+    seen="$seen$id "
+    echo "$id"
+    count=$((count + 1))
+    if [ "$count" -ge "$entire_max" ]; then
+      break
+    fi
+  done < <(git log --max-count=500 --format='%(trailers:key=Entire-Checkpoint,valueonly)' \
+    "$REVIEW_COMMITS" -- 2>/dev/null)
+}
+
+# Print the legacy Entire branches in this clone: the local one, then
+# remote-tracking ones.
+entire_v1_heads() {
+  local ref
+  if git rev-parse -q --verify "$entire_v1" > /dev/null 2>&1; then
+    echo "$entire_v1"
+  fi
+  git for-each-ref --format='%(refname)' refs/remotes/ 2>/dev/null | while IFS= read -r ref; do
+    case "$ref" in
+      refs/remotes/*/entire/checkpoints/v1) echo "$ref" ;;
+    esac
+  done
+}
+
+# Succeed when checkpoint $1 can be read in this clone, as review --entire
+# looks for it: its ref with the shard as written, lower or upper case, then
+# its directory on a legacy branch.
+entire_local() {
+  local id="$1" shard spelling head
+  shard="${id:$((${#id} - 2))}"
+  for spelling in "$shard" "$(printf '%s' "$shard" | tr 'A-Z' 'a-z')" "$(printf '%s' "$shard" | tr 'a-z' 'A-Z')"; do
+    if git cat-file -e "$entire_prefix$spelling/$id:metadata.json" 2>/dev/null; then
       return 0
     fi
-    source="$server/$head_repo.git"
+  done
+  while IFS= read -r head; do
+    if [ -n "$head" ] && git cat-file -e "$head:${id:0:2}/${id:2}/metadata.json" 2>/dev/null; then
+      return 0
+    fi
+  done <<< "$(entire_v1_heads)"
+  return 1
+}
+
+# Succeed when any checkpoint in entire_list can be read in this clone.
+entire_ready() {
+  local id
+  while IFS= read -r id; do
+    if [ -n "$id" ] && entire_local "$id"; then
+      return 0
+    fi
+  done <<< "$entire_list"
+  return 1
+}
+
+# Fetch the Entire checkpoints in entire_list that this clone lacks from the
+# repository the pull request head came from: the exact
+# refs/entire/checkpoints/<shard>/<id> refs it has for them, else its legacy
+# entire/checkpoints/v1 branch into entire_v1_fetched. Read-only, never
+# shallow, and never fatal.
+fetch_entire() {
+  local id missing="" count=0 listing line ref rest shard rid want found=0 refs=()
+  while IFS= read -r id; do
+    if [ -n "$id" ] && ! entire_local "$id"; then
+      missing="$missing $id"
+      count=$((count + 1))
+    fi
+  done <<< "$entire_list"
+  if [ "$count" -eq 0 ]; then
+    echo "Entire checkpoints named in review-commits are already in this clone; not fetching them."
+    return 0
   fi
-  local fetch=(git -c protocol.version=2 fetch --quiet --no-tags "$source" "+$ref:$ref")
-  if command -v timeout > /dev/null 2>&1; then
-    fetch=(timeout 120 "${fetch[@]}")
+  fetch_source "Entire checkpoints" || return 0
+  if ! listing="$(remote_git ls-remote "$fetch_from" "${entire_prefix}*" "$entire_v1" 2>/dev/null)"; then
+    echo "No Entire checkpoints fetched: $fetch_from could not be read."
+    return 0
   fi
-  if GIT_TERMINAL_PROMPT=0 "${fetch[@]}" > /dev/null 2>&1; then
-    echo "Fetched $ref from $source."
+  while IFS= read -r line; do
+    ref="${line#*$'\t'}"
+    case "$ref" in
+      "$entire_v1") found=1; continue ;;
+      "$entire_prefix"*) ;;
+      *) continue ;;
+    esac
+    rest="${ref#"$entire_prefix"}"
+    shard="${rest%%/*}"
+    rid="${rest#*/}"
+    for want in $missing; do
+      if [ "$rid" = "$want" ] && [ "${#shard}" -eq 2 ] \
+        && [ "$(printf '%s' "$shard" | tr 'A-Z' 'a-z')" = "$(printf '%s' "${want:$((${#want} - 2))}" | tr 'A-Z' 'a-z')" ]; then
+        refs+=("+$ref:$ref")
+        break
+      fi
+    done
+  done <<< "$listing"
+  if [ "${#refs[@]}" -gt 0 ]; then
+    if remote_git fetch --quiet --no-tags "$fetch_from" "${refs[@]}" > /dev/null 2>&1; then
+      echo "Fetched ${#refs[@]} of $count Entire checkpoint refs named in review-commits from $fetch_from."
+    else
+      echo "No Entire checkpoints fetched: $fetch_from could not be read."
+    fi
+  elif [ "$found" -eq 1 ]; then
+    if remote_git fetch --quiet --no-tags "$fetch_from" "+$entire_v1:$entire_v1_fetched" > /dev/null 2>&1; then
+      echo "Fetched the legacy Entire branch $entire_v1 from $fetch_from into $entire_v1_fetched."
+    else
+      echo "No Entire checkpoints fetched: $fetch_from could not be read."
+    fi
   else
-    echo "No $what fetched: $source has no $ref, or it could not be read."
+    echo "No Entire checkpoints fetched: $fetch_from has none of the $count named in review-commits."
   fi
 }
 
@@ -232,10 +422,11 @@ cognitive_debt() {
 
 prepare() {
   check_cognitive_mode
+  check_fetch_mode
   mkdir -p "$dir" || exit 2
   rm -f "$packet" "$debt_json" "$debt_badge" "$review_json" "$review_md"
   emit artifacts-dir "$dir"
-  if [ -n "${REVIEW_COMMITS:-}" ]; then
+  if fetch_agent_refs; then
     fetch_notes "$git_ai_ref" "git-ai notes"
   fi
 
@@ -280,6 +471,7 @@ prepare() {
 check() {
   check_cognitive_mode
   check_note_mode
+  check_fetch_mode
   mkdir -p "$dir" || exit 2
 
   args=()
@@ -290,10 +482,16 @@ check() {
     args+=(--min-confidence "$REVIEW_MIN_CONFIDENCE")
   fi
   if [ -n "${REVIEW_COMMITS:-}" ]; then
-    if ! git rev-parse -q --verify "$git_ai_ref" > /dev/null 2>&1; then
+    if fetch_agent_refs && ! git rev-parse -q --verify "$git_ai_ref" > /dev/null 2>&1; then
       fetch_notes "$git_ai_ref" "git-ai notes"
     fi
+    entire_list="$(entire_ids)"
+    if fetch_agent_refs && [ -n "$entire_list" ]; then
+      fetch_entire
+    fi
     args+=(--commits "$REVIEW_COMMITS")
+  elif [ "$fetch_mode" = "true" ]; then
+    echo "::notice::review-fetch-agent-refs is true but review-commits is empty, so there are no commits to look up agent evidence refs for."
   fi
   if [ -n "${REVIEW_OTEL_LOGS:-}" ]; then
     args+=(--otel-logs "$REVIEW_OTEL_LOGS")
@@ -301,7 +499,12 @@ check() {
   if [ -n "${REVIEW_AGENT_TRACE_RECORDS:-}" ]; then
     args+=(--agent-trace-records "$REVIEW_AGENT_TRACE_RECORDS")
   fi
-  if [ "$note_mode" = "true" ] && ! has_sessions; then
+  # Evidence order: linked agent-trace sessions, then Entire checkpoints
+  # (review --entire skips them when a session is linked), then the review
+  # note. --entire and --from-note cannot be combined.
+  if [ -n "$entire_list" ] && entire_ready; then
+    args+=(--entire)
+  elif [ "$note_mode" = "true" ] && ! has_sessions; then
     fetch_note
     args+=(--from-note)
   fi
@@ -350,11 +553,13 @@ check() {
     head_repo="${PR_HEAD_REPOSITORY:-}"
     if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
       echo "::notice::Skipping PR comment for a fork because pull_request tokens are read-only."
-    elif ! has_sessions && ! note_used "$review_json" && ! external_shows_agent "$review_json" \
-      && ! disclosure_fails "$review_json"; then
+    elif ! has_sessions && ! entire_used "$review_json" && ! note_used "$review_json" \
+      && ! external_shows_agent "$review_json" && ! disclosure_fails "$review_json"; then
       echo "::notice::No agent-trace sessions found and no external signal shows agent involvement; skipping PR comment."
     elif [ "$status" -le 1 ]; then
-      if ! has_sessions && note_used "$review_json"; then
+      if ! has_sessions && entire_used "$review_json"; then
+        echo "::notice::No agent-trace sessions found; posting the PR comment from the Entire checkpoints named in this pull request's commits."
+      elif ! has_sessions && note_used "$review_json"; then
         echo "::notice::No agent-trace sessions found; posting the PR comment from the review note the author published."
       elif ! has_sessions && external_shows_agent "$review_json"; then
         echo "::notice::No agent-trace sessions found; posting the PR comment because external evidence shows agent involvement."
