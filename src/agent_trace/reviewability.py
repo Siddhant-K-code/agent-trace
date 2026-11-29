@@ -1782,7 +1782,8 @@ def _headline(report: ReviewReport) -> tuple[str, str]:
             detail += " External evidence shows agent involvement (not graded): "
             detail += ", ".join(agents) + "."
         return _NO_SESSION_HEADLINE, detail
-    if report.evidence == "weak" and report.note is None:
+    # A used note states its own weak link. Its findings are not capped.
+    if report.evidence == "weak" and getattr(report.note, "state", "") != "used":
         return "", _WEAK_TEXT
     return "", ""
 

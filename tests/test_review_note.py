@@ -48,6 +48,7 @@ from agent_trace.review_note import (
 )
 from agent_trace.reviewability import (
     FINDINGS,
+    LinkedSession,
     Threshold,
     build_report,
     cmd_review,
@@ -332,6 +333,20 @@ class TestReportFromNote(unittest.TestCase):
                 self.assertNotIn("\x1b", text + markdown)
         skipped = base.__class__(**{**base.__dict__, "note": NoteEvidence("skipped")})
         self.assertNotIn("Review note", render_markdown(skipped))
+
+    def test_a_weak_session_link_is_explained_when_the_note_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TraceStore(tmp)
+            _good_session(store)
+            linked = [LinkedSession("good0001aaaa", "commit_time")]
+            report = report_with_note(store, linked, Threshold())
+        self.assertEqual(report.note.state, "skipped")
+        self.assertEqual({finding.confidence for finding in report.findings}, {"low"})
+        text, markdown = self.render(report)
+        self.assertIn("Every finding's confidence is capped at low.", text)
+        self.assertIn("Every finding's confidence is capped at low.", markdown)
+        text, markdown = self.render(report_from_note(_evidence("patch_id"), Threshold()))
+        self.assertNotIn("capped at low", text + markdown)
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
