@@ -2272,6 +2272,40 @@ class TestHTTPProxyStreamableHTTP(unittest.TestCase):
         self.assertEqual(data, b'{"ended": true}')
         self.assertEqual(self.events, [])
 
+    def test_a_folded_reply_header_reaches_the_client_on_one_line(self):
+        # http.client keeps an obs-fold in the header value, line break and
+        # all. RFC 9112 section 5.2: a proxy replaces each one with SP.
+        folded = [
+            ("X-Crlf", "a\r\n\tSet-Cookie: x=1"),
+            ("X-Lf", "a\n b"),
+            ("X-Cr", "a\r\tb"),
+            ("X-Blank-Line", "a \r\n  \r\n\tb"),
+            ("X-Trailing", "a\r\n "),
+        ]
+        self.upstream.reply = lambda handler, request: _reply(handler, 202, headers=folded)
+        port = self._proxy().server_address[1]
+        request = f"DELETE / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(request)
+            head = _read_all(sock).split(b"\r\n\r\n", 1)[0]
+
+        lines = head.split(b"\r\n")
+        self.assertTrue(lines[0].startswith(b"HTTP/1.0 202 "), head)
+        self.assertEqual(
+            [line for line in lines if line.startswith(b"X-")],
+            [
+                b"X-Crlf: a Set-Cookie: x=1",
+                b"X-Lf: a b",
+                b"X-Cr: a b",
+                b"X-Blank-Line: a b",
+                b"X-Trailing: a",
+            ],
+        )
+        for line in lines:
+            self.assertNotIn(b"\r", line, head)
+            self.assertNotIn(b"\n", line, head)
+            self.assertNotIn(line[:1], (b" ", b"\t"), head)
+
     def test_headers_the_client_did_not_send_are_not_sent(self):
         port = self._proxy().server_address[1]
         for method in ("GET", "POST", "DELETE"):
