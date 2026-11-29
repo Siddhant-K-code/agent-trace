@@ -1884,6 +1884,10 @@ class TestActionScript(unittest.TestCase):
         rows = [json.loads(line) for line in self.log.read_text().splitlines()]
         return [row for row in rows if command in row]
 
+    def check_calls(self) -> list[list[str]]:
+        """The check's review runs, without the probe for a linked session."""
+        return [row for row in self.calls("review") if "--evidence-packet" in row]
+
     def test_full_flow_with_spaces_and_unknown_cognitive_status(self):
         _good_session(self.store)
         prepared = self.run_script("prepare")
@@ -1983,7 +1987,7 @@ class TestActionScript(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertEqual(self.outputs()["review-result"], "error")
         self.assertEqual(self.outputs()["passed"], "false")
-        self.assertTrue(all(row.count(payload) == 2 for row in self.calls("review")))
+        self.assertTrue(all(row.count(payload) == 2 for row in self.check_calls()))
 
     def test_comment_posts_once_and_skips_forks(self):
         _good_session(self.store)
@@ -2084,7 +2088,7 @@ class TestActionScript(unittest.TestCase):
         self.assertEqual(report["disclosure"]["state"], "evidence_not_declared")
         self.assertEqual(report["review_result"], "pass")
         self.assertIn("**Disclosure** (check)", self.summary.read_text())
-        self.assertTrue(all("--disclosure" in row for row in self.calls("review")))
+        self.assertTrue(all("--disclosure" in row for row in self.check_calls()))
 
         event.write_text(json.dumps({"pull_request": {"body": "Assisted-by: Claude Code"}}))
         self.assertEqual(self.run_script("check", **env).returncode, 0)
@@ -2124,11 +2128,17 @@ class TestActionScript(unittest.TestCase):
         self.assertIn("Evidence packet: not generated.", body)
         self.assertNotIn("### What the agent did", body)
 
-    def publish_note_to(self, remote: Path) -> str:
+    def publish_note_to(self, remote: Path, changed: str = "") -> str:
         """Publish a note from an author clone and push it, as the docs say."""
         self.init_repo()
         self.git("checkout", "-q", "-b", BRANCH)
-        self.git("commit", "-q", "--allow-empty", "-m", "agent change")
+        if changed:
+            (self.work / changed).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / changed).write_text("x\n")
+            self.git("add", changed)
+            self.git("commit", "-q", "-m", "agent change")
+        else:
+            self.git("commit", "-q", "--allow-empty", "-m", "agent change")
         author = TraceStore(str(Path(self.tmp.name) / "author traces"))
         _good_session(author)
         published = subprocess.run(
@@ -2147,6 +2157,34 @@ class TestActionScript(unittest.TestCase):
         event.write_text(json.dumps({"pull_request": {"head": {"sha": head}}}))
         self.env["GITHUB_EVENT_PATH"] = str(event)
         return head
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_review_note_when_no_trace_session_is_linked(self):
+        origin = Path(self.tmp.name) / "origin.git"
+        self.publish_note_to(origin, changed="src/auth.py")
+        self.git("remote", "add", "origin", str(origin))
+        env = {"REVIEW_COMMITS": f"{self.git('rev-list', '--max-parents=0', 'HEAD')}..HEAD"}
+        # A recorded session that wrote none of the PR's files is not linked.
+        b = _Builder(self.store, "other0000001", branch="", start=1000.0)
+        b.prompt()
+        b.tool("Edit", file_path=f"{CWD}/src/other.py")
+        b.save()
+        checked = self.run_script("check", **env)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn(f"Fetched {NOTES_REF} from origin.", checked.stdout)
+        self.assertIn("--from-note", self.calls("review")[-1])
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual((report["note"]["state"], report["evidence"]), ("used", "linked"))
+        # A session that wrote them is linked, and the note is not read.
+        b = _Builder(self.store, "mine00000001", branch="", start=900.0)
+        b.prompt()
+        b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        b.save()
+        self.assertEqual(self.run_script("check", **env).returncode, 0)
+        self.assertNotIn("--from-note", self.calls("review")[-1])
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual([item["session_id"] for item in report["sessions"]], ["mine00000001"])
+        self.assertNotIn("note", report)
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_review_note_from_origin(self):

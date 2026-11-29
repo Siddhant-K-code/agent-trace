@@ -602,7 +602,8 @@ GitHub does not show them.
 
 In CI, `review --from-note` and `pr-comment --review --from-note` read the
 note when no session is linked. The Action does this by default. With
-`review: "true"` and no session in `trace-dir`, it:
+`review: "true"` and no session in `trace-dir` linked to the pull request,
+for example when no recorded session wrote one of its files, it:
 
 1. fetches `refs/notes/agent-strace` from the pull request's head repository,
    which is `origin` or the fork;
