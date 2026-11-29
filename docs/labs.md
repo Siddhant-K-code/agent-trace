@@ -8,8 +8,8 @@ they need.
 
 The commands on this page are labs: experimental or specialist commands
 outside that job. They keep their names, flags, output and exit codes, and
-print no warning. They are left out of the default help, and that is the only
-change.
+print no warning unless they are [deprecated](#deprecated-commands). They are
+left out of the default help, and that is the only change.
 
 List them with one-line help:
 
@@ -63,7 +63,7 @@ time or as the latest session. For review, capture with
 | [`compare`](commands.md#compare) | Session-to-session regression report |
 | [`lint`](commands.md#lint) | Bad behavior patterns in a session |
 | [`postmortem`](commands.md#postmortem) | Structured postmortem for a failed session |
-| [`standup`](commands.md#standup) | Plain-English summary of what the agent did |
+| [`standup`](commands.md#standup) | Plain-English summary of what the agent did. Deprecated: use `explain` |
 
 ## Context and skills
 
@@ -71,7 +71,7 @@ time or as the latest session. For review, capture with
 |---|---|
 | [`context-score`](commands.md#context-score) | Efficiency stats across AGENTS.md or CLAUDE.md versions |
 | [`skills`](skills.md) | Skill availability, loads and follow signals |
-| [`skills-eval`](skills-eval.md) | Same as `skills eval` |
+| [`skills-eval`](skills-eval.md) | Same as `skills eval`. Deprecated: use `skills eval` |
 | [`compaction`](compaction.md) | Context compaction events |
 | [`token-budget`](commands.md#token-budget) | Context window use for a session |
 | [`freshness`](commands.md#freshness) | How stale the agent context is since the last session |
@@ -115,8 +115,8 @@ time or as the latest session. For review, capture with
 | [`team-report`](commands.md#team-report) | Cost by git author, branch or pull request |
 | [`dashboard`](commands.md#dashboard) | Aggregate view across sessions |
 | [`oncall`](commands.md#oncall) | Agent-modified files you have not reviewed |
-| [`curve`](commands.md#curve) | Personal cost-efficiency curve by task type |
-| [`inflation`](commands.md#inflation) | Tokenizer cost across model versions |
+| [`curve`](commands.md#curve) | Personal cost-efficiency curve by task type. Deprecated |
+| [`inflation`](commands.md#inflation) | Tokenizer cost across model versions. Deprecated |
 
 ## Collector, administration and compliance
 
@@ -157,3 +157,26 @@ commands are kept, moved into the default help or deprecated. `stats` and
 A labs command that is later deprecated prints a one-line warning on stderr,
 never on stdout, for at least two minor releases first. Nothing is removed
 before 1.0.0. The release notes announce each change.
+
+## Deprecated commands
+
+These labs commands are deprecated and will be removed in 1.0.0. Each still
+parses and runs as before, with the same flags, output and exit code.
+`agent-strace labs` and `agent-strace --help-all` mark them `(deprecated)`.
+
+| Command | Use instead |
+|---|---|
+| `skills-eval` | [`agent-strace skills eval`](skills-eval.md), the same command |
+| `standup` | [`agent-strace explain`](commands.md#explain) |
+| `curve` | No replacement |
+| `inflation` | No replacement |
+
+When one of them runs, it prints one line on stderr, never on stdout, so JSON
+output still parses:
+
+```
+agent-strace: standup is deprecated and will be removed in 1.0.0; use agent-strace explain
+```
+
+Set `AGENT_STRACE_NO_DEPRECATION=1` to leave the line out. `skills eval`, spelled
+as two words, prints no line.
