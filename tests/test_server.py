@@ -1267,7 +1267,7 @@ class TestServerCLIRegistered(unittest.TestCase):
         old_stdout = sys.stdout
         old_stderr = sys.stderr
         try:
-            sys.argv = ["agent-strace", "--help"]
+            sys.argv = ["agent-strace", "--help-all"]
             sys.stdout = io.StringIO()
             sys.stderr = io.StringIO()
             try:

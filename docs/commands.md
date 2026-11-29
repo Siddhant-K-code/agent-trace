@@ -8,11 +8,15 @@ Full flag reference for every `agent-strace` command.
 
 ```
 agent-strace [--trace-dir DIR] <command> ...
+agent-strace --help-all
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `--trace-dir DIR` | `$AGENT_TRACE_DIR`, else `.agent-traces` | Trace store that commands read and write |
+| `-h`, `--help` | | List the commands for reviewing an agent pull request, and the capture and session commands they need |
+| `--help-all` | | List every command, including plumbing and [labs](labs.md) commands |
+| `--version` | | Print the version |
 
 The store is chosen in this order:
 
@@ -21,6 +25,20 @@ The store is chosen in this order:
 3. `.agent-traces`.
 
 An empty `AGENT_TRACE_DIR` is treated as unset. Relative paths resolve against the current working directory.
+
+---
+
+## Help and labs
+
+### `labs`
+
+```
+agent-strace labs
+```
+
+Lists the labs commands by group, with one-line help, and exits 0. Labs commands are experimental or specialist commands outside the review job. They keep their names, flags, output and exit codes, and print no warning; only `agent-strace --help` leaves them out. See [labs.md](labs.md).
+
+`agent-strace --help` also leaves out plumbing that other tools call: `hook`, `pr-comment`, `export`, `inspect`, `tree`, `annotate`, `validate` and `backfill-meta`. `agent-strace --help-all` lists every command.
 
 ---
 

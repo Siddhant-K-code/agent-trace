@@ -1,12 +1,18 @@
-"""How the CLI refuses a session argument it cannot use.
+"""How the CLI refuses a session argument it cannot use, and what its help lists.
 
 An argument that cannot name a session directory, such as ``..`` or a path,
 is refused in one line that shows it with repr(). A session whose directory
 or meta.json is a symlink is not read and counts as not found.
+
+``agent-strace --help`` lists the commands for reviewing an agent pull request
+and the commands they need; ``labs`` and ``--help-all`` list the rest.
 """
 
 import concurrent.futures
+import contextlib
+import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import agent_trace
+from agent_trace import cli
 from agent_trace.freeze import freeze_session
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
@@ -222,6 +229,70 @@ class TestSessionTheStoreRefuses(SessionArgumentCase):
                             (1, "", "Session not found: run1\n"),
                         )
                 self.assertEqual(link_snapshot(self.root), before)
+
+
+class TestFocusedHelp(unittest.TestCase):
+    """agent-strace --help lists the review commands; labs and --help-all list the rest."""
+
+    @staticmethod
+    def listed(text: str) -> list[str]:
+        """Command names in a help text's grouped lists, in order."""
+        return re.findall(r"^  ([a-z][a-z0-9-]*)(?:  |$)", text, flags=re.MULTILINE)
+
+    @staticmethod
+    def flat(groups) -> list[str]:
+        return [name for _, members in groups for name in members]
+
+    def setUp(self):
+        self.parser = cli.build_parser()
+        self.commands = set(cli._command_summaries(self.parser))
+
+    def run_parser(self, argv: list[str]) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                cli.build_parser().parse_args(argv)
+        return caught.exception.code, out.getvalue()
+
+    def test_every_command_is_in_one_help_list(self):
+        names = [
+            *self.flat(cli.HELP_GROUPS), *cli.PLUMBING_COMMANDS, *self.flat(cli.LABS_GROUPS),
+        ]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(names), self.commands)
+
+    def test_default_help_lists_only_the_focused_commands(self):
+        text = self.parser.format_help()
+        self.assertIn(cli.JOB_SENTENCE, text)
+        self.assertEqual(self.listed(text), self.flat(cli.HELP_GROUPS))
+        self.assertNotIn("{record", text)
+        self.assertIn("agent-strace labs", text)
+        self.assertIn("--help-all", text)
+
+    def test_help_all_lists_every_command(self):
+        code, text = self.run_parser(["--help-all"])
+        self.assertEqual(code, 0)
+        listed = self.listed(text)
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertEqual(set(listed), self.commands)
+
+    def test_hidden_commands_still_parse(self):
+        for name in (*cli.PLUMBING_COMMANDS, *self.flat(cli.LABS_GROUPS)):
+            with self.subTest(command=name):
+                self.assertEqual(self.run_parser([name, "--help"])[0], 0)
+
+    def test_labs_lists_the_labs_commands(self):
+        env = without_telemetry(os.environ)
+        env["PYTHONPATH"] = str(SRC_ROOT)
+        env["PYTHONIOENCODING"] = "utf-8"
+        result = subprocess.run(
+            [sys.executable, "-m", "agent_trace.entry", "labs"],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+            stdin=subprocess.DEVNULL, timeout=120,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.listed(result.stdout), self.flat(cli.LABS_GROUPS))
+        self.assertIn(cli.LABS_DOCS_URL, result.stdout)
 
 
 if __name__ == "__main__":

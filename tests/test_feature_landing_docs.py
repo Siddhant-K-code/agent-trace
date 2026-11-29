@@ -22,6 +22,7 @@ LANDING_DOCS = (
     "ai-agent-pr-evidence.md",
     "agent-instruction-compliance.md",
     "cognitive-debt-review-coverage.md",
+    "labs.md",
     "releases.md",
     "telemetry-dev.md",
 )
@@ -72,7 +73,7 @@ class FeatureLandingDocsTest(unittest.TestCase):
             for lineno, command in _agent_strace_commands(text):
                 checked += 1
                 argv = _normalise_skills_argv(shlex.split(command)[1:])
-                if argv == ["--version"]:
+                if argv in (["--version"], ["--help-all"]):
                     continue
                 if not argv or argv[0] not in commands:
                     problems.append(f"{name}:{lineno}: unknown command")
