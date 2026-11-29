@@ -4310,4 +4310,4 @@ With `review`, the evidence packet and cognitive debt files are uploaded as
 `agent-trace-pr-evidence`, and `review.json` and `review.md` as
 `agent-trace-pr-review`. See [review.md](review.md#github-action).
 
-[Marketplace listing](https://github.com/marketplace/actions/agent-trace-review)
+[Marketplace listing](https://github.com/marketplace/actions/agent-trace-eval)

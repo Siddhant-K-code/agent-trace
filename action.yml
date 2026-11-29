@@ -72,7 +72,7 @@ inputs:
 
 outputs:
   passed:
-    description: "true if all scorers passed, false otherwise"
+    description: "true if all scorers passed, false if one failed, empty if the eval did not run"
     value: ${{ steps.eval.outputs.passed }}
   summary-path:
     description: Path to the written eval summary markdown file
