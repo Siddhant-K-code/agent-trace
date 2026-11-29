@@ -283,6 +283,24 @@ class TestReadCheckpoint(_EntireRepo):
         self.assertNotIn(TOKEN, "\n".join(e.to_json() for e in session.events))
         self.assertNotIn(TOKEN[:20], "\n".join(e.to_json() for e in session.events))
 
+    def test_dict_keys_are_scrubbed_and_redacted(self):
+        inputs = {"files": {f"{ROOT}/a.py": "x", "a.py": "y", f"/Users/alice/{TOKEN}": "z"}}
+        lines = [_assistant("2026-01-02T10:00:01Z", [
+            _tool("t0", "Read", {"file_path": f"{ROOT}/calc.py"}, "x"),
+            _tool("t1", "Patch", inputs, "ok"),
+        ])]
+        self.checkpoint(CLAUDE_ID, [_session(lines)])
+        self.linked_commit(CLAUDE_ID)
+        [session] = self.read(redact=True).sessions
+        call = _of(session.events, EventType.TOOL_CALL)[1]
+        files = call.data["arguments"]["files"]
+        self.assertEqual(list(files.values()), ["x", "y", "z"])
+        self.assertEqual(list(files)[:2], ["a.py", "a.py (2)"])
+        self.assertTrue(call.redacted)
+        stored = call.to_json()
+        for leaked in ("/Users/", ROOT, TOKEN[:20]):
+            self.assertNotIn(leaked, stored)
+
     def test_injected_prompts_are_not_rationale(self):
         lines = [
             _user("2026-01-02T10:00:00Z", "<environment_context>cwd</environment_context>"),

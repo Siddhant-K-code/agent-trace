@@ -47,7 +47,7 @@ from .fileutil import split_lf_lines
 from .jsonl_import import _usable_session_id
 from .models import EventType, SessionMeta, TraceEvent
 from .pairing import link_response
-from .redact import redact_data_with_status, redaction_enabled
+from .redact import redact_data_with_status, redact_value, redaction_enabled
 from .store import TraceStore
 from .transcript_import import _timestamp
 
@@ -401,8 +401,20 @@ class _Scrubber:
         if isinstance(value, list):
             return [self.value(item) for item in value]
         if isinstance(value, dict):
-            return {key: self.value(item) for key, item in value.items()}
+            scrubbed: dict[Any, Any] = {}
+            for key, item in value.items():
+                name = self.key(key) if isinstance(key, str) else key
+                unique, suffix = name, 2
+                while unique in scrubbed:
+                    unique, suffix = f"{name} ({suffix})", suffix + 1
+                scrubbed[unique] = self.value(item)
+            return scrubbed
         return value
+
+    def key(self, key: str) -> str:
+        """Scrub a dict key; keys can hold paths or secrets (a map of file to diff)."""
+        key = self.text(key)
+        return redact_value(key) if self.redact else key
 
     def data(self, data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """Return scrubbed data and whether any redaction marker is in it."""
