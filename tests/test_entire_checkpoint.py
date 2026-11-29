@@ -532,7 +532,8 @@ class TestReviewWithEntire(_EntireRepo):
         self.linked_commit(CLAUDE_ID)
         _, report, _ = self.review("--entire", "--disclosure", "report")
         self.assertEqual(report["sessions"][0]["link"], "entire_checkpoint")
-        self.assertIn("disclosure", report)
+        observed = report["disclosure"]["observed"]
+        self.assertEqual((observed["sessions"], observed["weak_sessions"]), ([LOCAL], []))
 
     def test_exit_codes_give_high_validation_confidence(self):
         copilot = [

@@ -75,7 +75,7 @@ MAX_PR_BODY = 262_144
 MAX_PATTERNS = 50
 MAX_PATTERN_LENGTH = 200
 
-_STRONG_LINKS = frozenset({"explicit", "branch", "note"})
+_STRONG_LINKS = frozenset({"explicit", "branch", "note", "entire_checkpoint"})
 # review --from-note links. Only "note" (on the head commit) counts.
 _NOTE_LINKS = frozenset({"note", "note_rewritten", "note_commit", "note_patch_id"})
 _TASK_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+\[([ xX])\]")
@@ -748,8 +748,8 @@ def assess_disclosure(
     """Compare what the PR declares with what was observed.
 
     ``linked`` holds objects with ``session_id`` and ``link``. Only sessions
-    linked explicitly, by branch, or by a review note on the head commit count
-    as evidence.
+    linked explicitly, by branch, by a review note on the head commit, or read
+    from an Entire checkpoint that ``--commits`` names count as evidence.
     """
     pr_read = "pr_body" in config.sources and config.pr_body is not None
     matched = tuple(match_patterns(config.pr_body, config.patterns)) if pr_read else ()

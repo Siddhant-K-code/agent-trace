@@ -378,8 +378,10 @@ line, and put template instructions in an HTML comment so they never match.
 
 ### Observed
 
-- A session linked `explicit` or `branch`. Sessions linked by `commit_time` or
-  as the `latest` are listed and not counted.
+- A session linked `explicit` or `branch`, or read from an Entire checkpoint
+  with [`--entire`](commands.md#entire-checkpoints-in-review)
+  (`entire_checkpoint`). Sessions linked by `commit_time` or as the `latest`
+  are listed and not counted.
 - With `--from-note`, a session in the [review note](#review-notes) on the
   head commit. Sessions in a note found by a weak link are listed and not
   counted.
