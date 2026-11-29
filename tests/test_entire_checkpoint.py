@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -22,7 +23,12 @@ except ImportError:  # pragma: no cover - run as a package module
 
 from agent_trace import entire_checkpoint
 from agent_trace.cli import build_parser
-from agent_trace.entire_checkpoint import import_sessions, read_entire_sessions, session_id_for
+from agent_trace.entire_checkpoint import (
+    clean_prompt,
+    import_sessions,
+    read_entire_sessions,
+    session_id_for,
+)
 from agent_trace.health import assess_session, load_capture_matrix, redaction_state_for
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.reviewability import cmd_review
@@ -384,6 +390,20 @@ class TestReadCheckpoint(_EntireRepo):
         self.assertEqual(_of(session.events, EventType.USER_PROMPT)[0].data["prompt"],
                          "Compare with ~/notes.txt")
 
+    def test_one_read_has_a_total_byte_budget(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.checkpoint(COPILOT_ID, [_session(_claude_lines(), "other-session")])
+        self.linked_commit(CLAUDE_ID, COPILOT_ID)
+        budget = entire_checkpoint._Budget()
+        entire_checkpoint.read_checkpoint(CLAUDE_ID, None, budget)
+        one = entire_checkpoint.MAX_READ_BYTES - budget.left
+        with patch.object(entire_checkpoint, "MAX_READ_BYTES", one + one // 2):
+            read = self.read()
+        self.assertEqual(len(read.sessions), 1)
+        [(checkpoint_id, reason)] = read.unreadable
+        self.assertIn(checkpoint_id, (CLAUDE_ID, COPILOT_ID))
+        self.assertIn("bytes in total", reason)
+
     def test_sessions_without_an_agent_session_id_keep_apart(self):
         lines = [_user("2026-01-02T10:00:00Z", "Do it")]
         self.checkpoint(CLAUDE_ID, [_session(lines, ""), _session(lines, "")])
@@ -410,6 +430,35 @@ class TestSessionIds(unittest.TestCase):
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(session_id_for(raw, fallback), (expected, ""))
+
+
+class TestCleanPrompt(unittest.TestCase):
+    def test_wrappers_are_removed_up_to_the_first_close(self):
+        cases = [
+            ("<system-reminder>be brief</system-reminder>Fix it", "Fix it"),
+            ("<ide_selection a='<'>x</ide_selection>Fix <command-name>/go</command-name>it", "Fix it"),
+            ("<system-reminder>a<system-reminder>b</system-reminder>c</system-reminder>Fix",
+             "c</system-reminder>Fix"),
+            ("Fix <system-reminder>never closed", "Fix <system-reminder>never closed"),
+            ("<system-reminders>kept</system-reminders>", "<system-reminders>kept</system-reminders>"),
+            ("<ide_a>x</ide_b>Fix", "<ide_a>x</ide_b>Fix"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(clean_prompt(text), expected)
+
+    def test_open_tags_without_a_close_take_linear_time(self):
+        texts = [
+            "</system-reminder>" + "<system-reminder>" * 20000,
+            "</system-reminder>" + "<system-reminder " * 20000 + ">",
+            "".join(f"<ide_{chr(97 + i % 26) * (1 + i // 26)}>" for i in range(3000)) + "</ide_a>",
+        ]
+        for text in texts:
+            with self.subTest(length=len(text)):
+                started = time.perf_counter()
+                clean_prompt(text)
+                # A backtracking regex took several seconds on inputs this size.
+                self.assertLess(time.perf_counter() - started, 2.0)
 
 
 class TestEvidenceHealth(_EntireRepo):
@@ -542,6 +591,44 @@ class TestReviewWithEntire(_EntireRepo):
         self.assertEqual(code, 0)
         self.assertEqual(report["sessions"], [{"session_id": LOCAL, "link": "entire_checkpoint"}])
         self.assertIn(f"could not be read: {bad} (", err)
+
+    def test_values_of_the_wrong_type_do_not_stop_the_review(self):
+        lines = [
+            _user("2026-01-02T10:00:00Z", "Rename foo"),
+            _assistant("2026-01-02T10:00:01Z", [_tool("t1", "FileChange", {"changes": 5}, "done")]),
+            _assistant("2026-01-02T10:00:02Z", [
+                _tool("t2", "Bash", {"command": "python -m unittest"},
+                      f"{'-' * 70}\nRan 1 test in 0.001s\n\nOK\n"),
+            ]),
+        ]
+        odd = _session(lines, files_touched=5, agent=["x"], model={"m": 1}, branch=7)
+        self.checkpoint(CLAUDE_ID, [odd])
+        self.linked_commit(CLAUDE_ID)
+        code, report, err = self.review("--entire")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["sessions"], [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+        self.assertNotIn("Traceback", err)
+        [session] = self.read().sessions
+        start = _of(session.events, EventType.SESSION_START)[0].data
+        self.assertEqual((start["branch"], start["files_touched"], "model" in start), ("", [], False))
+        self.assertNotIn("git_branch", session.meta.attribution)
+        self.assertEqual(_of(session.events, EventType.FILE_WRITE), [])
+
+    def test_a_session_that_fails_to_build_is_skipped_with_a_note(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines()), _session(_claude_lines(), "other")])
+        self.linked_commit(CLAUDE_ID)
+        real = entire_checkpoint.build_session
+
+        def build(parts, **kwargs):
+            if parts[0][1].session_id == "other":
+                raise TypeError("'int' object is not iterable")
+            return real(parts, **kwargs)
+
+        with patch.object(entire_checkpoint, "build_session", build):
+            code, report, err = self.review("--entire")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["sessions"], [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+        self.assertIn(f"could not be read: {CLAUDE_ID} (session 1: 'int' object", err)
 
     def test_entire_needs_a_range(self):
         code, out, err = self.run_cmd(cmd_review, "review", "--entire")
