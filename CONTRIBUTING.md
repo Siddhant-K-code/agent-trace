@@ -23,6 +23,30 @@ npm ci
 npm test
 ```
 
+## Fuzzing
+
+`fuzz/` holds [atheris](https://github.com/google/atheris) harnesses for code
+that reads untrusted input: the trace store, `validate`, secret redaction and
+the shell command parser. atheris is not a dependency of agent-strace. The
+`Fuzz` workflow runs each harness weekly and on pull requests that change the
+fuzzed code, and the normal test suite replays the seeds in `fuzz/corpus/`
+through every harness.
+
+atheris ships wheels for CPython 3.12 to 3.14 on Linux x86_64. Elsewhere, build
+it from source with a clang that includes libFuzzer (on macOS, Homebrew's
+`llvm`). To run a harness, fuzz a copy of its corpus:
+
+```bash
+python -m pip install --require-hashes -r .github/requirements/fuzz.txt
+cp -r fuzz/corpus/redact /tmp/redact-corpus
+PYTHONPATH=src python fuzz/fuzz_redact.py /tmp/redact-corpus -max_total_time=60
+```
+
+The store and `validate` harnesses use `fuzz/corpus/trace`, and
+`fuzz_shell_split.py` uses `fuzz/corpus/shell_split`. A failure saves the input
+as `crash-<sha1>`. Pass that file instead of a directory to reproduce it. After
+the fix, add the input to the corpus so the test suite keeps checking it.
+
 ## Pull requests
 
 - Keep changes focused and include tests for behavior changes.

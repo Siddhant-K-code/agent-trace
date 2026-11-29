@@ -1,0 +1,1 @@
+{"api_key": "x", "items": [{"token": "token-abcdefghijklmnop12"}, 1, null], "agent_trace_authorization": {"schema": "agent-strace-authorization/v1", "policy_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000"}, "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijkl"}

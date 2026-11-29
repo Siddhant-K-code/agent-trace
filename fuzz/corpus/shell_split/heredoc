@@ -1,0 +1,6 @@
+cat <<'EOF' > notes.md
+# not a comment
+EOF
+python - <<EOF
+print(1)
+EOF

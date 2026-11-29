@@ -1,0 +1,1 @@
+cd /tmp && cat a.txt 2>/dev/null | tee -a out.log > b.txt; echo hi >> c.txt

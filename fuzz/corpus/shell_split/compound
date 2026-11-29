@@ -1,0 +1,3 @@
+if true; then cd sub; echo x > a; else echo y > b; fi; (cd /etc && head -n 5 passwd) &
+for f in *.py; do wc -l "$f"; done # trailing comment
+case $x in a) echo 1 >| one;; *) echo 2 &>> two;; esac; { cd lib; cat < in; }
