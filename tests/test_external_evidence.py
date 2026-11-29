@@ -896,9 +896,11 @@ class TestPrCommentWithoutSession(_RepoCase):
         self.assertEqual((code, err), (0, ""))
         self.assertTrue(out.startswith(COMMENT_MARKER))
         self.assertEqual(out.count(COMMENT_MARKER), 1)
-        self.assertIn("## agent-trace reviewability", out)
-        self.assertIn(NO_SESSION_NOTE, out)
-        self.assertIn("### Findings", out)
+        self.assertTrue(out.startswith(
+            f"{COMMENT_MARKER}\n## agent-trace review\n\nCheck: **pass**."), out)
+        self.assertEqual(out.count("No session evidence"), 1)
+        self.assertNotIn(NO_SESSION_NOTE, out)
+        self.assertLess(out.index("**No session evidence.**"), out.index("| Finding |"))
         for label in ("Rationale", "Scope", "Validation", "Stewardship", "Evidence health"):
             self.assertIn(f"| {label} | inconclusive | low |", out)
         self.assertIn("**External evidence** (commits `", out)

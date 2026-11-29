@@ -655,6 +655,10 @@ class TestPrComment(_GitCase):
         self.assertIn(NOTE_LEAD, out)
         self.assertIn(TRUST_TEXT, out)
         self.assertNotIn("No agent-trace session was linked to this branch", out)
+        self.assertTrue(out.startswith(f"{COMMENT_MARKER}\n## agent-trace review\n\nCheck: **pass**."))
+        self.assertLess(out.index("Check: **pass**."), out.index(NOTE_LEAD))
+        self.assertLess(out.index(NOTE_LEAD), out.index("| Finding |"))
+        self.assertIn(" (review note), linked by `note`: review note on the head commit\n", out)
 
     def test_comment_from_note_keeps_the_disclosure_check(self):
         self.publish()
