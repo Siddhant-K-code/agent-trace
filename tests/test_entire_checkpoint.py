@@ -30,6 +30,7 @@ from agent_trace.entire_checkpoint import (
     read_entire_sessions,
     session_id_for,
 )
+from agent_trace.event_data import event_paths
 from agent_trace.health import assess_session, load_capture_matrix, redaction_state_for
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.pr_comment import ENTIRE_LEAD, NO_SESSION_NOTE, cmd_pr_comment
@@ -272,6 +273,20 @@ class TestReadCheckpoint(_EntireRepo):
         writes = [(e.data["path"], e.data.get("diff")) for e in _of(session.events, EventType.FILE_WRITE)]
         self.assertEqual(writes, [("a.py", "@@ -1 +1 @@"), ("old.py", None), ("new.py", None)])
 
+    def test_patch_text_input_is_kept(self):
+        patch = "*** Begin Patch\n*** Update File: calc.py\n@@\n-a\n+b\n*** End Patch\n"
+        lines = [_assistant("2026-01-02T10:00:01Z", [
+            _tool("p1", "apply_patch", patch, "Success"),
+            _tool("p2", "apply_patch", {"input": patch}, "Success"),
+        ], "codex")]
+        self.checkpoint(CLAUDE_ID, [_session(lines, agent="Codex")])
+        self.linked_commit(CLAUDE_ID)
+        [session] = self.read().sessions
+        calls = _of(session.events, EventType.TOOL_CALL)
+        self.assertEqual(calls[0].data["arguments"], patch)
+        self.assertEqual(calls[1].data["arguments"], {"input": patch})
+        self.assertEqual(event_paths(calls[0]), ["calc.py"])
+
     def test_secrets_redacted_before_trimming(self):
         output = "x" * 3000 + f" token={TOKEN} " + "y" * 9000 + "\nRan 1 test in 0.1s\n\nOK\n"
         lines = [
@@ -307,6 +322,26 @@ class TestReadCheckpoint(_EntireRepo):
         stored = call.to_json()
         for leaked in ("/Users/", ROOT, TOKEN[:20]):
             self.assertNotIn(leaked, stored)
+
+    def test_windows_home_paths_are_scrubbed_in_any_case(self):
+        scrub = entire_checkpoint._Scrubber("", redact=False)
+        for path, scrubbed in (("C:\\users\\alice\\notes.txt", "~\\notes.txt"),
+                               ("c:/USERS/alice/notes.txt", "~/notes.txt")):
+            with self.subTest(path=path):
+                self.assertEqual(scrub.text(f"open {path}"), f"open {scrubbed}")
+
+    def test_colliding_keys_get_suffixes_in_linear_time(self):
+        scrub = entire_checkpoint._Scrubber("", redact=False)
+        many = {f"/home/user{n}/a.py": n for n in range(30_000)}
+        started = time.monotonic()
+        keys = list(scrub.value(many))
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(keys[:3], ["~/a.py", "~/a.py (2)", "~/a.py (3)"])
+        self.assertEqual(keys[-1], "~/a.py (30000)")
+        # A key that already ends in a suffix is still never overwritten.
+        mixed = scrub.value({"/home/a/x.py": 1, "~/x.py (2)": 2, "/home/b/x.py": 3,
+                             "/home/c/x.py": 4})
+        self.assertEqual(mixed, {"~/x.py": 1, "~/x.py (2)": 2, "~/x.py (3)": 3, "~/x.py (4)": 4})
 
     def test_cache_tokens_are_counted_once(self):
         usage = {"cache_read_tokens": 100, "cache_write_tokens": 20,
