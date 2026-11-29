@@ -185,6 +185,18 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertIn("persist-credentials: false", workflow)
         self.assertNotIn("contents: write", workflow)
 
+    def test_codeql_scans_every_language_on_each_commit(self):
+        workflow = (WORKFLOWS / "codeql.yml").read_text()
+        triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+
+        for trigger in ("push:", "pull_request:", "schedule:"):
+            self.assertIn(trigger, triggers)
+        self.assertIn("\npermissions:\n  contents: read\n\njobs:", workflow)
+        self.assertEqual(re.findall(r"\b[\w-]+: write\b", workflow), ["security-events: write"])
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("language: [actions, javascript-typescript, python]", workflow)
+        self.assertIn("build-mode: none", workflow)
+
     def test_capture_matrix_freshness_runs_only_on_schedule_or_dispatch(self):
         workflow = (WORKFLOWS / "capture-matrix-freshness.yml").read_text()
         triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
