@@ -529,6 +529,20 @@ class TestReviewWithEntire(_EntireRepo):
         self.assertIn("git fetch origin", err)
         self.assertIn("no Entire session was read", err)
 
+    def test_unreadable_checkpoint_is_skipped_with_a_note(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        bad = "0123456789ab"
+        blob = self.git("hash-object", "-w", "--stdin", input="[not an object]")
+        index = {"GIT_INDEX_FILE": str(self.tmp / "bad-index")}
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},metadata.json", env=index)
+        sha = self.git("commit-tree", self.git("write-tree", env=index), "-m", "bad")
+        self.git("update-ref", f"refs/entire/checkpoints/{bad[-2:]}/{bad}", sha)
+        self.linked_commit(bad, CLAUDE_ID)
+        code, report, err = self.review("--entire")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["sessions"], [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+        self.assertIn(f"could not be read: {bad} (", err)
+
     def test_entire_needs_a_range(self):
         code, out, err = self.run_cmd(cmd_review, "review", "--entire")
         self.assertEqual((code, out), (2, ""))

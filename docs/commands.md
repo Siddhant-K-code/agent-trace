@@ -3388,7 +3388,9 @@ A session named on the command line or matched by branch takes precedence:
 the checkpoints are not read, and stderr says so. When no Entire session is
 read, stderr names any checkpoint not in the clone with the fetch command, and
 the review falls back to agent-trace sessions. A checkpoint that cannot be
-read exits `2`.
+read, such as one whose `metadata.json` is not a JSON object or holds a file
+over 64 MiB, is skipped and named on stderr with the reason; the other
+checkpoints are still read. An invalid `--commits` range exits `2`.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the

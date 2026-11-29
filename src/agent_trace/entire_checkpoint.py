@@ -274,6 +274,7 @@ class EntireRead:
     sessions: list[ImportedSession] = field(default_factory=list)
     found: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    unreadable: list[tuple[str, str]] = field(default_factory=list)
     skipped_sessions: int = 0
     unsupported_lines: int = 0
 
@@ -284,6 +285,12 @@ class EntireRead:
                 f"{len(self.missing)} Entire checkpoint(s) not in this clone: "
                 f"{', '.join(self.missing)}. Fetch them with "
                 f"git fetch origin '{ENTIRE_FETCH_REFSPEC}'."
+            )
+        if self.unreadable:
+            notes.append(
+                f"Skipped {len(self.unreadable)} Entire checkpoint(s) that could not be read: "
+                + "; ".join(f"{checkpoint_id} ({reason})" for checkpoint_id, reason in self.unreadable)
+                + "."
             )
         if self.skipped_sessions:
             notes.append(
@@ -710,7 +717,13 @@ def read_entire_sessions(
     read = EntireRead()
     grouped: dict[str, list[tuple[Checkpoint, CheckpointSession, LinkedCheckpoint]]] = {}
     for link in links:
-        checkpoint = read_checkpoint(link.checkpoint_id, cwd)
+        try:
+            checkpoint = read_checkpoint(link.checkpoint_id, cwd)
+        except EntireCheckpointError as exc:
+            # A malformed or oversized checkpoint, possibly from a fork, is
+            # reported and skipped so the rest of the range is still read.
+            read.unreadable.append((link.checkpoint_id, str(exc)))
+            continue
         if checkpoint is None:
             read.missing.append(link.checkpoint_id)
             continue
