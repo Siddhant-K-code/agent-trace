@@ -164,6 +164,9 @@ paragraph link; a line pasted into the body does not. The ID is 12 lowercase
 hex characters or a 26 character ULID. Entire stores checkpoints either as
 refs under `refs/entire/checkpoints/` or on the `entire/checkpoints/v1`
 branch, and since 0.13.1 a clone can keep them local until they are sent.
+On a case-insensitive filesystem, such as the macOS and Windows defaults,
+Entire writes the local ref with its two-character shard lowercased, while the
+remote gets the ID's own case. Both spellings are matched.
 
 | Signal | Status | Confidence |
 |---|---|---|
@@ -173,7 +176,8 @@ branch, and since 0.13.1 a clone can keep them local until they are sent.
 | On `entire/checkpoints/v1` and on a `refs/remotes/*/entire/checkpoints/v1` tree | `present` | medium |
 | On `entire/checkpoints/v1`, a remote-tracking branch exists without it | `unpushed` | medium |
 | On `entire/checkpoints/v1`, no remote-tracking branch | `unpushed` | low |
-| Trailer present, checkpoint in neither store | `inconclusive` | low. It may be on the remote. |
+| No local `entire/checkpoints/v1`, but on a `refs/remotes/*/entire/checkpoints/v1` tree, as in a reviewer clone or CI fetch | `present` | medium |
+| Trailer present, checkpoint in neither store | `inconclusive` | low. It may be on the remote; the detail gives the `git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'` command. |
 | `Entire-Checkpoint:` line outside the last paragraph, or an invalid ID | `inconclusive` | medium |
 | No trailer in the range | `missing` | high, or medium when more than 500 commits were in the range |
 

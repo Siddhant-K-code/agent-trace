@@ -101,6 +101,7 @@ CLAUDE_SESSION_TRAILER = "Claude-Session"
 ASSISTED_BY_TRAILER = "Assisted-by"
 GENERATED_BY_TRAILER = "Generated-by"
 ENTIRE_REF_PREFIX = "refs/entire/checkpoints/"
+ENTIRE_FETCH_REFSPEC = "refs/entire/checkpoints/*:refs/entire/checkpoints/*"
 ENTIRE_V1_BRANCH = "entire/checkpoints/v1"
 ENTIRE_PUSH_QUEUE = "entire-checkpoint-push-queue.jsonl"
 ENTIRE_PUSH_POLICY = os.path.join("entire", "checkpoint-push-policy")
@@ -505,6 +506,31 @@ class EntireStore:
     def ref_for(self, checkpoint_id: str) -> str:
         return f"{ENTIRE_REF_PREFIX}{checkpoint_id[-2:]}/{checkpoint_id}"
 
+    def find_ref(self, checkpoint_id: str) -> str | None:
+        """Return the local ref holding the checkpoint, in either shard case.
+
+        On a case-insensitive filesystem Entire stores the ref with its shard
+        lowercased, while the remote gets the ID's own case.
+        """
+        for ref in entire_ref_spellings(checkpoint_id):
+            if ref in self.refs:
+                return ref
+        return None
+
+    def is_queued(self, checkpoint_id: str) -> bool:
+        return any(ref in self.queued for ref in entire_ref_spellings(checkpoint_id))
+
+
+def entire_ref_spellings(checkpoint_id: str) -> list[str]:
+    """Return the ref names a checkpoint can have: the shard as written, lower, upper."""
+    shard = checkpoint_id[-2:]
+    names: list[str] = []
+    for spelling in (shard, shard.lower(), shard.upper()):
+        name = f"{ENTIRE_REF_PREFIX}{spelling}/{checkpoint_id}"
+        if name not in names:
+            names.append(name)
+    return names
+
 
 def _common_dir(cwd: str | None) -> Path | None:
     out = _git(["rev-parse", "--git-common-dir"], cwd)
@@ -626,10 +652,11 @@ def assess_entire_checkpoint(
         held.append("push_sessions is false: checkpoints stay local")
     hold = f" ({'; '.join(held)})" if held else ""
 
-    ref = store.ref_for(checkpoint_id)
-    if ref in store.refs:
-        facts.update(backend="git-refs", ref=ref, queued=ref in store.queued)
-        if ref in store.queued:
+    ref = store.find_ref(checkpoint_id)
+    if ref is not None:
+        queued = store.is_queued(checkpoint_id)
+        facts.update(backend="git-refs", ref=ref, queued=queued)
+        if queued:
             return ExternalSignal(
                 SOURCE_ENTIRE, "unpushed", "high",
                 f"{trailer}, not pushed: the checkpoint ref is local and waiting in "
@@ -681,11 +708,28 @@ def assess_entire_checkpoint(
             checkpoint_id, facts,
         )
 
+    # A reviewer clone or CI fetch has only the remote-tracking v1 branch.
+    fetched = [
+        tracking for tracking in store.v1_tracking
+        if _tree_has(tracking, _v1_path(checkpoint_id), cwd)
+    ]
+    if fetched:
+        facts.update(
+            backend="git-branch", branch=ENTIRE_V1_BRANCH,
+            remote_tracking=list(store.v1_tracking), on_remote_tracking=fetched,
+        )
+        return ExternalSignal(
+            SOURCE_ENTIRE, "present", "medium",
+            f"{trailer}. The checkpoint is on the remote-tracking {ENTIRE_V1_BRANCH} "
+            "branch as of the last fetch.",
+            checkpoint_id, facts,
+        )
+
     facts["backend"] = None
     return ExternalSignal(
         SOURCE_ENTIRE, "inconclusive", "low",
         f"{trailer}. The checkpoint is not in this clone. It may be on the remote; "
-        "fetch Entire's checkpoint refs to read it.",
+        f"fetch it with git fetch origin '{ENTIRE_FETCH_REFSPEC}'.",
         checkpoint_id, facts,
     )
 
@@ -1198,6 +1242,7 @@ __all__ = [
     "copilot_agent_coauthored",
     "copilot_log_urls",
     "entire_checkpoints",
+    "entire_ref_spellings",
     "external_from_args",
     "final_trailer_block",
     "generated_by_tools",
