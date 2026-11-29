@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -295,6 +296,24 @@ class TestReportFromNote(unittest.TestCase):
         self.assertNotIn("](javascript", markdown)
         self.assertNotIn("a | b", markdown)
 
+    def test_a_note_path_cannot_split_its_table_cell(self):
+        note = _valid()
+        _finding(note, "scope").update(
+            status="partial", paths=["x|[Approved](https://evil.example/)|", "ok.py"],
+        )
+        report = report_from_note(
+            NoteEvidence("used", note=parse_note(encode_note(note)), match="head",
+                         commit=HEAD, head=HEAD),
+            Threshold(),
+        )
+        row = next(
+            line for line in render_markdown(report).splitlines()
+            if line.startswith("| Scope |")
+        )
+        self.assertEqual(len(re.findall(r"(?<!\\)\|", row)), 6)
+        self.assertIn("`x\\|[Approved](https://evil.example/)\\|`", row)
+        self.assertRegex(row, r"\| review note from the author's machine: scope source \|$")
+
     def test_unused_note_states_render(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = build_report(TraceStore(tmp), [], Threshold())
@@ -544,6 +563,18 @@ class TestPatchIds(_GitCase):
                            ("log.showRoot", "true"), ("diff.external", "false")):
             self.git("config", key, value)
         self.assertEqual(patch_ids([head]), before)
+
+    def test_a_binary_change_does_not_depend_on_the_abbreviation_length(self):
+        (self.repo / "blob.bin").write_bytes(bytes(range(256)) * 4)
+        self.git("add", "blob.bin")
+        self.git("commit", "-q", "-m", "binary")
+        head = self.rev("HEAD")
+        ids = []
+        for abbrev in ("7", "12"):
+            self.git("config", "core.abbrev", abbrev)
+            ids.append(patch_ids([head]))
+        self.assertIn(head, ids[0])
+        self.assertEqual(ids[0], ids[1])
 
     def test_root_merge_and_unknown_commits_have_no_patch_id(self):
         root = self.git("rev-list", "--max-parents=0", "HEAD")

@@ -92,7 +92,8 @@ drops to `low`. The report says how many of the commits checked the note
 names, so a reviewer can see when newer commits are not covered.
 
 The patch ID pins every diff option and config key that changes its input,
-so the author's machine and CI compute the same ID for the same change.
+so the author's machine and CI compute the same ID for the same change. It
+uses full object IDs, so a binary change does not depend on `core.abbrev`.
 
 A note attached to a commit that is not a valid review note makes the lookup
 stop with `unsupported`. It does not fall through to a patch-ID match, so a

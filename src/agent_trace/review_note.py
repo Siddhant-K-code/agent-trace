@@ -113,7 +113,8 @@ _PATCH_ID_LOG = (
     "log", "--no-walk=unsorted", "-p", "--no-merges", "--no-color",
     "--no-ext-diff", "--no-textconv", "--no-renames", "--diff-algorithm=myers",
     "-U3", "--inter-hunk-context=0", "--indent-heuristic", "--submodule=short",
-    "--no-notes", "--format=commit %H",
+    # A binary change is hashed by its object IDs, so they must not be abbreviated.
+    "--full-index", "--no-notes", "--format=commit %H",
 )
 
 

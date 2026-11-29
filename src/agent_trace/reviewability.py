@@ -1414,6 +1414,11 @@ def _not_captured_paths(finding: Finding) -> list[str]:
     return [str(path) for path in attribution.get("not_captured") or []]
 
 
+def _code_cell(value: str) -> str:
+    # A `|` ends a table cell even inside a code span; GFM unescapes `\|` there.
+    return _safe_code_text(value).replace("|", "\\|")
+
+
 def format_text(report: ReviewReport, out: TextIO) -> None:
     w = out.write
     w(f"Reviewability: {'pass' if report.passed else 'fail'}\n")
@@ -1517,15 +1522,13 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         detail = _table_text(finding.detail)
         paths = _scope_paths(finding)
         if paths:
-            shown = ", ".join(f"`{_safe_code_text(path)}`" for path in paths[:_PATH_PREVIEW])
+            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" Not named or read: {shown}{more}"
         paths = _not_captured_paths(finding)
         if paths:
             # These paths come from files a fork can write; keep them in one table cell.
-            shown = ", ".join(
-                f"`{_safe_code_text(path)}`".replace("|", "\\|") for path in paths[:_PATH_PREVIEW]
-            )
+            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_NOT_CAPTURED} (not graded): {shown}{more}"
         lines.append(
