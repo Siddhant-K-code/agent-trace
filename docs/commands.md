@@ -250,9 +250,13 @@ environments. See
 
 ### `import`
 ```
-agent-strace import <path.jsonl> [--discover]
+agent-strace import <path.jsonl>
+agent-strace import --discover [--claude-dir DIR] [--copilot-dir DIR] [--codex-dir DIR]
+agent-strace import --enrich [--with-text] <events.jsonl>
 ```
-Import a Claude Code JSONL session log or a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file. `import` reads Claude Code transcripts and gh-aw aw_session.jsonl files only; capture Codex, GitHub Copilot CLI and other agents with hooks (see [`setup`](#setup)). `--discover` lists available sessions in `~/.claude/projects/`. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
+Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl` or a Codex rollout. A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session).
+
+`--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
 
 The first JSON-object line that is not skipped (see below) decides the
 format. A gh-aw `aw_session.jsonl` file starts with a `session.format` record;
@@ -260,14 +264,16 @@ it is read as described in [Import GitHub Agentic Workflows runs](gh-aw.md),
 never as a Claude Code transcript, and a first line shaped like one of its
 events (a dotted `type` and a `provenance.component`) is refused for its
 missing header. A Codex rollout starts with a `session_meta`
-record, and a Copilot CLI `events.jsonl` with a `session.start` record whose
-`producer` is `copilot-agent`. A Claude Code log also needs at least one
+record, and a Copilot `events.jsonl` with a `session.start` record whose
+`producer` is `copilot-agent`; both are read as described in
+[Copilot and Codex transcripts](#copilot-and-codex-transcripts), whatever
+the file is called. A Claude Code log also needs at least one
 Claude Code transcript record, a line whose `type` is `user`, `assistant`, `system` or
 `summary`. A Claude transcript's other lines, such as
 `file-history-snapshot`, are skipped.
 
-The session ID is the first `sessionId` in the log that is a usable session
-ID: 1 to 128 ASCII letters, digits, dots, underscores or hyphens, starting
+For a Claude Code log, the session ID is the first `sessionId` in the log
+that is a usable session ID: 1 to 128 ASCII letters, digits, dots, underscores or hyphens, starting
 with a letter or digit. When a log with Claude Code records has none, the ID
 is the file name without `.jsonl`. When that is not usable either, `import`
 exits 1. If the trace
@@ -285,32 +291,30 @@ nested more than 64 levels deep and lines that hold a number too long to
 convert. A field of the wrong type reads as absent: for example, message text
 that is not a string, or a `durationMs` that is not a finite number of 0 or
 more. A `durationMs` that would make the total duration too large to store is
-skipped too. Only a whole number of 0 or more counts as tokens. An entry whose
-`timestamp` is not an ISO 8601 time from 1970 on, such as a number, `null` or
-a time before 1970, is imported with the timestamp `0.0`.
+skipped too. Only a whole number of 0 or more counts as tokens. In a Claude
+Code log, an entry whose `timestamp` is not an ISO 8601 time from 1970 on,
+such as a number, `null` or a time before 1970, is imported with the
+timestamp `0.0`.
 
 These errors print one line to stderr, exit 1 and write nothing:
 
 - `Session log not found: <path>`: the log does not exist.
 - `Cannot read session log <path>: <reason>`: the log cannot be read, for
   example because it is a directory, a symlink loop or a file you cannot read.
-- `Cannot import <path>: it is a Codex rollout; import reads Claude Code
-  transcripts and gh-aw aw_session.jsonl files only. Capture Codex with hooks:
-  agent-strace setup --cli codex`
-- `Cannot import <path>: it is a GitHub Copilot CLI events.jsonl; import reads
-  Claude Code transcripts and gh-aw aw_session.jsonl files only. Capture
-  Copilot with hooks: agent-strace setup --cli copilot`
 - `Cannot import <path>: no Claude Code transcript records; import reads
-  Claude Code transcripts and gh-aw aw_session.jsonl files only`: no line is a
-  Claude Code transcript record, for example an empty file or another tool's
-  JSONL. Earlier versions imported
-  these three kinds of file as an empty `claude-code` session, named after the
-  file when the log had no `sessionId`.
-- `Cannot import <path>: <reason>`: neither the log nor its file name holds a
-  usable session ID, the trace store refuses the session, for example
-  because it was erased, or an `aw_session.jsonl` file has a missing, invalid
-  or unsupported `session.format` header (see
-  [The header](gh-aw.md#the-header)).
+  Claude Code transcripts, gh-aw aw_session.jsonl files, GitHub Copilot
+  events.jsonl files and Codex rollouts only`: no line is a Claude Code
+  transcript record and the first record is not a Copilot or Codex one, for
+  example an empty file or another tool's JSONL. Earlier versions imported
+  such a file as an empty `claude-code` session, named after the file when the
+  log had no `sessionId`. Versions before Copilot and Codex transcripts were
+  imported refused those two formats with a pointer to `setup`.
+- `Cannot import <path>: <reason>`: neither the log nor its file name or
+  directory holds a usable session ID, the trace store refuses the session,
+  for example because it was erased, the rollout is a Codex Guardian review
+  thread (`it is a Codex Guardian review thread, not an agent session`), or
+  an `aw_session.jsonl` file has a missing, invalid or unsupported
+  `session.format` header (see [The header](gh-aw.md#the-header)).
 
 For an `aw_session.jsonl` file, the summary also prints how many events had
 no recorded time (`timing: inferred`) and the records it did not import, by
@@ -348,6 +352,111 @@ failed one. A result with no earlier call of its ID stays unpaired. See
 Sessions imported by earlier versions show each call and its result as two
 spans; delete the session's directory and import the log again to pair them.
 
+#### Copilot and Codex transcripts
+
+GitHub Copilot CLI and the Copilot app write each session to
+`<COPILOT_HOME>/session-state/<id>/events.jsonl`. Codex writes each thread to
+`<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl`. Neither format is
+documented, so every field is read defensively: a record or field of an
+unexpected shape is skipped and counted, never trusted.
+
+The session ID is the first 16 characters of the agent's own session ID, the
+ID its hooks use: Copilot's `sessionId`, else the `session-state` directory
+name, and the Codex thread `id`, else the UUID in the file name. The full ID
+is stored as the session's `conversation_id`. A session the hooks already
+captured is therefore never duplicated: `import` prints `Session <id> is
+already imported; nothing written.` and, for a Copilot file, the
+`import --enrich` command that adds what the hooks missed.
+
+What is imported:
+
+- Prompts become `user_prompt` events and assistant text becomes
+  `assistant_response` events with `text` and `model`. Copilot messages that
+  are not typed prompts (skill, agent, system and autopilot messages) are
+  skipped. Codex prompts and replies are each read from one record kind, so
+  no text is stored twice. Reasoning, encrypted content, Codex base
+  instructions and the context Codex injects as user and developer messages
+  are never stored.
+- Tool calls become `tool_call` events with `tool_use_id`, paired by call ID
+  with a `tool_result` or, when the tool failed, an `error`. A Codex shell
+  output that reports a non-zero exit code, or a custom tool output that
+  starts with `Script failed`, is an `error`; `exit_code` is stored when the
+  log records it.
+- Each Copilot `session.usage_record` and each Codex `token_usage_record` (or,
+  in a rollout without one, each `token_count` whose total changed) becomes an
+  `assistant_response` with `model`, `provider`, `message_id` and `usage`, so
+  [`cost`](#cost) and the exports count the session's tokens. As for Codex
+  hook sessions, no request event is recorded and `llm_requests` stays 0.
+- Copilot `subagent.started`, `subagent.completed` and `subagent.failed`
+  become `subagent_start` and `subagent_stop`. The subagent's own records stay
+  in the session with `agent_id`, `agent_type`, `is_sidechain` and
+  `context_stream` `sidechain:<id>`.
+- A Copilot `session.error` becomes an `error` event and a `session.resume` a
+  `session_start` with source `resume`.
+- A forked Codex thread's copy of its parent's history is skipped.
+
+Text is cut to 2,000 characters and goes through the same secret redaction as
+hook capture, on unless `AGENT_TRACE_NO_REDACT=1`. Each `session_start`
+records `redaction` as `on` or `off`, so [`health`](#health) reports the mode.
+A record with no usable time takes the time of the record before it. A record
+timed earlier than the one before it keeps its place in file order: its own
+time is stored as `source_timestamp`. Besides the usual counts, the summary
+prints the number of model calls with token usage, how many events were
+recorded out of time order, and the records not imported, by kind, for
+example `Skipped 4 records not imported: hook.start 2, session.info 1,
+user.message (not a prompt) 1`.
+
+#### Enriching a Copilot hook session
+
+Copilot hook payloads carry no response text, model or token usage, and a
+tool denied at the permission prompt leaves its `tool_call` without an
+outcome (see the [capture matrix](capture-matrix.md#github-copilot-cli)).
+`agent-strace import --enrich <events.jsonl>` adds them to the session the
+hooks captured, from that session's own transcript:
+
+- an `assistant_response` with token usage for each model call;
+- an outcome for each tool call the hooks left without one, such as a denied
+  tool, with empty result or error text unless `--with-text` is given;
+- with `--with-text`, the assistant response text and outcome text.
+  **`--with-text` is content-bearing**: it stores the model's replies, which
+  can quote prompts, files and command output.
+
+Each is added once, however often enrichment runs. Only the main agent's
+records are read, because Copilot subagents run under their own hook
+sessions. Added events have a `source_type` that ends in ` (enrichment)`.
+When the session has already ended, they are written between a
+`session_start` (source `resume`, mode `transcript-enrichment`) and a
+`session_end` that names the transcript in `source` (`[OMITTED]` when only
+metadata is added). The session's `total_tokens` and `errors` are updated.
+
+Enrichment never stores content less redacted than the session already holds:
+
+- A session captured with `hook --metadata-only` gets metadata only: models,
+  token counts and message IDs. `--with-text` adds no text and says so.
+- A session whose `session_start` recorded redaction `on`, or whose metadata
+  says it was redacted, is redacted again, whatever the environment says now.
+- A session whose start does not record a redaction mode gets metadata only,
+  with a note.
+
+`--enrich` exits 1 with `Cannot enrich from <path>: <reason>` when the file
+is not a Copilot `events.jsonl` (a Codex rollout is refused: Codex hooks
+already record response text and token usage) or when the store has no
+session with its ID (`import it without --enrich`). It prints `Enriched
+session <id>: added <n> events` and any notes.
+
+To enrich every Copilot hook session as it ends, set `AGENT_STRACE_ENRICH=1`
+in the environment the Copilot hooks run in. `AGENT_STRACE_ENRICH=text` also
+adds response text and is **content-bearing**, as `--with-text` is. The
+`sessionEnd` hook finds the transcript through the `transcriptPath` that
+`agentStop` recorded, else at
+`session-state/<sessionId>/events.jsonl` under `$COPILOT_HOME` (default
+`~/.copilot`). It reads at most
+64 MB for at most 3 seconds, well inside the hook's 10 second timeout. When
+the file is larger or slower, or enrichment fails for any other reason, it
+adds nothing, prints one `agent-strace: enrichment skipped: <reason>` line to
+stderr and the hook still succeeds. With `AGENT_STRACE_ENDPOINT` set, the
+events are in the collector, not the local store, so enrichment is skipped.
+
 ---
 
 ## Replay and inspection
@@ -359,7 +468,7 @@ Traces keep the raw text, which can hold escape codes and line breaks.
 `team-report`, `regression`, `annotate --list`, `optimize`, `audit`,
 `audit-readiness`, `verify`, `policy generate`, `policy backtest`,
 `policy diff`, `policy coverage`, `mcp-scan`, `a2a-tree`, `why`, `timeline`,
-`diff`, `compare`, `postmortem`, `stats` and `list` show each character that
+`diff`, `compare`, `postmortem`, `stats`, `list`, `import --discover` and the record types in the `import` summary show each character that
 Python's `str.isprintable()` rejects as its escape, such as `\x1b`, `\n` or
 `\u202e`, so recorded text cannot move the cursor, hide a command or write to
 the clipboard. `pr-comment` posts
@@ -584,7 +693,7 @@ Provider:  claude (from hook events)
 Finalized: yes
 Events:    6
 Types:     session_start 1, session_end 1, tool_call 1, tool_result 1, user_prompt 1, assistant_response 1
-Redaction: on (recorded by the session start hook)
+Redaction: on (recorded at session start)
 Redacted:  1 of 6 events
 ```
 
@@ -668,12 +777,13 @@ the reasons or the exit code.
 
 - Event types are counted per type, in a fixed order. Only types present in
   the trace are listed.
-- The redaction mode comes from the hook-written `session_start` events. Each
+- The redaction mode comes from the `session_start` events that hooks and the
+  Copilot and Codex transcript imports write. Each
   one records `redaction` as `on` or `off`, including resume and compact
   starts. The mode is `on` or `off` when every session start recorded the same
   value, `mixed` when they differ or only some recorded it, and `not_recorded`
   when none did. Sessions recorded before hooks wrote the field and sessions
-  captured by the MCP proxy, exec wrapper, SDK or an importer read as
+  captured by the MCP proxy, exec wrapper, SDK or another importer read as
   `not_recorded`. When a session's first hook was not SessionStart, that
   implicit start counts as `not_recorded`, so a later resume or compact start
   makes the session `mixed`. A startup session start replaces that metadata,

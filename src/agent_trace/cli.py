@@ -2627,13 +2627,32 @@ def build_parser() -> argparse.ArgumentParser:
     telemetry_sub.add_parser("enable", help="explicitly enable anonymous product telemetry")
     telemetry_sub.add_parser("disable", help="opt out and delete the anonymous installation ID")
 
-    # import (Claude Code JSONL session logs)
+    # import (Claude Code, gh-aw, GitHub Copilot and Codex session logs)
     p_import = sub.add_parser(
-        "import", help="import a Claude Code JSONL session log or a gh-aw aw_session.jsonl file")
+        "import",
+        help="import a Claude Code transcript, gh-aw aw_session.jsonl, GitHub Copilot "
+             "events.jsonl or Codex rollout")
     p_import.add_argument(
-        "path", nargs="?", help="path to a Claude Code .jsonl session file or a gh-aw aw_session.jsonl")
-    p_import.add_argument("--discover", action="store_true", help="list available Claude Code sessions")
+        "path", nargs="?",
+        help="path to a Claude Code .jsonl session file, a gh-aw aw_session.jsonl, a GitHub "
+             "Copilot events.jsonl or a Codex rollout-*.jsonl")
+    p_import.add_argument(
+        "--discover", action="store_true",
+        help="list available Claude Code, GitHub Copilot and Codex sessions")
     p_import.add_argument("--claude-dir", default="~/.claude", help="Claude config directory (default: ~/.claude)")
+    p_import.add_argument(
+        "--copilot-dir", default=None,
+        help="Copilot config directory for --discover (default: $COPILOT_HOME or ~/.copilot)")
+    p_import.add_argument(
+        "--codex-dir", default=None,
+        help="Codex home for --discover (default: $CODEX_HOME or ~/.codex)")
+    p_import.add_argument(
+        "--enrich", action="store_true",
+        help="add a Copilot events.jsonl's token usage and missing tool outcomes to the "
+             "session the hooks captured")
+    p_import.add_argument(
+        "--with-text", action="store_true",
+        help="with --enrich, also add assistant response text (content-bearing)")
 
     # explain
     p_explain = sub.add_parser("explain", help="explain a session in plain English")

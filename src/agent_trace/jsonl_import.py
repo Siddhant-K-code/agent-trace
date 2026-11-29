@@ -8,7 +8,9 @@ Each line is a JSON object with fields like:
 
 This module parses those logs and converts them into agent-trace's
 TraceEvent/SessionMeta format, so they can be replayed, exported,
-and analyzed with all existing agent-trace commands.
+and analyzed with all existing agent-trace commands. It also routes the
+other logs ``agent-strace import`` reads: gh-aw ``aw_session.jsonl`` files,
+GitHub Copilot ``events.jsonl`` files and Codex rollouts.
 """
 
 from __future__ import annotations
@@ -16,11 +18,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import stat
 import sys
 from pathlib import Path
 from typing import Any, Iterator
 
+from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_number, usable_time
 from .pairing import KeyedPairer, link_response
 from .redact import redact_data
@@ -30,12 +34,6 @@ from .transcript_import import transcript_format
 # Record types that only a Claude Code transcript writes. A log without one
 # is not a Claude transcript, whatever the file is called.
 _CLAUDE_RECORD_TYPES = ("user", "assistant", "system", "summary")
-
-# transcript_format() name -> (what the file is, agent, `setup --cli` value).
-_OTHER_AGENT_LOGS = {
-    "codex": ("a Codex rollout", "Codex", "codex"),
-    "copilot": ("a GitHub Copilot CLI events.jsonl", "Copilot", "copilot"),
-}
 
 _TOKEN_KEYS = (
     "input_tokens",
@@ -113,29 +111,24 @@ class _UnreadableLog(OSError):
     """The session log exists but cannot be opened or read."""
 
 
-_IMPORT_FORMATS = "Claude Code transcripts and gh-aw aw_session.jsonl files"
+_IMPORT_FORMATS = (
+    "Claude Code transcripts, gh-aw aw_session.jsonl files, GitHub Copilot "
+    "events.jsonl files and Codex rollouts"
+)
 
 
 class NotClaudeTranscript(ValueError):
-    """The log is not a Claude Code transcript.
+    """No line of the log is a Claude Code transcript record.
 
-    ``format`` is ``codex`` or ``copilot`` when the first record shows the log
-    is that agent's, else ``""``: no line is a Claude transcript record.
+    ``format`` is always ``""``: a Codex rollout or a Copilot ``events.jsonl``
+    is imported by :mod:`agent_trace.agent_transcript_import` instead.
     """
 
     def __init__(self, fmt: str = "") -> None:
         self.format = fmt
-        if fmt in _OTHER_AGENT_LOGS:
-            what, agent, cli = _OTHER_AGENT_LOGS[fmt]
-            message = (
-                f"it is {what}; import reads {_IMPORT_FORMATS} only. "
-                f"Capture {agent} with hooks: agent-strace setup --cli {cli}"
-            )
-        else:
-            message = (
-                f"no Claude Code transcript records; import reads {_IMPORT_FORMATS} only"
-            )
-        super().__init__(message)
+        super().__init__(
+            f"no Claude Code transcript records; import reads {_IMPORT_FORMATS} only"
+        )
 
 
 def _log_lines(path: Path) -> Iterator[str]:
@@ -163,29 +156,83 @@ def _aw_session_record(raw: dict[str, Any]) -> bool:
     return raw.get("type") == HEADER_TYPE or looks_like_aw_record(raw)
 
 
-def cmd_import(args: argparse.Namespace) -> int:
-    """Import a Claude Code JSONL session log or a gh-aw aw_session.jsonl file (CLI handler)."""
-    from .aw_session_import import import_summary
+def _discover(args: argparse.Namespace) -> int:
+    from .agent_transcript_import import discover_transcripts
 
-    store = TraceStore(args.trace_dir)
+    sessions = discover_claude_sessions(args.claude_dir)
+    others = discover_transcripts(
+        getattr(args, "copilot_dir", None), getattr(args, "codex_dir", None),
+    )
+    if not sessions and not others:
+        sys.stderr.write("No Claude Code, GitHub Copilot or Codex sessions found.\n")
+        return 1
 
-    if args.discover:
-        sessions = discover_claude_sessions(args.claude_dir)
-        if not sessions:
-            sys.stderr.write("No Claude Code sessions found.\n")
-            return 1
-
+    if sessions:
         sys.stdout.write(f"\nFound {len(sessions)} Claude Code sessions:\n\n")
         for s in sessions:
             sys.stdout.write(
                 f"  {s['session_id'][:12]}  {s['size_kb']:>6} KB  {s['project']}\n"
             )
-        sys.stdout.write("\nImport with: agent-strace import <path-to-session.jsonl>\n")
-        return 0
+    for fmt, title in (("copilot", "GitHub Copilot sessions"), ("codex", "Codex rollouts")):
+        found = [entry for entry in others if entry["format"] == fmt]
+        if not found:
+            continue
+        sys.stdout.write(f"\nFound {len(found)} {title}:\n\n")
+        for entry in found:
+            where = inert(entry["cwd"]) if entry["cwd"] else inert(str(entry["path"]))
+            sys.stdout.write(
+                f"  {inert(entry['session_id'][:12]):<12}  {entry['size_kb']:>6} KB  {where}\n"
+            )
+            if entry["cwd"]:
+                sys.stdout.write(f"  {'':12}  {'':>9}  {inert(str(entry['path']))}\n")
+    sys.stdout.write("\nImport with: agent-strace import <path-to-session.jsonl>\n")
+    return 0
+
+
+def _enrich(args: argparse.Namespace, store: TraceStore) -> int:
+    from .agent_transcript_import import TranscriptImportError, enrich_session
+
+    try:
+        session_id, added, notes = enrich_session(
+            store, args.path, with_text=bool(getattr(args, "with_text", False)),
+        )
+    except FileNotFoundError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+    except _UnreadableLog as e:
+        sys.stderr.write(f"Cannot read session log {args.path}: {e.strerror}\n")
+        return 1
+    except (TranscriptImportError, ValueError) as e:
+        sys.stderr.write(f"Cannot enrich from {args.path}: {e}\n")
+        return 1
+    noun = "event" if added == 1 else "events"
+    sys.stderr.write(f"Enriched session {session_id}: added {added} {noun}\n")
+    for note in notes:
+        sys.stderr.write(f"  Note: {note}\n")
+    return 0
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    """Import a session log (CLI handler): see :data:`_IMPORT_FORMATS`."""
+    from .agent_transcript_import import import_summary as transcript_summary
+    from .aw_session_import import import_summary
+
+    store = TraceStore(args.trace_dir)
+
+    if args.discover:
+        return _discover(args)
 
     if not args.path:
         sys.stderr.write("Usage: agent-strace import <session.jsonl>\n")
+        sys.stderr.write("       agent-strace import --enrich [--with-text] <events.jsonl>\n")
         sys.stderr.write("       agent-strace import --discover\n")
+        return 1
+
+    with_text = getattr(args, "with_text", False)
+    if getattr(args, "enrich", False):
+        return _enrich(args, store)
+    if with_text:
+        sys.stderr.write("--with-text needs --enrich\n")
         return 1
 
     try:
@@ -201,25 +248,52 @@ def cmd_import(args: argparse.Namespace) -> int:
         return 1
 
     if not written:
+        hint = ""
+        try:
+            fmt = _first_line_format(args.path)
+        except OSError:
+            fmt = ""
+        if fmt == "copilot":
+            hint = (
+                "  The Copilot hooks may have captured it. To add the transcript's token usage "
+                "and missing tool outcomes:\n"
+                f"  agent-strace import --enrich {shlex.quote(str(args.path))}\n"
+            )
+        elif fmt == "codex":
+            hint = "  The Codex hooks may have captured it.\n"
         sys.stderr.write(
             f"Session {session_id} is already imported; nothing written.\n"
+            f"{hint}"
             f"  To import it again, delete {store.base_dir / session_id} first.\n"
         )
         return 0
 
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
+    extra = transcript_summary(events)
+    if extra:
+        counts = f"  {meta.tool_calls} tool calls, {meta.total_tokens} tokens\n"
+    else:
+        counts = (
+            f"  {meta.tool_calls} tool calls, "
+            f"{meta.llm_requests} LLM requests, "
+            f"{meta.total_tokens} tokens\n"
+        )
 
     sys.stderr.write(
         f"Imported session {session_id}\n"
-        f"  {meta.tool_calls} tool calls, "
-        f"{meta.llm_requests} LLM requests, "
-        f"{meta.total_tokens} tokens\n"
+        f"{counts}"
         f"  {len(events)} events\n"
-        f"{import_summary(events)}"
+        f"{extra or import_summary(events)}"
         f"  Replay with: agent-strace replay {session_id}\n"
     )
     return 0
+
+
+def _first_line_format(path: str | Path) -> str:
+    from .agent_transcript_import import _first_record
+
+    return transcript_format(_first_record(_resolve(path)))
 
 
 def _parse_iso_timestamp(ts: object) -> float:
@@ -351,19 +425,24 @@ def import_jsonl(
     trace_dir: str | None = None,
     *,
     merge: bool = False,
+    agent_transcripts: bool = True,
 ) -> str:
     """Import a Claude Code JSONL session log into agent-trace format.
 
     A gh-aw ``aw_session.jsonl`` file, whose first record is a
     ``session.format`` header, is read by
-    :func:`agent_trace.aw_session_import.import_aw_session` instead.
+    :func:`agent_trace.aw_session_import.import_aw_session` instead, and a
+    GitHub Copilot ``events.jsonl`` or a Codex rollout by
+    :func:`agent_trace.agent_transcript_import.import_transcript`.
 
     If the store already holds a session with the log's ID, nothing is
     written and that ID is returned, so importing a file again does not
     duplicate its events. With ``merge=True`` the existing session's
     metadata is replaced and this log's events are appended to it instead;
     ``skills --from-claude`` uses this to merge transcripts that share a
-    session ID.
+    session ID. With ``agent_transcripts=False`` a Copilot ``events.jsonl``
+    or a Codex rollout raises :class:`NotClaudeTranscript` instead of being
+    imported, so ``skills --from-claude`` reads only Claude Code sessions.
 
     Parameters
     ----------
@@ -387,9 +466,12 @@ def import_jsonl(
     OSError
         The log cannot be opened or read.
     NotClaudeTranscript
-        A ``ValueError``: the log is a Codex rollout or a Copilot
-        ``events.jsonl``, or no line is a Claude Code transcript record.
-        Nothing is written.
+        A ``ValueError``: no line is a Claude Code transcript record, and
+        the log is no other format import reads. Nothing is written.
+    TranscriptImportError
+        A ``ValueError``: the log is a Copilot ``events.jsonl`` or a Codex
+        rollout that cannot be imported, such as a Codex Guardian review
+        thread. Nothing is written.
     AwSessionFormatError
         A ``ValueError``: the log is an aw_session file whose
         ``session.format`` header is missing, malformed, or names a version
@@ -400,11 +482,12 @@ def import_jsonl(
     """
     if store is None:
         store = TraceStore(resolve_trace_dir(trace_dir))
-    return _import_jsonl(path, store, merge=merge)[0]
+    return _import_jsonl(path, store, merge=merge, agent_transcripts=agent_transcripts)[0]
 
 
 def _import_jsonl(
-    path: str | Path, store: TraceStore, *, merge: bool = False
+    path: str | Path, store: TraceStore, *, merge: bool = False,
+    agent_transcripts: bool = True,
 ) -> tuple[str, bool]:
     """Import ``path`` into ``store``; returns ``(session_id, written)``.
 
@@ -476,10 +559,17 @@ def _import_jsonl(
 
         return import_aw_session(path, store, merge=merge)
 
+    if other_format and not agent_transcripts:
+        raise NotClaudeTranscript()
+    if other_format:
+        from .agent_transcript_import import import_transcript
+
+        return import_transcript(path, store, other_format, merge=merge)
+
     # Refused before the file-name fallback, so a log that is not a Claude
     # transcript never becomes a session named after its file, like "events".
-    if other_format or not claude_records:
-        raise NotClaudeTranscript(other_format)
+    if not claude_records:
+        raise NotClaudeTranscript()
 
     # Only Claude's own sessionId becomes gen_ai.conversation.id; the file-name
     # fallback below is not a native conversation ID.

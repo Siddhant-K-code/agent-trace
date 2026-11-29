@@ -2080,7 +2080,7 @@ def load_claude_history(claude_dir: str, trace_dir: str) -> tuple[TraceStore, in
         try:
             # Silences the per-event redaction notices.
             with contextlib.redirect_stderr(io.StringIO()):
-                import_jsonl(found["path"], store=store, merge=True)
+                import_jsonl(found["path"], store=store, merge=True, agent_transcripts=False)
             imported += 1
         # OSError: the log cannot be read. ValueError: the log is not a
         # Claude Code transcript (NotClaudeTranscript), neither the log nor

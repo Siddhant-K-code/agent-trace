@@ -561,8 +561,9 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
 # json.loads raises RecursionError on this on every CI Python (see test_optimize.py).
 TOO_DEEP = b"[" * 1_000_000 + b"]" * 1_000_000
 _ABSENT = object()
-NO_CLAUDE_RECORDS = ("no Claude Code transcript records; import reads Claude Code transcripts "
-                     "and gh-aw aw_session.jsonl files only")
+NO_CLAUDE_RECORDS = ("no Claude Code transcript records; import reads Claude Code transcripts, "
+                     "gh-aw aw_session.jsonl files, GitHub Copilot events.jsonl files and "
+                     "Codex rollouts only")
 
 
 def _entry(sid="good1", **over):
@@ -1057,7 +1058,7 @@ class TestMalformedLog(unittest.TestCase):
         self.assertEqual(err, f"Cannot import {path}: {NO_CLAUDE_RECORDS}\n")
         self.assertEqual(self._session_dirs(), [])
 
-    def test_codex_rollout_is_refused(self):
+    def test_codex_rollout_is_imported_as_codex_not_claude(self):
         meta = {"timestamp": "2026-01-01T00:00:00.000Z", "type": "session_meta",
                 "payload": {"id": "rollout1", "timestamp": "2026-01-01T00:00:00.000Z",
                             "cwd": "/w", "cli_version": "0.143.0", "source": "cli"}}
@@ -1069,18 +1070,16 @@ class TestMalformedLog(unittest.TestCase):
 
         code, err = self._cli(path)
 
-        self.assertEqual(code, 1)
-        self.assertEqual(
-            err, f"Cannot import {path}: it is a Codex rollout; import reads Claude Code transcripts "
-                 "and gh-aw aw_session.jsonl files only. "
-                 "Capture Codex with hooks: agent-strace setup --cli codex\n")
-        self.assertEqual(self._session_dirs(), [])
-        with self.assertRaises(jsonl_import.NotClaudeTranscript) as ctx:
-            self._import(path)
-        self.assertEqual(ctx.exception.format, "codex")
-        self.assertEqual(self._session_dirs(), [])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(err.startswith("Imported session rollout1\n"), err)
+        self.assertEqual(self._session_dirs(), ["rollout1"])
+        events = self._events("rollout1")
+        self.assertEqual(events[0]["data"]["mode"], "codex-transcript-import")
+        self.assertEqual([event["data"]["tool_name"] for event in events
+                          if event["event_type"] == EventType.TOOL_CALL.value], ["exec_command"])
+        self.assertEqual(self._prompts("rollout1"), [])
 
-    def test_copilot_events_are_refused_every_time(self):
+    def test_copilot_events_import_once(self):
         start = {"type": "session.start", "id": "e1", "parentId": None,
                  "timestamp": "2026-01-01T00:00:00.000Z",
                  "data": {"sessionId": "cp1", "version": 1, "producer": "copilot-agent",
@@ -1089,14 +1088,17 @@ class TestMalformedLog(unittest.TestCase):
         prompt = {"type": "user.message", "id": "e2", "parentId": "e1",
                   "timestamp": "2026-01-01T00:00:01.000Z", "data": {"content": "hi"}}
         path = self._write("events.jsonl", [start, prompt])
-        expected = (f"Cannot import {path}: it is a GitHub Copilot CLI events.jsonl; import reads "
-                    "Claude Code transcripts and gh-aw aw_session.jsonl files only. "
-                    "Capture Copilot with hooks: "
-                    "agent-strace setup --cli copilot\n")
 
-        for _ in range(2):
-            self.assertEqual(self._cli(path), (1, expected))
-        self.assertEqual(self._session_dirs(), [])
+        code, err = self._cli(path)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(err.startswith("Imported session cp1\n"), err)
+        self.assertEqual(self._cli(path), (0, (
+            "Session cp1 is already imported; nothing written.\n"
+            "  The Copilot hooks may have captured it. To add the transcript's token usage "
+            "and missing tool outcomes:\n"
+            f"  agent-strace import --enrich {path}\n"
+            f"  To import it again, delete {self.trace / 'cp1'} first.\n")))
+        self.assertEqual(self._session_dirs(), ["cp1"])
 
     def test_log_without_claude_records_gets_no_file_name_session(self):
         # A session.start from another producer is not recognised as Copilot.

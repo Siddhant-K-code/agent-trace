@@ -914,7 +914,7 @@ class TestEventTypesAndRedaction(_HealthBase):
             "Events:    6\n"
             "Types:     session_start 1, session_end 1, tool_call 1, tool_result 1, "
             "user_prompt 1, assistant_response 1\n"
-            "Redaction: on (recorded by the session start hook)\n"
+            "Redaction: on (recorded at session start)\n"
             "Redacted:  0 of 6 events\n",
             out,
         )
@@ -953,7 +953,7 @@ class TestEventTypesAndRedaction(_HealthBase):
         })
         _, out, _ = self.run_health("claudered0000003")
         self.assertIn(
-            "Redaction: off (recorded by the session start hook)\nRedacted:  0 of 6 events\n",
+            "Redaction: off (recorded at session start)\nRedacted:  0 of 6 events\n",
             out,
         )
 

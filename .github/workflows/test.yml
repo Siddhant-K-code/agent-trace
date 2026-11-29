@@ -90,6 +90,7 @@ jobs:
           tests.test_sdk_integrations.TestStrandsSessions
           tests.test_optimize.TestApplyUnderNonUtf8Locale
           tests.test_export_output
+          tests.test_agent_transcript_import
         env:
           PYTHONPATH: src
           # Redirected stdout defaults to cp1252, which cannot print the

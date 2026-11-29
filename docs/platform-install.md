@@ -247,7 +247,7 @@ in the current project. See [live capture verification](setup.md#live-capture-ve
   ```bash
   agent-strace list
   agent-strace export <session-id> --format ndjson | head -1
-  agent-strace health <session-id>    # Redaction: on (recorded by the session start hook)
+  agent-strace health <session-id>    # Redaction: on (recorded at session start)
   ```
 
   A session without `"capture": "metadata-only"` was recorded by a non-managed

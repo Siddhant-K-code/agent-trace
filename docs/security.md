@@ -67,7 +67,16 @@ Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED
 
 For capture without prompts, responses, or tool input and output, use `agent-strace hook --metadata-only`, which `setup --managed` configures. See [Platform-team install](platform-install.md).
 
-Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
+Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files and Codex rollouts. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
+
+### Copilot transcript enrichment
+
+[`agent-strace import --enrich`](commands.md#enriching-a-copilot-hook-session) adds token usage and missing tool outcomes from a Copilot `events.jsonl` to the session its hooks captured. By default it adds metadata only: models, token counts, message IDs and tool outcomes without their text. Two options are **content-bearing**: they store the model's response text and tool outcome text, which can quote prompts, files and command output. Leave them off where prompts and responses must not be stored.
+
+- `agent-strace import --enrich --with-text <events.jsonl>`
+- `AGENT_STRACE_ENRICH=text` in the Copilot hooks' environment, which enriches each session when it ends. `AGENT_STRACE_ENRICH=1` adds metadata only.
+
+Enrichment never stores content less redacted than the session already holds. A session captured with `hook --metadata-only` gets metadata only, even with `--with-text` or `AGENT_STRACE_ENRICH=text`. A session that recorded redaction `on` is redacted again, whatever the environment says when enrichment runs. A session that recorded no redaction mode gets metadata only.
 
 ---
 

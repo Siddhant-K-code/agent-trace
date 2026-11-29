@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from importlib import resources
 from typing import Any, Sequence, TextIO
 
+from .agent_transcript_import import TRANSCRIPT_START_MODES
 from .backfill import hook_agent_names
 from .disclosure import count_redacted_events
 from .evidence_health import (
@@ -54,8 +55,8 @@ REDACTION_MIXED = "mixed"
 REDACTION_NOT_RECORDED = "not_recorded"
 _RECORDED_REDACTION_MODES = (REDACTION_ON, REDACTION_OFF)
 _REDACTION_LABELS = {
-    REDACTION_ON: "on (recorded by the session start hook)",
-    REDACTION_OFF: "off (recorded by the session start hook)",
+    REDACTION_ON: "on (recorded at session start)",
+    REDACTION_OFF: "off (recorded at session start)",
     REDACTION_NOT_RECORDED: "not recorded (this trace does not show whether redaction was on)",
 }
 
@@ -335,7 +336,9 @@ class RedactionState:
 def _session_start_redaction(event: TraceEvent) -> str:
     data = event.data if isinstance(event.data, dict) else {}
     mode = data.get(REDACTION_MODE_KEY)
-    if mode in _RECORDED_REDACTION_MODES and hook_agent_names([event]):
+    if mode in _RECORDED_REDACTION_MODES and (
+        hook_agent_names([event]) or data.get("mode") in TRANSCRIPT_START_MODES
+    ):
         return mode
     return REDACTION_NOT_RECORDED
 
@@ -343,8 +346,9 @@ def _session_start_redaction(event: TraceEvent) -> str:
 def redaction_state_for(meta: SessionMeta, events: Sequence[TraceEvent]) -> RedactionState:
     """Report redaction from what the trace records, without guessing the mode.
 
-    Only hooks record the mode, on each ``session_start`` they write. Older
-    traces and other capture paths read as ``not_recorded``. When the first
+    Hooks record the mode on each ``session_start`` they write, and so do
+    Copilot and Codex transcript imports and enrichment. Older traces and
+    other capture paths read as ``not_recorded``. When the first
     hook was not SessionStart and resume or compact kept that metadata, the
     implicit start counts as ``not_recorded``. Zero redacted events does not
     prove that redaction was on.
