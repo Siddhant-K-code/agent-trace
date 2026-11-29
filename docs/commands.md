@@ -483,7 +483,9 @@ A session whose checkpoint records no usable agent session ID is named
 
 A session already in the trace store is not imported again, whether the hooks
 captured it, it was imported from the agent's transcript, or an earlier
-`import --entire` wrote it. It is left as it is, and one line goes to stderr:
+`import --entire` wrote it. That includes a Claude Code JSONL import, which
+names the session by the agent's full session ID. It is left as it is, and
+one line goes to stderr:
 `Skipped session <id> from checkpoint <checkpoint ID>: already in the store
 (captured by hooks or imported before); nothing written`. Each imported
 session prints `Imported session <id> (<agent>, <n> events) from checkpoint

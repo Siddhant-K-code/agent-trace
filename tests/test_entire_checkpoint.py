@@ -33,7 +33,7 @@ from agent_trace.entire_checkpoint import (
 )
 from agent_trace.health import assess_session, cmd_health, load_capture_matrix, redaction_state_for
 from agent_trace.hooks import _PROVIDER_ENV, hook_main
-from agent_trace.jsonl_import import cmd_import
+from agent_trace.jsonl_import import cmd_import, import_jsonl
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.reviewability import cmd_review
 from agent_trace.share import cmd_share
@@ -732,6 +732,28 @@ class TestImportEntire(_EntireRepo):
         self.assertEqual(code, 0)
         self.assertIn(f"Skipped session {LOCAL}", err)
         self.assertEqual(self.snapshot(LOCAL), before)
+
+    def test_session_imported_from_claude_code_jsonl_is_not_imported_again(self):
+        transcript = self.tmp / "claude.jsonl"
+        records = [
+            {"type": "user", "sessionId": NATIVE, "gitBranch": "main", "version": "2.1.50",
+             "timestamp": "2026-01-02T10:00:00Z", "uuid": "u1",
+             "message": {"role": "user", "content": "Add slugify to textkit.py"}},
+        ]
+        transcript.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        session_id = import_jsonl(transcript, store=TraceStore(self.trace_dir))
+        self.assertEqual(session_id, NATIVE)
+        before = self.snapshot(NATIVE)
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertEqual(
+            err,
+            f"Skipped session {LOCAL} from checkpoint {CLAUDE_ID}: already in the store "
+            "(captured by hooks or imported before); nothing written\n",
+        )
+        self.assertEqual(self.snapshot(NATIVE), before)
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+        self.assertEqual([m.session_id for m in TraceStore(self.trace_dir).list_sessions()], [NATIVE])
 
     def test_health_share_and_cognitive_debt_read_the_imported_session(self):
         self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)

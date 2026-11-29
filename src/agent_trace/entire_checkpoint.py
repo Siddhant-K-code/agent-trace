@@ -822,15 +822,38 @@ def read_entire_sessions(
     return read
 
 
-def import_session(store: TraceStore, session: ImportedSession) -> bool:
+def _stored_names(store: TraceStore) -> set[str]:
+    """Return every session ID and agent session ID the store holds."""
+    names: set[str] = set()
+    for meta in store.list_sessions():
+        names.add(meta.session_id)
+        if meta.conversation_id:
+            names.add(meta.conversation_id)
+    return names
+
+
+def import_session(
+    store: TraceStore, session: ImportedSession, stored: set[str] | None = None,
+) -> bool:
     """Write a session to a store; return False when it is already there.
 
     A session already in the store, captured by hooks or imported from a
-    transcript or a checkpoint, has the same ID and is left as it is.
+    transcript or a checkpoint, has the same ID and is left as it is. With
+    ``stored`` (from :func:`_stored_names`), a session stored under the
+    agent's full session ID, as a Claude Code JSONL import names it, or
+    recording that ID as its conversation ID, is left as it is too.
+    ``stored`` gains the names of a session that is written.
     """
+    native = session.meta.conversation_id
+    if stored is not None and native and native in stored:
+        return False
     if store.create_session(session.meta, if_missing=True) is None:
         return False
     store.append_events(session.meta.session_id, session.events)
+    if stored is not None:
+        stored.add(session.meta.session_id)
+        if native:
+            stored.add(native)
     return True
 
 
@@ -839,7 +862,10 @@ def import_sessions(store: TraceStore, sessions: Sequence[ImportedSession]) -> l
 
     Return ``(session_id, created)`` for each.
     """
-    return [(session.meta.session_id, import_session(store, session)) for session in sessions]
+    stored = _stored_names(store)
+    return [
+        (session.meta.session_id, import_session(store, session, stored)) for session in sessions
+    ]
 
 
 @contextlib.contextmanager
@@ -887,11 +913,12 @@ def cmd_import_entire(args: argparse.Namespace) -> int:
         sys.stderr.write("import: no Entire session was read\n")
         return 1
     failed = 0
+    stored = _stored_names(store)
     for session in read.sessions:
         session_id = session.meta.session_id
         source = f"checkpoint {', '.join(session.checkpoint_ids)}"
         try:
-            created = import_session(store, session)
+            created = import_session(store, session, stored)
         except (OSError, ValueError) as exc:
             failed += 1
             sys.stderr.write(
