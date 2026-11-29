@@ -1,0 +1,15 @@
+Add CSV import to the spreadsheet (#43)
+
+* Add CSV import
+
+Co-Authored-By: Claude Opus 4.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011CUxAbCdEfGhJkLmNoPqRs
+
+* Handle quoted cells
+
+Claude-Session: https://claude.ai/code/session_011CUxAbCdEfGhJkLmNoPqRs
+
+---------
+
+Co-authored-by: Claude <noreply@anthropic.com>
+Co-authored-by: octocat <octocat@users.noreply.github.com>

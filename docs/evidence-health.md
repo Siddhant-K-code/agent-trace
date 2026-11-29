@@ -121,8 +121,10 @@ A declared blind spot makes the result `partial` even when the observed event st
 ## External evidence
 
 Other tools record evidence that agent-strace did not capture. `health`,
-`review` and `pr-comment --review` can read three kinds of it with
-`--commits RANGE` and `--otel-logs FILE`. Each one is reported as an external
+`review` and `pr-comment --review` can read it with `--commits RANGE` and
+`--otel-logs FILE`: Entire checkpoints, Copilot cloud agent commits, Claude
+Code session links, declared AI assistance, and Claude Code OpenTelemetry
+logs. Each one is reported as an external
 signal with a source, a status and a confidence. Signals are reported, not
 graded: they never change the health status, a review finding's status, the
 threshold result or the exit code. A trailer alone never shows that the
@@ -142,8 +144,10 @@ an agent took part. A `present`, `unpushed`, or `inconclusive` signal counts,
 with two exceptions that only describe the input: the `commit_trailers`
 signal for a range that could not be read or has no commits, and a signal with
 `facts.read_error` set, such as a logs file that could not be read. A
-`missing` signal never counts. The GitHub Action uses it to decide whether to
-post a PR comment when there is no session. It is not graded.
+`missing` signal never counts. Declared assistance counts too: a pull request
+whose commits carry an `Assisted-by` or `Generated-by` trailer or an agent
+co-author line, such as the Copilot app's, shows agent involvement. The GitHub
+Action uses it to decide whether to post a PR comment when there is no session. It is not graded.
 
 Nothing is fetched. Remote state is read only from local remote-tracking refs,
 so a stale fetch can make pushed evidence read as unpushed. With
@@ -217,6 +221,70 @@ the log itself was not found or read. The detail gives the count of agent
 commits, and `facts` lists them with `agent_authored` and `agent_coauthored`
 counts.
 
+### Claude Code sessions and declared assistance
+
+Four more commit signals show that an agent took part. They are read on every
+line of every commit in the range, like `Agent-Logs-Url`, so squash-merge
+bodies count. They differ from the signals above in one way: they are added
+only when found. These lines are optional and easy to strip, and Claude Code
+users can turn them off with `attribution: false`, so a range without them
+gets no `missing` signal. Their absence never shows that no agent took part.
+
+**`claude_session`.** In a Claude Code on the web or Remote Control session,
+Claude Code tells Claude to add a
+`Claude-Session: https://claude.ai/code/session_<id>` trailer to its commits,
+unless `attribution.sessionUrl` is `false`. Because the model writes the line,
+it can be missing or reworded. There is one signal per distinct value, and
+`facts.commits` lists the commits that carry it.
+
+**`assisted_by` and `generated_by`.** Some projects ask contributors to
+declare AI assistance with a trailer that names the tool instead of a
+co-author line. Fedora recommends `Assisted-by:` with free text, such as
+`Assisted-by: generic LLM chatbot`. The Apache Software Foundation recommends
+`Generated-by: <Name of Tool> <Version>`, which Apache projects such as Flink
+and Kafka use. Each trailer is its own source, with one signal per distinct
+value. `facts.value` is the value as written, with whitespace collapsed.
+
+Older Linux kernel commits also carry `Assisted-by`. The kernel's 7.2 docs
+asked for `Assisted-by: AGENT_NAME:MODEL_VERSION [TOOL1] [TOOL2]`, such as
+`Assisted-by: Claude:claude-3-opus coccinelle sparse`, 7.3 reduced it to
+`Assisted-by: LLM [TOOL1] [TOOL2]`, and the kernel removed the tag on
+2026-10-13. When the first word of an `Assisted-by` value has the 7.2
+`AGENT:MODEL` form, `facts` also has `agent`, `model`, and the remaining words
+as `tools`.
+
+A value that is not short plain text (letters, digits, spaces and
+`._:+/()[],@-`, at most 100 characters) is never printed: its signals share an
+empty subject and `facts.value` is `null`.
+
+**`agent_coauthor`.** Agents add a `Co-authored-by` line with a fixed
+address. The address identifies the agent; the name is reported in
+`facts.names` but never used to match, because Claude Code puts the model in
+it, such as `Claude Opus 4.5`:
+
+| Address | Agent (`subject` and `facts.agent`) |
+|---|---|
+| `noreply@anthropic.com` | `claude_code`, Claude Code |
+| `noreply@openai.com` | `codex`, OpenAI Codex |
+| `cursoragent@cursor.com` | `cursor`, Cursor |
+| `223556219+Copilot@users.noreply.github.com` | `copilot`, the GitHub Copilot CLI and app |
+
+There is one signal per agent. The Copilot cloud agent co-author is reported
+only by the `copilot_agent_logs` signal above.
+
+| Signal | Status | Confidence |
+|---|---|---|
+| A `Claude-Session` trailer with a claude.ai session URL | `present` | low. The session is not read, and it may be private. |
+| A `Claude-Session` trailer with any other value | `inconclusive` | medium |
+| An `Assisted-by` or `Generated-by` trailer | `inconclusive` | medium. It declares assistance but links no session log. |
+| A `Co-authored-by` line with an agent address | `inconclusive` | medium. It shows the agent took part but links no session log. |
+| None of these in the range | no signal | |
+
+At most 500 commits are read, as for the signals above, so a commit count can
+be a floor. JSON output names the source of each signal, so a consumer can
+tell a declaration (`assisted_by`, `generated_by`, `agent_coauthor`) from a
+link to evidence (`claude_session`).
+
 ### Claude Code OpenTelemetry
 
 `--otel-logs` reads a Claude Code OpenTelemetry logs export: an OTLP JSON
@@ -252,7 +320,20 @@ matching safety event are reported as `rejects_without_safety_event`.
   [Tracking GitHub Copilot's sessions](https://docs.github.com/copilot/how-tos/use-copilot-agents/coding-agent/track-copilot-sessions),
   and the live example [Siddhant-K-code/agent-trace-demo#3](https://github.com/Siddhant-K-code/agent-trace-demo/pull/3).
 - Claude Code: [Monitoring](https://code.claude.com/docs/en/monitoring-usage),
-  sections Safety event, Tool decision event and Calls without a safety event.
+  sections Safety event, Tool decision event and Calls without a safety event,
+  and the [settings reference](https://code.claude.com/docs/en/settings-reference)
+  for `attribution`, `attribution.commit` and `attribution.sessionUrl`.
+- `Assisted-by` and `Generated-by`: Fedora's
+  [AI-assisted contributions policy](https://docs.fedoraproject.org/en-US/council/policy/ai-contribution-policy/),
+  the ASF's [generative tooling guidance](https://www.apache.org/legal/generative-tooling.html),
+  and the Linux kernel's AI coding assistants guidance in
+  [7.2](https://www.kernel.org/doc/html/v7.2/process/coding-assistants.html#attribution)
+  and [7.3](https://www.kernel.org/doc/html/v7.3/process/coding-assistants.html#attribution),
+  removed by torvalds/linux@1e035297ffda.
+- Agent co-author addresses: the Claude Code settings reference above, the
+  `codex-rs/ext/git-attribution` source in
+  [openai/codex](https://github.com/openai/codex), and commits made by Cursor's
+  agent and by the GitHub Copilot app.
 
 ## Integration boundary
 
