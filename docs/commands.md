@@ -509,7 +509,7 @@ Exit codes:
 |---|---|
 | `0` | Every session read was imported or skipped as already in the store |
 | `1` | No session was read, because every checkpoint was missing, unreadable or held no agent session, or a session could not be written to the store, such as one that was erased |
-| `2` | No checkpoint ID or range, an invalid checkpoint ID, a path, `--discover`, `--enrich` or `--with-text` with `--entire`, `--commits` without `--entire`, or a `--commits` value that is not a revision range or that git cannot read |
+| `2` | No checkpoint ID or range, an invalid checkpoint ID, a path, `--discover`, `--enrich` or `--with-text` with `--entire`, `--commits` without `--entire`, or a `--commits` value that is not a revision range, that git cannot read or that has more than 500 commits |
 
 ---
 

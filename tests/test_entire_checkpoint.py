@@ -908,6 +908,18 @@ class TestImportEntire(_EntireRepo):
         self.assertEqual(got, 1)
         self.assertIn("no Entire session was read", err)
 
+    def test_import_range_over_the_commit_cap_exits_2(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.commit("chore: two")
+        self.commit("chore: three")
+        with patch.object(entire_checkpoint, "MAX_COMMITS", 2):
+            got, out, err = self.run_cmd(cmd_import, "import", "--entire",
+                                         "--commits", f"{self.base}..HEAD")
+        self.assertEqual((got, out), (2, ""))
+        self.assertIn("has more than 2 commits", err)
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
