@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -1738,11 +1740,25 @@ class TestRefusedSessions(unittest.TestCase):
                     TraceEvent.from_json(line)
 
     def test_writers_refuse_an_event_nested_too_deeply_and_write_nothing(self):
-        def event(levels):
+        @dataclass
+        class Node:
+            child: Any
+
+        def nested_dicts(levels):
             # Built in Python: json.loads cannot read 3,000 levels on 3.10 and 3.11.
             data = "x"
             for _ in range(levels - 1):
                 data = {"a": data}
+            return data
+
+        def nested_dataclasses(levels):
+            # asdict writes each Node as an object one level under its parent.
+            node = "x"
+            for _ in range(levels - 2):
+                node = Node(node)
+            return {"a": node}
+
+        def event(data):
             return TraceEvent(EventType.TOOL_CALL, timestamp=1.0, data=data, tenant_id="")
 
         writers = {
@@ -1750,19 +1766,21 @@ class TestRefusedSessions(unittest.TestCase):
             "append_events": lambda session_id, e: self.store.append_events(session_id, [e]),
             "to_json": lambda session_id, e: e.to_json(),
         }
-        for levels in (MAX_EVENT_DEPTH + 1, TOO_DEEP_TO_COPY):
-            for name, write in writers.items():
-                with self.subTest(levels=levels, writer=name):
-                    session_id = write_session_lines(self.store, [event_line()])
-                    before = tree_snapshot(self.store.base_dir)
-                    with self.assertRaisesRegex(
-                        ValueError, f"^event nests more than {MAX_EVENT_DEPTH} levels$"
-                    ):
-                        write(session_id, event(levels))
-                    self.assertEqual(tree_snapshot(self.store.base_dir), before)
-        session_id = write_session_lines(self.store, [event_line()])
-        self.store.append_event(session_id, event(MAX_EVENT_DEPTH))
-        self.assertEqual(len(self.store.load_events(session_id)), 2)
+        for build in (nested_dicts, nested_dataclasses):
+            for levels in (MAX_EVENT_DEPTH + 1, TOO_DEEP_TO_COPY):
+                for name, write in writers.items():
+                    with self.subTest(build.__name__, levels=levels, writer=name):
+                        session_id = write_session_lines(self.store, [event_line()])
+                        before = tree_snapshot(self.store.base_dir)
+                        with self.assertRaisesRegex(
+                            ValueError, f"^event nests more than {MAX_EVENT_DEPTH} levels$"
+                        ):
+                            write(session_id, event(build(levels)))
+                        self.assertEqual(tree_snapshot(self.store.base_dir), before)
+            with self.subTest(build.__name__, levels=MAX_EVENT_DEPTH):
+                session_id = write_session_lines(self.store, [event_line()])
+                self.store.append_event(session_id, event(build(MAX_EVENT_DEPTH)))
+                self.assertEqual(len(self.store.load_events(session_id)), 2)
 
     def test_tag_session_refuses_an_event_nested_too_deeply_before_it_writes(self):
         session_id = write_session_lines(

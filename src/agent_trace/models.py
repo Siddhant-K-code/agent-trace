@@ -29,7 +29,7 @@ import os
 import re
 import time
 import uuid
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -52,21 +52,43 @@ MAX_META_DEPTH = 128
 MAX_EVENT_DEPTH = MAX_META_DEPTH
 
 
+def _nested_values(node: Any) -> Any:
+    """Return the values one level under ``node``, or None if it is a leaf.
+
+    asdict() writes a dataclass instance as an object, so its fields nest
+    like a dict's values.
+    """
+    if isinstance(node, dict):
+        return node.values()
+    if isinstance(node, (list, tuple)):
+        return node
+    if node is None or isinstance(node, (str, int, float)):
+        return None
+    if is_dataclass(node) and not isinstance(node, type):
+        return [getattr(node, f.name) for f in fields(node)]
+    return None
+
+
 def _nests_deeper_than(value: Any, limit: int) -> bool:
     """Return True if ``value`` nests objects and arrays more than ``limit`` levels deep.
 
-    ``value`` is level 1. The walk uses a stack, not recursion: on 3.12 and
-    later, json.loads parses text far deeper than Python can recurse. A cycle
-    ends the walk too, because each step down adds a level.
+    ``value`` is level 1. A dataclass instance counts as an object. The walk
+    uses a stack, not recursion: on 3.12 and later, json.loads parses text
+    far deeper than Python can recurse. A cycle ends the walk too, because
+    each step down adds a level.
     """
-    stack = [(value, 1)]
+    top = _nested_values(value)
+    if top is None:
+        return False
+    stack = [(top, 1)]
     while stack:
-        node, depth = stack.pop()
-        for child in node.values() if isinstance(node, dict) else node:
-            if isinstance(child, (dict, list, tuple)):
+        children, depth = stack.pop()
+        for child in children:
+            grandchildren = _nested_values(child)
+            if grandchildren is not None:
                 if depth == limit:
                     return True
-                stack.append((child, depth + 1))
+                stack.append((grandchildren, depth + 1))
     return False
 
 
