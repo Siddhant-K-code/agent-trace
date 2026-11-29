@@ -290,8 +290,12 @@ failed packet or upload does not fail the step. The step outputs give each
 path, the review result, and the cognitive debt status and result. See
 [commands.md](commands.md#github-actions).
 
-The existing `agent-traces` artifact still uploads the whole trace directory.
-It can hold prompt and tool content if your traces do.
+The `agent-traces` artifact holds the whole trace directory, which can hold
+prompt and tool content. Anyone with read access to the repository can
+download it, which on a public repository is any signed-in GitHub user. With the
+default `upload-traces: auto` it is uploaded only when the eval step runs, so
+the review-only job above does not upload it. Set `upload-traces: "true"` to
+upload it on every run, as earlier versions did.
 
 ### Cognitive debt
 

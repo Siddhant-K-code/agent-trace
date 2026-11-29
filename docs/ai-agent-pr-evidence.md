@@ -78,6 +78,8 @@ share, and OTLP export actions.
   work.
 - The default Evidence Packet is minimized, but `--include-content`, source
   traces, and the `agent-traces` workflow artifact can contain sensitive data.
+  By default the Action uploads that artifact only when its eval step runs.
+  See `upload-traces` in [commands.md](commands.md#github-actions).
 - Evidence health reports structural usability, not code quality, security
   certification, legal compliance, or reviewer approval.
 

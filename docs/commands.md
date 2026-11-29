@@ -4020,6 +4020,7 @@ steps:
 | `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but [external evidence shows agent involvement](review.md#github-action) |
 | `github-token` | none | Token for PR comments; pass `${{ secrets.GITHUB_TOKEN }}` |
 | `run-eval` | `true` | Run `agent-strace eval`. Set `false` for a review-only job. |
+| `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when `run-eval` is `true`, so a review-only job uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
 | `review` | `false` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. |
 | `review-fail-on` | none | Statuses that fail the check. Empty uses the config file, then `missing`. |
 | `review-min-confidence` | none | Lowest confidence that can fail. Empty uses the config file, then `medium`. |
@@ -4052,7 +4053,10 @@ The Action ref you pin decides the CLI version:
 The step logs the source and version it installed. It never installs an
 unpinned `agent-strace`.
 
-Trace artifacts are uploaded automatically under the `agent-traces` artifact name.
+When the eval step runs, the trace directory is uploaded as the `agent-traces`
+artifact, also when the eval fails. It can hold prompt and tool content. A
+review-only job (`run-eval: "false"`) does not upload it. Set `upload-traces`
+to `true` to upload it on every run, or `false` to never upload it.
 With `review`, the evidence packet and cognitive debt files are uploaded as
 `agent-trace-pr-evidence`, and `review.json` and `review.md` as
 `agent-trace-pr-review`. See [review.md](review.md#github-action).

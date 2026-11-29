@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -237,6 +238,79 @@ class TestActionWiring(unittest.TestCase):
 
     def test_script_is_executable(self):
         self.assertTrue(os.access(SCRIPT, os.X_OK))
+
+
+class TestTraceUpload(unittest.TestCase):
+    def setUp(self):
+        self.action = (ROOT / "action.yml").read_text(encoding="utf-8")
+
+    def step(self, name: str) -> str:
+        for block in self.action.split("\n    - name: ")[1:]:
+            if block.startswith(name + "\n"):
+                return block
+        self.fail(f"action.yml has no step named {name!r}")
+
+    def decide(self, upload_traces: str, eval_runs: str) -> tuple[subprocess.CompletedProcess, str]:
+        step = self.step("Check upload-traces input")
+        script = textwrap.dedent(step.split("      run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.touch()
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "UPLOAD_TRACES": upload_traces,
+                "EVAL_RUNS": eval_runs,
+                "GITHUB_OUTPUT": str(output),
+            }
+            result = subprocess.run(
+                ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30,
+            )
+            return result, output.read_text()
+
+    def test_upload_artifact_steps_share_one_pinned_commit(self):
+        refs = set(re.findall(r"uses: actions/upload-artifact@(.+)", self.action))
+        self.assertEqual(len(refs), 1, refs)
+        self.assertRegex(refs.pop(), r"^[0-9a-f]{40} # v\d+$")
+
+    def test_trace_upload_follows_the_decision_step(self):
+        self.assertRegex(
+            self.action, r'\n  upload-traces:\n    description: [^\n]+\n    default: "auto"\n',
+        )
+        # The check runs first, so a bad value fails before anything else.
+        first = self.action.split("\n  steps:\n    - name: ", 1)[1]
+        self.assertTrue(first.startswith("Check upload-traces input\n"))
+        decision = self.step("Check upload-traces input")
+        self.assertIn("      id: trace-upload\n", decision)
+        self.assertIn("UPLOAD_TRACES: ${{ inputs.upload-traces }}", decision)
+        # auto reads the same expression that runs the eval step.
+        self.assertIn("EVAL_RUNS: ${{ inputs.run-eval == 'true' }}", decision)
+        self.assertIn("if: ${{ inputs.run-eval == 'true' }}", self.step("Run evals"))
+        self.assertIn(
+            "if: ${{ always() && steps.trace-upload.outputs.upload == 'true' }}",
+            self.step("Upload trace artifacts"),
+        )
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_decision_per_value(self):
+        for upload_traces, eval_runs, want in (
+            ("auto", "true", "true"),
+            ("auto", "false", "false"),
+            ("", "true", "true"),
+            ("", "false", "false"),
+            ("true", "false", "true"),
+            ("false", "true", "false"),
+        ):
+            with self.subTest(upload_traces=upload_traces, eval_runs=eval_runs):
+                result, output = self.decide(upload_traces, eval_runs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, f"upload={want}\n")
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_unknown_value_fails_and_uploads_nothing(self):
+        result, output = self.decide("yes", "true")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("::error::upload-traces must be auto, true, or false.", result.stdout)
+        self.assertEqual(output, "")
 
 
 if __name__ == "__main__":
