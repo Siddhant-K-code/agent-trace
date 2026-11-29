@@ -12,6 +12,7 @@ tool output. It reports counts, fixed labels, and display-safe file paths.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -85,7 +86,7 @@ from .session_paths import (
 )
 from .runner_summary import SUMMARY_RUNNERS, summary_outcome
 from .shell_split import is_operator, split_tokens
-from .store import TraceStore
+from .store import TraceStore, validate_stored_id
 
 SCHEMA_VERSION = 1
 
@@ -133,8 +134,9 @@ _LINKED_LINKS = _STRONG_LINKS | {"note"}
 # checked against the files each session wrote.
 _TIME_LINKS = frozenset({"commit_time", "latest"})
 EVIDENCE_STATES = ("linked", "weak", "none")
-# share writes the session ID into the packet title.
-_PACKET_TITLE_RE = re.compile(rb"<title>agent-trace: ([A-Za-z0-9._-]{1,128})</title>")
+# share writes the HTML-escaped session ID into the packet title. A stored ID
+# may be a legacy one, with spaces, Unicode, or more than 128 characters.
+_PACKET_TITLE_RE = re.compile(rb"<title>agent-trace: ([^<\r\n]{1,2048})</title>")
 _EXIT_CODE_RE = re.compile(r"exit(?:ed with)?[ _]code['\"]?\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
 _SUBSTITUTION_RE = re.compile(r"\$\(|`|<\(|>\(")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -420,7 +422,12 @@ class Artifacts:
         except OSError:
             return ""
         match = _PACKET_TITLE_RE.search(head)
-        return match.group(1).decode("ascii") if match else ""
+        if not match:
+            return ""
+        try:
+            return validate_stored_id(html.unescape(match.group(1).decode("utf-8")))
+        except (UnicodeDecodeError, ValueError):
+            return ""
 
     @property
     def cognitive_debt_fails(self) -> bool:
@@ -1903,12 +1910,13 @@ def _artifact_lines(
             lines.append(("Evidence packet", "not generated."))
         covered = artifacts.packet_session
         linked_ids = [linked.session_id for linked in sessions]
+        shown = code(covered) if markdown else inert(covered)
         if covered and covered not in linked_ids:
             label, value = lines[-1]
-            lines[-1] = (label, f"{value} Covers session {code(covered)}, not a linked session.")
+            lines[-1] = (label, f"{value} Covers session {shown}, not a linked session.")
         elif covered and len(linked_ids) > 1:
             label, value = lines[-1]
-            value += f" Covers session {code(covered)} only (1 of {len(linked_ids)} linked sessions)."
+            value += f" Covers session {shown} only (1 of {len(linked_ids)} linked sessions)."
             lines[-1] = (label, value)
     cognitive = artifacts.cognitive_debt
     if cognitive is not None or artifacts.cognitive_debt_mode == "check":

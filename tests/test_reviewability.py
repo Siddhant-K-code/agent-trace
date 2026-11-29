@@ -1616,6 +1616,33 @@ class TestArtifacts(_StoreCase):
             self._write("other.html", "<html></html>")))
         self.assertNotIn("Covers session", render_markdown(report))
 
+    def test_packet_names_a_legacy_session_id(self):
+        from agent_trace.share import render_html
+
+        # Older stores kept IDs that create_session now refuses: spaces,
+        # Unicode, and markup that share escapes in the packet title.
+        legacy = "old run \u00fc & 'x'"
+        session_dir = self.store.base_dir / legacy
+        session_dir.mkdir(parents=True)
+        (session_dir / "meta.json").write_text(
+            SessionMeta(session_id=legacy).to_json(), encoding="utf-8")
+        (session_dir / "events.ndjson").write_text("", encoding="utf-8")
+        packet = Path(self.tmp.name) / "evidence-packet.html"
+        packet.write_text(render_html(self.store, legacy), encoding="utf-8")
+        both = (LinkedSession(legacy, "branch"), LinkedSession("two", "branch"))
+        report = ReviewReport("b", both, (), Threshold(), artifacts=Artifacts(str(packet)))
+        self.assertEqual(report.artifacts.packet_session, legacy)
+        self.assertIn(
+            "Covers session `old run \u00fc &amp; 'x'` only (1 of 2 linked sessions).",
+            render_markdown(report))
+        self.assertIn(f"Covers session {legacy} only (1 of 2 linked sessions).", _text(report))
+        long_id = "a" * 200
+        packet.write_text(f"<title>agent-trace: {long_id}</title>", encoding="utf-8")
+        self.assertEqual(Artifacts(str(packet)).packet_session, long_id)
+        # A title with a control character names no session.
+        packet.write_text("<title>agent-trace: a\x1b[31m</title>", encoding="utf-8")
+        self.assertEqual(Artifacts(str(packet)).packet_session, "")
+
 
 class TestMarkdownLayout(unittest.TestCase):
     def test_check_result_leads_and_says_what_fails(self):
