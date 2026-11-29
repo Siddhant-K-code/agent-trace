@@ -12,13 +12,12 @@ import json
 import sys
 import time as _time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TextIO
 
-from .cost import estimate_cost, DEFAULT_MODEL
+from .cost import estimate_cost
 from .event_data import require_object_event_data, str_field
 from .inert import inert
-from .models import EventType, SessionMeta, usable_text, usable_time
+from .models import EventType, usable_text, usable_time
 from .store import TraceStore
 
 
@@ -235,7 +234,6 @@ def _fmt_delta(current: float, prior: float, higher_is_worse: bool = True) -> st
     if abs(pct) < 1:
         return "(≈ same)"
     arrow = "↑" if pct > 0 else "↓"
-    direction = "worse" if (pct > 0) == higher_is_worse else "better"
     return f"({arrow} {abs(pct):.0f}% vs prior period)"
 
 
@@ -294,7 +292,6 @@ def format_report_text(report: BudgetReport, out: TextIO = sys.stdout) -> None:
     tool_totals = report.tool_totals
     if tool_totals:
         w("Cost by tool (estimated):\n")
-        total_tool_cost = sum(tool_totals.values()) or 1e-9
         for tool, cost in list(tool_totals.items())[:8]:
             pct = cost / report.total_cost * 100 if report.total_cost else 0
             w(f"  {inert(tool):<20}  ${cost:.2f}  ({pct:.0f}%)\n")

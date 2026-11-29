@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace as _replace
 from typing import Any, Iterable, Mapping, Sequence, TextIO
 
 from .event_data import require_object_event_data, require_usable_timestamps
-from .explain import PHASE_DATA_EVENT_TYPES, ExplainResult, explain_session
+from .explain import PHASE_DATA_EVENT_TYPES, explain_session
 from .inert import escape_surrogates, inert
 from .models import EventType, TraceEvent, usable_time
 from .pairing import Pairer, event_model, llm_pairer

@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import sys
 import time
@@ -39,7 +38,7 @@ from pathlib import Path
 from typing import TextIO
 
 from .models import SessionMeta, usable_time
-from .store import TraceStore, DEFAULT_TRACE_DIR
+from .store import TraceStore
 
 
 # An open session with no writes for this long is treated as abandoned.

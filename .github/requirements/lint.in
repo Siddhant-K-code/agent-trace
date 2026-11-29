@@ -1,0 +1,2 @@
+# ruff for the Tests workflow's lint job. Not a dependency of agent-strace.
+ruff==0.17.6

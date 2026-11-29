@@ -28,7 +28,6 @@ import sys
 import time
 import urllib.request
 import urllib.error
-from dataclasses import dataclass, field
 from typing import Literal
 
 from .http_post import no_redirect_opener, post_error_detail, url_endpoint, url_problem

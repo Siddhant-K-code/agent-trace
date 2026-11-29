@@ -613,7 +613,6 @@ def cmd_export_scores(args) -> int:
     store = TraceStore(args.trace_dir)
     backend = getattr(args, "backend", "langfuse") or "langfuse"
     include_scores = getattr(args, "scores", False)
-    include_metrics = getattr(args, "metrics", False)
     since_raw = getattr(args, "since", None)
     session_arg = getattr(args, "session_id", None)
 

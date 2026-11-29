@@ -2122,14 +2122,14 @@ def load_assignment_bundle(raw: bytes) -> LoadedAssignment:
     cost = _validate_cost(cost_value)
     if payloads["cost.json"] != _json_file_bytes(cost):
         raise AssignmentError("cost payload encoding or primitive types are not canonical")
-    lint_value = _strict_json_bytes(
+    _strict_json_bytes(
         payloads["lint.json"], label="lint payload", max_bytes=MAX_JSON_BYTES
     )
     expected_lint = _lint_payload(events)
     if payloads["lint.json"] != _json_file_bytes(expected_lint):
         raise AssignmentError("lint payload does not match the minimized trace")
     lint = expected_lint
-    stats_value = _strict_json_bytes(
+    _strict_json_bytes(
         payloads["stats.json"], label="stats payload", max_bytes=MAX_JSON_BYTES
     )
     expected_stats = _stats_payload(events, cost, lint)

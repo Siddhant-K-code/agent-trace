@@ -17,7 +17,7 @@ import argparse
 import json
 import math
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TextIO
 
 from .cost import ModelPrice, _estimate_tokens, _match_model_key, get_model_pricing

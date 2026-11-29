@@ -14,9 +14,8 @@ from __future__ import annotations
 
 import argparse
 import csv
-import io
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TextIO
 
 from .models import usable_text, usable_time
@@ -260,7 +259,7 @@ def format_curve(report: CurveReport, out: TextIO = sys.stdout) -> None:
     w(f"{sep}\n")
 
     if report.savings_breakdown:
-        w(f"\nPotential monthly savings if you stop delegating:\n")
+        w("\nPotential monthly savings if you stop delegating:\n")
         for task_type, saving in report.savings_breakdown[:5]:
             w(f"  - {task_type:<22}  ${saving:.2f}/month\n")
         w(f"  {'Total:':<24}  ${report.potential_monthly_savings:.2f}/month\n")
