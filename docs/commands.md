@@ -3386,6 +3386,15 @@ the review note on the head commit count as linked. The check's state is one of 
 as top-level `disclosure`. The PR description is never printed. The config
 keys are `disclosure`, `disclosure_patterns` and `disclosure_sources`.
 
+A `--commits A..B` range also gives the files the PR changes
+(`git diff A...B`). In a pull request job without it, they come from the base
+branch in `GITHUB_BASE_REF`. A session found only by commit time must have
+written one of them: the session that wrote the most is linked by
+`file_overlap`, and with none the report has no session. Scope lists the
+changed files no linked session wrote as `facts.pr_files_not_written`. JSON
+has a top-level `evidence`: `linked`, `weak` (every confidence capped at
+`low`), or `none`. See [the PR's changed files](review.md#the-prs-changed-files).
+
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,
 unreadable `--pr-body`, a `--commits` value that is not a revision range,
@@ -4253,6 +4262,7 @@ steps:
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
 | `review-markdown-path` | Path to `review.md` on the runner |
 | `review-json-path` | Path to `review.json` on the runner |
+| `review-evidence` | `linked`, `weak`, or `none`: how the reviewed sessions were linked. Empty if `review` did not run. See [evidence](review.md#evidence). |
 | `evidence-packet-path` | Path to the metadata-only evidence packet; empty if not generated |
 | `cognitive-debt-json-path` | Path to the schema v1 cognitive debt JSON; empty if not generated |
 | `cognitive-debt-badge-path` | Path to the Shields endpoint JSON; empty if not generated |

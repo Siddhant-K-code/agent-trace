@@ -44,6 +44,7 @@ from agent_trace.reviewability import (
     format_text,
     link_sessions,
     load_threshold,
+    pr_changed_files,
     read_cognitive_debt,
     render_markdown,
     runner_summaries,
@@ -513,10 +514,13 @@ class TestFindings(_StoreCase):
         self.assertEqual(stewardship.facts["approvals_approved"], 1)
         self.assertEqual(stewardship.facts["approvals_denied"], 0)
 
-    def test_weak_link_lowers_evidence_confidence(self):
-        evidence = self.finding(self.report(_good_session(self.store), link="commit_time"), "evidence")
-        self.assertEqual(evidence.confidence, "low")
+    def test_weak_link_caps_every_confidence(self):
+        report = self.report(_good_session(self.store), link="commit_time")
+        evidence = self.finding(report, "evidence")
         self.assertEqual(evidence.facts["link"], ["commit_time"])
+        self.assertEqual({f.confidence for f in report.findings}, {"low"})
+        self.assertEqual(self.finding(report, "validation").status, "present")
+        self.assertEqual(report.to_dict()["evidence"], "weak")
 
     def test_no_sessions_is_inconclusive_and_passes_by_default(self):
         report = self.report()
@@ -1341,6 +1345,170 @@ class TestCommands(_StoreCase):
         self.assertIn("### Reviewability", posted["body"])
 
 
+_CI_ENV = ("GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GITHUB_EVENT_PATH",
+           "GITHUB_HEAD_REF", "CI_MERGE_REQUEST_IID", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA",
+           "CI_COMMIT_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "CI_COMMIT_REF_NAME")
+HEAD_TIME = 1_700_000_000
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class TestFileOverlapLinking(_StoreCase):
+    """A session found by time alone must have written files the PR changes."""
+
+    def setUp(self):
+        super().setUp()
+        env = {key: "" for key in _CI_ENV}
+        env.update({
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+            "GIT_AUTHOR_DATE": f"@{HEAD_TIME} +0000",
+            "GIT_COMMITTER_DATE": f"@{HEAD_TIME} +0000",
+        })
+        patcher = patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The trace store ignores everything under it, so the repo is beside it.
+        self.repo = Path(self.tmp.name) / "repo"
+        (self.repo / "src").mkdir(parents=True)
+        os.chdir(self.repo)
+        self.git("init", "-q", "-b", "main")
+        (self.repo / "src" / "old.py").write_text("old\n")
+        self.git("add", "src")
+        self.git("commit", "-q", "-m", "base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", BRANCH)
+        for name in ("auth.py", "api.py"):
+            (self.repo / "src" / name).write_text("x\n")
+        self.git("rm", "-q", "src/old.py")
+        self.git("add", "src")
+        self.git("commit", "-q", "-m", "agent change")
+        self.range = f"{self.base}..HEAD"
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", *args], cwd=self.repo,
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    def session(self, session_id: str, path: str, *, start: float, branch: str = "") -> str:
+        b = _Builder(self.store, session_id, branch=branch, start=start)
+        b.prompt()
+        b.tool("Edit", file_path=f"{CWD}/{path}")
+        b.tool("Bash", result="{'stdout': 'ok', 'exit_code': 0}", command="python -m pytest -q")
+        return b.save()
+
+    def link(self, *requested: str, changed=None):
+        return link_sessions(self.store, requested, branch=BRANCH, changed_files=changed)
+
+    def test_changed_files_from_a_range_or_the_base_branch(self):
+        self.assertEqual(pr_changed_files(self.range), ("src/api.py", "src/auth.py"))
+        self.assertEqual(pr_changed_files(f"{self.base}...HEAD"), ("src/api.py", "src/auth.py"))
+        for commits in ("", "HEAD..HEAD", "HEAD~1", "no-such-ref..HEAD", "--output=x..HEAD"):
+            with self.subTest(commits=commits):
+                self.assertIsNone(pr_changed_files(commits))
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        with patch.dict(os.environ, {"GITHUB_BASE_REF": "main"}):
+            self.assertEqual(pr_changed_files(), ("src/api.py", "src/auth.py"))
+        for base in ("-main", "../main", "main.lock", "missing"):
+            with self.subTest(base=base), patch.dict(os.environ, {"GITHUB_BASE_REF": base}):
+                self.assertIsNone(pr_changed_files())
+
+    def test_time_link_without_overlap_links_nothing(self):
+        self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)
+        changed = pr_changed_files(self.range)
+        self.assertEqual(self.link(), [LinkedSession("near00000001", "commit_time")])
+        self.assertEqual(self.link(changed=changed), [])
+        report = build_report(self.store, [], Threshold(), branch=BRANCH, changed_files=changed)
+        self.assertEqual(report.to_dict()["evidence"], "none")
+
+    def test_file_overlap_beats_a_closer_session(self):
+        self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)
+        self.session("far000000001", "src/auth.py", start=HEAD_TIME - 5000)
+        changed = pr_changed_files(self.range)
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("far000000001", "file_overlap")])
+        report = build_report(self.store, linked, Threshold(), branch=BRANCH,
+                              changed_files=changed)
+        self.assertEqual(report.to_dict()["evidence"], "linked")
+        self.assertEqual(self.finding(report, "validation").confidence, "high")
+        scope = self.finding(report, "scope")
+        self.assertEqual(scope.facts["pr_files"], 2)
+        self.assertEqual(scope.facts["pr_files_not_written"], ["src/api.py"])
+        out = io.StringIO()
+        format_text(report, out)
+        line = "Changed in the PR, not written by a linked session (1 of 2): src/api.py"
+        self.assertIn(line, out.getvalue())
+        self.assertIn("session wrote files the PR changes", out.getvalue())
+        self.assertIn("(1 of 2): `src/api.py`", render_markdown(report))
+
+    def test_overlap_on_another_branch_is_weak_and_capped(self):
+        self.session("other0000001", "src/auth.py", start=HEAD_TIME - 10, branch="feature/one")
+        changed = pr_changed_files(self.range)
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("other0000001", "file_overlap_other_branch")])
+        report = build_report(self.store, linked, Threshold(), branch=BRANCH,
+                              changed_files=changed)
+        self.assertEqual(report.to_dict()["evidence"], "weak")
+        self.assertEqual({f.confidence for f in report.findings}, {"low"})
+        self.assertIn("Every finding's confidence is capped at low.", render_markdown(report))
+
+    def test_explicit_and_branch_links_are_kept(self):
+        self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)
+        changed = pr_changed_files(self.range)
+        self.assertEqual(self.link("near00000001", changed=changed),
+                         [LinkedSession("near00000001", "explicit")])
+        self.session("mine00000001", "src/other.py", start=HEAD_TIME - 9000, branch=BRANCH)
+        self.assertEqual(self.link(changed=changed), [LinkedSession("mine00000001", "branch")])
+
+    def test_review_command(self):
+        self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)
+        self.session("far000000001", "src/auth.py", start=HEAD_TIME - 5000)
+
+        def run(*argv):
+            args = build_parser().parse_args(["--trace-dir", self.tmp.name, "review", *argv])
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                code = cmd_review(args)
+            return code, out.getvalue()
+
+        code, out = run("--commits", self.range, "--format", "json")
+        payload = json.loads(out)
+        self.assertEqual((code, payload["evidence"]), (0, "linked"))
+        self.assertEqual(payload["sessions"],
+                         [{"session_id": "far000000001", "link": "file_overlap"}])
+        # Without a range or base branch, the closest session is linked as before.
+        code, out = run("--format", "json")
+        payload = json.loads(out)
+        self.assertEqual(payload["evidence"], "weak")
+        self.assertEqual(payload["sessions"],
+                         [{"session_id": "near00000001", "link": "commit_time"}])
+
+    def test_no_session_headline_names_the_agent(self):
+        self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)
+        (self.repo / "src" / "auth.py").write_text("y\n")
+        self.git("commit", "-q", "-am",
+                 "Fix auth\n\nCo-authored-by: Claude <noreply@anthropic.com>")
+        args = build_parser().parse_args(
+            ["--trace-dir", self.tmp.name, "review", "--commits", self.range]
+        )
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(cmd_review(args), 0)
+        headline = ("No session evidence. No recorded agent session is linked to this "
+                    "change. External evidence shows agent involvement (not graded): "
+                    "Claude Code.")
+        self.assertTrue(out.getvalue().startswith(headline), out.getvalue())
+        self.assertIn("Evidence:  none", out.getvalue())
+        args.format = "markdown"
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            cmd_review(args)
+        self.assertTrue(out.getvalue().startswith(
+            "## agent-trace reviewability\n\n**No session evidence.** No recorded agent session"
+        ))
+
+
 class TestArtifacts(_StoreCase):
     def _write(self, name: str, payload) -> str:
         path = Path(self.tmp.name) / name
@@ -1552,6 +1720,7 @@ class TestActionScript(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
         out = self.outputs()
         self.assertEqual(out["review-result"], "pass")
+        self.assertEqual(out["evidence"], "linked")
         self.assertEqual(out["passed"], "true")
         self.assertEqual(out["cognitive-debt-status"], "unknown")
         self.assertEqual(out["cognitive-debt-result"], "unavailable")
@@ -1714,6 +1883,7 @@ class TestActionScript(unittest.TestCase):
         report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
         self.assertTrue(report["external"]["shows_agent"])
         self.assertEqual(report["sessions"], [])
+        self.assertEqual(self.outputs()["evidence"], "none")
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_disclosure_check_grades_the_step(self):

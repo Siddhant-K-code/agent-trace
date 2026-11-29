@@ -185,6 +185,8 @@ Stewardship counts turns and decisions. It does not rank or score people.
 |---|---|
 | `explicit` | Session IDs were named on the command line |
 | `branch` | The session's recorded git branch matches the PR branch |
+| `file_overlap` | No branch match. The session wrote files the PR changes. |
+| `file_overlap_other_branch` | As `file_overlap`, but the session was recorded on another branch |
 | `commit_time` | No branch match. The session closest to the head commit time was used. |
 | `latest` | No branch or commit to match. The latest session was used. |
 | `note` | No session. The [review note](#review-notes) on the head commit was used. |
@@ -202,12 +204,57 @@ That commit must be in the clone. Check out the head SHA as in the example
 below. If the head SHA is unavailable, the `commit_time` link is skipped and
 `latest` is used.
 
-`commit_time` and `latest` are weak links. Evidence confidence drops to `low`
-and a `present` evidence result becomes `partial`. `note_commit` and
-`note_patch_id` are weak links too.
+`commit_time`, `latest`, `file_overlap_other_branch`, `note_rewritten`,
+`note_commit`, and `note_patch_id` are weak links. Every finding's confidence
+is capped at `low`, and a `present` evidence result becomes `partial`, so a
+weak link cannot fail the default threshold.
 
 With no linked session, every finding is `inconclusive` at `low` confidence.
 The default threshold passes in that case.
+
+### The PR's changed files
+
+A session found by time alone may belong to another pull request. When the
+check knows the files the PR changes, it reads them before it trusts a
+`commit_time` or `latest` link:
+
+- With `--commits A..B` (or `A...B`), the changed files are
+  `git diff --name-only A...B`: what the PR adds or modifies since the merge
+  base. Deleted files are left out.
+- Without `--commits`, in a pull request job, the base branch comes from
+  `GITHUB_BASE_REF` (GitLab: `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`) and is
+  read from `refs/remotes/origin/BASE`, so the checkout needs
+  `fetch-depth: 0`. The PR head is the one `commit_time` uses.
+- Otherwise, or when git cannot read them, the files are unknown and links
+  work as above.
+
+Paths each session wrote (edit tools and shell redirection, relative to the
+session's working directory) are compared with the repository paths. Of the
+sessions that wrote at least one changed file, the one that wrote the most is
+linked by `file_overlap`. Ties go to a session not recorded on another
+branch, then to the one closest to the head commit. A `commit_time` or `latest` link with no such session is dropped: the
+report has no session. Named sessions and branch matches are kept as they
+are.
+
+The Scope finding then lists the changed files no linked session wrote, in
+text and markdown as "Changed in the PR, not written by a linked session" (5
+paths, then a count) and in JSON as `facts.pr_files_not_written`, with
+`facts.pr_files` the number of changed files. It does not change Scope's
+status.
+
+### Evidence
+
+JSON has a top-level `evidence` field, and text has an `Evidence:` line:
+
+| Value | Meaning |
+|---|---|
+| `linked` | Every session was named, matched by branch, found by `file_overlap`, or read from the review note on the head commit |
+| `weak` | A weak link was used. Confidences are capped at `low`. |
+| `none` | No session and no review note |
+
+With `none`, text and markdown open with **No session evidence**. When
+external evidence shows agent involvement, that line names the agent, such as
+an agent co-author from `--commits`. The exit code is unchanged.
 
 ## Threshold
 
@@ -425,7 +472,8 @@ the source and version installed.
 To list external evidence, set `review-commits` to a range such as
 `origin/${{ github.base_ref }}..HEAD`, with `fetch-depth: 0` on the checkout,
 and `review-otel-logs` to a Claude Code OpenTelemetry export in the workspace.
-They pass `--commits` and `--otel-logs` to the check. `review-commits` also
+They pass `--commits` and `--otel-logs` to the check. The range also gives
+[the PR's changed files](#the-prs-changed-files). `review-commits` also
 reaches cognitive debt, and the Action fetches `refs/notes/ai` from the pull
 request head repository for its [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes).
 Set `review-agent-trace-records` to an Agent Trace records file in the
@@ -630,6 +678,8 @@ Check: **pass**. Threshold fails on `missing` at `medium` or higher confidence (
   unknown otherwise.
 - Scope uses path matching against prompts and reads. A file can be in scope
   without being named, and the check will still report it as not named.
+- File overlap matches path suffixes. A session whose working directory is
+  outside the repository can match a file with the same relative path.
 - Shell file writes are found only through redirection and `tee`, and shell
   reads only through the viewers listed above and `<`. Other shell commands
   that write or read files (`sed -i`, `cp`, `mv`, `grep`, scripts) are not

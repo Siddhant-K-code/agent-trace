@@ -43,6 +43,7 @@ from .reviewability import (
     link_sessions,
     load_disclosure,
     load_threshold,
+    pr_changed_files,
     render_markdown,
 )
 from .skills import build_aggregate_report, build_session_report
@@ -710,9 +711,13 @@ def _tool_review(store: TraceStore, args: dict) -> str:
             agent_trace_records=_text_arg(args, "agent_trace_records"),
         )
         branch = _text_arg(args, "branch") or current_branch()
-        linked = link_sessions(store, [v.strip() for v in raw_ids], branch=branch)
+        changed = pr_changed_files(external.commits if external else "")
+        linked = link_sessions(
+            store, [v.strip() for v in raw_ids], branch=branch, changed_files=changed
+        )
         report = build_report(
             store, linked, threshold, branch=branch, external=external, disclosure=disclosure,
+            changed_files=changed,
         )
     except (ReviewConfigError, ExternalEvidenceError, PRCommentError, OSError, ValueError) as exc:
         return json.dumps({"error": str(exc)})
