@@ -6,9 +6,14 @@
 //
 // Output is deterministic: rough.js shapes use fixed seeds, glyph jitter uses a seeded PRNG, and
 // all text is converted to paths, so the images look the same wherever they are shown. Fonts
-// (SIL Open Font License) come from the pinned @fontsource packages.
+// (Geist, Geist Mono and Patrick Hand, all SIL Open Font License) come from pinned @fontsource
+// packages.
 //
-// The sketches follow the hand-drawn style of the "What agent pull requests carry" blog sketches.
+// Style: paper background, a short cobalt bar before a tracked mono eyebrow, a Geist title and a
+// muted subtitle, thin rules and a mono footer; hand-drawn rough.js sketches inside. Cobalt means
+// agent-trace or reviewed; signal means unreviewed, partial or missing. No purple, no gradients,
+// ASCII hyphens only.
+//
 // The review comment card copies its rows from the github-actions comment on
 // https://github.com/Siddhant-K-code/agent-trace-demo/pull/1 (trimmed). Keep every label true
 // to what agent-strace does today: if review findings, share, or cognitive-debt change, update
@@ -30,27 +35,55 @@ function font(pkg, file) {
 }
 
 const HAND = font('patrick-hand', 'patrick-hand-latin-400-normal.woff');
-const SANS = font('source-sans-3', 'source-sans-3-latin-400-normal.woff');
-const SANS_SEMI = font('source-sans-3', 'source-sans-3-latin-600-normal.woff');
-const SANS_BOLD = font('source-sans-3', 'source-sans-3-latin-700-normal.woff');
-const MONO = font('jetbrains-mono', 'jetbrains-mono-latin-400-normal.woff');
-const MONO_SEMI = font('jetbrains-mono', 'jetbrains-mono-latin-600-normal.woff');
+const SANS = font('geist-sans', 'geist-sans-latin-400-normal.woff');
+const SANS_MEDIUM = font('geist-sans', 'geist-sans-latin-500-normal.woff');
+const SANS_SEMI = font('geist-sans', 'geist-sans-latin-600-normal.woff');
+const MONO = font('geist-mono', 'geist-mono-latin-400-normal.woff');
+const MONO_MEDIUM = font('geist-mono', 'geist-mono-latin-500-normal.woff');
 // Glyph id prefixes in <defs>, one per font.
 const FONT_IDS = new Map([
-	[SANS, 's'],
-	[SANS_SEMI, 'm'],
-	[SANS_BOLD, 'b'],
-	[MONO, 'j'],
-	[MONO_SEMI, 'k']
+	[HAND, 'h'],
+	[SANS, 'r'],
+	[SANS_MEDIUM, 'd'],
+	[SANS_SEMI, 'b'],
+	[MONO, 'm'],
+	[MONO_MEDIUM, 'n']
 ]);
 
-// Sketch colours are written as tokens and replaced per theme, so both variants share geometry.
+// Colours are written as tokens and replaced per theme, so both variants share geometry.
 const INK = '@INK@';
 const PAPER = '@PAPER@';
-const SKETCH_THEMES = {
-	light: { [INK]: '#111111', [PAPER]: '#ffffff' },
-	dark: { [INK]: '#e6edf3', [PAPER]: '#0d1117' }
+const MUTED = '@MUTED@';
+const LINE = '@LINE@';
+const COBALT = '@COBALT@';
+const SIGNAL = '@SIGNAL@';
+const THEMES = {
+	light: {
+		INK: '#161713',
+		PAPER: '#f5f4ee',
+		MUTED: '#66685f',
+		LINE: '#d8d8cf',
+		COBALT: '#3155f5',
+		SIGNAL: '#f2633f'
+	},
+	// Night palette: paper-coloured ink; cobalt lightened to keep contrast on the dark ground.
+	dark: {
+		INK: '#f5f4ee',
+		PAPER: '#171915',
+		MUTED: '#9b9d94',
+		LINE: '#3a3c35',
+		COBALT: '#7390ff',
+		SIGNAL: '#f2633f'
+	}
 };
+
+// Every string drawn uses ASCII hyphens only.
+const DASHES = /[\u2010-\u2015]/;
+
+function assertText(str) {
+	if (DASHES.test(str)) throw new Error(`non-ASCII dash in ${JSON.stringify(str)}`);
+}
+
 const WEIGHT = 1.25;
 
 const BASE = {
@@ -64,14 +97,13 @@ const BASE = {
 	disableMultiStrokeFill: true
 };
 
-const hatch = (hachureAngle = -41, hachureGap = 10, extra = {}) => ({
-	fill: INK,
+const hatch = (hachureAngle = -41, hachureGap = 10, fill = INK) => ({
+	fill,
 	fillStyle: 'hachure',
 	hachureAngle,
-	hachureGap,
-	...extra
+	hachureGap
 });
-const SOLID = { fill: INK, fillStyle: 'solid' };
+const solid = (fill) => ({ fill, fillStyle: 'solid', stroke: fill });
 
 function mulberry32(seed) {
 	let a = seed;
@@ -85,6 +117,11 @@ function mulberry32(seed) {
 
 function fmt(n) {
 	const r = Math.round(n * 10) / 10;
+	return Object.is(r, -0) ? '0' : String(r);
+}
+
+function num(n, places) {
+	const r = Number(n.toFixed(places));
 	return Object.is(r, -0) ? '0' : String(r);
 }
 
@@ -114,11 +151,6 @@ function arcPts(cx, cy, rx, ry, a0, a1, n = 16) {
 	return pts;
 }
 
-function num(n, places) {
-	const r = Number(n.toFixed(places));
-	return Object.is(r, -0) ? '0' : String(r);
-}
-
 // Text is drawn as glyph outlines. Each glyph is defined once, at GLYPH_EM px, in <defs> and
 // placed with <use>, which keeps the files small.
 const GLYPH_EM = 100;
@@ -139,16 +171,11 @@ function glyphRef(defs, prefix, glyph) {
 	return defs.get(id) ? id : null;
 }
 
-function renderDefs(defs) {
-	const paths = [...defs].filter(([, d]) => d).map(([id, d]) => `<path id="${id}" d="${d}"/>`);
-	return ['<defs>', ...paths, '</defs>'];
-}
-
 // ---------------------------------------------------------------------------------------------
-// Hand-drawn sketches
+// Drawing surface: hand-drawn rough.js shapes and hand lettering, plus crisp type and rules.
 // ---------------------------------------------------------------------------------------------
 
-class Sketch {
+class Art {
 	constructor(seed, w, h) {
 		this.base = seed;
 		this.w = w;
@@ -175,13 +202,14 @@ class Sketch {
 		drawable.sets.forEach((set, i) => {
 			const p = paths[i];
 			const d = roundPath(p.d);
+			const colour = p.stroke && p.stroke !== INK ? ` stroke="${p.stroke}"` : '';
 			if (set.type === 'fillPath') {
 				this.parts.push(`<path d="${d}" fill="${p.fill}" stroke="none"/>`);
 			} else if (set.type === 'fillSketch') {
-				this.parts.push(`<path d="${d}" stroke-width="${p.strokeWidth}"/>`);
+				this.parts.push(`<path d="${d}" stroke-width="${p.strokeWidth}"${colour}/>`);
 			} else if (p.stroke !== 'none') {
 				const dashAttr = dash ? ` stroke-dasharray="${dash}"` : '';
-				this.parts.push(`<path d="${d}" stroke-width="${p.strokeWidth}"${dashAttr}/>`);
+				this.parts.push(`<path d="${d}" stroke-width="${p.strokeWidth}"${colour}${dashAttr}/>`);
 			}
 		});
 	}
@@ -214,12 +242,21 @@ class Sketch {
 		this.emit(this.gen.circle(cx, cy, d, this.opts(this.dashed(o, x))), x);
 	}
 
-	knock(pts) {
+	knock(pts, fill = PAPER) {
 		const d = `M${pts.map(([x, y]) => `${fmt(x)} ${fmt(y)}`).join('L')}Z`;
-		this.parts.push(`<path d="${d}" fill="${PAPER}" stroke="none"/>`);
+		this.parts.push(`<path d="${d}" fill="${fill}" stroke="none"/>`);
 	}
 
-	arrow(pts, o = {}, { head = 24, spread = 26, ...x } = {}) {
+	knockRect(x, y, w, h) {
+		this.knock([
+			[x, y],
+			[x + w, y],
+			[x + w, y + h],
+			[x, y + h]
+		]);
+	}
+
+	arrow(pts, o = {}, { head = 20, spread = 26, ...x } = {}) {
 		if (pts.length === 2) this.line(...pts[0], ...pts[1], o, x);
 		else this.curve(pts, o, x);
 		const [tx, ty] = pts[pts.length - 1];
@@ -229,23 +266,22 @@ class Sketch {
 			tx - head * Math.cos(a + sign * rad(spread)),
 			ty - head * Math.sin(a + sign * rad(spread))
 		];
-		this.lines([wing(1), [tx, ty], wing(-1)], { strokeWidth: o.strokeWidth ?? 3 });
+		this.lines([wing(1), [tx, ty], wing(-1)], { strokeWidth: o.strokeWidth ?? 3, stroke: o.stroke });
 	}
 
-	width(str, size) {
-		return HAND.getAdvanceWidth(str, size);
-	}
-
-	// Each glyph gets a small seeded tilt and baseline shift, like hand lettering.
-	text(str, x, y, size, { anchor = 'start' } = {}) {
-		const width = this.width(str, size);
+	// Hand lettering: each glyph gets a small seeded tilt and baseline shift. Patrick Hand's 7
+	// reads as a +, so numbers with a 7 go through type() instead.
+	hand(str, x, y, size, { anchor = 'start', color = INK } = {}) {
+		assertText(str);
+		if (str.includes('7')) throw new Error(`hand lettering cannot draw a 7: ${JSON.stringify(str)}`);
+		const width = HAND.getAdvanceWidth(str, size);
 		const x0 = anchor === 'middle' ? x - width / 2 : anchor === 'end' ? x - width : x;
 		const k = size / GLYPH_EM;
 		const uses = [];
 		HAND.forEachGlyph(str, x0, y, size, {}, (glyph, gx, gy, gs) => {
 			const angle = this.jitter(1.5);
 			const dy = this.jitter(1.5);
-			const id = glyphRef(this.defs, 'h', glyph);
+			const id = glyphRef(this.defs, FONT_IDS.get(HAND), glyph);
 			if (!id) return;
 			const cx = gx + (glyph.advanceWidth * gs) / HAND.unitsPerEm / 2;
 			const cy = gy - size * 0.3;
@@ -253,319 +289,16 @@ class Sketch {
 				`<use href="#${id}" transform="rotate(${fmt(angle)} ${fmt(cx)} ${fmt(cy)}) translate(${fmt(gx)} ${fmt(gy + dy)}) scale(${num(k, 4)})"/>`
 			);
 		});
-		this.parts.push(`<g fill="${INK}" stroke-width="${num(1.6 / k, 2)}">${uses.join('')}</g>`);
+		this.parts.push(
+			`<g fill="${color}" stroke="${color}" stroke-width="${num(1.6 / k, 2)}">${uses.join('')}</g>`
+		);
 		return width;
 	}
 
-	render(title, theme) {
-		const colours = SKETCH_THEMES[theme];
-		const svg = [
-			`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${this.w} ${this.h}" width="${this.w}" height="${this.h}" role="img" aria-labelledby="title">`,
-			`<title id="title">${escapeXml(title)}</title>`,
-			GENERATED,
-			...renderDefs(this.defs),
-			`<rect width="${this.w}" height="${this.h}" fill="${PAPER}"/>`,
-			`<g fill="none" stroke="${INK}" stroke-linecap="round" stroke-linejoin="round">`,
-			...this.parts,
-			'</g>',
-			'</svg>',
-			''
-		].join('\n');
-		return svg.replace(/@INK@|@PAPER@/g, (token) => colours[token]);
-	}
-}
-
-function box(s, x, y, w, h, o = {}) {
-	const { dx = 22, dy = -18, front, side, top, sw = 3, knock } = o;
-	const A = [x, y];
-	const B = [x + w, y];
-	const C = [x + w, y + h];
-	const D = [x, y + h];
-	const off = ([px, py]) => [px + dx, py + dy];
-	const faces = [
-		[dx > 0 ? [B, off(B), off(C), C] : [A, off(A), off(D), D], side],
-		[[A, off(A), off(B), B], top],
-		[[A, B, C, D], front]
-	];
-	if (knock) for (const [pts] of faces) s.knock(pts);
-	for (const [pts, fill] of faces) s.poly(pts, { strokeWidth: sw, ...fill });
-}
-
-function robot(s, x, y, w, h, { sw = 3, dx = -26, dy = -22, leg = 36 } = {}) {
-	const k = h / 130;
-	for (const f of [0.3, 0.7]) {
-		const ax = x + w * f + dx / 2;
-		const ay = y + dy / 2;
-		s.line(ax, ay, ax + 3 * k, ay - 44 * k, { strokeWidth: sw * 0.7 });
-		s.circle(ax + 3 * k, ay - 52 * k, 16 * k, { strokeWidth: sw * 0.7 });
-	}
-	for (const f of [0.3, 0.7]) {
-		const lx = x + w * f;
-		s.line(lx, y + h, lx, y + h + leg * k, { strokeWidth: sw });
-		s.line(lx - 14 * k, y + h + leg * k, lx + 16 * k, y + h + leg * k, { strokeWidth: sw });
-	}
-	box(s, x, y, w, h, { dx, dy, sw, side: hatch(-50, 8 * Math.max(k, 0.8)) });
-	const sx = x + w * 0.15;
-	const sy = y + h * 0.17;
-	const sW = w * 0.7;
-	const sH = h * 0.58;
-	s.rect(sx, sy, sW, sH, { strokeWidth: sw * 0.75, roughness: 1 });
-	for (const f of [0.33, 0.67]) {
-		s.circle(sx + sW * f, sy + sH * 0.38, 12 * k, { ...SOLID, strokeWidth: 1, roughness: 0.6 });
-	}
-	s.curve(arcPts(sx + sW / 2, sy + sH * 0.5, sW * 0.2, sH * 0.22, 25, 155, 6), {
-		strokeWidth: sw * 0.75,
-		roughness: 0.8
-	});
-}
-
-function tick(s, cx, cy, r = 18, sw = 4) {
-	s.lines(
-		[
-			[cx - r, cy],
-			[cx - r / 3, cy + r * 0.8],
-			[cx + r, cy - r]
-		],
-		{ strokeWidth: sw }
-	);
-}
-
-function cross(s, cx, cy, r = 16, sw = 4) {
-	s.line(cx - r, cy - r, cx + r, cy + r, { strokeWidth: sw });
-	s.line(cx + r, cy - r, cx - r, cy + r, { strokeWidth: sw });
-}
-
-function heading(s, str, cx, y, size) {
-	const w = s.text(str, cx, y, size, { anchor: 'middle' });
-	s.line(cx - w / 2, y + 22, cx + w / 2, y + 18, { strokeWidth: 3, roughness: 1.6 });
-}
-
-function limb(s, pts, sw = 3.5) {
-	if (pts.length === 2) s.line(...pts[0], ...pts[1], { strokeWidth: sw, roughness: 1.1 });
-	else s.curve(pts, { strokeWidth: sw, roughness: 1.1 });
-}
-
-function reviewer(s, cx, foot, h, dir = -1) {
-	const r = h * 0.1;
-	const neck = foot - h + r * 2;
-	const hip = foot - h * 0.42;
-	limb(s, [
-		[cx, neck],
-		[cx + 2, hip]
-	]);
-	limb(s, [
-		[cx + 2, hip],
-		[cx - h * 0.12, foot]
-	]);
-	limb(s, [
-		[cx + 2, hip],
-		[cx + h * 0.14, foot]
-	]);
-	s.knock(arcPts(cx, foot - h + r, r, r, 0, 360, 24));
-	s.circle(cx, foot - h + r, r * 2, { strokeWidth: 3.5, roughness: 1.1 });
-	const shoulder = [cx, neck + h * 0.08];
-	const hand = [cx + dir * h * 0.26, neck + h * 0.12];
-	limb(s, [shoulder, hand]);
-	limb(s, [shoulder, [cx - dir * h * 0.12, neck + h * 0.3]]);
-	const lens = [hand[0] + dir * h * 0.15, hand[1] - h * 0.1];
-	s.line(...hand, lens[0] - dir * h * 0.05, lens[1] + h * 0.03, { strokeWidth: 5 });
-	s.knock(arcPts(lens[0], lens[1], h * 0.11, h * 0.11, 0, 360, 20));
-	s.circle(lens[0], lens[1], h * 0.22, { strokeWidth: 3.6 });
-}
-
-// A pull request comment: a header bar, then finding rows with a mark each.
-function commentCard(s, x, y, w, h, marks) {
-	s.knock([
-		[x, y],
-		[x + w, y],
-		[x + w, y + h],
-		[x, y + h]
-	]);
-	s.rect(x, y, w, h, { strokeWidth: 2.6 });
-	s.rect(x, y, w, 34, { strokeWidth: 2, ...hatch(-41, 9, { fillWeight: 1.4 }) });
-	const step = (h - 34) / (marks.length + 0.4);
-	marks.forEach((mark, i) => {
-		const ly = y + 34 + step * (i + 0.85);
-		s.line(x + 18, ly, x + w - 70 - (i % 2) * 30, ly, { strokeWidth: 2, roughness: 0.8 });
-		const mx = x + w - 34;
-		if (mark === 'tick') tick(s, mx, ly - 2, 12, 3.4);
-		else s.text(mark, mx, ly + 11, 34, { anchor: 'middle' });
-	});
-}
-
-function page(s, x, y, w, h, label) {
-	const f = 34;
-	const pts = [
-		[x, y],
-		[x + w - f, y],
-		[x + w, y + f],
-		[x + w, y + h],
-		[x, y + h]
-	];
-	s.knock(pts);
-	s.poly(pts, { strokeWidth: 2.6 });
-	s.lines(
-		[
-			[x + w - f, y],
-			[x + w - f, y + f],
-			[x + w, y + f]
-		],
-		{ strokeWidth: 2.2 }
-	);
-	s.text(label, x + 18, y + 58, 34);
-	for (let i = 0; i < 3; i += 1) {
-		const ly = y + 92 + i * 30;
-		s.line(x + 18, ly, x + w - 22 - (i % 2) * 30, ly, { strokeWidth: 2, roughness: 0.8 });
-	}
-}
-
-function howItWorks() {
-	const s = new Sketch(611, 1600, 980);
-
-	// The agent session, recorded by hooks.
-	robot(s, 70, 410, 150, 125);
-	s.text('agent session', 140, 660, 40, { anchor: 'middle' });
-	s.arrow(
-		[
-			[250, 470],
-			[330, 466],
-			[410, 470]
-		],
-		{ strokeWidth: 2.8 },
-		{ head: 18 }
-	);
-	s.text('hooks', 330, 440, 38, { anchor: 'middle' });
-
-	box(s, 430, 400, 300, 150, { dx: 24, dy: -20, side: hatch(-50, 9), knock: true });
-	s.text('.agent-traces/', 580, 488, 44, { anchor: 'middle' });
-	s.text('local files,', 580, 610, 36, { anchor: 'middle' });
-	s.text('secrets redacted', 580, 652, 36, { anchor: 'middle' });
-
-	// Three commands read the recording. Each gets a short note under its name and a picture.
-	const rows = [
-		{ y: 190, cmd: 'review', note: ['findings on the PR'] },
-		{ y: 475, cmd: 'share', note: ['evidence packet', 'for the reviewer'] },
-		{ y: 760, cmd: 'cognitive-debt', note: ['agent-written lines', 'merged unreviewed'] }
-	];
-	const fork = [770, 470];
-	for (const row of rows) {
-		const end = [860, row.y];
-		const mid = [(fork[0] + end[0]) / 2 + 10, (fork[1] + row.y) / 2];
-		s.arrow([fork, mid, end], { strokeWidth: 2.6 }, { head: 18 });
-		s.text(row.cmd, 880, row.y + 14, 46);
-		row.note.forEach((line, i) => s.text(line, 882, row.y + 62 + i * 38, 32));
-	}
-
-	commentCard(s, 1240, 95, 230, 180, ['tick', 'tick', 'tick', '?']);
-	page(s, 1185, 385, 150, 175, '.html');
-	reviewer(s, 1450, 575, 170, -1);
-
-	// Reviewed / unreviewed / unknown lines, kept apart.
-	const bx = 1170;
-	const by = 718;
-	s.rect(bx, by, 140, 56, { strokeWidth: 2.6, ...hatch(-41, 9) });
-	s.rect(bx + 140, by, 120, 56, { strokeWidth: 2.6 });
-	s.rect(bx + 260, by, 110, 56, { strokeWidth: 2.4 }, { dash: '10 10' });
-	s.text('?', bx + 315, by + 42, 40, { anchor: 'middle' });
-	s.text('reviewed', bx + 70, by + 96, 30, { anchor: 'middle' });
-	s.text('not', bx + 200, by + 96, 30, { anchor: 'middle' });
-	s.text('unknown', bx + 315, by + 96, 30, { anchor: 'middle' });
-
-	s.line(60, 885, 1540, 881, { strokeWidth: 1.6, roughness: 1.2 }, { dash: '14 14' });
-	s.text('reads the recording only: no LLM, no CI results, gaps reported as gaps', 800, 948, 38, {
-		anchor: 'middle'
-	});
-
-	return (theme) =>
-		s.render(
-			'How agent-strace works. Hooks record a coding agent session as local files in .agent-traces/, with secrets redacted. Three commands read that recording: review posts findings on the pull request, share writes an HTML evidence packet for the reviewer, and cognitive-debt splits agent-written lines into reviewed, not reviewed, and unknown. It reads the recording only: no LLM, no CI results, and gaps are reported as gaps.',
-			theme
-		);
-}
-
-function reviewChecks() {
-	const s = new Sketch(612, 1600, 900);
-	s.line(1010, 70, 1010, 720, { strokeWidth: 2, roughness: 1.6 }, { dash: '18 16' });
-	heading(s, 'review looks for', 500, 110, 54);
-	heading(s, "it can't tell you", 1300, 110, 54);
-
-	const checks = [
-		['rationale', 'the prompt that asked for it'],
-		['scope', 'files written vs. asked for or read'],
-		['validation', 'tests and checks run in the session'],
-		['stewardship', 'human turns and approvals'],
-		['evidence health', 'capture gaps, redaction, link']
-	];
-	checks.forEach(([name, what], i) => {
-		const y = 250 + i * 104;
-		tick(s, 82, y - 14, 16, 3.6);
-		s.text(name, 120, y, 44);
-		s.text(what, 440, y, 36);
-	});
-
-	const limits = [
-		['CI results', 'not read'],
-		['if the code is right', ''],
-		["what hooks didn't record", 'reported as a gap'],
-		['which session it was', 'if linked by time only']
-	];
-	limits.forEach(([what, note], i) => {
-		const y = 250 + i * 118;
-		cross(s, 1066, y - 14, 13, 3.6);
-		s.text(what, 1100, y, 40);
-		if (note) s.text(note, 1100, y + 42, 32);
-	});
-
-	s.line(60, 760, 1540, 756, { strokeWidth: 1.6, roughness: 1.2 }, { dash: '14 14' });
-	s.text('each finding: present / partial / missing / inconclusive', 800, 820, 40, { anchor: 'middle' });
-	s.text('with low / medium / high confidence', 800, 868, 40, { anchor: 'middle' });
-
-	return (theme) =>
-		s.render(
-			"What agent-strace review checks and what it cannot tell you. It looks for rationale: the prompt that asked for the change; scope: files written versus files asked for or read; validation: tests and checks run in the session; stewardship: human turns and approvals; evidence health: capture gaps, redaction, and the session link. It cannot tell you CI results, which it does not read; whether the code is right; what the hooks did not record, which it reports as a gap; or which session is the right one when the session is linked by time only. Each finding is present, partial, missing, or inconclusive, with low, medium, or high confidence.",
-			theme
-		);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Review comment card, in the clean house style
-// ---------------------------------------------------------------------------------------------
-
-const CARD_THEMES = {
-	light: {
-		bg: '#ffffff',
-		bar: '#1e293b',
-		ink: '#1e293b',
-		muted: '#64748b',
-		rule: '#e2e8f0',
-		accent: '#0f766e',
-		present: ['#dcfce7', '#166534'],
-		partial: ['#fef3c7', '#92400e'],
-		pass: ['#0f766e', '#ffffff']
-	},
-	dark: {
-		bg: '#0d1117',
-		bar: '#30363d',
-		ink: '#e6edf3',
-		muted: '#8b949e',
-		rule: '#30363d',
-		accent: '#2dd4bf',
-		present: ['#12351f', '#7ee2a8'],
-		partial: ['#3a2a0c', '#f2c76b'],
-		pass: ['#2dd4bf', '#0d1117']
-	}
-};
-
-class Card {
-	constructor(w) {
-		this.w = w;
-		this.parts = [];
-		this.defs = new Map();
-	}
-
-	text(f, str, x, y, size, fill, { anchor = 'start', tracking = 0 } = {}) {
-		let width = f.getAdvanceWidth(str, size);
-		if (tracking) width += tracking * (str.length - 1);
+	// Crisp type, for headers, footers and the comment card.
+	type(f, str, x, y, size, color, { anchor = 'start', tracking = 0 } = {}) {
+		assertText(str);
+		const width = this.measure(f, str, size, tracking);
 		const x0 = anchor === 'middle' ? x - width / 2 : anchor === 'end' ? x - width : x;
 		const k = num(size / GLYPH_EM, 4);
 		const prefix = FONT_IDS.get(f);
@@ -584,13 +317,12 @@ class Card {
 		} else {
 			place(str, x0);
 		}
-		if (uses.length) this.parts.push(`<g fill="${fill}">${uses.join('')}</g>`);
+		if (uses.length) this.parts.push(`<g fill="${color}" stroke="none">${uses.join('')}</g>`);
 		return width;
 	}
 
-	rect(x, y, w, h, fill, r = 0) {
-		const rr = r ? ` rx="${r}"` : '';
-		this.parts.push(`<rect x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}"${rr} fill="${fill}"/>`);
+	measure(f, str, size, tracking = 0) {
+		return f.getAdvanceWidth(str, size) + (tracking ? tracking * (str.length - 1) : 0);
 	}
 
 	wrap(f, str, size, max) {
@@ -606,7 +338,308 @@ class Card {
 		if (line) out.push(line);
 		return out;
 	}
+
+	block(x, y, w, h, fill, r = 0) {
+		const rr = r ? ` rx="${fmt(r)}"` : '';
+		this.parts.push(
+			`<rect x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}"${rr} fill="${fill}" stroke="none"/>`
+		);
+	}
+
+	render(title, theme) {
+		const colours = THEMES[theme];
+		assertText(title);
+		const defs = [...this.defs].filter(([, d]) => d).map(([id, d]) => `<path id="${id}" d="${d}"/>`);
+		const svg = [
+			`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${this.w} ${this.h}" width="${this.w}" height="${this.h}" role="img" aria-labelledby="title">`,
+			`<title id="title">${escapeXml(title)}</title>`,
+			GENERATED,
+			'<defs>',
+			...defs,
+			'</defs>',
+			`<rect width="${this.w}" height="${this.h}" fill="${PAPER}"/>`,
+			`<g fill="none" stroke="${INK}" stroke-linecap="round" stroke-linejoin="round">`,
+			...this.parts,
+			'</g>',
+			'</svg>',
+			''
+		].join('\n');
+		return svg.replace(/@([A-Z]+)@/g, (token, key) => {
+			if (!(key in colours)) throw new Error(`unknown colour token ${token}`);
+			return colours[key];
+		});
+	}
 }
+
+// ---------------------------------------------------------------------------------------------
+// Page anatomy
+// ---------------------------------------------------------------------------------------------
+
+const M = 80;
+const PAGES = 3;
+
+function header(a, n, eyebrow, title, subtitle) {
+	a.block(M, 66, 36, 7, COBALT);
+	a.type(MONO_MEDIUM, `0${n} · ${eyebrow}`.toUpperCase(), M + 52, 74, 19, MUTED, { tracking: 3 });
+	a.type(SANS_SEMI, title, M, 148, 56, INK);
+	a.type(SANS, subtitle, M, 196, 25, MUTED);
+}
+
+function footer(a, n, source) {
+	const y = a.h - 44;
+	if (source) a.type(MONO, source, M, y - 62, 17, MUTED);
+	a.block(M, y - 36, a.w - 2 * M, 1.5, LINE);
+	a.type(MONO, 'AGENT-STRACE', M, y, 17, MUTED, { tracking: 2.5 });
+	a.type(MONO, `${n} / ${PAGES}`, a.w - M, y, 17, MUTED, { anchor: 'end', tracking: 2.5 });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sketch helpers
+// ---------------------------------------------------------------------------------------------
+
+function box(a, x, y, w, h, o = {}) {
+	const { dx = 22, dy = -18, front, side, top, sw = 3, knock } = o;
+	const A = [x, y];
+	const B = [x + w, y];
+	const C = [x + w, y + h];
+	const D = [x, y + h];
+	const off = ([px, py]) => [px + dx, py + dy];
+	const faces = [
+		[dx > 0 ? [B, off(B), off(C), C] : [A, off(A), off(D), D], side],
+		[[A, off(A), off(B), B], top],
+		[[A, B, C, D], front]
+	];
+	if (knock) for (const [pts] of faces) a.knock(pts);
+	for (const [pts, fill] of faces) a.poly(pts, { strokeWidth: sw, ...fill });
+}
+
+function dot(a, cx, cy, d = 18, fill = INK) {
+	a.circle(cx, cy, d, { ...solid(fill), strokeWidth: 1, roughness: 0.6 });
+}
+
+function robot(a, x, y, w, h, { sw = 3, dx = -26, dy = -22, leg = 36 } = {}) {
+	const k = h / 130;
+	for (const f of [0.3, 0.7]) {
+		const ax = x + w * f + dx / 2;
+		const ay = y + dy / 2;
+		a.line(ax, ay, ax + 3 * k, ay - 44 * k, { strokeWidth: sw * 0.7 });
+		a.circle(ax + 3 * k, ay - 52 * k, 16 * k, { strokeWidth: sw * 0.7 });
+	}
+	for (const f of [0.3, 0.7]) {
+		const lx = x + w * f;
+		a.line(lx, y + h, lx, y + h + leg * k, { strokeWidth: sw });
+		a.line(lx - 14 * k, y + h + leg * k, lx + 16 * k, y + h + leg * k, { strokeWidth: sw });
+	}
+	box(a, x, y, w, h, { dx, dy, sw, knock: true, side: hatch(-50, 8 * Math.max(k, 0.8)) });
+	const sx = x + w * 0.15;
+	const sy = y + h * 0.17;
+	const sW = w * 0.7;
+	const sH = h * 0.58;
+	a.rect(sx, sy, sW, sH, { strokeWidth: sw * 0.75, roughness: 1 });
+	for (const f of [0.33, 0.67]) dot(a, sx + sW * f, sy + sH * 0.38, 12 * k);
+	a.curve(arcPts(sx + sW / 2, sy + sH * 0.5, sW * 0.2, sH * 0.22, 25, 155, 6), {
+		strokeWidth: sw * 0.75,
+		roughness: 0.8
+	});
+}
+
+function tick(a, cx, cy, r = 16, stroke = COBALT) {
+	a.lines(
+		[
+			[cx - r, cy],
+			[cx - r / 3, cy + r * 0.8],
+			[cx + r, cy - r]
+		],
+		{ strokeWidth: 4, stroke }
+	);
+}
+
+function squiggle(a, cx, cy, r = 18, stroke = SIGNAL) {
+	a.curve(
+		[
+			[cx - r, cy + 2],
+			[cx - r / 2, cy - 4],
+			[cx, cy + 2],
+			[cx + r / 2, cy - 4],
+			[cx + r, cy + 2]
+		],
+		{ strokeWidth: 4, stroke, roughness: 0.8 }
+	);
+}
+
+function cross(a, cx, cy, r = 13, stroke = SIGNAL) {
+	a.line(cx - r, cy - r, cx + r, cy + r, { strokeWidth: 3.6, stroke });
+	a.line(cx + r, cy - r, cx - r, cy + r, { strokeWidth: 3.6, stroke });
+}
+
+// The mark for a review finding status, centred on (cx, cy).
+function mark(a, status, cx, cy, r = 16) {
+	if (status === 'present') tick(a, cx, cy, r);
+	else if (status === 'partial') squiggle(a, cx, cy, r * 1.15);
+	else if (status === 'missing') cross(a, cx, cy, r * 0.8);
+	else a.hand('?', cx, cy + r * 0.9, r * 2.6, { anchor: 'middle', color: MUTED });
+}
+
+function heading(a, str, cx, y, size = 50) {
+	const w = a.hand(str, cx, y, size, { anchor: 'middle' });
+	a.line(cx - w / 2, y + 20, cx + w / 2, y + 16, { strokeWidth: 3, roughness: 1.6 });
+}
+
+function pr(a, x, y, w, h, rows = 3) {
+	a.knockRect(x, y, w, h);
+	a.rect(x, y, w, h, { strokeWidth: 2.6 });
+	for (let i = 0; i < rows; i += 1) {
+		const ly = y + (h / (rows + 1)) * (i + 1);
+		a.line(x + 16, ly, x + w - 16 - (i % 2) * (w * 0.2), ly, { strokeWidth: 2, roughness: 0.8 });
+	}
+}
+
+// A receipt stapled to the pull request: one row per review finding.
+function receipt(a, x, y, w, h, statuses) {
+	const teeth = 6;
+	const pts = [
+		[x, y],
+		[x + w, y],
+		[x + w, y + h]
+	];
+	for (let i = 1; i <= teeth; i += 1) {
+		pts.push([x + w - (w / teeth) * i, y + h - (i % 2 ? 14 : 0)]);
+	}
+	a.knock(pts);
+	a.poly(pts, { strokeWidth: 2.6 });
+	const step = (h - 30) / statuses.length;
+	statuses.forEach((status, i) => {
+		const ly = y + 30 + step * i;
+		a.line(x + 16, ly, x + w - 52, ly, { strokeWidth: 2, roughness: 0.8 });
+		if (status === 'present') tick(a, x + w - 26, ly - 3, 10);
+		else squiggle(a, x + w - 26, ly, 12);
+	});
+}
+
+function htmlFile(a, x, y, w, h) {
+	const f = 34;
+	const pts = [
+		[x, y],
+		[x + w - f, y],
+		[x + w, y + f],
+		[x + w, y + h],
+		[x, y + h]
+	];
+	a.knock(pts);
+	a.poly(pts, { strokeWidth: 2.6 });
+	a.lines(
+		[
+			[x + w - f, y],
+			[x + w - f, y + f],
+			[x + w, y + f]
+		],
+		{ strokeWidth: 2.2 }
+	);
+	a.hand('.html', x + w / 2, y + h / 2 + 18, 36, { anchor: 'middle', color: COBALT });
+}
+
+function browser(a, x, y, w, h) {
+	a.knockRect(x, y, w, h);
+	a.rect(x, y, w, h, { strokeWidth: 2.6 });
+	a.line(x, y + 34, x + w, y + 34, { strokeWidth: 2.2 });
+	for (const dx of [18, 40, 62]) dot(a, x + dx, y + 17, 11);
+	const tx = x + 32;
+	a.line(tx, y + 54, tx, y + h - 18, { strokeWidth: 2.2, stroke: COBALT });
+	const n = 4;
+	for (let i = 0; i < n; i += 1) {
+		const ty = y + 58 + ((h - 80) / (n - 1)) * i;
+		dot(a, tx, ty, 13, COBALT);
+		a.line(tx + 20, ty, x + w - 20 - (i % 2) * 40, ty, { strokeWidth: 2, roughness: 0.8 });
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// 01 How it works
+// ---------------------------------------------------------------------------------------------
+
+function howItWorks() {
+	const a = new Art(711, 1600, 1010);
+	header(
+		a,
+		1,
+		'How it works',
+		'One recording, read three ways.',
+		"Hooks save the agent's session as local files. Each command reads that recording, with no LLM."
+	);
+
+	// Capture: the agent session, written by hooks into .agent-traces/.
+	robot(a, 96, 540, 150, 125);
+	a.hand('agent session', 166, 790, 40, { anchor: 'middle' });
+	a.arrow(
+		[
+			[276, 600],
+			[350, 594],
+			[424, 600]
+		],
+		{ strokeWidth: 2.8, stroke: COBALT },
+		{ head: 18 }
+	);
+	a.hand('hooks', 350, 566, 36, { anchor: 'middle', color: COBALT });
+	box(a, 446, 528, 290, 150, { dx: 24, dy: -20, side: hatch(-50, 9), knock: true });
+	a.hand('.agent-traces/', 591, 616, 42, { anchor: 'middle' });
+	a.hand('local files,', 591, 740, 34, { anchor: 'middle', color: MUTED });
+	a.hand('secrets redacted', 591, 780, 34, { anchor: 'middle', color: MUTED });
+
+	// Three commands read the recording.
+	const rows = [
+		{ y: 330, cmd: 'review', note: 'findings on the PR' },
+		{ y: 600, cmd: 'share', note: 'one HTML file, no server' },
+		{ y: 850, cmd: 'cognitive-debt', note: 'what merged without review' }
+	];
+	const fork = [778, 598];
+	for (const row of rows) {
+		const end = [880, row.y - 12];
+		const mid = [(fork[0] + end[0]) / 2 + 8, (fork[1] + end[1]) / 2];
+		a.arrow([fork, mid, end], { strokeWidth: 2.6, stroke: COBALT }, { head: 18 });
+		a.hand(row.cmd, 902, row.y, 48);
+		a.hand(row.note, 904, row.y + 46, 32, { color: MUTED });
+	}
+
+	// review: a receipt of findings stapled to the PR, as in the demo pull request.
+	pr(a, 1216, 262, 150, 110);
+	a.line(1366, 300, 1392, 300, { strokeWidth: 2.4 }, { dash: '8 8' });
+	receipt(a, 1392, 236, 150, 196, ['present', 'present', 'present', 'partial', 'partial']);
+
+	// share: one HTML file that opens as a timeline.
+	htmlFile(a, 1206, 520, 120, 160);
+	a.arrow(
+		[
+			[1340, 604],
+			[1366, 592],
+			[1392, 604]
+		],
+		{ strokeWidth: 2.6 },
+		{ head: 14 }
+	);
+	browser(a, 1404, 516, 140, 170);
+
+	// cognitive-debt: reviewed, not reviewed, and unknown lines stay apart.
+	const bx = 1236;
+	const by = 800;
+	a.rect(bx, by, 128, 56, { strokeWidth: 2.6, ...hatch(-41, 9, COBALT) });
+	a.rect(bx + 128, by, 96, 56, { strokeWidth: 2.6, ...hatch(-41, 9, SIGNAL) });
+	a.rect(bx + 224, by, 84, 56, { strokeWidth: 2.4, stroke: MUTED }, { dash: '10 10' });
+	a.hand('?', bx + 266, by + 42, 40, { anchor: 'middle', color: MUTED });
+	a.hand('reviewed', bx + 64, by - 16, 30, { anchor: 'middle', color: COBALT });
+	a.hand('not', bx + 176, by - 16, 30, { anchor: 'middle', color: SIGNAL });
+	a.hand('unknown', bx + 266, by - 16, 30, { anchor: 'middle', color: MUTED });
+
+	footer(a, 1);
+	return (theme) =>
+		a.render(
+			"01, how it works: one recording, read three ways. Hooks save the agent's session as local files in .agent-traces/, with secrets redacted. Each command reads that recording, with no LLM: review posts findings on the pull request, share writes one HTML file that needs no server, and cognitive-debt shows what merged without review, keeping reviewed, not reviewed, and unknown lines apart.",
+			theme
+		);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 02 The pull request comment, a crisp card with hand-drawn status marks
+// ---------------------------------------------------------------------------------------------
 
 const COMMENT_ROWS = [
 	['Rationale', 'present', 'high', '1 prompt captured in 1 session.'],
@@ -616,101 +649,130 @@ const COMMENT_ROWS = [
 	['Evidence health', 'partial', 'high', 'Health: 1 partial (copilot). Redaction: on. Linked by: branch.']
 ];
 
+const STATUS_COLOUR = { present: COBALT, partial: SIGNAL, missing: SIGNAL, inconclusive: MUTED };
+
 function reviewComment() {
-	return (theme) => {
-		const t = CARD_THEMES[theme];
-		const W = 1200;
-		const P = 64;
-		const c = new Card(W);
-		const body = [];
-		let y = 6 + 70;
+	const W = 1600;
+	const colStatus = M + 300;
+	const colEvidence = colStatus + 340;
+	const evidenceWidth = W - M - colEvidence;
+	const probe = new Art(0, W, 0);
+	const rowHeights = COMMENT_ROWS.map(([, , , evidence]) =>
+		Math.max(84, 46 + probe.wrap(SANS, evidence, 25, evidenceWidth).length * 36)
+	);
+	const tableTop = 290;
+	const tableEnd = tableTop + rowHeights.reduce((sum, h) => sum + h, 0);
+	const H = tableEnd + 300;
+	const a = new Art(712, W, H);
 
-		c.text(SANS_SEMI, 'THE PULL REQUEST COMMENT', P, y, 19, t.accent, { tracking: 2.6 });
-		y += 52;
-		c.text(SANS_BOLD, 'Reviewability', P, y, 44, t.ink);
-		y += 40;
-		c.text(
-			SANS,
-			'GitHub Copilot CLI session, 7 tool calls, recorded by the plugin hooks. Posted by the GitHub Action.',
-			P,
-			y,
-			23,
-			t.muted
+	header(
+		a,
+		2,
+		'On the pull request',
+		'Five findings, posted on the pull request.',
+		'GitHub Copilot CLI session, 7 tool calls, recorded by agent-strace hooks.'
+	);
+
+	const head = { tracking: 2 };
+	a.type(MONO_MEDIUM, 'FINDING', M, tableTop - 22, 16, MUTED, head);
+	a.type(MONO_MEDIUM, 'STATUS · CONFIDENCE', colStatus, tableTop - 22, 16, MUTED, head);
+	a.type(MONO_MEDIUM, 'EVIDENCE', colEvidence, tableTop - 22, 16, MUTED, head);
+	a.block(M, tableTop, W - 2 * M, 1.5, LINE);
+
+	let y = tableTop;
+	COMMENT_ROWS.forEach(([finding, status, confidence, evidence], i) => {
+		const base = y + 54;
+		a.type(SANS_MEDIUM, finding, M, base, 28, INK);
+		mark(a, status, colStatus + 16, base - 9, 13);
+		a.type(MONO, `${status} · ${confidence}`, colStatus + 48, base - 2, 22, STATUS_COLOUR[status]);
+		a.wrap(SANS, evidence, 25, evidenceWidth).forEach((line, j) =>
+			a.type(SANS, line, colEvidence, base + j * 36, 25, INK)
 		);
-		y += 26;
-		c.rect(P, y, 96, 5, t.accent);
-		y += 58;
+		y += rowHeights[i];
+		a.block(M, y, W - 2 * M, 1, LINE);
+	});
 
-		const colStatus = P + 236;
-		const colEvidence = P + 470;
-		const evidenceWidth = W - P - colEvidence;
-		c.text(SANS_SEMI, 'Finding', P, y, 21, t.muted);
-		c.text(SANS_SEMI, 'Status · confidence', colStatus, y, 21, t.muted);
-		c.text(SANS_SEMI, 'Evidence', colEvidence, y, 21, t.muted);
-		y += 20;
-		c.rect(P, y, W - 2 * P, 1.5, t.rule);
+	y += 80;
+	const label = 'Check:';
+	a.type(SANS_MEDIUM, label, M, y, 28, INK);
+	const cx = M + a.measure(SANS_MEDIUM, `${label} `, 28);
+	const pw = a.measure(SANS_SEMI, 'pass', 24);
+	a.block(cx, y - 29, pw + 32, 40, COBALT, 20);
+	a.type(SANS_SEMI, 'pass', cx + 16, y - 1, 24, PAPER);
+	a.type(SANS, 'Fails on missing at medium or higher confidence (default).', cx + pw + 56, y, 25, MUTED);
 
-		for (const [finding, status, confidence, evidence] of COMMENT_ROWS) {
-			const lines = c.wrap(SANS, evidence, 24, evidenceWidth);
-			const rowH = Math.max(66, 30 + lines.length * 32);
-			const base = y + 44;
-			c.text(SANS_SEMI, finding, P, base, 25, t.ink);
-			const label = `${status} · ${confidence}`;
-			const lw = MONO_SEMI.getAdvanceWidth(label, 19);
-			const [pillBg, pillInk] = t[status];
-			c.rect(colStatus, base - 25, lw + 28, 34, pillBg, 17);
-			c.text(MONO_SEMI, label, colStatus + 14, base - 2, 19, pillInk);
-			lines.forEach((line, i) => c.text(SANS, line, colEvidence, base + i * 32, 24, t.ink));
-			y += rowH;
-			c.rect(P, y, W - 2 * P, 1, t.rule);
-		}
+	footer(a, 2, 'Example: agent-trace-demo pull request #1, trimmed.');
+	const title =
+		'02, on the pull request: five findings, posted on the pull request. The comment that agent-strace review posts through the GitHub Action, from demo pull request 1, trimmed. GitHub Copilot CLI session, 7 tool calls, recorded by agent-strace hooks. Rationale: present, high confidence, 1 prompt captured in 1 session. Scope: present, medium, all 4 written files were named in a prompt or read in the session. Validation: present, medium, last run: unittest passed (runner summary in output, not exit code). Stewardship: partial, medium, 1 human turn, 0 after the first tool call, 0 approval decisions. Evidence health: partial, high, health: 1 partial (copilot), redaction on, linked by branch. Check: pass. It fails on missing at medium or higher confidence by default.';
+	return (theme) => a.render(title, theme);
+}
 
-		y += 62;
-		const pw = SANS_BOLD.getAdvanceWidth('pass', 22);
-		c.text(SANS_SEMI, 'Check:', P, y, 25, t.ink);
-		const cx = P + SANS_SEMI.getAdvanceWidth('Check: ', 25);
-		c.rect(cx, y - 25, pw + 28, 34, t.pass[0], 17);
-		c.text(SANS_BOLD, 'pass', cx + 14, y - 1, 22, t.pass[1]);
-		c.text(
-			SANS,
-			'Fails on missing at medium or higher confidence (default).',
-			cx + pw + 46,
-			y,
-			23,
-			t.muted
+// ---------------------------------------------------------------------------------------------
+// 03 What review checks
+// ---------------------------------------------------------------------------------------------
+
+function reviewChecks() {
+	const a = new Art(713, 1600, 1060);
+	header(
+		a,
+		3,
+		'What review checks',
+		'It checks the session, not the code.',
+		'Every finding gets a status and a confidence: low, medium or high.'
+	);
+
+	const split = 1010;
+	a.line(split, 250, split, 790, { strokeWidth: 2, roughness: 1.6, stroke: MUTED }, { dash: '16 16' });
+	heading(a, 'review looks for', 500, 296);
+	heading(a, "it can't tell you", 1300, 296);
+
+	const checks = [
+		['rationale', 'the prompt that asked for it'],
+		['scope', 'files written vs. asked for or read'],
+		['validation', 'tests and checks run in the session'],
+		['stewardship', 'human turns and approvals'],
+		['evidence health', 'capture gaps, redaction, link']
+	];
+	checks.forEach(([name, what], i) => {
+		const y = 410 + i * 88;
+		dot(a, 100, y - 13, 18, COBALT);
+		a.hand(name, 128, y, 42);
+		a.hand(what, 440, y, 34, { color: MUTED });
+	});
+
+	const limits = [
+		['CI results', 'not read'],
+		['if the code is right', ''],
+		["what hooks didn't record", 'reported as a gap'],
+		['which session it was', 'if linked by time only']
+	];
+	let ly = 410;
+	for (const [what, note] of limits) {
+		a.circle(1068, ly - 13, 18, { strokeWidth: 2.4, stroke: MUTED, roughness: 0.8 });
+		a.hand(what, 1096, ly, 40);
+		if (note) a.hand(note, 1098, ly + 42, 32, { color: MUTED });
+		ly += note ? 116 : 84;
+	}
+
+	// The four statuses, in the order the comment uses them.
+	const legend = [
+		['present', 'present'],
+		['partial', 'partial'],
+		['missing', 'missing'],
+		['inconclusive', 'inconclusive']
+	];
+	const lx = [280, 600, 920, 1240];
+	legend.forEach(([status, label], i) => {
+		mark(a, status, lx[i], 880, 16);
+		a.hand(label, lx[i] + 32, 894, 38, { color: STATUS_COLOUR[status] });
+	});
+
+	footer(a, 3);
+	return (theme) =>
+		a.render(
+			"03, what review checks: it checks the session, not the code. Every finding gets a status and a confidence: low, medium or high. Review looks for rationale: the prompt that asked for it; scope: files written versus files asked for or read; validation: tests and checks run in the session; stewardship: human turns and approvals; evidence health: capture gaps, redaction, and the session link. It can't tell you CI results, which it does not read; whether the code is right; what the hooks didn't record, which it reports as a gap; or which session it was, if the session is linked by time only. Statuses: present, partial, missing, inconclusive.",
+			theme
 		);
-		y += 44;
-		c.text(
-			SANS,
-			'Validation is in-session only, not CI. Missing capture is reported, not guessed.',
-			P,
-			y,
-			23,
-			t.muted
-		);
-		y += 52;
-		c.rect(P, y, W - 2 * P, 1, t.rule);
-		y += 40;
-		c.text(MONO, 'agent-trace-demo pull request #1 · trimmed', P, y, 18, t.muted);
-		y += 40;
-
-		const H = Math.ceil(y + 6);
-		body.push(...c.parts);
-		const title =
-			'The pull request comment that agent-strace review posts through the GitHub Action, from demo pull request 1, trimmed. Reviewability of a GitHub Copilot CLI session with 7 tool calls. Rationale: present, high confidence, 1 prompt captured in 1 session. Scope: present, medium, all 4 written files were named in a prompt or read in the session. Validation: present, medium, last run: unittest passed (runner summary in output, not exit code). Stewardship: partial, medium, 1 human turn, 0 after the first tool call, 0 approval decisions. Evidence health: partial, high, health: 1 partial (copilot), redaction on, linked by branch. Check: pass. It fails on missing at medium or higher confidence by default. Validation is in-session only, not CI. Missing capture is reported, not guessed.';
-		return [
-			`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-labelledby="title">`,
-			`<title id="title">${escapeXml(title)}</title>`,
-			GENERATED,
-			...renderDefs(c.defs),
-			`<rect width="${W}" height="${H}" fill="${t.bg}"/>`,
-			`<rect width="${W}" height="6" fill="${t.bar}"/>`,
-			`<rect y="${H - 6}" width="${W}" height="6" fill="${t.bar}"/>`,
-			...body,
-			'</svg>',
-			''
-		].join('\n');
-	};
 }
 
 // ---------------------------------------------------------------------------------------------
