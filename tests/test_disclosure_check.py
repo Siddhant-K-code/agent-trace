@@ -25,8 +25,10 @@ from agent_trace.disclosure_check import (
     read_pr_body,
 )
 from agent_trace.external_evidence import (
+    SOURCE_AGENT_TRACE,
     SOURCE_CLAUDE_OTEL,
     SOURCE_COPILOT,
+    SOURCE_GIT_AI,
     ExternalEvidence,
     ExternalSignal,
     collect_external_evidence,
@@ -270,6 +272,18 @@ class TestStates(unittest.TestCase):
         self.assertEqual(result.state, "evidence_not_declared")
         missing = ExternalEvidence("", "logs.json", (_signal(SOURCE_CLAUDE_OTEL, "missing"),))
         self.assertEqual(assess_disclosure(_config(body=""), [], missing).state, "consistent")
+
+    def test_line_attribution_is_evidence_and_never_a_declaration(self):
+        for source in (SOURCE_GIT_AI, SOURCE_AGENT_TRACE):
+            with self.subTest(source=source):
+                lines = ExternalEvidence("", "", (_signal(source, ai_lines=3),))
+                result = assess_disclosure(_config(body=""), [], lines)
+                self.assertEqual(result.state, "evidence_not_declared")
+                self.assertEqual(result.declaration_signals, ())
+                unread = ExternalEvidence(
+                    "", "", (_signal(source, "inconclusive", read_error=True),))
+                self.assertEqual(assess_disclosure(_config(body=""), [], unread).state,
+                                 "consistent")
 
     def test_not_compared_names_what_was_not_read(self):
         result = assess_disclosure(_config(sources=("pr_body", "commits")), [], None)

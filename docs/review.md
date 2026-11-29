@@ -302,7 +302,9 @@ line, and put template instructions in an HTML comment so they never match.
 - A session linked `explicit` or `branch`. Sessions linked by `commit_time` or
   as the `latest` are listed and not counted.
 - An [external evidence](evidence-health.md#external-evidence) signal that
-  shows agent involvement.
+  shows agent involvement. That includes git-ai notes and Agent Trace records
+  with agent lines. They are not in a commit message, so they are never a
+  declaration.
 
 While `commits` is a source, a line that only declares is a declaration, not
 evidence: the `assisted_by`, `generated_by` and `agent_coauthor` signals, and
