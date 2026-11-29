@@ -3398,15 +3398,16 @@ pull request's changed files (`file_overlap`) takes precedence:
 the checkpoints are not read, and stderr says so. When no Entire session is
 read, stderr names any checkpoint not in the clone with the fetch command, and
 the review falls back to agent-trace sessions. A checkpoint that cannot be
-read, such as one whose `metadata.json` is not a JSON object or holds a file
-over 64 MiB, is skipped and named on stderr with the reason; the other
-checkpoints are still read. So is a session within a checkpoint that cannot be
-turned into an agent-trace session. A field of the wrong type, such as a
-`files_touched` that is not a list, reads as absent. One review reads at most
-512 MiB from checkpoints in total; checkpoints past that are skipped the same
-way. An invalid or unreadable `--commits` range exits `2`, even when a linked
-session means the checkpoints are not read. So does a range of more than 500
-commits, since checkpoints are read from at most 500; narrow `--commits`.
+read, such as one whose `metadata.json` is not a JSON object, that holds a file
+over 64 MiB or more than 64 session directories, is skipped and named on stderr
+with the reason; the other checkpoints are still read. So is a session within a
+checkpoint that cannot be turned into an agent-trace session. A field of the
+wrong type, such as a `files_touched` that is not a list, reads as absent. One
+review reads at most 512 MiB from checkpoints in total; checkpoints past that
+are skipped the same way. An invalid or unreadable `--commits` range exits `2`,
+even when a linked session means the checkpoints are not read. So does a range
+of more than 500 commits, since checkpoints are read from at most 500; narrow
+`--commits`.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the

@@ -220,8 +220,7 @@ def _session_dirs(rev: str, prefix: str, cwd: str | None) -> list[int]:
     out = _git(["ls-tree", "--name-only", tree], cwd)
     if out is None:
         return []
-    indexes = sorted(int(name) for name in out.split("\n") if name.isascii() and name.isdigit())
-    return indexes[:MAX_SESSIONS_PER_CHECKPOINT]
+    return sorted(int(name) for name in out.split("\n") if name.isascii() and name.isdigit())
 
 
 def _compact_lines(text: str | None) -> tuple[list[dict[str, Any] | None], int]:
@@ -254,7 +253,14 @@ def read_checkpoint(
     if summary is None:
         raise EntireCheckpointError(f"checkpoint {checkpoint_id}: metadata.json is not a JSON object")
     checkpoint = Checkpoint(checkpoint_id, backend, summary, [])
-    for index in _session_dirs(rev, prefix, cwd):
+    indexes = _session_dirs(rev, prefix, cwd)
+    if len(indexes) > MAX_SESSIONS_PER_CHECKPOINT:
+        # Reading some of them would assess incomplete evidence without a word.
+        raise EntireCheckpointError(
+            f"checkpoint {checkpoint_id}: {len(indexes)} session directories, "
+            f"more than the {MAX_SESSIONS_PER_CHECKPOINT} read"
+        )
+    for index in indexes:
         base = f"{prefix}{index}/"
         metadata = _json_object(_blob(rev, base + "metadata.json", cwd, budget))
         if metadata is None:

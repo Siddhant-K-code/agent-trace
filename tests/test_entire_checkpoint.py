@@ -505,6 +505,19 @@ class TestReadCheckpoint(_EntireRepo):
         self.assertIn(checkpoint_id, (CLAUDE_ID, COPILOT_ID))
         self.assertIn("bytes in total", reason)
 
+    def test_checkpoint_with_too_many_sessions_is_skipped_by_name(self):
+        lines = _claude_lines()
+        self.checkpoint(CLAUDE_ID, [_session(lines), _session(lines, "other-session")])
+        self.checkpoint(COPILOT_ID, [_session(lines, "third-session")])
+        self.linked_commit(CLAUDE_ID, COPILOT_ID)
+        with patch.object(entire_checkpoint, "MAX_SESSIONS_PER_CHECKPOINT", 1):
+            read = self.read()
+        self.assertEqual([s.meta.session_id for s in read.sessions], ["third-session"])
+        self.assertEqual(read.unreadable, [
+            (CLAUDE_ID, f"checkpoint {CLAUDE_ID}: 2 session directories, more than the 1 read"),
+        ])
+        self.assertIn(CLAUDE_ID, " ".join(read.notes()))
+
     def test_session_metadata_is_scrubbed(self):
         for native, redact in ((f"{NATIVE}/Users/alice/x", False), (f"{NATIVE}-{TOKEN}", True)):
             with self.subTest(native=native):
