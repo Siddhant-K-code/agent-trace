@@ -3404,7 +3404,8 @@ checkpoints are still read. So is a session within a checkpoint that cannot be
 turned into an agent-trace session. A field of the wrong type, such as a
 `files_touched` that is not a list, reads as absent. One review reads at most
 512 MiB from checkpoints in total; checkpoints past that are skipped the same
-way. An invalid `--commits` range exits `2`.
+way. An invalid or unreadable `--commits` range exits `2`, even when a linked
+session means the checkpoints are not read.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the

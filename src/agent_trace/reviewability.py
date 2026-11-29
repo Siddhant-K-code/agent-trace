@@ -32,7 +32,7 @@ from .disclosure_check import (
     parse_config as parse_disclosure_config,
     with_pr_body,
 )
-from .entire_checkpoint import entire_store
+from .entire_checkpoint import checkpoints_in_range, entire_store
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
@@ -2235,6 +2235,8 @@ def cmd_review(args: argparse.Namespace) -> int:
         )
         report = None
         if use_entire and any(item.link in _STRONG_LINKS for item in linked):
+            # The range is still checked, so an unreadable one exits 2 either way.
+            checkpoints_in_range(rev_range)
             sys.stderr.write(
                 "review: an agent-trace session is linked, so Entire checkpoints are not read\n"
             )

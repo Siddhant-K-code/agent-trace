@@ -626,6 +626,10 @@ class TestReviewWithEntire(_EntireRepo):
         code, report, err = self.review("--entire", "--branch", "main")
         self.assertEqual(report["sessions"], [{"session_id": "own-session", "link": "branch"}])
         self.assertIn("Entire checkpoints are not read", err)
+        code, out, err = self.run_cmd(cmd_review, "review", "--entire", "--branch", "main",
+                                      "--commits", "no-such-ref..HEAD")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("cannot read commits in no-such-ref..HEAD", err)
 
     def test_entire_leaves_the_trace_store_alone(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
