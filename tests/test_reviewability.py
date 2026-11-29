@@ -2283,6 +2283,29 @@ class TestActionScript(unittest.TestCase):
         report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
         self.assertEqual(report["external"]["agent_trace_records"], "records.jsonl")
 
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_prepare_links_the_session_the_check_links(self):
+        base = self.init_repo()
+        (self.work / "src").mkdir()
+        (self.work / "src" / "auth.py").write_text("x\n")
+        self.git("add", "src")
+        self.git("commit", "-q", "-m", "agent change")
+        # No branch match and no head SHA: without the range, the latest session is linked.
+        for session_id, path, start in (("near00000001", "src/other.py", 2000.0),
+                                        ("far000000001", "src/auth.py", 1000.0)):
+            b = _Builder(self.store, session_id, branch="", start=start)
+            b.prompt()
+            b.tool("Edit", file_path=f"{CWD}/{path}")
+            b.save()
+        env = {"REVIEW_COMMITS": f"{base}..HEAD"}
+        prepared = self.run_script("prepare", **env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertEqual(self.outputs()["session-id"], "far000000001")
+        self.assertEqual(self.calls("review")[-1][-2:], ["--commits", f"{base}..HEAD"])
+        self.run_script("check", **env)
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual([item["session_id"] for item in report["sessions"]], ["far000000001"])
+
     def test_no_sessions(self):
         prepared = self.run_script("prepare")
         self.assertEqual(prepared.returncode, 0)
