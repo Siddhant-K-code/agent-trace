@@ -52,7 +52,7 @@ from agent_trace.reviewability import (
     render_markdown,
     runner_summaries,
 )
-from agent_trace.review_note import NOTE_LEAD, NOTES_REF, TRUST_TEXT
+from agent_trace.review_note import NOTE_LEAD, NOTES_REF, TRUST_TEXT, report_with_note
 from agent_trace.line_attribution import NOTES_REF as GIT_AI_REF
 from agent_trace.store import TraceStore
 
@@ -1514,6 +1514,14 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual(report.to_dict()["evidence"], "weak")
         self.assertEqual({f.confidence for f in report.findings}, {"low"})
         self.assertIn("not known to be from this repository", render_markdown(report))
+        # --from-note with a linked session skips the note; the weak link is still explained.
+        noted = report_with_note(self.store, linked, Threshold(), branch=BRANCH,
+                                 changed_files=changed)
+        self.assertEqual(noted.note.state, "skipped")
+        self.assertIn("not known to be from this repository", render_markdown(noted))
+        text = io.StringIO()
+        format_text(noted, text)
+        self.assertIn("not known to be from this repository", text.getvalue())
         # A fork has the same repository name, so it is not known to be another one.
         self.session("fork00000001", "src/auth.py", start=HEAD_TIME - 5,
                      repo="https://github.com/someone/repo")
