@@ -273,6 +273,20 @@ class TestStates(unittest.TestCase):
         missing = ExternalEvidence("", "logs.json", (_signal(SOURCE_CLAUDE_OTEL, "missing"),))
         self.assertEqual(assess_disclosure(_config(body=""), [], missing).state, "consistent")
 
+    def test_review_note_sessions_count_only_on_the_head_commit(self):
+        head = assess_disclosure(_config(body=""), [LinkedSession("s1", "note")], None)
+        self.assertEqual((head.state, head.sessions, head.from_note),
+                         ("evidence_not_declared", ("s1",), True))
+        self.assertEqual(dict(head.lines())["Observed"],
+                         "1 session in the review note on the head commit")
+        weak = assess_disclosure(_config(body=""), [LinkedSession("s1", "note_patch_id")], None)
+        self.assertEqual((weak.state, weak.weak_sessions), ("consistent", ("s1",)))
+        self.assertIn("review note found by a weak link, not counted",
+                      dict(weak.lines())["Observed"])
+        self.assertFalse(
+            assess_disclosure(_config(body=""), [LinkedSession("s1", "branch")], None).from_note
+        )
+
     def test_line_attribution_is_evidence_and_never_a_declaration(self):
         for source in (SOURCE_GIT_AI, SOURCE_AGENT_TRACE):
             with self.subTest(source=source):

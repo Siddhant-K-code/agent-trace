@@ -111,6 +111,19 @@ sys.exit(0 if shows is True else 1)
 ' "$1"
 }
 
+# Succeed when the disclosure check in review JSON fails. An agent
+# Signed-off-by fails it with no session and no external signal.
+disclosure_fails() {
+  python3 -c '
+import json, sys
+try:
+    fails = json.load(open(sys.argv[1], encoding="utf-8"))["disclosure"]["fails_check"]
+except Exception:
+    fails = False
+sys.exit(0 if fails is True else 1)
+' "$1"
+}
+
 # Succeed when review JSON was built from a review note.
 note_used() {
   python3 -c '
@@ -337,13 +350,16 @@ check() {
     head_repo="${PR_HEAD_REPOSITORY:-}"
     if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
       echo "::notice::Skipping PR comment for a fork because pull_request tokens are read-only."
-    elif ! has_sessions && ! note_used "$review_json" && ! external_shows_agent "$review_json"; then
+    elif ! has_sessions && ! note_used "$review_json" && ! external_shows_agent "$review_json" \
+      && ! disclosure_fails "$review_json"; then
       echo "::notice::No agent-trace sessions found and no external signal shows agent involvement; skipping PR comment."
     elif [ "$status" -le 1 ]; then
       if ! has_sessions && note_used "$review_json"; then
         echo "::notice::No agent-trace sessions found; posting the PR comment from the review note the author published."
-      elif ! has_sessions; then
+      elif ! has_sessions && external_shows_agent "$review_json"; then
         echo "::notice::No agent-trace sessions found; posting the PR comment because external evidence shows agent involvement."
+      elif ! has_sessions; then
+        echo "::notice::No agent-trace sessions found; posting the PR comment because the disclosure check failed."
       fi
       post_status=0
       agent-strace --trace-dir "$trace_dir" pr-comment --review "${args[@]}" || post_status=$?

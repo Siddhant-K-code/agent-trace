@@ -75,7 +75,9 @@ MAX_PR_BODY = 262_144
 MAX_PATTERNS = 50
 MAX_PATTERN_LENGTH = 200
 
-_STRONG_LINKS = frozenset({"explicit", "branch"})
+_STRONG_LINKS = frozenset({"explicit", "branch", "note"})
+# review --from-note links. Only "note" (on the head commit) counts.
+_NOTE_LINKS = frozenset({"note", "note_rewritten", "note_commit", "note_patch_id"})
 _TASK_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+\[([ xX])\]")
 # A backtick fence's info string may not hold a backtick (CommonMark), so
 # ```` ```make test``` ```` is inline code, not a fence.
@@ -540,6 +542,8 @@ class DisclosureResult:
     # Observed signals that rest only on a commit declaration line. Counted
     # only while commit messages are not a declared source.
     declaration_signals: tuple[str, ...] = ()
+    # The sessions came from a review note (review --from-note).
+    from_note: bool = False
 
     @property
     def label(self) -> str:
@@ -666,7 +670,10 @@ class DisclosureResult:
                 declared.append(f"no declaration in {_plural(side.commits_read, 'commit')}")
         observed: list[str] = []
         if self.sessions:
-            observed.append(_plural(len(self.sessions), "linked session"))
+            observed.append(
+                f"{_plural(len(self.sessions), 'session')} in the review note on the head commit"
+                if self.from_note else _plural(len(self.sessions), "linked session")
+            )
         evidence = [name for name in self.signals if name not in self.declaration_signals]
         declarations = [name for name in self.signals if name in self.declaration_signals]
         if evidence:
@@ -681,6 +688,8 @@ class DisclosureResult:
         if self.weak_sessions:
             count = len(self.weak_sessions)
             observed.append(
+                f"{_plural(count, 'session')} in a review note found by a weak link, not counted"
+                if self.from_note else
                 f"{_plural(count, 'session')} linked by commit time or as the latest, "
                 "not counted"
             )
@@ -717,6 +726,7 @@ class DisclosureResult:
                 "shows_agent": self.shows_agent,
                 "sessions": list(self.sessions),
                 "weak_sessions": list(self.weak_sessions),
+                "from_note": self.from_note,
                 "signals": list(self.signals),
                 "declaration_signals": list(self.declaration_signals),
             },
@@ -738,7 +748,8 @@ def assess_disclosure(
     """Compare what the PR declares with what was observed.
 
     ``linked`` holds objects with ``session_id`` and ``link``. Only sessions
-    linked explicitly or by branch count as evidence.
+    linked explicitly, by branch, or by a review note on the head commit count
+    as evidence.
     """
     pr_read = "pr_body" in config.sources and config.pr_body is not None
     matched = tuple(match_patterns(config.pr_body, config.patterns)) if pr_read else ()
@@ -783,6 +794,7 @@ def assess_disclosure(
         pr_read, config.pr_body_from if pr_read else "", config.pr_body_truncated and pr_read,
         matched, commits, sessions, weak, tuple(signals), tuple(unread), config.source,
         tuple(name for name in declaration_signals if name in signals),
+        any(item.link in _NOTE_LINKS for item in linked),
     )
 
 

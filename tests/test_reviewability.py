@@ -1691,6 +1691,24 @@ class TestActionScript(unittest.TestCase):
                          .returncode, 2)
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_failing_disclosure_check_gets_a_comment_without_sessions(self):
+        start = self.init_repo()
+        self.git("commit", "-q", "--allow-empty", "-m",
+                 "Fix the parser\n\nSigned-off-by: Claude <noreply@anthropic.com>")
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"pull_request": {"body": "Fixes the parser."}}))
+        checked = self.check_comment(REVIEW_DISCLOSURE="check", REVIEW_COMMITS=f"{start}..HEAD",
+                                     GITHUB_EVENT_PATH=str(event), SHIM_COMMENT_DRY_RUN="1")
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual(report["disclosure"]["state"], "agent_signoff")
+        self.assertFalse(report["external"]["shows_agent"])
+        self.assertIn("posting the PR comment because the disclosure check failed", checked.stdout)
+        self.assertIn(COMMENT_MARKER, checked.stdout)
+        self.assertNotIn("PR comment was not posted", checked.stdout)
+        self.assertEqual(len(self.calls("pr-comment")), 1)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_no_session_comment_body(self):
         start = self.init_repo()
         self.git("commit", "-q", "--allow-empty", "-m", "Add helper\n\nCo-authored-by: "

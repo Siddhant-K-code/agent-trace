@@ -301,6 +301,9 @@ line, and put template instructions in an HTML comment so they never match.
 
 - A session linked `explicit` or `branch`. Sessions linked by `commit_time` or
   as the `latest` are listed and not counted.
+- With `--from-note`, a session in the [review note](#review-notes) on the
+  head commit. Sessions in a note found by a weak link are listed and not
+  counted.
 - An [external evidence](evidence-health.md#external-evidence) signal that
   shows agent involvement. That includes git-ai notes and Agent Trace records
   with agent lines. They are not in a commit message, so they are never a
@@ -356,9 +359,9 @@ Disclosure:      evidence, not declared (check)  FAIL
 
 JSON adds a top-level `disclosure` object: `mode`, `state`, `label`,
 `comparison`, `fails_check`, `detail`, `declared` (per source: what was read
-and matched), `observed` (`sessions`, `weak_sessions`, `signals`, and
-`declaration_signals`, the signals that rest only on a commit declaration
-line), `not_read`
+and matched), `observed` (`sessions`, `weak_sessions`, `from_note` (the
+sessions came from a review note), `signals`, and `declaration_signals`, the
+signals that rest only on a commit declaration line), `not_read`
 and `agent_signoffs` (`commit`, `agent` label and display `name`).
 `review_result` stays the findings result, and `result`
 also counts the disclosure check.
@@ -394,11 +397,12 @@ reviewability table. When `trace-dir` has no session, it posts only if a
 external evidence from `review-commits`, `review-otel-logs` or
 `review-agent-trace-records` shows agent
 involvement: `shows_agent` is `true` in `review.json` (see
-[agent involvement](evidence-health.md#agent-involvement)). That comment says
-no agent-trace session was linked and shows the five findings and the external
-evidence. A pull request with no note, where every external signal is `missing`, or where
-the range or file could not be read, gets no comment, so human pull requests
-stay quiet. It always writes the table to the step summary. It exits
+[agent involvement](evidence-health.md#agent-involvement)), or if the
+[disclosure check](#disclosure) fails, as on an agent `Signed-off-by`. That
+comment says no agent-trace session was linked and shows the five findings and
+the external evidence. A pull request with no note, where every external
+signal is `missing`, or where the range or file could not be read, gets no
+comment unless the disclosure check fails, so human pull requests stay quiet. It always writes the table to the step summary. It exits
 non-zero per the threshold, so it works as a required status check. Fork PRs
 skip the comment because their tokens are read-only, but still run the check.
 
@@ -545,6 +549,8 @@ terminal text, the Markdown, the PR comment and the JSON all say so.
 
 - A note can turn a check that fails with no session into a pass, for example
   under `--fail-on inconclusive --min-confidence low`.
+- The sessions in a note on the head commit count as observed in the
+  [disclosure check](#disclosure). They can make that check fail, never pass.
 - Anyone who can push the notes ref can write a note by hand. On a fork pull
   request, the fork's owner controls it.
 

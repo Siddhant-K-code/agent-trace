@@ -3379,7 +3379,8 @@ linked session (not graded)" and in JSON as `facts.external_attribution`.
 
 `--disclosure` adds the [disclosure check](review.md#disclosure): what the PR
 description and the commit messages in `--commits` declare, compared with the
-linked sessions and the external evidence. Its state is one of `consistent`,
+linked sessions and the external evidence. With `--from-note`, the sessions in
+the review note on the head commit count as linked. The check's state is one of `consistent`,
 `declared_no_evidence`, `evidence_not_declared`, `agent_signoff` and
 `not_compared`, in text and markdown after the external evidence and in JSON
 as top-level `disclosure`. The PR description is never printed. The config
@@ -4228,7 +4229,7 @@ steps:
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
-| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but a review note was used or [external evidence shows agent involvement](review.md#github-action) |
+| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but a review note was used, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
 | `github-token` | none | Token for PR comments; pass `${{ secrets.GITHUB_TOKEN }}` |
 | `run-eval` | `true` | Run `agent-strace eval`. Set `false` for a review-only job. |
 | `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when `run-eval` is `true`, so a review-only job uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
