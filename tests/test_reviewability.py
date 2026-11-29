@@ -1881,7 +1881,8 @@ class TestMarkdownLayout(unittest.TestCase):
             "the PR branch",
             "- `n1` (review note), linked by `note_commit`: review note on an older commit "
             "of the branch",
-            "- `e1` (Entire checkpoint), linked by `entire_checkpoint`",
+            "- `e1` (Entire checkpoint), linked by `entire_checkpoint`: Entire checkpoint named "
+            "by an Entire-Checkpoint trailer in --commits",
             "- `t1` (agent-trace session), linked by `commit_time`: closest session start to "
             "the head commit time (no branch match)",
         ):
