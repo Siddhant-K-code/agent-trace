@@ -1513,6 +1513,7 @@ class TestFileOverlapLinking(_StoreCase):
                               changed_files=changed)
         self.assertEqual(report.to_dict()["evidence"], "weak")
         self.assertEqual({f.confidence for f in report.findings}, {"low"})
+        self.assertIn("not known to be from this repository", render_markdown(report))
         # A fork has the same repository name, so it is not known to be another one.
         self.session("fork00000001", "src/auth.py", start=HEAD_TIME - 5,
                      repo="https://github.com/someone/repo")

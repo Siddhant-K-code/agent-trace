@@ -1873,7 +1873,8 @@ def external_agents(external: ExternalEvidence | None) -> list[str]:
 _NO_SESSION_HEADLINE = "No session evidence"
 _NO_SESSION_TEXT = "No recorded agent session is linked to this change."
 _WEAK_TEXT = (
-    "Weak link: the session was linked by time or recorded on another branch. "
+    "Weak link: the session was linked by time, recorded on another branch, "
+    "or not known to be from this repository. "
     "Every finding's confidence is capped at low."
 )
 
