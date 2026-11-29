@@ -627,6 +627,14 @@ class TestReviewWithEntire(_EntireRepo):
         self.assertEqual(report["sessions"], [{"session_id": "own-session", "link": "branch"}])
         self.assertIn("Entire checkpoints are not read", err)
 
+    def test_entire_leaves_the_trace_store_alone(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        os.makedirs(self.trace_dir)
+        code, report, _ = self.review("--entire")
+        self.assertEqual(report["sessions"], [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+        self.assertEqual(os.listdir(self.trace_dir), [])
+
     def test_missing_checkpoint_falls_back_with_fetch_hint(self):
         self.linked_commit(CLAUDE_ID)
         code, report, err = self.review("--entire")

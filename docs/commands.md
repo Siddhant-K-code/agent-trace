@@ -3383,8 +3383,9 @@ author's machine and are unsigned, and JSON adds a top-level `note`:
 `--entire` reads each checkpoint that an `Entire-Checkpoint` trailer in the
 `--commits` range names, from refs under `refs/entire/checkpoints/` or the
 `entire/checkpoints/v1` branch, and reviews its sessions instead of the
-agent-trace sessions. Nothing is fetched, written to the repository or kept in
-the trace store: the sessions live in a temporary store for the run. Each
+agent-trace sessions. Nothing is fetched or written to the repository, and the
+trace store is opened read-only: the sessions live in a temporary store for the
+run. Each
 session is linked as `entire_checkpoint`, a strong link. The Evidence health
 finding grades it `partial`, never `present`, with the reason
 `provider_blind_spot`: a checkpoint is the session author's own record, read

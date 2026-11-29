@@ -2225,7 +2225,8 @@ def cmd_review(args: argparse.Namespace) -> int:
         sys.stderr.write("review: --entire needs --commits RANGE\n")
         return 2
 
-    store = TraceStore(args.trace_dir)
+    # --entire reads the store only to find a linked session; it never writes it.
+    store = TraceStore(args.trace_dir, read_only=use_entire)
     branch = getattr(args, "branch", "") or current_branch()
     try:
         changed = pr_changed_files(external.commits if external else "")
