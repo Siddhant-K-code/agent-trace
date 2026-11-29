@@ -377,8 +377,9 @@ line, and put template instructions in an HTML comment so they never match.
 
 ### Observed
 
-- A session linked `explicit` or `branch`. Sessions linked by `commit_time` or
-  as the `latest` are listed and not counted.
+- A session linked `explicit`, `branch` or `file_overlap`. Sessions found by
+  a weak link (`commit_time`, `latest`, `file_overlap_other_branch` or
+  `file_overlap_unverified`) are listed and not counted.
 - With `--from-note`, a session in the [review note](#review-notes) on the
   head commit. Sessions in a note found by a weak link are listed and not
   counted.
