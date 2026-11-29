@@ -161,7 +161,7 @@ Coverage is **partial**, and the entry is **unverified**: no live cloud agent jo
 
 ## Entire checkpoints
 
-Entire records agent sessions as git checkpoints. `agent-strace review --entire --commits RANGE` reads the checkpoints that `Entire-Checkpoint` trailers in the range name as sessions; nothing is installed. Every session read this way is graded `partial`: see [sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint). The entry is **unverified**: the reader is tested against checkpoints built from Entire's format in temporary repositories, not against a pinned Entire release.
+Entire records agent sessions as git checkpoints. `agent-strace review --entire --commits RANGE` reads the checkpoints that `Entire-Checkpoint` trailers in the range name as sessions; nothing is installed. Every session read this way is graded `partial`: see [sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint). The entry is **unverified**: the reader is tested against checkpoints built from Entire's format in temporary repositories, not against a pinned Entire release. For the reviewer workflow, in CI and in a local clone, see [Review PRs from Entire users](review.md#review-prs-from-entire-users).
 
 - Config: refs/entire/checkpoints/ or the entire/checkpoints/v1 branch, in the clone. A normal clone or fetch does not bring the refs; fetch them with `git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'`.
 - Rollback: nothing to roll back. agent-strace reads checkpoints with git and changes nothing in the repository, in Entire's settings or in any agent's hooks.

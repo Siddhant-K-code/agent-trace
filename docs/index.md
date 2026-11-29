@@ -10,6 +10,9 @@ session did and did not prove. Start with the first section. The
   CI with the GitHub Action or without CI in the pull request body.
 - [PR reviewability check](review.md): the five findings, how sessions are
   linked to a branch, the threshold, the Action, and its artifacts.
+- [Review PRs from Entire users](review.md#review-prs-from-entire-users):
+  grade the sessions in Entire checkpoints with `review --entire`, in CI or a
+  local clone, and import them for `share` and `cognitive-debt`.
 - [Share disclosure preview](share-disclosure-preview.md): what `share` puts
   in the evidence packet you hand to a reviewer, before it writes anything.
 - [Cognitive debt and review coverage](cognitive-debt-review-coverage.md): how
