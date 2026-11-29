@@ -71,6 +71,7 @@ MAX_TEXT_CHARS = 2_000
 RESULT_HEAD_CHARS = 2_000
 RESULT_TAIL_CHARS = 6_000
 
+_ROOT_MATCHES_PER_PATH = 8
 _SESSION_ID_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 # Older Entire versions prefix the agent's session ID with the date.
 _DATED_SESSION_ID = re.compile(r"^\d{4}-\d{2}-\d{2}-(.+)$")
@@ -478,11 +479,35 @@ def infer_root(lines: Sequence[dict[str, Any] | None], files_touched: Sequence[s
     path matches.
     """
     votes: Counter[str] = Counter()
-    touched = [path.strip("/") for path in files_touched if isinstance(path, str) and path.strip("/")]
+    # A trie of each touched path's components, last first, so a tool path is
+    # matched against every touched path in one walk of its own components.
+    # A node that ends a touched path holds (first position, count) in it.
+    trie: dict[Any, Any] = {}
+    for position, path in enumerate(files_touched):
+        rel = path.strip("/") if isinstance(path, str) else ""
+        if not rel:
+            continue
+        node = trie
+        for part in reversed(rel.split("/")):
+            node = node.setdefault(part, {})
+        first, count = node.get(None, (position, 0))
+        node[None] = (first, count + 1)
     for path in _absolute_paths(lines):
-        for rel in touched:
-            if path.endswith("/" + rel):
-                votes[path[: -len(rel) - 1]] += 1
+        parts = path.split("/")
+        matches: list[tuple[int, int, int]] = []
+        node = trie
+        for depth in range(1, len(parts)):
+            node = node.get(parts[-depth])
+            if node is None:
+                break
+            if None in node:
+                first, count = node[None]
+                matches.append((first, depth, count))
+        # Vote in files_touched order, so a tie keeps going to the same root.
+        # A real path ends in a few touched paths; the cap bounds the roots
+        # built from one made-up path that ends in thousands.
+        for _, depth, count in sorted(matches)[:_ROOT_MATCHES_PER_PATH]:
+            votes["/".join(parts[:-depth])] += count
     if votes:
         return votes.most_common(1)[0][0]
     for line in lines:

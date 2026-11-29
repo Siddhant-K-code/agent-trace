@@ -550,6 +550,30 @@ class TestSessionIds(unittest.TestCase):
                 self.assertEqual(session_id_for(raw, fallback), (expected, ""))
 
 
+class TestInferRoot(unittest.TestCase):
+    @staticmethod
+    def lines(*paths: str) -> list[dict]:
+        return [_assistant("2026-01-02T10:00:01Z", [
+            _tool(f"t{i}", "Read", {"file_path": path}) for i, path in enumerate(paths)
+        ])]
+
+    def test_root_is_where_tool_paths_end_in_touched_files(self):
+        lines = self.lines(f"{ROOT}/src/calc.py", f"{ROOT}/calc.py", "C:\\Users\\alice\\x\\calc.py")
+        self.assertEqual(entire_checkpoint.infer_root(lines, ["src/calc.py", "calc.py"]), ROOT)
+        lines = self.lines("C:\\Users\\alice\\proj\\src\\calc.py")
+        self.assertEqual(entire_checkpoint.infer_root(lines, ["/src/calc.py"]), "C:/Users/alice/proj")
+        self.assertEqual(entire_checkpoint.infer_root(self.lines(f"{ROOT}/xcalc.py"), ["calc.py"]), "")
+
+    def test_many_paths_and_touched_files_take_linear_time(self):
+        count = 30_000
+        lines = self.lines(*(f"{ROOT}/pkg{i}/mod.py" for i in range(count)))
+        touched = [f"other{i}/mod.py" for i in range(count)] + ["pkg7/mod.py"]
+        started = time.monotonic()
+        self.assertEqual(entire_checkpoint.infer_root(lines, touched), ROOT)
+        # Comparing every pair is 900 million suffix checks.
+        self.assertLess(time.monotonic() - started, 10)
+
+
 class TestCleanPrompt(unittest.TestCase):
     def test_wrappers_are_removed_up_to_the_first_close(self):
         cases = [
