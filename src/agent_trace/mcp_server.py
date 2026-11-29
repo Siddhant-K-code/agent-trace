@@ -293,7 +293,7 @@ _TOOLS: list[dict] = [
                         "Claude-Session, Assisted-by and Generated-by trailers, agent "
                         "co-authors, Copilot cloud agent authors, and git-ai notes "
                         "(refs/notes/ai) from, such as origin/main..HEAD. Reported, "
-                        "not graded."
+                        "not graded, except by the disclosure check."
                     ),
                     "default": "",
                 },

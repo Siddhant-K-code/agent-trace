@@ -25,15 +25,25 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .external_evidence import (
+    AGENT_COPILOT_CLOUD,
+    AGENT_NAMES,
     MAX_COMMITS,
+    SOURCE_AGENT_COAUTHOR,
+    SOURCE_ASSISTED_BY,
     SOURCE_COPILOT,
+    SOURCE_GENERATED_BY,
     SOURCE_LABELS,
     ExternalEvidence,
     ExternalSignal,
+    agent_coauthors,
+    agent_identity,
+    assisted_by_tools,
+    claude_session_urls,
     copilot_agent_coauthored,
     copilot_log_urls,
     entire_checkpoints,
     final_trailer_block,
+    generated_by_tools,
     is_copilot_agent,
     read_commits,
 )
@@ -115,28 +125,45 @@ COMMIT_DECLARATIONS: tuple[CommitDeclaration, ...] = (
         "entire_checkpoint", "Entire-Checkpoint trailer",
         lambda name, email, message: _entire_trailer(message), True,
     ),
+    CommitDeclaration(
+        "claude_session", "Claude-Session trailer",
+        lambda name, email, message: bool(claude_session_urls(message)), True,
+    ),
+    CommitDeclaration(
+        "assisted_by", "Assisted-by trailer",
+        lambda name, email, message: bool(assisted_by_tools(message)), False,
+    ),
+    CommitDeclaration(
+        "generated_by", "Generated-by trailer",
+        lambda name, email, message: bool(generated_by_tools(message)), False,
+    ),
+    CommitDeclaration(
+        "agent_coauthor", "agent co-author",
+        lambda name, email, message: any(
+            label != AGENT_COPILOT_CLOUD for label in agent_coauthors(message)
+        ),
+        False,
+    ),
 )
 _DECLARATION_LABELS = {item.kind: item.label for item in COMMIT_DECLARATIONS}
 
 # External signal sources that only restate a declaration, so they are not
 # evidence while commit messages are a declared source.
-_DECLARATION_ONLY_SOURCES: frozenset[str] = frozenset()
-
-AGENT_IDENTITIES: tuple[tuple[str, Callable[[str, str], bool]], ...] = (
-    ("Copilot cloud agent", is_copilot_agent),
-)
+_DECLARATION_ONLY_SOURCES = frozenset({
+    SOURCE_ASSISTED_BY, SOURCE_GENERATED_BY, SOURCE_AGENT_COAUTHOR,
+})
 
 
-def agent_label(name: str, email: str) -> str | None:
-    """Return a fixed label when the identity is an AI agent, else None."""
-    for label, test in AGENT_IDENTITIES:
-        if test(name, email):
-            return label
-    return None
+def agent_name(label: str) -> str:
+    return AGENT_NAMES.get(label, label)
 
 
 def agent_signoffs(message: str) -> list[str]:
-    """Return the agent labels named by ``Signed-off-by`` in the final trailer block."""
+    """Return the agent labels named by ``Signed-off-by`` in the final trailer block.
+
+    Agents are known by a fixed identity (``agent_identity``), never by name
+    alone, except the Copilot cloud agent's bot name.
+    """
     labels: list[str] = []
     for line in final_trailer_block(message):
         if not line.lower().startswith(_SIGNOFF):
@@ -145,7 +172,7 @@ def agent_signoffs(message: str) -> list[str]:
         if not value.endswith(">") or "<" not in value:
             continue
         name, _, email = value[:-1].rpartition("<")
-        label = agent_label(name.strip(), email.strip())
+        label = agent_identity(name.strip(), email.strip())
         if label and label not in labels:
             labels.append(label)
     return labels
@@ -493,7 +520,7 @@ class DisclosureResult:
     @property
     def detail(self) -> str:
         if self.state == "agent_signoff":
-            agents = sorted({label for _, label in self.signoffs})
+            agents = sorted({agent_name(label) for _, label in self.signoffs})
             commits = len({sha for sha, _ in self.signoffs})
             return (
                 f"A Signed-off-by trailer names an AI agent ({_join(agents)}) in "
@@ -581,7 +608,7 @@ class DisclosureResult:
             )
         rows = [("Declared", "; ".join(declared)), ("Observed", "; ".join(observed))]
         if self.signoffs:
-            agents = sorted({label for _, label in self.signoffs})
+            agents = sorted({agent_name(label) for _, label in self.signoffs})
             commits = len({sha for sha, _ in self.signoffs})
             rows.append(("Signed-off-by", f"{_join(agents)} in {_plural(commits, 'commit')}"))
         return rows
@@ -616,7 +643,8 @@ class DisclosureResult:
             },
             "not_read": list(self.unread),
             "agent_signoffs": [
-                {"commit": sha, "agent": label} for sha, label in self.signoffs
+                {"commit": sha, "agent": label, "name": agent_name(label)}
+                for sha, label in self.signoffs
             ],
         }
 

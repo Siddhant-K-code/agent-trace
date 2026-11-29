@@ -347,6 +347,33 @@ class TestCommits(unittest.TestCase):
         self.assertEqual(self.assess().commits.kinds,
                          {"agent_logs_url": 1, "entire_checkpoint": 1})
 
+    def test_claude_session_is_declared_and_evidence(self):
+        self.commit("feat: a\n\nClaude-Session: https://claude.ai/code/session_011CUxAbCdEfGh\n")
+        result = self.assess()
+        self.assertEqual(result.state, "consistent")
+        self.assertEqual(result.commits.kinds, {"claude_session": 1})
+        self.assertEqual(result.signals, ("claude_session",))
+        undeclared = self.assess(body="no ai here", sources=("pr_body",))
+        self.assertEqual(undeclared.state, "evidence_not_declared")
+
+    def test_trailer_declarations_are_not_evidence(self):
+        self.commit("feat: a\n\nAssisted-by: Claude Code\n")
+        self.commit("feat: b\n\nGenerated-by: Claude Code (Claude Opus 5.5)\n")
+        self.commit("feat: c\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n")
+        self.commit("feat: d\n\nCo-authored-by: Claude <claude@example.com>\n")
+        result = self.assess()
+        self.assertEqual(result.state, "declared_no_evidence")
+        self.assertEqual(result.commits.kinds,
+                         {"assisted_by": 1, "generated_by": 1, "agent_coauthor": 1})
+        self.assertEqual(result.signals, ())
+        self.assertEqual(
+            dict(result.lines())["Declared"],
+            "3 of 4 commits (Assisted-by trailer, Generated-by trailer, agent co-author)",
+        )
+        pr_only = self.assess(body="no ai here", sources=("pr_body",))
+        self.assertEqual(pr_only.state, "evidence_not_declared")
+        self.assertEqual(set(pr_only.signals), {"assisted_by", "generated_by", "agent_coauthor"})
+
     def test_co_author_alone_is_a_declaration_not_evidence(self):
         self.commit(f"feat: a\n\n{AGENT_COAUTHOR}\n")
         result = self.assess()
@@ -380,7 +407,17 @@ class TestCommits(unittest.TestCase):
         pr_only = self.assess(body="Assisted-by: Copilot", sources=("pr_body",))
         self.assertEqual((pr_only.state, pr_only.comparison), ("agent_signoff", "declared_no_evidence"))
         self.assertNotIn("commits", pr_only.to_dict()["declared"])
+        self.assertEqual(pr_only.to_dict()["agent_signoffs"][0]["agent"], "copilot_cloud_agent")
         self.assertEqual(len(pr_only.to_dict()["agent_signoffs"]), 2)
+
+    def test_signoff_names_an_agent_by_address_not_name(self):
+        self.commit("fix: a\n\nSigned-off-by: Claude <claude@example.com>\n")
+        self.assertEqual(self.assess().state, "consistent")
+        self.commit("fix: b\n\nSigned-off-by: Claude Opus 5.5 <noreply@anthropic.com>\n")
+        result = self.assess()
+        self.assertEqual(result.state, "agent_signoff")
+        self.assertEqual(result.commits.signoffs[0][1], "claude_code")
+        self.assertIn("(Claude Code) in 1 commit.", result.detail)
 
     def test_signoff_outside_the_trailer_block_is_ignored(self):
         self.commit(f"fix: a\n\nSigned-off-by: Copilot <{AGENT_EMAIL}>\n\nMore text.\n")

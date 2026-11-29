@@ -49,6 +49,7 @@ co-author when the trailer is absent), Claude Code `Claude-Session` links,
 declared assistance (`Assisted-by` and `Generated-by` trailers and agent
 `Co-authored-by` lines), and Claude Code `safety_event` records. Each signal
 has a source, a status and a confidence. They are reported, not graded.
+Only the [disclosure check](#disclosure) can fail on them.
 `--commits` also reads [git-ai notes](git-ai-and-agent-trace.md), and
 `--agent-trace-records FILE` reads Agent Trace records. Their line counts are
 external signals too, and the Scope finding lists the files with agent lines
@@ -263,9 +264,12 @@ Two sources are read, set by `disclosure_sources`:
 
 - `pr_body`, the PR description. A visible line contains one of the patterns.
 - `commits`, the commit messages in the `--commits` range. A commit declares
-  when its author or trailers name an agent: a Copilot cloud agent author or
-  co-author, an `Agent-Logs-Url` trailer, or an `Entire-Checkpoint` trailer.
-  Without `--commits` this source is not read.
+  when its author or trailers name an agent: an `Assisted-by` or
+  `Generated-by` trailer, an agent `Co-authored-by` line, a Copilot cloud
+  agent author, or a `Claude-Session`, `Agent-Logs-Url` or
+  `Entire-Checkpoint` trailer. Agent co-authors are known by their
+  [fixed address](evidence-health.md#claude-code-sessions-and-declared-assistance),
+  never by name. Without `--commits` this source is not read.
 
 The PR description comes from `--pr-body FILE`, then the GitHub
 `pull_request` event payload, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`
@@ -294,19 +298,23 @@ line, and put template instructions in an HTML comment so they never match.
 - An [external evidence](evidence-health.md#external-evidence) signal that
   shows agent involvement.
 
-A declaration alone never counts as evidence. While `commits` is a source, the
-Copilot signal that rests only on a co-author line is a declaration, not
-evidence. A commit that carries its own evidence is both: an agent author, an
-`Agent-Logs-Url` trailer or an `Entire-Checkpoint` trailer is evidence, and a
-declaration for that commit.
+While `commits` is a source, a line that only declares is a declaration, not
+evidence: the `assisted_by`, `generated_by` and `agent_coauthor` signals, and
+the Copilot signal that rests only on a co-author line. A commit that carries
+its own evidence is both: a Copilot cloud agent author or a `Claude-Session`,
+`Agent-Logs-Url` or `Entire-Checkpoint` trailer is evidence, and a
+declaration for that commit. When only `pr_body` is a source, commit lines are
+not read as declarations, so those signals count as observed.
 
 ### Agent Signed-off-by
 
 `Signed-off-by` certifies the Developer Certificate of Origin, which only a
 person can do. The Linux kernel's rules say AI agents must not add it. When
 `--commits` is given, whatever `disclosure_sources` says, a `Signed-off-by` in
-a commit's final trailer block that names the Copilot cloud agent gives
-`agent_signoff`. `comparison` in JSON keeps the state the comparison gave.
+a commit's final trailer block that names an agent gives `agent_signoff`. An
+agent is the Copilot cloud agent, by bot name or noreply ID, or one of the
+co-author addresses, such as `noreply@anthropic.com`; a name alone never
+matches. `comparison` in JSON keeps the state the comparison gave.
 
 ### Configure
 
@@ -338,7 +346,8 @@ Disclosure:      evidence, not declared (check)  FAIL
 JSON adds a top-level `disclosure` object: `mode`, `state`, `label`,
 `comparison`, `fails_check`, `detail`, `declared` (per source: what was read
 and matched), `observed` (`sessions`, `weak_sessions`, `signals`), `not_read`
-and `agent_signoffs`. `review_result` stays the findings result, and `result`
+and `agent_signoffs` (`commit`, `agent` label and display `name`).
+`review_result` stays the findings result, and `result`
 also counts the disclosure check.
 
 ## GitHub Action
