@@ -422,6 +422,23 @@ class TestPublishAndRead(_GitCase):
         code, out, _ = self.run_cli("review", "--from-note", "--format", "markdown")
         self.assertIn(TRUST_TEXT, out)
 
+    def test_from_note_sessions_count_in_the_disclosure_check(self):
+        self.publish()
+        body = self.root / "body.md"
+        body.write_text("Fixes a bug.\n")
+        flags = ("--disclosure", "check", "--pr-body", str(body),
+                 "--commits", f"{self.base}..HEAD")
+        code, out, _ = self.run_cli("review", "--from-note", *flags, "--format", "json")
+        self.assertEqual(code, 1)
+        observed = json.loads(out)["disclosure"]["observed"]
+        self.assertEqual(json.loads(out)["disclosure"]["state"], "evidence_not_declared")
+        self.assertEqual((observed["sessions"], observed["from_note"]), ([self.session_id], True))
+        code, out, _ = self.run_cli("review", "--from-note", *flags)
+        self.assertIn("1 session in the review note on the head commit", out)
+        body.write_text("Assisted-by: Claude Code\n")
+        code, out, _ = self.run_cli("review", "--from-note", *flags, "--format", "json")
+        self.assertEqual((code, json.loads(out)["disclosure"]["state"]), (0, "consistent"))
+
     def test_publish_refusals(self):
         empty = build_report(TraceStore(self.empty), [], Threshold())
         with self.assertRaisesRegex(ReviewNoteError, "no session is linked"):
@@ -637,6 +654,17 @@ class TestPrComment(_GitCase):
         self.assertIn(NOTE_LEAD, out)
         self.assertIn(TRUST_TEXT, out)
         self.assertNotIn("No agent-trace session was linked to this branch", out)
+
+    def test_comment_from_note_keeps_the_disclosure_check(self):
+        self.publish()
+        body = self.root / "body.md"
+        body.write_text("Fixes a bug.\n")
+        code, out, err = self.run_cli(
+            "pr-comment", "--review", "--from-note", "--dry-run", "--disclosure", "check",
+            "--pr-body", str(body), "--commits", f"{self.base}..HEAD",
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("1 session in the review note on the head commit", out)
 
     def test_from_note_needs_review(self):
         code, _, err = self.run_cli("pr-comment", "--from-note", "--dry-run")

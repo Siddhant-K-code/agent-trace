@@ -35,6 +35,8 @@ Runs the same check as [`agent-strace review`](review.md) and returns its report
 | `otel_logs` | `--otel-logs` | Claude Code OpenTelemetry logs file. Relative paths resolve against the server's working directory. Only the file name is returned |
 | `agent_trace_records` | `--agent-trace-records` | [Agent Trace](git-ai-and-agent-trace.md) records file, resolved like `otel_logs`. Only the file name is returned |
 | `fail_on`, `min_confidence`, `findings` | `--fail-on`, `--min-confidence`, `--findings` | Threshold overrides, validated like the flags |
+| `disclosure` | `--disclosure` | `off`, `report`, or `check`: the [disclosure check](review.md#disclosure). Default: the config file, then `off` |
+| `pr_body` | `--pr-body` | File with the PR description to match disclosure patterns in. Relative paths resolve against the server's working directory. Neither the path nor the text is returned |
 | `config` | `--config` | Config file with a `review` block. Default: `.agent-strace.yaml` in the server's working directory, if present |
 | `format` | `--format` | `json` (default) or `markdown` |
 

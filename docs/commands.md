@@ -3229,6 +3229,7 @@ agent-strace pr-comment [SESSION_ID] [--dry-run] [--platform github|gitlab]
                            [--commits RANGE] [--otel-logs FILE]
                            [--agent-trace-records FILE]
                            [--from-note]
+                           [--disclosure off|report|check] [--pr-body FILE]
 ```
 Post a structured session summary to the current branch's open pull request or
 merge request. The comment includes duration, estimated cost, model, status,
@@ -3277,9 +3278,12 @@ on macOS); paths outside it keep only their last three components.
 | `--otel-logs FILE` | With `--review`: add external evidence from a Claude Code OpenTelemetry export. Ignored without `--review`. |
 | `--agent-trace-records FILE` | With `--review`: add external evidence from [Agent Trace](git-ai-and-agent-trace.md) records. Ignored without `--review`. |
 | `--from-note` | With `--review` and no session linked: read the findings from the [review note](review.md#review-notes) on the head commit. The comment says they were reported by the author's machine. Exits 2 without `--review`. |
+| `--disclosure off\|report\|check` | With `--review`: the [disclosure check](review.md#disclosure). See [`review`](#review). |
+| `--pr-body FILE` | With `--review` and the disclosure check: the PR description to match. See [`review`](#review). |
 
 With `--review`, the comment is still posted or updated when the check fails.
-The exit code then follows the threshold.
+The exit code then follows the threshold and the cognitive debt and disclosure
+checks.
 
 GitHub uses `GITHUB_TOKEN` or `GH_TOKEN`. GitLab requires a writable project or
 personal access token in `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, or
@@ -3302,6 +3306,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--commits RANGE] [--otel-logs FILE]
                     [--agent-trace-records FILE]
                     [--publish-note | --from-note]
+                    [--disclosure off|report|check] [--pr-body FILE]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
 validation, stewardship, and evidence health. Each finding has a status
@@ -3327,6 +3332,8 @@ never printed. See [review.md](review.md).
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records to read line attribution from |
 | `--publish-note` | Write the findings to a git note on HEAD in `refs/notes/agent-strace`. Needs a session named on the command line or matched by branch. See [review notes](review.md#review-notes). |
 | `--from-note` | When no session is linked, read the findings from the review note for the head commit |
+| `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
+| `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3362,7 +3369,7 @@ author's machine and are unsigned, and JSON adds a top-level `note`:
 signals to the evidence health finding: in text and markdown after the
 findings, and in JSON as `facts.external` on the `evidence` finding and as
 top-level `external`, in the same shape as `health --format json`. They never change a finding's status,
-the threshold or the exit code.
+the threshold or the exit code. Only `--disclosure check` can fail on them.
 
 `--commits` also reads [git-ai notes](git-ai-and-agent-trace.md) when the clone
 has `refs/notes/ai`, and `--agent-trace-records` adds one more signal. The
@@ -3370,10 +3377,19 @@ Scope finding then lists the files with agent lines that no linked session
 wrote, in text as "Agent lines from external attribution, not written in a
 linked session (not graded)" and in JSON as `facts.external_attribution`.
 
-Flags override the config file. Exit codes: `0` pass, `1` threshold or
-cognitive debt check failed, `2` bad config, unknown session, a
-`--commits` value that is not a revision range, `--publish-note` with
-`--from-note`, or a note that could not be published.
+`--disclosure` adds the [disclosure check](review.md#disclosure): what the PR
+description and the commit messages in `--commits` declare, compared with the
+linked sessions and the external evidence. With `--from-note`, the sessions in
+the review note on the head commit count as linked. The check's state is one of `consistent`,
+`declared_no_evidence`, `evidence_not_declared`, `agent_signoff` and
+`not_compared`, in text and markdown after the external evidence and in JSON
+as top-level `disclosure`. The PR description is never printed. The config
+keys are `disclosure`, `disclosure_patterns` and `disclosure_sources`.
+
+Flags override the config file. Exit codes: `0` pass, `1` threshold,
+cognitive debt or disclosure check failed, `2` bad config, unknown session,
+unreadable `--pr-body`, a `--commits` value that is not a revision range,
+`--publish-note` with `--from-note`, or a note that could not be published.
 
 ### `sample`
 ```
@@ -4213,7 +4229,7 @@ steps:
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
-| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but a review note was used or [external evidence shows agent involvement](review.md#github-action) |
+| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but a review note was used, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
 | `github-token` | none | Token for PR comments; pass `${{ secrets.GITHUB_TOKEN }}` |
 | `run-eval` | `true` | Run `agent-strace eval`. Set `false` for a review-only job. |
 | `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when `run-eval` is `true`, so a review-only job uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
@@ -4224,6 +4240,9 @@ steps:
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export, passed as `--otel-logs` to the check |
 | `review-agent-trace-records` | none | Agent Trace records file, passed as `--agent-trace-records` to the check and to cognitive debt |
 | `review-note` | `true` | With `review` and no session in `trace-dir`: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |
+| `review-commits` | none | Git revision range for [external evidence](evidence-health.md#external-evidence), such as `origin/${{ github.base_ref }}..HEAD`. Needs `fetch-depth: 0`. Also the commit messages the disclosure check reads. |
+| `review-otel-logs` | none | Claude Code OpenTelemetry logs export in the workspace, for external evidence |
+| `review-disclosure` | none | With `review`: `off`, `report`, or `check`, the [disclosure check](review.md#disclosure). `check` also fails on `evidence_not_declared` or `agent_signoff`. Empty uses the config file, then `off`. |
 | `cognitive-debt` | `report` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. |
 
 | Output | Description |

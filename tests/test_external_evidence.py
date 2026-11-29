@@ -906,7 +906,8 @@ class TestActionPassthrough(unittest.TestCase):
     def test_action_inputs_reach_the_script(self):
         action = (ROOT / "action.yml").read_text(encoding="utf-8")
         script = (ROOT / "scripts" / "pr-evidence.sh").read_text(encoding="utf-8")
-        for name, env in (("review-commits", "REVIEW_COMMITS"), ("review-otel-logs", "REVIEW_OTEL_LOGS")):
+        for name, env in (("review-commits", "REVIEW_COMMITS"), ("review-otel-logs", "REVIEW_OTEL_LOGS"),
+                          ("review-disclosure", "REVIEW_DISCLOSURE")):
             self.assertIn(f"  {name}:\n", action)
             self.assertIn(f"{env}: ${{{{ inputs.{name} }}}}", action)
             self.assertIn(env, script)
@@ -920,6 +921,7 @@ class TestActionPassthrough(unittest.TestCase):
         self.assertIn('args+=(--agent-trace-records "$REVIEW_AGENT_TRACE_RECORDS")', script)
         self.assertIn('debt_commits="${REVIEW_COMMITS:-}"', script)
         self.assertIn('debt_records="${REVIEW_AGENT_TRACE_RECORDS:-}"', script)
+        self.assertIn('args+=(--disclosure "$REVIEW_DISCLOSURE")', script)
 
 
 if __name__ == "__main__":

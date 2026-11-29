@@ -41,6 +41,7 @@ from .reviewability import (
     ReviewConfigError,
     build_report,
     link_sessions,
+    load_disclosure,
     load_threshold,
     render_markdown,
 )
@@ -292,7 +293,7 @@ _TOOLS: list[dict] = [
                         "Claude-Session, Assisted-by and Generated-by trailers, agent "
                         "co-authors, Copilot cloud agent authors, and git-ai notes "
                         "(refs/notes/ai) from, such as origin/main..HEAD. Reported, "
-                        "not graded."
+                        "not graded, except by the disclosure check."
                     ),
                     "default": "",
                 },
@@ -339,6 +340,24 @@ _TOOLS: list[dict] = [
                     "description": (
                         "Config file with a review block. Defaults to .agent-strace.yaml "
                         "in the server's working directory if present."
+                    ),
+                    "default": "",
+                },
+                "disclosure": {
+                    "type": "string",
+                    "enum": ["off", "report", "check"],
+                    "description": (
+                        "Compare the AI assistance the PR declares with the agent evidence: "
+                        "report adds it, check also fails on evidence, not declared or an "
+                        "agent Signed-off-by (default: off, or the config file)."
+                    ),
+                },
+                "pr_body": {
+                    "type": "string",
+                    "description": (
+                        "Path to the PR description to match disclosure patterns in. "
+                        "Defaults to the pull request event or GitLab "
+                        "CI_MERGE_REQUEST_DESCRIPTION."
                     ),
                     "default": "",
                 },
@@ -681,13 +700,20 @@ def _tool_review(store: TraceStore, args: dict) -> str:
             min_confidence=args.get("min_confidence"),
             findings=args.get("findings"),
         )
+        disclosure = load_disclosure(
+            _text_arg(args, "config") or None,
+            mode=_text_arg(args, "disclosure") or None,
+            pr_body=_text_arg(args, "pr_body"),
+        )
         external = collect_external_evidence(
             _text_arg(args, "commits"), _text_arg(args, "otel_logs"),
             agent_trace_records=_text_arg(args, "agent_trace_records"),
         )
         branch = _text_arg(args, "branch") or current_branch()
         linked = link_sessions(store, [v.strip() for v in raw_ids], branch=branch)
-        report = build_report(store, linked, threshold, branch=branch, external=external)
+        report = build_report(
+            store, linked, threshold, branch=branch, external=external, disclosure=disclosure,
+        )
     except (ReviewConfigError, ExternalEvidenceError, PRCommentError, OSError, ValueError) as exc:
         return json.dumps({"error": str(exc)})
     if output == "markdown":

@@ -1138,10 +1138,16 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         return 2
     if review:
         from .external_evidence import ExternalEvidenceError, external_from_args
-        from .reviewability import ReviewConfigError, artifacts_from_args, threshold_from_args
+        from .reviewability import (
+            ReviewConfigError,
+            artifacts_from_args,
+            disclosure_from_args,
+            threshold_from_args,
+        )
 
         try:
             threshold = threshold_from_args(args)
+            disclosure = disclosure_from_args(args)
             artifacts = artifacts_from_args(args)
             external = external_from_args(args)
         except (ReviewConfigError, ExternalEvidenceError) as exc:
@@ -1173,13 +1179,13 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
 
                 report = report_with_note(
                     store, linked, threshold, branch=branch, artifacts=artifacts,
-                    external=external,
+                    external=external, disclosure=disclosure,
                 )
                 lead = comment_lead(report)
             else:
                 report = build_report(
                     store, linked, threshold, branch=branch, artifacts=artifacts,
-                    external=external,
+                    external=external, disclosure=disclosure,
                 )
             review_section = render_markdown(
                 report, heading="### Reviewability" if summaries else "### Findings"

@@ -152,6 +152,10 @@ co-author line, such as the Copilot app's, shows agent involvement. A
 only when it attributes at least one line to an agent. The GitHub
 Action uses it to decide whether to post a PR comment when there is no session. It is not graded.
 
+The review [disclosure check](review.md#disclosure) compares these signals,
+with the linked sessions, against the AI assistance the pull request declares.
+Only that check can fail on them, and only in `check` mode.
+
 Nothing is fetched. Remote state is read only from local remote-tracking refs,
 so a stale fetch can make pushed evidence read as unpushed. With
 `actions/checkout`, set `fetch-depth: 0` so the range is in the clone.

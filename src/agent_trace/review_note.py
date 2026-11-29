@@ -30,6 +30,7 @@ from typing import Any, Callable, Iterable, Sequence, TextIO
 
 from . import __version__
 from .audit import verify_chain_lines
+from .disclosure_check import DisclosureConfig, assess_disclosure
 from .external_evidence import ExternalEvidence
 from .inert import inert
 from .pr_comment import _safe_code_text, _safe_text, pull_request_head_sha
@@ -946,6 +947,8 @@ def report_from_note(
     branch: str = "",
     artifacts: Artifacts | None = None,
     external: ExternalEvidence | None = None,
+    disclosure: DisclosureConfig | None = None,
+    cwd: str | None = None,
 ) -> ReviewReport:
     """Build a report from the findings in a used note."""
     note = evidence.note
@@ -974,8 +977,12 @@ def report_from_note(
         if item["name"] == "evidence":
             finding = _with_external(finding, external)
         findings.append(finding)
+    result = (
+        assess_disclosure(disclosure, linked, external, cwd=cwd)
+        if disclosure is not None and disclosure.enabled else None
+    )
     return ReviewReport(
-        branch, linked, tuple(findings), threshold, artifacts, external, note=evidence
+        branch, linked, tuple(findings), threshold, artifacts, external, result, note=evidence
     )
 
 
@@ -987,21 +994,25 @@ def report_with_note(
     branch: str = "",
     artifacts: Artifacts | None = None,
     external: ExternalEvidence | None = None,
+    disclosure: DisclosureConfig | None = None,
     cwd: str | None = None,
 ) -> ReviewReport:
     """Build the report from sessions, or from a review note when none is linked."""
     if linked:
         report = build_report(
-            store, linked, threshold, branch=branch, artifacts=artifacts, external=external
+            store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure,
         )
         return replace(report, note=NoteEvidence("skipped"))
     evidence = find_note(commits_range=external.commits if external else "", cwd=cwd)
     if evidence.state == "used":
         return report_from_note(
-            evidence, threshold, branch=branch, artifacts=artifacts, external=external
+            evidence, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure, cwd=cwd,
         )
     report = build_report(
-        store, [], threshold, branch=branch, artifacts=artifacts, external=external
+        store, [], threshold, branch=branch, artifacts=artifacts, external=external,
+        disclosure=disclosure,
     )
     return replace(report, note=evidence)
 

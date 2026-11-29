@@ -1668,6 +1668,47 @@ class TestActionScript(unittest.TestCase):
         self.assertEqual(report["sessions"], [])
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_disclosure_check_grades_the_step(self):
+        start = self.init_repo()
+        self.git("commit", "-q", "--allow-empty", "-m", "human change")
+        _good_session(self.store)
+        event = Path(self.tmp.name) / "event.json"
+        env = {"REVIEW_DISCLOSURE": "check", "REVIEW_COMMITS": f"{start}..HEAD",
+               "GITHUB_EVENT_PATH": str(event)}
+        event.write_text(json.dumps({"pull_request": {"body": "Fixes the parser."}}))
+        checked = self.run_script("check", **env)
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertEqual(self.outputs()["review-result"], "fail")
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual(report["disclosure"]["state"], "evidence_not_declared")
+        self.assertEqual(report["review_result"], "pass")
+        self.assertIn("**Disclosure** (check)", self.summary.read_text())
+        self.assertTrue(all("--disclosure" in row for row in self.calls("review")))
+
+        event.write_text(json.dumps({"pull_request": {"body": "Assisted-by: Claude Code"}}))
+        self.assertEqual(self.run_script("check", **env).returncode, 0)
+        self.assertEqual(self.run_script("check", **{**env, "REVIEW_DISCLOSURE": "maybe"})
+                         .returncode, 2)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_failing_disclosure_check_gets_a_comment_without_sessions(self):
+        start = self.init_repo()
+        self.git("commit", "-q", "--allow-empty", "-m",
+                 "Fix the parser\n\nSigned-off-by: Claude <noreply@anthropic.com>")
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"pull_request": {"body": "Fixes the parser."}}))
+        checked = self.check_comment(REVIEW_DISCLOSURE="check", REVIEW_COMMITS=f"{start}..HEAD",
+                                     GITHUB_EVENT_PATH=str(event), SHIM_COMMENT_DRY_RUN="1")
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual(report["disclosure"]["state"], "agent_signoff")
+        self.assertFalse(report["external"]["shows_agent"])
+        self.assertIn("posting the PR comment because the disclosure check failed", checked.stdout)
+        self.assertIn(COMMENT_MARKER, checked.stdout)
+        self.assertNotIn("PR comment was not posted", checked.stdout)
+        self.assertEqual(len(self.calls("pr-comment")), 1)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_no_session_comment_body(self):
         start = self.init_repo()
         self.git("commit", "-q", "--allow-empty", "-m", "Add helper\n\nCo-authored-by: "
