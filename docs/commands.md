@@ -2645,6 +2645,8 @@ agent-strace skills eval CASES_FILE (--agent claude|copilot | --agent-cmd TEMPLA
 ```
 Experimental skill trigger eval. Runs each case's prompt through a headless agent N times in a temp workspace, captures each run with agent-strace hooks, and counts the runs in which the model loaded the skill. Optional instruction and expected-action fields add compliance evidence without adding a score. Cases whose skill sets `disable-model-invocation: true` are marked user-only. See [skills-eval.md](skills-eval.md) and [instruction-compliance.md](instruction-compliance.md).
 
+The one-word spelling `skills-eval` is deprecated and will be removed in 1.0.0; use `agent-strace skills eval`. See [Deprecated commands](labs.md#deprecated-commands).
+
 | Flag | Description |
 |---|---|
 | `CASES_FILE` | JSON list of `{id, skill, prompt, should_trigger}` with optional `fixture_dir`, `runs`, `note`, `instructions`, and `expected_actions` |
@@ -2666,6 +2668,8 @@ Experimental skill trigger eval. Runs each case's prompt through a headless agen
 ```
 agent-strace standup [session-id] [--no-llm]
 ```
+Deprecated: removed in 1.0.0; use [`agent-strace explain`](#explain). See [Deprecated commands](labs.md#deprecated-commands).
+
 Structured standup from a session trace. No LLM required. Covers files touched, approaches tried, dependencies added, TODOs written.
 
 Two or more failed tool calls in a row make an approach, named after the tool call whose failure came first. A failed tool call is an `error` event linked to the call, or a `tool_result` with `is_error: true`, `success: false`, a nonzero `exit_code` or a `status` of `error`, `failed`, `failure` or `timeout`. A `tool_result` with `is_error: false`, `success: true`, `exit_code: 0` or a `status` of `success`, `succeeded`, `ok` or `completed` succeeded, whatever its text says. A result with `status: "cancelled"` is neither. Status matching ignores case and surrounding spaces. Only a result that records none of these is judged by the words "error", "failed" or "traceback" in its content. The approach shows as "Tried and abandoned" when a later tool call succeeds. If the trace ends first, it shows as "Still failing when the session ended" when a `session_end` event or the session's end time comes after the failures, and as "Still failing when the trace ends" otherwise, for example while the session is still running.
@@ -2707,6 +2711,8 @@ Cross-reference agent-modified files against git history to find gaps before a r
 ```
 agent-strace curve [--min-sessions N] [--export csv]
 ```
+Deprecated: removed in 1.0.0, with no replacement. See [Deprecated commands](labs.md#deprecated-commands).
+
 Personal agent cost-efficiency curve by task type. Verdict per type: efficient / over sweet spot / do this yourself.
 
 A session whose `started_at` is not a usable time counts in the sessions, but
@@ -2716,6 +2722,8 @@ the days come from the usable starts only. See [`list`](#list).
 ```
 agent-strace inflation [--compare MODELS] [--sessions N] [--daily-sessions N]
 ```
+Deprecated: removed in 1.0.0, with no replacement. See [Deprecated commands](labs.md#deprecated-commands).
+
 Estimate how many more tokens, and how much more money, the stored sessions would cost on another model's tokenizer. No API calls required.
 
 It reads the `llm_request`, `user_prompt`, `assistant_response` and `llm_response` events of the newest sessions. It estimates the tokens of the system prompt, tool definitions, user messages and assistant messages from their size. Each count is multiplied by each model's tokenizer factor and rounded.
@@ -3339,7 +3347,7 @@ never printed. See [review.md](review.md).
 | `--from-note` | When no session is linked, read the findings from the review note for the head commit |
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
-| `--entire` | When no session is linked by name or branch, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. Needs `--commits`; cannot be combined with `--publish-note` or `--from-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
+| `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. Needs `--commits`; cannot be combined with `--publish-note` or `--from-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3376,8 +3384,9 @@ author's machine and are unsigned, and JSON adds a top-level `note`:
 `--entire` reads each checkpoint that an `Entire-Checkpoint` trailer in the
 `--commits` range names, from refs under `refs/entire/checkpoints/` or the
 `entire/checkpoints/v1` branch, and reviews its sessions instead of the
-agent-trace sessions. Nothing is fetched, written to the repository or kept in
-the trace store: the sessions live in a temporary store for the run. Each
+agent-trace sessions. Nothing is fetched or written to the repository, and the
+trace store is opened read-only: the sessions live in a temporary store for the
+run. Each
 session is linked as `entire_checkpoint`, a strong link. The Evidence health
 finding grades it `partial`, never `present`, with the reason
 `provider_blind_spot`: a checkpoint is the session author's own record, read
@@ -3385,7 +3394,8 @@ after the session from Entire's compact transcript, and is unsigned. See
 [Entire checkpoints](evidence-health.md#entire-checkpoints) for what is read
 and how a session is graded.
 
-A session named on the command line or matched by branch takes precedence:
+A session named on the command line, matched by branch, or that wrote the
+pull request's changed files (`file_overlap`) takes precedence:
 the checkpoints are not read, and stderr says so. When no Entire session is
 read, stderr names any checkpoint not in the clone with the fetch command, and
 the review falls back to agent-trace sessions. `pr-comment --review --entire`
@@ -3394,7 +3404,13 @@ builds its findings the same way. In the GitHub Action,
 [evidence order](review.md#evidence-order). A checkpoint that cannot be
 read, such as one whose `metadata.json` is not a JSON object or holds a file
 over 64 MiB, is skipped and named on stderr with the reason; the other
-checkpoints are still read. An invalid `--commits` range exits `2`.
+checkpoints are still read. So is a session within a checkpoint that cannot be
+turned into an agent-trace session. A field of the wrong type, such as a
+`files_touched` that is not a list, reads as absent. One review reads at most
+512 MiB from checkpoints in total; checkpoints past that are skipped the same
+way. An invalid or unreadable `--commits` range exits `2`, even when a linked
+session means the checkpoints are not read. So does a range of more than 500
+commits, since checkpoints are read from at most 500; narrow `--commits`.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the
@@ -3416,6 +3432,19 @@ the review note on the head commit count as linked. The check's state is one of 
 `not_compared`, in text and markdown after the external evidence and in JSON
 as top-level `disclosure`. The PR description is never printed. The config
 keys are `disclosure`, `disclosure_patterns` and `disclosure_sources`.
+
+A `--commits A..B` range also gives the files the PR changes
+(`git diff A...B`). In a pull request job without it, they come from the base
+branch in `GITHUB_BASE_REF`. A session found only by commit time must have
+written one of them: the session that wrote the most is linked by
+`file_overlap` when it was recorded in this repository, and by the weak
+`file_overlap_unverified` when its repository is not known. Sessions recorded
+in another repository are skipped. With no overlap the report has no session,
+unless the time-linked session's capture shows no file writes. Scope lists the
+changed files no linked session wrote as `facts.pr_files_not_written` (at most
+50, with `facts.pr_files_not_written_count`). JSON
+has a top-level `evidence`: `linked`, `weak` (a weak session link caps every
+confidence at `low`), or `none`. See [the PR's changed files](review.md#the-prs-changed-files).
 
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,
@@ -4241,7 +4270,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.128.0
+  - uses: Siddhant-K-code/agent-trace@v0.129.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -4249,6 +4278,15 @@ steps:
       post-pr-comment: "true"
       github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
+
+The Action runs the direct `eval` on the latest session in `trace-dir`. Save
+its baseline with `agent-strace eval --save-baseline .agent-evals-baseline.json`
+and commit the file. The Action compares a criterion only when the baseline
+holds its name, and `eval ci --save-baseline` writes scorer names, so do not
+use that file here. `.agent-traces/` ignores itself in git, so commit a session
+with `git add -f`, or restore sessions into `trace-dir` before the step. See
+[examples/ci/agent-eval.yml](../examples/ci/agent-eval.yml) for a full
+workflow.
 
 | Input | Default | Description |
 |---|---|---|
@@ -4285,6 +4323,7 @@ steps:
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
 | `review-markdown-path` | Path to `review.md` on the runner |
 | `review-json-path` | Path to `review.json` on the runner |
+| `review-evidence` | `linked`, `weak`, or `none`: how the reviewed sessions were linked. Empty if `review` did not run. See [evidence](review.md#evidence). |
 | `evidence-packet-path` | Path to the metadata-only evidence packet; empty if not generated |
 | `cognitive-debt-json-path` | Path to the schema v1 cognitive debt JSON; empty if not generated |
 | `cognitive-debt-badge-path` | Path to the Shields endpoint JSON; empty if not generated |

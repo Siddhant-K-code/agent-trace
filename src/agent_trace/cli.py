@@ -2264,6 +2264,36 @@ LABS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 LABS_DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/labs.md"
 
+# Deprecated commands: name -> (replacement or None, release that removes it).
+# Each still parses and runs as before, and prints one line on stderr only.
+DEPRECATED: dict[str, tuple[str | None, str]] = {
+    "skills-eval": ("agent-strace skills eval", "1.0.0"),
+    "standup": ("agent-strace explain", "1.0.0"),
+    "curve": (None, "1.0.0"),
+    "inflation": (None, "1.0.0"),
+}
+NO_DEPRECATION_ENV = "AGENT_STRACE_NO_DEPRECATION"
+
+
+def _deprecation_line(name: str) -> str:
+    replacement, removed_in = DEPRECATED[name]
+    line = f"agent-strace: {name} is deprecated and will be removed in {removed_in}"
+    return f"{line}; use {replacement}" if replacement else line
+
+
+def _warn_if_deprecated(raw_argv: list[str], command: str) -> None:
+    """Print the deprecation line when the user typed a deprecated command.
+
+    ``skills eval`` is routed to ``skills-eval``, so the check uses the name
+    in the raw arguments, not the parsed command.
+    """
+    if command not in DEPRECATED or os.environ.get(NO_DEPRECATION_ENV, "") == "1":
+        return
+    index = _command_index(raw_argv)
+    if index < len(raw_argv) and raw_argv[index] == command:
+        sys.stderr.write(_deprecation_line(command) + "\n")
+
+
 _HELP_EPILOG = (
     "Run 'agent-strace <command> -h' for a command's options.\n"
     "Run 'agent-strace labs' for experimental and specialist commands,\n"
@@ -2308,8 +2338,11 @@ def _format_command_groups(
         lines.append(f"{title}:")
         for name in members:
             indent = f"  {name}".ljust(column)
+            summary = summaries.get(name, "")
+            if name in DEPRECATED:
+                summary = f"{summary} (deprecated)".lstrip()
             lines.append(textwrap.fill(
-                summaries.get(name, ""),
+                summary,
                 width=width,
                 initial_indent=indent,
                 subsequent_indent=" " * column,
@@ -2881,8 +2914,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_note_arguments(p_review, publish=True)
     p_review.add_argument(
         "--entire", action="store_true",
-        help="when no agent-trace session is linked by name or branch, review the Entire "
-             "checkpoints that the --commits range's Entire-Checkpoint trailers name",
+        help="when no agent-trace session is linked by name, branch or the PR's changed "
+             "files, review the Entire checkpoints that the --commits range's "
+             "Entire-Checkpoint trailers name",
     )
 
     # postmortem
@@ -4197,7 +4231,8 @@ def _normalise_skills_argv(argv: list[str]) -> list[str]:
 
 def main() -> None:
     parser = build_parser()
-    argv = _normalise_skills_argv(_normalise_policy_argv(sys.argv[1:]))
+    raw_argv = sys.argv[1:]
+    argv = _normalise_skills_argv(_normalise_policy_argv(raw_argv))
     args = parser.parse_args(_normalise_eval_argv(argv))
 
     if not args.command:
@@ -4301,6 +4336,7 @@ def main() -> None:
 
     handler = handlers.get(args.command)
     if handler:
+        _warn_if_deprecated(raw_argv, args.command)
         try:
             result = _run_with_product_telemetry(args, handler)
         except SystemExit:

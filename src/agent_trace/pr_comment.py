@@ -26,6 +26,10 @@ from .cost import cost_inputs_captured, estimate_cost
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
+    change_paths,
+    event_paths,
+    patch_paths,
+    tool_arguments,
     require_object_event_data,
     require_usable_timestamps,
 )
@@ -125,18 +129,48 @@ def _path_from_event(event: TraceEvent) -> str:
     ).strip()
 
 
+def _is_apply_patch(event: TraceEvent) -> bool:
+    return (
+        event.event_type == EventType.TOOL_CALL
+        and str(event.data.get("tool_name", "")).lower() == "apply_patch"
+    )
+
+
+# Arguments that hold ``apply_patch`` text; hooked Codex calls use ``command``.
+_PATCH_TEXT_KEYS = ("command", "input", "patch")
+
+
+def _patch_targets(event: TraceEvent) -> list[str]:
+    """Files an ``apply_patch`` call writes: paths in its patch text (the
+    whole arguments, or a ``command``, ``input`` or ``patch`` argument),
+    path arguments and an imported Codex ``changes`` argument."""
+    paths = event_paths(event, "apply_patch")
+    args = tool_arguments(event)[0]
+    for key in _PATCH_TEXT_KEYS:
+        text = args.get(key)
+        if isinstance(text, str):
+            paths.extend(patch_paths(text))
+    paths.extend(change_paths(args.get("changes")))
+    return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
+
+
 def _file_activity(
     events: list[TraceEvent], cwd: str | None = None
 ) -> tuple[list[str], list[str], dict[str, int]]:
     """Return explicit file event ``(reads, writes, redundant reads)``.
 
     With ``cwd``, paths are made relative to it first, so ``/tmp/x/a.py``,
-    ``/private/tmp/x/a.py`` and ``./a.py`` count as one file.
+    ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. An
+    ``apply_patch`` call writes every file it names.
     """
     read_counts: Counter[str] = Counter()
     modified: set[str] = set()
 
     for event in events:
+        if _is_apply_patch(event):
+            for patched in _patch_targets(event):
+                modified.add(normalise_path(patched, cwd) if cwd is not None else patched)
+            continue
         path = _path_from_event(event)
         if path and cwd is not None:
             path = normalise_path(path, cwd)
@@ -183,6 +217,8 @@ def session_file_activity(events: list[TraceEvent]) -> FileActivity:
     read = set(reads)
     written = set(writes)
     for event in events:
+        if _is_apply_patch(event):
+            continue
         read.update(shell_reads(event, cwd))
         written.update(shell_writes(event, cwd))
     read.discard("")
@@ -1174,10 +1210,16 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
             return 2
 
     try:
-        if review and not requested and not store.list_sessions():
-            session_ids, link = [], ""
+        if review:
+            from .reviewability import link_sessions, pr_changed_files
+
+            changed = pr_changed_files(external.commits if external else "")
+            linked = link_sessions(
+                store, [requested] if requested else [], branch=branch, changed_files=changed
+            )
+            session_ids = [item.session_id for item in linked]
         else:
-            session_ids, link = select_sessions_with_link(store, requested, branch=branch)
+            session_ids, _ = select_sessions_with_link(store, requested, branch=branch)
         # summarize_session reads the data and the timestamp of every event.
         for session_id in session_ids:
             events = store.load_events(session_id)
@@ -1191,13 +1233,13 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         review_section = ""
         if review:
             from .review_note import comment_lead
-            from .reviewability import LinkedSession, render_markdown, report_by_evidence_order
+            from .reviewability import render_markdown, report_by_evidence_order
 
-            linked = [LinkedSession(session_id, link) for session_id in session_ids]
             report, source = report_by_evidence_order(
                 store, linked, threshold, branch=branch, artifacts=artifacts,
                 external=external, disclosure=disclosure, use_entire=use_entire,
                 from_note=from_note, rev_range=rev_range, prog="pr-comment",
+                changed_files=changed,
             )
             if source == "entire":
                 # The findings did not read the sessions picked here, so the

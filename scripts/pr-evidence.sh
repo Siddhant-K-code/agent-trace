@@ -134,6 +134,18 @@ sys.exit(0 if fails is True else 1)
 ' "$1"
 }
 
+# Print the evidence field of review JSON: linked, weak, or none.
+review_evidence() {
+  python3 -c '
+import json, sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8"))["evidence"]
+except Exception:
+    value = ""
+print(value if value in ("linked", "weak", "none") else "")
+' "$1"
+}
+
 # Succeed when review JSON was built from a review note.
 note_used() {
   python3 -c '
@@ -532,6 +544,7 @@ check() {
     *) result=error ;;
   esac
   emit review-result "$result"
+  emit evidence "$(review_evidence "$review_json")"
   emit artifacts-dir "$dir"
   if [ -s "$review_json" ]; then
     emit review-json-path "$review_json"

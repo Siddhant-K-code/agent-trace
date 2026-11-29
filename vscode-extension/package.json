@@ -2,7 +2,7 @@
   "name": "agent-strace",
   "displayName": "agent-strace",
   "description": "Local evidence review for agent-strace sessions with live status and file annotations.",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "publisher": "Siddhant-K-code",
   "license": "MIT",
   "repository": {
@@ -157,7 +157,7 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "test": "npm run compile && node --test out/telemetryCore.test.js out/telemetry.test.js out/eventTail.test.js out/pauseAgent.test.js out/panelReset.test.js out/reviewModel.test.js out/webviewHandlers.test.js out/panelSession.test.js out/statusBar.test.js out/extension.test.js",
+    "test": "npm run compile && node --test out/telemetryCore.test.js out/telemetry.test.js out/eventTail.test.js out/pauseAgent.test.js out/panelReset.test.js out/reviewModel.test.js out/webviewHandlers.test.js out/panelSession.test.js out/statusBar.test.js out/extension.test.js out/nonce.test.js",
     "watch": "tsc -watch -p ./",
     "lint": "eslint src"
   },

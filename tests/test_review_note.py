@@ -262,6 +262,7 @@ class TestReportFromNote(unittest.TestCase):
                       findings["evidence"].detail)
         self.assertEqual(findings["validation"].confidence, "high")
         self.assertEqual([s.link for s in report.sessions], ["note_patch_id"])
+        self.assertEqual(report.to_dict()["evidence"], "weak")
         _, markdown = self.render(report)
         self.assertIn("Weak link: evidence confidence is low.", markdown)
 
