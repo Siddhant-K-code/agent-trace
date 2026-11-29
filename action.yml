@@ -52,10 +52,13 @@ inputs:
     description: Lowest confidence that can fail the check (low, medium, high). Empty uses config, then medium.
     default: ""
   review-commits:
-    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by and Generated-by trailers, agent co-authors, and Copilot cloud agent authors from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Reported, not graded.
+    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud agent authors and git-ai notes from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Fetches refs/notes/ai from the pull request head repository. Reported, not graded; cognitive debt also counts the agent lines the git-ai notes name.
     default: ""
   review-otel-logs:
     description: Path to a Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read safety_event from. Reported, not graded.
+    default: ""
+  review-agent-trace-records:
+    description: Path to an Agent Trace records file (one record, a JSON array, or JSON Lines) in the workspace. Reported, not graded; cognitive debt also counts the agent lines it names.
     default: ""
   review-note:
     description: With review and no session in trace-dir, fetch refs/notes/agent-strace from the pull request head repository and read the review note the author published with review --publish-note. Its findings were reported by the author's machine and are unsigned. true or false.
@@ -203,6 +206,10 @@ runs:
       env:
         AGENT_TRACE_DIR: ${{ inputs.trace-dir }}
         COGNITIVE_DEBT_MODE: ${{ inputs.cognitive-debt }}
+        REVIEW_COMMITS: ${{ inputs.review-commits }}
+        REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}
+        PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        PR_BASE_REPOSITORY: ${{ github.repository }}
       run: bash "$GITHUB_ACTION_PATH/scripts/pr-evidence.sh" prepare
 
     - name: Upload PR evidence
@@ -229,6 +236,7 @@ runs:
         REVIEW_MIN_CONFIDENCE: ${{ inputs.review-min-confidence }}
         REVIEW_COMMITS: ${{ inputs.review-commits }}
         REVIEW_OTEL_LOGS: ${{ inputs.review-otel-logs }}
+        REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}
         REVIEW_NOTE: ${{ inputs.review-note }}
         REVIEW_POST_COMMENT: ${{ inputs.post-pr-comment }}
         COGNITIVE_DEBT_MODE: ${{ inputs.cognitive-debt }}

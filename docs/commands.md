@@ -4220,6 +4220,9 @@ steps:
 | `review` | `false` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. |
 | `review-fail-on` | none | Statuses that fail the check. Empty uses the config file, then `missing`. |
 | `review-min-confidence` | none | Lowest confidence that can fail. Empty uses the config file, then `medium`. |
+| `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes). |
+| `review-otel-logs` | none | Claude Code OpenTelemetry logs export, passed as `--otel-logs` to the check |
+| `review-agent-trace-records` | none | Agent Trace records file, passed as `--agent-trace-records` to the check and to cognitive debt |
 | `review-note` | `true` | With `review` and no session in `trace-dir`: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |
 | `cognitive-debt` | `report` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. |
 

@@ -260,7 +260,8 @@ jobs:
 The step posts or updates one PR comment with the session summary and the
 reviewability table. When `trace-dir` has no session, it posts only if a
 [review note](#review-notes) was used, or if the
-external evidence from `review-commits` or `review-otel-logs` shows agent
+external evidence from `review-commits`, `review-otel-logs` or
+`review-agent-trace-records` shows agent
 involvement: `shows_agent` is `true` in `review.json` (see
 [agent involvement](evidence-health.md#agent-involvement)). That comment says
 no agent-trace session was linked and shows the five findings and the external
@@ -286,10 +287,11 @@ the source and version installed.
 To list external evidence, set `review-commits` to a range such as
 `origin/${{ github.base_ref }}..HEAD`, with `fetch-depth: 0` on the checkout,
 and `review-otel-logs` to a Claude Code OpenTelemetry export in the workspace.
-They pass `--commits` and `--otel-logs` to the check. `actions/checkout` does
-not fetch git notes, so to read [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes)
-run `git fetch origin 'refs/notes/ai:refs/notes/ai' || true` after the
-checkout.
+They pass `--commits` and `--otel-logs` to the check. `review-commits` also
+reaches cognitive debt, and the Action fetches `refs/notes/ai` from the pull
+request head repository for its [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes).
+Set `review-agent-trace-records` to an Agent Trace records file in the
+workspace to pass `--agent-trace-records` to the check and to cognitive debt.
 
 ### Artifacts
 

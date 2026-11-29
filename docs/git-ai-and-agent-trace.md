@@ -173,8 +173,30 @@ shows where its lines came from. Review JSON has the same counts under
 
 ## CI: fetch the notes
 
-`actions/checkout` does not fetch git notes. Fetch `refs/notes/ai` after the
-checkout and before agent-strace runs:
+The agent-strace GitHub Action fetches `refs/notes/ai` for you when
+`review-commits` is set. It fetches from the pull request head repository:
+the fork for a pull request from a fork, else `origin`. It passes the range
+to the reviewability check and to cognitive debt, and
+`review-agent-trace-records` passes a records file to both:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- uses: Siddhant-K-code/agent-trace@v0.128.0
+  with:
+    run-eval: "false"
+    review: "true"
+    review-commits: origin/${{ github.base_ref }}..HEAD
+    review-agent-trace-records: agent-trace.jsonl
+```
+
+If the range or the records file cannot be read, the check reports it, and
+cognitive debt leaves out only the source it cannot read and names it in a
+notice.
+
+Without the Action, `actions/checkout` does not fetch git notes. Fetch
+`refs/notes/ai` after the checkout and before agent-strace runs:
 
 ```yaml
 - uses: actions/checkout@v4
@@ -217,5 +239,3 @@ untrusted:
   write holds the text an agent wrote, not the line numbers it landed on in
   the committed file, so a record would need a line mapping agent-strace does
   not have yet.
-- `refs/notes/ai` is not fetched for you, and the GitHub Action does not pass
-  `--agent-trace-records`.

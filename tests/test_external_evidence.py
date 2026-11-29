@@ -912,6 +912,14 @@ class TestActionPassthrough(unittest.TestCase):
             self.assertIn(env, script)
         self.assertIn('args+=(--commits "$REVIEW_COMMITS")', script)
         self.assertIn('args+=(--otel-logs "$REVIEW_OTEL_LOGS")', script)
+        # The check and cognitive debt in the prepare step both read these two.
+        self.assertEqual(action.count("REVIEW_COMMITS: ${{ inputs.review-commits }}"), 2)
+        self.assertIn("  review-agent-trace-records:\n", action)
+        self.assertEqual(
+            action.count("REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}"), 2)
+        self.assertIn('args+=(--agent-trace-records "$REVIEW_AGENT_TRACE_RECORDS")', script)
+        self.assertIn('debt_commits="${REVIEW_COMMITS:-}"', script)
+        self.assertIn('debt_records="${REVIEW_AGENT_TRACE_RECORDS:-}"', script)
 
 
 if __name__ == "__main__":

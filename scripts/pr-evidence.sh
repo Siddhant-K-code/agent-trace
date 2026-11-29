@@ -12,15 +12,19 @@
 #   PR_EVIDENCE_DIR          output directory (default $RUNNER_TEMP/agent-trace-pr-evidence)
 #   REVIEW_FAIL_ON           --fail-on value, empty uses config
 #   REVIEW_MIN_CONFIDENCE    --min-confidence value, empty uses config
-#   REVIEW_COMMITS           --commits range for external trailers (check)
+#   REVIEW_COMMITS           --commits range for the check and cognitive debt;
+#                            refs/notes/ai is fetched for its git-ai notes
 #   REVIEW_OTEL_LOGS         --otel-logs Claude Code OTel export (check)
+#   REVIEW_AGENT_TRACE_RECORDS
+#                            --agent-trace-records file for the check and
+#                            cognitive debt
 #   REVIEW_NOTE              true (default) to fetch refs/notes/agent-strace and
 #                            read the review note when no session is found (check)
 #   COGNITIVE_DEBT_MODE      false, report, or check
 #   ARTIFACT_URL             https URL of the uploaded evidence artifact (check)
 #   REVIEW_POST_COMMENT      true to post or update the PR comment (check)
-#   PR_HEAD_REPOSITORY       head repository of the pull request (check)
-#   PR_BASE_REPOSITORY       repository running the workflow (check)
+#   PR_HEAD_REPOSITORY       head repository of the pull request
+#   PR_BASE_REPOSITORY       repository running the workflow
 
 set -uo pipefail
 
@@ -32,6 +36,7 @@ output_file="${GITHUB_OUTPUT:-/dev/null}"
 cognitive_mode="${COGNITIVE_DEBT_MODE:-report}"
 note_mode="${REVIEW_NOTE:-true}"
 notes_ref="refs/notes/agent-strace"
+git_ai_ref="refs/notes/ai"
 
 packet="$dir/evidence-packet.html"
 debt_json="$dir/cognitive-debt.json"
@@ -127,31 +132,88 @@ check_note_mode() {
   esac
 }
 
-# Fetch the review notes ref from the repository the pull request head came
-# from: the fork for a fork pull request, else origin. A failed fetch is not
-# an error; the review then reports that no note was found.
-fetch_note() {
-  local source head_repo server
+# Fetch a notes ref ($1, described as $2) from the repository the pull
+# request head came from: the fork for a fork pull request, else origin. A
+# failed fetch is not an error; the reader then reports that it found none.
+fetch_notes() {
+  local ref="$1" what="$2" source head_repo server
   head_repo="${PR_HEAD_REPOSITORY:-}"
   source=origin
   if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
     server="${GITHUB_SERVER_URL:-https://github.com}"
     if ! [[ "$head_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "/$head_repo/" == */./* || "/$head_repo/" == */../* ]] \
       || ! [[ "$server" =~ ^https://[A-Za-z0-9.:-]+$ ]]; then
-      echo "::warning::Not fetching the review note: the head repository name is not valid."
+      echo "::warning::Not fetching the $what: the head repository name is not valid."
       return 0
     fi
     source="$server/$head_repo.git"
   fi
-  local fetch=(git -c protocol.version=2 fetch --quiet --no-tags "$source" "+$notes_ref:$notes_ref")
+  local fetch=(git -c protocol.version=2 fetch --quiet --no-tags "$source" "+$ref:$ref")
   if command -v timeout > /dev/null 2>&1; then
     fetch=(timeout 120 "${fetch[@]}")
   fi
   if GIT_TERMINAL_PROMPT=0 "${fetch[@]}" > /dev/null 2>&1; then
-    echo "Fetched $notes_ref from $source."
+    echo "Fetched $ref from $source."
   else
-    echo "No review note fetched: $source has no $notes_ref, or it could not be read."
+    echo "No $what fetched: $source has no $ref, or it could not be read."
   fi
+}
+
+fetch_note() {
+  fetch_notes "$notes_ref" "review note"
+}
+
+# Run cognitive-debt for the session in format $1 to file $2, adding
+# --commits $3 and --agent-trace-records $4 when they are not empty.
+run_cognitive_debt() {
+  local cmd=(agent-strace --trace-dir "$trace_dir" cognitive-debt --session "$sid" --format "$1" --output "$2")
+  if [ -n "$3" ]; then
+    cmd+=(--commits "$3")
+  fi
+  if [ -n "$4" ]; then
+    cmd+=(--agent-trace-records "$4")
+  fi
+  "${cmd[@]}" > /dev/null
+}
+
+# Run cognitive-debt for the session, in format $1 to file $2, with the
+# sources in debt_commits and debt_records that can be read. cognitive-debt
+# exits 1 when either cannot be read, so retry without one, then without
+# both, and name the input left out only once a retry works. A source left
+# out is cleared, so the badge run uses the same sources as the JSON run.
+cognitive_debt() {
+  local format="$1" output="$2"
+  if run_cognitive_debt "$format" "$output" "$debt_commits" "$debt_records"; then
+    return 0
+  fi
+  if [ -z "$debt_commits$debt_records" ]; then
+    return 1
+  fi
+  if [ -n "$debt_commits" ] && [ -n "$debt_records" ]; then
+    if run_cognitive_debt "$format" "$output" "$debt_commits" ""; then
+      debt_records=""
+      echo "::notice::Cognitive debt leaves out review-agent-trace-records, which could not be read."
+      return 0
+    fi
+    if run_cognitive_debt "$format" "$output" "" "$debt_records"; then
+      debt_commits=""
+      echo "::notice::Cognitive debt leaves out the git-ai notes for review-commits, which could not be read."
+      return 0
+    fi
+  fi
+  if run_cognitive_debt "$format" "$output" "" ""; then
+    local left_out="the git-ai notes for review-commits and review-agent-trace-records"
+    if [ -z "$debt_records" ]; then
+      left_out="the git-ai notes for review-commits"
+    elif [ -z "$debt_commits" ]; then
+      left_out="review-agent-trace-records"
+    fi
+    debt_commits=""
+    debt_records=""
+    echo "::notice::Cognitive debt leaves out $left_out, which could not be read."
+    return 0
+  fi
+  return 1
 }
 
 prepare() {
@@ -159,6 +221,9 @@ prepare() {
   mkdir -p "$dir" || exit 2
   rm -f "$packet" "$debt_json" "$debt_badge" "$review_json" "$review_md"
   emit artifacts-dir "$dir"
+  if [ -n "${REVIEW_COMMITS:-}" ]; then
+    fetch_notes "$git_ai_ref" "git-ai notes"
+  fi
 
   if ! has_sessions; then
     echo "::notice::No agent-trace sessions found; no evidence packet or cognitive debt report."
@@ -181,13 +246,15 @@ prepare() {
   fi
 
   if [ "$cognitive_mode" != "false" ]; then
-    if agent-strace --trace-dir "$trace_dir" cognitive-debt --session "$sid" --format json --output "$debt_json" > /dev/null; then
+    debt_commits="${REVIEW_COMMITS:-}"
+    debt_records="${REVIEW_AGENT_TRACE_RECORDS:-}"
+    if cognitive_debt json "$debt_json"; then
       emit cognitive-debt-json-path "$debt_json"
     else
       rm -f "$debt_json"
       echo "::notice::Cognitive debt report was not generated."
     fi
-    if agent-strace --trace-dir "$trace_dir" cognitive-debt --session "$sid" --format badge --output "$debt_badge" > /dev/null; then
+    if cognitive_debt badge "$debt_badge"; then
       emit cognitive-debt-badge-path "$debt_badge"
     else
       rm -f "$debt_badge"
@@ -209,10 +276,16 @@ check() {
     args+=(--min-confidence "$REVIEW_MIN_CONFIDENCE")
   fi
   if [ -n "${REVIEW_COMMITS:-}" ]; then
+    if ! git rev-parse -q --verify "$git_ai_ref" > /dev/null 2>&1; then
+      fetch_notes "$git_ai_ref" "git-ai notes"
+    fi
     args+=(--commits "$REVIEW_COMMITS")
   fi
   if [ -n "${REVIEW_OTEL_LOGS:-}" ]; then
     args+=(--otel-logs "$REVIEW_OTEL_LOGS")
+  fi
+  if [ -n "${REVIEW_AGENT_TRACE_RECORDS:-}" ]; then
+    args+=(--agent-trace-records "$REVIEW_AGENT_TRACE_RECORDS")
   fi
   if [ "$note_mode" = "true" ] && ! has_sessions; then
     fetch_note
