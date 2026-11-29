@@ -39,6 +39,7 @@ from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.reviewability import cmd_review
 from agent_trace.share import cmd_share
 from agent_trace.store import TraceStore
+from agent_trace.tenancy import delete_tenant_data
 from agent_trace.validation import validate_trace_directory
 
 CLAUDE_ID = "01JABCDEFGHJKMNPQRSTVWXYZA"
@@ -898,6 +899,27 @@ class TestImportEntire(_EntireRepo):
         self.assertEqual(self.snapshot(NATIVE), before)
         self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
         self.assertEqual([m.session_id for m in TraceStore(self.trace_dir).list_sessions()], [NATIVE])
+
+    def test_session_erased_under_its_full_id_is_not_imported_again(self):
+        transcript = self.tmp / "claude.jsonl"
+        records = [
+            {"type": "user", "sessionId": NATIVE, "gitBranch": "main", "version": "2.1.50",
+             "timestamp": "2026-01-02T10:00:00Z", "uuid": "u1",
+             "message": {"role": "user", "content": "Add slugify to textkit.py"}},
+        ]
+        transcript.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        with patch.dict(os.environ, {"AGENT_STRACE_TENANT_ID": "acme"}):
+            self.assertEqual(import_jsonl(transcript, store=TraceStore(self.trace_dir)), NATIVE)
+        delete_tenant_data(TraceStore(self.trace_dir), "acme")
+        self.assertFalse((Path(self.trace_dir) / NATIVE).exists())
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(
+            f"import: cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
+            f"session {NATIVE} was erased and cannot be recreated\n",
+            err,
+        )
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
 
     def test_stored_session_with_a_non_text_conversation_id_does_not_stop_the_import(self):
         store = TraceStore(self.trace_dir)
