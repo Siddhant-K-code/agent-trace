@@ -277,7 +277,7 @@ JSON has a top-level `evidence` field, and text has an `Evidence:` line:
 
 | Value | Meaning |
 |---|---|
-| `linked` | Every session was named, matched by branch, found by `file_overlap`, or read from the review note on the head commit |
+| `linked` | Every session was named, matched by branch, found by `file_overlap`, read from an Entire checkpoint (`--entire`), or read from the review note on the head commit |
 | `weak` | A weak link was used. For a session link, every confidence is capped at `low`; for a review note, evidence confidence is `low`. |
 | `none` | No session and no review note |
 
