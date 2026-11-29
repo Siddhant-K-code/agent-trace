@@ -431,7 +431,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.127.0
+      - uses: Siddhant-K-code/agent-trace@v0.128.0
         with:
           run-eval: "false"
           review: "true"
