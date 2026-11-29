@@ -495,12 +495,22 @@ def _text(value: Any) -> str:
 
 
 def _blocks(line: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return a line's content blocks, normalized as Entire's own decoder does.
+
+    String content is one text block, and a block with text but no type is a
+    text block.
+    """
     if not isinstance(line, dict):
         return []
     content = line.get("content")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
     if not isinstance(content, list):
         return []
-    return [block for block in content if isinstance(block, dict)]
+    return [
+        {**block, "type": "text"} if "type" not in block and "text" in block else block
+        for block in content if isinstance(block, dict)
+    ]
 
 
 def _trim(text: str, limit: int) -> tuple[str, bool]:
@@ -681,7 +691,7 @@ def build_session(
         kind = line.get("type")
         for block in _blocks(line):
             block_type = block.get("type")
-            if kind == "user" and block_type in (None, "text"):
+            if kind == "user" and block_type == "text":
                 text = block.get("text")
                 prompt = clean_prompt(text) if isinstance(text, str) else ""
                 if prompt:

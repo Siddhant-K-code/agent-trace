@@ -304,6 +304,22 @@ class TestReadCheckpoint(_EntireRepo):
         for leaked in ("/Users/", ROOT, TOKEN[:20]):
             self.assertNotIn(leaked, stored)
 
+    def test_string_content_and_untyped_text_blocks_are_text(self):
+        lines = [
+            {**_user("2026-01-02T10:00:00Z", ""), "content": "Fix the bug"},
+            {**_assistant("2026-01-02T10:00:01Z", []), "content": [{"text": "Looking"}]},
+            {**_assistant("2026-01-02T10:00:02Z", []), "content": "Fixed"},
+            {**_assistant("2026-01-02T10:00:03Z", []), "content": None},
+        ]
+        self.checkpoint(CLAUDE_ID, [_session(lines)])
+        self.linked_commit(CLAUDE_ID)
+        [session] = self.read().sessions
+        self.assertEqual(
+            [(e.event_type, e.data.get("prompt") or e.data.get("text")) for e in session.events[1:-1]],
+            [(EventType.USER_PROMPT, "Fix the bug"), (EventType.ASSISTANT_RESPONSE, "Looking"),
+             (EventType.ASSISTANT_RESPONSE, "Fixed")],
+        )
+
     def test_injected_prompts_are_not_rationale(self):
         lines = [
             _user("2026-01-02T10:00:00Z", "<environment_context>cwd</environment_context>"),
