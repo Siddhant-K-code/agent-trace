@@ -84,7 +84,6 @@ jobs:
         with:
           run-eval: "false"
           review: "true"
-          cognitive-debt: report
           post-pr-comment: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```

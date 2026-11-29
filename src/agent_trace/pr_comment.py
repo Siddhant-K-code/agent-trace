@@ -638,21 +638,15 @@ def _safe_share_url(raw_url: str, session_id: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, query, ""))
 
 
-def render_comment(
-    summaries: list[SessionSummary],
-    share_url: str = "",
-    review_section: str = "",
-) -> str:
-    """Render one idempotently identifiable Markdown PR comment.
+def _session_table(summaries: list[SessionSummary], *, drop_uncaptured: bool = False) -> list[str]:
+    """Return the session summary table.
 
-    ``review_section`` is optional Markdown placed after the session table,
-    used by ``pr-comment --review``.
+    With ``drop_uncaptured``, the Cost and Model rows or columns are left out
+    when no session captured them.
     """
 
-    if not summaries:
-        raise ValueError("at least one session summary is required")
-
-    lines = [COMMENT_MARKER, "## agent-trace session summary", ""]
+    show_cost = not drop_uncaptured or any(s.cost_usd is not None for s in summaries)
+    show_model = not drop_uncaptured or any(s.models for s in summaries)
     if len(summaries) == 1:
         summary = summaries[0]
         model = ", ".join(summary.models) if summary.models else _NOT_CAPTURED
@@ -661,35 +655,53 @@ def render_comment(
             if summary.cost_usd is None
             else f"${summary.cost_usd:.4f} (estimate)"
         )
-        lines.extend([
+        lines = [
             "| | |",
             "|---|---|",
             f"| **Session** | `{_table_text(summary.session_id)}` · {_format_duration(summary.duration_seconds)} |",
-            f"| **Cost** | {cost} |",
-            f"| **Tool calls** | {summary.tool_calls} |",
-            f"| **Model** | {_table_text(model)} |",
-            f"| **Status** | {_table_text(summary.status)} |",
-        ])
-    else:
-        lines.extend([
-            "| Session | Duration | Est. cost | Tool calls | Model | Status |",
-            "|---|---:|---:|---:|---|---|",
-        ])
-        for summary in summaries:
-            model = ", ".join(summary.models) if summary.models else _NOT_CAPTURED
-            cost = (
-                _NOT_CAPTURED if summary.cost_usd is None else f"${summary.cost_usd:.4f}"
-            )
-            lines.append(
-                f"| `{_table_text(summary.session_id)}` | "
-                f"{_format_duration(summary.duration_seconds)} | "
-                f"{cost} | {summary.tool_calls} | "
-                f"{_table_text(model)} | {_table_text(summary.status)} |"
-            )
+        ]
+        if show_cost:
+            lines.append(f"| **Cost** | {cost} |")
+        lines.append(f"| **Tool calls** | {summary.tool_calls} |")
+        if show_model:
+            lines.append(f"| **Model** | {_table_text(model)} |")
+        lines.append(f"| **Status** | {_table_text(summary.status)} |")
+        return lines
 
-    if review_section:
-        lines.extend(["", review_section.rstrip("\n")])
+    columns = [("Session", "---"), ("Duration", "---:")]
+    if show_cost:
+        columns.append(("Est. cost", "---:"))
+    columns.append(("Tool calls", "---:"))
+    if show_model:
+        columns.append(("Model", "---"))
+    columns.append(("Status", "---"))
+    lines = [
+        "| " + " | ".join(name for name, _ in columns) + " |",
+        "|" + "|".join(align for _, align in columns) + "|",
+    ]
+    for summary in summaries:
+        model = ", ".join(summary.models) if summary.models else _NOT_CAPTURED
+        cost = (
+            _NOT_CAPTURED if summary.cost_usd is None else f"${summary.cost_usd:.4f}"
+        )
+        cells = [
+            f"`{_table_text(summary.session_id)}`",
+            _format_duration(summary.duration_seconds),
+        ]
+        if show_cost:
+            cells.append(cost)
+        cells.append(str(summary.tool_calls))
+        if show_model:
+            cells.append(_table_text(model))
+        cells.append(_table_text(summary.status))
+        lines.append("| " + " | ".join(cells) + " |")
+    return lines
 
+
+def _activity_lines(summaries: list[SessionSummary]) -> list[str]:
+    """Return the "What the agent did" and "Flags" sections, each after a blank line."""
+
+    lines: list[str] = []
     files_read = {path for summary in summaries for path in summary.files_read}
     files_modified = {path for summary in summaries for path in summary.files_modified}
     phases: list[str] = []
@@ -763,8 +775,13 @@ def render_comment(
         lines.append(f"- ❌ {error_count} {_plural(error_count, 'error')}")
     else:
         lines.append("- ✅ No errors")
+    return lines
 
-    lines.extend(["", "<details>", "<summary>Replay this session</summary>", "", "```bash"])
+
+def _replay_lines(summaries: list[SessionSummary], share_url: str) -> list[str]:
+    """Return the replay commands in a bash block, then any HTML replay links."""
+
+    lines = ["```bash"]
     for summary in summaries:
         safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", summary.session_id)
         lines.append(f"agent-strace replay {safe_id}")
@@ -780,10 +797,49 @@ def render_comment(
         lines.append(f"Or [view the HTML replay](<{links[0]}>)")
     elif links:
         lines.append("HTML replays: " + " · ".join(f"[session {index + 1}](<{link}>)" for index, link in enumerate(links)))
+    return lines
+
+
+def render_comment(
+    summaries: list[SessionSummary],
+    share_url: str = "",
+    review_section: str = "",
+) -> str:
+    """Render one idempotently identifiable Markdown PR comment.
+
+    ``review_section`` is optional Markdown from ``pr-comment --review``. With
+    it, the comment leads with the review, and the session table, flags and
+    replay commands follow in a collapsed block.
+    """
+
+    if not summaries:
+        raise ValueError("at least one session summary is required")
+
+    if review_section:
+        lines = [
+            COMMENT_MARKER, "## agent-trace review", "", review_section.rstrip("\n"), "",
+            "<details>", "<summary>Session details</summary>", "",
+        ]
+        lines.extend(_session_table(summaries, drop_uncaptured=True))
+        lines.extend(_activity_lines(summaries))
+        lines.extend(["", "### Replay", ""])
+        lines.extend(_replay_lines(summaries, share_url))
+        if lines[-1]:
+            lines.append("")
+        lines.extend(["</details>", ""])
+        return "\n".join(lines)
+
+    lines = [COMMENT_MARKER, "## agent-trace session summary", ""]
+    lines.extend(_session_table(summaries))
+    lines.extend(_activity_lines(summaries))
+    lines.extend(["", "<details>", "<summary>Replay this session</summary>", ""])
+    lines.extend(_replay_lines(summaries, share_url))
     lines.extend(["", "</details>", ""])
     return "\n".join(lines)
 
 
+# Kept for importers. The no-session comment no longer prints it: the review
+# section already says no session is linked.
 NO_SESSION_NOTE = (
     "No agent-trace session was linked to this branch, so there is no session "
     "summary. The findings read no session evidence. External evidence, when "
@@ -795,21 +851,18 @@ def render_review_comment(review_section: str, lead: str | None = None) -> str:
     """Render the PR comment for ``pr-comment --review`` when no session exists.
 
     It carries the same marker as :func:`render_comment`, so a later run with
-    a session updates the same comment. *lead* replaces the no-session
-    paragraph, as when the findings come from a review note.
+    a session updates the same comment. The review section leads with the
+    check result, then says that no session is linked. *lead*, as when the
+    findings come from a review note, follows the check result.
     """
 
     if not review_section:
         raise ValueError("a review section is required")
-    lines = [
-        COMMENT_MARKER,
-        "## agent-trace reviewability",
-        "",
-        lead or NO_SESSION_NOTE,
-        "",
-        review_section.rstrip("\n"),
-        "",
-    ]
+    section = review_section.rstrip("\n")
+    if lead:
+        verdict, _, rest = section.partition("\n\n")
+        section = f"{verdict}\n\n{lead}" + (f"\n\n{rest}" if rest else "")
+    lines = [COMMENT_MARKER, "## agent-trace review", "", section, ""]
     return "\n".join(lines)
 
 
@@ -1230,9 +1283,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                     external=external, disclosure=disclosure,
                     changed_files=changed,
                 )
-            review_section = render_markdown(
-                report, heading="### Reviewability" if summaries else "### Findings"
-            )
+            review_section = render_markdown(report, heading="")
             review_exit = report.exit_code
         if summaries:
             body = render_comment(
