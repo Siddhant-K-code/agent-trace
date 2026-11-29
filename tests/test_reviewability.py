@@ -668,6 +668,54 @@ class TestValidationOutcomes(_StoreCase):
         validation = self.finding(self.report("cccc00000001", "dddd00000001"), "validation")
         self.assertEqual((validation.status, validation.confidence), ("present", "high"))
 
+    def _batch(self, sid: str, edit_start: float, edit_done: float) -> Finding:
+        """A Copilot CLI shape: a test run starts at 10.0, its result lands at 10.5."""
+        b = _Builder(self.store, sid, agent="github-copilot")
+        b.prompt()
+        base = b.ts
+        run = TraceEvent(event_type=EventType.TOOL_CALL, timestamp=base + 10.0, session_id=sid,
+                         data={"tool_name": "bash", "tool_use_id": "run",
+                               "arguments": {"command": "python3 -m unittest -q"}})
+        edit = TraceEvent(event_type=EventType.TOOL_CALL, timestamp=base + edit_start,
+                          session_id=sid,
+                          data={"tool_name": "edit", "tool_use_id": "edit",
+                                "arguments": {"path": f"{CWD}/src/text.py"}})
+        events = [
+            run,
+            edit,
+            TraceEvent(event_type=EventType.TOOL_RESULT, timestamp=base + edit_done,
+                       session_id=sid, parent_id=edit.event_id,
+                       data={"tool_name": "edit", "tool_use_id": "edit", "result": "updated"}),
+            TraceEvent(event_type=EventType.TOOL_RESULT, timestamp=base + 10.5, session_id=sid,
+                       parent_id=run.event_id,
+                       data={"tool_name": "bash", "tool_use_id": "run", "exit_code": 0}),
+        ]
+        b.events.extend(sorted(events, key=lambda event: event.timestamp))
+        b.ts = base + 20
+        return self.finding(self.report(b.save()), "validation")
+
+    def test_parallel_batch_orders_edits_by_completion(self):
+        cases = {
+            # Started in one batch; the edit finished before the run's result.
+            "batch0000001": (10.0001, 10.2, "present", 0),
+            "batch0000002": (9.9999, 10.2, "present", 0),
+            # Started in one batch; the edit finished after the run's result.
+            "batch0000003": (10.0001, 10.7, "partial", 1),
+            "batch0000004": (9.9999, 10.7, "partial", 1),
+            # Started after the run finished.
+            "batch0000005": (11.0, 11.1, "partial", 1),
+        }
+        for sid, (start, done, status, after) in cases.items():
+            with self.subTest(sid=sid):
+                validation = self._batch(sid, start, done)
+                self.assertEqual(validation.status, status)
+                self.assertEqual(validation.facts["writes_after_last_run"], after)
+                self.assertEqual(validation.facts["latest"][0]["changed_after"], after)
+                self.assertEqual(
+                    "Files changed after the last run of: unittest (1 file)" in validation.detail,
+                    bool(after),
+                )
+
 
 UNITTEST_OK = (
     "..\n----------------------------------------------------------------------\n"
