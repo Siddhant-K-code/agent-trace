@@ -89,6 +89,9 @@ outputs:
   review-json-path:
     description: Path to review.json on the runner
     value: ${{ steps.review.outputs.review-json-path }}
+  review-evidence:
+    description: "linked, weak, or none: how the reviewed sessions were linked to the pull request. Empty if the check did not run."
+    value: ${{ steps.review.outputs.evidence }}
   evidence-packet-path:
     description: Path to the metadata-only evidence packet HTML. Empty if it was not generated.
     value: ${{ steps.evidence.outputs.evidence-packet-path }}

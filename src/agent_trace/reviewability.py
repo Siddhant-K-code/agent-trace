@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Sequence, TextIO
 
@@ -38,15 +39,30 @@ from .event_data import (
     require_usable_timestamps,
 )
 from .external_evidence import (
+    AGENT_CLAUDE_CODE,
+    AGENT_COPILOT_CLOUD,
+    AGENT_NAMES,
     NOT_GRADED,
+    SOURCE_AGENT_COAUTHOR,
+    SOURCE_CLAUDE_OTEL,
+    SOURCE_CLAUDE_SESSION,
+    SOURCE_COPILOT,
     ExternalEvidence,
     ExternalEvidenceError,
+    _git as _git_output,
     external_from_args,
     signal_lines,
 )
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
-from .models import EventType, SessionMeta, TraceEvent, usable_count, usable_time
+from .models import (
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    usable_count,
+    usable_object,
+    usable_time,
+)
 from .pr_comment import (
     PRCommentError,
     _display_path,
@@ -55,6 +71,8 @@ from .pr_comment import (
     _safe_code_text,
     _table_text,
     current_branch,
+    head_commit_timestamp,
+    pull_request_head_sha,
     select_sessions_with_link,
     session_file_activity,
 )
@@ -84,6 +102,10 @@ FINDING_LABELS = {
 LINK_LABELS = {
     "explicit": "named on the command line",
     "branch": "session git branch matches the PR branch",
+    "file_overlap": "session wrote files the PR changes",
+    "file_overlap_other_branch": (
+        "session wrote files the PR changes, but was recorded on another branch"
+    ),
     "commit_time": "closest session start to the head commit time (no branch match)",
     "latest": "latest session (no branch or commit to match)",
     "note": "review note on the head commit",
@@ -95,7 +117,13 @@ LINK_LABELS = {
 DEFAULT_CONFIG_PATHS = (".agent-strace.yaml", ".agent-strace.yml", ".agent-strace.json")
 DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/review.md"
 
-_STRONG_LINKS = frozenset({"explicit", "branch"})
+_STRONG_LINKS = frozenset({"explicit", "branch", "file_overlap"})
+# Links that make the evidence ``linked``. Any other link is ``weak``.
+_LINKED_LINKS = _STRONG_LINKS | {"note"}
+# Links chosen by time alone. When the PR's changed files are known, they are
+# checked against the files each session wrote.
+_TIME_LINKS = frozenset({"commit_time", "latest"})
+EVIDENCE_STATES = ("linked", "weak", "none")
 _EXIT_CODE_RE = re.compile(r"exit(?:ed with)?[ _]code['\"]?\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
 _SUBSTITUTION_RE = re.compile(r"\$\(|`|<\(|>\(")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -427,12 +455,27 @@ class ReviewReport:
     def exit_code(self) -> int:
         return 0 if self.passed else 1
 
+    @property
+    def evidence(self) -> str:
+        """``linked``, ``weak``, or ``none``: how session evidence reached this report.
+
+        ``linked`` means every session was named, matched the branch, wrote
+        files the PR changes, or came from a review note on the head commit.
+        ``weak`` means at least one link is weaker, such as commit time.
+        """
+        if not self.sessions:
+            return "none"
+        if all(linked.link in _LINKED_LINKS for linked in self.sessions):
+            return "linked"
+        return "weak"
+
     def to_dict(self) -> dict[str, Any]:
         payload = {
             "schema_version": SCHEMA_VERSION,
             "result": "pass" if self.passed else "fail",
             "review_result": "pass" if self.review_passed else "fail",
             "branch": self.branch or None,
+            "evidence": self.evidence,
             "sessions": [
                 {"session_id": linked.session_id, "link": linked.link} for linked in self.sessions
             ],
@@ -1417,13 +1460,144 @@ def _load_sessions(
     return sessions
 
 
+_BASE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+_WINDOWS_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:/")
+
+
+def _changed_files_spec(commits: str) -> str:
+    """Return the ``base...head`` revision spec for the PR's changed files, or ""."""
+    if commits:
+        # A..B and A...B both name the PR's own changes as git diff A...B,
+        # which compares B with the merge base, as the PR Files tab does.
+        if commits.startswith("-"):
+            return ""
+        if "..." in commits:
+            return commits
+        return commits.replace("..", "...", 1) if ".." in commits else ""
+    base = (
+        os.environ.get("GITHUB_BASE_REF", "")
+        or os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "")
+    ).strip()
+    if not _BASE_REF_RE.match(base) or ".." in base or base.endswith(("/", ".lock")):
+        return ""
+    in_pull_request, head = pull_request_head_sha()
+    if in_pull_request and not head:
+        return ""
+    return f"refs/remotes/origin/{base}...{head or 'HEAD'}"
+
+
+def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, ...] | None:
+    """Return the repository paths the pull request adds or changes, or None.
+
+    With ``--commits A..B`` (or ``A...B``) this is ``git diff A...B``.
+    Without it, in a pull request job, the base branch from
+    ``GITHUB_BASE_REF`` or GitLab's target branch is read from
+    ``refs/remotes/origin`` and diffed against the PR head the same way.
+    Deleted files are left out. None means the files are unknown: no range
+    or base, another range form, a git failure, or an empty diff.
+    """
+    spec = _changed_files_spec(commits)
+    if not spec:
+        return None
+    out = _git_output(
+        ["diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", spec, "--"], str(cwd)
+    )
+    paths = sorted({path for path in (out or "").split("\0") if path})
+    return tuple(paths) or None
+
+
+def _writes_pr_file(written: str, changed: str) -> bool:
+    """True when a session's written path is the repository path *changed*.
+
+    Session paths are relative to the session's working directory, which is
+    the repository root or a directory in it, and stay absolute outside it.
+    Git paths are relative to the repository root.
+    """
+    if written.startswith("/") or _WINDOWS_ABSOLUTE_RE.match(written):
+        return written.endswith("/" + changed)
+    return changed == written or changed.endswith("/" + written)
+
+
+def _pr_files_written(written: Iterable[str], changed: Sequence[str]) -> set[str]:
+    """Return the changed paths that a written path names."""
+    by_name: dict[str, list[str]] = {}
+    for path in changed:
+        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+    found: set[str] = set()
+    for path in written:
+        for candidate in by_name.get(path.rsplit("/", 1)[-1], ()):
+            if _writes_pr_file(path, candidate):
+                found.add(candidate)
+    return found
+
+
+def _session_writes(store: TraceStore, session_id: str) -> list[str]:
+    """Return the paths a session wrote, or [] when its events cannot be read."""
+    try:
+        events = store.load_events(session_id)
+        require_object_event_data(events, session_id=session_id)
+        return session_file_activity(events).written
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def link_by_changed_files(
+    store: TraceStore,
+    linked: Sequence[LinkedSession],
+    changed_files: Sequence[str] | None,
+    *,
+    branch: str = "",
+    cwd: str | Path = ".",
+) -> list[LinkedSession]:
+    """Check a link made by time alone against the files the PR changes.
+
+    Explicit and branch links are kept. When the link is ``commit_time`` or
+    ``latest`` and the changed files are known, the session that wrote the
+    most of them is linked instead, by ``file_overlap``. A tie goes to a
+    session not recorded on another branch, then to the one that started
+    closest to the head commit. The link is
+    ``file_overlap_other_branch``, which is weak, when that session was
+    recorded on another branch. When no session wrote one of them, nothing
+    is linked.
+    """
+    if changed_files is None or not linked or any(
+        item.link not in _TIME_LINKS for item in linked
+    ):
+        return list(linked)
+    head_time = head_commit_timestamp(cwd)
+    known_branch = branch if branch != "HEAD" else ""
+    best: tuple[tuple[int, bool, float, float, str], LinkedSession] | None = None
+    for meta in store.list_sessions():
+        overlap = len(_pr_files_written(_session_writes(store, meta.session_id), changed_files))
+        if not overlap:
+            continue
+        recorded = str(usable_object(meta.attribution).get("git_branch", "") or "")
+        other_branch = bool(recorded and known_branch) and recorded not in ("HEAD", branch)
+        started = usable_time(meta.started_at)
+        distance = (
+            abs(started - head_time)
+            if started is not None and head_time is not None
+            else float("inf")
+        )
+        key = (-overlap, other_branch, distance, -(started or 0.0), meta.session_id)
+        link = "file_overlap_other_branch" if other_branch else "file_overlap"
+        if best is None or key < best[0]:
+            best = (key, LinkedSession(meta.session_id, link))
+    return [best[1]] if best is not None else []
+
+
 def link_sessions(
     store: TraceStore,
     requested: Iterable[str] = (),
     *,
     branch: str = "",
+    changed_files: Sequence[str] | None = None,
 ) -> list[LinkedSession]:
-    """Resolve the sessions to review and how each one was linked."""
+    """Resolve the sessions to review and how each one was linked.
+
+    *changed_files* are the PR's changed paths from :func:`pr_changed_files`.
+    When given, a link by time alone is checked against them.
+    """
     requested = [value for value in requested if value]
     if requested:
         linked: list[LinkedSession] = []
@@ -1437,7 +1611,31 @@ def link_sessions(
     if not store.list_sessions():
         return []
     ids, link = select_sessions_with_link(store, branch=branch)
-    return [LinkedSession(session_id, link) for session_id in ids]
+    linked = [LinkedSession(session_id, link) for session_id in ids]
+    return link_by_changed_files(store, linked, changed_files, branch=branch)
+
+
+def _with_pr_files(
+    finding: Finding, sessions: Sequence[_Session], changed_files: Sequence[str] | None
+) -> Finding:
+    """List the PR's changed files that no linked session wrote, as a fact."""
+    if changed_files is None or not sessions:
+        return finding
+    written = [
+        path for session in sessions for path in session_file_activity(session.events).written
+    ]
+    covered = _pr_files_written(written, changed_files)
+    facts = dict(finding.facts)
+    facts["pr_files"] = len(changed_files)
+    facts["pr_files_not_written"] = [
+        _display_path(path) for path in changed_files if path not in covered
+    ]
+    return replace(finding, facts=facts)
+
+
+def _capped(findings: Sequence[Finding]) -> tuple[Finding, ...]:
+    """Lower every confidence to low, for a weak link."""
+    return tuple(replace(finding, confidence="low") for finding in findings)
 
 
 def build_report(
@@ -1450,12 +1648,14 @@ def build_report(
     artifacts: Artifacts | None = None,
     external: ExternalEvidence | None = None,
     disclosure: DisclosureConfig | None = None,
+    changed_files: Sequence[str] | None = None,
 ) -> ReviewReport:
     matrix = matrix or load_capture_matrix()
     sessions = _load_sessions(store, linked, matrix)
+    scope = _with_external_scope(assess_scope(sessions), sessions, external)
     findings = (
         assess_rationale(sessions),
-        _with_external_scope(assess_scope(sessions), sessions, external),
+        _with_pr_files(scope, sessions, changed_files),
         assess_validation(sessions),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
@@ -1464,7 +1664,10 @@ def build_report(
         assess_disclosure(disclosure, linked, external)
         if disclosure is not None and disclosure.enabled else None
     )
-    return ReviewReport(branch, tuple(linked), findings, threshold, artifacts, external, result)
+    report = ReviewReport(branch, tuple(linked), findings, threshold, artifacts, external, result)
+    if report.evidence == "weak":
+        report = replace(report, findings=_capped(findings))
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -1486,13 +1689,77 @@ def _not_captured_paths(finding: Finding) -> list[str]:
     return [str(path) for path in attribution.get("not_captured") or []]
 
 
+_NOT_WRITTEN = "Changed in the PR, not written by a linked session"
+
+
+def _not_written(finding: Finding) -> tuple[list[str], int]:
+    paths = finding.facts.get("pr_files_not_written")
+    if not isinstance(paths, list):
+        return [], 0
+    return [str(path) for path in paths], usable_count(finding.facts.get("pr_files"))
+
+
 def _code_cell(value: str) -> str:
     # A `|` ends a table cell even inside a code span; GFM unescapes `\|` there.
     return _safe_code_text(value).replace("|", "\\|")
 
 
+# Sources whose signals always name one agent. Agent co-author signals name
+# theirs in the subject.
+_SOURCE_AGENTS = {
+    SOURCE_COPILOT: AGENT_COPILOT_CLOUD,
+    SOURCE_CLAUDE_SESSION: AGENT_CLAUDE_CODE,
+    SOURCE_CLAUDE_OTEL: AGENT_CLAUDE_CODE,
+}
+
+
+def external_agents(external: ExternalEvidence | None) -> list[str]:
+    """Name what each external signal that shows agent involvement points to.
+
+    That is the agent's name when the signal identifies one, such as an
+    agent co-author, and the signal's source label otherwise.
+    """
+    if external is None:
+        return []
+    names: dict[str, None] = {}
+    for signal in external.signals:
+        if not signal.shows_agent:
+            continue
+        agent = (
+            signal.subject if signal.source == SOURCE_AGENT_COAUTHOR
+            else _SOURCE_AGENTS.get(signal.source, "")
+        )
+        names.setdefault(AGENT_NAMES.get(agent) or signal.label, None)
+    return list(names)
+
+
+_NO_SESSION_HEADLINE = "No session evidence"
+_NO_SESSION_TEXT = "No recorded agent session is linked to this change."
+_WEAK_TEXT = (
+    "Weak link: the session was linked by time or recorded on another branch. "
+    "Every finding's confidence is capped at low."
+)
+
+
+def _headline(report: ReviewReport) -> tuple[str, str]:
+    """Return the lead sentence and its detail for a report with no session or a weak link."""
+    if report.evidence == "none":
+        detail = _NO_SESSION_TEXT
+        agents = external_agents(report.external)
+        if agents:
+            detail += " External evidence shows agent involvement (not graded): "
+            detail += ", ".join(agents) + "."
+        return _NO_SESSION_HEADLINE, detail
+    if report.evidence == "weak" and report.note is None:
+        return "", _WEAK_TEXT
+    return "", ""
+
+
 def format_text(report: ReviewReport, out: TextIO) -> None:
     w = out.write
+    headline, detail = _headline(report)
+    if headline:
+        w(f"{headline}. {detail}\n\n")
     w(f"Reviewability: {'pass' if report.passed else 'fail'}\n")
     w(f"Branch:    {inert(report.branch or 'unknown')}\n")
     if report.sessions:
@@ -1500,7 +1767,10 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             w(f"Session:   {inert(linked.session_id)} ({LINK_LABELS[linked.link]})\n")
     else:
         w(f"Session:   none ({LINK_LABELS['none']})\n")
+    w(f"Evidence:  {report.evidence}\n")
     w(f"Threshold: {report.threshold.describe().replace('`', '')} ({report.threshold.source})\n\n")
+    if detail and not headline:
+        w(f"{detail}\n\n")
     if report.note is not None:
         lines = report.note.text_lines()
         w(f"{lines[0]}\n")
@@ -1522,6 +1792,12 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             named = ", ".join(inert(path) for path in shown)
             w(f"  {_NOT_CAPTURED} (not graded): {named}{more}\n")
+        paths, total = _not_written(finding)
+        if paths:
+            shown = paths[:_PATH_PREVIEW]
+            more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
+            named = ", ".join(inert(path) for path in shown)
+            w(f"  {_NOT_WRITTEN} ({len(paths)} of {total}): {named}{more}\n")
         w(f"  Source: {inert(finding.source)}\n")
     if report.external is not None:
         w(f"\nExternal evidence ({report.external.inputs()}):\n")
@@ -1603,6 +1879,11 @@ def _markdown_line(text: str) -> str:
 def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability") -> str:
     """Render a compact Markdown section for a PR comment or step summary."""
     lines = [heading, ""]
+    headline, detail = _headline(report)
+    if headline:
+        lines.extend([f"**{headline}.** {detail}", ""])
+    elif detail:
+        lines.extend([detail, ""])
     if report.note is not None and report.note.state != "skipped":
         lines.extend([" ".join(report.note.markdown_lines()), ""])
     lines.extend([
@@ -1625,6 +1906,11 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_NOT_CAPTURED} (not graded): {shown}{more}"
+        paths, total = _not_written(finding)
+        if paths:
+            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
+            detail += f" {_NOT_WRITTEN} ({len(paths)} of {total}): {shown}{more}"
         lines.append(
             f"| {finding.label} | {status} | {finding.confidence} | {detail} | "
             f"{_table_text(finding.source)} |"
@@ -1770,18 +2056,23 @@ def cmd_review(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir)
     branch = getattr(args, "branch", "") or current_branch()
     try:
-        linked = link_sessions(store, getattr(args, "session_id", None) or (), branch=branch)
+        changed = pr_changed_files(external.commits if external else "")
+        linked = link_sessions(
+            store, getattr(args, "session_id", None) or (), branch=branch, changed_files=changed
+        )
         if from_note:
             from .review_note import report_with_note
 
             report = report_with_note(
                 store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
                 disclosure=disclosure,
+                changed_files=changed,
             )
         else:
             report = build_report(
                 store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
                 disclosure=disclosure,
+                changed_files=changed,
             )
         if publish:
             from .review_note import PUSH_HINT, publish_note
@@ -1813,6 +2104,7 @@ __all__ = [
     "Artifacts",
     "CONFIDENCES",
     "CognitiveDebtEvidence",
+    "EVIDENCE_STATES",
     "FINDINGS",
     "STATUSES",
     "Finding",
@@ -1827,9 +2119,12 @@ __all__ = [
     "classify_validation",
     "cmd_review",
     "disclosure_from_args",
+    "external_agents",
+    "link_by_changed_files",
     "link_sessions",
     "load_disclosure",
     "load_threshold",
+    "pr_changed_files",
     "read_cognitive_debt",
     "render_markdown",
     "runner_summaries",

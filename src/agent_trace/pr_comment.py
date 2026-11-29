@@ -1155,10 +1155,16 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
             return 2
 
     try:
-        if review and not requested and not store.list_sessions():
-            session_ids, link = [], ""
+        if review:
+            from .reviewability import link_sessions, pr_changed_files
+
+            changed = pr_changed_files(external.commits if external else "")
+            linked = link_sessions(
+                store, [requested] if requested else [], branch=branch, changed_files=changed
+            )
+            session_ids = [item.session_id for item in linked]
         else:
-            session_ids, link = select_sessions_with_link(store, requested, branch=branch)
+            session_ids, _ = select_sessions_with_link(store, requested, branch=branch)
         # summarize_session reads the data and the timestamp of every event.
         for session_id in session_ids:
             events = store.load_events(session_id)
@@ -1171,21 +1177,22 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         )
         review_section = ""
         if review:
-            from .reviewability import LinkedSession, build_report, render_markdown
+            from .reviewability import build_report, render_markdown
 
-            linked = [LinkedSession(session_id, link) for session_id in session_ids]
             if from_note:
                 from .review_note import comment_lead, report_with_note
 
                 report = report_with_note(
                     store, linked, threshold, branch=branch, artifacts=artifacts,
                     external=external, disclosure=disclosure,
+                    changed_files=changed,
                 )
                 lead = comment_lead(report)
             else:
                 report = build_report(
                     store, linked, threshold, branch=branch, artifacts=artifacts,
                     external=external, disclosure=disclosure,
+                    changed_files=changed,
                 )
             review_section = render_markdown(
                 report, heading="### Reviewability" if summaries else "### Findings"
