@@ -237,7 +237,7 @@ def cmd_identity(args: argparse.Namespace) -> int:
             sys.stdout.write(f"Identity will be created at: {_identity_path()}\n")
             identity = load_or_create_identity()
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(identity.created_at))
-        sys.stdout.write(f"\nAgent identity\n\n")
+        sys.stdout.write("\nAgent identity\n\n")
         sys.stdout.write(f"  ID:         {identity.identity_id}\n")
         sys.stdout.write(f"  Name:       {identity.agent_name or '(unnamed)'}\n")
         sys.stdout.write(f"  Created:    {ts}\n")

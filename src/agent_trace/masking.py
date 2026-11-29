@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .redact import redact_data, REDACTED
+from .redact import redact_data
 
 # ---------------------------------------------------------------------------
 # PII patterns

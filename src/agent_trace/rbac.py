@@ -32,7 +32,6 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Optional
 
 from .fileutil import file_lock, write_atomic
 from .inert import inert
