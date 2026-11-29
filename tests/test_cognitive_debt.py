@@ -879,6 +879,75 @@ class TestReviewPaths(unittest.TestCase):
         self.assertEqual(file_debt.review_state, "unknown")
 
 
+class TestRecordedRelativePaths(unittest.TestCase):
+    """Text shows paths relative to the recorded working directory. JSON keeps
+    the recorded ``path`` and adds ``relative_path``."""
+
+    # recorded path -> relative_path for a session recorded in /home/dev/repo
+    PATHS = {
+        "/home/dev/repo/src/app.py": "src/app.py",
+        "./docs/../README.md": "README.md",
+        "file:///home/dev/repo/src/file%20name.py": "src/file name.py",
+        "/home/dev/repo-old/app.py": None,
+        "../shared/lib.py": None,
+        "/elsewhere/notes.md": None,
+    }
+
+    def report(self, working_dir):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TraceStore(Path(tmp) / "traces")
+            meta = _make_store_session(store, working_dir)
+            for path in self.PATHS:
+                _append_write(store, meta, path, 2)
+            with patch("agent_trace.cognitive_debt._git", return_value=""):
+                return build_cognitive_debt_report(
+                    store,
+                    window_start=time.time() - 60,
+                    window_end=time.time() + 60,
+                )
+
+    def test_text_shows_paths_below_the_recorded_directory_as_relative(self):
+        text = _render(self.report("/home/dev/repo"))
+
+        for path, relative in self.PATHS.items():
+            with self.subTest(path):
+                self.assertIn(f"\n  {relative or path} (2 lines", text)
+        self.assertNotIn("/home/dev/repo/src", text)
+
+    def test_json_keeps_the_recorded_path_and_adds_relative_path(self):
+        payload = json.loads(format_cognitive_debt_json(self.report("/home/dev/repo")))
+
+        for files in (payload["workflows"][0]["files"], payload["sessions"][0]["files"]):
+            self.assertEqual(
+                {item["path"]: item["relative_path"] for item in files}, self.PATHS
+            )
+
+    def test_paths_print_unchanged_without_a_recorded_directory(self):
+        report = self.report("")
+        text = _render(report)
+
+        for file_debt in report.sessions[0].files:
+            self.assertIsNone(file_debt.relative_path)
+            self.assertIn(f"\n  {file_debt.path} (2 lines", text)
+
+    def test_windows_paths_compare_as_windows_paths(self):
+        root = "C:\\Users\\dev\\repo"
+        cases = [
+            (root, "C:\\Users\\dev\\repo\\src\\app.py", "src/app.py"),
+            (root, "c:/users/dev/repo/src/app.py", "src/app.py"),
+            (root, "src\\app.py", "src/app.py"),
+            (root, "file:///C:/Users/dev/repo/src/app.py", "src/app.py"),
+            (root, "D:\\repo\\app.py", None),
+            (root, "/home/dev/repo/app.py", None),
+            ("/home/dev/repo", "C:\\Users\\dev\\repo\\app.py", None),
+        ]
+        for recorded_dir, path, expected in cases:
+            with self.subTest(recorded_dir=recorded_dir, path=path):
+                self.assertEqual(
+                    cognitive_debt._recorded_relative_path(path, recorded_dir), expected
+                )
+
+
 class TestGitHubReviewSignals(unittest.TestCase):
     WRITE_AT = 1_700_000_000.0
     BEFORE_WRITE = "2023-11-14T00:00:00Z"

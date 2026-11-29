@@ -11,7 +11,9 @@ import argparse
 import datetime
 import difflib
 import json
+import ntpath
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -69,6 +71,13 @@ class FileDebt:
     human_reviewed_lines: int = 0
     review_signals: list[str] = field(default_factory=list)
     review_state: str = "known"
+    # ``path`` relative to the session's recorded working directory, with
+    # ``/`` separators, or None when it is not below that directory.
+    relative_path: str | None = None
+
+    @property
+    def display_path(self) -> str:
+        return self.path if self.relative_path is None else self.relative_path
 
     @property
     def unreviewed_lines(self) -> int:
@@ -475,6 +484,47 @@ def _checkout_path(checkout: _Checkout, path: str) -> str | None:
         return None
     mapped = os.path.join(checkout.cwd, rel)
     return mapped if os.path.exists(mapped) else None
+
+
+def _is_windows_path(path: str) -> bool:
+    return bool(_WINDOWS_DRIVE_PATH.match(path)) or path.startswith("\\\\")
+
+
+def _recorded_relative_path(path: str, root: str) -> str | None:
+    """Return *path* relative to the recorded working directory *root*, or None.
+
+    Both name places on the recording machine, so they are compared as
+    written: normalized, never resolved through symlinks or the current
+    directory. A relative *path* is taken as relative to *root*. A local
+    ``file://`` URI is decoded first. The result uses ``/`` separators. None
+    means *root* is not an absolute path, or *path* is not below it.
+    """
+    flavor = ntpath if _is_windows_path(root) else posixpath
+    if not root or not flavor.isabs(root):
+        return None
+    if not _is_windows_path(path):
+        parsed = urllib.parse.urlsplit(path)
+        if parsed.scheme:
+            if (
+                parsed.scheme.lower() != "file"
+                or parsed.query
+                or parsed.fragment
+                or parsed.netloc.lower() not in ("", "localhost")
+            ):
+                return None
+            path = urllib.parse.unquote(parsed.path)
+            if re.match(r"^/[A-Za-z]:[\\/]", path):
+                path = path[1:]
+    if flavor is posixpath and _is_windows_path(path):
+        return None
+    root = flavor.normpath(root)
+    try:
+        rel = flavor.relpath(flavor.normpath(flavor.join(root, path)), root)
+    except ValueError:
+        return None
+    if rel in (flavor.curdir, flavor.pardir) or rel.startswith(flavor.pardir + flavor.sep):
+        return None
+    return rel.replace(flavor.sep, "/")
 
 
 def _repository(meta: SessionMeta, cwd: str) -> str:
@@ -1228,6 +1278,7 @@ def analyze_session_debt(
             human_reviewed_lines=reviewed,
             review_signals=signals,
             review_state="known" if review_known else "unknown",
+            relative_path=_recorded_relative_path(path, checkout.recorded_dir),
         ))
         total_written += lines
         total_reviewed += reviewed
@@ -1426,14 +1477,14 @@ def format_cognitive_debt_text(report: CognitiveDebtReport, out: TextIO = sys.st
     if zero_review:
         w("\nFiles with zero human review:\n")
         for session, file_debt in zero_review[:10]:
-            w(f"  {inert(file_debt.path)} ({file_debt.agent_written_lines} lines, session {session.session_id[:12]})\n")
+            w(f"  {inert(file_debt.display_path)} ({file_debt.agent_written_lines} lines, session {session.session_id[:12]})\n")
 
     unknown_review = report.unknown_review_files
     if unknown_review:
         w("\nFiles with unknown review state:\n")
         for session, file_debt in unknown_review[:10]:
             w(
-                f"  {inert(file_debt.path)} "
+                f"  {inert(file_debt.display_path)} "
                 f"({file_debt.agent_written_lines} lines, workflow {session.session_id[:12]})\n"
             )
 
@@ -1506,6 +1557,7 @@ def format_cognitive_debt_json(report: CognitiveDebtReport) -> str:
             "files": [
                 {
                     "path": file_debt.path,
+                    "relative_path": file_debt.relative_path,
                     "review_state": file_debt.review_state,
                     "coverage": _coverage_payload(
                         total_lines=file_debt.agent_written_lines,
@@ -1571,6 +1623,7 @@ def format_cognitive_debt_json(report: CognitiveDebtReport) -> str:
                 "files": [
                     {
                         "path": file_debt.path,
+                        "relative_path": file_debt.relative_path,
                         "agent_written_lines": file_debt.agent_written_lines,
                         "human_reviewed_lines": file_debt.human_reviewed_lines,
                         "unreviewed_lines": file_debt.unreviewed_lines,

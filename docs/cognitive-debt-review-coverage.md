@@ -156,8 +156,10 @@ session may have started in a subdirectory, and review state stays unknown. A
 repository that holds a directory with the same name as its own checkout
 directory therefore also reads unknown. A file outside the recorded directory,
 or missing from the checkout, is `not_in_checkout` and unknown. If no remote
-matches, or the session has no `git_repo`, review state stays unknown. The
-report still shows the recorded paths.
+matches, or the session has no `git_repo`, review state stays unknown. Either
+way, JSON `path` keeps the recorded path, and the text report and JSON
+`relative_path` show it relative to the recorded `working_dir`; see
+[File paths](cognitive-debt.md#file-paths).
 
 In GitHub Actions, check out with `fetch-depth: 0` so `git log` can see the
 branch history.

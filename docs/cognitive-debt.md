@@ -45,6 +45,19 @@ The JSON report has `schema_version: 1`. Its root `coverage` object includes:
 
 `workflows` contains per-session detail. `groups` contains repository or branch aggregates. Neither contains author rankings. The `interpretation` object records that this is review coverage, not code quality or causal evidence.
 
+## File paths
+
+Each entry in `workflows[].files` and the legacy `sessions[].files` has two path fields:
+
+| Field | Value |
+|---|---|
+| `path` | The path as the trace recorded it, often an absolute path on the recording machine |
+| `relative_path` | `path` relative to the session's recorded `working_dir`, with `/` separators, or `null` when the session recorded no absolute `working_dir` or the file is not below it |
+
+`relative_path` is computed from the recorded text alone. Symlinks and the current directory are not resolved, so a path written through a symlinked name of the working directory is not below it. A relative `path` is read as relative to `working_dir`. A local `file://` URI is decoded first.
+
+The text report prints `relative_path` when it is set and `path` otherwise, so a report pasted into a pull request names `src/app.py` instead of the recording machine's directory layout.
+
 [Agent-written lines](cognitive-debt-review-coverage.md#agent-written-lines) lists the write tools and argument shapes counted for each agent. [Review evidence](cognitive-debt-review-coverage.md#review-evidence) lists every review signal and its weight. Commits, merged pull requests, co-author trailers and words in commit messages are not review evidence.
 
 Malformed trace data, malformed write-tool arguments, malformed local review records, and malformed GitHub review responses fail closed. The command writes no report or badge when input validation fails.

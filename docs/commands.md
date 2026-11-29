@@ -2425,6 +2425,8 @@ Each write counts the lines it adds, read from the argument shapes of Claude Cod
 
 `agent-strace watch --rules cognitive-debt:0.8` enables a live rule that alerts when a session has modified files that have not yet had human review.
 
+The text report prints each file path relative to the session's recorded `working_dir` when the file is below it, and unchanged otherwise. JSON keeps the recorded `path` and adds `relative_path`, which is `null` when the file is not below the recorded `working_dir`. See [File paths](cognitive-debt.md#file-paths).
+
 `cognitive-debt` exits 1 with "trace input could not be read safely" when a session it reads has a [corrupt](#list) `meta.json`. It exits 1 with the same line when the start time of a session it reads is not usable, with or without `--session`. Without `--session`, it reads every session in the store. With `--session`, it prints `Session not found: ID` and exits 1 when no session has that ID or prefix, or when the store refuses to read the session. See [Session IDs](#session-ids).
 
 ### `context-score`
