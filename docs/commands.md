@@ -3398,7 +3398,11 @@ read, stderr names any checkpoint not in the clone with the fetch command, and
 the review falls back to agent-trace sessions. A checkpoint that cannot be
 read, such as one whose `metadata.json` is not a JSON object or holds a file
 over 64 MiB, is skipped and named on stderr with the reason; the other
-checkpoints are still read. An invalid `--commits` range exits `2`.
+checkpoints are still read. So is a session within a checkpoint that cannot be
+turned into an agent-trace session. A field of the wrong type, such as a
+`files_touched` that is not a list, reads as absent. One review reads at most
+512 MiB from checkpoints in total; checkpoints past that are skipped the same
+way. An invalid `--commits` range exits `2`.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the
