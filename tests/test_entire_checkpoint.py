@@ -304,6 +304,13 @@ class TestReadCheckpoint(_EntireRepo):
         for leaked in ("/Users/", ROOT, TOKEN[:20]):
             self.assertNotIn(leaked, stored)
 
+    def test_windows_home_paths_are_scrubbed_in_any_case(self):
+        scrub = entire_checkpoint._Scrubber("", redact=False)
+        for path, scrubbed in (("C:\\users\\alice\\notes.txt", "~\\notes.txt"),
+                               ("c:/USERS/alice/notes.txt", "~/notes.txt")):
+            with self.subTest(path=path):
+                self.assertEqual(scrub.text(f"open {path}"), f"open {scrubbed}")
+
     def test_cache_tokens_are_counted_once(self):
         usage = {"cache_read_tokens": 100, "cache_write_tokens": 20,
                  "cache_write_5m_tokens": 7, "cache_write_1h_tokens": 13}

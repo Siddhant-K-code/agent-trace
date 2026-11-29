@@ -100,7 +100,8 @@ _INJECTED_PREFIXES = (
 _HOME_PATTERNS = (
     re.compile(r"/Users/[^/\s\"'`<>]+"),
     re.compile(r"/home/[^/\s\"'`<>]+"),
-    re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"'`<>]+"),
+    # Windows paths are case-insensitive: C:\users\alice is a home directory too.
+    re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"'`<>]+", re.IGNORECASE),
 )
 _ENTIRE_MARKER = re.compile(r"\bREDACTED\b|\[REDACTED_[A-Z_]+\]")
 _PATH_INPUT_KEYS = ("file_path", "path", "filePath", "notebook_path")
