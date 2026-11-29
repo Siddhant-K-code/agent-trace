@@ -31,13 +31,14 @@ Runs the same check as [`agent-strace review`](review.md) and returns its report
 |---|---|---|
 | `session_ids` | positional `SESSION_ID...` | Session IDs or prefixes. Linked as `explicit`. Empty links by branch, then head commit time, then latest |
 | `branch` | `--branch` | Branch to link sessions by. Default: the CI source branch or the git branch of the server's working directory |
-| `commits` | `--commits` | Git revision range for commit trailers, such as `origin/main..HEAD`. A value starting with `-` is rejected |
+| `commits` | `--commits` | Git revision range for commit trailers and git-ai notes, such as `origin/main..HEAD`. A value starting with `-` is rejected |
 | `otel_logs` | `--otel-logs` | Claude Code OpenTelemetry logs file. Relative paths resolve against the server's working directory. Only the file name is returned |
+| `agent_trace_records` | `--agent-trace-records` | [Agent Trace](git-ai-and-agent-trace.md) records file, resolved like `otel_logs`. Only the file name is returned |
 | `fail_on`, `min_confidence`, `findings` | `--fail-on`, `--min-confidence`, `--findings` | Threshold overrides, validated like the flags |
 | `config` | `--config` | Config file with a `review` block. Default: `.agent-strace.yaml` in the server's working directory, if present |
 | `format` | `--format` | `json` (default) or `markdown` |
 
-`commits` and `otel_logs` are reported as external evidence and never change a finding. The tool is read-only: it does not post a PR comment, write files, or take the artifact flags (`--evidence-packet`, `--cognitive-debt`, `--artifact-url`).
+`commits`, `otel_logs` and `agent_trace_records` are reported as external evidence and never change a finding. `commits` also reads [git-ai notes](git-ai-and-agent-trace.md). The tool is read-only: it does not post a PR comment, write files, or take the artifact flags (`--evidence-packet`, `--cognitive-debt`, `--artifact-url`).
 
 ## Add it to your agent
 

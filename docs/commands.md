@@ -560,6 +560,7 @@ The Errors section lists `error` events and [failed model requests](production.m
 ```
 agent-strace health [session-id] [--format text|json]
                     [--commits RANGE] [--otel-logs FILE]
+                    [--agent-trace-records FILE]
 ```
 Assess the [evidence health](evidence-health.md) of a session (default: the
 latest). Text output starts with the status, the session, the provider and the
@@ -592,6 +593,7 @@ declares known gaps, so their sessions are at least `partial`.
 | `--format text\|json` | Output format (default: `text`) |
 | `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by` and `Generated-by` trailers, agent co-authors, and Copilot cloud agent authors from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read `safety_event` from |
+| `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records (one record, a JSON array, or JSON Lines) to read line attribution from |
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals after the health result. Each signal has a source, a status
@@ -599,6 +601,10 @@ signals after the health result. Each signal has a source, a status
 reported, not graded: they never change the status, the reasons or the exit
 code. A range git cannot read is reported as an inconclusive signal. A range
 that is not a revision expression exits 2.
+
+`--commits` also reads [git-ai notes](git-ai-and-agent-trace.md) when the clone
+has `refs/notes/ai`, and `--agent-trace-records` adds one more signal. Both
+report AI, mixed, human and unknown line counts.
 
 ```
 External evidence (commits origin/main..HEAD):
@@ -680,7 +686,7 @@ the reasons or the exit code.
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
-| `external` | Only with `--commits` or `--otel-logs`: `commits`, `otel_logs` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `assisted_by`, `generated_by`, `agent_coauthor`, `claude_code_otel` or `commit_trailers`), `subject`, `status`, `confidence`, `detail` and `facts` |
+| `external` | Only with `--commits`, `--otel-logs` or `--agent-trace-records`: `commits`, `otel_logs` (file name), `agent_trace_records` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `assisted_by`, `generated_by`, `agent_coauthor`, `claude_code_otel`, `commit_trailers`, `git_ai_notes` or `agent_trace_records`), `subject`, `status`, `confidence`, `detail` and `facts` |
 
 `capture_matrix_version` is empty when no entry was applied, while
 `capture_matrix.version` always names the matrix that was consulted. To list
@@ -2408,6 +2414,7 @@ agent-strace cognitive-debt [--session ID] [--since DATE] [--until DATE]
                             [--by repository|branch] [--threshold N]
                             [--format text|json|badge] [--output FILE]
                             [--github-token TOKEN]
+                            [--commits RANGE] [--agent-trace-records FILE]
 ```
 Measure review coverage for agent-written code from trace write events and git history. The metric is reported at repository and workflow scope. It does not measure code quality, claim causation, or rank individuals. The report works without a GitHub token. When git history is unavailable, affected review state is unknown rather than zero review. See the [cognitive debt badge guide](cognitive-debt.md) for the versioned JSON contract, Shields output, CI upload, and release examples.
 
@@ -2423,6 +2430,10 @@ Each write counts the lines it adds, read from the argument shapes of Claude Cod
 | `--format text|json|badge` | Terminal text, versioned machine JSON, or Shields static JSON |
 | `--output FILE`, `-o FILE` | Atomically write the complete output to a file |
 | `--github-token TOKEN` | Optional GitHub token for merged PR review and comment evidence; local git works without it |
+| `--commits RANGE` | Also count agent lines from the [git-ai notes](git-ai-and-agent-trace.md) (`refs/notes/ai`) on the commits in this range |
+| `--agent-trace-records FILE` | Also count agent lines from [Agent Trace](git-ai-and-agent-trace.md) records |
+
+`--commits` and `--agent-trace-records` add one workflow per source, `git-ai notes` or `Agent Trace`, and an "External attribution" block that shows AI and mixed lines on separate lines. Both count as agent-written. Lines a reported session already captured count once, under that session. The reporting window does not apply to them. A source that cannot be read, or whose every note or record is malformed, exits 1 with `Error:`; a clone without `refs/notes/ai` also prints the command that fetches it. See [git-ai notes and Agent Trace records](git-ai-and-agent-trace.md#cognitive-debt).
 
 `agent-strace watch --rules cognitive-debt:0.8` enables a live rule that alerts when a session has modified files that have not yet had human review.
 
@@ -3083,6 +3094,7 @@ agent-strace pr-comment [SESSION_ID] [--dry-run] [--platform github|gitlab]
                            [--cognitive-debt-mode report|check]
                            [--artifact-url URL]
                            [--commits RANGE] [--otel-logs FILE]
+                           [--agent-trace-records FILE]
 ```
 Post a structured session summary to the current branch's open pull request or
 merge request. The comment includes duration, estimated cost, model, status,
@@ -3129,6 +3141,7 @@ on macOS); paths outside it keep only their last three components.
 | `--artifact-url URL` | With `--review`: https URL of the uploaded artifact |
 | `--commits RANGE` | With `--review`: add external evidence from commit trailers. See [`review`](#review). Ignored without `--review`. |
 | `--otel-logs FILE` | With `--review`: add external evidence from a Claude Code OpenTelemetry export. Ignored without `--review`. |
+| `--agent-trace-records FILE` | With `--review`: add external evidence from [Agent Trace](git-ai-and-agent-trace.md) records. Ignored without `--review`. |
 
 With `--review`, the comment is still posted or updated when the check fails.
 The exit code then follows the threshold.
@@ -3152,6 +3165,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--cognitive-debt-mode report|check]
                     [--artifact-url URL]
                     [--commits RANGE] [--otel-logs FILE]
+                    [--agent-trace-records FILE]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
 validation, stewardship, and evidence health. Each finding has a status
@@ -3174,12 +3188,19 @@ never printed. See [review.md](review.md).
 | `--artifact-url URL` | https URL of the uploaded artifact. Without it, files are shown as not uploaded. |
 | `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by` and `Generated-by` trailers, agent co-authors, and Copilot cloud agent authors from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export to read `safety_event` from |
+| `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records to read line attribution from |
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the
 findings, and in JSON as `facts.external` on the `evidence` finding and as
 top-level `external`, in the same shape as `health --format json`. They never change a finding's status,
 the threshold or the exit code.
+
+`--commits` also reads [git-ai notes](git-ai-and-agent-trace.md) when the clone
+has `refs/notes/ai`, and `--agent-trace-records` adds one more signal. The
+Scope finding then lists the files with agent lines that no linked session
+wrote, in text as "Agent lines from external attribution, not written in a
+linked session (not graded)" and in JSON as `facts.external_attribution`.
 
 Flags override the config file. Exit codes: `0` pass, `1` threshold or
 cognitive debt check failed, `2` bad config, unknown session, or a

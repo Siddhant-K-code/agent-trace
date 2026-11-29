@@ -1074,7 +1074,7 @@ class TestReadOnlyStore(unittest.TestCase):
 class TestUnknownArguments(unittest.TestCase):
     """A tool refuses an argument its inputSchema does not list, and does not run."""
 
-    REVIEW_TAKES = ("branch, commits, config, fail_on, findings, format, min_confidence, "
+    REVIEW_TAKES = ("agent_trace_records, branch, commits, config, fail_on, findings, format, min_confidence, "
                     "otel_logs, session_ids")
 
     def setUp(self):

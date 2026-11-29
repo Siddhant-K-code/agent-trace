@@ -13,6 +13,8 @@ a source, a status, and a confidence:
   part, never what evidence exists, and their absence never shows that no
   agent did.
 - Claude Code OpenTelemetry: an exported logs file, including ``safety_event``.
+- Line attribution: git-ai notes (``refs/notes/ai``) on the commits in the
+  range, and Agent Trace records. See ``line_attribution``.
 
 Statuses are ``present``, ``missing``, ``unpushed``, and ``inconclusive``.
 Signals are facts. They never change an evidence-health status, a review
@@ -49,6 +51,8 @@ SOURCE_CLAUDE_SESSION = "claude_session"
 SOURCE_ASSISTED_BY = "assisted_by"
 SOURCE_GENERATED_BY = "generated_by"
 SOURCE_AGENT_COAUTHOR = "agent_coauthor"
+SOURCE_GIT_AI = "git_ai_notes"
+SOURCE_AGENT_TRACE = "agent_trace_records"
 SOURCE_LABELS = {
     SOURCE_ENTIRE: "Entire checkpoint",
     SOURCE_COPILOT: "Copilot agent logs",
@@ -58,6 +62,8 @@ SOURCE_LABELS = {
     SOURCE_ASSISTED_BY: "Assisted-by trailer",
     SOURCE_GENERATED_BY: "Generated-by trailer",
     SOURCE_AGENT_COAUTHOR: "Agent co-author",
+    SOURCE_GIT_AI: "git-ai notes",
+    SOURCE_AGENT_TRACE: "Agent Trace records",
 }
 
 AGENT_CLAUDE_CODE = "claude_code"
@@ -203,6 +209,9 @@ class ExternalEvidence:
     commits: str
     otel_logs: str
     signals: tuple[ExternalSignal, ...]
+    agent_trace_records: str = ""
+    # line_attribution.AttributionSet values, for the review scope comparison.
+    attributions: tuple[Any, ...] = ()
 
     @property
     def shows_agent(self) -> bool:
@@ -213,6 +222,9 @@ class ExternalEvidence:
         return {
             "commits": self.commits or None,
             "otel_logs": Path(self.otel_logs).name if self.otel_logs else None,
+            "agent_trace_records": (
+                Path(self.agent_trace_records).name if self.agent_trace_records else None
+            ),
             "graded": False,
             "shows_agent": self.shows_agent,
             "signals": [signal.to_dict() for signal in self.signals],
@@ -225,6 +237,8 @@ class ExternalEvidence:
             parts.append(f"commits {wrap(self.commits)}")
         if self.otel_logs:
             parts.append(f"OTel logs {wrap(Path(self.otel_logs).name)}")
+        if self.agent_trace_records:
+            parts.append(f"Agent Trace records {wrap(Path(self.agent_trace_records).name)}")
         return ", ".join(parts)
 
 
@@ -1094,17 +1108,27 @@ def collect_external_evidence(
     otel_logs: str = "",
     *,
     cwd: str | None = None,
+    agent_trace_records: str = "",
 ) -> ExternalEvidence | None:
     """Read the requested sources. Return None when none was requested."""
+    from .line_attribution import attribution_signal, read_attributions
+
     rev_range = validate_range(commits) if commits else ""
-    if not rev_range and not otel_logs:
+    if not rev_range and not otel_logs and not agent_trace_records:
         return None
     signals: list[ExternalSignal] = []
     if rev_range:
         signals.extend(assess_commits(rev_range, cwd))
     if otel_logs:
         signals.append(assess_otel_logs(otel_logs))
-    return ExternalEvidence(rev_range, otel_logs, tuple(signals))
+    attributions = read_attributions(rev_range, agent_trace_records, cwd=cwd)
+    for attribution in attributions:
+        signal = attribution_signal(attribution)
+        if signal is not None:
+            signals.append(signal)
+    return ExternalEvidence(
+        rev_range, otel_logs, tuple(signals), agent_trace_records, tuple(attributions)
+    )
 
 
 def add_external_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1112,13 +1136,19 @@ def add_external_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--commits", default="", metavar="RANGE",
         help="git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, "
-             "Assisted-by and Generated-by trailers, agent co-authors, and Copilot cloud "
-             "agent authors from, such as origin/main..HEAD (reported, not graded)",
+             "Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud "
+             "agent authors, and git-ai notes (refs/notes/ai) from, such as "
+             "origin/main..HEAD (reported, not graded)",
     )
     parser.add_argument(
         "--otel-logs", dest="otel_logs", default="", metavar="FILE",
         help="Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read "
              "safety_event from (reported, not graded)",
+    )
+    parser.add_argument(
+        "--agent-trace-records", dest="agent_trace_records", default="", metavar="FILE",
+        help="Agent Trace (agent-trace.dev) records to read line attribution from: one "
+             "JSON record, a JSON array, or JSON Lines (reported, not graded)",
     )
 
 
@@ -1127,6 +1157,7 @@ def external_from_args(args: argparse.Namespace, *, cwd: str | None = None) -> E
         getattr(args, "commits", "") or "",
         getattr(args, "otel_logs", "") or "",
         cwd=cwd,
+        agent_trace_records=getattr(args, "agent_trace_records", "") or "",
     )
 
 

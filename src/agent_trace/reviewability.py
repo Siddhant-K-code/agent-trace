@@ -242,14 +242,58 @@ class CognitiveDebtEvidence:
     status: str | None
     reason: str
     path: str
+    # (source, ai_lines, mixed_lines) for each git-ai or Agent Trace source the
+    # report counted, so a reviewer sees how much of the count is mixed.
+    external: tuple[tuple[str, int, int], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "result": self.result,
             "status": self.status,
             "reason": self.reason,
             "file": Path(self.path).name,
         }
+        if self.external:
+            payload["external_attribution"] = [
+                {"source": source, "ai_lines": ai, "mixed_lines": mixed}
+                for source, ai, mixed in self.external
+            ]
+        return payload
+
+    def external_text(self) -> str:
+        if not self.external:
+            return ""
+        parts = [
+            f"{_EXTERNAL_DEBT_LABELS[source]} {ai} AI and {mixed} mixed"
+            for source, ai, mixed in self.external
+        ]
+        return f"Counts agent lines from {'; '.join(parts)}."
+
+
+_EXTERNAL_DEBT_LABELS = {
+    "git_ai_notes": "git-ai notes:",
+    "agent_trace_records": "Agent Trace records:",
+}
+
+
+def _count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _cognitive_external(payload: dict[str, Any]) -> tuple[tuple[str, int, int], ...]:
+    """Read the counted sources in ``external_attribution``. Skip a bad entry."""
+    entries = payload.get("external_attribution")
+    if not isinstance(entries, list):
+        return ()
+    found: list[tuple[str, int, int]] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("workflow_id"):
+            continue
+        source = entry.get("source")
+        ai, mixed = _count(entry.get("ai_lines")), _count(entry.get("mixed_lines"))
+        if source in _EXTERNAL_DEBT_LABELS and ai is not None and mixed is not None:
+            found.append((source, ai, mixed))
+    return tuple(found)
 
 
 _COGNITIVE_RESULTS = {
@@ -287,7 +331,7 @@ def read_cognitive_debt(path: str | Path) -> CognitiveDebtEvidence:
         "fail": "unreviewed coverage above threshold",
         "unavailable": "review coverage unknown",
     }[result]
-    return CognitiveDebtEvidence(result, status, reason, text_path)
+    return CognitiveDebtEvidence(result, status, reason, text_path, _cognitive_external(payload))
 
 
 @dataclass(frozen=True)
@@ -1177,6 +1221,34 @@ def _with_external(finding: Finding, external: ExternalEvidence | None) -> Findi
     )
 
 
+def _with_external_scope(
+    finding: Finding, sessions: Sequence[_Session], external: ExternalEvidence | None
+) -> Finding:
+    """Compare files with external agent lines against linked-session writes.
+
+    Reported as a fact. The status and confidence stay as they are.
+    """
+    if external is None or not external.attributions:
+        return finding
+    from .line_attribution import scope_facts
+
+    written: list[str] = []
+    captured: list[str] = []
+    for session in sessions:
+        written.extend(session_file_activity(session.events).written)
+        captured.extend(
+            value for value in (session.meta.conversation_id, session.session_id) if value
+        )
+    attribution = scope_facts(external.attributions, captured, written, _same_file)
+    if attribution is None:
+        return finding
+    facts = dict(finding.facts)
+    facts["external_attribution"] = attribution
+    return Finding(
+        finding.name, finding.status, finding.confidence, finding.source, finding.detail, facts
+    )
+
+
 def _external_of(finding: Finding) -> list[dict[str, Any]]:
     external = finding.facts.get("external")
     return list(external.get("signals") or []) if isinstance(external, dict) else []
@@ -1307,7 +1379,7 @@ def build_report(
     sessions = _load_sessions(store, linked, matrix)
     findings = (
         assess_rationale(sessions),
-        assess_scope(sessions),
+        _with_external_scope(assess_scope(sessions), sessions, external),
         assess_validation(sessions),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
@@ -1322,6 +1394,16 @@ def build_report(
 def _scope_paths(finding: Finding) -> list[str]:
     paths = finding.facts.get("ungrounded") or []
     return [str(path) for path in paths]
+
+
+_NOT_CAPTURED = "Agent lines from external attribution, not written in a linked session"
+
+
+def _not_captured_paths(finding: Finding) -> list[str]:
+    attribution = finding.facts.get("external_attribution")
+    if not isinstance(attribution, dict):
+        return []
+    return [str(path) for path in attribution.get("not_captured") or []]
 
 
 def format_text(report: ReviewReport, out: TextIO) -> None:
@@ -1343,6 +1425,12 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  Not named or read: {', '.join(inert(path) for path in shown)}{more}\n")
+        paths = _not_captured_paths(finding)
+        if paths:
+            shown = paths[:_PATH_PREVIEW]
+            more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
+            named = ", ".join(inert(path) for path in shown)
+            w(f"  {_NOT_CAPTURED} (not graded): {named}{more}\n")
         w(f"  Source: {finding.source}\n")
     if report.external is not None:
         w(f"\nExternal evidence ({report.external.inputs()}):\n")
@@ -1384,6 +1472,8 @@ def _artifact_lines(artifacts: Artifacts, *, markdown: bool) -> list[tuple[str, 
             value = f"{status}{cognitive.reason}. Unavailable, not a pass."
         else:
             value = f"{code(str(cognitive.status))}, {cognitive.reason}."
+        if cognitive is not None and cognitive.external:
+            value += " " + cognitive.external_text()
         if artifacts.cognitive_debt_fails:
             value += " Fails the check." if not markdown else " **Fails the check.**"
         lines.append(("Cognitive debt", f"{value} ({mode})"))
@@ -1414,6 +1504,14 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_safe_code_text(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" Not named or read: {shown}{more}"
+        paths = _not_captured_paths(finding)
+        if paths:
+            # These paths come from files a fork can write; keep them in one table cell.
+            shown = ", ".join(
+                f"`{_safe_code_text(path)}`".replace("|", "\\|") for path in paths[:_PATH_PREVIEW]
+            )
+            more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
+            detail += f" {_NOT_CAPTURED} (not graded): {shown}{more}"
         lines.append(
             f"| {finding.label} | {status} | {finding.confidence} | {detail} | "
             f"{_table_text(finding.source)} |"

@@ -121,10 +121,11 @@ A declared blind spot makes the result `partial` even when the observed event st
 ## External evidence
 
 Other tools record evidence that agent-strace did not capture. `health`,
-`review` and `pr-comment --review` can read it with `--commits RANGE` and
-`--otel-logs FILE`: Entire checkpoints, Copilot cloud agent commits, Claude
-Code session links, declared AI assistance, and Claude Code OpenTelemetry
-logs. Each one is reported as an external
+`review` and `pr-comment --review` can read it with `--commits RANGE`,
+`--otel-logs FILE` and `--agent-trace-records FILE`: Entire checkpoints,
+Copilot cloud agent commits, Claude Code session links, declared AI
+assistance, Claude Code OpenTelemetry logs, git-ai notes and Agent Trace
+records. Each one is reported as an external
 signal with a source, a status and a confidence. Signals are reported, not
 graded: they never change the health status, a review finding's status, the
 threshold result or the exit code. A trailer alone never shows that the
@@ -146,7 +147,9 @@ signal for a range that could not be read or has no commits, and a signal with
 `facts.read_error` set, such as a logs file that could not be read. A
 `missing` signal never counts. Declared assistance counts too: a pull request
 whose commits carry an `Assisted-by` or `Generated-by` trailer or an agent
-co-author line, such as the Copilot app's, shows agent involvement. The GitHub
+co-author line, such as the Copilot app's, shows agent involvement. A
+[git-ai notes or Agent Trace records](git-ai-and-agent-trace.md) signal counts
+only when it attributes at least one line to an agent. The GitHub
 Action uses it to decide whether to post a PR comment when there is no session. It is not graded.
 
 Nothing is fetched. Remote state is read only from local remote-tracking refs,
@@ -307,6 +310,18 @@ Some refusals log only a `tool_decision` with `decision: reject` and no safety
 event. Those rejects are counted, and the ones whose `tool_use_id` has no
 matching safety event are reported as `rejects_without_safety_event`.
 
+### git-ai notes and Agent Trace records
+
+`--commits` also reads the [git-ai](https://github.com/git-ai-project/git-ai)
+note of each commit under `refs/notes/ai`, and `--agent-trace-records FILE`
+reads [Agent Trace](https://agent-trace.dev/) records. Each source is one
+signal, `git_ai_notes` or `agent_trace_records`, with the AI, mixed, human and
+unknown line counts. Agent lines make it `present` at medium confidence; read
+input with no agent line makes it `missing`. `actions/checkout` does not fetch
+notes. See [git-ai notes and Agent Trace records](git-ai-and-agent-trace.md)
+for the formats, the statuses, the limits on untrusted input and the CI fetch
+step.
+
 ### Sources
 
 - Entire: [Checkpoint storage](https://docs.entire.com/guides/checkpoints/checkpoint-storage),
@@ -334,6 +349,8 @@ matching safety event are reported as `rejects_without_safety_event`.
   `codex-rs/ext/git-attribution` source in
   [openai/codex](https://github.com/openai/codex), and commits made by Cursor's
   agent and by the GitHub Copilot app.
+- git-ai: [Git AI Standard v3.0.0](https://github.com/git-ai-project/git-ai/blob/main/specs/git_ai_standard_v3.0.0.md).
+- Agent Trace: [agent-trace.dev](https://agent-trace.dev/), RFC v0.1.0.
 
 ## Integration boundary
 

@@ -22,6 +22,7 @@ LANDING_DOCS = (
     "ai-agent-pr-evidence.md",
     "agent-instruction-compliance.md",
     "cognitive-debt-review-coverage.md",
+    "git-ai-and-agent-trace.md",
     "labs.md",
     "releases.md",
     "telemetry-dev.md",
