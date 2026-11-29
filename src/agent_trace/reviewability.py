@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import sys
 from dataclasses import dataclass, field, replace
@@ -1593,7 +1594,7 @@ def _pr_files_written(
         by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
     found: set[str] = set()
     for path in written:
-        if path.startswith("/") or _WINDOWS_ABSOLUTE_RE.match(path):
+        if _is_absolute(path):
             relative = _repo_path(path, root)
             if relative in changed_set:
                 found.add(relative)
@@ -1604,12 +1605,40 @@ def _pr_files_written(
     return found
 
 
+def _is_absolute(path: str) -> bool:
+    return path.startswith("/") or bool(_WINDOWS_ABSOLUTE_RE.match(path))
+
+
+def _written_paths(events: list[TraceEvent]) -> list[str]:
+    """Return the paths a session wrote, with ``.`` and ``..`` resolved.
+
+    A relative path that leaves the session's working directory, such as
+    ``../README.md``, is made absolute against it, so it is matched only
+    inside this checkout. It is left out when the working directory is not
+    known.
+    """
+    cwd = _session_cwd(events)
+    found: list[str] = []
+    for path in session_file_activity(events).written:
+        if _is_absolute(path):
+            found.append(path)
+            continue
+        value = posixpath.normpath(path)
+        if value == ".." or value.startswith("../"):
+            if not _is_absolute(cwd):
+                continue
+            value = posixpath.normpath(f"{cwd.rstrip('/')}/{value}")
+        if value != ".":
+            found.append(value)
+    return list(dict.fromkeys(found))
+
+
 def _session_writes(store: TraceStore, session_id: str) -> list[str]:
     """Return the paths a session wrote, or [] when its events cannot be read."""
     try:
         events = store.load_events(session_id)
         require_object_event_data(events, session_id=session_id)
-        return session_file_activity(events).written
+        return _written_paths(events)
     except (OSError, ValueError, TypeError):
         return []
 
@@ -1750,14 +1779,8 @@ def _with_pr_files(
     """
     if changed_files is None:
         return finding
-    written = [
-        path for session in sessions for path in session_file_activity(session.events).written
-    ]
-    root = (
-        _checkout(".").root
-        if any(path.startswith("/") or _WINDOWS_ABSOLUTE_RE.match(path) for path in written)
-        else ""
-    )
+    written = [path for session in sessions for path in _written_paths(session.events)]
+    root = _checkout(".").root if any(_is_absolute(path) for path in written) else ""
     covered = _pr_files_written(written, changed_files, root)
     missing = [path for path in changed_files if path not in covered]
     facts = dict(finding.facts)

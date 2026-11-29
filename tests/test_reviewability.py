@@ -1504,6 +1504,22 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual(payload["sessions"],
                          [{"session_id": "near00000001", "link": "commit_time"}])
 
+    def test_relative_writes_with_dot_components_link(self):
+        changed = pr_changed_files(self.range)
+        b = _Builder(self.store, "dots00000001", branch="", start=HEAD_TIME - 10,
+                     attribution={"git_repo": "https://github.com/owner/repo"})
+        b.events[0].data["cwd"] = str(self.repo / "src" / "pkg")
+        b.prompt()
+        b.tool("Edit", file_path="../auth.py")
+        b.tool("Write", file_path="./sub/../../api.py", content="x")
+        b.save()
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("dots00000001", "file_overlap")])
+        report = build_report(self.store, linked, Threshold(), branch=BRANCH,
+                              changed_files=changed)
+        scope = self.finding(report, "scope")
+        self.assertEqual(scope.facts["pr_files_not_written"], [])
+
     def test_overlap_without_a_known_repository_is_weak(self):
         self.session("unkn00000001", "src/auth.py", start=HEAD_TIME - 10)
         changed = pr_changed_files(self.range)
