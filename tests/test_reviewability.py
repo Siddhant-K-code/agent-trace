@@ -1397,9 +1397,11 @@ class TestFileOverlapLinking(_StoreCase):
         ).stdout.strip()
 
     def session(self, session_id: str, path: str, *, start: float, branch: str = "",
-                repo: str = "", **edit) -> str:
+                repo: str = "", working_dir: str = "", **edit) -> str:
+        attribution = {key: value for key, value in
+                       (("git_repo", repo), ("working_dir", working_dir)) if value}
         b = _Builder(self.store, session_id, branch=branch, start=start,
-                     attribution={"git_repo": repo} if repo else None)
+                     attribution=attribution or None)
         b.prompt()
         if edit:
             b.tool("apply_patch", **edit)
@@ -1431,6 +1433,12 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual(self.link(changed=changed), [])
         report = build_report(self.store, [], Threshold(), branch=BRANCH, changed_files=changed)
         self.assertEqual(report.to_dict()["evidence"], "none")
+        # Scope still lists the PR's files, and stays inconclusive.
+        scope = self.finding(report, "scope")
+        self.assertEqual(scope.status, "inconclusive")
+        self.assertEqual((scope.facts["pr_files"], scope.facts["pr_files_not_written"]),
+                         (2, ["src/api.py", "src/auth.py"]))
+        self.assertIn("(2 of 2): `src/api.py`, `src/auth.py`", render_markdown(report))
 
     def test_file_overlap_beats_a_closer_session(self):
         self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)
@@ -1505,6 +1513,7 @@ class TestFileOverlapLinking(_StoreCase):
                               changed_files=changed)
         self.assertEqual(report.to_dict()["evidence"], "weak")
         self.assertEqual({f.confidence for f in report.findings}, {"low"})
+        self.assertIn("not known to be from this repository", render_markdown(report))
         # A fork has the same repository name, so it is not known to be another one.
         self.session("fork00000001", "src/auth.py", start=HEAD_TIME - 5,
                      repo="https://github.com/someone/repo")
@@ -1526,6 +1535,16 @@ class TestFileOverlapLinking(_StoreCase):
         changed = pr_changed_files(self.range)
         self.assertEqual(self.link(), [LinkedSession("else00000001", "commit_time")])
         self.assertEqual(self.link(changed=changed), [])
+        # A nested clone or submodule inside this checkout is still another repository.
+        nested = str(self.repo / "vendor" / "foreign")
+        self.session("nest00000001", "src/auth.py", start=HEAD_TIME - 5,
+                     repo="https://github.com/other/foreign", working_dir=nested)
+        self.assertEqual(self.link(changed=changed), [])
+        # A working directory inside this checkout, with no remote, is this repository.
+        self.session("here00000001", "src/auth.py", start=HEAD_TIME - 30,
+                     working_dir=str(self.repo / "src"))
+        self.assertEqual(self.link(changed=changed),
+                         [LinkedSession("here00000001", "file_overlap")])
 
     def test_absolute_path_inside_the_checkout_counts(self):
         self.session("abs000000001", str(self.repo / "src" / "auth.py"), start=HEAD_TIME - 10)
@@ -2356,6 +2375,29 @@ class TestActionScript(unittest.TestCase):
         self.assertEqual(review[review.index("--agent-trace-records") + 1], str(records))
         report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
         self.assertEqual(report["external"]["agent_trace_records"], "records.jsonl")
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_prepare_links_the_session_the_check_links(self):
+        base = self.init_repo()
+        (self.work / "src").mkdir()
+        (self.work / "src" / "auth.py").write_text("x\n")
+        self.git("add", "src")
+        self.git("commit", "-q", "-m", "agent change")
+        # No branch match and no head SHA: without the range, the latest session is linked.
+        for session_id, path, start in (("near00000001", "src/other.py", 2000.0),
+                                        ("far000000001", "src/auth.py", 1000.0)):
+            b = _Builder(self.store, session_id, branch="", start=start)
+            b.prompt()
+            b.tool("Edit", file_path=f"{CWD}/{path}")
+            b.save()
+        env = {"REVIEW_COMMITS": f"{base}..HEAD"}
+        prepared = self.run_script("prepare", **env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertEqual(self.outputs()["session-id"], "far000000001")
+        self.assertEqual(self.calls("review")[-1][-2:], ["--commits", f"{base}..HEAD"])
+        self.run_script("check", **env)
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual([item["session_id"] for item in report["sessions"]], ["far000000001"])
 
     def test_no_sessions(self):
         prepared = self.run_script("prepare")

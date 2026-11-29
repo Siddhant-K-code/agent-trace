@@ -12,8 +12,9 @@
 #   PR_EVIDENCE_DIR          output directory (default $RUNNER_TEMP/agent-trace-pr-evidence)
 #   REVIEW_FAIL_ON           --fail-on value, empty uses config
 #   REVIEW_MIN_CONFIDENCE    --min-confidence value, empty uses config
-#   REVIEW_COMMITS           --commits range for the check and cognitive debt;
-#                            refs/notes/ai is fetched for its git-ai notes
+#   REVIEW_COMMITS           --commits range for the check, the session link
+#                            and cognitive debt; refs/notes/ai is fetched for
+#                            its git-ai notes
 #   REVIEW_OTEL_LOGS         --otel-logs Claude Code OTel export (check)
 #   REVIEW_AGENT_TRACE_RECORDS
 #                            --agent-trace-records file for the check and
@@ -259,7 +260,12 @@ prepare() {
     return 0
   fi
 
-  sid="$(agent-strace --trace-dir "$trace_dir" review --format json --fail-on none 2>/dev/null | first_session)"
+  # The same range as the check, so both link the same session.
+  review_args=(--format json --fail-on none)
+  if [ -n "${REVIEW_COMMITS:-}" ]; then
+    review_args+=(--commits "$REVIEW_COMMITS")
+  fi
+  sid="$(agent-strace --trace-dir "$trace_dir" review "${review_args[@]}" 2>/dev/null | first_session)"
   emit session-id "$sid"
   if [ -z "$sid" ]; then
     echo "::notice::No linked session; no evidence packet or cognitive debt report."

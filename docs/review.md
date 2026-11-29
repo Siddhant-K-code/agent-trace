@@ -246,7 +246,8 @@ Whether a session belongs to this repository comes from its recorded
   branch equal to the PR branch.
 - A session recorded on another branch is `file_overlap_other_branch`.
 - A remote with a repository name that none of this checkout's remotes has
-  is another repository: the session is skipped.
+  is another repository, even when the working directory is inside this
+  checkout (a nested clone or a submodule): the session is skipped.
 - Anything else, such as no recorded remote or a fork with the same
   repository name, is `file_overlap_unverified`.
 
@@ -266,9 +267,10 @@ The Scope finding then lists the changed files no linked session wrote, in
 text and markdown as "Changed in the PR, not written by a linked session" (5
 paths, then a count) and in JSON as `facts.pr_files_not_written`, with
 `facts.pr_files` the number of changed files. JSON lists at most 50 paths;
-`facts.pr_files_not_written_count` is the full count. It does not change
-Scope's status. A PR that changes more than 10,000 files is treated as one
-whose files are unknown.
+`facts.pr_files_not_written_count` is the full count. With no linked
+session, every changed file is listed. It does not change Scope's status. A
+PR that changes more than 10,000 files is treated as one whose files are
+unknown.
 
 ### Evidence
 
@@ -377,8 +379,9 @@ line, and put template instructions in an HTML comment so they never match.
 
 ### Observed
 
-- A session linked `explicit` or `branch`. Sessions linked by `commit_time` or
-  as the `latest` are listed and not counted.
+- A session linked `explicit`, `branch` or `file_overlap`. Sessions found by
+  a weak link (`commit_time`, `latest`, `file_overlap_other_branch` or
+  `file_overlap_unverified`) are listed and not counted.
 - With `--from-note`, a session in the [review note](#review-notes) on the
   head commit. Sessions in a note found by a weak link are listed and not
   counted.
