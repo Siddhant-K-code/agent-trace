@@ -1744,6 +1744,10 @@ class TestRefusedSessions(unittest.TestCase):
         class Node:
             child: Any
 
+        @dataclass
+        class DictNode(dict):
+            child: Any
+
         def nested_dicts(levels):
             # Built in Python: json.loads cannot read 3,000 levels on 3.10 and 3.11.
             data = "x"
@@ -1751,12 +1755,17 @@ class TestRefusedSessions(unittest.TestCase):
                 data = {"a": data}
             return data
 
-        def nested_dataclasses(levels):
-            # asdict writes each Node as an object one level under its parent.
-            node = "x"
-            for _ in range(levels - 2):
-                node = Node(node)
-            return {"a": node}
+        def nested(node_class):
+            def build(levels):
+                # asdict writes each node as an object of its fields, one level
+                # under its parent, even a node that is also a dict.
+                node = "x"
+                for _ in range(levels - 2):
+                    node = node_class(node)
+                return {"a": node}
+
+            build.__name__ = f"nested_{node_class.__name__}"
+            return build
 
         def event(data):
             return TraceEvent(EventType.TOOL_CALL, timestamp=1.0, data=data, tenant_id="")
@@ -1766,7 +1775,7 @@ class TestRefusedSessions(unittest.TestCase):
             "append_events": lambda session_id, e: self.store.append_events(session_id, [e]),
             "to_json": lambda session_id, e: e.to_json(),
         }
-        for build in (nested_dicts, nested_dataclasses):
+        for build in (nested_dicts, nested(Node), nested(DictNode)):
             for levels in (MAX_EVENT_DEPTH + 1, TOO_DEEP_TO_COPY):
                 for name, write in writers.items():
                     with self.subTest(build.__name__, levels=levels, writer=name):

@@ -29,7 +29,7 @@ import os
 import re
 import time
 import uuid
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -52,20 +52,26 @@ MAX_META_DEPTH = 128
 MAX_EVENT_DEPTH = MAX_META_DEPTH
 
 
+_LEAF_TYPES = frozenset({str, int, float, bool, type(None)})
+
+
 def _nested_values(node: Any) -> Any:
     """Return the values one level under ``node``, or None if it is a leaf.
 
-    asdict() writes a dataclass instance as an object, so its fields nest
-    like a dict's values.
+    asdict() writes a dataclass instance as an object of its fields, even
+    one that subclasses dict, list or tuple. So, as in asdict(), the
+    dataclass check comes before the container checks.
     """
+    kind = type(node)
+    if kind in _LEAF_TYPES:
+        return None
+    # The test asdict() uses: a dataclass instance, not a dataclass class.
+    if hasattr(kind, "__dataclass_fields__"):
+        return [getattr(node, f.name) for f in fields(node)]
     if isinstance(node, dict):
         return node.values()
     if isinstance(node, (list, tuple)):
         return node
-    if node is None or isinstance(node, (str, int, float)):
-        return None
-    if is_dataclass(node) and not isinstance(node, type):
-        return [getattr(node, f.name) for f in fields(node)]
     return None
 
 
