@@ -194,6 +194,14 @@ class _EntireRepo(unittest.TestCase):
         )
         return code, json.loads(out), err
 
+    def unreadable_checkpoint(self, checkpoint_id: str) -> None:
+        """Write a checkpoint ref whose metadata.json is not a JSON object."""
+        blob = self.git("hash-object", "-w", "--stdin", input="[not an object]")
+        index = {"GIT_INDEX_FILE": str(self.tmp / "bad-index")}
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},metadata.json", env=index)
+        sha = self.git("commit-tree", self.git("write-tree", env=index), "-m", "bad")
+        self.git("update-ref", f"refs/entire/checkpoints/{checkpoint_id[-2:]}/{checkpoint_id}", sha)
+
 
 def _findings(report: dict) -> dict[str, tuple[str, str]]:
     return {item["name"]: (item["status"], item["confidence"]) for item in report["findings"]}
@@ -586,11 +594,7 @@ class TestReviewWithEntire(_EntireRepo):
     def test_unreadable_checkpoint_is_skipped_with_a_note(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
         bad = "0123456789ab"
-        blob = self.git("hash-object", "-w", "--stdin", input="[not an object]")
-        index = {"GIT_INDEX_FILE": str(self.tmp / "bad-index")}
-        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},metadata.json", env=index)
-        sha = self.git("commit-tree", self.git("write-tree", env=index), "-m", "bad")
-        self.git("update-ref", f"refs/entire/checkpoints/{bad[-2:]}/{bad}", sha)
+        self.unreadable_checkpoint(bad)
         self.linked_commit(bad, CLAUDE_ID)
         code, report, err = self.review("--entire")
         self.assertEqual(code, 0)
@@ -760,6 +764,18 @@ class TestImportEntire(_EntireRepo):
                 self.assertEqual((got, out), (code, ""))
                 self.assertIn(message, err)
         self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+
+    def test_unreadable_checkpoint_is_skipped_with_a_note(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        bad = "0123456789ab"
+        self.unreadable_checkpoint(bad)
+        got, _, err = self.run_cmd(cmd_import, "import", "--entire", bad, CLAUDE_ID)
+        self.assertEqual(got, 0)
+        self.assertIn(f"could not be read: {bad} (", err)
+        self.assertTrue((Path(self.trace_dir) / LOCAL).is_dir())
+        got, _, err = self.run_cmd(cmd_import, "import", "--entire", bad)
+        self.assertEqual(got, 1)
+        self.assertIn("no Entire session was read", err)
 
 
 if __name__ == "__main__":
