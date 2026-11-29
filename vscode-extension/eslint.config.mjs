@@ -17,6 +17,14 @@ export default [
     rules: {
       ...tseslint.configs.recommended.rules,
       "@typescript-eslint/no-explicit-any": "error",
+      "no-restricted-properties": [
+        "error",
+        {
+          object: "Math",
+          property: "random",
+          message: "Math.random is not a secure random source; use makeNonce or crypto.randomBytes.",
+        },
+      ],
       "@typescript-eslint/no-unused-vars": [
         "error",
         {

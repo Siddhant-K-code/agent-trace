@@ -12,6 +12,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
+import { makeNonce } from "./nonce";
 
 export interface PostMortemData {
   session_id: string;
@@ -134,15 +135,6 @@ function _escHtml(s: string): string {
           .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
-function _nonce(): string {
-  let text = "";
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  for (let i = 0; i < 32; i++) {
-    text += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return text;
-}
-
 export class PostMortemManager extends vscode.Disposable {
   private readonly traceDir: string;
   private dirWatcher: fs.FSWatcher | null = null;
@@ -234,7 +226,7 @@ export class PostMortemManager extends vscode.Disposable {
       { enableScripts: true, retainContextWhenHidden: false }
     );
 
-    const nonce = _nonce();
+    const nonce = makeNonce();
     panel.webview.html = renderPostMortemHtml(data, nonce);
 
     panel.webview.onDidReceiveMessage((msg) => {
