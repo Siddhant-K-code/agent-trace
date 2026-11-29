@@ -75,7 +75,8 @@ MAX_PR_BODY = 262_144
 MAX_PATTERNS = 50
 MAX_PATTERN_LENGTH = 200
 
-_STRONG_LINKS = frozenset({"explicit", "branch", "note"})
+# review's strong session links, plus "note" (a review note on the head commit).
+_STRONG_LINKS = frozenset({"explicit", "branch", "file_overlap", "note"})
 # review --from-note links. Only "note" (on the head commit) counts.
 _NOTE_LINKS = frozenset({"note", "note_rewritten", "note_commit", "note_patch_id"})
 _TASK_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+\[([ xX])\]")
@@ -690,7 +691,7 @@ class DisclosureResult:
             observed.append(
                 f"{_plural(count, 'session')} in a review note found by a weak link, not counted"
                 if self.from_note else
-                f"{_plural(count, 'session')} linked by commit time or as the latest, "
+                f"{_plural(count, 'session')} found by a weak link, such as commit time, "
                 "not counted"
             )
         rows = [("Declared", "; ".join(declared)), ("Observed", "; ".join(observed))]
@@ -748,8 +749,8 @@ def assess_disclosure(
     """Compare what the PR declares with what was observed.
 
     ``linked`` holds objects with ``session_id`` and ``link``. Only sessions
-    linked explicitly, by branch, or by a review note on the head commit count
-    as evidence.
+    linked explicitly, by branch, by the files the PR changes (``file_overlap``)
+    or by a review note on the head commit count as evidence.
     """
     pr_read = "pr_body" in config.sources and config.pr_body is not None
     matched = tuple(match_patterns(config.pr_body, config.patterns)) if pr_read else ()

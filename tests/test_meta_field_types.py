@@ -469,8 +469,9 @@ class TestAttributionBranchLink(FieldTest):
         values = {"empty": {}, "object": {"git_branch": BRANCH}, **NOT_OBJECT}
         outputs = self.outputs_by_label(self.write_repo, self.RUNS, values)
         # Neither session has validation evidence. The branch link is strong,
-        # so each review exits 1. The commit-time link is weak and caps every
-        # finding at low, below the default threshold, so each review exits 0.
+        # so each review exits 1. With no branch the session is linked by
+        # commit time, a weak link that caps every confidence at low, so
+        # missing validation does not fail.
         self.assertEqual([output[0] for output in outputs["object"]], [0, 1, 1, 1])
         self.assert_same_as(outputs, "empty", NOT_OBJECT, [0, 0, 0, 0])
         for label, linked in (("object", [FIRST, "branch"]), ("empty", [SECOND, "commit_time"])):

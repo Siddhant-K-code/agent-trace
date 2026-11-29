@@ -187,8 +187,9 @@ Stewardship counts turns and decisions. It does not rank or score people.
 |---|---|
 | `explicit` | Session IDs were named on the command line |
 | `branch` | The session's recorded git branch matches the PR branch |
-| `file_overlap` | No branch match. The session wrote files the PR changes. |
+| `file_overlap` | No branch match. The session wrote files the PR changes, and it was recorded in this repository. |
 | `file_overlap_other_branch` | As `file_overlap`, but the session was recorded on another branch |
+| `file_overlap_unverified` | The session wrote files the PR changes, but its repository and branch are not known |
 | `commit_time` | No branch match. The session closest to the head commit time was used. |
 | `latest` | No branch or commit to match. The latest session was used. |
 | `note` | No session. The [review note](#review-notes) on the head commit was used. |
@@ -206,8 +207,8 @@ That commit must be in the clone. Check out the head SHA as in the example
 below. If the head SHA is unavailable, the `commit_time` link is skipped and
 `latest` is used.
 
-`commit_time`, `latest` and `file_overlap_other_branch` are weak session
-links. Every finding's confidence is capped at `low`, and a `present` evidence
+`commit_time`, `latest`, `file_overlap_other_branch` and
+`file_overlap_unverified` are weak session links. Every finding's confidence is capped at `low`, and a `present` evidence
 result becomes `partial`, so a weak session link cannot fail the default
 threshold. `note_rewritten`, `note_commit` and `note_patch_id` are weak note
 links: evidence confidence drops to `low` and a `present` evidence result
@@ -232,19 +233,48 @@ check knows the files the PR changes, it reads them before it trusts a
 - Otherwise, or when git cannot read them, the files are unknown and links
   work as above.
 
-Paths each session wrote (edit tools and shell redirection, relative to the
-session's working directory) are compared with the repository paths. Of the
-sessions that wrote at least one changed file, the one that wrote the most is
-linked by `file_overlap`. Ties go to a session not recorded on another
-branch, then to the one closest to the head commit. A `commit_time` or `latest` link with no such session is dropped: the
-report has no session. Named sessions and branch matches are kept as they
-are.
+The newest 200 sessions in the trace directory are read. Paths each one
+wrote (edit tools, Codex `apply_patch` changes and shell redirection,
+relative to the session's working directory) are compared with the
+repository paths. `.` and `..` are resolved first, and a path that leaves
+the working directory, such as `../README.md`, is made absolute against it.
+An absolute path counts only when it is inside this checkout, so a file with
+the same name in another repository never matches.
+
+Whether a session belongs to this repository comes from its recorded
+`git_repo` remote and `working_dir`:
+
+- A remote that matches one of this checkout's remotes (compared as
+  `host/owner/repo`, so SSH and HTTPS URLs match), or a working directory
+  inside this checkout, makes the overlap `file_overlap`. So does a recorded
+  branch equal to the PR branch.
+- A session recorded on another branch is `file_overlap_other_branch`.
+- A remote with a repository name that none of this checkout's remotes has
+  is another repository, even when the working directory is inside this
+  checkout (a nested clone or a submodule): the session is skipped.
+- Anything else, such as no recorded remote or a fork with the same
+  repository name, is `file_overlap_unverified`.
+
+Of the sessions that wrote at least one changed file, a `file_overlap` link
+wins, then `file_overlap_unverified`, then `file_overlap_other_branch`. Within
+each, the session that wrote the most changed files wins, then the one closest
+to the head commit.
+
+When no session wrote a changed file, a `commit_time` or `latest` session
+stays linked, still weak, only if it is among the sessions read, its capture
+shows no file writes (for example, every edit went through a shell command
+the capture cannot read), and it was not recorded in another repository.
+Otherwise the link is dropped and the report has no session. Named sessions
+and branch matches are kept as they are.
 
 The Scope finding then lists the changed files no linked session wrote, in
 text and markdown as "Changed in the PR, not written by a linked session" (5
 paths, then a count) and in JSON as `facts.pr_files_not_written`, with
-`facts.pr_files` the number of changed files. It does not change Scope's
-status.
+`facts.pr_files` the number of changed files. JSON lists at most 50 paths;
+`facts.pr_files_not_written_count` is the full count. With no linked
+session, every changed file is listed. It does not change Scope's status. A
+PR that changes more than 10,000 files is treated as one whose files are
+unknown.
 
 ### Evidence
 
@@ -353,8 +383,9 @@ line, and put template instructions in an HTML comment so they never match.
 
 ### Observed
 
-- A session linked `explicit` or `branch`. Sessions linked by `commit_time` or
-  as the `latest` are listed and not counted.
+- A session linked `explicit`, `branch` or `file_overlap`. Sessions found by
+  a weak link (`commit_time`, `latest`, `file_overlap_other_branch` or
+  `file_overlap_unverified`) are listed and not counted.
 - With `--from-note`, a session in the [review note](#review-notes) on the
   head commit. Sessions in a note found by a weak link are listed and not
   counted.
@@ -585,7 +616,8 @@ GitHub does not show them.
 
 In CI, `review --from-note` and `pr-comment --review --from-note` read the
 note when no session is linked. The Action does this by default. With
-`review: "true"` and no session in `trace-dir`, it:
+`review: "true"` and no session in `trace-dir` linked to the pull request,
+for example when no recorded session wrote one of its files, it:
 
 1. fetches `refs/notes/agent-strace` from the pull request's head repository,
    which is `origin` or the fork;
