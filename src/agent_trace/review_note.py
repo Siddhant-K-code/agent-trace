@@ -830,7 +830,7 @@ class NoteEvidence:
             TRUST_TEXT,
         ]
         if self.weak:
-            lines.append("Weak link: every finding's confidence is low.")
+            lines.append("Weak link: evidence confidence is low.")
         return lines
 
     def text_lines(self) -> list[str]:
@@ -961,9 +961,8 @@ def report_from_note(
         facts: dict[str, Any] = {"reported_by": "author", "note_commit": evidence.commit}
         if item["paths"]:
             facts["ungrounded"] = list(item["paths"])
-        if evidence.weak:
-            confidence = "low"
         if item["name"] == "evidence" and evidence.weak:
+            confidence = "low"
             if status == "present":
                 status = "partial"
             detail = f"{detail} Weak link: {LINK_LABELS[evidence.link]}."

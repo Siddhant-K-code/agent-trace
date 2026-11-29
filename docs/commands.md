@@ -3400,8 +3400,8 @@ branch in `GITHUB_BASE_REF`. A session found only by commit time must have
 written one of them: the session that wrote the most is linked by
 `file_overlap`, and with none the report has no session. Scope lists the
 changed files no linked session wrote as `facts.pr_files_not_written`. JSON
-has a top-level `evidence`: `linked`, `weak` (every confidence capped at
-`low`), or `none`. See [the PR's changed files](review.md#the-prs-changed-files).
+has a top-level `evidence`: `linked`, `weak` (a weak session link caps every
+confidence at `low`), or `none`. See [the PR's changed files](review.md#the-prs-changed-files).
 
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,
