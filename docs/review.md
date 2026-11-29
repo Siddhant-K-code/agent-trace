@@ -534,6 +534,8 @@ repository has none of those refs but has the `entire/checkpoints/v1` branch,
 it fetches that branch into
 `refs/remotes/agent-strace-pr/entire/checkpoints/v1`. It never makes the
 clone shallow. Checkpoints already in the clone are read even with `false`.
+When `review-commits` has more than 500 commits, the most `review --entire`
+reads, the Action adds a notice and neither fetches nor reads checkpoints.
 The `review-note` fetch of `refs/notes/agent-strace` is separate and
 unchanged.
 

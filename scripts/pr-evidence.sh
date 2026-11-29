@@ -46,6 +46,8 @@ entire_prefix="refs/entire/checkpoints/"
 entire_v1="refs/heads/entire/checkpoints/v1"
 entire_v1_fetched="refs/remotes/agent-strace-pr/entire/checkpoints/v1"
 entire_max=50
+# review --entire refuses a range longer than this.
+entire_max_commits=500
 entire_list=""
 fetch_from=""
 
@@ -274,6 +276,14 @@ entire_ids() {
     "$REVIEW_COMMITS" -- 2>/dev/null)
 }
 
+# Succeed when review-commits has at most entire_max_commits commits.
+entire_range_fits() {
+  local count
+  count="$(git rev-list --count --max-count=$((entire_max_commits + 1)) "$REVIEW_COMMITS" -- 2>/dev/null)" \
+    || return 1
+  [ "$count" -le "$entire_max_commits" ]
+}
+
 # Print the legacy Entire branches in this clone: the local one, then
 # remote-tracking ones.
 entire_v1_heads() {
@@ -498,6 +508,10 @@ check() {
       fetch_notes "$git_ai_ref" "git-ai notes"
     fi
     entire_list="$(entire_ids)"
+    if [ -n "$entire_list" ] && ! entire_range_fits; then
+      echo "::notice::review-commits has more than $entire_max_commits commits, so Entire checkpoints are not fetched or read."
+      entire_list=""
+    fi
     if fetch_agent_refs && [ -n "$entire_list" ]; then
       fetch_entire
     fi

@@ -957,6 +957,24 @@ class TestActionFetchesAgentRefs(_EntireRepo):
         self.assertIn("::notice::review-fetch-agent-refs is true but review-commits is empty",
                       run.stdout)
 
+    def test_range_over_the_commit_cap_skips_checkpoints(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        branch = self.git("symbolic-ref", "HEAD")
+        stream = "".join(
+            f"commit {branch}\ncommitter A <a@example.com> {n} +0000\ndata 2\nc\n"
+            + (f"from {self.base}\n" if n == 0 else "") + "\n"
+            for n in range(500)
+        )
+        self.git("fast-import", "--quiet", input=stream)
+        self.git("reset", "-q", "--hard", branch)
+        self.linked_commit(CLAUDE_ID)
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*")
+        checked = self.run_script("check")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertIn("review-commits has more than 500 commits", checked.stdout)
+        self.assertNotIn("--entire", self.calls("review")[-1])
+        self.assertEqual(self.ci_git("for-each-ref", "refs/entire/").stdout, "")
+
     def test_checkpoint_with_no_readable_session_keeps_the_review_note(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), kind="subagent")])
         self.linked_commit(CLAUDE_ID)
