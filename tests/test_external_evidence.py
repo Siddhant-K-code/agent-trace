@@ -16,13 +16,18 @@ from unittest.mock import patch
 from agent_trace.cli import build_parser
 from agent_trace.external_evidence import (
     ExternalEvidenceError,
+    agent_coauthors,
+    agent_identity,
     assess_commits,
     assess_otel_logs,
+    assisted_by_tools,
+    claude_session_urls,
     collect_external_evidence,
     copilot_agent_coauthored,
     copilot_log_urls,
     entire_checkpoints,
     final_trailer_block,
+    generated_by_tools,
     is_copilot_agent,
 )
 from agent_trace.health import cmd_health
@@ -52,6 +57,8 @@ AGENT_COAUTHOR = (
 )
 APP_COAUTHOR = "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>"
 SESSION_URL = "https://github.com/octo-org/sheet/sessions/7f6a2b1c-1d2e-4f3a-9b8c-0d1e2f3a4b5c"
+CLAUDE_URL = "https://claude.ai/code/session_011CUxAbCdEfGhJkLmNoPqRs"
+CLAUDE_COAUTHOR = "Co-Authored-By: Claude Opus 4.5 <noreply@anthropic.com>"
 HAS_GIT = shutil.which("git") is not None
 
 
@@ -118,6 +125,58 @@ class TestTrailerParsing(unittest.TestCase):
         self.assertTrue(copilot_agent_coauthored(_fixture("copilot_coauthor_squash_message.txt")))
         self.assertFalse(copilot_agent_coauthored(f"Local change\n\n{APP_COAUTHOR}\n"))
         self.assertFalse(copilot_agent_coauthored("x\n\nThanks copilot-swe-agent[bot] for this.\n"))
+
+    def test_claude_session_urls_in_squash_body(self):
+        self.assertEqual(claude_session_urls(_fixture("claude_squash_message.txt")), [CLAUDE_URL])
+        self.assertEqual(claude_session_urls("x\n\nclaude-session:  see  notes \n"), ["see notes"])
+
+    def test_assisted_by_values_as_written(self):
+        message = (
+            "x\n\n"
+            "Assisted-by: Claude:claude-3-opus coccinelle sparse\n"  # kernel 7.2
+            "Assisted-by: LLM coccinelle sparse\n"  # kernel 7.3
+            "* Assisted-by:   generic LLM   chatbot\n"  # Fedora, in a squash body
+            "Assisted-by: LLM coccinelle sparse\n"
+            "Assisted-by:\n"
+        )
+        self.assertEqual(
+            assisted_by_tools(message),
+            ["Claude:claude-3-opus coccinelle sparse", "LLM coccinelle sparse",
+             "generic LLM chatbot"],
+        )
+        self.assertEqual(generated_by_tools(message), [])
+        self.assertEqual(
+            generated_by_tools("x\n\ngenerated-by:  ChatGPT  4o\n  - Generated-by: Copilot\n"),
+            ["ChatGPT 4o", "Copilot"],
+        )
+
+    def test_agent_identity_matches_fixed_addresses_only(self):
+        for name, email, label in (
+            ("Claude Opus 4.5", "noreply@anthropic.com", "claude_code"),
+            ("Claude", "NoReply@Anthropic.com", "claude_code"),
+            ("Codex", "noreply@openai.com", "codex"),
+            ("Cursor Agent", "cursoragent@cursor.com", "cursor"),
+            ("Copilot App", "223556219+Copilot@users.noreply.github.com", "copilot"),
+            ("Copilot", "198982749+Copilot@users.noreply.github.com", "copilot_cloud_agent"),
+        ):
+            with self.subTest(email=email):
+                self.assertEqual(agent_identity(name, email), label)
+        for name, email in (
+            ("Claude", "claude@example.com"),
+            ("Codex", "noreply@openai.com.evil"),
+            ("octocat", "octocat@users.noreply.github.com"),
+        ):
+            with self.subTest(email=email):
+                self.assertIsNone(agent_identity(name, email))
+
+    def test_agent_coauthors_labels(self):
+        message = (
+            f"x\n\n{CLAUDE_COAUTHOR}\n  Co-authored-by: Claude <noreply@anthropic.com>\n"
+            f"Co-authored-by: Codex <noreply@openai.com>\n{AGENT_COAUTHOR}\n"
+            "Co-authored-by: octocat <octocat@users.noreply.github.com>\n"
+        )
+        self.assertEqual(agent_coauthors(message), ["claude_code", "codex", "copilot_cloud_agent"])
+        self.assertEqual(agent_coauthors("x\n\nThanks Claude <noreply@anthropic.com>\n"), [])
 
 
 @unittest.skipUnless(HAS_GIT, "git is required")
@@ -356,6 +415,125 @@ class TestCommitSignals(_RepoCase):
         self.assertEqual((signal.source, signal.status), ("commit_trailers", "inconclusive"))
 
 
+class TestDeclaredAgentSignals(_RepoCase):
+    def test_claude_session_link_is_present_at_low_confidence(self):
+        sha = self.commit(_fixture("claude_squash_message.txt"))
+        signals = self.signals()
+        [signal] = _by_source(signals, "claude_session")
+        self.assertEqual((signal.status, signal.confidence), ("present", "low"))
+        self.assertEqual(signal.subject, CLAUDE_URL)
+        self.assertEqual(signal.facts, {"commits": [sha]})
+        self.assertIn("not read", signal.detail)
+        self.assertIn("does not show complete evidence", signal.detail)
+        self.assertTrue(signal.shows_agent)
+        # The new sources add to the range; the existing ones are unchanged.
+        self.assertEqual(
+            [(s.source, s.status) for s in signals],
+            [("entire_checkpoint", "missing"), ("copilot_agent_logs", "missing"),
+             ("claude_session", "present"), ("agent_coauthor", "inconclusive")],
+        )
+
+    def test_other_claude_session_values_are_inconclusive(self):
+        self.commit("x\n\nClaude-Session: https://example.com/code/session_1\n")
+        self.commit("y\n\nClaude-Session: javascript:alert(1)\n")
+        self.commit(f"z\n\nClaude-Session: {CLAUDE_URL}?x=`y`\n")
+        signals = _by_source(self.signals(), "claude_session")
+        self.assertEqual(
+            [(s.status, s.confidence) for s in signals], [("inconclusive", "medium")] * 3,
+        )
+        self.assertEqual(
+            [s.subject for s in signals], ["https://example.com/code/session_1", "", ""],
+        )
+        self.assertTrue(all(s.shows_agent for s in signals))
+
+    def test_assisted_by_names_the_tool(self):
+        first = self.commit("a\n\nAssisted-by: Claude:claude-3-opus coccinelle sparse\n")
+        second = self.commit(
+            "b\n\nAssisted-by: Claude:claude-3-opus coccinelle sparse\n"
+            "Assisted-by: generic LLM chatbot\n"
+        )
+        signals = _by_source(self.signals(), "assisted_by")
+        self.assertEqual(
+            [(s.status, s.confidence, s.subject) for s in signals],
+            [("inconclusive", "medium", "Claude:claude-3-opus coccinelle sparse"),
+             ("inconclusive", "medium", "generic LLM chatbot")],
+        )
+        self.assertEqual(signals[0].facts, {
+            "value": "Claude:claude-3-opus coccinelle sparse", "agent": "Claude",
+            "model": "claude-3-opus", "tools": ["coccinelle", "sparse"],
+            "commits": [first, second],
+        })
+        self.assertEqual(signals[1].facts, {"value": "generic LLM chatbot", "commits": [second]})
+        self.assertEqual(
+            signals[1].detail,
+            "Assisted-by in 1 commit declares AI assistance. A declaration links no "
+            "session log, so it does not show what evidence exists.",
+        )
+        self.assertTrue(all(s.shows_agent for s in signals))
+
+    def test_generated_by_is_a_separate_declaration(self):
+        sha = self.commit(
+            "a\n\nGenerated-by: Claude Code (Claude Opus 5.5)\nGenerated-by: Claude:opus\n"
+            "Assisted-by: Claude Code (Claude Opus 5.5)\nGenerated-by: `x`\n"
+        )
+        signals = self.signals()
+        self.assertEqual(
+            [(s.source, s.subject) for s in signals][2:],
+            [("assisted_by", "Claude Code (Claude Opus 5.5)"),
+             ("generated_by", "Claude Code (Claude Opus 5.5)"),
+             ("generated_by", "Claude:opus"), ("generated_by", "")],
+        )
+        generated = _by_source(signals, "generated_by")
+        self.assertEqual(
+            [s.facts for s in generated],
+            [{"value": "Claude Code (Claude Opus 5.5)", "commits": [sha]},
+             {"value": "Claude:opus", "commits": [sha]},
+             {"value": None, "commits": [sha]}],
+        )
+        self.assertTrue(generated[0].detail.startswith("Generated-by in 1 commit declares"))
+        self.assertTrue(all(s.status == "inconclusive" and s.shows_agent for s in generated))
+
+    def test_unprintable_assisted_by_value_is_not_printed(self):
+        sha = self.commit(f"a\n\nAssisted-by: `{SECRET}` <b>\nAssisted-by: {'x' * 200}\n")
+        [signal] = _by_source(self.signals(), "assisted_by")
+        self.assertEqual((signal.status, signal.subject), ("inconclusive", ""))
+        self.assertEqual(signal.facts, {"value": None, "commits": [sha]})
+        self.assertIn("does not print", signal.detail)
+        self.assertNotIn(SECRET, json.dumps(signal.to_dict()))
+
+    def test_agent_coauthor_names_the_agent_and_model(self):
+        first = self.commit(_fixture("claude_squash_message.txt"))
+        second = self.commit(
+            f"b\n\n{CLAUDE_COAUTHOR}\nCo-authored-by: Codex <noreply@openai.com>\n"
+            f"{AGENT_COAUTHOR}\nCo-authored-by: `bad` <noreply@openai.com>\n"
+        )
+        signals = _by_source(self.signals(), "agent_coauthor")
+        self.assertEqual(
+            [(s.status, s.confidence, s.subject) for s in signals],
+            [("inconclusive", "medium", "claude_code"), ("inconclusive", "medium", "codex")],
+        )
+        self.assertEqual(signals[0].facts, {
+            "agent": "claude_code", "names": ["Claude Opus 4.5", "Claude"],
+            "commits": [first, second],
+        })
+        self.assertEqual(signals[1].facts, {"agent": "codex", "names": ["Codex"], "commits": [second]})
+        self.assertEqual(
+            signals[1].detail,
+            "Co-authored-by names OpenAI Codex in 1 commit. A co-author line links no "
+            "session log, so it does not show what evidence exists.",
+        )
+        self.assertTrue(all(s.shows_agent for s in signals))
+
+    def test_copilot_cloud_agent_is_reported_once(self):
+        self.commit(f"a\n\n{AGENT_COAUTHOR}\n{APP_COAUTHOR}\n")
+        signals = self.signals()
+        self.assertEqual(
+            [(s.source, s.status, s.subject) for s in signals],
+            [("entire_checkpoint", "missing", ""), ("copilot_agent_logs", "inconclusive", ""),
+             ("agent_coauthor", "inconclusive", "copilot")],
+        )
+
+
 class TestClaudeOtel(unittest.TestCase):
     def test_safety_events_present(self):
         signal = assess_otel_logs(str(FIXTURES / "claude_otel_safety.json"))
@@ -577,9 +755,14 @@ class TestHealthAndReview(_RepoCase):
     def test_agent_commits_without_link_never_change_findings_or_exit(self):
         start = self.git("rev-parse", "HEAD")
         self.commit(f"Add helper\n\n{AGENT_COAUTHOR}\n")
+        self.commit(f"{_fixture('claude_squash_message.txt')}\nAssisted-by: LLM sparse\n")
         external = collect_external_evidence(f"{start}..HEAD", cwd=self.repo)
         [signal] = _by_source(external.signals, "copilot_agent_logs")
         self.assertEqual(signal.status, "inconclusive")
+        self.assertEqual(
+            [s.source for s in external.signals][2:],
+            ["claude_session", "assisted_by", "agent_coauthor"],
+        )
         linked = [LinkedSession(self.session_id, "branch")]
         plain = build_report(self.store, linked, Threshold(), branch="main")
         report = build_report(self.store, linked, Threshold(), branch="main", external=external)
@@ -588,6 +771,10 @@ class TestHealthAndReview(_RepoCase):
             [(f.name, f.status, f.confidence, f.detail) for f in report.findings],
         )
         self.assertEqual(plain.exit_code, report.exit_code)
+        markdown = render_markdown(report)
+        self.assertIn(f"- Claude Code session `{CLAUDE_URL}`: present (low).", markdown)
+        self.assertIn("- Assisted-by trailer `LLM sparse`: inconclusive (medium).", markdown)
+        self.assertIn("- Agent co-author `claude_code`: inconclusive (medium).", markdown)
 
     def test_review_cli_json_and_no_session(self):
         code, out, err = self.run_cmd(

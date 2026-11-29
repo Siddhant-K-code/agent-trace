@@ -16,3 +16,6 @@ Synthetic inputs for `tests/test_external_evidence.py`. No real sessions.
   commit shape seen on Siddhant-K-code/agent-trace-demo#3.
 - `entire_body_trailer_message.txt`: an `Entire-Checkpoint` line outside the final
   trailer block.
+- `claude_squash_message.txt`: a squash-merge message from a Claude Code on the web
+  PR, with the same `Claude-Session` link in two body paragraphs and Claude Code
+  `Co-Authored-By` lines that name a model and the bare `Claude`.

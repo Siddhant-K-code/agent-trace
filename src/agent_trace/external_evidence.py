@@ -7,6 +7,11 @@ a source, a status, and a confidence:
   checkpoint store, including a trailer whose checkpoint is not pushed.
 - Copilot cloud agent: the ``Agent-Logs-Url`` commit trailer, and commits the
   agent authored or co-authored when no trailer is present.
+- Claude Code sessions: the ``Claude-Session`` commit trailer.
+- Declared assistance: ``Assisted-by`` and ``Generated-by`` trailers and
+  ``Co-authored-by`` lines that name a known agent. They show an agent took
+  part, never what evidence exists, and their absence never shows that no
+  agent did.
 - Claude Code OpenTelemetry: an exported logs file, including ``safety_event``.
 
 Statuses are ``present``, ``missing``, ``unpushed``, and ``inconclusive``.
@@ -40,11 +45,41 @@ SOURCE_ENTIRE = "entire_checkpoint"
 SOURCE_COPILOT = "copilot_agent_logs"
 SOURCE_CLAUDE_OTEL = "claude_code_otel"
 SOURCE_COMMITS = "commit_trailers"
+SOURCE_CLAUDE_SESSION = "claude_session"
+SOURCE_ASSISTED_BY = "assisted_by"
+SOURCE_GENERATED_BY = "generated_by"
+SOURCE_AGENT_COAUTHOR = "agent_coauthor"
 SOURCE_LABELS = {
     SOURCE_ENTIRE: "Entire checkpoint",
     SOURCE_COPILOT: "Copilot agent logs",
     SOURCE_CLAUDE_OTEL: "Claude Code OTel",
     SOURCE_COMMITS: "Commit trailers",
+    SOURCE_CLAUDE_SESSION: "Claude Code session",
+    SOURCE_ASSISTED_BY: "Assisted-by trailer",
+    SOURCE_GENERATED_BY: "Generated-by trailer",
+    SOURCE_AGENT_COAUTHOR: "Agent co-author",
+}
+
+AGENT_CLAUDE_CODE = "claude_code"
+AGENT_CODEX = "codex"
+AGENT_CURSOR = "cursor"
+AGENT_COPILOT = "copilot"
+AGENT_COPILOT_CLOUD = "copilot_cloud_agent"
+AGENT_NAMES = {
+    AGENT_CLAUDE_CODE: "Claude Code",
+    AGENT_CODEX: "OpenAI Codex",
+    AGENT_CURSOR: "Cursor",
+    AGENT_COPILOT: "GitHub Copilot",
+    AGENT_COPILOT_CLOUD: "Copilot cloud agent",
+}
+# The fixed address each agent writes in its default co-author line. Claude
+# Code puts the model in the name, such as "Claude Opus 4.5"; the address is
+# what identifies the agent. 223556219 is the GitHub Copilot CLI and app.
+AGENT_EMAILS = {
+    "noreply@anthropic.com": AGENT_CLAUDE_CODE,
+    "noreply@openai.com": AGENT_CODEX,
+    "cursoragent@cursor.com": AGENT_CURSOR,
+    "223556219+copilot@users.noreply.github.com": AGENT_COPILOT,
 }
 
 NOT_GRADED = "Reported, not graded: never changes a status or the exit code."
@@ -56,6 +91,9 @@ ENTIRE_TRAILER = "Entire-Checkpoint"
 COPILOT_TRAILER = "Agent-Logs-Url"
 COPILOT_AGENT_NAME = "copilot-swe-agent[bot]"
 COPILOT_AGENT_ID = "198982749"
+CLAUDE_SESSION_TRAILER = "Claude-Session"
+ASSISTED_BY_TRAILER = "Assisted-by"
+GENERATED_BY_TRAILER = "Generated-by"
 ENTIRE_REF_PREFIX = "refs/entire/checkpoints/"
 ENTIRE_V1_BRANCH = "entire/checkpoints/v1"
 ENTIRE_PUSH_QUEUE = "entire-checkpoint-push-queue.jsonl"
@@ -87,6 +125,21 @@ _COPILOT_AGENT_EMAIL_RE = re.compile(
     r"^" + COPILOT_AGENT_ID + r"\+[A-Za-z0-9-]+(?:\[bot\])?@users\.noreply\.github\.com$",
     re.IGNORECASE,
 )
+_CLAUDE_SESSION_LINE_RE = re.compile(
+    r"^\s*(?:[*-]\s+)?" + CLAUDE_SESSION_TRAILER + r":\s*(\S.*?)\s*$", re.IGNORECASE
+)
+_CLAUDE_SESSION_URL_RE = re.compile(r"^https://claude\.ai/code/session_[A-Za-z0-9_-]{1,128}/?$")
+_ASSISTED_BY_LINE_RE = re.compile(
+    r"^\s*(?:[*-]\s+)?" + ASSISTED_BY_TRAILER + r":\s*(\S.*?)\s*$", re.IGNORECASE
+)
+_GENERATED_BY_LINE_RE = re.compile(
+    r"^\s*(?:[*-]\s+)?" + GENERATED_BY_TRAILER + r":\s*(\S.*?)\s*$", re.IGNORECASE
+)
+# The Linux kernel 7.2 form: AGENT_NAME:MODEL_VERSION, then optional tools.
+_KERNEL_AGENT_MODEL_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9._-]{0,63}):([A-Za-z0-9][A-Za-z0-9._:-]{0,127})$"
+)
+_PRINTABLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:+/()\[\],@-]{0,99}$")
 _SAFE_URL_RE = re.compile(r"^https://[A-Za-z0-9._~:/?#@!$&'*+,;=%-]{1,512}$")
 _LABEL_RE = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
 _VERSION_RE = re.compile(r"^(\d{1,4})\.(\d{1,4})\.(\d{1,6})(?:[-+][0-9A-Za-z.-]{0,32})?$")
@@ -331,6 +384,95 @@ def copilot_agent_coauthored(message: str) -> bool:
     return False
 
 
+def _trailer_values(message: str, pattern: re.Pattern[str]) -> list[str]:
+    """Return each distinct value of one trailer on any line, whitespace collapsed."""
+    values: list[str] = []
+    for line in message.replace("\r\n", "\n").split("\n"):
+        match = pattern.match(line)
+        if match:
+            value = " ".join(match.group(1).split())
+            if value not in values:
+                values.append(value)
+    return values
+
+
+def claude_session_urls(message: str) -> list[str]:
+    """Return every ``Claude-Session`` value, including squash-merge bodies."""
+    return _trailer_values(message, _CLAUDE_SESSION_LINE_RE)
+
+
+def assisted_by_tools(message: str) -> list[str]:
+    """Return the tool each ``Assisted-by`` trailer names, as written.
+
+    Reads every line, as for ``Agent-Logs-Url``. Values are whitespace
+    collapsed and not otherwise cleaned: pass one through ``printable_value``
+    before printing it.
+    """
+    return _trailer_values(message, _ASSISTED_BY_LINE_RE)
+
+
+def generated_by_tools(message: str) -> list[str]:
+    """Return the tool each ``Generated-by`` trailer names, as written.
+
+    The ASF's form of ``Assisted-by``, such as ``Generated-by: ChatGPT 4o``.
+    Read and returned the same way as ``assisted_by_tools``.
+    """
+    return _trailer_values(message, _GENERATED_BY_LINE_RE)
+
+
+def agent_identity(name: str, email: str) -> str | None:
+    """Return the agent label for a known agent identity, or None.
+
+    The Copilot cloud agent matches by bot name or noreply ID. Other agents
+    match only by the fixed address in ``AGENT_EMAILS``, never by name.
+    """
+    if is_copilot_agent(name, email):
+        return AGENT_COPILOT_CLOUD
+    return AGENT_EMAILS.get(email.strip().lower())
+
+
+def _agent_coauthor_lines(message: str) -> list[tuple[str, str]]:
+    """Return distinct ``(agent label, co-author name)`` pairs, on any line."""
+    pairs: list[tuple[str, str]] = []
+    for line in message.replace("\r\n", "\n").split("\n"):
+        match = _COAUTHOR_LINE_RE.match(line)
+        if not match:
+            continue
+        agent = agent_identity(match.group(1), match.group(2))
+        pair = (agent or "", " ".join(match.group(1).split()))
+        if agent and pair not in pairs:
+            pairs.append(pair)
+    return pairs
+
+
+def agent_coauthors(message: str) -> list[str]:
+    """Return the label of each known agent a ``Co-authored-by`` line names.
+
+    Reads every line, so squash-merge bodies count. Includes the Copilot cloud
+    agent, which ``assess_commits`` reports under its own source.
+    """
+    labels: list[str] = []
+    for agent, _ in _agent_coauthor_lines(message):
+        if agent not in labels:
+            labels.append(agent)
+    return labels
+
+
+def printable_value(value: str) -> str:
+    """Return a trailer value if it is short plain text, else ``""``."""
+    return value if _PRINTABLE_RE.match(value) else ""
+
+
+def _assisted_by_facts(value: str) -> dict[str, Any]:
+    """Split the kernel ``AGENT:MODEL [TOOL...]`` form; keep any value as written."""
+    facts: dict[str, Any] = {"value": value}
+    first, *tools = value.split(" ")
+    match = _KERNEL_AGENT_MODEL_RE.match(first)
+    if match:
+        facts.update(agent=match.group(1), model=match.group(2), tools=tools)
+    return facts
+
+
 # ---------------------------------------------------------------------------
 # Entire local checkpoint store
 # ---------------------------------------------------------------------------
@@ -544,11 +686,15 @@ def _plural(count: int, word: str) -> str:
 
 
 def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSignal]:
-    """Read Entire and Copilot trailers in the range and resolve each one.
+    """Read agent trailers in the range and resolve each one.
 
     A range with Copilot cloud agent commits but no ``Agent-Logs-Url`` trailer
     is ``inconclusive``, not ``missing``: the agent was involved, and the
     session log is not linked from the commits.
+
+    ``Claude-Session``, ``Assisted-by``, ``Generated-by``, and agent co-author
+    lines add signals only when found. They are optional and easy to strip, so
+    a range without them gets no ``missing`` signal for them.
     """
     commits = read_commits(rev_range, cwd)
     if commits is None:
@@ -576,6 +722,11 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
     url_commits: dict[str, list[str]] = {}
     agent_commits: list[str] = []
     agent_authored = agent_coauthored = 0
+    session_commits: dict[str, list[str]] = {}
+    assisted_commits: dict[str, list[str]] = {}
+    generated_commits: dict[str, list[str]] = {}
+    coauthor_commits: dict[str, list[str]] = {}
+    coauthor_names: dict[str, list[str]] = {}
     for sha, name, email, message in reversed(commits):
         authored = is_copilot_agent(name, email)
         coauthored = copilot_agent_coauthored(message)
@@ -590,6 +741,25 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
             unlinked_commits.append(sha)
         for url in copilot_log_urls(message):
             url_commits.setdefault(url, []).append(sha)
+        for url in claude_session_urls(message):
+            session_commits.setdefault(url, []).append(sha)
+        for declared, values in (
+            (assisted_commits, assisted_by_tools(message)),
+            (generated_commits, generated_by_tools(message)),
+        ):
+            for value in values:
+                shas = declared.setdefault(printable_value(value), [])
+                if not shas or shas[-1] != sha:
+                    shas.append(sha)
+        for agent, coauthor in _agent_coauthor_lines(message):
+            if agent == AGENT_COPILOT_CLOUD:
+                continue
+            shas = coauthor_commits.setdefault(agent, [])
+            if not shas or shas[-1] != sha:
+                shas.append(sha)
+            names = coauthor_names.setdefault(agent, [])
+            if printable_value(coauthor) and coauthor not in names:
+                names.append(coauthor)
 
     signals: list[ExternalSignal] = []
     if checkpoint_commits:
@@ -650,6 +820,60 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
             f"No {COPILOT_TRAILER} trailer and no Copilot cloud agent author or "
             f"co-author; {read}.",
             "", {"commits_read": len(commits), "truncated": truncated},
+        ))
+
+    for url, shas in session_commits.items():
+        facts = {"commits": shas}
+        in_commits = f"{CLAUDE_SESSION_TRAILER} in {_plural(len(shas), 'commit')}"
+        if _CLAUDE_SESSION_URL_RE.match(url):
+            signals.append(ExternalSignal(
+                SOURCE_CLAUDE_SESSION, "present", "low",
+                f"{in_commits}. The session is on claude.ai and was not read; it may be "
+                "private, and the trailer alone does not show complete evidence.",
+                url, facts,
+            ))
+        else:
+            signals.append(ExternalSignal(
+                SOURCE_CLAUDE_SESSION, "inconclusive", "medium",
+                f"{in_commits} is not a claude.ai session link.",
+                url if _SAFE_URL_RE.match(url) else "", facts,
+            ))
+    for source, trailer, declared in (
+        (SOURCE_ASSISTED_BY, ASSISTED_BY_TRAILER, assisted_commits),
+        (SOURCE_GENERATED_BY, GENERATED_BY_TRAILER, generated_commits),
+    ):
+        for value, shas in declared.items():
+            in_commits = f"{trailer} in {_plural(len(shas), 'commit')}"
+            if value:
+                detail = (
+                    f"{in_commits} declares AI assistance. A declaration links no "
+                    "session log, so it does not show what evidence exists."
+                )
+                facts = (
+                    _assisted_by_facts(value) if source == SOURCE_ASSISTED_BY
+                    else {"value": value}
+                )
+                facts["commits"] = shas
+            else:
+                detail = (
+                    f"{in_commits} declares AI assistance in text this report does not "
+                    "print."
+                )
+                facts = {"value": None, "commits": shas}
+            signals.append(ExternalSignal(
+                source, "inconclusive", "medium", detail, value, facts,
+            ))
+    for agent, shas in coauthor_commits.items():
+        signals.append(ExternalSignal(
+            SOURCE_AGENT_COAUTHOR, "inconclusive", "medium",
+            f"Co-authored-by names {AGENT_NAMES[agent]} in {_plural(len(shas), 'commit')}. "
+            "A co-author line links no session log, so it does not show what evidence "
+            "exists.",
+            agent, {
+                "agent": agent,
+                "names": coauthor_names[agent],
+                "commits": shas,
+            },
         ))
     return signals
 
@@ -887,9 +1111,9 @@ def add_external_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the external evidence flags shared by ``health``, ``review``, and ``pr-comment``."""
     parser.add_argument(
         "--commits", default="", metavar="RANGE",
-        help="git revision range to read Entire-Checkpoint and Agent-Logs-Url trailers "
-             "and Copilot cloud agent authors and co-authors from, such as "
-             "origin/main..HEAD (reported, not graded)",
+        help="git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, "
+             "Assisted-by and Generated-by trailers, agent co-authors, and Copilot cloud "
+             "agent authors from, such as origin/main..HEAD (reported, not graded)",
     )
     parser.add_argument(
         "--otel-logs", dest="otel_logs", default="", metavar="FILE",
@@ -919,23 +1143,35 @@ def signal_lines(evidence: ExternalEvidence, *, code: Any = None) -> list[str]:
 
 
 __all__ = [
+    "AGENT_EMAILS",
+    "AGENT_NAMES",
     "ExternalEvidence",
     "ExternalEvidenceError",
     "ExternalSignal",
     "SIGNAL_CONFIDENCES",
     "SIGNAL_STATUSES",
+    "SOURCE_AGENT_COAUTHOR",
+    "SOURCE_ASSISTED_BY",
+    "SOURCE_CLAUDE_SESSION",
+    "SOURCE_GENERATED_BY",
     "SOURCE_LABELS",
     "add_external_arguments",
+    "agent_coauthors",
+    "agent_identity",
     "assess_commits",
     "assess_entire_checkpoint",
     "assess_otel_logs",
+    "assisted_by_tools",
+    "claude_session_urls",
     "collect_external_evidence",
     "copilot_agent_coauthored",
     "copilot_log_urls",
     "entire_checkpoints",
     "external_from_args",
     "final_trailer_block",
+    "generated_by_tools",
     "is_copilot_agent",
+    "printable_value",
     "read_entire_store",
     "signal_lines",
 ]
