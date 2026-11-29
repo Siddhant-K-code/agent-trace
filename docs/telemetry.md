@@ -306,23 +306,20 @@ distinct_id IN (
 
 ### Filter audit
 
-Each step adds one event filter and counts the installations still active on
-2 or more days. On 2026-11-29 the steps left:
+To see what each filter removes, add the event filters one at a time and
+count the installations still active on 2 or more days after each step:
 
-| Step | Installs left | Dropped |
-|---|---:|---:|
-| Any CLI or session event in the last 30 days | 11,220 | |
-| Active on 2 or more days | 20 | 11,200 |
-| and `ci = false` | 20 | 0 |
-| and not `ephemeral` | 20 | 0 |
-| and agent-strace 0.113.0 or later | 3 | 17 |
+1. Any CLI or session event in the last 30 days.
+2. Active on 2 or more days.
+3. And `ci = false`.
+4. And not `ephemeral`.
+5. And agent-strace 0.113.0 or later.
 
-`ci` and `ephemeral` dropped nothing on that date: the CLI sends nothing from
-CI or throwaway environments unless `AGENT_STRACE_TELEMETRY=1` is set, and no
-release had sent `ephemeral` yet. They guard against opted-in runs. The 17
-installations dropped by version are older releases, mostly on Linux and
-often reporting several agents at once, the pattern of test runs before #419.
-The counts change daily; the **filter audit** tile shows the current numbers.
+The CLI sends nothing from CI or throwaway environments unless
+`AGENT_STRACE_TELEMETRY=1` is set, so the `ci` and `ephemeral` steps guard
+against opted-in runs and can drop nothing. The version step removes older
+releases that still send events from their own test suites, the pattern of
+test runs before #419. The **filter audit** tile computes these steps live.
 
 ### Real-installs dashboard
 
@@ -332,7 +329,7 @@ dashboard. Every tile except the last uses the filter above:
 | Tile | What it shows |
 |---|---|
 | Real installs (last 30 days) | The cohort size. |
-| Filter audit | The table above, computed live. |
+| Filter audit | The steps above, computed live. |
 | Weekly real installs by provider and by OS | Unique installs per week, 90 days. |
 | Activation funnel | `setup` (not `setup verify`) → `agent_strace_session_completed` → `review`, `share` or `cognitive-debt` → the same again, within 7 days, over 90 days. |
 | Command mix | Weekly commands by class: **core** is `HELP_GROUPS` in `cli.py` (the `agent-strace --help` groups), **plumbing** is `PLUMBING_COMMANDS`, and everything else, including commands added later, counts as **labs**. Update the query when those lists change. |
