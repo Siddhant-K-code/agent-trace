@@ -347,6 +347,26 @@ class TestReadCheckpoint(_EntireRepo):
         self.assertEqual(len(_of(session.events, EventType.TOOL_CALL)), 3)
         self.assertEqual(len(_of(session.events, EventType.USER_PROMPT)), 1)
 
+    def test_dated_and_undated_session_ids_are_one_session(self):
+        lines = _claude_lines()
+        self.checkpoint(LEGACY_A, [_session(lines[:2], f"2025-08-01-{NATIVE}",
+                                            compact_transcript_start=0)], v1=True)
+        self.checkpoint(LEGACY_B, [_session(lines, compact_transcript_start=2,
+                                            created_at="2026-01-02T10:05:00Z")], v1=True)
+        self.linked_commit(LEGACY_A, LEGACY_B)
+        read = self.read()
+        [session] = read.sessions
+        self.assertEqual((session.meta.session_id, session.checkpoint_ids), (LOCAL, [LEGACY_A, LEGACY_B]))
+        self.assertEqual(read.duplicate_sessions, 0)
+
+    def test_sessions_sharing_a_store_id_are_read_once(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines()), _session(_claude_lines(), LOCAL + "-other")])
+        self.linked_commit(CLAUDE_ID)
+        read = self.read()
+        self.assertEqual([s.meta.session_id for s in read.sessions], [LOCAL])
+        self.assertEqual(read.duplicate_sessions, 1)
+        self.assertIn("another session read already has", " ".join(read.notes()))
+
     def test_legacy_deltas_without_offsets_are_joined(self):
         lines = _claude_lines()
         self.checkpoint(LEGACY_A, [_session(lines[:3])], v1=True)

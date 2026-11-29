@@ -303,6 +303,7 @@ class EntireRead:
     unreadable: list[tuple[str, str]] = field(default_factory=list)
     skipped_sessions: int = 0
     unsupported_lines: int = 0
+    duplicate_sessions: int = 0
 
     def notes(self) -> list[str]:
         notes: list[str] = []
@@ -322,6 +323,12 @@ class EntireRead:
             notes.append(
                 f"Skipped {self.skipped_sessions} Entire session(s) that are not agent "
                 "work sessions, such as entire review runs."
+            )
+        if self.duplicate_sessions:
+            notes.append(
+                f"Skipped {self.duplicate_sessions} Entire session(s) whose agent-trace "
+                "session ID, the first 16 characters of the agent's session ID, another "
+                "session read already has."
             )
         if self.unsupported_lines:
             notes.append(
@@ -541,6 +548,11 @@ def _line_key(line: dict[str, Any]) -> tuple[Any, ...]:
     return (line.get("type"), line.get("ts"), line.get("id"))
 
 
+def _undated(entire_session_id: str) -> str:
+    dated = _DATED_SESSION_ID.match(entire_session_id)
+    return dated.group(1) if dated else entire_session_id
+
+
 def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
     """Return ``(session_id, conversation_id)`` for an Entire session.
 
@@ -551,10 +563,7 @@ def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
     usable ID, the name is ``entire-`` and the ID, or ``fallback``, and the
     conversation ID is empty.
     """
-    native = entire_session_id
-    dated = _DATED_SESSION_ID.match(native)
-    if dated:
-        native = dated.group(1)
+    native = _undated(entire_session_id)
     session_id = _usable_session_id(native[:16])
     if session_id:
         return session_id, _conversation_id(native, session_id)
@@ -822,17 +831,27 @@ def read_entire_sessions(
         read.skipped_sessions += checkpoint.skipped_sessions
         for part in checkpoint.sessions:
             read.unsupported_lines += part.unsupported_lines
-            key = part.session_id or f"{checkpoint.checkpoint_id}/{part.index}"
+            # Older Entire versions date the ID; the dated and undated forms are one session.
+            key = _undated(part.session_id) or f"{checkpoint.checkpoint_id}/{part.index}"
             grouped.setdefault(key, []).append((checkpoint, part, link))
+    taken: set[str] = set()
     for parts in grouped.values():
         parts.sort(key=lambda item: _timestamp(item[1].metadata.get("created_at")) or 0.0)
         try:
-            read.sessions.append(build_session(parts, redact=redact))
+            session = build_session(parts, redact=redact)
         except Exception as exc:  # noqa: BLE001 - checkpoint content is untrusted
             # One malformed session must not stop the rest of the range.
             checkpoint, part, _ = parts[0]
             reason = str(exc) or type(exc).__name__
             read.unreadable.append((checkpoint.checkpoint_id, f"session {part.index}: {reason}"))
+            continue
+        # Two agent sessions whose IDs share 16 characters get one store ID;
+        # the first is kept, as a store keeps a session it already has.
+        if session.meta.session_id in taken:
+            read.duplicate_sessions += 1
+            continue
+        taken.add(session.meta.session_id)
+        read.sessions.append(session)
     read.sessions.sort(key=lambda item: item.meta.started_at)
     return read
 
