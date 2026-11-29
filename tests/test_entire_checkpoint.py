@@ -249,6 +249,9 @@ class TestReadCheckpoint(_EntireRepo):
                 ]}, "applied"),
                 _tool("c5", "FileChange", {"changes": [{"path": "skip.py", "kind": "add"}]},
                       "", status="error", declined=True),
+                _tool("c6", "FileChange", {"changes": [{"path": "failed.py", "kind": "add"}]},
+                      "patch failed", status="error"),
+                _tool("c7", "FileChange", {"changes": [{"path": "pending.py", "kind": "add"}]}, None),
             ], "codex"),
         ]
         self.checkpoint(CLAUDE_ID, [_session(lines, agent="Codex", files_touched=["a.py"])])

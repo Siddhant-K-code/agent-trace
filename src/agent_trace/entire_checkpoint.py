@@ -740,7 +740,9 @@ def _emit_tool(block: dict[str, Any], stamp: float | None, emit) -> None:
     call = emit(EventType.TOOL_CALL, call_data, stamp)
     result = block.get("result") if isinstance(block.get("result"), dict) else None
     declined = bool(result and result.get("declined") is True)
-    if name == "FileChange" and not declined:
+    # A patch that failed, was declined or has no result wrote nothing known.
+    applied = result is not None and result.get("status") == "success" and not declined
+    if name == "FileChange" and applied:
         for change in _list(inputs.get("changes")):
             if not isinstance(change, dict):
                 continue
