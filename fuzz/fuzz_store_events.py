@@ -4,9 +4,10 @@ Input: meta.json bytes, a NUL byte, then events.ndjson bytes. See
 trace_input.py.
 
 The store must load the session or refuse it with one of its refusal
-errors. Every event it loads must serialize to a strict JSON line that
-parses back to the same line, so the commands that export or share a
-session can write it.
+errors. Every event it loads must write a strict, ASCII JSON line, so the
+commands that export or share a session can write it. That line must read
+back as an event that also writes a strict, ASCII JSON line. The two lines
+can differ: reading fills a null timestamp or event ID with a new one.
 
 Run: PYTHONPATH=src python fuzz/fuzz_store_events.py CORPUS_DIR [libFuzzer flags]
 """
@@ -32,6 +33,12 @@ def _refuse_constant(name: str) -> None:
     raise AssertionError(f"an event line holds {name}")
 
 
+def _check_line(line: str) -> None:
+    if not line.isascii():
+        raise AssertionError("an event line is not ASCII")
+    json.loads(line, parse_constant=_refuse_constant)
+
+
 def test_one_input(data: bytes) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -46,11 +53,8 @@ def test_one_input(data: bytes) -> None:
     SessionMeta.from_json(meta.to_json())
     for event in events:
         line = event.to_json()
-        if not line.isascii():
-            raise AssertionError("an event line is not ASCII")
-        json.loads(line, parse_constant=_refuse_constant)
-        if TraceEvent.from_json(line).to_json() != line:
-            raise AssertionError("an event changed when written and read back")
+        _check_line(line)
+        _check_line(TraceEvent.from_json(line).to_json())
 
 
 def main() -> None:
