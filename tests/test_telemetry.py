@@ -878,5 +878,202 @@ class TestHookTelemetryNotice(TelemetryTestCase):
         self.assertNotIn("anonymous_id", config)
 
 
+class _NoTTY(io.StringIO):
+    def isatty(self):
+        raise ValueError("I/O operation on closed file")
+
+
+class TestResearchInvite(TelemetryTestCase):
+    """The poll invite shows once, on stderr, after an interactive core command."""
+
+    def _show(self, command="review", stdout=None, stderr=None):
+        stdout = stdout if stdout is not None else _TTY()
+        stderr = stderr if stderr is not None else _TTY()
+        with patch.object(telemetry.request, "urlopen") as urlopen:
+            shown = telemetry.maybe_show_research_invite(
+                command, output_stream=stderr, stdout=stdout
+            )
+        urlopen.assert_not_called()
+        self.assertEqual(stdout.getvalue(), "")
+        return shown, stderr.getvalue()
+
+    def _config(self):
+        if not self.config_path.exists():
+            return {}
+        return json.loads(self.config_path.read_text())
+
+    def test_shown_once_after_each_core_command(self):
+        for command in ("review", "share", "cognitive-debt"):
+            with self.subTest(command):
+                self.config_path.unlink(missing_ok=True)
+                self.assertEqual(self._show(command), (True, telemetry.RESEARCH_INVITE))
+                self.assertEqual(telemetry.RESEARCH_INVITE.count("\n"), 1)
+                self.assertIn("/discussions/556", telemetry.RESEARCH_INVITE)
+                config = self._config()
+                self.assertIs(config["research_invite_shown"], True)
+                self.assertNotIn("anonymous_id", config)
+                for again in ("review", "share", "cognitive-debt"):
+                    self.assertEqual(self._show(again), (False, ""))
+
+    def test_other_commands_never_show_it(self):
+        for command in ("list", "replay", "telemetry", "hook", ""):
+            with self.subTest(command):
+                self.assertEqual(self._show(command), (False, ""))
+        self.assertFalse(self.config_path.exists())
+
+    def test_needs_a_terminal_on_stdout_and_stderr(self):
+        cases = {
+            "stdout piped": (io.StringIO(), _TTY()),
+            "stderr piped": (_TTY(), io.StringIO()),
+            "stdout closed": (_NoTTY(), _TTY()),
+            "stderr closed": (_TTY(), _NoTTY()),
+        }
+        for label, (stdout, stderr) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self._show(stdout=stdout, stderr=stderr), (False, ""))
+        with self.subTest("stream without isatty"):
+            self.assertFalse(
+                telemetry.maybe_show_research_invite(
+                    "review", output_stream=object(), stdout=_TTY()
+                )
+            )
+        self.assertFalse(self.config_path.exists())
+
+    def test_not_shown_in_ci_tests_or_when_telemetry_is_off(self):
+        cases = {
+            "CI": ({"CI": "true"}, None),
+            "GITHUB_ACTIONS": ({"GITHUB_ACTIONS": "true"}, None),
+            "CI with AGENT_STRACE_TELEMETRY=1": (
+                {"CI": "true", "AGENT_STRACE_TELEMETRY": "1"}, None),
+            "PYTEST_CURRENT_TEST": ({"PYTEST_CURRENT_TEST": "test_x"}, None),
+            "DO_NOT_TRACK=1": ({"DO_NOT_TRACK": "1"}, None),
+            "AGENT_STRACE_TELEMETRY=0": ({"AGENT_STRACE_TELEMETRY": "0"}, None),
+            "telemetry disable": ({}, {"enabled": False}),
+        }
+        for label, (env, config) in cases.items():
+            with self.subTest(label), patch.dict(os.environ, env):
+                if config is None:
+                    self.config_path.unlink(missing_ok=True)
+                else:
+                    self.config_path.write_text(json.dumps(config))
+                self.assertEqual(self._show(), (False, ""))
+                self.assertEqual(self._config(), config or {})
+
+    def test_unwritable_config_shows_nothing_and_never_raises(self):
+        blocker = Path(self.tmp.name) / "not-a-directory"
+        blocker.write_text("")
+        with self.subTest("config directory cannot be created"), patch.dict(
+            os.environ, {"AGENT_STRACE_TELEMETRY_CONFIG": str(blocker / "telemetry.json")}
+        ):
+            self.assertEqual(self._show(), (False, ""))
+        with self.subTest("lock busy"), \
+                patch.object(telemetry, "file_lock", side_effect=TimeoutError("busy")):
+            self.assertEqual(self._show(), (False, ""))
+        with self.subTest("write fails"), \
+                patch.object(telemetry, "_write_config", return_value=False):
+            self.assertEqual(self._show(), (False, ""))
+            self.assertEqual(self._show(), (False, ""))
+        self.assertFalse(self.config_path.exists())
+
+    def test_marked_before_it_is_written(self):
+        class _BrokenTTY(_TTY):
+            def write(self, text):
+                raise BrokenPipeError("terminal closed")
+
+        self.assertEqual(self._show(stderr=_BrokenTTY()), (False, ""))
+        self.assertIs(self._config()["research_invite_shown"], True)
+        self.assertEqual(self._show(), (False, ""))
+
+    def test_rechecks_the_config_under_the_lock(self):
+        for config in ({"research_invite_shown": True}, {"enabled": False}):
+            with self.subTest(config), \
+                    patch.object(telemetry, "research_invite_due", return_value=True):
+                self.config_path.write_text(json.dumps(config))
+                self.assertEqual(self._show(), (False, ""))
+                self.assertEqual(self._config(), config)
+
+    def test_flag_survives_preference_changes_and_shows_in_status(self):
+        self.assertTrue(self._show()[0])
+        telemetry.set_telemetry_enabled(False)
+        self.assertIs(self._config()["research_invite_shown"], True)
+        telemetry.set_telemetry_enabled(True)
+        self.assertIs(self._config()["research_invite_shown"], True)
+        self.assertEqual(self._show(), (False, ""))
+
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            telemetry.cmd_telemetry(argparse.Namespace(telemetry_command="status"))
+        self.assertIn("Research invite (poll #556): shown", output.getvalue())
+
+    def _run_cli(self, argv, handler, stdout=None, stderr=None):
+        stdout = stdout if stdout is not None else _TTY()
+        stderr = stderr if stderr is not None else _TTY()
+        command = argv[0].replace("-", "_")
+        with patch.object(sys, "argv", ["agent-strace", *argv]), \
+                patch.object(sys, "stdout", stdout), \
+                patch.object(sys, "stderr", stderr), \
+                patch(f"agent_trace.cli.cmd_{command}", side_effect=handler), \
+                patch("agent_trace.cli._product_telemetry.maybe_show_telemetry_notice"), \
+                patch("agent_trace.cli._product_telemetry.capture") as capture, \
+                patch.object(telemetry.request, "urlopen") as urlopen:
+            with self.assertRaises(SystemExit) as exited:
+                cli_main()
+        urlopen.assert_not_called()
+        capture.assert_called_once()
+        return exited.exception.code, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_prints_it_on_stderr_after_the_command_without_changing_it(self):
+        def returns(_args):
+            sys.stdout.write("report\n")
+            sys.stderr.write("warning\n")
+            return 3
+
+        def exits(_args):
+            sys.stdout.write("report\n")
+            sys.exit(2)
+
+        for argv, handler, code in (
+            (["review"], returns, 3),
+            (["share", "--dry-run"], exits, 2),
+            (["cognitive-debt"], returns, 3),
+        ):
+            with self.subTest(argv[0]):
+                with patch.dict(os.environ, {"DO_NOT_TRACK": "1"}):
+                    baseline = self._run_cli(argv, handler)
+                self.assertEqual(baseline[0], code)
+                self.assertNotIn("discussions", baseline[2])
+
+                self.config_path.unlink(missing_ok=True)
+                first = self._run_cli(argv, handler)
+                self.assertEqual(first[:2], baseline[:2])
+                self.assertEqual(first[2], baseline[2] + telemetry.RESEARCH_INVITE)
+
+                self.assertEqual(self._run_cli(argv, handler), baseline)
+
+    def test_cli_skips_it_for_piped_runs_other_commands_and_crashes(self):
+        def returns(_args):
+            sys.stdout.write("report\n")
+            return 0
+
+        code, out, err = self._run_cli(["review"], returns, stdout=io.StringIO())
+        self.assertEqual((code, out, err), (0, "report\n", ""))
+        code, out, err = self._run_cli(["list"], returns)
+        self.assertEqual((code, out, err), (0, "report\n", ""))
+        self.assertFalse(self.config_path.exists())
+
+        failure = RuntimeError("handler crashed")
+        stderr = _TTY()
+        with patch.object(sys, "argv", ["agent-strace", "review"]), \
+                patch.object(sys, "stdout", _TTY()), \
+                patch.object(sys, "stderr", stderr), \
+                patch("agent_trace.cli.cmd_review", side_effect=failure), \
+                patch("agent_trace.cli._product_telemetry.maybe_show_telemetry_notice"), \
+                patch("agent_trace.cli._product_telemetry.capture"):
+            with self.assertRaises(RuntimeError) as raised:
+                cli_main()
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(stderr.getvalue(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

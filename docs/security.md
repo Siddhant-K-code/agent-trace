@@ -15,6 +15,10 @@ extension telemetry. Both clients use fixed schemas that exclude prompts,
 responses, command arguments, paths, repository data, session IDs, endpoints,
 and exception messages. The extension sends only session success, duration,
 and aggregate tool/error counts, not trace contents.
+The CLI also prints a one-time [research invite](telemetry.md#research-invite)
+on stderr after the first interactive `review`, `share`, or `cognitive-debt`
+run; it sends nothing and is never shown in CI, in non-terminal runs, or when
+telemetry is off.
 See [Product telemetry](telemetry.md) for the complete schemas and controls.
 
 ---
@@ -260,7 +264,7 @@ at once, for example a hook and a CLI command:
 | File | Contents |
 |---|---|
 | `~/.agent-strace/auth.json` | Per-server CLI tokens from `agent-strace auth login` |
-| `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, and current analytics session (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |
+| `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, current analytics session, and whether the research invite was shown (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |
 | `.agent-traces/rbac.json` | RBAC assignments |
 | `.agent-traces/identities.json`, `.agent-traces/team_budgets.json` | Entries written by `agent-strace apply` |
 | `.agent-traces/.config-snapshots.json` | `config-watch` snapshots |

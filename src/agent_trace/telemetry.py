@@ -251,6 +251,9 @@ def set_telemetry_enabled(enabled: bool) -> bool:
             "enabled": bool(enabled),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+        # Not identifying; keeps the invite from showing again after a re-enable.
+        if current.get(_RESEARCH_INVITE_KEY) is True:
+            data[_RESEARCH_INVITE_KEY] = True
         if enabled:
             existing_id = current.get("anonymous_id", "")
             if _valid_anonymous_id(existing_id):
@@ -583,6 +586,83 @@ def show_hook_notice(write: Callable[[str], None]) -> bool:
     return shown
 
 
+RESEARCH_INVITE_COMMANDS = frozenset({"review", "share", "cognitive-debt"})
+RESEARCH_POLL_URL = "https://github.com/Siddhant-K-code/agent-trace/discussions/556"
+RESEARCH_INVITE = (
+    "agent-strace: how do you use review, share or cognitive-debt? "
+    f"Tell us in the use-case poll: {RESEARCH_POLL_URL} (shown once)\n"
+)
+_RESEARCH_INVITE_KEY = "research_invite_shown"
+
+
+def _is_tty(stream: Any) -> bool:
+    try:
+        return stream is not None and stream.isatty() is True
+    except Exception:
+        return False
+
+
+def research_invite_due(command: str) -> bool:
+    """Return whether *command* may show the one-time research invite.
+
+    Never in CI or tests, and never while telemetry is off: ``DO_NOT_TRACK``,
+    ``AGENT_STRACE_TELEMETRY=0`` and ``agent-strace telemetry disable`` all
+    suppress it through ``telemetry_enabled()``.
+    """
+    return not (
+        command not in RESEARCH_INVITE_COMMANDS
+        or _in_ci()
+        or os.environ.get("PYTEST_CURRENT_TEST")
+        or not telemetry_enabled()
+        or _read_config().get(_RESEARCH_INVITE_KEY) is True
+    )
+
+
+def maybe_show_research_invite(
+    command: str,
+    *,
+    output_stream: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> bool:
+    """Show the research invite once, on stderr, after an interactive command.
+
+    Both stdout and *output_stream* (stderr) must be terminals.  The invite
+    is marked as shown before it is written, so it never shows twice; if the
+    mark cannot be saved, nothing is written.  Sends nothing.  Never raises.
+    """
+    try:
+        output_stream = output_stream if output_stream is not None else sys.stderr
+        stdout = stdout if stdout is not None else sys.stdout
+        if not (_is_tty(stdout) and _is_tty(output_stream)):
+            return False
+        if not research_invite_due(command):
+            return False
+        marked = False
+
+        def mark_shown(current: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal marked
+            # Another process may have shown it or opted out since the check.
+            opted_out = current.get("enabled") is False
+            if current.get(_RESEARCH_INVITE_KEY) is True or (
+                opted_out and _parse_bool(os.environ.get(_ENABLED_ENV)) is not True
+            ):
+                return None
+            current[_RESEARCH_INVITE_KEY] = True
+            current["updated_at"] = datetime.now(timezone.utc).isoformat()
+            marked = True
+            return current
+
+        if _update_config(mark_shown) is None or not marked:
+            return False
+        # Keep the command's own output above the invite.
+        stdout.flush()
+        output_stream.write(RESEARCH_INVITE)
+        output_stream.flush()
+        return True
+    except Exception:
+        return False
+
+
 def cmd_telemetry(args: argparse.Namespace) -> int:
     """Manage the anonymous product telemetry preference."""
     action = getattr(args, "telemetry_command", None) or "status"
@@ -626,10 +706,13 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
             "Gemini CLI session shows it, or telemetry is explicitly enabled.\n"
         )
 
+    invite = "shown" if _read_config().get(_RESEARCH_INVITE_KEY) is True else "not shown"
+
     sys.stdout.write(
         f"Anonymous product telemetry: {effective} ({source})\n"
         f"{pending}"
         f"Stored preference: {state}\n"
+        f"Research invite (poll #556): {invite}\n"
         f"PostHog destination: "
         f"{_posthog_host() if telemetry_configured() else 'not configured'}\n"
         "Collected: command/subcommand, success, duration, integration/export format, "
