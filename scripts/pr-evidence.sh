@@ -20,6 +20,7 @@
 #                            cognitive debt
 #   REVIEW_NOTE              true (default) to fetch refs/notes/agent-strace and
 #                            read the review note when no session is found (check)
+#   REVIEW_DISCLOSURE        --disclosure off, report, or check, empty uses config (check)
 #   COGNITIVE_DEBT_MODE      false, report, or check
 #   ARTIFACT_URL             https URL of the uploaded evidence artifact (check)
 #   REVIEW_POST_COMMENT      true to post or update the PR comment (check)
@@ -290,6 +291,9 @@ check() {
   if [ "$note_mode" = "true" ] && ! has_sessions; then
     fetch_note
     args+=(--from-note)
+  fi
+  if [ -n "${REVIEW_DISCLOSURE:-}" ]; then
+    args+=(--disclosure "$REVIEW_DISCLOSURE")
   fi
   args+=(--evidence-packet "$packet")
   if [ "$cognitive_mode" != "false" ]; then

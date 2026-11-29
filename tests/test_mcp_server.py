@@ -856,6 +856,21 @@ class TestReviewTool(unittest.TestCase):
                 self.assertTrue(result["isError"])
                 self.assertIn("error", json.loads(result["content"][0]["text"]))
 
+    def test_disclosure_options(self):
+        body = self.tmp / "body.md"
+        body.write_text("Assisted-by: Claude Code\n")
+        result = json.loads(_tool_review(self.store, {
+            "disclosure": "check", "pr_body": "body.md",
+        }))
+        disclosure = result["disclosure"]
+        self.assertEqual(disclosure["declared"]["pr_body"]["matched"], ["Assisted-by:"])
+        self.assertEqual(disclosure["observed"]["sessions"], ["rev0001aaaa"])
+        self.assertNotIn(str(self.tmp), json.dumps(disclosure))
+        self.assertNotIn("disclosure", json.loads(_tool_review(self.store, {})))
+        for args in ({"disclosure": "always"}, {"disclosure": 1}, {"pr_body": "body.md"}):
+            with self.subTest(args=args):
+                self.assertIn("error", json.loads(_tool_review(self.store, args)))
+
     def test_otel_logs_reported_as_external_evidence(self):
         logs = self.tmp / "otel.jsonl"
         logs.write_text(json.dumps({
@@ -1074,8 +1089,8 @@ class TestReadOnlyStore(unittest.TestCase):
 class TestUnknownArguments(unittest.TestCase):
     """A tool refuses an argument its inputSchema does not list, and does not run."""
 
-    REVIEW_TAKES = ("agent_trace_records, branch, commits, config, fail_on, findings, format, min_confidence, "
-                    "otel_logs, session_ids")
+    REVIEW_TAKES = ("agent_trace_records, branch, commits, config, disclosure, fail_on, findings, "
+                    "format, min_confidence, otel_logs, pr_body, session_ids")
 
     def setUp(self):
         self.store = _make_store()

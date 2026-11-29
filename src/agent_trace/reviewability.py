@@ -21,6 +21,15 @@ from typing import Any, Iterable, Sequence, TextIO
 
 from .approval import list_requests
 from .correlation import correlate_tool_events
+from .disclosure_check import (
+    CONFIG_KEYS as DISCLOSURE_KEYS,
+    DisclosureConfig,
+    DisclosureConfigError,
+    DisclosureResult,
+    assess_disclosure,
+    parse_config as parse_disclosure_config,
+    with_pr_body,
+)
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
@@ -393,6 +402,7 @@ class ReviewReport:
     threshold: Threshold
     artifacts: Artifacts | None = None
     external: ExternalEvidence | None = None
+    disclosure: DisclosureResult | None = None
     # A review_note.NoteEvidence when --from-note was given.
     note: Any = None
 
@@ -406,8 +416,10 @@ class ReviewReport:
 
     @property
     def passed(self) -> bool:
-        """True when the findings pass and a cognitive debt check, if set, passes."""
+        """True when the findings pass and the cognitive debt and disclosure checks, if set, pass."""
         if self.artifacts is not None and self.artifacts.cognitive_debt_fails:
+            return False
+        if self.disclosure is not None and self.disclosure.fails_check:
             return False
         return self.review_passed
 
@@ -430,6 +442,8 @@ class ReviewReport:
         }
         if self.external is not None:
             payload["external"] = self.external.to_dict()
+        if self.disclosure is not None:
+            payload["disclosure"] = self.disclosure.to_dict()
         if self.artifacts is not None:
             payload["artifacts"] = self.artifacts.to_dict()
         if self.note is not None:
@@ -598,22 +612,10 @@ def _read_review_block(path: Path) -> dict[str, Any]:
     return _parse_review_yaml(text, path)
 
 
-def load_threshold(
-    config_path: str | None = None,
-    *,
-    fail_on: str | None = None,
-    min_confidence: str | None = None,
-    findings: str | None = None,
-) -> Threshold:
-    """Build the threshold from defaults, the config file, then flags.
-
-    Flags override the ``review`` block of ``.agent-strace.yaml``. A config
-    path given explicitly must exist.
-    """
-    threshold = Threshold()
+def _review_values(config_path: str | None) -> tuple[dict[str, Any], str]:
+    """Return the ``review`` block of the config file and where it came from."""
     values: dict[str, Any] = {}
     source = "default"
-
     if config_path:
         path = Path(config_path)
         if not path.is_file():
@@ -628,6 +630,29 @@ def load_threshold(
             raise ReviewConfigError(f"could not read {path}: {exc}") from exc
         if values:
             source = str(path)
+    unknown = set(values) - {"fail_on", "min_confidence", "findings", *DISCLOSURE_KEYS}
+    if unknown:
+        raise ReviewConfigError(
+            f"unknown review setting {sorted(unknown)[0]!r}; use fail_on, min_confidence, "
+            "findings, disclosure, disclosure_patterns, or disclosure_sources"
+        )
+    return values, source
+
+
+def load_threshold(
+    config_path: str | None = None,
+    *,
+    fail_on: str | None = None,
+    min_confidence: str | None = None,
+    findings: str | None = None,
+) -> Threshold:
+    """Build the threshold from defaults, the config file, then flags.
+
+    Flags override the ``review`` block of ``.agent-strace.yaml``. A config
+    path given explicitly must exist.
+    """
+    threshold = Threshold()
+    values, source = _review_values(config_path)
 
     if fail_on is not None:
         values["fail_on"] = fail_on
@@ -638,12 +663,6 @@ def load_threshold(
     if any(flag is not None for flag in (fail_on, min_confidence, findings)):
         source = "flags" if source == "default" else f"{source} + flags"
 
-    unknown = set(values) - {"fail_on", "min_confidence", "findings"}
-    if unknown:
-        raise ReviewConfigError(
-            f"unknown review setting {sorted(unknown)[0]!r}; "
-            "use fail_on, min_confidence, or findings"
-        )
     return Threshold(
         fail_on=_parse_fail_on(values["fail_on"]) if "fail_on" in values else threshold.fail_on,
         min_confidence=(
@@ -654,6 +673,28 @@ def load_threshold(
         findings=_parse_findings(values["findings"]) if "findings" in values else threshold.findings,
         source=source,
     )
+
+
+def load_disclosure(
+    config_path: str | None = None,
+    *,
+    mode: str | None = None,
+    pr_body: str = "",
+) -> DisclosureConfig:
+    """Build the disclosure settings from the config file, then flags.
+
+    Reads the PR description when the check is on and needs it.
+    """
+    values, source = _review_values(config_path)
+    try:
+        config = parse_disclosure_config(
+            {key: values[key] for key in DISCLOSURE_KEYS if key in values},
+            mode=mode,
+            source=source if any(key in values for key in DISCLOSURE_KEYS) else "default",
+        )
+        return with_pr_body(config, pr_body)
+    except DisclosureConfigError as exc:
+        raise ReviewConfigError(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1382,6 +1423,7 @@ def build_report(
     matrix: CaptureMatrix | None = None,
     artifacts: Artifacts | None = None,
     external: ExternalEvidence | None = None,
+    disclosure: DisclosureConfig | None = None,
 ) -> ReviewReport:
     matrix = matrix or load_capture_matrix()
     sessions = _load_sessions(store, linked, matrix)
@@ -1392,7 +1434,11 @@ def build_report(
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
     )
-    return ReviewReport(branch, tuple(linked), findings, threshold, artifacts, external)
+    result = (
+        assess_disclosure(disclosure, linked, external)
+        if disclosure is not None and disclosure.enabled else None
+    )
+    return ReviewReport(branch, tuple(linked), findings, threshold, artifacts, external, result)
 
 
 # ---------------------------------------------------------------------------
@@ -1455,7 +1501,15 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
         w(f"\nExternal evidence ({report.external.inputs()}):\n")
         for line in signal_lines(report.external):
             w(f"  - {line}\n")
-        w(f"  {NOT_GRADED}\n")
+        w(f"  {_external_grade(report)}\n")
+    if report.disclosure is not None:
+        disclosure = report.disclosure
+        mark = "  FAIL" if disclosure.fails_check else ""
+        w(f"\nDisclosure:      {disclosure.label} ({disclosure.mode}){mark}\n")
+        w(f"  {disclosure.detail}\n")
+        for label, value in disclosure.lines(lambda text: f'"{text}"'):
+            w(f"  {label}: {inert(value)}\n")
+        w(f"  {_disclosure_grade(disclosure)}\n")
     if report.artifacts is not None:
         w("\n")
         for label, value in _artifact_lines(report.artifacts, markdown=False):
@@ -1502,6 +1556,20 @@ def _artifact_lines(artifacts: Artifacts, *, markdown: bool) -> list[tuple[str, 
     return lines
 
 
+def _external_grade(report: ReviewReport) -> str:
+    if report.disclosure is not None and report.disclosure.graded:
+        return "Never changes a finding's status. Graded only by the disclosure check below."
+    return NOT_GRADED
+
+
+def _disclosure_grade(disclosure: DisclosureResult) -> str:
+    if not disclosure.graded:
+        return NOT_GRADED
+    if disclosure.fails_check:
+        return "Fails the check."
+    return 'Passes the check: only "evidence, not declared" and an agent Signed-off-by fail it.'
+
+
 def _markdown_line(text: str) -> str:
     return text.replace("\n", " ").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -1538,9 +1606,24 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
     if report.external is not None:
         code = lambda text: f"`{_safe_code_text(text)}`"  # noqa: E731
         inputs = report.external.inputs(code)
-        lines.extend(["", f"**External evidence** ({inputs}). {NOT_GRADED}", ""])
+        lines.extend(["", f"**External evidence** ({inputs}). {_external_grade(report)}", ""])
         lines.extend(
             f"- {_markdown_line(line)}" for line in signal_lines(report.external, code=code)
+        )
+    if report.disclosure is not None:
+        disclosure = report.disclosure
+        code = lambda text: f"`{_safe_code_text(text)}`"  # noqa: E731
+        grade = _disclosure_grade(disclosure)
+        if disclosure.fails_check:
+            grade = f"**{grade}**"
+        lines.extend([
+            "",
+            f"**Disclosure** ({disclosure.mode}): {disclosure.label}. {grade}",
+            "",
+            f"- {_markdown_line(disclosure.detail)}",
+        ])
+        lines.extend(
+            f"- {label}: {_markdown_line(value)}" for label, value in disclosure.lines(code)
         )
     if report.artifacts is not None:
         lines.extend(["", "**Artifacts**", ""])
@@ -1624,6 +1707,14 @@ def artifacts_from_args(args: argparse.Namespace) -> Artifacts | None:
     return Artifacts(packet, cognitive, mode, url)
 
 
+def disclosure_from_args(args: argparse.Namespace) -> DisclosureConfig:
+    return load_disclosure(
+        getattr(args, "config", None),
+        mode=getattr(args, "disclosure", None),
+        pr_body=getattr(args, "pr_body", "") or "",
+    )
+
+
 def threshold_from_args(args: argparse.Namespace) -> Threshold:
     return load_threshold(
         getattr(args, "config", None),
@@ -1637,6 +1728,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     """CLI handler for ``agent-strace review``."""
     try:
         threshold = threshold_from_args(args)
+        disclosure = disclosure_from_args(args)
         artifacts = artifacts_from_args(args)
         external = external_from_args(args)
     except (ReviewConfigError, ExternalEvidenceError) as exc:
@@ -1657,11 +1749,13 @@ def cmd_review(args: argparse.Namespace) -> int:
             from .review_note import report_with_note
 
             report = report_with_note(
-                store, linked, threshold, branch=branch, artifacts=artifacts, external=external
+                store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+                disclosure=disclosure,
             )
         else:
             report = build_report(
-                store, linked, threshold, branch=branch, artifacts=artifacts, external=external
+                store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+                disclosure=disclosure,
             )
         if publish:
             from .review_note import PUSH_HINT, publish_note
@@ -1706,7 +1800,9 @@ __all__ = [
     "build_report",
     "classify_validation",
     "cmd_review",
+    "disclosure_from_args",
     "link_sessions",
+    "load_disclosure",
     "load_threshold",
     "read_cognitive_debt",
     "render_markdown",

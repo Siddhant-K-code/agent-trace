@@ -229,8 +229,116 @@ The config fails closed. An empty or null value, an empty list, an unknown key,
 a nested mapping, or any YAML the parser does not support is an error (exit
 `2`). Only the literal value `none`, on its own, turns failures off.
 
-Exit codes: `0` pass, `1` threshold or cognitive debt check failed, `2` bad
-config or unknown session.
+Exit codes: `0` pass, `1` threshold, cognitive debt or disclosure check
+failed, `2` bad config or unknown session.
+
+## Disclosure
+
+Many projects ask contributors to declare AI assistance. Of the 281 AI
+policies studied in [arXiv 2609.07542](https://arxiv.org/abs/2609.07542), 64.7%
+ask for it in the PR description and 26.7% in the commit message. The
+disclosure check compares what a pull request declares with the agent evidence
+that was observed, and reports one state. It is off by default.
+
+```bash
+agent-strace review --disclosure report --pr-body body.md --commits origin/main..HEAD
+agent-strace review --disclosure check  # in CI, the PR description comes from the event
+```
+
+| State | Label | Meaning | Fails `check` |
+|---|---|---|---|
+| `consistent` | consistent | AI assistance is declared and evidence was found, or neither | no |
+| `declared_no_evidence` | declared, no evidence found | Declared, and no evidence in the sources read. Inconclusive: evidence can live elsewhere, such as a session that was not recorded. | no |
+| `evidence_not_declared` | evidence, not declared | Evidence was found, and no declaration matched the project's settings | yes |
+| `agent_signoff` | agent Signed-off-by present | A `Signed-off-by` trailer names an AI agent | yes |
+| `not_compared` | not compared | Nothing declares, and a configured source could not be read | no |
+
+`report` adds the result and never changes the exit code. `check` also fails
+on `evidence_not_declared` and `agent_signoff`. The wording says what was read
+and found. Evidence alone does not show how much of a change an agent wrote.
+
+### Declared
+
+Two sources are read, set by `disclosure_sources`:
+
+- `pr_body`, the PR description. A visible line contains one of the patterns.
+- `commits`, the commit messages in the `--commits` range. A commit declares
+  when its author or trailers name an agent: a Copilot cloud agent author or
+  co-author, an `Agent-Logs-Url` trailer, or an `Entire-Checkpoint` trailer.
+  Without `--commits` this source is not read.
+
+The PR description comes from `--pr-body FILE`, then the GitHub
+`pull_request` event payload, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`
+(which GitLab truncates to 2,700 characters). At most 256 KiB are read. Its
+text is never printed: the output lists the patterns that matched.
+
+Patterns are matched as case-insensitive substrings, one line at a time, never
+as regular expressions. The default patterns are `Assisted-by:`,
+`Generated-by:` (used by Apache projects) and `Generated with [Claude Code]`.
+These lines are skipped:
+
+- HTML comments
+- fenced code blocks
+- unticked task-list items, such as `- [ ] I used AI assistance`
+
+A ticked `- [x] I used AI assistance` matches the pattern
+`I used AI assistance`. Choose a phrase that appears only on the checkbox
+line, and put template instructions in an HTML comment so they never match.
+
+### Observed
+
+- A session linked `explicit` or `branch`. Sessions linked by `commit_time` or
+  as the `latest` are listed and not counted.
+- An [external evidence](evidence-health.md#external-evidence) signal that
+  shows agent involvement.
+
+A declaration alone never counts as evidence. While `commits` is a source, the
+Copilot signal that rests only on a co-author line is a declaration, not
+evidence. A commit that carries its own evidence is both: an agent author, an
+`Agent-Logs-Url` trailer or an `Entire-Checkpoint` trailer is evidence, and a
+declaration for that commit.
+
+### Agent Signed-off-by
+
+`Signed-off-by` certifies the Developer Certificate of Origin, which only a
+person can do. The Linux kernel's rules say AI agents must not add it. When
+`--commits` is read,
+a `Signed-off-by` in a commit's final trailer block that names the Copilot
+cloud agent gives `agent_signoff`. `comparison` in JSON keeps the state the
+comparison gave.
+
+### Configure
+
+```yaml
+review:
+  disclosure: check                 # off, report, or check
+  disclosure_patterns:              # replaces the defaults
+    - "Assisted-by:"
+    - "Generated-by:"
+    - "I used AI assistance"
+  disclosure_sources: [pr_body, commits]
+```
+
+`disclosure_patterns` takes up to 50 patterns of up to 200 characters. Quote a
+pattern that contains `[` or ` #`. `--disclosure` overrides `disclosure`.
+`--pr-body` without the check on, or without `pr_body` as a source, is an
+error (exit `2`), as is any invalid value.
+
+Text output adds:
+
+```
+Disclosure:      evidence, not declared (check)  FAIL
+  Agent evidence was found, and no declaration matched the project's disclosure settings in the sources read. Evidence alone does not show how much of the change an agent wrote.
+  Declared: PR description matches no pattern; no declaration in 3 commits
+  Observed: 1 linked session
+  Fails the check.
+```
+
+JSON adds a top-level `disclosure` object: `mode`, `state`, `label`,
+`comparison`, `fails_check`, `detail`, `declared` (per source: what was read
+and matched), `observed` (`sessions`, `weak_sessions`, `signals`), `not_read`
+and `agent_signoffs`. `review_result` stays the findings result, and `result`
+also counts the disclosure check.
 
 ## GitHub Action
 
@@ -292,6 +400,32 @@ reaches cognitive debt, and the Action fetches `refs/notes/ai` from the pull
 request head repository for its [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes).
 Set `review-agent-trace-records` to an Agent Trace records file in the
 workspace to pass `--agent-trace-records` to the check and to cognitive debt.
+
+To run the [disclosure check](#disclosure), set `review-disclosure` to
+`report` or `check`. It reads the PR description from the `pull_request`
+event, and the commit messages from `review-commits`. Add `edited` to the
+event types so that editing the description runs the check again:
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+# ...
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: Siddhant-K-code/agent-trace@v0.127.0
+        with:
+          run-eval: "false"
+          review: "true"
+          review-commits: origin/${{ github.base_ref }}..HEAD
+          review-disclosure: check
+```
+
+An empty `review-disclosure` uses the `review` block of `.agent-strace.yaml`,
+then `off`.
 
 ### Artifacts
 
@@ -455,6 +589,9 @@ Check: **pass**. Threshold fails on `missing` at `medium` or higher confidence (
 - External evidence is read from the clone and the files given. Nothing is
   fetched, and a trailer alone does not show that the evidence behind it is
   complete.
+- The disclosure check matches fixed phrases. It cannot tell whether a
+  declaration is accurate, and a human-only change with no declaration and no
+  evidence reads as `consistent`.
 - Validation is in-session only. It does not read CI results. Many hooks do
   not record exit codes. A run without one is read from the test runner's
   summary when one of the supported runners printed it, and is reported as

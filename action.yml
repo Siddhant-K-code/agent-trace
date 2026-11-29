@@ -52,7 +52,7 @@ inputs:
     description: Lowest confidence that can fail the check (low, medium, high). Empty uses config, then medium.
     default: ""
   review-commits:
-    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud agent authors and git-ai notes from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Fetches refs/notes/ai from the pull request head repository. Reported, not graded; cognitive debt also counts the agent lines the git-ai notes name.
+    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud agent authors and git-ai notes from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Fetches refs/notes/ai from the pull request head repository. Reported, not graded, except by review-disclosure; cognitive debt also counts the agent lines the git-ai notes name.
     default: ""
   review-otel-logs:
     description: Path to a Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read safety_event from. Reported, not graded.
@@ -63,6 +63,9 @@ inputs:
   review-note:
     description: With review and no session in trace-dir, fetch refs/notes/agent-strace from the pull request head repository and read the review note the author published with review --publish-note. Its findings were reported by the author's machine and are unsigned. true or false.
     default: "true"
+  review-disclosure:
+    description: Compare the AI assistance the pull request declares (PR description patterns, commit messages from review-commits) with the agent evidence. off skips it, report adds it to the review, check also fails the check on evidence, not declared or an agent Signed-off-by. Empty uses the review block in .agent-strace.yaml, then off.
+    default: ""
   cognitive-debt:
     description: Cognitive debt report for the review session. false skips it, report adds it to the review, check also fails the check unless the result is a pass. Status unknown is never a pass.
     default: "report"
@@ -238,6 +241,7 @@ runs:
         REVIEW_OTEL_LOGS: ${{ inputs.review-otel-logs }}
         REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}
         REVIEW_NOTE: ${{ inputs.review-note }}
+        REVIEW_DISCLOSURE: ${{ inputs.review-disclosure }}
         REVIEW_POST_COMMENT: ${{ inputs.post-pr-comment }}
         COGNITIVE_DEBT_MODE: ${{ inputs.cognitive-debt }}
         ARTIFACT_URL: ${{ steps.upload-evidence.outputs.artifact-url }}
