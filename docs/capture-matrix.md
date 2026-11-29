@@ -168,7 +168,7 @@ Entire records agent sessions as git checkpoints. `agent-strace review --entire 
 - Read: each checkpoint's `metadata.json` and, for each session, its `metadata.json`, its compact transcript `transcript.jsonl` and its `prompt.txt`. When a session has no compact transcript, its prompts come from `prompt.txt` and its file writes from the files its metadata lists.
 - Never read: `full.jsonl`, the agent's native transcript.
 - Privacy: Entire redacts secrets before it writes a checkpoint. agent-strace removes the project root and home directories from every string and runs its own secret redaction before any text is cut.
-- Coverage: prompts, assistant text, tool calls and tool results from the compact transcript, with the model and token counts the checkpoint carries. The session start and end are written by agent-strace from the checkpoint metadata. File and command activity is visible in tool arguments and results; a Codex `FileChange` whose result is a success is also recorded as file writes.
+- Coverage: prompts, assistant text, tool calls and tool results from the compact transcript, with the model and token counts the checkpoint carries. The token total adds fresh input, output, cache reads and cache writes. The session start and end are written by agent-strace from the checkpoint metadata. File and command activity is visible in tool arguments and results; a Codex `FileChange` whose result is a success is also recorded as file writes.
 - Known gaps:
   - Read from a checkpoint after the session, not captured by agent-strace hooks while it ran. A checkpoint is the session author's own record and carries no signature.
   - Reasoning, system prompts and anything else the compact transcript leaves out are absent.

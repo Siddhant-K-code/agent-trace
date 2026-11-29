@@ -583,8 +583,10 @@ def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
 
 
 def _tokens(line: dict[str, Any]) -> int:
+    # input_tokens excludes the cache counters; the 5m/1h splits are part of
+    # cache_write_tokens, so they are not added.
     total = 0
-    for key in ("input_tokens", "output_tokens"):
+    for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
         value = line.get(key)
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             total += value

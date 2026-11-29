@@ -304,6 +304,15 @@ class TestReadCheckpoint(_EntireRepo):
         for leaked in ("/Users/", ROOT, TOKEN[:20]):
             self.assertNotIn(leaked, stored)
 
+    def test_cache_tokens_are_counted_once(self):
+        usage = {"cache_read_tokens": 100, "cache_write_tokens": 20,
+                 "cache_write_5m_tokens": 7, "cache_write_1h_tokens": 13}
+        lines = [*_claude_lines(), {**_assistant("2026-01-02T10:00:09Z", []), **usage, "content": None}]
+        self.checkpoint(CLAUDE_ID, [_session(lines)])
+        self.linked_commit(CLAUDE_ID)
+        [session] = self.read().sessions
+        self.assertEqual(session.meta.total_tokens, 60 + 15 + 120)
+
     def test_string_content_and_untyped_text_blocks_are_text(self):
         lines = [
             {**_user("2026-01-02T10:00:00Z", ""), "content": "Fix the bug"},
