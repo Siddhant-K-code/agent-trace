@@ -40,7 +40,8 @@ Output that copies the stored event, such as ``export --format json`` and
 Hooks and adapters store a tool call's arguments in ``arguments`` (or
 ``tool_input``) as an object, as a serialized object, or as plain text such as
 the patch an ``apply_patch`` call sends. :func:`tool_arguments` reads all
-three, and :func:`patch_paths` reads the file paths a patch names.
+three, :func:`patch_paths` reads the file paths a patch names, and
+:func:`change_paths` reads those of an imported Codex ``changes`` argument.
 :func:`event_paths` returns the files an event names, and :func:`is_edit`
 says whether the event writes them.
 
@@ -250,6 +251,35 @@ def patch_paths(text: str) -> list[str]:
         if path:
             paths[path] = None
     return list(paths)
+
+
+def _move_path(value: object) -> object:
+    if not isinstance(value, Mapping):
+        return None
+    for key in ("update", "kind"):
+        nested = value.get(key)
+        if isinstance(nested, Mapping) and nested.get("move_path"):
+            return nested.get("move_path")
+    return value.get("move_path")
+
+
+def change_paths(changes: object) -> list[str]:
+    """Return the file paths a Codex file change names, in order, once each.
+
+    *changes* is the ``changes`` argument of an imported ``apply_patch``
+    call: a mapping from path to change (rollout files), or a list of
+    changes that each have a ``path`` (app-server items). The path a file
+    moves to counts too. Any other value names no path.
+    """
+    values: list[object] = []
+    if isinstance(changes, Mapping):
+        for path, change in changes.items():
+            values.extend((path, _move_path(change)))
+    elif isinstance(changes, list):
+        for change in changes:
+            if isinstance(change, Mapping):
+                values.extend((change.get("path"), _move_path(change)))
+    return list(dict.fromkeys(v for v in values if isinstance(v, str) and v))
 
 
 def _call_name(event: TraceEvent, tool_name: str | None) -> str:

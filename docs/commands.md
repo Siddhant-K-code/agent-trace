@@ -3398,8 +3398,12 @@ A `--commits A..B` range also gives the files the PR changes
 (`git diff A...B`). In a pull request job without it, they come from the base
 branch in `GITHUB_BASE_REF`. A session found only by commit time must have
 written one of them: the session that wrote the most is linked by
-`file_overlap`, and with none the report has no session. Scope lists the
-changed files no linked session wrote as `facts.pr_files_not_written`. JSON
+`file_overlap` when it was recorded in this repository, and by the weak
+`file_overlap_unverified` when its repository is not known. Sessions recorded
+in another repository are skipped. With no overlap the report has no session,
+unless the time-linked session's capture shows no file writes. Scope lists the
+changed files no linked session wrote as `facts.pr_files_not_written` (at most
+50, with `facts.pr_files_not_written_count`). JSON
 has a top-level `evidence`: `linked`, `weak` (a weak session link caps every
 confidence at `low`), or `none`. See [the PR's changed files](review.md#the-prs-changed-files).
 

@@ -374,5 +374,30 @@ class TestPatchPaths(unittest.TestCase):
                 self.assertEqual(patch_paths(text), [])
 
 
+class TestChangePaths(unittest.TestCase):
+    """change_paths reads both Codex change shapes, including move targets."""
+
+    def test_rollout_mapping_and_app_server_list(self):
+        from agent_trace.event_data import change_paths
+
+        cases = (
+            ({"a.py": {"add": {}}, "b.py": {"update": {"move_path": "c.py"}}},
+             ["a.py", "b.py", "c.py"]),
+            ([{"path": "a.py", "kind": {"type": "update", "move_path": "d.py"}},
+              {"path": "a.py"}, "x", {"path": 3}],
+             ["a.py", "d.py"]),
+        )
+        for changes, expected in cases:
+            with self.subTest(changes=changes):
+                self.assertEqual(change_paths(changes), expected)
+
+    def test_other_values_name_no_path(self):
+        from agent_trace.event_data import change_paths
+
+        for changes in (None, 5, True, "a.py", {}, [], {"": {}}):
+            with self.subTest(changes=changes):
+                self.assertEqual(change_paths(changes), [])
+
+
 if __name__ == "__main__":
     unittest.main()
