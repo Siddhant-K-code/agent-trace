@@ -97,12 +97,34 @@ function shellQuote(value: string): string {
     : `'${value.split("'").join("'\"'\"'")}'`;
 }
 
+/** The `agentTrace.traceDir` default, which is also the CLI's default store. */
+export const DEFAULT_TRACE_DIR = ".agent-traces";
+
+/** Where the review hint's command looks for the session. */
+export interface ReviewHintTarget {
+  /** The session ID from the session's directory, which is trusted over `meta.session_id`. */
+  sessionId?: string;
+  /** The `agentTrace.traceDir` setting as configured, relative to the workspace root. */
+  traceDirSetting?: string;
+}
+
+function isDefaultTraceDir(setting: string): boolean {
+  return path.normalize(setting).replace(/[\\/]+$/, "") === DEFAULT_TRACE_DIR;
+}
+
 /**
  * Point at `agent-strace review` when the session ran on a git branch or
  * commit. A detached HEAD records the branch as `HEAD`, which names no branch.
+ * The command names `--trace-dir` when the store is not the default one.
  */
-export function reviewHint(meta: SessionMeta): ReviewHint | null {
-  const attribution = meta.attribution;
+export function reviewHint(
+  sessionId: unknown,
+  attribution: unknown,
+  traceDirSetting: string = DEFAULT_TRACE_DIR,
+): ReviewHint | null {
+  if (typeof sessionId !== "string" || sessionId === "") {
+    return null;
+  }
   if (typeof attribution !== "object" || attribution === null || Array.isArray(attribution)) {
     return null;
   }
@@ -112,10 +134,12 @@ export function reviewHint(meta: SessionMeta): ReviewHint | null {
   if (!commit && (!branch || branch === "HEAD")) {
     return null;
   }
-  return {
-    text: REVIEW_HINT,
-    command: `agent-strace review ${shellQuote(meta.session_id)}`,
-  };
+  const argv = ["agent-strace"];
+  if (!isDefaultTraceDir(traceDirSetting)) {
+    argv.push("--trace-dir", shellQuote(traceDirSetting));
+  }
+  argv.push("review", shellQuote(sessionId));
+  return { text: REVIEW_HINT, command: argv.join(" ") };
 }
 
 const FILTERS = [
@@ -533,6 +557,7 @@ export function buildReviewModel(
   events: TraceEvent[],
   annotations: ReviewAnnotation[] = [],
   exactHealth?: CliHealth,
+  hintTarget: ReviewHintTarget = {},
 ): ReviewModel {
   const projection = structuralProjection(events, annotations);
   const identity = captureIdentity(meta, events, exactHealth);
@@ -601,7 +626,11 @@ export function buildReviewModel(
     filters: FILTERS.map((id) => ({ id, count: counts.get(id) ?? 0 })),
     items: projection.items,
     unresolved_annotations: projection.unresolvedAnnotations,
-    review_hint: reviewHint(meta),
+    review_hint: reviewHint(
+      hintTarget.sessionId ?? meta.session_id,
+      meta.attribution,
+      hintTarget.traceDirSetting,
+    ),
   };
 }
 
@@ -632,6 +661,7 @@ export function loadStoredReview(
   traceDir: string,
   sessionId: string,
   exactHealth?: CliHealth,
+  traceDirSetting?: string,
 ): ReviewModel {
   const sessionDir = resolveSessionDir(traceDir, sessionId);
   const metaFile = resolveStoredFile(
@@ -669,7 +699,13 @@ export function loadStoredReview(
       throw new Error("Session event data must be an object.");
     }
   }
-  return buildReviewModel(meta, events, loadAnnotations(traceDir, sessionId), exactHealth);
+  return buildReviewModel(
+    meta,
+    events,
+    loadAnnotations(traceDir, sessionId),
+    exactHealth,
+    { sessionId, traceDirSetting },
+  );
 }
 
 function validateStoredSessionId(sessionId: string): void {

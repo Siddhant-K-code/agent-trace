@@ -13,6 +13,7 @@ import * as vscode from "vscode";
 import {
   buildReviewModel,
   CliHealth,
+  DEFAULT_TRACE_DIR,
   loadAnnotations,
   loadStoredReview,
   renderMinimizedReviewHtml,
@@ -77,6 +78,8 @@ export class EventStreamPanel implements vscode.WebviewViewProvider {
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly traceDir: string,
+    // The agentTrace.traceDir setting as configured, for the review hint.
+    private readonly traceDirSetting: string = DEFAULT_TRACE_DIR,
   ) {}
 
   resolveWebviewView(
@@ -150,6 +153,7 @@ export class EventStreamPanel implements vscode.WebviewViewProvider {
         this.traceDir,
         sessionId,
         this.exactHealth.get(sessionId),
+        this.traceDirSetting,
       );
     } catch (error) {
       // Nothing from an earlier review of this session may stay on screen
@@ -181,7 +185,12 @@ export class EventStreamPanel implements vscode.WebviewViewProvider {
         return;
       }
       this._postReview(
-        loadStoredReview(this.traceDir, sessionId, this.exactHealth.get(sessionId)),
+        loadStoredReview(
+          this.traceDir,
+          sessionId,
+          this.exactHealth.get(sessionId),
+          this.traceDirSetting,
+        ),
         null,
       );
     } catch (error) {
@@ -248,6 +257,7 @@ export class EventStreamPanel implements vscode.WebviewViewProvider {
         state.events,
         loadAnnotations(this.traceDir, state.sessionId),
         this.exactHealth.get(state.sessionId),
+        { sessionId: state.sessionId, traceDirSetting: this.traceDirSetting },
       );
       this._postReview(model, state);
     } catch (error) {

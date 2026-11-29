@@ -95,7 +95,7 @@ Missing, ambiguous, and wrong-type relationships stay unresolved. The extension 
 
 A session resumed after it ended has no end or duration until it ends again.
 
-When the session recorded a git branch or commit, the header ends with the next step, `Review what this session proved before you open a PR: agent-strace review <id>`. Run it in the repository whose trace store holds the session. See [review](review.md).
+When the session recorded a git branch or commit, the header ends with the next step, `Review what this session proved before you open a PR: agent-strace review <id>`. When `agentTrace.traceDir` is not `.agent-traces`, the command names it with `--trace-dir`. Run it from the workspace root. See [review](review.md).
 
 The extension asks the installed `agent-strace` CLI for exact evidence health. If the CLI is unavailable, the panel still shows local structural relationship checks and reports health as unknown or partial.
 
