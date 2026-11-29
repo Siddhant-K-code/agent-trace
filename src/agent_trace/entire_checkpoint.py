@@ -28,7 +28,7 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from .agent_transcript_import import _conversation_id
 from .agent_transcript_import import _json_object as _json_line
@@ -604,7 +604,9 @@ def _undated(entire_session_id: str) -> str:
     return dated.group(1) if dated else entire_session_id
 
 
-def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
+def session_id_for(
+    entire_session_id: str, fallback: str, scrub: Callable[[str], str] | None = None,
+) -> tuple[str, str]:
     """Return ``(session_id, conversation_id)`` for an Entire session.
 
     The session is named by the agent's own session ID, the rule of hooks and
@@ -613,12 +615,19 @@ def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
     that ID with the date, which is dropped. When the checkpoint carries no
     usable ID, the name is ``entire-`` and the ID, or ``fallback``, and the
     conversation ID is empty.
+
+    *scrub* rewrites paths and redacts secrets in the whole ID. Text it
+    changes holds a path or a secret, so a name is taken from the ID only
+    when the characters it uses are unchanged; otherwise from ``fallback``.
     """
     native = _undated(entire_session_id)
     session_id = _usable_session_id(native[:16])
+    safe = ""
     if session_id:
-        return session_id, _conversation_id(native, session_id)
-    safe = _SESSION_ID_UNSAFE.sub("-", entire_session_id).strip(".-")
+        if scrub is None or scrub(native)[:16] == session_id:
+            return session_id, _conversation_id(native, session_id)
+    elif scrub is None or scrub(entire_session_id) == entire_session_id:
+        safe = _SESSION_ID_UNSAFE.sub("-", entire_session_id).strip(".-")
     safe = safe or _SESSION_ID_UNSAFE.sub("-", fallback).strip(".-")
     return (SESSION_PREFIX + safe)[:128], ""
 
@@ -664,7 +673,7 @@ def build_session(
 
     entire_session_id = sessions[0].session_id
     session_id, conversation_id = session_id_for(
-        entire_session_id, f"{checkpoint_ids[0]}-{sessions[0].index}",
+        entire_session_id, f"{checkpoint_ids[0]}-{sessions[0].index}", scrub.meta,
     )
     if scrub.meta(conversation_id) != conversation_id:
         # The agent's own ID is kept as it is or not at all: it must hold no path or secret.

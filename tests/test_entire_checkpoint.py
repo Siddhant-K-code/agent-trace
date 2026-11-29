@@ -535,6 +535,19 @@ class TestReadCheckpoint(_EntireRepo):
                 self.assertNotIn("alice", stored)
                 self.assertEqual(TOKEN in stored, not redact)
 
+    def test_session_id_holding_a_path_or_secret_is_not_a_name(self):
+        for native in (TOKEN, f"/{TOKEN}", "/Users/alice/x", f"2025-08-01-{TOKEN}"):
+            with self.subTest(native=native):
+                self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), native)])
+                self.linked_commit(CLAUDE_ID)
+                [session] = self.read(redact=True).sessions
+                meta = session.meta
+                self.assertEqual((meta.session_id, meta.conversation_id),
+                                 (f"entire-{CLAUDE_ID}-0", ""))
+                stored = meta.to_json() + "\n".join(e.to_json() for e in session.events)
+                self.assertNotIn(TOKEN[4:12], stored)
+                self.assertNotIn("alice", stored)
+
     def test_sessions_without_an_agent_session_id_keep_apart(self):
         lines = [_user("2026-01-02T10:00:00Z", "Do it")]
         self.checkpoint(CLAUDE_ID, [_session(lines, ""), _session(lines, "")])
@@ -561,6 +574,20 @@ class TestSessionIds(unittest.TestCase):
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(session_id_for(raw, fallback), (expected, ""))
+
+    def test_name_is_kept_only_where_scrubbing_leaves_the_id(self):
+        def scrub(value: str) -> str:
+            return value.replace("SECRET", "[REDACTED]")
+
+        for raw, expected in (
+            (NATIVE, (LOCAL, NATIVE)),
+            (f"{NATIVE}SECRET", (LOCAL, f"{NATIVE}SECRET")),
+            ("abcSECRET0123456789", ("entire-01JABC-0", "")),
+            ("a/b SECRET", ("entire-01JABC-0", "")),
+            ("a/b c", ("entire-a-b-c", "")),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(session_id_for(raw, "01JABC-0", scrub), expected)
 
 
 class TestTouchedFiles(unittest.TestCase):
