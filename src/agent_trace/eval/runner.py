@@ -16,7 +16,7 @@ from typing import Any, TextIO
 from ..event_data import UnusableTimestampError, require_usable_timestamps
 from ..store import TraceStore
 from .config import EvalConfig, EvalCriterionConfig, load_config, load_gate_config
-from .results import save_eval_results
+from .results import _finite, save_eval_results
 from .scorers import (
     MetricError,
     MetricValue,
@@ -391,18 +391,28 @@ def save_gate_baseline(path: str | Path, report: GateReport) -> None:
     baseline_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
-def load_gate_baseline(path: str | Path) -> dict[str, MetricValue]:
-    """Load a named baseline, accepting both versioned and flat mappings."""
+def _read_baseline_object(path: str | Path) -> dict[str, Any]:
+    """Read a baseline file's JSON object, or raise ValueError saying why not."""
 
     baseline_path = Path(path)
     try:
         data = json.loads(baseline_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise ValueError(f"baseline not found: {baseline_path}") from None
-    except (OSError, json.JSONDecodeError) as exc:
+    # ValueError covers bad JSON, text that is not UTF-8 and an int too long
+    # to read. RecursionError is JSON nested too deeply.
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"could not read baseline {baseline_path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"baseline {baseline_path} must be a JSON object")
+    return data
+
+
+def load_gate_baseline(path: str | Path) -> dict[str, MetricValue]:
+    """Load a named baseline, accepting both versioned and flat mappings."""
+
+    baseline_path = Path(path)
+    data = _read_baseline_object(baseline_path)
     raw_scores = data.get("scores", data)
     if not isinstance(raw_scores, dict):
         raise ValueError(f"baseline {baseline_path} has invalid scores")
@@ -566,14 +576,17 @@ def cmd_eval_compare(args: argparse.Namespace) -> int:
 
 
 def _load_baseline(path: str) -> dict[str, float]:
-    """Load a saved baseline: {scorer_name: score}."""
-    p = Path(path)
-    if not p.exists():
-        return {}
-    try:
-        return json.loads(p.read_text())
-    except Exception:
-        return {}
+    """Load a baseline that `eval ci --save-baseline` saved: {scorer: score}.
+
+    Raises ValueError when the file is missing or cannot be read, is not a
+    JSON object, or holds a score that is not a finite number.
+    """
+    scores: dict[str, float] = {}
+    for name, value in _read_baseline_object(path).items():
+        if not _finite(value):
+            raise ValueError(f"baseline score for {name!r} must be a finite number")
+        scores[name] = float(value)
+    return scores
 
 
 def _save_baseline(path: str, report: "EvalReport") -> None:
@@ -664,7 +677,11 @@ def cmd_eval_ci(args: argparse.Namespace) -> int:
     baseline_path = getattr(args, "baseline", None)
     baseline: dict[str, float] = {}
     if baseline_path:
-        baseline = _load_baseline(baseline_path)
+        try:
+            baseline = _load_baseline(baseline_path)
+        except ValueError as exc:
+            sys.stderr.write(f"Baseline error: {exc}\n")
+            return 1
 
     tolerance = float(getattr(args, "tolerance", 0.0) or 0.0)
 

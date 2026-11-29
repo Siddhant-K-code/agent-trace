@@ -1,5 +1,7 @@
 """Tests for eval extensions: LLM judge scorer, dataset auto-sampling, eval --ci baseline."""
 
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -434,15 +436,66 @@ class TestEvalCiBaseline(unittest.TestCase):
         self.assertAlmostEqual(loaded["no_errors"], 1.0)
         self.assertAlmostEqual(loaded["cost_under"], 0.8)
 
-    def test_load_missing_baseline_returns_empty(self):
-        loaded = _load_baseline("/nonexistent/path/baseline.json")
-        self.assertEqual(loaded, {})
+    def _baseline_file(self, content: str | bytes) -> str:
+        path = Path(self.tmp) / "baseline.json"
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding="utf-8")
+        return str(path)
 
-    def test_load_malformed_baseline_returns_empty(self):
-        path = str(Path(self.tmp) / "bad.json")
-        Path(path).write_text("not json")
+    def test_load_missing_baseline_is_refused(self):
+        path = str(Path(self.tmp) / "missing.json")
+        with self.assertRaisesRegex(ValueError, "baseline not found"):
+            _load_baseline(path)
+
+    def test_load_malformed_baseline_is_refused(self):
+        path = self._baseline_file("not json")
+        with self.assertRaisesRegex(ValueError, "could not read baseline"):
+            _load_baseline(path)
+
+    def test_load_refuses_a_file_it_cannot_read(self):
+        cases = {
+            "empty": b"",
+            "nested too deeply": b"[" * 1_000_000 + b"]" * 1_000_000,
+            "not UTF-8": b'{"no_errors": 1.0, "note": "\xff"}',
+            "UTF-8 BOM": b'\xef\xbb\xbf{"no_errors": 1.0}',
+        }
+        for label, content in cases.items():
+            with self.subTest(label):
+                path = self._baseline_file(content)
+                with self.assertRaisesRegex(ValueError, "could not read baseline"):
+                    _load_baseline(path)
+        with self.subTest("directory"):
+            with self.assertRaisesRegex(ValueError, "could not read baseline"):
+                _load_baseline(self.tmp)
+
+    def test_load_refuses_a_file_that_is_not_a_json_object(self):
+        for text in ("[]", "[1]", '"text"', "null", "1"):
+            with self.subTest(text=text):
+                path = self._baseline_file(text)
+                with self.assertRaisesRegex(ValueError, "must be a JSON object"):
+                    _load_baseline(path)
+
+    def test_load_refuses_a_score_that_is_not_a_finite_number(self):
+        values = (
+            "NaN", "Infinity", "-Infinity", "1e400", "1" + "0" * 400,
+            "true", "false", "null", '"1.0"', '{"score": 1.0}', "[1.0]",
+        )
+        for value in values:
+            with self.subTest(value=value[:12]):
+                path = self._baseline_file('{"no_errors": %s}' % value)
+                with self.assertRaisesRegex(
+                    ValueError, "baseline score for 'no_errors' must be a finite number"
+                ):
+                    _load_baseline(path)
+
+    def test_load_reads_ints_as_floats_and_keeps_other_scorers(self):
+        path = self._baseline_file('{"no_errors": 1, "retired": 0.5}')
         loaded = _load_baseline(path)
-        self.assertEqual(loaded, {})
+        self.assertEqual(loaded, {"no_errors": 1.0, "retired": 0.5})
+        self.assertIs(type(loaded["no_errors"]), float)
+        self.assertEqual(_load_baseline(self._baseline_file("{}")), {})
 
     def test_github_summary_written(self):
         report = _make_report([
@@ -535,6 +588,95 @@ class TestEvalCiBaseline(unittest.TestCase):
             self.assertFalse((Path(self.tmp) / ".agent-traces" / "eval-summary.md").exists())
         finally:
             os.unlink(gha_path)
+
+
+class TestEvalCiBaselineCommand(unittest.TestCase):
+    """`eval ci --baseline` fails when it cannot use the baseline file."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.trace_dir = str(self.tmp / "traces")
+        self.store = TraceStore(self.trace_dir)
+        # 100 seconds against a 60 second limit scores 0.6, which passes 0.5.
+        _add_session(self.store, "ci-session", [_tool("Bash", 1_000.0), _tool("Read", 1_100.0)])
+        self.config = self.tmp / "evals.yaml"
+        self.config.write_text(
+            "scorers:\n  - type: duration_under\n    max_seconds: 60\n    threshold: 0.5\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _baseline(self, text: str) -> str:
+        path = self.tmp / "baseline.json"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def _ci(self, *extra: str) -> tuple[int, str]:
+        from agent_trace.cli import build_parser
+        from agent_trace.eval import cmd_eval
+
+        args = build_parser().parse_args([
+            "--trace-dir", self.trace_dir, "eval", "ci", "ci-session",
+            "--config", str(self.config), "--tolerance", "0.05", *extra,
+        ])
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = cmd_eval(args)
+        return code, stderr.getvalue()
+
+    def test_missing_baseline_fails_after_the_table_and_eval_json(self):
+        missing = str(self.tmp / "missing.json")
+        code, stderr = self._ci("--baseline", missing)
+        self.assertEqual(code, 1)
+        self.assertIn(f"Baseline error: baseline not found: {missing}\n", stderr)
+        self.assertIn("duration_under", stderr)
+        self.assertNotIn("CI: PASS", stderr)
+        self.assertTrue(self.store.eval_results_path("ci-session").exists())
+
+    def test_baseline_score_that_is_not_a_finite_number_fails(self):
+        for value in ("NaN", "-Infinity", "false", "null"):
+            with self.subTest(value=value):
+                code, stderr = self._ci("--baseline", self._baseline('{"duration_under": %s}' % value))
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    "Baseline error: baseline score for 'duration_under' must be a finite number",
+                    stderr,
+                )
+                self.assertNotIn("CI: PASS", stderr)
+
+    def test_refused_baseline_writes_no_github_summary(self):
+        summary = self.tmp / "summary.md"
+        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            code, stderr = self._ci(
+                "--baseline", self._baseline('{"duration_under": NaN}'), "--github-summary"
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("Baseline error: ", stderr)
+        self.assertFalse(summary.exists())
+
+    def test_save_baseline_does_not_read_baseline(self):
+        saved = self.tmp / "saved.json"
+        code, stderr = self._ci(
+            "--baseline", str(self.tmp / "missing.json"), "--save-baseline", str(saved)
+        )
+        self.assertEqual(code, 0)
+        self.assertNotIn("Baseline error", stderr)
+        self.assertEqual(json.loads(saved.read_text(encoding="utf-8")), {"duration_under": 0.6})
+
+    def test_valid_baseline_still_gates_on_regression(self):
+        cases = (
+            ('{"duration_under": 1}', 1),
+            ('{"duration_under": 0.62, "retired": 1.0}', 0),
+            ("{}", 0),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                code, stderr = self._ci("--baseline", self._baseline(text))
+                self.assertEqual(code, expected, stderr)
+                self.assertNotIn("Baseline error", stderr)
 
 
 if __name__ == "__main__":

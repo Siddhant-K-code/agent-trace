@@ -2233,6 +2233,23 @@ values are raw measurements, such as dollars, seconds, counts or a status, and
 the readers of eval.json take each score as a number from 0 to 1. Its
 `--save-baseline` file keeps its results.
 
+`ci --baseline FILE` fails when a score is more than `--tolerance` below the
+score that `ci --save-baseline` saved for that scorer. The file must be a
+UTF-8 JSON object that maps scorer names to finite numbers. A scorer the file
+does not name is not compared, and a name that no scorer has is ignored. When
+the file is missing or cannot be read, is not a JSON object, or holds a score
+that is not a finite number, `ci` prints `Baseline error: <why>` on stderr and
+exits `1`. It prints the table and saves eval.json first, and writes no
+`--github-summary`. A file that the direct command's `--save-baseline` wrote
+holds text and an object, so `ci` refuses it. Earlier versions compared none
+of its scores and passed. They also passed when the file was missing or could
+not be read, or held a score of NaN, -Infinity, false or null. Some other
+files stopped `ci` with a traceback. `--save-baseline` saves and exits `0`
+without reading `--baseline`.
+
+The direct command's `--baseline` prints `Baseline error: <why>` and exits `1`
+for JSON nested too deeply. Earlier versions stopped with a traceback.
+
 `eval dataset auto` adds sessions from the last `--since` days (default: `7d`)
 that match `--filter` (default: `has-errors`) to
 `<trace-dir>/datasets/NAME.jsonl`, or to

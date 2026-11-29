@@ -333,6 +333,19 @@ class TestRunEvalGate(GateTestCase):
         self.assertEqual(loaded["no-errors"], 1)
         self.assertEqual(loaded["completed"], "completed")
 
+    def test_baseline_file_it_cannot_read_is_refused(self):
+        path = Path(self.tmp.name) / "baseline.json"
+        cases = {
+            "nested too deeply": b"[" * 1_000_000 + b"]" * 1_000_000,
+            "not UTF-8": b'{"no-errors": "\xff"}',
+            "an int too long to read": b'{"no-errors": ' + b"1" * 5000 + b"}",
+        }
+        for label, content in cases.items():
+            with self.subTest(label):
+                path.write_bytes(content)
+                with self.assertRaisesRegex(ValueError, "could not read baseline"):
+                    load_gate_baseline(path)
+
     def test_github_summary_markdown(self):
         report = run_eval_gate(self.store, self.meta.session_id, self._config())
         path = Path(self.tmp.name) / "summary.md"
