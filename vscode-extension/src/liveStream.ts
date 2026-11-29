@@ -14,15 +14,7 @@
  */
 
 import * as vscode from "vscode";
-
-function _nonce(): string {
-  let text = "";
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  for (let i = 0; i < 32; i++) {
-    text += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return text;
-}
+import { makeNonce } from "./nonce";
 
 export function renderLiveStreamHtml(endpoint: string, nonce: string): string {
   const sseUrl = endpoint ? `${endpoint.replace(/\/$/, "")}/events/stream` : "";
@@ -291,7 +283,7 @@ export class LiveStreamPanel extends vscode.Disposable {
       }
     );
 
-    const nonce = _nonce();
+    const nonce = makeNonce();
     panel.webview.html = renderLiveStreamHtml(endpoint, nonce);
 
     panel.webview.onDidReceiveMessage((msg) => {

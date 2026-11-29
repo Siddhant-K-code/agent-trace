@@ -703,7 +703,6 @@ def cmd_lint(args: argparse.Namespace) -> int:
     if lint_all:
         sessions = store.list_sessions()
         if since_str:
-            import time as _time
             cutoff = _parse_since(since_str)
             # A start that is not a usable time is in no window.
             sessions = [

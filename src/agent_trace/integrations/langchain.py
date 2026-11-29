@@ -98,8 +98,7 @@ def instrument_langchain(agent_name: str = "langchain") -> None:
             "Install it with: pip install langchain-core"
         ) from exc
 
-    from ._base import _get_store, _get_or_create_session, emit
-    from ..models import EventType
+    from ._base import _get_store
 
     store = _get_store()
 

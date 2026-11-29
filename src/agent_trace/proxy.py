@@ -24,7 +24,6 @@ proxy cannot trace is still forwarded, and the next one is traced as usual.
 from __future__ import annotations
 
 import contextlib
-import io
 import json
 import os
 import select

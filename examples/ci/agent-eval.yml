@@ -1,14 +1,26 @@
 # Agent eval CI workflow
 #
-# Runs eval scorers on every PR that touches agent config files.
-# Fails the PR if any scorer drops below its threshold.
+# Runs the eval gate on every PR that touches agent config files.
+# Fails the PR if a criterion fails, or if a score regresses from the
+# baseline beyond the tolerance.
 # Posts a score summary to the GitHub Actions step summary.
 # The Action also runs the reviewability check and comments on the PR.
 #
 # Prerequisites:
 #   1. Capture at least one session: agent-strace record -- <your-agent-command>
-#   2. Save a baseline: agent-strace eval ci --save-baseline .agent-traces/baselines/main.json
-#   3. Commit .agent-evals.yaml and .agent-traces/baselines/main.json to the repo
+#   2. List your criteria under evals: in .agent-evals.yaml, as in
+#      https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/commands.md#eval
+#   3. Save a baseline: agent-strace eval --save-baseline .agent-evals-baseline.json
+#   4. Commit the config, the baseline and the session. A session can hold
+#      prompts and tool output, so check it first with
+#      agent-strace replay <session-id>. .agent-traces/ ignores itself in
+#      git, so the session needs -f:
+#        git add .agent-evals.yaml .agent-evals-baseline.json
+#        git add -f .agent-traces/<session-id>
+#
+# The gate scores the latest session in .agent-traces/, so commit a new
+# session with each PR that changes agent behavior. To accept new scores,
+# save the baseline again and commit it with the PR.
 
 name: Agent eval
 
@@ -23,6 +35,7 @@ on:
       - "CLAUDE.md"
       - ".claude/**"
       - ".agent-evals.yaml"
+      - ".agent-evals-baseline.json"
       - ".agent-traces/**"
 
 jobs:
@@ -32,43 +45,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The checkout holds the sessions committed with git add -f. To score
+      # sessions kept elsewhere, restore them into .agent-traces/ here, for
+      # example from an artifact.
+
       # Uses the reusable action bundled with agent-trace.
       # Results appear in the GitHub Actions step summary automatically.
       - name: Run agent-trace review and evals
-        uses: Siddhant-K-code/agent-trace@v0.128.0
+        uses: Siddhant-K-code/agent-trace@v0.129.0
         with:
-          baseline: .agent-traces/baselines/main.json
+          baseline: .agent-evals-baseline.json
           tolerance: "0.05"
-        env:
-          # Required only if using the llm_judge scorer.
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-
-  # Update the baseline on every merge to main so future PRs compare against it.
-  update-baseline:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install agent-strace
-        run: pip install agent-strace
-
-      - name: Save new baseline
-        run: |
-          mkdir -p .agent-traces/baselines
-          agent-strace eval ci \
-            --save-baseline .agent-traces/baselines/main.json
-
-      - name: Commit updated baseline
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .agent-traces/baselines/main.json
-          git diff --staged --quiet || git commit -m "chore: update eval baseline [skip ci]"
-          git push

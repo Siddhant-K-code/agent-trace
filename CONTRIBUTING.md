@@ -15,6 +15,15 @@ python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
 
+The `Tests` workflow also lints `src/` and `fuzz/` with
+[ruff](https://docs.astral.sh/ruff/), using the rules in `pyproject.toml`. ruff
+is not a dependency of agent-strace. To run it locally:
+
+```bash
+python -m pip install --require-hashes -r .github/requirements/lint.txt
+ruff check
+```
+
 VS Code extension changes also require:
 
 ```bash

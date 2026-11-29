@@ -8,16 +8,15 @@ covers exactly the files read/written and commands run. The output is a valid
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
 from .event_data import object_field, require_object_event_data, str_field
 from .inert import inert
-from .models import EventType, TraceEvent
+from .models import EventType
 from .store import TraceStore
 
 

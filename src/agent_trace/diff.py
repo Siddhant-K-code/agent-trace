@@ -11,7 +11,6 @@ Three modes:
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from dataclasses import dataclass, field
@@ -23,7 +22,7 @@ from .event_data import (
     require_usable_timestamps,
     str_field,
 )
-from .explain import PHASE_DATA_EVENT_TYPES, Phase, build_phases, explain_session
+from .explain import PHASE_DATA_EVENT_TYPES, Phase, explain_session
 from .inert import inert
 from .models import EventType, usable_count, usable_text
 from .store import TraceStore
@@ -635,7 +634,6 @@ def compare_sessions(
             files_b = set(pb.files_read + pb.files_written)
             diff_files = (files_a ^ files_b) - {""}
             if diff_files:
-                sample = sorted(diff_files)[:2]
                 divergence_points.append((
                     i + 1,
                     f"{pa.name} (used {', '.join(sorted(files_a - files_b)[:2]) or '—'})",

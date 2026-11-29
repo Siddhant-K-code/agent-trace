@@ -10,7 +10,7 @@ import argparse
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, TextIO
+from typing import TextIO
 
 from .event_data import (
     object_field,
@@ -19,7 +19,7 @@ from .event_data import (
     str_field,
 )
 from .inert import inert
-from .models import EventType, SessionMeta, TraceEvent, usable_number
+from .models import EventType, TraceEvent, usable_number
 from .review_hint import maybe_print_review_hint
 from .store import TraceStore
 from .subagent import describe_subagent, in_session_subagents

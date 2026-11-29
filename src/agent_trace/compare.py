@@ -13,13 +13,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import asdict
-from typing import TextIO
 
 from .diff import compare_sessions, format_compare, CompareReport
 from .event_data import require_object_event_data, require_usable_timestamps
 from .inert import inert
-from .models import EventType, SessionMeta, usable_text
+from .models import EventType, usable_text
 from .store import TraceStore
 
 
@@ -177,7 +175,6 @@ def cmd_compare(args: argparse.Namespace) -> int:
     tag = getattr(args, "tag", None)
     last = getattr(args, "last", 2)
     rerun = getattr(args, "rerun", False)
-    model = getattr(args, "model", None)
 
     # Resolve the two session IDs
     session_a: str | None = None

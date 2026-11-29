@@ -13,7 +13,6 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timezone
-from typing import TextIO
 
 from .cost import cost_inputs_captured, estimate_cost
 from .disclosure import (
@@ -33,7 +32,6 @@ from .evidence_packet import EvidencePacket, build_evidence_packet
 from .explain import ExplainResult, build_phases
 from .models import (
     EventType,
-    SessionMeta,
     TraceEvent,
     usable_count,
     usable_number,

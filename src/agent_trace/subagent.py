@@ -404,7 +404,6 @@ def format_tree(
 
     for event in node.events:
         ts_str = _fmt_offset(base_ts, event.timestamp)
-        etype = event.event_type.value
 
         if event.event_type == EventType.TOOL_CALL:
             tool_name = str_field(event.data, "tool_name", "?")
