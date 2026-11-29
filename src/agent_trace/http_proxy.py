@@ -180,7 +180,7 @@ _ORIGIN_REFUSED_LOG = (
 # An Origin value: http or https, a host as in a Host value, then an
 # optional port of digits. Nothing may follow, not even "/".
 _ORIGIN_VALUE = re.compile(
-    r"https?://(\[[^\]]*\]|[^\[\]:]*)(?::[0-9]+)?", re.IGNORECASE
+    r"https?://(\[[^\[\]]*\]|[^\[\]:]*)(?::[0-9]+)?", re.IGNORECASE
 )
 _IPV4_LOOPBACK = ipaddress.IPv4Network("127.0.0.0/8")
 _IPV6_LOOPBACK = ipaddress.IPv6Address("::1")

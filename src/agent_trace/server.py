@@ -232,9 +232,9 @@ _ORIGIN_REFUSED = {
     "error": "POST with an Origin header refused: browser requests are not accepted"
 }
 
-# A Host value: a bracketed IPv6 literal or a name without brackets or
-# colons, then an optional port of digits.
-_HOST_VALUE = re.compile(r"(\[[^\]]*\]|[^\[\]:]*)(?::[0-9]+)?")
+# A Host value: a bracketed IPv6 literal with no brackets inside, or a name
+# without brackets or colons, then an optional port of digits.
+_HOST_VALUE = re.compile(r"(\[[^\[\]]*\]|[^\[\]:]*)(?::[0-9]+)?")
 _HOST_LABEL = re.compile(r"[A-Za-z0-9-]+")
 
 
