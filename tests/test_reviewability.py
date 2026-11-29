@@ -1433,6 +1433,12 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual(self.link(changed=changed), [])
         report = build_report(self.store, [], Threshold(), branch=BRANCH, changed_files=changed)
         self.assertEqual(report.to_dict()["evidence"], "none")
+        # Scope still lists the PR's files, and stays inconclusive.
+        scope = self.finding(report, "scope")
+        self.assertEqual(scope.status, "inconclusive")
+        self.assertEqual((scope.facts["pr_files"], scope.facts["pr_files_not_written"]),
+                         (2, ["src/api.py", "src/auth.py"]))
+        self.assertIn("(2 of 2): `src/api.py`, `src/auth.py`", render_markdown(report))
 
     def test_file_overlap_beats_a_closer_session(self):
         self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)

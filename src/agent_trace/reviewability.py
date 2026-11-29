@@ -1745,9 +1745,10 @@ def _with_pr_files(
     """List the PR's changed files that no linked session wrote, as facts.
 
     ``pr_files_not_written`` holds the first 50 paths and
-    ``pr_files_not_written_count`` the full count.
+    ``pr_files_not_written_count`` the full count. With no linked session,
+    every changed file is listed.
     """
-    if changed_files is None or not sessions:
+    if changed_files is None:
         return finding
     written = [
         path for session in sessions for path in session_file_activity(session.events).written

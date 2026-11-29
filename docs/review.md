@@ -267,9 +267,10 @@ The Scope finding then lists the changed files no linked session wrote, in
 text and markdown as "Changed in the PR, not written by a linked session" (5
 paths, then a count) and in JSON as `facts.pr_files_not_written`, with
 `facts.pr_files` the number of changed files. JSON lists at most 50 paths;
-`facts.pr_files_not_written_count` is the full count. It does not change
-Scope's status. A PR that changes more than 10,000 files is treated as one
-whose files are unknown.
+`facts.pr_files_not_written_count` is the full count. With no linked
+session, every changed file is listed. It does not change Scope's status. A
+PR that changes more than 10,000 files is treated as one whose files are
+unknown.
 
 ### Evidence
 
