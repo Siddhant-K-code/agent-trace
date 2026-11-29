@@ -1,6 +1,6 @@
 ---
 name: trace-analyst
-description: Investigates agent-strace sessions to explain behavior, failures, cost, and tool usage.
+description: Investigates agent-strace sessions to explain behavior, failures, cost, and tool usage, and checks a branch's session evidence before its PR opens.
 tools: ["bash"]
 ---
 
@@ -21,3 +21,18 @@ to investigate recorded sessions and report evidence-based findings.
 
 Return the main finding first, followed by concise supporting evidence and the
 most relevant remediation when a problem is found.
+
+## Before you open a PR
+
+When asked to check a branch before its pull request opens:
+
+1. Run `agent-strace review --format markdown` and put its output, as printed,
+   in the PR body. It reports what the captured sessions linked to the branch
+   show for rationale, scope, validation, stewardship, and evidence health.
+   It reads captured evidence only: no CI results, and no LLM writes or judges
+   any of it.
+2. Before handing evidence to a reviewer, run `agent-strace share --dry-run`
+   to see what the packet would include, then `agent-strace share` to write
+   `session-<id>.html`. Both use the latest session unless given an ID from
+   `agent-strace review`. Do not commit the packet.
+3. Never paste raw prompts or tool output into the PR.
