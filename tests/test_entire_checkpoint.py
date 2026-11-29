@@ -921,6 +921,18 @@ class TestImportEntire(_EntireRepo):
         )
         self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
 
+    def test_session_whose_events_were_not_written_is_imported_on_retry(self):
+        with patch.object(TraceStore, "append_events", side_effect=OSError("No space left on device")):
+            code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
+                      "No space left on device", err)
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertRegex(err, rf"^Imported session {LOCAL} \(Claude Code, \d+ events\)")
+        self.assertTrue(self.snapshot(LOCAL)[1])
+
     def test_stored_session_with_a_non_text_conversation_id_does_not_stop_the_import(self):
         store = TraceStore(self.trace_dir)
         store.create_session(SessionMeta(session_id="other1", agent_name="x", started_at=1.0))

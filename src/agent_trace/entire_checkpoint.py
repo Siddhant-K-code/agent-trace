@@ -25,6 +25,7 @@ import bisect
 import contextlib
 import json
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -933,7 +934,14 @@ def import_session(
         raise ValueError(f"session {native} was erased and cannot be recreated")
     if store.create_session(session.meta, if_missing=True) is None:
         return False
-    store.append_events(session.meta.session_id, session.events)
+    try:
+        store.append_events(session.meta.session_id, session.events)
+    except BaseException:
+        # A session left with metadata and no events would be skipped as
+        # already imported on every retry, so the one created here is removed.
+        with contextlib.suppress(OSError, ValueError), store.write_lock():
+            shutil.rmtree(store._session_dir(session.meta.session_id), ignore_errors=True)
+        raise
     if stored is not None:
         stored.add(session.meta.session_id)
         if native:
