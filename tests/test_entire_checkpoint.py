@@ -550,7 +550,7 @@ class TestSessionIds(unittest.TestCase):
                 self.assertEqual(session_id_for(raw, fallback), (expected, ""))
 
 
-class TestInferRoot(unittest.TestCase):
+class TestTouchedFiles(unittest.TestCase):
     @staticmethod
     def lines(*paths: str) -> list[dict]:
         return [_assistant("2026-01-02T10:00:01Z", [
@@ -571,6 +571,20 @@ class TestInferRoot(unittest.TestCase):
         started = time.monotonic()
         self.assertEqual(entire_checkpoint.infer_root(lines, touched), ROOT)
         # Comparing every pair is 900 million suffix checks.
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_touched_files_are_deduplicated_in_linear_time(self):
+        count = 100_000
+        touched = [f"pkg{i}/mod.py" for i in range(count)]
+        metadata = _session([], files_touched=touched + touched[:3])["metadata"]
+        part = entire_checkpoint.CheckpointSession(
+            0, metadata, [_user("2026-01-02T10:00:00Z", "Do it")], None, [],
+        )
+        checkpoint = entire_checkpoint.Checkpoint(CLAUDE_ID, "ref", {}, [part])
+        started = time.monotonic()
+        session = entire_checkpoint.build_session([(checkpoint, part, None)], redact=False)
+        self.assertEqual(session.events[0].data["files_touched"], touched)
+        # Checking each path against a list of those seen is 5 billion comparisons.
         self.assertLess(time.monotonic() - started, 10)
 
 

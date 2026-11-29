@@ -647,9 +647,11 @@ def build_session(
     ))
     author = next((link.author_email for _, _, link in parts if link and link.author_email), "")
     files_touched: list[str] = []
+    seen_touched: set[str] = set()
     for part in sessions:
         for path in _list(part.metadata.get("files_touched")):
-            if isinstance(path, str) and path not in files_touched:
+            if isinstance(path, str) and path not in seen_touched:
+                seen_touched.add(path)
                 files_touched.append(path)
     lines = _merge_lines(sessions)
     scrub = _Scrubber(infer_root(lines, files_touched), redact)
