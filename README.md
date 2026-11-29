@@ -84,7 +84,6 @@ jobs:
       - uses: Siddhant-K-code/agent-trace@v0.129.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
-          cognitive-debt: report
 ```
 
 With the defaults, the Action reviews on every run and comments on `pull_request` events. A comment it cannot post is a warning, not a failure.

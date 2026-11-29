@@ -19,7 +19,10 @@ handling fails.
 
 The PR Evidence Action can generate both files for the linked review session,
 upload them with the minimized Evidence Packet, and treat `unknown` as
-unavailable rather than passing. See [PR reviewability](review.md#cognitive-debt).
+unavailable rather than passing. Its `cognitive-debt` input defaults to
+`auto`, which is off on pull request events: open pull requests are not read,
+so before merge the report cannot see the review. Run it on the default branch
+after merge or on a schedule. See [PR reviewability](review.md#cognitive-debt).
 
 ## Reviewed, unreviewed, and unknown
 

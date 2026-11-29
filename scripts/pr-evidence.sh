@@ -22,7 +22,8 @@
 #   REVIEW_NOTE              true (default) to fetch refs/notes/agent-strace and
 #                            read the review note when no session is found (check)
 #   REVIEW_DISCLOSURE        --disclosure off, report, or check, empty uses config (check)
-#   COGNITIVE_DEBT_MODE      false, report, or check
+#   COGNITIVE_DEBT_MODE      false, report, check, or auto (default): auto is false
+#                            on pull_request and pull_request_target, else report
 #   ARTIFACT_URL             https URL of the uploaded evidence artifact (check)
 #   REVIEW_POST_COMMENT      true to post or update the PR comment (check)
 #   PR_COMMENT_FAILURE       warning to report a failed post as a warning and
@@ -37,7 +38,7 @@ trace_dir="${AGENT_TRACE_DIR:-.agent-traces}"
 base_tmp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 dir="${PR_EVIDENCE_DIR:-$base_tmp/agent-trace-pr-evidence}"
 output_file="${GITHUB_OUTPUT:-/dev/null}"
-cognitive_mode="${COGNITIVE_DEBT_MODE:-report}"
+cognitive_mode="${COGNITIVE_DEBT_MODE:-auto}"
 note_mode="${REVIEW_NOTE:-true}"
 notes_ref="refs/notes/agent-strace"
 git_ai_ref="refs/notes/ai"
@@ -62,11 +63,22 @@ has_sessions() {
   find "$trace_dir" -mindepth 2 -name meta.json -print -quit 2>/dev/null | grep -q .
 }
 
+# cognitive-debt reads GitHub reviews of merged pull requests only, so before
+# merge it cannot see the review. auto turns it off on a pull request event.
 check_cognitive_mode() {
   case "$cognitive_mode" in
     false | report | check) ;;
+    auto)
+      case "${GITHUB_EVENT_NAME:-}" in
+        pull_request | pull_request_target)
+          cognitive_mode=false
+          echo "Cognitive debt is off on ${GITHUB_EVENT_NAME}: it does not read open pull requests, so it cannot see this review. Run it on the default branch after merge or on a schedule."
+          ;;
+        *) cognitive_mode=report ;;
+      esac
+      ;;
     *)
-      echo "::error::cognitive-debt must be false, report, or check."
+      echo "::error::cognitive-debt must be false, report, check, or auto."
       exit 2
       ;;
   esac

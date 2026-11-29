@@ -3245,6 +3245,14 @@ tool calls, files read and changed, lint findings, errors, redundant reads, and
 replay commands. An embedded marker makes repeated runs update the existing
 comment.
 
+With `--review`, the comment leads with the check result and why, then the
+evidence headline, each linked session with its source (agent-trace session,
+review note, or Entire checkpoint) and how it was linked, and the five
+findings. The session table, file activity, flags, and replay commands follow
+in a collapsed **Session details** block, where the Cost and Model rows are
+left out when no linked session captured them. Every linked session is
+summarized. Without `--review`, the layout is unchanged.
+
 Without a session, `pr-comment` exits 1 with `No agent-trace sessions found`.
 With `--review` and no named session, it still renders: the comment says no
 agent-trace session was linked, shows the five findings as the review reports
@@ -3273,7 +3281,7 @@ on macOS); paths outside it keep only their last three components.
 | `--pr NUMBER` | Override the PR/MR number inferred from CI or the current branch |
 | `--api-url URL` | GitHub Enterprise or self-hosted GitLab API base URL |
 | `--share-url URL` | Optional HTML replay URL; `{session_id}` is replaced for each session |
-| `--review` | Add the [reviewability](review.md) table to the comment and exit 1 when the threshold fails |
+| `--review` | Lead the comment with the [reviewability](review.md) check result and findings, move the session summary into a collapsed block, and exit 1 when the threshold fails |
 | `--fail-on STATUSES` | With `--review`: statuses that fail. See [`review`](#review). |
 | `--min-confidence low\|medium\|high` | With `--review`: lowest confidence that can fail |
 | `--findings NAMES` | With `--review`: findings the threshold applies to |
@@ -4271,7 +4279,7 @@ workflow.
 | `review-commits` | none | Git revision range for [external evidence](evidence-health.md#external-evidence), such as `origin/${{ github.base_ref }}..HEAD`. Needs `fetch-depth: 0`. Also the commit messages the disclosure check reads. |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export in the workspace, for external evidence |
 | `review-disclosure` | none | With `review`: `off`, `report`, or `check`, the [disclosure check](review.md#disclosure). `check` also fails on `evidence_not_declared` or `agent_signoff`. Empty uses the config file, then `off`. |
-| `cognitive-debt` | `report` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. |
+| `cognitive-debt` | `auto` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. `auto` is `false` on `pull_request` and `pull_request_target` and `report` on other events: cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge or on a schedule. |
 
 | Output | Description |
 |---|---|
