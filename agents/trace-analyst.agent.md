@@ -31,8 +31,13 @@ When asked to check a branch before its pull request opens:
    show for rationale, scope, validation, stewardship, and evidence health.
    It reads captured evidence only: no CI results, and no LLM writes or judges
    any of it.
-2. Before handing evidence to a reviewer, run `agent-strace share --dry-run`
+2. If CI runs the agent-trace Action with `review`, run
+   `agent-strace review --publish-note` after the last commit, then
+   `git push origin refs/notes/agent-strace`. The note carries the findings
+   and event hashes, not prompts or tool content, so CI can review without the
+   trace directory. CI shows them as reported by the author's machine.
+3. Before handing evidence to a reviewer, run `agent-strace share --dry-run`
    to see what the packet would include, then `agent-strace share` to write
    `session-<id>.html`. Both use the latest session unless given an ID from
    `agent-strace review`. Do not commit the packet.
-3. Never paste raw prompts or tool output into the PR.
+4. Never paste raw prompts or tool output into the PR.

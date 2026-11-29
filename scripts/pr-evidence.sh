@@ -14,6 +14,8 @@
 #   REVIEW_MIN_CONFIDENCE    --min-confidence value, empty uses config
 #   REVIEW_COMMITS           --commits range for external trailers (check)
 #   REVIEW_OTEL_LOGS         --otel-logs Claude Code OTel export (check)
+#   REVIEW_NOTE              true (default) to fetch refs/notes/agent-strace and
+#                            read the review note when no session is found (check)
 #   COGNITIVE_DEBT_MODE      false, report, or check
 #   ARTIFACT_URL             https URL of the uploaded evidence artifact (check)
 #   REVIEW_POST_COMMENT      true to post or update the PR comment (check)
@@ -28,6 +30,8 @@ base_tmp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 dir="${PR_EVIDENCE_DIR:-$base_tmp/agent-trace-pr-evidence}"
 output_file="${GITHUB_OUTPUT:-/dev/null}"
 cognitive_mode="${COGNITIVE_DEBT_MODE:-report}"
+note_mode="${REVIEW_NOTE:-true}"
+notes_ref="refs/notes/agent-strace"
 
 packet="$dir/evidence-packet.html"
 debt_json="$dir/cognitive-debt.json"
@@ -101,6 +105,55 @@ sys.exit(0 if shows is True else 1)
 ' "$1"
 }
 
+# Succeed when review JSON was built from a review note.
+note_used() {
+  python3 -c '
+import json, sys
+try:
+    state = json.load(open(sys.argv[1], encoding="utf-8"))["note"]["state"]
+except Exception:
+    state = None
+sys.exit(0 if state == "used" else 1)
+' "$1"
+}
+
+check_note_mode() {
+  case "$note_mode" in
+    true | false) ;;
+    *)
+      echo "::error::review-note must be true or false."
+      exit 2
+      ;;
+  esac
+}
+
+# Fetch the review notes ref from the repository the pull request head came
+# from: the fork for a fork pull request, else origin. A failed fetch is not
+# an error; the review then reports that no note was found.
+fetch_note() {
+  local source head_repo server
+  head_repo="${PR_HEAD_REPOSITORY:-}"
+  source=origin
+  if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
+    server="${GITHUB_SERVER_URL:-https://github.com}"
+    if ! [[ "$head_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "/$head_repo/" == */./* || "/$head_repo/" == */../* ]] \
+      || ! [[ "$server" =~ ^https://[A-Za-z0-9.:-]+$ ]]; then
+      echo "::warning::Not fetching the review note: the head repository name is not valid."
+      return 0
+    fi
+    source="$server/$head_repo.git"
+  fi
+  local fetch=(git -c protocol.version=2 fetch --quiet --no-tags "$source" "+$notes_ref:$notes_ref")
+  if command -v timeout > /dev/null 2>&1; then
+    fetch=(timeout 120 "${fetch[@]}")
+  fi
+  if GIT_TERMINAL_PROMPT=0 "${fetch[@]}" > /dev/null 2>&1; then
+    echo "Fetched $notes_ref from $source."
+  else
+    echo "No review note fetched: $source has no $notes_ref, or it could not be read."
+  fi
+}
+
 prepare() {
   check_cognitive_mode
   mkdir -p "$dir" || exit 2
@@ -145,6 +198,7 @@ prepare() {
 
 check() {
   check_cognitive_mode
+  check_note_mode
   mkdir -p "$dir" || exit 2
 
   args=()
@@ -159,6 +213,10 @@ check() {
   fi
   if [ -n "${REVIEW_OTEL_LOGS:-}" ]; then
     args+=(--otel-logs "$REVIEW_OTEL_LOGS")
+  fi
+  if [ "$note_mode" = "true" ] && ! has_sessions; then
+    fetch_note
+    args+=(--from-note)
   fi
   args+=(--evidence-packet "$packet")
   if [ "$cognitive_mode" != "false" ]; then
@@ -202,10 +260,12 @@ check() {
     head_repo="${PR_HEAD_REPOSITORY:-}"
     if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
       echo "::notice::Skipping PR comment for a fork because pull_request tokens are read-only."
-    elif ! has_sessions && ! external_shows_agent "$review_json"; then
+    elif ! has_sessions && ! note_used "$review_json" && ! external_shows_agent "$review_json"; then
       echo "::notice::No agent-trace sessions found and no external signal shows agent involvement; skipping PR comment."
     elif [ "$status" -le 1 ]; then
-      if ! has_sessions; then
+      if ! has_sessions && note_used "$review_json"; then
+        echo "::notice::No agent-trace sessions found; posting the PR comment from the review note the author published."
+      elif ! has_sessions; then
         echo "::notice::No agent-trace sessions found; posting the PR comment because external evidence shows agent involvement."
       fi
       post_status=0

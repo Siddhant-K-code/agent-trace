@@ -48,6 +48,7 @@ from agent_trace.reviewability import (
     render_markdown,
     runner_summaries,
 )
+from agent_trace.review_note import NOTE_LEAD, NOTES_REF, TRUST_TEXT
 from agent_trace.store import TraceStore
 
 try:
@@ -1403,8 +1404,9 @@ class TestAction(unittest.TestCase):
     def test_composite_action_wires_evidence_steps(self):
         action = (ROOT / "action.yml").read_text()
         for name in ("run-eval", "review", "review-fail-on", "review-min-confidence",
-                     "cognitive-debt"):
+                     "review-note", "cognitive-debt"):
             self.assertIn(f"  {name}:\n", action)
+        self.assertIn("REVIEW_NOTE: ${{ inputs.review-note }}", action)
         for name in ("passed", "summary-path", "review-passed", "review-result",
                      "review-markdown-path", "review-json-path", "evidence-packet-path",
                      "cognitive-debt-json-path", "cognitive-debt-badge-path",
@@ -1678,6 +1680,95 @@ class TestActionScript(unittest.TestCase):
         self.assertIn("- Copilot agent logs: inconclusive (medium).", body)
         self.assertIn("Evidence packet: not generated.", body)
         self.assertNotIn("### What the agent did", body)
+
+    def publish_note_to(self, remote: Path) -> str:
+        """Publish a note from an author clone and push it, as the docs say."""
+        self.init_repo()
+        self.git("checkout", "-q", "-b", BRANCH)
+        self.git("commit", "-q", "--allow-empty", "-m", "agent change")
+        author = TraceStore(str(Path(self.tmp.name) / "author traces"))
+        _good_session(author)
+        published = subprocess.run(
+            [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(author.base_dir),
+             "review", "--publish-note"],
+            cwd=self.work, capture_output=True, text=True,
+            env={**self.env, **self.git_env, "PYTHONPATH": str(ROOT / "src")},
+        )
+        self.assertEqual(published.returncode, 0, published.stderr)
+        self.git("init", "-q", "--bare", str(remote))
+        self.git("push", "-q", str(remote), f"HEAD:refs/heads/{BRANCH}", NOTES_REF)
+        # CI starts from a clone that has no notes.
+        self.git("update-ref", "-d", NOTES_REF)
+        head = self.git("rev-parse", "HEAD")
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"pull_request": {"head": {"sha": head}}}))
+        self.env["GITHUB_EVENT_PATH"] = str(event)
+        return head
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_review_note_from_origin(self):
+        origin = Path(self.tmp.name) / "origin.git"
+        self.publish_note_to(origin)
+        self.git("remote", "add", "origin", str(origin))
+
+        checked = self.check_comment(SHIM_COMMENT_DRY_RUN="1")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn(f"Fetched {NOTES_REF} from origin.", checked.stdout)
+        self.assertIn("posting the PR comment from the review note the author published",
+                      checked.stdout)
+        self.assertIn(NOTE_LEAD, checked.stdout)
+        self.assertIn(TRUST_TEXT, checked.stdout)
+        self.assertIn("--from-note", self.calls("review")[-1])
+        self.assertIn("--from-note", self.calls("pr-comment")[-1])
+        out = self.outputs()
+        self.assertEqual(out["review-result"], "pass")
+        report = json.loads(Path(out["review-json-path"]).read_text())
+        self.assertEqual((report["note"]["state"], report["note"]["match"]), ("used", "head"))
+        self.assertEqual(report["sessions"], [{"session_id": "good0001aaaa", "link": "note"}])
+        self.assertIn(TRUST_TEXT, Path(out["review-markdown-path"]).read_text())
+
+        self.git("update-ref", "-d", NOTES_REF)
+        calls = len(self.calls("pr-comment"))
+        off = self.check_comment(REVIEW_NOTE="false")
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertNotIn("Fetched", off.stdout)
+        self.assertIn("skipping PR comment", off.stdout)
+        self.assertNotIn("--from-note", self.calls("review")[-1])
+        self.assertEqual(len(self.calls("pr-comment")), calls)
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertNotIn("note", report)
+
+        bad = self.check_comment(REVIEW_NOTE="maybe")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("review-note must be true or false", bad.stdout)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_review_note_from_a_fork(self):
+        fork = Path(self.tmp.name) / "fork.git"
+        self.publish_note_to(fork)
+        server = "https://git.example.test"
+        rewrite = {"GIT_CONFIG_COUNT": "1",
+                   "GIT_CONFIG_KEY_0": f"url.{fork}.insteadOf",
+                   "GIT_CONFIG_VALUE_0": f"{server}/fork/r.git"}
+        fork_pr = {"REVIEW_POST_COMMENT": "true", "PR_BASE_REPOSITORY": "o/r",
+                   "PR_HEAD_REPOSITORY": "fork/r", "GITHUB_SERVER_URL": server}
+        checked = self.run_script("check", **fork_pr, **rewrite)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn(f"Fetched {NOTES_REF} from {server}/fork/r.git.", checked.stdout)
+        self.assertIn("Skipping PR comment for a fork", checked.stdout)
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual(report["note"]["state"], "used")
+
+        for name, env in {"head repository": {"PR_HEAD_REPOSITORY": "../r"},
+                          "spaces": {"PR_HEAD_REPOSITORY": "fork/r x"},
+                          "server": {"GITHUB_SERVER_URL": f"file://{fork}"}}.items():
+            with self.subTest(name=name):
+                self.git("update-ref", "-d", NOTES_REF)
+                refused = self.run_script("check", **{**fork_pr, **rewrite, **env})
+                self.assertEqual(refused.returncode, 0, refused.stderr)
+                self.assertIn("Not fetching the review note", refused.stdout)
+                report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+                self.assertEqual(report["note"]["state"], "not_found")
 
     def test_no_sessions(self):
         prepared = self.run_script("prepare")

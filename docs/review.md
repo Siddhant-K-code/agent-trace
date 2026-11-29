@@ -10,6 +10,7 @@ agent-strace review                      # terminal text for this branch
 agent-strace review --format markdown    # PR comment body
 agent-strace review --format json        # versioned JSON
 agent-strace pr-comment --review         # post or update the PR comment, exit per threshold
+agent-strace review --publish-note       # write the findings to a git note for CI
 ```
 
 An agent can run the same check over MCP with the `review` tool of
@@ -182,6 +183,10 @@ Stewardship counts turns and decisions. It does not rank or score people.
 | `branch` | The session's recorded git branch matches the PR branch |
 | `commit_time` | No branch match. The session closest to the head commit time was used. |
 | `latest` | No branch or commit to match. The latest session was used. |
+| `note` | No session. The [review note](#review-notes) on the head commit was used. |
+| `note_rewritten` | No session. A review note copied to the head by `notes.rewriteRef` was used. |
+| `note_commit` | No session. A review note on an older commit of `--commits` was used. |
+| `note_patch_id` | No session. A review note on a commit with the same patch ID was used. |
 
 `commit_time` matches only a session whose start time is usable. When no
 session has a usable start time, `latest` is used.
@@ -194,7 +199,8 @@ below. If the head SHA is unavailable, the `commit_time` link is skipped and
 `latest` is used.
 
 `commit_time` and `latest` are weak links. Evidence confidence drops to `low`
-and a `present` evidence result becomes `partial`.
+and a `present` evidence result becomes `partial`. `note_commit` and
+`note_patch_id` are weak links too.
 
 With no linked session, every finding is `inconclusive` at `low` confidence.
 The default threshold passes in that case.
@@ -252,19 +258,22 @@ jobs:
 ```
 
 The step posts or updates one PR comment with the session summary and the
-reviewability table. When `trace-dir` has no session, it posts only if the
+reviewability table. When `trace-dir` has no session, it posts only if a
+[review note](#review-notes) was used, or if the
 external evidence from `review-commits` or `review-otel-logs` shows agent
 involvement: `shows_agent` is `true` in `review.json` (see
 [agent involvement](evidence-health.md#agent-involvement)). That comment says
 no agent-trace session was linked and shows the five findings and the external
-evidence. A pull request where every external signal is `missing`, or where
+evidence. A pull request with no note, where every external signal is `missing`, or where
 the range or file could not be read, gets no comment, so human pull requests
 stay quiet. It always writes the table to the step summary. It exits
 non-zero per the threshold, so it works as a required status check. Fork PRs
 skip the comment because their tokens are read-only, but still run the check.
 
-The Action reads sessions from `trace-dir` (default `.agent-traces`). Commit
-the sessions, or restore them from an artifact, before this step.
+The Action reads sessions from `trace-dir` (default `.agent-traces`), which
+git ignores. To review without committing them, publish a
+[review note](#review-notes). Or commit the sessions, or restore them from an
+artifact, before this step.
 
 The ref in `uses:` decides the CLI version. A release tag `vX.Y.Z` installs
 `agent-strace==X.Y.Z` from PyPI. If PyPI does not serve it yet, right after a
@@ -320,6 +329,98 @@ never reads the badge color.
 `unknown` means review coverage could not be measured. It is never a pass. With
 `report`, the result is shown and does not change the exit code.
 
+## Review notes
+
+The trace directory stays on your machine. A review note carries the review
+findings to CI without it. On the PR branch, after the last commit:
+
+```bash
+agent-strace review --publish-note
+git push origin refs/notes/agent-strace
+```
+
+`--publish-note` runs the review, then writes the findings to a git note on
+HEAD in `refs/notes/agent-strace`. The note holds:
+
+- the five findings, as the PR comment shows them;
+- the session IDs and how they were linked;
+- for each session, the event count, a SHA-256 of the event lines and the
+  hash-chain state.
+
+It does not hold prompt or tool content. Only sessions named on the command
+line or matched by branch are published. A weak link is refused with exit `2`.
+Add `--commits origin/main..HEAD` to record the commits the review covered.
+Publish again after new commits. A plain `git push` does not push notes, and
+GitHub does not show them.
+
+In CI, `review --from-note` and `pr-comment --review --from-note` read the
+note when no session is linked. The Action does this by default. With
+`review: "true"` and no session in `trace-dir`, it:
+
+1. fetches `refs/notes/agent-strace` from the pull request's head repository,
+   which is `origin` or the fork;
+2. passes `--from-note`.
+
+Set `review-note: "false"` to turn this off. To fetch from a private
+repository, `actions/checkout` must keep its credentials, which is its
+default.
+
+The lookup checks the PR head commit, then the commits of `review-commits`,
+newest first. For each commit it uses:
+
+1. a note attached to the commit;
+2. otherwise, a note published for a commit with the same patch ID. This
+   finds the note after a rebase or force-push that kept the change. It needs
+   the commit's parent in the clone, so use `fetch-depth: 0` on the checkout.
+
+To carry the note to the new commit on `git commit --amend` and `git rebase`,
+run `git config notes.rewriteRef refs/notes/agent-strace`. The report names
+the commit whose note was used and how many of the commits checked the note
+names.
+
+### Trust
+
+The findings in a note were reported by the author's machine, not derived in
+CI. The note is unsigned, and CI cannot re-check it against a trace. The
+terminal text, the Markdown, the PR comment and the JSON all say so.
+
+- A note can turn a check that fails with no session into a pass, for example
+  under `--fail-on inconclusive --min-confidence low`.
+- Anyone who can push the notes ref can write a note by hand. On a fork pull
+  request, the fork's owner controls it.
+
+If a required check should not accept the author's statement, set
+`review-note: "false"`. See
+[ADR-0017](../ADRs/0017-review-evidence-git-notes.md).
+
+To check a note against the sessions on your machine:
+
+```bash
+agent-strace verify --note          # the note on HEAD
+agent-strace verify --note abc1234  # the note on another commit
+```
+
+It reports each session as one of:
+
+- `match`
+- `extended`, with events added since publishing
+- `differs`
+- `missing`
+- `unreadable`
+
+It exits `1` unless every session is `match` or `extended`. It compares
+event logs only and does not re-derive the findings.
+
+If the push is rejected because another machine published first:
+
+```bash
+git fetch origin +refs/notes/agent-strace:refs/notes/origin-agent-strace
+git notes --ref=agent-strace merge -s ours refs/notes/origin-agent-strace
+git push origin refs/notes/agent-strace
+```
+
+Where both machines noted the same commit, `-s ours` keeps your note.
+
 ## Sample comment section
 
 Two linked sessions. The second edits a file after the first ran its checks.
@@ -363,4 +464,6 @@ Check: **pass**. Threshold fails on `missing` at `medium` or higher confidence (
   that write or read files (`sed -i`, `cp`, `mv`, `grep`, scripts) are not
   seen, and a redirect in a command that failed still counts.
 - Cognitive debt measures review coverage, not code quality.
+- A review note's findings are reported by the author's machine. CI does not
+  derive them, and the note is not signed.
 - Output is deterministic. No LLM writes or summarizes any part of it.

@@ -31,7 +31,7 @@ inputs:
     description: agent-strace version to install from PyPI, such as 0.108.1. Empty installs the version of the Action ref, vX.Y.Z from PyPI, any other ref from the Action checkout.
     default: ""
   post-pr-comment:
-    description: Post or update an agent session summary on the pull request. With review, a pull request with no session gets a comment only when review-commits or review-otel-logs evidence shows agent involvement.
+    description: Post or update an agent session summary on the pull request. With review, a pull request with no session gets a comment only when a review note was used or review-commits or review-otel-logs evidence shows agent involvement.
     default: "false"
   github-token:
     description: GitHub token used only when post-pr-comment is true
@@ -57,6 +57,9 @@ inputs:
   review-otel-logs:
     description: Path to a Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read safety_event from. Reported, not graded.
     default: ""
+  review-note:
+    description: With review and no session in trace-dir, fetch refs/notes/agent-strace from the pull request head repository and read the review note the author published with review --publish-note. Its findings were reported by the author's machine and are unsigned. true or false.
+    default: "true"
   cognitive-debt:
     description: Cognitive debt report for the review session. false skips it, report adds it to the review, check also fails the check unless the result is a pass. Status unknown is never a pass.
     default: "report"
@@ -226,6 +229,7 @@ runs:
         REVIEW_MIN_CONFIDENCE: ${{ inputs.review-min-confidence }}
         REVIEW_COMMITS: ${{ inputs.review-commits }}
         REVIEW_OTEL_LOGS: ${{ inputs.review-otel-logs }}
+        REVIEW_NOTE: ${{ inputs.review-note }}
         REVIEW_POST_COMMENT: ${{ inputs.post-pr-comment }}
         COGNITIVE_DEBT_MODE: ${{ inputs.cognitive-debt }}
         ARTIFACT_URL: ${{ steps.upload-evidence.outputs.artifact-url }}

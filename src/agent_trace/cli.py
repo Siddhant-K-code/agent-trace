@@ -126,6 +126,7 @@ from .retention import cmd_retention
 from .backfill import cmd_backfill_meta
 from .health import cmd_health
 from .external_evidence import add_external_arguments
+from .review_note import NOTES_REF, add_note_arguments, cmd_verify_note
 from .sample import cmd_sample
 from .server import allowed_host_name, cmd_server
 from .validation import cmd_validate
@@ -1031,6 +1032,14 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     """Verify a session hash chain or an exported EU AI Act package."""
+    if getattr(args, "note", None) is not None:
+        if getattr(args, "from_export", "") or getattr(args, "session_id", None):
+            sys.stderr.write(
+                "verify: --note checks the sessions the note names; "
+                "do not give a session or --from-export\n"
+            )
+            return 2
+        return cmd_verify_note(args)
     if getattr(args, "from_export", ""):
         return cmd_verify_export(args)
 
@@ -2685,6 +2694,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("session_id", nargs="?", help="session ID or prefix")
     p_verify.add_argument("--from-export", dest="from_export", metavar="FILE",
                           help="verify hash chain from an EU AI Act export")
+    p_verify.add_argument(
+        "--note", nargs="?", const="HEAD", default=None, metavar="REV",
+        help=f"compare the review note in {NOTES_REF} on REV (default: HEAD) "
+             "with the local sessions it names",
+    )
     p_verify.add_argument("--format", choices=["text", "json"], default="text")
 
     # validate
@@ -2815,6 +2829,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_review_threshold_arguments(p_pr_comment)
     add_review_artifact_arguments(p_pr_comment)
     add_external_arguments(p_pr_comment)
+    add_note_arguments(p_pr_comment, publish=False)
 
     # review
     p_review = sub.add_parser(
@@ -2836,6 +2851,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_review_threshold_arguments(p_review)
     add_review_artifact_arguments(p_review)
     add_external_arguments(p_review)
+    add_note_arguments(p_review, publish=True)
 
     # postmortem
     p_postmortem = sub.add_parser("postmortem", help="generate a structured postmortem for a failed session")

@@ -66,6 +66,18 @@ CI results, and no LLM writes or judges any of it. Paste the output as
 printed. If a finding is `missing` or `partial`, fix the gap or say why in the
 PR.
 
+If CI runs the agent-trace Action with `review`, publish the findings for it
+after the last commit, and push the note when you push the branch:
+
+```bash
+agent-strace review --publish-note
+git push origin refs/notes/agent-strace
+```
+
+The trace directory stays local. The note holds the findings, session IDs and
+event hashes, not prompts or tool content. CI shows its findings as reported
+by your machine.
+
 Before handing evidence to a reviewer, preview what the packet would include,
 then write it:
 

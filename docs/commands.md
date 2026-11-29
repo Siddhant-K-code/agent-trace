@@ -1492,8 +1492,10 @@ policy audit and exits 1.
 ```
 agent-strace verify [session-id] [--format text|json]
 agent-strace verify --from-export FILE [--format text|json]
+agent-strace verify --note [REV] [--format text|json]
 ```
-Verify a session hash chain, or check an EU AI Act export package.
+Verify a session hash chain, check an EU AI Act export package, or check a
+review note against local sessions.
 
 Each event after the first stores `prev_hash`, the SHA-256 of the exact
 previous line of `events.ndjson`. `verify` reports one state and exits 0 only
@@ -1534,6 +1536,18 @@ can't write, and compare them later.
 
 `--from-export FILE` checks an EU AI Act package. See
 [EU AI Act export package](#eu-ai-act-export-package).
+
+`--note [REV]` reads the [review note](review.md#review-notes) attached to
+`REV` (default `HEAD`) and compares each session it names with the trace
+directory. A session is `match`, `extended` (the note's events match and
+more were added), `differs`, `missing`, or `unreadable`. It exits 0 only when
+every session is `match` or `extended`, and 1 with no note, an unsupported
+note, or a `REV` that is not a commit. It compares event logs only and does
+not re-derive the findings. JSON has `ref`, `commit`, `ok`, `state`
+(`checked`, `no_note`, or `unsupported`) and `reason`. When checked, it adds
+`note_head`, `published_at`, `tool` and `sessions`, each with `session_id`,
+`state`, `note_events`, `note_chain`, `events` and `chain`. It can't be
+combined with a session ID or `--from-export`.
 
 ### `validate`
 ```
@@ -3101,6 +3115,7 @@ agent-strace pr-comment [SESSION_ID] [--dry-run] [--platform github|gitlab]
                            [--artifact-url URL]
                            [--commits RANGE] [--otel-logs FILE]
                            [--agent-trace-records FILE]
+                           [--from-note]
 ```
 Post a structured session summary to the current branch's open pull request or
 merge request. The comment includes duration, estimated cost, model, status,
@@ -3148,6 +3163,7 @@ on macOS); paths outside it keep only their last three components.
 | `--commits RANGE` | With `--review`: add external evidence from commit trailers. See [`review`](#review). Ignored without `--review`. |
 | `--otel-logs FILE` | With `--review`: add external evidence from a Claude Code OpenTelemetry export. Ignored without `--review`. |
 | `--agent-trace-records FILE` | With `--review`: add external evidence from [Agent Trace](git-ai-and-agent-trace.md) records. Ignored without `--review`. |
+| `--from-note` | With `--review` and no session linked: read the findings from the [review note](review.md#review-notes) on the head commit. The comment says they were reported by the author's machine. Exits 2 without `--review`. |
 
 With `--review`, the comment is still posted or updated when the check fails.
 The exit code then follows the threshold.
@@ -3172,6 +3188,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--artifact-url URL]
                     [--commits RANGE] [--otel-logs FILE]
                     [--agent-trace-records FILE]
+                    [--publish-note | --from-note]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
 validation, stewardship, and evidence health. Each finding has a status
@@ -3195,6 +3212,38 @@ never printed. See [review.md](review.md).
 | `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by` and `Generated-by` trailers, agent co-authors, and Copilot cloud agent authors from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records to read line attribution from |
+| `--publish-note` | Write the findings to a git note on HEAD in `refs/notes/agent-strace`. Needs a session named on the command line or matched by branch. See [review notes](review.md#review-notes). |
+| `--from-note` | When no session is linked, read the findings from the review note for the head commit |
+
+`--publish-note` prints the push command to stderr. The note holds the
+findings, the session IDs and links, and each session's event count, event
+SHA-256 and hash-chain state, but no prompt or tool content. A weak link, more
+than 50 sessions or 500 `--commits` commits, or a note over 64 KiB exits `2`
+and writes nothing. Otherwise the exit code follows the threshold.
+
+`--from-note` looks for the PR head commit (from the pull request event, or
+HEAD), then the `--commits` commits newest first. A note attached to a commit
+comes first, then a note published for a commit with the same patch ID. A
+note found any way but on the head commit is a weak link. A note that is over
+64 KiB, is not valid JSON, nests too deep, or has a field of the wrong type is
+`unsupported` and not used. The report says the findings were reported by the
+author's machine and are unsigned, and JSON adds a top-level `note`:
+
+| Key | Value |
+|---|---|
+| `ref` | `refs/notes/agent-strace` |
+| `state` | `used`, `not_found`, `unsupported`, or `skipped` (sessions were found) |
+| `reason` | Why no note was used, or `null` |
+| `head` | The commit looked up |
+| `commit` | The commit whose note was used or refused |
+| `ci_commits` | Commits checked |
+| `match` | Only when used: `head`, `rewritten`, `commit`, or `patch_id` |
+| `link` | Only when used: `note`, `note_rewritten`, `note_commit`, or `note_patch_id` |
+| `weak` | Only when used: `true` unless `match` is `head` |
+| `newer_commits` | Only when used: commits newer than `commit` on the branch |
+| `covered_commits` | Only when used: commits checked that the note names |
+| `reported_by`, `signed` | Only when used: always `author` and `false` |
+| `published_at`, `tool`, `note_head`, `head_patch_id`, `branch`, `sessions` | Only when used: from the note |
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the
@@ -3209,8 +3258,9 @@ wrote, in text as "Agent lines from external attribution, not written in a
 linked session (not graded)" and in JSON as `facts.external_attribution`.
 
 Flags override the config file. Exit codes: `0` pass, `1` threshold or
-cognitive debt check failed, `2` bad config, unknown session, or a
-`--commits` value that is not a revision range.
+cognitive debt check failed, `2` bad config, unknown session, a
+`--commits` value that is not a revision range, `--publish-note` with
+`--from-note`, or a note that could not be published.
 
 ### `sample`
 ```
@@ -4050,13 +4100,14 @@ steps:
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
-| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but [external evidence shows agent involvement](review.md#github-action) |
+| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but a review note was used or [external evidence shows agent involvement](review.md#github-action) |
 | `github-token` | none | Token for PR comments; pass `${{ secrets.GITHUB_TOKEN }}` |
 | `run-eval` | `true` | Run `agent-strace eval`. Set `false` for a review-only job. |
 | `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when `run-eval` is `true`, so a review-only job uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
 | `review` | `false` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. |
 | `review-fail-on` | none | Statuses that fail the check. Empty uses the config file, then `missing`. |
 | `review-min-confidence` | none | Lowest confidence that can fail. Empty uses the config file, then `medium`. |
+| `review-note` | `true` | With `review` and no session in `trace-dir`: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |
 | `cognitive-debt` | `report` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. |
 
 | Output | Description |
