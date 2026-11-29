@@ -1147,7 +1147,8 @@ def import_summary(events: list[TraceEvent]) -> str:
             key=lambda item: (-item[0], item[1]),
         )
         total = sum(count for count, _ in counts)
-        listed = ", ".join(f"{name} {count}" for count, name in counts)
+        # The names are record types from the transcript.
+        listed = ", ".join(f"{inert(str(name))} {count}" for count, name in counts)
         lines += f"  Skipped {total} records not imported: {listed}\n"
     return lines
 
@@ -1252,7 +1253,13 @@ def enrich_session(
     Copilot ``events.jsonl``, names another session, or its session is not
     in the store, and :class:`_Overrun` when a bounded read runs over.
     """
-    from .hooks import REDACTION_MODE_KEY, metadata_only_data
+    from .hooks import (
+        CAPTURE_METADATA_ONLY,
+        CAPTURE_MODE_KEY,
+        OMITTED,
+        REDACTION_MODE_KEY,
+        metadata_only_data,
+    )
 
     path = _resolve(path)
     records, _ = _read(path, max_bytes=max_bytes, deadline=deadline)
@@ -1387,11 +1394,18 @@ def enrich_session(
         start_data: dict[str, Any] = {"source": "resume", "mode": ENRICH_MODE}
         if start_mode:
             start_data[REDACTION_MODE_KEY] = start_mode
+        # The transcript path names the user's home directory.
+        end_data: dict[str, Any] = {
+            "mode": ENRICH_MODE, "source": OMITTED if metadata_only else str(path),
+        }
+        if metadata_only:
+            start_data[CAPTURE_MODE_KEY] = CAPTURE_METADATA_ONLY
+            end_data[CAPTURE_MODE_KEY] = CAPTURE_METADATA_ONLY
         written = [
             TraceEvent(event_type=EventType.SESSION_START, timestamp=last, data=start_data),
             *added,
-            TraceEvent(event_type=EventType.SESSION_END, timestamp=when,
-                       data={"mode": ENRICH_MODE, "source": str(path)}),
+            TraceEvent(event_type=EventType.SESSION_END, timestamp=when, data=end_data,
+                       redacted=metadata_only),
         ]
     for event in written:
         event.session_id = session_id

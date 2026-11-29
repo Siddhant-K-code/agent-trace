@@ -423,7 +423,8 @@ records are read, because Copilot subagents run under their own hook
 sessions. Added events have a `source_type` that ends in ` (enrichment)`.
 When the session has already ended, they are written between a
 `session_start` (source `resume`, mode `transcript-enrichment`) and a
-`session_end`. The session's `total_tokens` and `errors` are updated.
+`session_end` that names the transcript in `source` (`[OMITTED]` when only
+metadata is added). The session's `total_tokens` and `errors` are updated.
 
 Enrichment never stores content less redacted than the session already holds:
 
@@ -464,7 +465,7 @@ Traces keep the raw text, which can hold escape codes and line breaks.
 `team-report`, `regression`, `annotate --list`, `optimize`, `audit`,
 `audit-readiness`, `verify`, `policy generate`, `policy backtest`,
 `policy diff`, `policy coverage`, `mcp-scan`, `a2a-tree`, `why`, `timeline`,
-`diff`, `compare`, `postmortem`, `stats`, `list` and `import --discover` show each character that
+`diff`, `compare`, `postmortem`, `stats`, `list`, `import --discover` and the record types in the `import` summary show each character that
 Python's `str.isprintable()` rejects as its escape, such as `\x1b`, `\n` or
 `\u202e`, so recorded text cannot move the cursor, hide a command or write to
 the clipboard. `pr-comment` posts

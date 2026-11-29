@@ -301,6 +301,14 @@ class TestCopilotImport(_Case):
         self.assertIn(_TOKEN, self.raw(COPILOT_SID))
         self.assert_reviewable(COPILOT_SID, mode="off")
 
+    def test_skipped_record_types_are_printed_inert(self):
+        path = self.transcript(_cp("\x1b]0;title\x07", {}, 1))
+
+        err = self.imported(path)
+
+        self.assertNotIn("\x1b", err)
+        self.assertIn("Skipped 1 records not imported: \\x1b]0;title\\x07 1\n", err)
+
     def test_second_import_writes_nothing_and_suggests_enrich(self):
         path = self.transcript(_cp("user.message", {"content": "hi"}, 1))
         self.imported(path)
@@ -645,6 +653,22 @@ class TestEnrich(_Case):
         raw = self.raw(DENIED_SID)
         self.assertNotIn("Creating it", raw)
         self.assertNotIn("Permission denied", raw)
+
+    def test_ended_metadata_only_session_is_continued_without_the_transcript_path(self):
+        transcript = self.transcript()
+        self.replay_hooks(transcript, "--metadata-only")
+        before = len(self.events(DENIED_SID))
+
+        code, _, err = self.cli(transcript, enrich=True, with_text=True)
+
+        self.assertEqual(code, 0, err)
+        added = self.events(DENIED_SID)[before:]
+        self.assertEqual([e.event_type for e in (added[0], added[-1])],
+                         [EventType.SESSION_START, EventType.SESSION_END])
+        self.assertTrue(all(e.data.get("capture") == "metadata-only" for e in added))
+        self.assertEqual(added[-1].data["source"], "[OMITTED]")
+        self.assertNotIn("session-state", self.raw(DENIED_SID))
+        self.assert_reviewable(DENIED_SID)
 
     def test_hook_read_over_its_bounds_is_skipped_with_a_note(self):
         os.environ[ati.ENRICH_ENV] = "1"
