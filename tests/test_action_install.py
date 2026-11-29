@@ -239,6 +239,15 @@ class TestActionWiring(unittest.TestCase):
     def test_script_is_executable(self):
         self.assertTrue(os.access(SCRIPT, os.X_OK))
 
+    def test_every_action_is_pinned_to_a_commit(self):
+        # Consumers run these steps, so a moved tag would change their builds.
+        action = (ROOT / "action.yml").read_text(encoding="utf-8")
+        refs = re.findall(r"^\s*(?:-\s+)?uses:\s*['\"]?([^\s'\"]+)", action, re.MULTILINE)
+        self.assertGreaterEqual(len(refs), 2)
+        for ref in refs:
+            with self.subTest(ref=ref):
+                self.assertRegex(ref, r"^[^@\s]+@[0-9a-f]{40}$")
+
 
 class TestTraceUpload(unittest.TestCase):
     def setUp(self):
@@ -270,7 +279,8 @@ class TestTraceUpload(unittest.TestCase):
     def test_upload_artifact_steps_share_one_pinned_commit(self):
         refs = set(re.findall(r"uses: actions/upload-artifact@(.+)", self.action))
         self.assertEqual(len(refs), 1, refs)
-        self.assertRegex(refs.pop(), r"^[0-9a-f]{40} # v\d+$")
+        # Dependabot writes the full version (# v7.0.2) when it bumps a pin.
+        self.assertRegex(refs.pop(), r"^[0-9a-f]{40} # v\d+(\.\d+){0,2}$")
 
     def test_trace_upload_follows_the_decision_step(self):
         self.assertRegex(
