@@ -1,20 +1,33 @@
 # AgentTrace documentation
 
-Use this index to find the shortest path from a question to the relevant
-command and its limits. The [command reference](commands.md) remains the
-canonical flag reference.
+AgentTrace does one job: before you merge an agent's pull request, see what its
+session did and did not prove. Start with the first section. The
+[command reference](commands.md) remains the canonical flag reference.
+
+## Start: review an agent pull request
+
+- [AI agent pull request evidence](ai-agent-pr-evidence.md): the workflow, in
+  CI with the GitHub Action or without CI in the pull request body.
+- [PR reviewability check](review.md): the five findings, how sessions are
+  linked to a branch, the threshold, the Action, and its artifacts.
+- [Share disclosure preview](share-disclosure-preview.md): what `share` puts
+  in the evidence packet you hand to a reviewer, before it writes anything.
+- [Cognitive debt and review coverage](cognitive-debt-review-coverage.md): how
+  much agent-written code merged with review evidence, by repository or
+  branch, and the [report schema and badge](cognitive-debt.md).
 
 ## Share your use case
 
-Want to help improve the docs? Choose your closest current use in the
+How do you review agent pull requests today? Choose your closest current use
+in the
 [use-case poll](https://github.com/Siddhant-K-code/agent-trace/discussions/556).
 You can also reply with a question you want the docs to answer.
 Participation is optional.
 
 | Main use | Start here |
 |---|---|
-| Debug an agent run | [Session replay](commands.md#replay) and [evidence health](evidence-health.md) |
 | Review an agent-produced change | [PR evidence workflow](ai-agent-pr-evidence.md) |
+| Debug an agent run | [Session replay](commands.md#replay) and [evidence health](evidence-health.md) |
 | Evaluate agents | [Evaluation command and limits](commands.md#eval) |
 | Integrate or export evidence | [Integrations](integrations.md) and [OTLP export](production.md) |
 
@@ -24,75 +37,77 @@ information, or contact details. The poll and replies are public; voting
 and posting require a GitHub account. Voting or commenting does not opt
 you into outreach.
 
-## Setup and releases
+## Capture
+
+A review can only use what the agent's session recorded.
 
 - [Setup](setup.md): hook, proxy, and library capture paths.
-- [Platform-team install](platform-install.md): machine-wide, metadata-only
-  capture through Copilot CLI policy hooks and Claude Code managed settings.
-- [Maintainer release runbook](releases.md): independent core and VS Code
-  release lines, version parity, publishing, and recovery.
-- [Security](security.md): local data, redaction, authentication, and sharing
-  boundaries.
-
-## Local review
-
-- [Claude Code session replay](claude-code-session-replay.md)
-- [OpenAI Codex trace viewer](codex-trace-viewer.md)
-- [GitHub Copilot CLI observability](github-copilot-cli-observability.md)
+- [Capture matrix](capture-matrix.md): provider event coverage, verification
+  status, and known gaps.
+- [Live capture verification](setup.md#live-capture-verification): local
+  recorded-evidence verification for Claude Code and Codex.
 - [Evidence health](evidence-health.md): what a trace could not prove, and
   [external evidence](evidence-health.md#external-evidence) from Entire,
   Copilot cloud agent commits, and Claude Code OpenTelemetry.
-- [Session evidence review](session-review-projection.md): shared dashboard and
-  VS Code review schema, filters, relationships, and local actions.
-- [VS Code evidence review](vscode.md#evidence-review)
-- [PR reviewability check](review.md)
-- [Local review workflow](v1-workflow.md)
+- [Platform-team install](platform-install.md): machine-wide, metadata-only
+  capture through Copilot CLI policy hooks and Claude Code managed settings.
 
-## Provider guides
+Provider guides:
 
-- [Capture matrix](capture-matrix.md): provider event coverage, verification
-  status, and known gaps.
-- [Claude Code session replay](claude-code-session-replay.md)
-- [Claude Code plugin](claude-code-plugin.md)
-- [OpenAI Codex trace viewer and verified capture](codex-trace-viewer.md)
-- [OpenAI Codex plugin](codex-plugin.md)
-- [GitHub Copilot CLI observability](github-copilot-cli-observability.md)
-- [Copilot CLI plugin](copilot-plugin.md)
-- [GitHub Agentic Workflows runs](gh-aw.md): import a run's `aw_session.jsonl`.
+- [Claude Code session replay](claude-code-session-replay.md) and the
+  [Claude Code plugin](claude-code-plugin.md)
+- [OpenAI Codex trace viewer and verified capture](codex-trace-viewer.md) and
+  the [OpenAI Codex plugin](codex-plugin.md)
+- [GitHub Copilot CLI observability](github-copilot-cli-observability.md) and
+  the [Copilot CLI plugin](copilot-plugin.md)
 - [Copilot cloud agent capture](copilot-cloud-agent.md): partial, unverified
   repository hooks that stream events to a collector.
+- [GitHub Agentic Workflows runs](gh-aw.md): import a run's `aw_session.jsonl`.
 - [Setup](setup.md): Gemini CLI and Cursor are also covered here.
-- [Live capture verification](setup.md#live-capture-verification): local
-  recorded-evidence verification for Claude Code and Codex.
 
-## Evidence handoff
+## Reference
 
-- [AI agent pull request evidence](ai-agent-pr-evidence.md)
-- [PR reviewability check and Action artifacts](review.md)
-- [Share disclosure preview](share-disclosure-preview.md)
-- [Cognitive debt schema and badge](cognitive-debt.md)
-- [Compliance evidence crosswalk](compliance-report.md)
-- [Assignment review](hiring.md)
-
-## Interoperability
-
-- [MCP trace recording and trace-reader server](mcp-trace-recording.md)
+- [Command reference](commands.md): every command and flag. Run
+  `agent-strace --help` for the core commands.
+- [Action inputs](../action.yml) and the
+  [Action section of the review guide](review.md#github-action).
 - [MCP client setup and published server metadata](mcp.md)
-- [Framework integrations](integrations.md)
-- [OTLP GenAI and OpenInference export](production.md#openinference-compatibility)
-- [Telemetry.dev export and its limits](telemetry-dev.md)
-- [Collector server](server.md)
+- [VS Code evidence review](vscode.md#evidence-review) and the
+  [session evidence review](session-review-projection.md) schema it shares
+  with the dashboard.
+- [Local review workflow](v1-workflow.md)
 - [Public trace schema and validator](trace-schema.md)
-- [Agent Evidence Corpus](agent-evidence-corpus.md)
+- [Maintainer release runbook](releases.md): independent core and VS Code
+  release lines, version parity, publishing, and recovery.
 
-## Experimental analysis
+## Privacy and telemetry
 
-- [AGENTS.md and CLAUDE.md instruction compliance](agent-instruction-compliance.md)
-- [Instruction compliance benchmark](instruction-compliance.md)
-- [Cognitive debt and review coverage](cognitive-debt-review-coverage.md)
-- [Skill adoption](skills.md)
-- [Skill trigger evaluation](skills-eval.md)
-- [Organization reporting](org-report.md)
+- [Security](security.md): local data, redaction, authentication, and sharing
+  boundaries.
+- [Product telemetry](telemetry.md): what the CLI and editor extension send,
+  when sending starts, and how to turn it off.
 
-Experimental reports are review aids. They do not prove causation, task
-success, policy compliance, or complete provider capture.
+## Labs
+
+[Labs](labs.md) lists the commands that `agent-strace --help` does not show.
+They work as before. Run `agent-strace labs` to list them. Their pages:
+
+- Export and integration:
+  [OTLP GenAI and OpenInference export](production.md#openinference-compatibility),
+  [Telemetry.dev export and its limits](telemetry-dev.md),
+  [collector server](server.md),
+  [framework integrations](integrations.md),
+  [MCP trace recording and trace-reader server](mcp-trace-recording.md),
+  [Agent Evidence Corpus](agent-evidence-corpus.md).
+- Analysis:
+  [AGENTS.md and CLAUDE.md instruction compliance](agent-instruction-compliance.md),
+  [instruction compliance benchmark](instruction-compliance.md),
+  [skill adoption](skills.md),
+  [skill trigger evaluation](skills-eval.md),
+  [organization reporting](org-report.md).
+- Other evidence handoff:
+  [compliance evidence crosswalk](compliance-report.md),
+  [assignment review](hiring.md).
+
+Labs reports are review aids. They do not prove causation, task success,
+policy compliance, or complete provider capture.
