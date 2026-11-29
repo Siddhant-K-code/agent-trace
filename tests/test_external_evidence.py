@@ -323,11 +323,27 @@ class TestEntireSignals(_RepoCase):
                 [signal] = _by_source(self.signals(), "entire_checkpoint")
                 self.assertTrue(signal.facts["queued"])
 
+    def test_lowercased_shard_ref_is_found(self):
+        # Entire lowercases the shard of a local ref on a case-insensitive filesystem.
+        self.commit(f"feat\n\nEntire-Checkpoint: {ULID}\n")
+        ref = f"refs/entire/checkpoints/{ULID[-2:].lower()}/{ULID}"
+        sha = self.empty_commit()
+        self.git("update-ref", ref, sha)
+        queue = Path(self.repo) / ".git" / "entire-checkpoint-push-queue.jsonl"
+        queue.write_text(json.dumps({"ref": ref, "hash": sha}) + "\n")
+        [signal] = _by_source(self.signals(), "entire_checkpoint")
+        self.assertEqual((signal.status, signal.confidence), ("unpushed", "high"))
+        self.assertEqual(signal.facts["ref"], ref)
+        self.assertTrue(signal.facts["queued"])
+
     def test_checkpoint_not_in_clone_is_inconclusive(self):
         self.commit(f"feat\n\nEntire-Checkpoint: {ULID}\n")
         [signal] = _by_source(self.signals(), "entire_checkpoint")
         self.assertEqual((signal.status, signal.confidence), ("inconclusive", "low"))
         self.assertIn("may be on the remote", signal.detail)
+        self.assertIn(
+            "git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'", signal.detail
+        )
 
     def test_git_branch_backend(self):
         self.commit(f"feat\n\nEntire-Checkpoint: {LEGACY}\n")
@@ -346,6 +362,16 @@ class TestEntireSignals(_RepoCase):
         self.assertEqual((signal.status, signal.confidence), ("present", "medium"))
         self.assertEqual(
             signal.facts["on_remote_tracking"], ["refs/remotes/origin/entire/checkpoints/v1"]
+        )
+
+    def test_fetched_v1_branch_without_local_branch_is_present(self):
+        self.commit(f"feat\n\nEntire-Checkpoint: {LEGACY}\n")
+        self.git("update-ref", "refs/remotes/pr-head/entire/checkpoints/v1", self.v1_commit(LEGACY))
+        [signal] = _by_source(self.signals(), "entire_checkpoint")
+        self.assertEqual((signal.status, signal.confidence), ("present", "medium"))
+        self.assertEqual(signal.facts["backend"], "git-branch")
+        self.assertEqual(
+            signal.facts["on_remote_tracking"], ["refs/remotes/pr-head/entire/checkpoints/v1"]
         )
 
     def test_body_trailer_is_inconclusive_not_linked(self):
