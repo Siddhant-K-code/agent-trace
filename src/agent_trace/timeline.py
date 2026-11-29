@@ -14,13 +14,11 @@ import json
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, TextIO
+from typing import TextIO
 
 from .cost import (
     DEFAULT_MODEL,
-    PRICING,
     TokenUsage,
-    _estimate_tokens,
     _usage_dollars,
     session_event_usage,
 )
@@ -33,7 +31,7 @@ from .event_data import (
     require_usable_timestamps,
     str_field,
 )
-from .explain import PHASE_DATA_EVENT_TYPES, ExplainResult, Phase, explain_session
+from .explain import PHASE_DATA_EVENT_TYPES, Phase, explain_session
 from .failures import SessionErrors, response_failure, session_errors
 from .inert import inert
 from .models import EventType, TraceEvent, usable_time

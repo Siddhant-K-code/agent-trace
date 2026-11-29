@@ -12,8 +12,9 @@
 #   PR_EVIDENCE_DIR          output directory (default $RUNNER_TEMP/agent-trace-pr-evidence)
 #   REVIEW_FAIL_ON           --fail-on value, empty uses config
 #   REVIEW_MIN_CONFIDENCE    --min-confidence value, empty uses config
-#   REVIEW_COMMITS           --commits range for the check and cognitive debt;
-#                            refs/notes/ai is fetched for its git-ai notes
+#   REVIEW_COMMITS           --commits range for the check, the session link
+#                            and cognitive debt; refs/notes/ai is fetched for
+#                            its git-ai notes
 #   REVIEW_OTEL_LOGS         --otel-logs Claude Code OTel export (check)
 #   REVIEW_AGENT_TRACE_RECORDS
 #                            --agent-trace-records file for the check and
@@ -80,6 +81,16 @@ except Exception:
 if isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", sid):
     print(sid)
 '
+}
+
+# Print the ID of the session review links, with the review-commits range
+# the check uses, or nothing when no session is linked.
+linked_session() {
+  local review_args=(--format json --fail-on none)
+  if [ -n "${REVIEW_COMMITS:-}" ]; then
+    review_args+=(--commits "$REVIEW_COMMITS")
+  fi
+  agent-strace --trace-dir "$trace_dir" review "${review_args[@]}" 2>/dev/null | first_session
 }
 
 # Print "status result" from the cognitive debt block of review JSON.
@@ -257,7 +268,7 @@ prepare() {
     return 0
   fi
 
-  sid="$(agent-strace --trace-dir "$trace_dir" review --format json --fail-on none 2>/dev/null | first_session)"
+  sid="$(linked_session)"
   emit session-id "$sid"
   if [ -z "$sid" ]; then
     echo "::notice::No linked session; no evidence packet or cognitive debt report."
@@ -313,7 +324,9 @@ check() {
   if [ -n "${REVIEW_AGENT_TRACE_RECORDS:-}" ]; then
     args+=(--agent-trace-records "$REVIEW_AGENT_TRACE_RECORDS")
   fi
-  if [ "$note_mode" = "true" ] && ! has_sessions; then
+  # Sessions that wrote none of the PR's files are not linked, so a trace
+  # directory with sessions can still need the note.
+  if [ "$note_mode" = "true" ] && { ! has_sessions || [ -z "$(linked_session)" ]; }; then
     fetch_note
     args+=(--from-note)
   fi
