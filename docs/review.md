@@ -204,10 +204,12 @@ That commit must be in the clone. Check out the head SHA as in the example
 below. If the head SHA is unavailable, the `commit_time` link is skipped and
 `latest` is used.
 
-`commit_time`, `latest`, `file_overlap_other_branch`, `note_rewritten`,
-`note_commit`, and `note_patch_id` are weak links. Every finding's confidence
-is capped at `low`, and a `present` evidence result becomes `partial`, so a
-weak link cannot fail the default threshold.
+`commit_time`, `latest` and `file_overlap_other_branch` are weak session
+links. Every finding's confidence is capped at `low`, and a `present` evidence
+result becomes `partial`, so a weak session link cannot fail the default
+threshold. `note_rewritten`, `note_commit` and `note_patch_id` are weak note
+links: evidence confidence drops to `low` and a `present` evidence result
+becomes `partial`, as described under [review notes](#review-notes).
 
 With no linked session, every finding is `inconclusive` at `low` confidence.
 The default threshold passes in that case.
@@ -249,7 +251,7 @@ JSON has a top-level `evidence` field, and text has an `Evidence:` line:
 | Value | Meaning |
 |---|---|
 | `linked` | Every session was named, matched by branch, found by `file_overlap`, or read from the review note on the head commit |
-| `weak` | A weak link was used. Confidences are capped at `low`. |
+| `weak` | A weak link was used. For a session link, every confidence is capped at `low`; for a review note, evidence confidence is `low`. |
 | `none` | No session and no review note |
 
 With `none`, text and markdown open with **No session evidence**. When

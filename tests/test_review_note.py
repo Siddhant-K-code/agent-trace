@@ -253,19 +253,18 @@ class TestReportFromNote(unittest.TestCase):
         for finding in payload["findings"]:
             self.assertEqual(finding["facts"]["reported_by"], "author")
 
-    def test_a_weak_match_caps_every_confidence(self):
+    def test_a_weak_match_lowers_evidence_confidence(self):
         report = report_from_note(_evidence("patch_id"), Threshold(), branch=BRANCH)
         findings = {f.name: f for f in report.findings}
         self.assertEqual((findings["evidence"].status, findings["evidence"].confidence),
                          ("partial", "low"))
         self.assertIn("Weak link: review note on a commit with the same patch ID.",
                       findings["evidence"].detail)
-        self.assertEqual({f.confidence for f in report.findings}, {"low"})
-        self.assertEqual(findings["validation"].status, "present")
+        self.assertEqual(findings["validation"].confidence, "high")
         self.assertEqual([s.link for s in report.sessions], ["note_patch_id"])
         self.assertEqual(report.to_dict()["evidence"], "weak")
         _, markdown = self.render(report)
-        self.assertIn("Weak link: every finding's confidence is low.", markdown)
+        self.assertIn("Weak link: evidence confidence is low.", markdown)
 
     def test_note_findings_are_graded(self):
         note = _valid()
