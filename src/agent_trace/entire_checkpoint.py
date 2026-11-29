@@ -104,7 +104,8 @@ _INJECTED_PREFIXES = (
 _HOME_PATTERNS = (
     re.compile(r"/Users/[^/\s\"'`<>]+"),
     re.compile(r"/home/[^/\s\"'`<>]+"),
-    re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"'`<>]+"),
+    # Windows paths are case-insensitive: C:\users\alice is a home directory too.
+    re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"'`<>]+", re.IGNORECASE),
 )
 _ENTIRE_MARKER = re.compile(r"\bREDACTED\b|\[REDACTED_[A-Z_]+\]")
 _PATH_INPUT_KEYS = ("file_path", "path", "filePath", "notebook_path")
@@ -414,11 +415,19 @@ class _Scrubber:
             return [self.value(item) for item in value]
         if isinstance(value, dict):
             scrubbed: dict[Any, Any] = {}
+            # The next suffix to try per scrubbed name, so many keys that scrub
+            # to one name (/home/a/x.py, /home/b/x.py) take linear time.
+            suffixes: dict[Any, int] = {}
             for key, item in value.items():
                 name = self.key(key) if isinstance(key, str) else key
-                unique, suffix = name, 2
-                while unique in scrubbed:
-                    unique, suffix = f"{name} ({suffix})", suffix + 1
+                unique = name
+                if unique in scrubbed:
+                    suffix = suffixes.get(name, 2)
+                    unique = f"{name} ({suffix})"
+                    while unique in scrubbed:
+                        suffix += 1
+                        unique = f"{name} ({suffix})"
+                    suffixes[name] = suffix + 1
                 scrubbed[unique] = self.value(item)
             return scrubbed
         return value
@@ -749,9 +758,13 @@ def build_session(
 def _emit_tool(block: dict[str, Any], stamp: float | None, emit) -> None:
     """Emit a tool call, its file writes and its result."""
     name = block.get("name") if isinstance(block.get("name"), str) else "unknown"
-    inputs = block.get("input") if isinstance(block.get("input"), dict) else {}
+    raw = block.get("input")
+    inputs = raw if isinstance(raw, dict) else {}
     tool_use_id = block.get("id") if isinstance(block.get("id"), str) else ""
-    call_data: dict[str, Any] = {"tool_name": name, "arguments": inputs}
+    # Input may be any JSON value; plain text (such as an apply_patch patch)
+    # is stored as is, which the patch readers accept.
+    arguments = raw if isinstance(raw, (dict, str)) else {}
+    call_data: dict[str, Any] = {"tool_name": name, "arguments": arguments}
     if tool_use_id:
         call_data["tool_use_id"] = tool_use_id
     call = emit(EventType.TOOL_CALL, call_data, stamp)
