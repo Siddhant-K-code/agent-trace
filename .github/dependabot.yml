@@ -46,6 +46,10 @@ updates:
     groups:
       pip:
         patterns: ["*"]
+    # The .in files are the manifests, so Pillow and other transitive pins
+    # only get version updates when every dependency type is allowed.
+    allow:
+      - dependency-type: all
     ignore:
       # pdf-minimum.in holds the lowest reportlab pyproject.toml allows.
       - dependency-name: reportlab
