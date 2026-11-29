@@ -4243,7 +4243,13 @@ def main() -> None:
 
     handler = handlers.get(args.command)
     if handler:
-        sys.exit(_run_with_product_telemetry(args, handler))
+        try:
+            result = _run_with_product_telemetry(args, handler)
+        except SystemExit:
+            _product_telemetry.maybe_show_research_invite(args.command)
+            raise
+        _product_telemetry.maybe_show_research_invite(args.command)
+        sys.exit(result)
     else:
         parser.print_help()
         sys.exit(1)

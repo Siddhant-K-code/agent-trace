@@ -79,6 +79,33 @@ The extension stores a separate random ID in VS Code global state and deletes
 it, along with its in-memory analytics session, when disabled. CLI and extension preferences are separate; environment-level
 opt-outs apply to both when inherited by the editor extension host.
 
+## Research invite
+
+After the first `review`, `share`, or `cognitive-debt` run in a terminal, the
+CLI prints one line on stderr that links the
+[use-case poll](https://github.com/Siddhant-K-code/agent-trace/discussions/556):
+
+```text
+agent-strace: how do you use review, share or cognitive-debt? Tell us in the use-case poll: https://github.com/Siddhant-K-code/agent-trace/discussions/556 (shown once)
+```
+
+- It appears after the command finishes, whatever its exit code, and only when
+  both stdout and stderr are terminals. Piped, redirected, or scripted runs,
+  other commands, and hooks never show it. It never goes to stdout.
+- It is shown once. `"research_invite_shown": true` in
+  `~/.agent-strace/telemetry.json` (or the file `AGENT_STRACE_TELEMETRY_CONFIG`
+  names) records it. The flag is written before the line is printed; if the
+  file cannot be written, the invite is not shown. Turning telemetry off and
+  on again keeps the flag, and `agent-strace telemetry status` says whether
+  the invite was shown.
+- It is never shown in CI, even with `AGENT_STRACE_TELEMETRY=1`, when
+  `DO_NOT_TRACK=1` or `AGENT_STRACE_TELEMETRY=0` is set, or after
+  `agent-strace telemetry disable`.
+- It sends nothing and adds no event or field. Answering the poll is optional.
+- It is separate from the [telemetry notice](#when-sending-starts): a first
+  interactive `review` can show the notice before the command and the invite
+  after it.
+
 ## Collected fields
 
 The CLI emits three events:
