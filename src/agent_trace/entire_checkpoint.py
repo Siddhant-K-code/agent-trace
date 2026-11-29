@@ -35,6 +35,7 @@ from .agent_transcript_import import _json_object as _json_line
 from .external_evidence import (
     ENTIRE_FETCH_REFSPEC,
     ENTIRE_V1_BRANCH,
+    MAX_COMMITS,
     _git,
     entire_checkpoints,
     entire_ref_spellings,
@@ -796,6 +797,12 @@ def checkpoints_in_range(rev_range: str, cwd: str | None = None) -> list[LinkedC
     commits = read_commits(rev_range, cwd)
     if commits is None:
         raise EntireCheckpointError(f"cannot read commits in {rev_range}")
+    # read_commits stops one past the cap; a longer range would be read in part.
+    if len(commits) > MAX_COMMITS:
+        raise EntireCheckpointError(
+            f"{rev_range} has more than {MAX_COMMITS} commits; Entire checkpoints are"
+            f" read from at most {MAX_COMMITS}. Narrow --commits."
+        )
     order: list[str] = []
     linked: dict[str, tuple[list[str], str]] = {}
     for sha, _name, email, message in reversed(commits):

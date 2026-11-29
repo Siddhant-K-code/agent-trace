@@ -610,6 +610,19 @@ class TestReviewWithEntire(_EntireRepo):
         )
         self.assertFalse(Path(self.trace_dir).exists())
 
+    def test_range_over_the_commit_cap_exits_2(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.commit("chore: two")
+        self.commit("chore: three")
+        with patch.object(entire_checkpoint, "MAX_COMMITS", 2):
+            with self.assertRaisesRegex(entire_checkpoint.EntireCheckpointError, "more than 2 commits"):
+                self.read()
+            code, out, err = self.run_cmd(cmd_review, "review", "--entire",
+                                          "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("Narrow --commits", err)
+
     def test_disclosure_check_runs_on_checkpoint_sessions(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
         self.linked_commit(CLAUDE_ID)
