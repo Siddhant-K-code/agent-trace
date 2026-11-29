@@ -5,7 +5,8 @@ is refused in one line that shows it with repr(). A session whose directory
 or meta.json is a symlink is not read and counts as not found.
 
 ``agent-strace --help`` lists the commands for reviewing an agent pull request
-and the commands they need; ``labs`` and ``--help-all`` list the rest.
+and the commands they need; ``labs`` and ``--help-all`` list the rest. A
+deprecated command adds one warning line on stderr and otherwise runs as before.
 """
 
 import concurrent.futures
@@ -204,6 +205,9 @@ class TestInvalidSessionArgument(SessionArgumentCase):
                 expected = (1, "", f"pr-comment: {line}")
             else:
                 expected = (1, "", f"Error: {line}")
+            if form[0] in cli.DEPRECATED:
+                # A deprecated command prints its warning line first.
+                expected = (*expected[:2], cli._deprecation_line(form[0]) + "\n" + expected[2])
             with self.subTest(command=form, value=value):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertNotIn("\x01", result.stdout + result.stderr)
@@ -245,6 +249,78 @@ class TestSessionTheStoreRefuses(SessionArgumentCase):
                 self.assertEqual(link_snapshot(self.root), before)
 
 
+class TestDeprecatedCommands(SessionArgumentCase):
+    """A deprecated command prints one line on stderr and otherwise runs as before."""
+
+    def run_pairs(self, trace_dir: Path, commands: list) -> list:
+        """Run each command with the warning on and off; return (warned, quiet) pairs."""
+        quiet_env = {**self.env, cli.NO_DEPRECATION_ENV: "1"}
+
+        def run(job):
+            command, env = job
+            return subprocess.run(
+                [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(trace_dir),
+                 *command],
+                capture_output=True, env=env, cwd=self.root,
+                stdin=subprocess.DEVNULL, timeout=120,
+            )
+
+        jobs = [(command, env) for command in commands for env in (self.env, quiet_env)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(run, jobs))
+        return list(zip(results[::2], results[1::2]))
+
+    @staticmethod
+    def text(stream: bytes) -> str:
+        return stream.decode("utf-8").replace("\r\n", "\n")
+
+    def test_each_command_warns_once_on_stderr_only(self):
+        store = self.make_store("store")
+        recorded = self.root / "recorded"
+        recorded.mkdir()
+        cases = SRC_ROOT.parent / "examples" / "skills-eval" / "cases.json"
+        commands = {
+            "skills-eval": ["skills-eval", str(cases), "--from-traces", str(recorded)],
+            "standup": ["standup", "--no-llm", "okay"],
+            "curve": ["curve"],
+            "inflation": ["inflation"],
+        }
+        self.assertEqual(set(commands), set(cli.DEPRECATED))
+        pairs = self.run_pairs(store.base_dir, list(commands.values()))
+        for name, (warned, quiet) in zip(commands, pairs):
+            line = cli._deprecation_line(name) + "\n"
+            with self.subTest(command=name):
+                self.assertEqual((warned.returncode, quiet.returncode), (0, 0))
+                self.assertTrue(quiet.stdout)
+                self.assertEqual(warned.stdout, quiet.stdout)
+                self.assertNotIn("deprecated", self.text(quiet.stderr))
+                self.assertEqual(self.text(warned.stderr), line + self.text(quiet.stderr))
+
+    def test_the_lines_name_the_replacement_and_release(self):
+        self.assertEqual(
+            cli._deprecation_line("standup"),
+            "agent-strace: standup is deprecated and will be removed in 1.0.0; "
+            "use agent-strace explain",
+        )
+        self.assertEqual(
+            cli._deprecation_line("curve"),
+            "agent-strace: curve is deprecated and will be removed in 1.0.0",
+        )
+
+    def test_skills_eval_spelled_as_two_words_does_not_warn(self):
+        recorded = self.root / "recorded"
+        recorded.mkdir()
+        cases = SRC_ROOT.parent / "examples" / "skills-eval" / "cases.json"
+        command = ["skills", "eval", str(cases), "--from-traces", str(recorded)]
+        [(warned, quiet)] = self.run_pairs(self.root / "traces", [command])
+        self.assertEqual(warned.returncode, 0)
+        self.assertEqual(
+            (warned.returncode, warned.stdout, warned.stderr),
+            (quiet.returncode, quiet.stdout, quiet.stderr),
+        )
+        self.assertNotIn("deprecated", self.text(warned.stderr))
+
+
 class TestFocusedHelp(unittest.TestCase):
     """agent-strace --help lists the review commands; labs and --help-all list the rest."""
 
@@ -252,6 +328,20 @@ class TestFocusedHelp(unittest.TestCase):
     def listed(text: str) -> list[str]:
         """Command names in a help text's grouped lists, in order."""
         return re.findall(r"^  ([a-z][a-z0-9-]*)(?:  |$)", text, flags=re.MULTILINE)
+
+    @staticmethod
+    def marked_deprecated(text: str) -> set[str]:
+        """Command names whose entry in a help text's grouped lists says (deprecated)."""
+        marked, name = set(), None
+        for line in text.splitlines():
+            match = re.match(r"^  ([a-z][a-z0-9-]*)(?:  |$)", line)
+            if match:
+                name = match.group(1)
+            elif not line.startswith("    "):
+                name = None
+            if name and "(deprecated)" in line:
+                marked.add(name)
+        return marked
 
     @staticmethod
     def flat(groups) -> list[str]:
@@ -282,6 +372,7 @@ class TestFocusedHelp(unittest.TestCase):
         text = self.parser.format_help()
         self.assertIn(cli.JOB_SENTENCE, text)
         self.assertEqual(self.listed(text), self.flat(cli.HELP_GROUPS))
+        self.assertEqual(self.marked_deprecated(text), set())
         self.assertNotIn("{record", text)
         self.assertIn("agent-strace labs", text)
         self.assertIn("--help-all", text)
@@ -292,6 +383,7 @@ class TestFocusedHelp(unittest.TestCase):
         listed = self.listed(text)
         self.assertEqual(len(listed), len(set(listed)))
         self.assertEqual(set(listed), self.commands)
+        self.assertEqual(self.marked_deprecated(text), set(cli.DEPRECATED))
 
     def test_hidden_commands_still_parse(self):
         for name in (*cli.PLUMBING_COMMANDS, *self.flat(cli.LABS_GROUPS)):
@@ -309,6 +401,7 @@ class TestFocusedHelp(unittest.TestCase):
         )
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(self.listed(result.stdout), self.flat(cli.LABS_GROUPS))
+        self.assertEqual(self.marked_deprecated(result.stdout), set(cli.DEPRECATED))
         self.assertIn(cli.LABS_DOCS_URL, result.stdout)
 
 

@@ -1322,6 +1322,8 @@ class TestAmbiguousSessionPrefixCommands(unittest.TestCase):
             for key, value in os.environ.items()
             if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
         })
+        # standup is deprecated; its stderr warning is tested in test_cli.
+        self.env["AGENT_STRACE_NO_DEPRECATION"] = "1"
         self.env["PYTHONPATH"] = str(SRC_ROOT)
         self.env["HOME"] = self.env["USERPROFILE"] = str(self.root / "home")
         self.env["PYTHONIOENCODING"] = "utf-8"
@@ -1854,6 +1856,8 @@ class TestRefusedSessionCommands(unittest.TestCase):
         env["PYTHONPATH"] = str(SRC_ROOT)
         env["HOME"] = env["USERPROFILE"] = str(root / "home")
         env["PYTHONIOENCODING"] = "utf-8"
+        # standup is deprecated; its stderr warning is tested in test_cli.
+        env["AGENT_STRACE_NO_DEPRECATION"] = "1"
         jobs = [(name, command) for name, spec in cases.items() for command in spec[3]]
         before = tree_snapshot(root)
 

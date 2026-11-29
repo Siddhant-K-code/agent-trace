@@ -869,11 +869,14 @@ def _save_final_meta(store: TraceStore, meta: SessionMeta) -> None:
     try:
         saved = store.mutate_meta(meta.session_id, _apply)
     except ValueError as refusal:
+        # Python unbinds ``refusal`` when the except block ends, so the
+        # closure below captures this name instead.
+        refused = refusal
         dropped: list[str] = []
 
         def _apply_unlinked(stored: SessionMeta) -> None:
             if not stored.parent_session_id:
-                raise refusal  # not about a parent: write nothing
+                raise refused  # not about a parent: write nothing
             _apply(stored)
             dropped.append(stored.parent_session_id)
             stored.parent_session_id = stored.parent_event_id = ""

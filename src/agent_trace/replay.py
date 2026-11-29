@@ -11,7 +11,7 @@ import json
 import sys
 import time
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
@@ -415,7 +415,7 @@ def format_summary(meta: SessionMeta) -> str:
     duration_str = f"{duration_s:.2f}s" if duration_s is not None else _MISSING
 
     lines = [
-        f"",
+        "",
         f"{C.BOLD}Session Summary{C.RESET}",
         f"{C.GRAY}{'─' * 50}{C.RESET}",
         f"  Session:    {meta.session_id}",
@@ -807,7 +807,8 @@ def replay_to_html(
     """
     from .cost import DEFAULT_MODEL, TokenUsage, _usage_dollars, session_cost, session_event_usage
 
-    meta = store.load_meta(session_id)
+    # Refuses a session whose meta.json is missing or corrupt.
+    store.load_meta(session_id)
     events = store.load_events(session_id)
 
     if not events:

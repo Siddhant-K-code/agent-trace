@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TextIO
 
 from .event_data import (
@@ -298,7 +298,6 @@ def _extract_review_items(
 
 
 def _count_context_resets(events: list[TraceEvent]) -> int:
-    import time as _time
     resets = 0
     last_ts: float | None = None
     for e in events:

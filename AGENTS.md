@@ -34,6 +34,10 @@ python -m unittest discover -s tests -v
 
 # Run a single test file
 python -m unittest discover -s tests -p 'test_watch.py' -v
+
+# Lint src/ and fuzz/ (the CI lint job; ruff is not a runtime dependency)
+python -m pip install --require-hashes -r .github/requirements/lint.txt
+ruff check
 ```
 
 ## Adding a new feature

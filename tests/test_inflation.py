@@ -87,6 +87,8 @@ def _run_cli(trace_dir: str, *argv: str) -> subprocess.CompletedProcess:
     })
     env["PYTHONPATH"] = os.pathsep.join(item for item in (SRC, env.get("PYTHONPATH", "")) if item)
     env["PYTHONIOENCODING"] = "utf-8"
+    # inflation is deprecated; its stderr warning is tested in test_cli.
+    env["AGENT_STRACE_NO_DEPRECATION"] = "1"
     return subprocess.run(
         [sys.executable, "-m", "agent_trace.entry", "--trace-dir", trace_dir, "inflation", *argv],
         capture_output=True,
