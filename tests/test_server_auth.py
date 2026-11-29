@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import os
@@ -70,6 +71,20 @@ def _get(url: str, headers: dict | None = None) -> tuple[int, bytes]:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
+
+
+def _get_health_with_raw_auth(port: int, value: bytes) -> int:
+    """GET /health with an Authorization header sent as these exact bytes."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest("GET", "/health")
+        conn.putheader("Authorization", value)
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    finally:
+        conn.close()
 
 
 def _make_event(session_id: str = "test-session-001") -> TraceEvent:
@@ -287,6 +302,20 @@ class TestServerAuthWrongKey(unittest.TestCase):
         )
         self.assertEqual(status, 401)
 
+    def test_key_with_one_extra_character_returns_401(self):
+        status, _ = _get(
+            f"{self.base}/health",
+            headers={"Authorization": f"Bearer {self.KEY}0"},
+        )
+        self.assertEqual(status, 401)
+
+    def test_right_key_is_still_accepted(self):
+        status, _ = _get(
+            f"{self.base}/health",
+            headers={"Authorization": f"Bearer {self.KEY}"},
+        )
+        self.assertEqual(status, 200)
+
     def test_no_bearer_prefix_returns_401(self):
         status, _ = _get(
             f"{self.base}/health",
@@ -300,6 +329,43 @@ class TestServerAuthWrongKey(unittest.TestCase):
             headers={"Authorization": "Bearer "},
         )
         self.assertEqual(status, 401)
+
+
+# ---------------------------------------------------------------------------
+# Server: auth mode — non-ASCII bytes in the Authorization header
+# ---------------------------------------------------------------------------
+
+class TestServerAuthNonAscii(unittest.TestCase):
+    """http.server decodes header values as latin-1, so any byte reaches the key check."""
+
+    KEY = "ast_nonascii1234567890abcdef1234"
+
+    def setUp(self):
+        self.store = _make_store()
+        self.server, self.port = _start_server(self.store, auth_key=self.KEY)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_non_ascii_header_returns_401(self):
+        for value in (
+            b"Bearer \xe9" + self.KEY.encode()[1:],
+            b"Bearer " + self.KEY.encode() + b"\xff",
+            b"\xe9",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_get_health_with_raw_auth(self.port, value), 401)
+
+    def test_non_ascii_key_accepts_only_its_own_header(self):
+        server, port = _start_server(self.store, auth_key="ast_caf\xe9")
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.assertEqual(_get_health_with_raw_auth(port, b"Bearer ast_caf\xe9"), 200)
+        self.assertEqual(_get_health_with_raw_auth(port, b"Bearer ast_cafe"), 401)
+        self.assertEqual(
+            _get_health_with_raw_auth(port, b"Bearer ast_caf\xc3\xa9"), 401
+        )
 
 
 # ---------------------------------------------------------------------------
