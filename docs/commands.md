@@ -3346,7 +3346,7 @@ never printed. See [review.md](review.md).
 | `--from-note` | When no session is linked, read the findings from the review note for the head commit |
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
-| `--entire` | When no session is linked by name or branch, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. Needs `--commits`; cannot be combined with `--publish-note` or `--from-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
+| `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. Needs `--commits`; cannot be combined with `--publish-note` or `--from-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3392,7 +3392,8 @@ after the session from Entire's compact transcript, and is unsigned. See
 [Entire checkpoints](evidence-health.md#entire-checkpoints) for what is read
 and how a session is graded.
 
-A session named on the command line or matched by branch takes precedence:
+A session named on the command line, matched by branch, or that wrote the
+pull request's changed files (`file_overlap`) takes precedence:
 the checkpoints are not read, and stderr says so. When no Entire session is
 read, stderr names any checkpoint not in the clone with the fetch command, and
 the review falls back to agent-trace sessions. A checkpoint that cannot be
