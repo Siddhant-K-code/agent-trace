@@ -849,20 +849,21 @@ _MASKED_REASONS = frozenset({
 
 def _call_outcomes(
     events: Sequence[TraceEvent],
-) -> tuple[dict[int, tuple[str, int | None, str]], dict[int, TraceEvent]]:
+) -> tuple[dict[int, tuple[str, int | None, str]], dict[int, int]]:
     """Map each tool call index to its single correlated terminal outcome.
 
-    Also return the linked result event for each call that has exactly one.
+    Also return the index of the linked result event for each call that has
+    exactly one.
     """
     correlation = correlate_tool_events(events)
     result_for_call = {call: result for result, call in correlation.outcome_calls.items()}
     outcomes: dict[int, tuple[str, int | None, str]] = {}
-    results: dict[int, TraceEvent] = {}
+    results: dict[int, int] = {}
     for call_index, state in correlation.call_outcomes.items():
         result_index = result_for_call.get(call_index)
         if state in ("recorded_result", "recorded_error") and result_index is not None:
             outcomes[call_index] = _result_status(events[result_index])
-            results[call_index] = events[result_index]
+            results[call_index] = result_index
         else:
             outcomes[call_index] = (
                 "unknown", None, _CORRELATION_REASONS.get(state, "no single valid result"),
@@ -1057,7 +1058,11 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
         for index, event in enumerate(session.events):
-            key = (float(event.timestamp), rank, index)
+            # Order writes and runs by when each finished: the linked result,
+            # else the event itself. Copilot CLI starts tool calls in parallel
+            # batches, so an edit can start after a test run yet finish first.
+            done = results.get(index, index)
+            key = (float(session.events[done].timestamp), rank, done)
             if event.event_type == EventType.TOOL_CALL:
                 tool_calls += 1
             if _is_write(event):
@@ -1076,7 +1081,8 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
             ))
             summaries: dict[str, str] = {}
             if outcome == "unknown" and reason in _MASKED_REASONS:
-                summaries = runner_summaries(command, results.get(index))
+                result = session.events[results[index]] if index in results else None
+                summaries = runner_summaries(command, result)
             seen: set[tuple[str, str]] = set()
             for label, kind in labels:
                 if (label, kind) in seen:
