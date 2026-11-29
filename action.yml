@@ -39,6 +39,9 @@ inputs:
   run-eval:
     description: Run agent-strace eval. Set to false for a review-only workflow.
     default: "true"
+  upload-traces:
+    description: Upload trace-dir as the agent-traces artifact. It can hold prompt and tool content. auto uploads only when run-eval is true, so a review-only run uploads no raw traces. true uploads on every run, as before this input. false never uploads.
+    default: "auto"
   review:
     description: Run the reviewability check and fail the step per the threshold
     default: "false"
@@ -102,6 +105,24 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Check upload-traces input
+      id: trace-upload
+      shell: bash
+      env:
+        UPLOAD_TRACES: ${{ inputs.upload-traces }}
+        EVAL_RUNS: ${{ inputs.run-eval == 'true' }}
+      run: |
+        case "${UPLOAD_TRACES:-auto}" in
+          auto) upload="$EVAL_RUNS" ;;
+          true) upload=true ;;
+          false) upload=false ;;
+          *)
+            echo "::error::upload-traces must be auto, true, or false."
+            exit 2
+            ;;
+        esac
+        echo "upload=$upload" >> "$GITHUB_OUTPUT"
+
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
@@ -148,8 +169,8 @@ runs:
         fi
 
     - name: Upload trace artifacts
-      if: always()
-      uses: actions/upload-artifact@v4
+      if: ${{ always() && steps.trace-upload.outputs.upload == 'true' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: agent-traces
         path: ${{ inputs.trace-dir }}
