@@ -17,6 +17,7 @@ substrings, never regular expressions, and its text is never printed.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import re
@@ -76,7 +77,12 @@ MAX_PATTERN_LENGTH = 200
 
 _STRONG_LINKS = frozenset({"explicit", "branch"})
 _TASK_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+\[([ xX])\]")
-_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+# A backtick fence's info string may not hold a backtick (CommonMark), so
+# ```` ```make test``` ```` is inline code, not a fence.
+_FENCE_RE = re.compile(r"^(?:(`{3,})[^`]*|(~{3,}).*)$")
+_COMMENT_START_RE = re.compile(r"^ {0,3}<!--")
+_BACKTICKS_RE = re.compile(r"`+")
+_INLINE_TOKEN_RE = re.compile(r"`+|<!--")
 _SIGNOFF = "signed-off-by:"
 
 
@@ -357,39 +363,72 @@ def with_pr_body(config: DisclosureConfig, path: str = "") -> DisclosureConfig:
 # PR description matching
 # ---------------------------------------------------------------------------
 
-def _without_comments(text: str) -> str:
-    """Drop HTML comments. An unclosed comment hides the rest, as GitHub renders it."""
+def _without_inline_comments(line: str) -> str:
+    """Drop ``<!-- -->`` comments closed on the line, outside code spans.
+
+    An unclosed ``<!--`` inside a line is text, as GitHub shows it. Linear in
+    the line: closing backtick runs are looked up, not rescanned.
+    """
+    if "<!--" not in line:
+        return line
+    runs: dict[int, list[int]] = {}
+    for run in _BACKTICKS_RE.finditer(line):
+        runs.setdefault(run.end() - run.start(), []).append(run.start())
     parts: list[str] = []
-    position = 0
-    while True:
-        start = text.find("<!--", position)
-        if start < 0:
-            parts.append(text[position:])
-            break
-        parts.append(text[position:start])
-        end = text.find("-->", start + 4)
-        if end < 0:
-            break
-        position = end + 3
+    kept = position = 0
+    closes = True
+    while token := _INLINE_TOKEN_RE.search(line, position):
+        if token.group() == "<!--":
+            close = line.find("-->", token.end()) if closes else -1
+            if close < 0:
+                closes = False
+                position = token.end()
+                continue
+            parts.append(line[kept:token.start()])
+            position = kept = close + 3
+            continue
+        length = token.end() - token.start()
+        starts = runs[length]
+        later = bisect.bisect_right(starts, token.start())
+        position = starts[later] + length if later < len(starts) else token.end()
+    parts.append(line[kept:])
     return "".join(parts)
 
 
 def visible_lines(text: str) -> list[str]:
-    """Return the lines a reader sees, without HTML comments or fenced code."""
-    text = _without_comments(text.replace("\r\n", "\n").replace("\r", "\n"))
+    """Return the lines a reader sees, without HTML comments or fenced code.
+
+    A line that starts with ``<!--`` opens a comment that hides every line up
+    to the one holding ``-->``, or the rest of the text if none does. Comment
+    markers inside fenced code are code.
+    """
     lines: list[str] = []
     fence = ""
-    for line in text.split("\n"):
-        stripped = line.lstrip()
-        if fence:
+    in_comment = False
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if in_comment:
+            close = line.find("-->")
+            if close < 0:
+                continue
+            in_comment = False
+            line = line[close + 3:]
+        elif fence:
+            stripped = line.lstrip()
             if stripped.startswith(fence) and not stripped.rstrip().strip(fence[0]):
                 fence = ""
             continue
-        match = _FENCE_RE.match(stripped)
-        if match:
-            fence = match.group(1)
-            continue
-        lines.append(line)
+        else:
+            match = _FENCE_RE.match(line.lstrip())
+            if match:
+                fence = match.group(1) or match.group(2)
+                continue
+            if _COMMENT_START_RE.match(line):
+                close = line.find("-->", line.index("<!--") + 4)
+                if close < 0:
+                    in_comment = True
+                    continue
+                line = line[close + 3:]
+        lines.append(_without_inline_comments(line))
     return lines
 
 
@@ -591,6 +630,12 @@ class DisclosureResult:
                 "settings in the sources read. Evidence alone does not show how much of the "
                 "change an agent wrote."
             )
+        if self.declared and self.only_commit_declarations:
+            lines = _join([_DECLARATION_SIGNAL_LABELS[name] for name in self.signals])
+            return (
+                f"AI assistance is declared in the PR description, and the commits declare it "
+                f"too ({lines}). No other agent evidence was found in the sources read."
+            )
         if self.declared:
             return "AI assistance is declared and agent evidence was found."
         return "No AI assistance is declared and no agent evidence was found in the sources read."
@@ -761,7 +806,6 @@ def add_disclosure_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 __all__ = [
-    "AGENT_IDENTITIES",
     "COMMIT_DECLARATIONS",
     "CONFIG_KEYS",
     "DEFAULT_PATTERNS",
@@ -773,7 +817,7 @@ __all__ = [
     "STATES",
     "STATE_LABELS",
     "add_disclosure_arguments",
-    "agent_label",
+    "agent_name",
     "agent_signoffs",
     "assess_disclosure",
     "declaration_only",

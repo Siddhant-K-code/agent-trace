@@ -243,8 +243,12 @@ that was observed, and reports one state. It is off by default.
 
 ```bash
 agent-strace review --disclosure report --pr-body body.md --commits origin/main..HEAD
-agent-strace review --disclosure check  # in CI, the PR description comes from the event
+agent-strace review --disclosure check --commits origin/main..HEAD  # in CI, the PR description comes from the event
 ```
+
+Without `--commits`, the default sources leave commit messages unread, so a
+pull request whose description declares nothing gives `not_compared`, which
+never fails the check.
 
 | State | Label | Meaning | Fails `check` |
 |---|---|---|---|
@@ -283,7 +287,9 @@ as regular expressions. The default patterns are `Assisted-by:`,
 `Generated-by:` (used by Apache projects) and `Generated with [Claude Code]`.
 These lines are skipped:
 
-- HTML comments
+- HTML comments: a comment closed on its line, or one that starts a line and
+  runs to its `-->` (or to the end, if none closes it). A `<!--` inside a line
+  with no `-->` after it is text, as GitHub shows it.
 - fenced code blocks
 - unticked task-list items, such as `- [ ] I used AI assistance`
 

@@ -96,6 +96,21 @@ class TestPatterns(unittest.TestCase):
         shown = "<!-- a -->\r\n```\nx\n```\r\nassisted-BY: Claude\r\n"
         self.assertEqual(match_patterns(shown, DEFAULT_PATTERNS), ["Assisted-by:"])
 
+    def test_text_that_only_looks_like_a_comment_or_fence_is_read(self):
+        shown = [
+            "Fixes parsing of the `<!--` marker.\n\nAssisted-by: Claude",
+            "```make test``` passes locally.\n\nAssisted-by: Claude",
+            "Replaces `<!--` and `-->` Assisted-by: Claude",
+            "<!-- note --> Assisted-by: Claude",
+            "```\n<!-- in code\n```\nAssisted-by: Claude",
+        ]
+        for body in shown:
+            with self.subTest(body=body):
+                self.assertEqual(match_patterns(body, DEFAULT_PATTERNS), ["Assisted-by:"])
+        hidden = ["x <!-- Assisted-by: Claude --> y", "<!--\n```\n-->\nGenerated-by: X\n"]
+        self.assertEqual(match_patterns(hidden[0], DEFAULT_PATTERNS), [])
+        self.assertEqual(match_patterns(hidden[1], DEFAULT_PATTERNS), ["Generated-by:"])
+
     def test_matches_keep_configured_order(self):
         body = ("Generated with [Claude Code]\nGENERATED-BY: Gemini\nAssisted-by: Claude\n"
                 "Assisted-by: Copilot")
@@ -393,6 +408,16 @@ class TestCommits(unittest.TestCase):
         self.assertTrue(mixed.detail.startswith("Agent evidence was found"), mixed.detail)
         self.assertEqual(dict(mixed.lines())["Observed"],
                          "Copilot agent logs; commit declaration lines (Assisted-by trailer)")
+
+    def test_declared_with_only_commit_declarations_does_not_claim_evidence(self):
+        self.commit("feat: a\n\nAssisted-by: Claude Code\n")
+        result = self.assess(body="Assisted-by: Claude Code", sources=("pr_body",))
+        self.assertEqual(result.state, "consistent")
+        self.assertEqual(
+            result.detail,
+            "AI assistance is declared in the PR description, and the commits declare it too "
+            "(Assisted-by trailer). No other agent evidence was found in the sources read.",
+        )
 
     def test_co_author_alone_is_a_declaration_not_evidence(self):
         self.commit(f"feat: a\n\n{AGENT_COAUTHOR}\n")
