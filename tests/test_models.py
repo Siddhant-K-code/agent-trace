@@ -13,7 +13,13 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from agent_trace.models import EventType, SessionMeta, TraceEvent, usable_time
+from agent_trace.models import (
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    finite_json_dumps,
+    usable_time,
+)
 
 NAN = float("nan")
 INF = float("inf")
@@ -235,13 +241,13 @@ class TestStrictJson(unittest.TestCase):
         self.assertEqual(written["b"], {"c": [None, 1.0], "d": [[None, 1.0], [None, 1.0]]})
 
     def test_a_nan_900_levels_deep_is_written_as_null(self):
+        # Events stop at MAX_EVENT_DEPTH, but the server and the dashboard
+        # write deeper values with finite_json_dumps.
         deep = [NAN]
         for _ in range(899):
             deep = [deep]
-        event = _event(data={})
-        event._unknown_fields = {"deep": deep}
 
-        value = strict_loads(event.to_json())["deep"]
+        value = strict_loads(finite_json_dumps({"deep": deep}))["deep"]
 
         for _ in range(899):
             (value,) = value
@@ -277,7 +283,7 @@ class TestStrictJson(unittest.TestCase):
 
         def write():
             try:
-                event.to_json()
+                finite_json_dumps({"loop": loop})
             except Exception as exc:
                 raised.append(exc)
 
@@ -289,6 +295,9 @@ class TestStrictJson(unittest.TestCase):
             self.fail("to_json did not stop on circular data")
         self.assertEqual([(type(exc), str(exc)) for exc in raised],
                          [(ValueError, "Circular reference detected")])
+        # A cycle never ends, so the event's depth check refuses it first.
+        with self.assertRaisesRegex(ValueError, "event nests more than 128 levels"):
+            event.to_json()
 
         loop.pop()
         self.assertEqual(strict_loads(event.to_json())["loop"], [None])

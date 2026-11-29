@@ -1,0 +1,87 @@
+name: Fuzz
+
+# Runs each harness in fuzz/ with atheris (libFuzzer for Python). See the
+# Fuzzing section of CONTRIBUTING.md to run one locally.
+
+on:
+  schedule:
+    - cron: "37 4 * * 3"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each harness
+        type: number
+        default: 300
+  pull_request:
+    branches: [main]
+    paths:
+      - "fuzz/**"
+      - "src/agent_trace/models.py"
+      - "src/agent_trace/store.py"
+      - "src/agent_trace/validation.py"
+      - "src/agent_trace/redact.py"
+      - "src/agent_trace/shell_split.py"
+      - ".github/requirements/fuzz.txt"
+      - ".github/workflows/fuzz.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: ${{ matrix.harness }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - harness: fuzz_store_events
+            corpus: trace
+          - harness: fuzz_validate_trace
+            corpus: trace
+          - harness: fuzz_redact
+            corpus: redact
+          - harness: fuzz_shell_split
+            corpus: shell_split
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # atheris ships wheels for CPython 3.12 to 3.14 on Linux x86_64.
+          python-version: "3.13"
+
+      - name: Install atheris
+        run: python -m pip install --require-hashes -r .github/requirements/fuzz.txt
+
+      - name: Fuzz
+        env:
+          PYTHONPATH: src
+          HARNESS: ${{ matrix.harness }}
+          CORPUS: ${{ matrix.corpus }}
+          FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && 60 || inputs.seconds || 300 }}
+        run: |
+          # Fuzz a copy, so new corpus entries never touch the checkout.
+          mkdir -p "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/crashes"
+          cp "fuzz/corpus/$CORPUS"/* "$RUNNER_TEMP/corpus/"
+          python "fuzz/$HARNESS.py" "$RUNNER_TEMP/corpus" \
+            -max_total_time="$FUZZ_SECONDS" \
+            -timeout=25 \
+            -artifact_prefix="$RUNNER_TEMP/crashes/"
+
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes-${{ matrix.harness }}
+          path: ${{ runner.temp }}/crashes/
+          if-no-files-found: ignore

@@ -77,10 +77,10 @@ agent-strace record [--name NAME] [--parent SESSION] [--no-redact] -- <command>
 ```
 Capture an MCP stdio server session. Wraps `<command>` as a transparent proxy.
 
-Tracing never stops the relay. A field with an unexpected JSON type is traced as if it were missing. A response with any `error` but null, even `0`, `""` or `{}`, is traced as an `error` event. If that `error` is not an object, the event has no code. A tool result is traced as a `tool_result` event. Its `content_types` lists the `type` of each content item. Its `content_preview` joins the non-empty `text` values of the content items with a newline, and is cut at 200 characters. A result with `isError: true` is stored with `is_error: true`, also when it has no content. A result that did not fail and has no content is not traced. A JSON-RPC batch is traced one message at a time, on one line or in a `Content-Length` frame. If the proxy cannot trace a message, for example JSON nested too deep for Python to read or a full disk, it forwards the message anyway, records no event for it and prints a note to stderr. The note names only the exception type:
+Tracing never stops the relay. A field with an unexpected JSON type is traced as if it were missing. A response with any `error` but null, even `0`, `""` or `{}`, is traced as an `error` event. If that `error` is not an object, the event has no code. A tool result is traced as a `tool_result` event. Its `content_types` lists the `type` of each content item. Its `content_preview` joins the non-empty `text` values of the content items with a newline, and is cut at 200 characters. A result with `isError: true` is stored with `is_error: true`, also when it has no content. A result that did not fail and has no content is not traced. A JSON-RPC batch is traced one message at a time, on one line or in a `Content-Length` frame. If the proxy cannot trace a message, for example JSON nested more than 128 levels deep or a full disk, it forwards the message anyway, records no event for it and prints a note to stderr. The note names only the exception type:
 
 ```
-agent-strace: could not trace a message (RecursionError). It was still forwarded.
+agent-strace: could not trace a message (ValueError). It was still forwarded.
 ```
 
 `record` forwards the bytes it reads unchanged in both directions, in the framing they came in: a line, or a `Content-Length` frame with its headers. That includes blank lines, carriage returns and lines that are not JSON. A line or body it cannot parse as JSON is still forwarded and gets the note shown above. A blank line gets no note.
@@ -3456,7 +3456,7 @@ Safety:
 - Symlinked entries and workspaces are reported and never followed. Invalid
   session IDs, empty or unparseable event streams, and events naming another
   session are reported and skipped. A stream is unparseable when a line:
-  - is not a valid event, or is nested too deep to read
+  - is not a valid event, or nests more than 128 levels
   - has no `timestamp`
   - has a `timestamp` that is not a Unix time in seconds, such as a negative
     number, a time in milliseconds or a time after 9999-12-30T00:00:00Z (on
@@ -3902,8 +3902,11 @@ Error: cannot read session c3d4e5f6a7b80003: line 5 of events.ndjson is not vali
 
 A line is unreadable when it is not valid UTF-8, is not valid JSON, is JSON but
 not an object (for example `is an array, not an object`), has no `event_type`,
-or has an `event_type` that agent-strace does not know. A line nested too deeply
-to parse, or with an integer too long to read, is unreadable too. An empty line
+or has an `event_type` that agent-strace does not know. A line that nests
+objects and arrays more than 128 levels deep, the event object included, is
+unreadable too (`is nested too deeply`), and so is a line with an integer too
+long to read. The store never writes such an event: appending one raises an
+error and writes nothing. An empty line
 is skipped, but a line of spaces between events is not valid JSON. The message
 never includes the line, its `event_type`, or the parser's message. When a
 session has both a mismatch and an unreadable line, the message reports the

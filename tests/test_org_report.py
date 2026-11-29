@@ -274,13 +274,7 @@ class TestMonthAndLocalReport(unittest.TestCase):
             (store._session_dir(meta.session_id) / "events.ndjson").write_text(
                 payload, encoding="utf-8"
             )
-            try:
-                json.loads(deep)
-            except RecursionError:
-                # Where json cannot parse the line, the store refuses it first.
-                expected = "line 1 of events.ndjson is nested too deeply"
-            else:
-                expected = "nesting exceeds"
+            expected = "line 1 of events.ndjson is nested too deeply"
             with self.assertRaisesRegex(ValueError, expected):
                 build_org_report([store], "2026-08")
 

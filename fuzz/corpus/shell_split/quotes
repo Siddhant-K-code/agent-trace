@@ -1,0 +1,3 @@
+echo 'unterminated "mixed\
+ line' $(cat x) `tail y` \
+  continued

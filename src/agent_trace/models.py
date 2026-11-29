@@ -46,27 +46,71 @@ _UNKNOWN_FIELDS_ATTR = "_unknown_fields"
 # Python 3.10 and 3.11.
 MAX_META_DEPTH = 128
 
+# TraceEvent refuses an event that nests deeper than metadata may, for the
+# same reason: on 3.12 and later json.loads reads an event far deeper than
+# to_json, the redactor and the exporters can recurse.
+MAX_EVENT_DEPTH = MAX_META_DEPTH
+
+
+_LEAF_TYPES = frozenset({str, int, float, bool, type(None)})
+
+
+def _nested_values(node: Any) -> Any:
+    """Return the values one level under ``node``, or None if it is a leaf.
+
+    asdict() writes a dataclass instance as an object of its fields, even
+    one that subclasses dict, list or tuple. So, as in asdict(), the
+    dataclass check comes before the container checks.
+    """
+    kind = type(node)
+    if kind in _LEAF_TYPES:
+        return None
+    # The test asdict() uses: a dataclass instance, not a dataclass class.
+    if hasattr(kind, "__dataclass_fields__"):
+        return [getattr(node, f.name) for f in fields(node)]
+    if isinstance(node, dict):
+        return node.values()
+    if isinstance(node, (list, tuple)):
+        return node
+    return None
+
 
 def _nests_deeper_than(value: Any, limit: int) -> bool:
     """Return True if ``value`` nests objects and arrays more than ``limit`` levels deep.
 
-    ``value`` is level 1. The walk uses a stack, not recursion: on 3.12 and
-    later, json.loads parses text far deeper than Python can recurse. A cycle
-    ends the walk too, because each step down adds a level.
+    ``value`` is level 1. A dataclass instance counts as an object. The walk
+    uses a stack, not recursion: on 3.12 and later, json.loads parses text
+    far deeper than Python can recurse. A cycle ends the walk too, because
+    each step down adds a level.
     """
-    stack = [(value, 1)]
+    top = _nested_values(value)
+    if top is None:
+        return False
+    stack = [(top, 1)]
     while stack:
-        node, depth = stack.pop()
-        for child in node.values() if isinstance(node, dict) else node:
-            if isinstance(child, (dict, list, tuple)):
+        children, depth = stack.pop()
+        for child in children:
+            grandchildren = _nested_values(child)
+            if grandchildren is not None:
                 if depth == limit:
                     return True
-                stack.append((child, depth + 1))
+                stack.append((grandchildren, depth + 1))
     return False
 
 
 def _meta_too_deep() -> ValueError:
     return ValueError(f"metadata nests more than {MAX_META_DEPTH} levels")
+
+
+def _event_too_deep() -> ValueError:
+    return ValueError(f"event nests more than {MAX_EVENT_DEPTH} levels")
+
+
+def event_nests_too_deep(record: Any) -> bool:
+    """Return True if a decoded event line nests more than MAX_EVENT_DEPTH levels."""
+    return isinstance(record, (dict, list, tuple)) and _nests_deeper_than(
+        record, MAX_EVENT_DEPTH
+    )
 
 
 def usable_number(value: Any) -> float | None:
@@ -313,8 +357,11 @@ class TraceEvent:
         ``duration_ms`` is left out, as a None one is. ``allow_nan=True``
         writes the bare NaN, Infinity and -Infinity tokens instead, so
         tag_session can keep the tokens older releases stored. The event is
-        not changed.
+        not changed. An event that nests more than MAX_EVENT_DEPTH levels
+        raises ValueError, so the store never writes a line it refuses.
         """
+        if self.nests_too_deep():
+            raise _event_too_deep()
         d = asdict(self)
         d["event_type"] = self.event_type.value
         if not d.get("redacted"):
@@ -333,9 +380,27 @@ class TraceEvent:
             del d["duration_ms"]
         return json.dumps(_finite_copy(d), separators=(",", ":"), allow_nan=False)
 
+    def nests_too_deep(self) -> bool:
+        """Return True if the event as written nests more than MAX_EVENT_DEPTH levels."""
+        # asdict and json.dumps recurse, so the walk runs before either.
+        document = {f.name: getattr(self, f.name) for f in fields(self)}
+        return event_nests_too_deep(_with_unknown_fields(self, document))
+
     @classmethod
     def from_json(cls, line: str) -> TraceEvent:
-        return cls.from_record(json.loads(line))
+        """Build an event from one JSON line, or raise ValueError.
+
+        A line that nests more than MAX_EVENT_DEPTH levels raises ValueError
+        like any other unreadable line. That includes text too deep for
+        json.loads, which raises RecursionError.
+        """
+        try:
+            record = json.loads(line)
+        except RecursionError as exc:
+            raise _event_too_deep() from exc
+        if event_nests_too_deep(record):
+            raise _event_too_deep()
+        return cls.from_record(record)
 
     @classmethod
     def from_record(cls, d: dict[str, Any]) -> TraceEvent:
