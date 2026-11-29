@@ -899,7 +899,8 @@ def _stored_names(store: TraceStore) -> set[str]:
     names: set[str] = set()
     for meta in store.list_sessions():
         names.add(meta.session_id)
-        if meta.conversation_id:
+        # meta.json is loaded as written; a conversation ID that is not text names no session.
+        if isinstance(meta.conversation_id, str) and meta.conversation_id:
             names.add(meta.conversation_id)
     return names
 

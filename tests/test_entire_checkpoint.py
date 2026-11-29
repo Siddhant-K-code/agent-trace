@@ -899,6 +899,17 @@ class TestImportEntire(_EntireRepo):
         self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
         self.assertEqual([m.session_id for m in TraceStore(self.trace_dir).list_sessions()], [NATIVE])
 
+    def test_stored_session_with_a_non_text_conversation_id_does_not_stop_the_import(self):
+        store = TraceStore(self.trace_dir)
+        store.create_session(SessionMeta(session_id="other1", agent_name="x", started_at=1.0))
+        meta_path = Path(self.trace_dir) / "other1" / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["conversation_id"] = ["not", "text"]
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn(f"Imported session {LOCAL}", err)
+
     def test_health_share_and_cognitive_debt_read_the_imported_session(self):
         self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
         code, out, _ = self.run_cmd(cmd_health, "health", LOCAL, "--format", "json")
