@@ -734,7 +734,9 @@ def format_org_report_text(report: OrgReport) -> str:
 
 
 def format_org_report_html(report: OrgReport) -> str:
-    esc = lambda value: html.escape(str(value), quote=True)
+    def esc(value) -> str:
+        return html.escape(str(value), quote=True)
+
     title = datetime.strptime(report.month, "%Y-%m").strftime("%B %Y")
     team_rows = "".join(
         "<tr>"

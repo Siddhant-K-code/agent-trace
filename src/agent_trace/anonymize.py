@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from .models import TraceEvent, SessionMeta
+from .models import TraceEvent
 from .store import TraceStore
 
 
