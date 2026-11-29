@@ -143,7 +143,7 @@ OpenTelemetry export (`export --format otlp`, `--format otlp-genai` and
 No new labs commands. The default help is for reviewing an agent's pull
 request, and most returning installs still stop at `replay` and `explain`.
 Until `review` use shows up in the real-installs cohort of
-[product telemetry](telemetry.md), new work goes into the core commands, as a
+[product telemetry](telemetry.md#real-installs), new work goes into the core commands, as a
 flag or a subcommand, not into a new labs command. The maintainer lifts the
 freeze based on that cohort.
 
