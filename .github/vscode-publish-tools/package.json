@@ -1,0 +1,15 @@
+{
+  "name": "agent-strace-vscode-publish-tools",
+  "private": true,
+  "description": "Locked vsce and ovsx for publish-vscode.yml. vsce asks for minimatch ^10, which has no fix for GHSA-g3hv-75wg-m249, so minimatch is overridden to 11.",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@vscode/vsce": "4.1.0",
+    "ovsx": "1.3.0"
+  },
+  "overrides": {
+    "minimatch": "^11.0.1"
+  }
+}
