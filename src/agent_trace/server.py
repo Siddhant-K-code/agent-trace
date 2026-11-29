@@ -335,11 +335,22 @@ class CollectorHandler(BaseHTTPRequestHandler):
         )
 
     def _check_auth(self) -> bool:
-        """Return True if the request is authorised (or auth is disabled)."""
+        """Return True if the request is authorised (or auth is disabled).
+
+        The header is compared with the key in constant time. compare_digest
+        refuses a str with non-ASCII characters, and http.server decodes
+        header values as latin-1, so both sides are compared as bytes.
+        UTF-8 with surrogatepass gives distinct strings distinct bytes, so
+        the result matches str equality for every header and key.
+        """
         if not self._auth_key:
             return True
         auth = self.headers.get("Authorization", "")
-        return auth == f"Bearer {self._auth_key}"
+        expected = f"Bearer {self._auth_key}"
+        return secrets.compare_digest(
+            auth.encode("utf-8", "surrogatepass"),
+            expected.encode("utf-8", "surrogatepass"),
+        )
 
     def _send_json(self, status: int, data: dict, *, vary: str | None = None) -> None:
         body = finite_json_dumps(data).encode("utf-8")
