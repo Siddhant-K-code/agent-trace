@@ -49,6 +49,7 @@ from agent_trace.reviewability import (
     runner_summaries,
 )
 from agent_trace.review_note import NOTE_LEAD, NOTES_REF, TRUST_TEXT
+from agent_trace.line_attribution import NOTES_REF as GIT_AI_REF
 from agent_trace.store import TraceStore
 
 try:
@@ -1769,6 +1770,101 @@ class TestActionScript(unittest.TestCase):
                 self.assertIn("Not fetching the review note", refused.stdout)
                 report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
                 self.assertEqual(report["note"]["state"], "not_found")
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_git_ai_notes_reach_cognitive_debt(self):
+        base = self.init_repo()
+        (self.work / "f.py").write_text("".join(f"x{i} = {i}\n" for i in range(5)))
+        self.git("add", "f.py")
+        self.git("commit", "-q", "-m", "agent change")
+        session = "s_" + "a" * 14
+        metadata = {"schema_version": "authorship/3.0.0", "base_commit_sha": "0" * 40,
+                    "prompts": {},
+                    "sessions": {session: {"agent_id": {"tool": "claude", "id": "conv-1",
+                                                        "model": "claude-sonnet-4-5"}}}}
+        note = f"f.py\n  {session}::t_{'b' * 14} 1-5\n---\n{json.dumps(metadata)}\n"
+        self.git("notes", "--ref=ai", "add", "-m", note, "HEAD")
+        origin = Path(self.tmp.name) / "origin.git"
+        self.git("init", "-q", "--bare", str(origin))
+        self.git("push", "-q", str(origin), "HEAD:refs/heads/main", GIT_AI_REF)
+        # CI starts from a clone that has no notes.
+        self.git("update-ref", "-d", GIT_AI_REF)
+        self.git("remote", "add", "origin", str(origin))
+        _good_session(self.store)
+        rev_range = f"{base}..HEAD"
+        env = {"REVIEW_COMMITS": rev_range, "PR_BASE_REPOSITORY": "o/r", "PR_HEAD_REPOSITORY": "o/r"}
+
+        prepared = self.run_script("prepare", **env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertIn(f"Fetched {GIT_AI_REF} from origin.", prepared.stdout)
+        debt_calls = self.calls("cognitive-debt")
+        self.assertEqual(len(debt_calls), 2)
+        for call in debt_calls:
+            self.assertEqual(call[call.index("--commits") + 1], rev_range)
+        report = json.loads((self.out_dir / "cognitive-debt.json").read_text())
+        [entry] = report["external_attribution"]
+        self.assertEqual(entry["source"], "git_ai_notes")
+        self.assertTrue(entry["notes_ref"])
+        self.assertEqual(entry["commits_with_notes"], 1)
+
+        checked = self.run_script("check", **env)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertNotIn(GIT_AI_REF, checked.stdout)
+        self.assertIn("--commits", self.calls("review")[-1])
+        self.git("update-ref", "-d", GIT_AI_REF)
+        checked = self.run_script("check", **env)
+        self.assertIn(f"Fetched {GIT_AI_REF} from origin.", checked.stdout)
+
+    def test_unreadable_external_source_leaves_cognitive_debt_without_it(self):
+        _good_session(self.store)
+        missing = str(self.work / "no-records.jsonl")
+        prepared = self.run_script("prepare", REVIEW_AGENT_TRACE_RECORDS=missing)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertIn("Cognitive debt leaves out review-agent-trace-records, which could not "
+                      "be read.", prepared.stdout)
+        self.assertNotIn(GIT_AI_REF, prepared.stdout)
+        first, *rest = self.calls("cognitive-debt")
+        self.assertEqual(first[first.index("--agent-trace-records") + 1], missing)
+        self.assertEqual(len(rest), 2)
+        for call in rest:
+            self.assertNotIn("--agent-trace-records", call)
+        out = self.outputs()
+        self.assertTrue(Path(out["cognitive-debt-json-path"]).is_file())
+        self.assertTrue(Path(out["cognitive-debt-badge-path"]).is_file())
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_one_unreadable_source_keeps_the_other(self):
+        self.init_repo()
+        # Cognitive debt reads the range only when refs/notes/ai exists.
+        self.git("notes", "--ref=ai", "add", "-m", "not a git-ai note", "HEAD")
+        _good_session(self.store)
+        records = self.work / "records.jsonl"
+        records.write_text(json.dumps({
+            "version": "0.1.0", "id": "rec-1", "timestamp": "2026-01-01T00:00:00Z",
+            "vcs": {"type": "git", "revision": "a" * 40}, "tool": {"name": "cursor"},
+            "files": [{"path": "src/auth.py", "conversations": [{
+                "contributor": {"type": "ai"},
+                "ranges": [{"start_line": 1, "end_line": 4}]}]}],
+        }) + "\n")
+        env = {"REVIEW_COMMITS": "no-such-ref..HEAD", "REVIEW_AGENT_TRACE_RECORDS": str(records)}
+        prepared = self.run_script("prepare", **env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertEqual(prepared.stdout.count("Cognitive debt leaves out"), 1)
+        self.assertIn("Cognitive debt leaves out the git-ai notes for review-commits, which "
+                      "could not be read.", prepared.stdout)
+        tried = [("--commits" in call, "--agent-trace-records" in call)
+                 for call in self.calls("cognitive-debt")]
+        self.assertEqual(tried, [(True, True), (True, False), (False, True), (False, True)])
+        report = json.loads((self.out_dir / "cognitive-debt.json").read_text())
+        self.assertEqual([entry["source"] for entry in report["external_attribution"]],
+                         ["agent_trace_records"])
+
+        checked = self.run_script("check", **env)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        review = self.calls("review")[-1]
+        self.assertEqual(review[review.index("--agent-trace-records") + 1], str(records))
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        self.assertEqual(report["external"]["agent_trace_records"], "records.jsonl")
 
     def test_no_sessions(self):
         prepared = self.run_script("prepare")
