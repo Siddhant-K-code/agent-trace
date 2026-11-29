@@ -491,6 +491,13 @@ one line goes to stderr:
 session prints `Imported session <id> (<agent>, <n> events) from checkpoint
 <checkpoint ID>`.
 
+A session that `tenant delete` erased, under its 16-character ID or the
+agent's full session ID, is not written again; stderr names it with
+`import: cannot import session <id> from checkpoint <checkpoint ID>: session
+<erased ID> was erased and cannot be recreated`. A session whose events cannot
+be written, such as on a full disk, is removed again, so the next import
+writes it.
+
 [`share`](#share), [`cognitive-debt`](#cognitive-debt) and [`health`](#health)
 then work on the imported sessions, as [`review`](#review) does by session ID.
 `health` grades them `partial` at best, with the reason `provider_blind_spot`:
