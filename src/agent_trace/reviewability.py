@@ -1579,8 +1579,41 @@ def _repo_path(written: str, root: str) -> str:
     return "" if relative == "." else relative.replace(os.sep, "/")
 
 
+class _SuffixIndex:
+    """Changed paths by their last components, so ``b/c.py`` finds ``a/b/c.py``.
+
+    A trie of path components, last first. Each node lists the changed
+    paths that end with the components on the way to it.
+    """
+
+    __slots__ = ("children", "paths")
+
+    def __init__(self, changed: Iterable[str] = ()) -> None:
+        self.children: dict[str, _SuffixIndex] = {}
+        self.paths: list[str] = []
+        for path in changed:
+            node = self
+            for part in reversed(path.split("/")):
+                child = node.children.get(part)
+                if child is None:
+                    child = node.children[part] = _SuffixIndex()
+                node = child
+                node.paths.append(path)
+
+    def ending_with(self, path: str) -> list[str]:
+        node: _SuffixIndex | None = self
+        for part in reversed(path.split("/")):
+            node = node.children.get(part)
+            if node is None:
+                return []
+        return node.paths
+
+
 def _pr_files_written(
-    written: Iterable[str], changed: Sequence[str], root: str = ""
+    written: Iterable[str],
+    changed: Sequence[str],
+    root: str = "",
+    index: _SuffixIndex | None = None,
 ) -> set[str]:
     """Return the changed paths that a written path names.
 
@@ -1588,12 +1621,12 @@ def _pr_files_written(
     the repository root or a directory in it, and stay absolute outside it.
     Git paths are relative to the repository root. An absolute path counts
     only when it is inside *root*, the root of this checkout, so a file of
-    the same name in another repository never matches.
+    the same name in another repository never matches. *index* is a
+    :class:`_SuffixIndex` of *changed*, built once when called per session.
     """
+    if index is None:
+        index = _SuffixIndex(changed)
     changed_set = set(changed)
-    by_name: dict[str, list[str]] = {}
-    for path in changed:
-        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
     found: set[str] = set()
     for path in written:
         if _is_absolute(path):
@@ -1601,9 +1634,7 @@ def _pr_files_written(
             if relative in changed_set:
                 found.add(relative)
             continue
-        for candidate in by_name.get(path.rsplit("/", 1)[-1], ()):
-            if candidate == path or candidate.endswith("/" + path):
-                found.add(candidate)
+        found.update(index.ending_with(path))
     return found
 
 
@@ -1705,6 +1736,7 @@ def link_by_changed_files(
     head_time = head_commit_timestamp(cwd)
     checkout = _checkout(cwd)
     known_branch = branch if branch != "HEAD" else ""
+    index = _SuffixIndex(changed_files)
     best: tuple[tuple[int, int, float, float, str], LinkedSession] | None = None
     # Sessions that may still stand for the PR when none wrote its files:
     # no file writes in their capture, and not recorded in another repository.
@@ -1716,7 +1748,7 @@ def link_by_changed_files(
             continue
         if not writes:
             unseen.add(meta.session_id)
-        overlap = len(_pr_files_written(writes, changed_files, checkout.root))
+        overlap = len(_pr_files_written(writes, changed_files, checkout.root, index))
         if not overlap:
             continue
         recorded = str(usable_object(meta.attribution).get("git_branch", "") or "")
@@ -1751,7 +1783,8 @@ def link_sessions(
     """Resolve the sessions to review and how each one was linked.
 
     *changed_files* are the PR's changed paths from :func:`pr_changed_files`.
-    When given, a link by time alone is checked against them.
+    When given, a link by time alone is checked against them. With no
+    *branch*, the current branch is used for both steps.
     """
     requested = [value for value in requested if value]
     if requested:
@@ -1765,6 +1798,7 @@ def link_sessions(
         return linked
     if not store.list_sessions():
         return []
+    branch = branch or current_branch()
     ids, link = select_sessions_with_link(store, branch=branch)
     linked = [LinkedSession(session_id, link) for session_id in ids]
     return link_by_changed_files(store, linked, changed_files, branch=branch)
