@@ -2641,6 +2641,8 @@ agent-strace skills eval CASES_FILE (--agent claude|copilot | --agent-cmd TEMPLA
 ```
 Experimental skill trigger eval. Runs each case's prompt through a headless agent N times in a temp workspace, captures each run with agent-strace hooks, and counts the runs in which the model loaded the skill. Optional instruction and expected-action fields add compliance evidence without adding a score. Cases whose skill sets `disable-model-invocation: true` are marked user-only. See [skills-eval.md](skills-eval.md) and [instruction-compliance.md](instruction-compliance.md).
 
+The one-word spelling `skills-eval` is deprecated and will be removed in 1.0.0; use `agent-strace skills eval`. See [Deprecated commands](labs.md#deprecated-commands).
+
 | Flag | Description |
 |---|---|
 | `CASES_FILE` | JSON list of `{id, skill, prompt, should_trigger}` with optional `fixture_dir`, `runs`, `note`, `instructions`, and `expected_actions` |
@@ -2662,6 +2664,8 @@ Experimental skill trigger eval. Runs each case's prompt through a headless agen
 ```
 agent-strace standup [session-id] [--no-llm]
 ```
+Deprecated: removed in 1.0.0; use [`agent-strace explain`](#explain). See [Deprecated commands](labs.md#deprecated-commands).
+
 Structured standup from a session trace. No LLM required. Covers files touched, approaches tried, dependencies added, TODOs written.
 
 Two or more failed tool calls in a row make an approach, named after the tool call whose failure came first. A failed tool call is an `error` event linked to the call, or a `tool_result` with `is_error: true`, `success: false`, a nonzero `exit_code` or a `status` of `error`, `failed`, `failure` or `timeout`. A `tool_result` with `is_error: false`, `success: true`, `exit_code: 0` or a `status` of `success`, `succeeded`, `ok` or `completed` succeeded, whatever its text says. A result with `status: "cancelled"` is neither. Status matching ignores case and surrounding spaces. Only a result that records none of these is judged by the words "error", "failed" or "traceback" in its content. The approach shows as "Tried and abandoned" when a later tool call succeeds. If the trace ends first, it shows as "Still failing when the session ended" when a `session_end` event or the session's end time comes after the failures, and as "Still failing when the trace ends" otherwise, for example while the session is still running.
@@ -2703,6 +2707,8 @@ Cross-reference agent-modified files against git history to find gaps before a r
 ```
 agent-strace curve [--min-sessions N] [--export csv]
 ```
+Deprecated: removed in 1.0.0, with no replacement. See [Deprecated commands](labs.md#deprecated-commands).
+
 Personal agent cost-efficiency curve by task type. Verdict per type: efficient / over sweet spot / do this yourself.
 
 A session whose `started_at` is not a usable time counts in the sessions, but
@@ -2712,6 +2718,8 @@ the days come from the usable starts only. See [`list`](#list).
 ```
 agent-strace inflation [--compare MODELS] [--sessions N] [--daily-sessions N]
 ```
+Deprecated: removed in 1.0.0, with no replacement. See [Deprecated commands](labs.md#deprecated-commands).
+
 Estimate how many more tokens, and how much more money, the stored sessions would cost on another model's tokenizer. No API calls required.
 
 It reads the `llm_request`, `user_prompt`, `assistant_response` and `llm_response` events of the newest sessions. It estimates the tokens of the system prompt, tool definitions, user messages and assistant messages from their size. Each count is multiplied by each model's tokenizer factor and rounded.

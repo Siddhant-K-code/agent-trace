@@ -378,6 +378,8 @@ def _isolated_env(home: Path):
             if key.startswith(_ENV_PREFIXES):
                 del os.environ[key]
         os.environ.update({"HOME": str(home), "DO_NOT_TRACK": "1", "AGENT_STRACE_TELEMETRY": "0"})
+        # Deprecated commands warn on stderr; test_cli tests that line.
+        os.environ["AGENT_STRACE_NO_DEPRECATION"] = "1"
         yield
 
 
