@@ -1195,7 +1195,6 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
 
         error = evidence_args_error(
             use_entire=use_entire, rev_range=rev_range, from_note=from_note,
-            note_flags="--from-note",
         )
         if error:
             sys.stderr.write(f"pr-comment: {error}\n")

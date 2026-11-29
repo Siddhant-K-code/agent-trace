@@ -515,7 +515,8 @@ workspace to pass `--agent-trace-records` to the check and to cognitive debt.
 
 The check reads the first of these that it finds:
 
-1. Agent-trace sessions in `trace-dir` linked to the pull request by branch.
+1. Agent-trace sessions in `trace-dir` linked to the pull request by branch
+   or by [the files it changes](#the-prs-changed-files).
 2. The [Entire checkpoints](evidence-health.md#entire-checkpoints) that
    `Entire-Checkpoint` trailers in `review-commits` name, read as with
    [`review --entire`](commands.md#entire-checkpoints-in-review).
@@ -536,10 +537,12 @@ clone shallow. Checkpoints already in the clone are read even with `false`.
 The `review-note` fetch of `refs/notes/agent-strace` is separate and
 unchanged.
 
-When at least one named checkpoint can be read, the check runs with
-`--entire`, and the review note is neither fetched nor read: the two cannot be
-combined. Checkpoint transcripts are read into a temporary store that is
-removed after the run, never into `trace-dir`, so `upload-traces` never
+When at least one named checkpoint is in the clone, the check runs with
+`--entire`. With `review-note` on and no session in `trace-dir`, it also fetches the
+review note and passes `--from-note`: the note is read only when no checkpoint
+session is, for example when every checkpoint is skipped as unreadable.
+Checkpoint transcripts are read into a temporary store that is removed after
+the run, never into `trace-dir`, so `upload-traces` never
 uploads them. A checkpoint is reported by the author and unsigned. The PR
 comment says its findings read the Entire checkpoints named in the pull
 request's commits, and never quotes transcript text.

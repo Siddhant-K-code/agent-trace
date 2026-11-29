@@ -748,14 +748,29 @@ class TestReviewWithEntire(_EntireRepo):
         self.assertEqual((code, out), (2, ""))
         self.assertIn("--entire needs --commits RANGE", err)
 
-    def test_entire_refuses_review_note_flags(self):
-        for flag in ("--publish-note", "--from-note"):
-            with self.subTest(flag=flag):
-                code, out, err = self.run_cmd(
-                    cmd_review, "review", "--entire", flag, "--commits", f"{self.base}..HEAD"
-                )
-                self.assertEqual((code, out), (2, ""))
-                self.assertIn("--entire cannot be combined", err)
+    def test_entire_refuses_publish_note(self):
+        code, out, err = self.run_cmd(
+            cmd_review, "review", "--entire", "--publish-note", "--commits", f"{self.base}..HEAD"
+        )
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--entire cannot be combined with --publish-note", err)
+
+    def test_from_note_is_read_when_no_checkpoint_session_is(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), kind="subagent")])
+        self.linked_commit(CLAUDE_ID)
+        code, report, err = self.review("--entire", "--from-note")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["sessions"], [])
+        self.assertEqual(report["note"]["state"], "not_found")
+        self.assertIn("no Entire session was read; reviewing the review note", err)
+
+    def test_readable_checkpoint_wins_over_the_note(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        code, report, err = self.review("--entire", "--from-note")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(report["sessions"], [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+        self.assertNotIn("note", report)
 
 
 class TestPrCommentWithEntire(_EntireRepo):
@@ -788,8 +803,6 @@ class TestPrCommentWithEntire(_EntireRepo):
         for argv, message in (
             (("--entire", "--commits", rev_range), "--entire needs --review"),
             (("--review", "--entire"), "--entire needs --commits RANGE"),
-            (("--review", "--entire", "--from-note", "--commits", rev_range),
-             "--entire cannot be combined with --from-note"),
         ):
             with self.subTest(argv=argv):
                 code, out, err = self.comment(*argv)
@@ -882,7 +895,7 @@ class TestActionFetchesAgentRefs(_EntireRepo):
         self.assertEqual(fetched, [f"refs/entire/checkpoints/{CLAUDE_ID[-2:].lower()}/{CLAUDE_ID}"])
         for command in ("review", "pr-comment"):
             self.assertIn("--entire", self.calls(command)[-1])
-            self.assertNotIn("--from-note", self.calls(command)[-1])
+            self.assertIn("--from-note", self.calls(command)[-1])
         self.assertEqual(self.review_json()["sessions"],
                          [{"session_id": LOCAL, "link": "entire_checkpoint"}])
         self.assertIn("posting the PR comment from the Entire checkpoints", checked.stdout)
@@ -943,6 +956,18 @@ class TestActionFetchesAgentRefs(_EntireRepo):
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
         self.assertIn("::notice::review-fetch-agent-refs is true but review-commits is empty",
                       run.stdout)
+
+    def test_checkpoint_with_no_readable_session_keeps_the_review_note(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), kind="subagent")])
+        self.linked_commit(CLAUDE_ID)
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*")
+        checked = self.run_script("check")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        review = self.calls("review")[-1]
+        self.assertIn("--entire", review)
+        self.assertIn("--from-note", review)
+        self.assertEqual(self.review_json()["sessions"], [])
+        self.assertEqual(self.review_json()["note"]["state"], "not_found")
 
     def test_checkpoints_missing_on_origin_keep_the_review_note(self):
         self.linked_commit(CLAUDE_ID)

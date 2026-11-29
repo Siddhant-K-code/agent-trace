@@ -3240,7 +3240,7 @@ agent-strace pr-comment [SESSION_ID] [--dry-run] [--platform github|gitlab]
                            [--artifact-url URL]
                            [--commits RANGE] [--otel-logs FILE]
                            [--agent-trace-records FILE]
-                           [--from-note | --entire]
+                           [--from-note] [--entire]
                            [--disclosure off|report|check] [--pr-body FILE]
 ```
 Post a structured session summary to the current branch's open pull request or
@@ -3290,7 +3290,7 @@ on macOS); paths outside it keep only their last three components.
 | `--otel-logs FILE` | With `--review`: add external evidence from a Claude Code OpenTelemetry export. Ignored without `--review`. |
 | `--agent-trace-records FILE` | With `--review`: add external evidence from [Agent Trace](git-ai-and-agent-trace.md) records. Ignored without `--review`. |
 | `--from-note` | With `--review` and no session linked: read the findings from the [review note](review.md#review-notes) on the head commit. The comment says they were reported by the author's machine. Exits 2 without `--review`. |
-| `--entire` | With `--review`, when no session is linked by name or branch: read the findings from the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, as [`review --entire`](#entire-checkpoints-in-review) does. The comment says the findings read the Entire checkpoints named in the pull request's commits, which the author reports, and quotes no transcript text. When no checkpoint can be read, the comment is the one without `--entire`. Needs `--review` and `--commits`; cannot be combined with `--from-note`. Exits 2 otherwise. |
+| `--entire` | With `--review`, when no session is linked by name, by branch or by the pull request's changed files: read the findings from the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, as [`review --entire`](#entire-checkpoints-in-review) does. The comment says the findings read the Entire checkpoints named in the pull request's commits, which the author reports, and quotes no transcript text. When no checkpoint can be read, the comment is the one without `--entire`, which with `--from-note` reads the review note. Needs `--review` and `--commits`. Exits 2 otherwise. |
 | `--disclosure off\|report\|check` | With `--review`: the [disclosure check](review.md#disclosure). See [`review`](#review). |
 | `--pr-body FILE` | With `--review` and the disclosure check: the PR description to match. See [`review`](#review). |
 
@@ -3318,7 +3318,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--artifact-url URL]
                     [--commits RANGE] [--otel-logs FILE]
                     [--agent-trace-records FILE]
-                    [--publish-note | --from-note | --entire]
+                    [--publish-note | --from-note] [--entire]
                     [--disclosure off|report|check] [--pr-body FILE]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
@@ -3347,7 +3347,7 @@ never printed. See [review.md](review.md).
 | `--from-note` | When no session is linked, read the findings from the review note for the head commit |
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
-| `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. Needs `--commits`; cannot be combined with `--publish-note` or `--from-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
+| `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. With `--from-note`, the review note is read when no checkpoint session is. Needs `--commits`; cannot be combined with `--publish-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3398,7 +3398,8 @@ A session named on the command line, matched by branch, or that wrote the
 pull request's changed files (`file_overlap`) takes precedence:
 the checkpoints are not read, and stderr says so. When no Entire session is
 read, stderr names any checkpoint not in the clone with the fetch command, and
-the review falls back to agent-trace sessions. `pr-comment --review --entire`
+the review falls back to the review note with `--from-note`, else to agent-trace
+sessions. `pr-comment --review --entire`
 builds its findings the same way. In the GitHub Action,
 `review-fetch-agent-refs` fetches the checkpoints a pull request names; see
 [evidence order](review.md#evidence-order). A checkpoint that cannot be

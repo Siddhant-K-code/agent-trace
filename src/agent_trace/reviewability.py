@@ -2182,13 +2182,14 @@ def _entire_report(
     disclosure: DisclosureConfig | None = None,
     changed_files: Sequence[str] | None = None,
     prog: str = "review",
+    fallback: str = "agent-trace sessions",
 ) -> ReviewReport | None:
     """Review the Entire checkpoints the range links to. None if none was read."""
     with entire_store(rev_range) as (store, read):
         for note in read.notes():
             sys.stderr.write(f"{prog}: {note}\n")
         if not read.sessions:
-            sys.stderr.write(f"{prog}: no Entire session was read; reviewing agent-trace sessions\n")
+            sys.stderr.write(f"{prog}: no Entire session was read; reviewing {fallback}\n")
             return None
         linked = [
             LinkedSession(session.meta.session_id, "entire_checkpoint") for session in read.sessions
@@ -2201,13 +2202,16 @@ def _entire_report(
 
 def evidence_args_error(
     *, use_entire: bool, rev_range: str, publish: bool = False, from_note: bool = False,
-    note_flags: str = "--publish-note or --from-note",
 ) -> str | None:
-    """Return why the evidence flags of ``review`` or ``pr-comment --review`` conflict."""
+    """Return why the evidence flags of ``review`` or ``pr-comment --review`` conflict.
+
+    ``--entire`` and ``--from-note`` combine: the note is read only when no
+    Entire session is.
+    """
     if publish and from_note:
         return "--publish-note and --from-note cannot be combined"
-    if use_entire and (publish or from_note):
-        return f"--entire cannot be combined with {note_flags}"
+    if use_entire and publish:
+        return "--entire cannot be combined with --publish-note"
     if use_entire and not rev_range:
         return "--entire needs --commits RANGE"
     return None
@@ -2233,7 +2237,8 @@ def report_by_evidence_order(
     The order is: agent-trace sessions linked by name, branch or the pull
     request's changed files, then, with
     *use_entire*, the Entire checkpoints the range names, then, with
-    *from_note*, the review note. Returns the report and its source:
+    *from_note*, the review note, which is read when no Entire session was.
+    Returns the report and its source:
     ``"entire"``, ``"note"`` or ``"sessions"``.
     """
     if use_entire and any(item.link in _STRONG_LINKS for item in linked):
@@ -2246,6 +2251,8 @@ def report_by_evidence_order(
         report = _entire_report(
             rev_range, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, changed_files=changed_files, prog=prog,
+            # report_with_note reads linked sessions before the note.
+            fallback="the review note" if from_note and not linked else "agent-trace sessions",
         )
         if report is not None:
             return report, "entire"

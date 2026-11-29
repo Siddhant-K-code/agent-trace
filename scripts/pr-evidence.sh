@@ -513,10 +513,13 @@ check() {
   fi
   # Evidence order: linked agent-trace sessions, then Entire checkpoints
   # (review --entire skips them when a session is linked), then the review
-  # note. --entire and --from-note cannot be combined.
+  # note. A checkpoint in the clone may still yield no session (a skipped
+  # kind, bad metadata), so the note is fetched and passed too; review reads
+  # it only when no Entire session was read.
   if [ -n "$entire_list" ] && entire_ready; then
     args+=(--entire)
-  elif [ "$note_mode" = "true" ] && ! has_sessions; then
+  fi
+  if [ "$note_mode" = "true" ] && ! has_sessions; then
     fetch_note
     args+=(--from-note)
   fi
