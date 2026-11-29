@@ -3437,8 +3437,9 @@ author's machine and are unsigned, and JSON adds a top-level `note`:
 `--entire` reads each checkpoint that an `Entire-Checkpoint` trailer in the
 `--commits` range names, from refs under `refs/entire/checkpoints/` or the
 `entire/checkpoints/v1` branch, and reviews its sessions instead of the
-agent-trace sessions. Nothing is fetched, written to the repository or kept in
-the trace store: the sessions live in a temporary store for the run. Each
+agent-trace sessions. Nothing is fetched or written to the repository, and the
+trace store is opened read-only: the sessions live in a temporary store for the
+run. Each
 session is linked as `entire_checkpoint`, a strong link. The Evidence health
 finding grades it `partial`, never `present`, with the reason
 `provider_blind_spot`: a checkpoint is the session author's own record, read
@@ -3457,7 +3458,9 @@ checkpoints are still read. So is a session within a checkpoint that cannot be
 turned into an agent-trace session. A field of the wrong type, such as a
 `files_touched` that is not a list, reads as absent. One review reads at most
 512 MiB from checkpoints in total; checkpoints past that are skipped the same
-way. An invalid `--commits` range exits `2`.
+way. An invalid or unreadable `--commits` range exits `2`, even when a linked
+session means the checkpoints are not read. So does a range of more than 500
+commits, since checkpoints are read from at most 500; narrow `--commits`.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the

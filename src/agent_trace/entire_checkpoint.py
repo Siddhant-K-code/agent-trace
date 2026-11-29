@@ -37,6 +37,7 @@ from .agent_transcript_import import _json_object as _json_line
 from .external_evidence import (
     ENTIRE_FETCH_REFSPEC,
     ENTIRE_V1_BRANCH,
+    MAX_COMMITS,
     ExternalEvidenceError,
     _git,
     entire_checkpoints,
@@ -51,7 +52,7 @@ from .inert import inert
 from .jsonl_import import _usable_session_id
 from .models import EventType, SessionMeta, TraceEvent
 from .pairing import link_response
-from .redact import redact_data_with_status, redaction_enabled
+from .redact import redact_data_with_status, redact_value, redaction_enabled
 from .store import TraceStore, refusal_reason
 from .transcript_import import _timestamp
 
@@ -307,6 +308,7 @@ class EntireRead:
     unreadable: list[tuple[str, str]] = field(default_factory=list)
     skipped_sessions: int = 0
     unsupported_lines: int = 0
+    duplicate_sessions: int = 0
 
     def notes(self) -> list[str]:
         notes: list[str] = []
@@ -326,6 +328,12 @@ class EntireRead:
             notes.append(
                 f"Skipped {self.skipped_sessions} Entire session(s) that are not agent "
                 "work sessions, such as entire review runs."
+            )
+        if self.duplicate_sessions:
+            notes.append(
+                f"Skipped {self.duplicate_sessions} Entire session(s) whose agent-trace "
+                "session ID, the first 16 characters of the agent's session ID, another "
+                "session read already has."
             )
         if self.unsupported_lines:
             notes.append(
@@ -405,8 +413,24 @@ class _Scrubber:
         if isinstance(value, list):
             return [self.value(item) for item in value]
         if isinstance(value, dict):
-            return {key: self.value(item) for key, item in value.items()}
+            scrubbed: dict[Any, Any] = {}
+            for key, item in value.items():
+                name = self.key(key) if isinstance(key, str) else key
+                unique, suffix = name, 2
+                while unique in scrubbed:
+                    unique, suffix = f"{name} ({suffix})", suffix + 1
+                scrubbed[unique] = self.value(item)
+            return scrubbed
         return value
+
+    def key(self, key: str) -> str:
+        """Scrub a dict key; keys can hold paths or secrets (a map of file to diff)."""
+        key = self.text(key)
+        return redact_value(key) if self.redact else key
+
+    def meta(self, value: str) -> str:
+        """Scrub a string that goes to meta.json, which event redaction does not cover."""
+        return self.key(value)
 
     def data(self, data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """Return scrubbed data and whether any redaction marker is in it."""
@@ -476,12 +500,22 @@ def _text(value: Any) -> str:
 
 
 def _blocks(line: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return a line's content blocks, normalized as Entire's own decoder does.
+
+    String content is one text block, and a block with text but no type is a
+    text block.
+    """
     if not isinstance(line, dict):
         return []
     content = line.get("content")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
     if not isinstance(content, list):
         return []
-    return [block for block in content if isinstance(block, dict)]
+    return [
+        {**block, "type": "text"} if "type" not in block and "text" in block else block
+        for block in content if isinstance(block, dict)
+    ]
 
 
 def _trim(text: str, limit: int) -> tuple[str, bool]:
@@ -529,6 +563,11 @@ def _line_key(line: dict[str, Any]) -> tuple[Any, ...]:
     return (line.get("type"), line.get("ts"), line.get("id"))
 
 
+def _undated(entire_session_id: str) -> str:
+    dated = _DATED_SESSION_ID.match(entire_session_id)
+    return dated.group(1) if dated else entire_session_id
+
+
 def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
     """Return ``(session_id, conversation_id)`` for an Entire session.
 
@@ -539,10 +578,7 @@ def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
     usable ID, the name is ``entire-`` and the ID, or ``fallback``, and the
     conversation ID is empty.
     """
-    native = entire_session_id
-    dated = _DATED_SESSION_ID.match(native)
-    if dated:
-        native = dated.group(1)
+    native = _undated(entire_session_id)
     session_id = _usable_session_id(native[:16])
     if session_id:
         return session_id, _conversation_id(native, session_id)
@@ -552,8 +588,10 @@ def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
 
 
 def _tokens(line: dict[str, Any]) -> int:
+    # input_tokens excludes the cache counters; the 5m/1h splits are part of
+    # cache_write_tokens, so they are not added.
     total = 0
-    for key in ("input_tokens", "output_tokens"):
+    for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
         value = line.get(key)
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             total += value
@@ -590,15 +628,18 @@ def build_session(
     session_id, conversation_id = session_id_for(
         entire_session_id, f"{checkpoint_ids[0]}-{sessions[0].index}",
     )
+    if scrub.meta(conversation_id) != conversation_id:
+        # The agent's own ID is kept as it is or not at all: it must hold no path or secret.
+        conversation_id = ""
     agent_id = next(
         (line["agent"] for line in lines if isinstance(line.get("agent"), str) and line["agent"]),
         "",
     )
     # Entire's display name, such as "Claude Code". The compact ID, such as
     # "claude-code", can equal an agent-trace hook name and is kept apart.
-    agent = _text(first_meta.get("agent")) or agent_id
-    model = _text(last_meta.get("model"))
-    branch = _text(last_meta.get("branch"))
+    agent = scrub.meta(_text(first_meta.get("agent")) or agent_id)
+    model = scrub.meta(_text(last_meta.get("model")))
+    branch = scrub.meta(_text(last_meta.get("branch")))
     created = _timestamp(first_meta.get("created_at"))
     stamps = [stamp for stamp in (_timestamp(line.get("ts")) for line in lines) if stamp]
     events: list[TraceEvent] = []
@@ -657,7 +698,7 @@ def build_session(
         kind = line.get("type")
         for block in _blocks(line):
             block_type = block.get("type")
-            if kind == "user" and block_type in (None, "text"):
+            if kind == "user" and block_type == "text":
                 text = block.get("text")
                 prompt = clean_prompt(text) if isinstance(text, str) else ""
                 if prompt:
@@ -698,7 +739,7 @@ def build_session(
         total_tokens=tokens,
         total_duration_ms=max(0.0, (ended - started) * 1000),
         attribution={key: value for key, value in (
-            ("git_branch", branch), ("git_author", author),
+            ("git_branch", branch), ("git_author", scrub.meta(author)),
         ) if value},
         conversation_id=conversation_id,
     )
@@ -716,7 +757,9 @@ def _emit_tool(block: dict[str, Any], stamp: float | None, emit) -> None:
     call = emit(EventType.TOOL_CALL, call_data, stamp)
     result = block.get("result") if isinstance(block.get("result"), dict) else None
     declined = bool(result and result.get("declined") is True)
-    if name == "FileChange" and not declined:
+    # A patch that failed, was declined or has no result wrote nothing known.
+    applied = result is not None and result.get("status") == "success" and not declined
+    if name == "FileChange" and applied:
         for change in _list(inputs.get("changes")):
             if not isinstance(change, dict):
                 continue
@@ -758,6 +801,12 @@ def checkpoints_in_range(rev_range: str, cwd: str | None = None) -> list[LinkedC
     commits = read_commits(rev_range, cwd)
     if commits is None:
         raise EntireCheckpointError(f"cannot read commits in {rev_range}")
+    # read_commits stops one past the cap; a longer range would be read in part.
+    if len(commits) > MAX_COMMITS:
+        raise EntireCheckpointError(
+            f"{rev_range} has more than {MAX_COMMITS} commits; Entire checkpoints are"
+            f" read from at most {MAX_COMMITS}. Narrow --commits."
+        )
     order: list[str] = []
     linked: dict[str, tuple[list[str], str]] = {}
     for sha, _name, email, message in reversed(commits):
@@ -807,17 +856,27 @@ def read_entire_sessions(
         read.skipped_sessions += checkpoint.skipped_sessions
         for part in checkpoint.sessions:
             read.unsupported_lines += part.unsupported_lines
-            key = part.session_id or f"{checkpoint.checkpoint_id}/{part.index}"
+            # Older Entire versions date the ID; the dated and undated forms are one session.
+            key = _undated(part.session_id) or f"{checkpoint.checkpoint_id}/{part.index}"
             grouped.setdefault(key, []).append((checkpoint, part, link))
+    taken: set[str] = set()
     for parts in grouped.values():
         parts.sort(key=lambda item: _timestamp(item[1].metadata.get("created_at")) or 0.0)
         try:
-            read.sessions.append(build_session(parts, redact=redact))
+            session = build_session(parts, redact=redact)
         except Exception as exc:  # noqa: BLE001 - checkpoint content is untrusted
             # One malformed session must not stop the rest of the range.
             checkpoint, part, _ = parts[0]
             reason = str(exc) or type(exc).__name__
             read.unreadable.append((checkpoint.checkpoint_id, f"session {part.index}: {reason}"))
+            continue
+        # Two agent sessions whose IDs share 16 characters get one store ID;
+        # the first is kept, as a store keeps a session it already has.
+        if session.meta.session_id in taken:
+            read.duplicate_sessions += 1
+            continue
+        taken.add(session.meta.session_id)
+        read.sessions.append(session)
     read.sessions.sort(key=lambda item: item.meta.started_at)
     return read
 
