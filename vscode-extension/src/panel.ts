@@ -19,6 +19,7 @@ import {
   renderMinimizedReviewHtml,
   ReviewModel,
 } from "./reviewModel";
+import { makeNonce } from "./nonce";
 import { SessionState } from "./traceStore";
 
 interface CliResult {
@@ -552,18 +553,9 @@ export class EventStreamPanel implements vscode.WebviewViewProvider {
     }
   }
 
-  private _getNonce(): string {
-    let text = "";
-    const possible = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    for (let index = 0; index < 32; index++) {
-      text += possible.charAt(Math.floor(Math.random() * possible.length));
-    }
-    return text;
-  }
-
   private _buildHtml(_webview: vscode.Webview): string {
     const htmlPath = path.join(this.extensionUri.fsPath, "media", "panel.html");
-    const nonce = this._getNonce();
+    const nonce = makeNonce();
     return fs.readFileSync(htmlPath, "utf8").replace(/NONCE_PLACEHOLDER/g, nonce);
   }
 }
