@@ -119,11 +119,29 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertNotIn("types: [published]", workflow)
         self.assertIn('test "$PUBLISH_TAG" = "vscode-v$VERSION"', workflow)
         self.assertIn("npm ci", workflow)
-        self.assertIn("@vscode/vsce@4.1.0", workflow)
-        self.assertIn("ovsx@1.3.0", workflow)
         self.assertEqual(workflow.count("--skip-duplicate"), 2)
         self.assertNotIn("continue-on-error", workflow)
         self.assertNotIn("npm install sharp", workflow)
+
+    def test_extension_publish_tools_are_locked(self):
+        tools = ROOT / ".github" / "vscode-publish-tools"
+        manifest = json.loads((tools / "package.json").read_text())
+        lock = json.loads((tools / "package-lock.json").read_text())
+
+        self.assertTrue(manifest["private"])
+        self.assertEqual(set(manifest["dependencies"]), {"@vscode/vsce", "ovsx"})
+        self.assertEqual(lock["packages"][""]["dependencies"], manifest["dependencies"])
+        for name, version in manifest["dependencies"].items():
+            with self.subTest(package=name):
+                self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+                self.assertEqual(lock["packages"][f"node_modules/{name}"]["version"], version)
+        for path, entry in lock["packages"].items():
+            if path:
+                with self.subTest(locked=path):
+                    self.assertTrue(
+                        entry.get("resolved", "").startswith("https://registry.npmjs.org/")
+                    )
+                    self.assertIn("integrity", entry)
 
     def test_extension_publish_uses_trusted_publishing_in_isolated_job(self):
         workflow = (WORKFLOWS / "publish-vscode.yml").read_text()
@@ -148,8 +166,22 @@ class TestReleaseWorkflows(unittest.TestCase):
             "permissions:\n      contents: read\n      id-token: write\n",
             publish_job,
         )
-        self.assertNotIn("actions/checkout", publish_job)
-        self.assertNotIn("npm ci", publish_job)
+        # The OIDC job checks out only the locked publishing tools, at the
+        # commit the build job verified, before it downloads the VSIX.
+        self.assertIn("commit: ${{ steps.target.outputs.commit }}", build_job)
+        self.assertEqual(publish_job.count("actions/checkout@"), 1)
+        self.assertIn("ref: ${{ needs.build.outputs.commit }}", publish_job)
+        self.assertIn("sparse-checkout: .github/vscode-publish-tools\n", publish_job)
+        self.assertIn("sparse-checkout-cone-mode: false", publish_job)
+        self.assertIn("persist-credentials: false", publish_job)
+        self.assertLess(
+            publish_job.index("actions/checkout@"),
+            publish_job.index("actions/download-artifact@"),
+        )
+        self.assertEqual(
+            re.findall(r"\bnpm [^\n]*", publish_job), ["npm ci --ignore-scripts"]
+        )
+        self.assertNotIn("vscode-extension", publish_job)
         self.assertIn("name: agent-strace-vsix", publish_job)
         self.assertIn(
             "vsce publish --oidc --packagePath agent-strace.vsix --skip-duplicate",
@@ -214,21 +246,61 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertIn("GITHUB_STEP_SUMMARY", workflow)
         self.assertIn('exit "$status"', workflow)
 
-    def test_release_actions_are_pinned_to_commits(self):
-        for name in (
-            "release.yml",
-            "publish.yml",
-            "publish-vscode.yml",
-            "scorecard.yml",
-            "capture-matrix-freshness.yml",
-            "test.yml",
-        ):
-            with self.subTest(workflow=name):
-                workflow = (WORKFLOWS / name).read_text()
-                actions = re.findall(r"^\s*uses:\s+\S+@(\S+)", workflow, re.MULTILINE)
+    def test_workflow_actions_are_pinned_to_commits(self):
+        workflows = sorted(WORKFLOWS.glob("*.y*ml"))
+        self.assertLessEqual(
+            {"release.yml", "publish.yml", "publish-vscode.yml", "test.yml"},
+            {path.name for path in workflows},
+        )
+        for path in workflows:
+            refs = re.findall(
+                r"^\s*(?:-\s+)?uses:\s*['\"]?([^\s'\"]+)", path.read_text(), re.MULTILINE
+            )
+            actions = [ref for ref in refs if not ref.startswith("./")]
+            with self.subTest(workflow=path.name):
                 self.assertTrue(actions)
-                for revision in actions:
-                    self.assertRegex(revision, r"^[0-9a-f]{40}$")
+            for action in actions:
+                with self.subTest(workflow=path.name, action=action):
+                    self.assertRegex(action, r"^[^@\s]+@[0-9a-f]{40}$")
+
+    def test_workflow_tokens_are_read_only_unless_a_job_asks(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            header = path.read_text().partition("\njobs:\n")[0]
+            with self.subTest(workflow=path.name):
+                self.assertIn("\npermissions:\n  contents: read\n", header)
+                self.assertNotIn(": write", header)
+
+        release_job = (WORKFLOWS / "release.yml").read_text().partition("\n  release:\n")[2]
+        self.assertIn("permissions:\n      contents: write\n      actions: write\n", release_job)
+
+    def test_workflow_package_installs_are_pinned(self):
+        # The forms OpenSSF Scorecard counts as pinned: npm ci, and pip with
+        # --require-hashes or an editable --no-deps install of this checkout.
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                code = line.split("#", 1)[0]
+                if re.search(r"\bnpm (install|i|add|update)\b", code):
+                    with self.subTest(location=f"{path.name}:{number}"):
+                        self.fail(f"use npm ci with a lockfile: {line.strip()}")
+                if re.search(r"\bpip3? install\b", code):
+                    with self.subTest(location=f"{path.name}:{number}"):
+                        self.assertTrue(
+                            "--require-hashes" in code
+                            or ("--no-deps" in code and re.search(r"(-e|--editable) \.", code)),
+                            line.strip(),
+                        )
+
+    def test_pdf_minimum_requirements_pin_the_supported_floor(self):
+        pyproject = (ROOT / "pyproject.toml").read_text()
+        floor = re.search(r'"reportlab>=([0-9.]+)"', pyproject).group(1)
+        requirements = ROOT / ".github" / "requirements"
+        for name in ("pdf-minimum.in", "pdf-minimum.txt"):
+            with self.subTest(file=name):
+                self.assertIn(f"reportlab=={floor}", (requirements / name).read_text())
+        self.assertIn(
+            "pip install --require-hashes -r .github/requirements/pdf-minimum.txt",
+            (WORKFLOWS / "test.yml").read_text(),
+        )
 
     def test_tests_run_on_windows_with_read_only_token(self):
         workflow = (WORKFLOWS / "test.yml").read_text()
@@ -275,6 +347,7 @@ class TestReleaseWorkflows(unittest.TestCase):
             ".github/ISSUE_TEMPLATE/bug_report.yml",
             ".github/ISSUE_TEMPLATE/feature_request.yml",
             ".github/ISSUE_TEMPLATE/config.yml",
+            ".github/dependabot.yml",
         )
 
         for path in paths:

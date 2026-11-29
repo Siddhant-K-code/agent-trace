@@ -1,0 +1,3 @@
+# The lowest reportlab the pdf extra allows (pyproject.toml). The Tests
+# workflow installs it on Python 3.12 to check that floor still works.
+reportlab==4.0.4

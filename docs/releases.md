@@ -145,14 +145,32 @@ The extension tag uses `vscode-vX.Y.Z`. VS Code Marketplace and Open VSX report
 5. The tag starts `Publish VS Code Extension`. Its `build` job checks out that
    exact tag, verifies extension parity, tests, and packages one VSIX. Its
    `publish` job, the only job with `id-token: write`, runs in the
-   `vscode-publish` environment and publishes that VSIX to both registries
-   with OIDC trusted publishing.
+   `vscode-publish` environment. It checks out only
+   `.github/vscode-publish-tools` at the commit the build job verified,
+   installs `vsce` and `ovsx` from that lockfile with install scripts off, and
+   publishes that VSIX to both registries with OIDC trusted publishing.
 6. Create or update the GitHub release for the same extension tag.
 7. Confirm VS Code Marketplace and Open VSX both report `X.Y.Z`.
 
 The extension publisher also retains manual dispatch with a required
 `vscode-vX.Y.Z` tag. Core `vX.Y.Z` tags and core releases never start extension
 publishing.
+
+### Publishing tools
+
+`.github/vscode-publish-tools/package.json` pins exact `@vscode/vsce` and
+`ovsx` versions, and its `package-lock.json` pins every dependency by
+integrity hash. Both workflows run `npm ci --ignore-scripts` there. The
+`vscode-extension` job in `Tests` packages the extension with these tools on
+every pull request, so a tool update that breaks packaging fails before a
+release. Dependabot proposes updates weekly. To update by hand, edit the
+versions and run `npm install --package-lock-only --ignore-scripts` in that
+directory.
+
+`vsce` still asks for `minimatch` 10, which has no fix for
+[GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249).
+The `overrides` entry moves it to `minimatch` 11. Drop the override once a
+`vsce` release depends on 11.
 
 ### Extension recovery
 
