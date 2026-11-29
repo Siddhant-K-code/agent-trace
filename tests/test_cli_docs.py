@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 
 from agent_trace.cli import (
+    LABS_GROUPS,
+    PLUMBING_COMMANDS,
     _command_index,
     _normalise_eval_argv,
     _normalise_policy_argv,
@@ -339,6 +341,17 @@ class AuditToolsDocTest(unittest.TestCase):
 
     def test_audit_tools_does_not_claim_mcp_detection(self):
         self.assertNotIn("MCP", self.listings["docs/commands.md"])
+
+
+class LabsDocTest(unittest.TestCase):
+    def test_labs_md_lists_every_hidden_command(self):
+        text = (REPO_ROOT / "docs" / "labs.md").read_text(encoding="utf-8")
+        hidden = [
+            *PLUMBING_COMMANDS,
+            *(name for _, members in LABS_GROUPS for name in members),
+        ]
+        missing = [name for name in hidden if f"| [`{name}`](" not in text]
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":

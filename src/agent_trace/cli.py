@@ -2204,12 +2204,160 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
     sys.stderr.write("Replay with: agent-strace replay\n")
 
 
+JOB_SENTENCE = (
+    "Before you merge an agent's pull request, see what its session did and did not prove."
+)
+
+# The commands `agent-strace --help` lists, in groups.
+HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Review an agent pull request", ("review", "share", "cognitive-debt")),
+    ("Capture sessions", ("setup", "health", "import")),
+    ("Look at a session", ("list", "replay", "explain")),
+    ("Other", ("mcp", "telemetry", "labs")),
+)
+
+# Stable commands that agent hooks, the GitHub Action, share and other tools
+# call. They work as before; only `--help-all` lists them.
+PLUMBING_COMMANDS: tuple[str, ...] = (
+    "hook", "pr-comment", "export", "inspect", "tree", "annotate", "validate", "backfill-meta",
+)
+
+# Experimental and specialist commands. They keep their names, flags and
+# output; `agent-strace labs` and `--help-all` list them.
+LABS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Capture without hooks", ("record", "record-http", "auto")),
+    ("Session analysis", (
+        "stats", "timeline", "diff", "why", "compare", "lint", "postmortem", "standup",
+    )),
+    ("Context and skills", (
+        "context-score", "skills", "skills-eval", "compaction", "token-budget",
+        "freshness", "config-watch", "optimize", "a2a-tree",
+    )),
+    ("Evaluation and fixtures", (
+        "eval", "score", "baseline", "freeze", "regression", "sample", "drift", "fingerprint",
+    )),
+    ("Guardrails and security", (
+        "watch", "approval", "audit", "audit-tools", "mcp-scan", "policy", "verify",
+        "identity", "workspace",
+    )),
+    ("Cost and reports", (
+        "cost", "budget-report", "team-report", "dashboard", "oncall", "curve", "inflation",
+    )),
+    ("Collector, administration and compliance", (
+        "server", "auth", "rbac", "apply", "config-diff", "tenant", "retention",
+        "org-report", "compliance", "compliance-report", "audit-readiness",
+    )),
+)
+
+LABS_DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/labs.md"
+
+_HELP_EPILOG = (
+    "Run 'agent-strace <command> -h' for a command's options.\n"
+    "Run 'agent-strace labs' for experimental and specialist commands,\n"
+    "or 'agent-strace --help-all' for every command."
+)
+
+
+class _RootHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Root help formatter: the description carries the grouped command list,
+    so the subcommand action lists no choices of its own."""
+
+    def _iter_indented_subactions(self, action):
+        if isinstance(action, argparse._SubParsersAction):
+            return
+        yield from super()._iter_indented_subactions(action)
+
+
+def _command_summaries(parser: argparse.ArgumentParser) -> dict[str, str]:
+    """Map each top-level command to its one-line help."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return {
+                choice.dest: (choice.help or "").replace("%%", "%")
+                for choice in action._choices_actions
+            }
+    return {}
+
+
+def _format_command_groups(
+    groups: tuple[tuple[str, tuple[str, ...]], ...],
+    summaries: dict[str, str],
+) -> str:
+    import textwrap
+
+    names = [name for _, members in groups for name in members]
+    column = max(len(name) for name in names) + 4
+    width = max(min(shutil.get_terminal_size().columns - 2, 100), column + 30)
+    lines: list[str] = []
+    for title, members in groups:
+        if lines:
+            lines.append("")
+        lines.append(f"{title}:")
+        for name in members:
+            indent = f"  {name}".ljust(column)
+            lines.append(textwrap.fill(
+                summaries.get(name, ""),
+                width=width,
+                initial_indent=indent,
+                subsequent_indent=" " * column,
+            ) or indent.rstrip())
+    return "\n".join(lines)
+
+
+def _help_groups(include_all: bool) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if not include_all:
+        return HELP_GROUPS
+    return (
+        *HELP_GROUPS,
+        ("Plumbing that hooks, the GitHub Action and share rely on", PLUMBING_COMMANDS),
+        *((f"Labs: {title}", members) for title, members in LABS_GROUPS),
+    )
+
+
+def _root_description(summaries: dict[str, str], include_all: bool = False) -> str:
+    return JOB_SENTENCE + "\n\n" + _format_command_groups(_help_groups(include_all), summaries)
+
+
+class _HelpAllAction(argparse.Action):
+    """``--help-all``: print the root help with every command, then exit."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS,
+                 help=None):
+        super().__init__(option_strings=option_strings, dest=dest, default=default,
+                         nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.description = _root_description(_command_summaries(parser), include_all=True)
+        parser.print_help()
+        parser.exit()
+
+
+def cmd_labs(args: argparse.Namespace) -> int:
+    """List the labs commands by group."""
+    summaries = _command_summaries(build_parser())
+    print("Experimental and specialist commands. Each works as before, with the same")
+    print("flags and output, but is left out of 'agent-strace --help'.")
+    print(f"Docs: {LABS_DOCS_URL}")
+    print()
+    print(_format_command_groups(LABS_GROUPS, summaries))
+    print()
+    print("Run 'agent-strace <command> -h' for a command's options.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-strace",
-        description="strace for AI agents. Capture and replay every tool call.",
+        description=JOB_SENTENCE,
+        epilog=_HELP_EPILOG,
+        formatter_class=_RootHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"agent-strace {__version__}")
+    parser.add_argument(
+        "--help-all",
+        action=_HelpAllAction,
+        help="show help that lists every command, including plumbing and labs, and exit",
+    )
     parser.add_argument(
         "--trace-dir",
         default=default_trace_dir(),
@@ -2219,7 +2367,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(
+        dest="command",
+        metavar="<command>",
+        help="a command listed above, from 'agent-strace labs', or from --help-all",
+    )
 
     # record
     p_record = sub.add_parser("record", help="record an MCP server session (stdio)")
@@ -3734,6 +3886,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--eval-config", default=".agent-evals.yaml", dest="eval_config",
                         help="eval config for score comparison")
 
+    sub.add_parser("labs", help="list experimental and specialist commands")
+
+    parser.description = _root_description(_command_summaries(parser))
     return parser
 
 
@@ -4083,6 +4238,7 @@ def main() -> None:
         "backfill-meta": cmd_backfill_meta,
         "sample": cmd_sample,
         "server": cmd_server,
+        "labs": cmd_labs,
     }
 
     handler = handlers.get(args.command)
