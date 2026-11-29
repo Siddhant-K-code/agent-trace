@@ -11,8 +11,10 @@ Each surface shows a one-time, non-blocking disclosure, and sends events only
 after that notice has been shown or telemetry was explicitly enabled. The CLI
 notice appears either on stderr during the first interactive command or, for
 hooks-only installs, inside the agent's own UI at session start where the
-agent can show it; see [When sending starts](#when-sending-starts). CI remains
-disabled by default to avoid ephemeral installation identifiers and test noise.
+agent can show it; see [When sending starts](#when-sending-starts). CI, test
+runs and temporary home directories remain disabled by default to avoid
+throwaway installation identifiers; see
+[Throwaway environments](#throwaway-environments).
 
 ## When sending starts
 
@@ -38,7 +40,7 @@ the model's context. A hook marks the notice as shown only after writing it for
 a session that displays it, and only one of several hooks starting at once
 shows it. No notice is shown, and nothing is sent, when `DO_NOT_TRACK=1` or
 `AGENT_STRACE_TELEMETRY=0` is set, after `agent-strace telemetry disable`, or
-in CI.
+in CI or another [throwaway environment](#throwaway-environments).
 
 ## User controls
 
@@ -60,8 +62,9 @@ installation ID is created on the first event that is sent and stored in
 (mode `0600`; updates are locked and atomic, see [Security](security.md#local-config-and-credential-files)).
 `agent-strace telemetry disable` persists the opt-out and deletes the
 identifier and the current [analytics session](#analytics-sessions). `DO_NOT_TRACK=1` and `AGENT_STRACE_TELEMETRY=0` disable telemetry
-without changing the stored preference. CI is disabled by default;
-`AGENT_STRACE_TELEMETRY=1` is required to enable it there.
+without changing the stored preference. CI and other
+[throwaway environments](#throwaway-environments) are disabled by default;
+`AGENT_STRACE_TELEMETRY=1` is required to enable them there.
 
 The VS Code/Open VSX extension has its own application-scoped preference:
 
@@ -78,6 +81,30 @@ or `AGENT_STRACE_TELEMETRY=1`.
 The extension stores a separate random ID in VS Code global state and deletes
 it, along with its in-memory analytics session, when disabled. CLI and extension preferences are separate; environment-level
 opt-outs apply to both when inherited by the editor extension host.
+
+## Throwaway environments
+
+Every fresh home directory gets a new installation ID, so test suites,
+sandboxes and short-lived containers would otherwise look like new users. The
+CLI therefore sends nothing, and shows neither the notice nor the
+[research invite](#research-invite), when any of these hold:
+
+- A CI variable is set: `CI`, `CONTINUOUS_INTEGRATION`, `GITHUB_ACTIONS`,
+  `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL`, `TF_BUILD`, `CIRCLECI`, `TRAVIS`,
+  `APPVEYOR`, `BITBUCKET_BUILD_NUMBER`, `CODEBUILD_BUILD_ID`,
+  `TEAMCITY_VERSION`, `DRONE`, `SEMAPHORE`, `CIRRUS_CI`, `BITRISE_IO`,
+  `BUDDY_WORKSPACE_ID`, `HEROKU_TEST_RUN_ID` or `CF_BUILD_ID`. Any non-empty
+  value counts, `CI=false` included.
+- `PYTEST_CURRENT_TEST` is set.
+- The home directory resolves to, or inside, `TMPDIR`, `TEMP` or `TMP`, or
+  (on Linux and macOS) `/tmp` or `/var/tmp`. Relative paths and a
+  temp variable that names a filesystem root are ignored.
+
+This applies even after `agent-strace telemetry enable`; only
+`AGENT_STRACE_TELEMETRY=1` sends events from these environments.
+`agent-strace telemetry status` names the reason as `CI default` or
+`test or temporary HOME default`. Events sent with the override carry
+`ci: true` or `ephemeral: true`, so reports can leave them out.
 
 ## Research invite
 
@@ -98,7 +125,9 @@ agent-strace: how do you use review, share or cognitive-debt? Tell us in the use
   file cannot be written, the invite is not shown. Turning telemetry off and
   on again keeps the flag, and `agent-strace telemetry status` says whether
   the invite was shown.
-- It is never shown in CI, even with `AGENT_STRACE_TELEMETRY=1`, when
+- It is never shown in CI or another
+  [throwaway environment](#throwaway-environments), even with
+  `AGENT_STRACE_TELEMETRY=1`, when
   `DO_NOT_TRACK=1` or `AGENT_STRACE_TELEMETRY=0` is set, or after
   `agent-strace telemetry disable`.
 - It sends nothing and adds no event or field. Answering the poll is optional.
@@ -118,7 +147,17 @@ The CLI emits three events:
 
 Every event also includes the anonymous installation ID, a random
 [analytics session ID](#analytics-sessions), telemetry schema version,
-agent-strace version, Python major/minor version, OS family, and CI boolean.
+agent-strace version, Python major/minor version, OS family, a `ci` boolean,
+and an `ephemeral` boolean. `ephemeral` is `true` only when a test run or
+temporary home directory opted in with `AGENT_STRACE_TELEMETRY=1`; see
+[Throwaway environments](#throwaway-environments).
+
+The `agent_strace_session_completed` duration covers the latest run of the
+agent session: from the last resume, or from the start if it was never
+resumed. Resuming an agent session keeps its trace, so the trace's own
+duration still spans every run and the idle time between them. Earlier
+releases sent that whole span, which made long-lived, often-resumed
+sessions (common with GitHub Copilot CLI) report durations of days.
 
 The editor extension emits five events:
 
@@ -220,9 +259,95 @@ best-effort; failures never change CLI behavior or exit status. The extension
 also uses a 0.5-second timeout, keeps no on-disk queue, and never changes editor
 behavior when delivery fails.
 
-## Suggested PostHog dashboard
+## Real installs
 
-Create these insights:
+Raw installation counts are mostly noise. Every fresh home directory gets a new
+ID, and releases before 0.113.0, the first to ship `tests/_no_telemetry.py`
+([#419](https://github.com/Siddhant-K-code/agent-trace/pull/419)), still send
+events from their own test suites. Product questions should use real installs
+instead.
+
+An installation counts as a **real install** when it sent
+`agent_strace_cli_command_completed` or `agent_strace_session_completed`
+events that meet all of these on at least 2 distinct days in the last 30
+(project time zone):
+
+- `ci` is `false`;
+- `ephemeral` is not `true`;
+- `agent_strace_version` is 0.113.0 or later, compared numerically on
+  (major, minor), so 0.99 sorts below 0.113.
+
+The filters apply to each event before active days are counted, so an
+installation that upgraded to 0.113.0 counts once it has 2 days on 0.113.0
+or later.
+
+### Why there is no PostHog cohort
+
+PostHog cohorts are built from person profiles, and every agent-strace event
+is sent with person processing disabled
+([ADR-0014](../ADRs/0014-default-on-product-telemetry.md)), so the project has
+no persons to put in a cohort. Each insight applies this HogQL property filter
+instead. Paste it as a **HogQL expression** filter to limit any insight to
+real installs:
+
+```sql
+distinct_id IN (
+  SELECT distinct_id FROM events
+  WHERE timestamp > now() - INTERVAL 30 DAY
+    AND event IN ('agent_strace_cli_command_completed', 'agent_strace_session_completed')
+    AND properties.ci = false
+    AND coalesce(toString(properties.ephemeral), '') != 'true'
+    AND (toIntOrZero(splitByChar('.', coalesce(properties.agent_strace_version, ''))[1]),
+         toIntOrZero(splitByChar('.', coalesce(properties.agent_strace_version, ''))[2])) >= (0, 113)
+  GROUP BY distinct_id
+  HAVING uniq(toDate(timestamp)) >= 2
+)
+```
+
+### Filter audit
+
+Each step adds one event filter and counts the installations still active on
+2 or more days. On 2026-11-29 the steps left:
+
+| Step | Installs left | Dropped |
+|---|---:|---:|
+| Any CLI or session event in the last 30 days | 11,220 | |
+| Active on 2 or more days | 20 | 11,200 |
+| and `ci = false` | 20 | 0 |
+| and not `ephemeral` | 20 | 0 |
+| and agent-strace 0.113.0 or later | 3 | 17 |
+
+`ci` and `ephemeral` dropped nothing on that date: the CLI sends nothing from
+CI or throwaway environments unless `AGENT_STRACE_TELEMETRY=1` is set, and no
+release had sent `ephemeral` yet. They guard against opted-in runs. The 17
+installations dropped by version are older releases, mostly on Linux and
+often reporting several agents at once, the pattern of test runs before #419.
+The counts change daily; the **filter audit** tile shows the current numbers.
+
+### Real-installs dashboard
+
+The maintainer's PostHog project has an **agent-strace real installs**
+dashboard. Every tile except the last uses the filter above:
+
+| Tile | What it shows |
+|---|---|
+| Real installs (last 30 days) | The cohort size. |
+| Filter audit | The table above, computed live. |
+| Weekly real installs by provider and by OS | Unique installs per week, 90 days. |
+| Activation funnel | `setup` (not `setup verify`) → `agent_strace_session_completed` → `review`, `share` or `cognitive-debt` → the same again, within 7 days, over 90 days. |
+| Command mix | Weekly commands by class: **core** is `HELP_GROUPS` in `cli.py` (the `agent-strace --help` groups), **plumbing** is `PLUMBING_COMMANDS`, and everything else, including commands added later, counts as **labs**. Update the query when those lists change. |
+| Running `stats` or `watch` | Share of real installs that ran `stats` or `watch` in the last 30 days, with `review` for comparison. |
+| `replay` or `explain` → `review` | Two funnels: by installation across the 30-day window, and by [analytics session](#analytics-sessions). Only 0.126.0 and later send a session ID, so the session funnel leaves older events out. |
+| Install noise by filter outcome | All installations per week, by the first event filter they fail. Shows how much of the raw count is noise. |
+
+Because real installs must be active on 2 days, the activation funnel
+overstates conversion for brand-new installations. Read it for where real
+users stop, not as a new-user conversion rate.
+
+## More suggested insights
+
+Apply the [real-installs filter](#why-there-is-no-posthog-cohort) to these to
+keep test and sandbox noise out:
 
 1. **Weekly active installations:** unique users performing
    `agent_strace_cli_command_completed`.

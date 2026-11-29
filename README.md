@@ -135,7 +135,7 @@ from agent_trace import trace_tool, start_session, end_session
 
 ## Privacy and telemetry
 
-Traces stay local in `.agent-traces/`, with secret redaction on by default ([security](docs/security.md)). Anonymous CLI telemetry is on after a [one-time notice](docs/telemetry.md#when-sending-starts) and off in CI. It never sends prompts, arguments, paths, repository data, or trace contents. Turn it off with `agent-strace telemetry disable` or `DO_NOT_TRACK=1`.
+Traces stay local in `.agent-traces/`, with secret redaction on by default ([security](docs/security.md)). Anonymous CLI telemetry is on after a [one-time notice](docs/telemetry.md#when-sending-starts) and off in CI and test environments. It never sends prompts, arguments, paths, repository data, or trace contents. Turn it off with `agent-strace telemetry disable` or `DO_NOT_TRACK=1`.
 
 ## Labs
 

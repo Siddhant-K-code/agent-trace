@@ -17,7 +17,7 @@ try:  # keeps product telemetry off in this process and its children
 except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
-from agent_trace import telemetry
+from agent_trace import hooks, telemetry
 from agent_trace.cli import (
     _run_with_product_telemetry,
     _telemetry_command_properties,
@@ -31,6 +31,9 @@ try:
     from _concurrency import run_concurrently
 except ImportError:
     from tests._concurrency import run_concurrently
+
+# TelemetryTestCase stubs this out; TestThrowawayEnvironment calls the real one.
+_REAL_HOME_IN_TEMP_DIR = telemetry._home_in_temp_dir
 
 
 class _Response:
@@ -56,12 +59,7 @@ class TelemetryTestCase(unittest.TestCase):
         "AGENT_STRACE_TELEMETRY_HOST",
         "AGENT_STRACE_TELEMETRY_TIMEOUT",
         "DO_NOT_TRACK",
-        "CI",
-        "GITHUB_ACTIONS",
-        "GITLAB_CI",
-        "BUILDKITE",
-        "JENKINS_URL",
-        "TF_BUILD",
+        *telemetry._CI_ENV_NAMES,
         "PYTEST_CURRENT_TEST",
         "AGENT_TRACE_DIR",
         "AGENT_TRACE_CLAUDE_SESSION_ID",
@@ -82,6 +80,11 @@ class TelemetryTestCase(unittest.TestCase):
             os.environ.pop(name, None)
         self.config_path = Path(self.tmp.name) / "telemetry.json"
         os.environ["AGENT_STRACE_TELEMETRY_CONFIG"] = str(self.config_path)
+        # The host's HOME must not decide these tests; TestThrowawayEnvironment
+        # covers the real check.
+        home_check = patch.object(telemetry, "_home_in_temp_dir", return_value=False)
+        home_check.start()
+        self.addCleanup(home_check.stop)
 
     def tearDown(self):
         for name in self._ENV_NAMES:
@@ -166,6 +169,82 @@ class TestTelemetryPreference(TelemetryTestCase):
         second_output = _TTY()
         self.assertFalse(telemetry.maybe_show_telemetry_notice(second_output))
         self.assertEqual(second_output.getvalue(), "")
+
+
+class TestThrowawayEnvironment(TelemetryTestCase):
+    """Test runs and temp HOMEs send nothing by default; opted-in events are flagged."""
+
+    def _home_in_temp(self, home, **temp_env):
+        env = {"HOME": str(home), "USERPROFILE": str(home), "TMPDIR": "", "TEMP": "", "TMP": ""}
+        env.update(temp_env)
+        with patch.dict(os.environ, env):
+            return _REAL_HOME_IN_TEMP_DIR()
+
+    def test_home_inside_a_temp_directory_is_detected(self):
+        temp = Path(self.tmp.name)
+        (temp / "home").mkdir()
+        for label, home in (("temp dir itself", temp), ("subdirectory", temp / "home")):
+            for name in ("TMPDIR", "TEMP", "TMP"):
+                with self.subTest(label, temp_env=name):
+                    self.assertTrue(self._home_in_temp(home, **{name: str(temp)}))
+
+    @unittest.skipIf(os.name == "nt", "POSIX default temp directories")
+    def test_posix_default_temp_directories_count_without_env(self):
+        self.assertTrue(self._home_in_temp("/tmp/agent-strace-home"))
+        self.assertTrue(self._home_in_temp("/var/tmp/agent-strace-home"))
+
+    def test_a_normal_home_is_not_detected(self):
+        home = Path(Path(self.tmp.name).anchor) / "agent-strace-test-home" / "user"
+        self.assertFalse(self._home_in_temp(home, TMPDIR=self.tmp.name))
+        # A filesystem root as the temp directory would match every home.
+        self.assertFalse(self._home_in_temp(home, TMPDIR=home.anchor, TEMP=home.anchor))
+        with patch.object(telemetry.Path, "home", side_effect=RuntimeError("no home")):
+            self.assertFalse(_REAL_HOME_IN_TEMP_DIR())
+
+    def _throwaway_cases(self):
+        yield "PYTEST_CURRENT_TEST", patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "t (call)"})
+        yield "temp HOME", patch.object(telemetry, "_home_in_temp_dir", return_value=True)
+
+    def test_default_sends_nothing_and_shows_no_notice(self):
+        os.environ["AGENT_STRACE_TELEMETRY_TOKEN"] = "phc_public_project_token"
+        for label, throwaway in self._throwaway_cases():
+            with self.subTest(label), throwaway, \
+                    patch.object(telemetry.request, "urlopen") as urlopen:
+                self.assertFalse(telemetry.telemetry_enabled())
+                self.assertFalse(telemetry.maybe_show_telemetry_notice(_TTY()))
+                self.mark_notice_shown()
+                self.assertFalse(telemetry.capture(telemetry.SESSION_COMPLETED, {}))
+                output = io.StringIO()
+                with patch("sys.stdout", output):
+                    telemetry.cmd_telemetry(argparse.Namespace(telemetry_command="status"))
+                urlopen.assert_not_called()
+                self.assertIn(
+                    "disabled (test or temporary HOME default)", output.getvalue()
+                )
+                self.assertEqual(json.loads(self.config_path.read_text()), {"notice_shown": True})
+                self.config_path.unlink()
+
+    def test_explicit_opt_in_flags_events_as_ephemeral(self):
+        os.environ["AGENT_STRACE_TELEMETRY_TOKEN"] = "phc_public_project_token"
+        os.environ["AGENT_STRACE_TELEMETRY"] = "1"
+
+        def sent_properties():
+            with patch.object(telemetry.request, "urlopen", return_value=_Response()) as urlopen:
+                self.assertTrue(telemetry.capture(telemetry.SESSION_COMPLETED, {}))
+            return json.loads(urlopen.call_args.args[0].data)["properties"]
+
+        self.assertIs(sent_properties()["ephemeral"], False)
+        for label, throwaway in self._throwaway_cases():
+            with self.subTest(label), throwaway:
+                self.assertIs(sent_properties()["ephemeral"], True)
+
+    def test_more_ci_providers_are_detected(self):
+        os.environ["AGENT_STRACE_TELEMETRY_TOKEN"] = "phc_public_project_token"
+        for name in ("CIRCLECI", "TEAMCITY_VERSION", "CODEBUILD_BUILD_ID", "BITBUCKET_BUILD_NUMBER"):
+            with self.subTest(name), patch.dict(os.environ, {name: "1"}):
+                self.assertFalse(telemetry.telemetry_enabled())
+                payload = telemetry.build_payload(telemetry.SESSION_COMPLETED, {}, "a" * 32)
+                self.assertIs(payload["properties"]["ci"], True)
 
 
 _ANONYMOUS_ID_SCRIPT = """
@@ -516,6 +595,63 @@ class TestSessionTelemetry(TelemetryTestCase):
         self.assertNotIn("session_id", properties)
         self.assertNotIn("cwd", properties)
 
+    def _run(self, raw_id, source, start_shift=0.0):
+        """Start and end one run; return the duration telemetry reports.
+
+        *start_shift* moves the run's recorded start back by that many seconds.
+        """
+        with patch("agent_trace.hooks._product_telemetry.capture") as capture:
+            handle_session_start({"session_id": raw_id, "source": source}, provider="copilot")
+            if start_shift:
+                path = hooks._run_start_path(raw_id[:16])
+                started = json.loads(path.read_text())["started_at"]
+                hooks._write_run_start(raw_id[:16], started - start_shift)
+            handle_session_end({"session_id": raw_id}, provider="copilot")
+        capture.assert_called_once()
+        return capture.call_args.args[1]["duration_ms"]
+
+    def test_a_resumed_session_reports_the_latest_run_not_the_idle_gap(self):
+        os.environ["AGENT_TRACE_DIR"] = str(Path(self.tmp.name) / "traces")
+        raw_id = "copilot-resumed-session"
+        store = hooks._get_store()
+        self._run(raw_id, "new")
+        two_days = 2 * 24 * 3600
+
+        def backdate(meta):
+            meta.started_at -= two_days
+
+        store.mutate_meta(raw_id[:16], backdate)
+
+        self.assertLess(self._run(raw_id, "resume"), 60_000)
+        # The trace keeps the whole session's wall time.
+        self.assertGreaterEqual(store.load_meta(raw_id[:16]).total_duration_ms, two_days * 1000)
+        self.assertFalse(hooks._run_start_path(raw_id[:16]).exists())
+
+        # compact continues the run that is already going.
+        with patch("agent_trace.hooks._product_telemetry.capture"):
+            handle_session_start({"session_id": raw_id, "source": "resume"}, provider="copilot")
+        duration = self._run(raw_id, "compact", start_shift=600)
+        self.assertGreaterEqual(duration, 600_000)
+        self.assertLess(duration, two_days * 1000)
+
+    def test_a_resume_without_a_run_start_reports_the_whole_session(self):
+        os.environ["AGENT_TRACE_DIR"] = str(Path(self.tmp.name) / "traces")
+        raw_id = "copilot-run-start-lost"
+        store = hooks._get_store()
+        self._run(raw_id, "new")
+
+        def backdate(meta):
+            meta.started_at -= 600
+
+        store.mutate_meta(raw_id[:16], backdate)
+        with patch("agent_trace.hooks._product_telemetry.capture") as capture:
+            handle_session_start({"session_id": raw_id, "source": "resume"}, provider="copilot")
+            hooks._clear_run_start(raw_id[:16])
+            handle_session_end({"session_id": raw_id}, provider="copilot")
+        reported = capture.call_args.args[1]["duration_ms"]
+        self.assertEqual(reported, int(store.load_meta(raw_id[:16]).total_duration_ms))
+        self.assertGreaterEqual(reported, 600_000)
+
 
 class TestDisclosureGate(TelemetryTestCase):
     """Default-on telemetry sends nothing until the notice or an explicit opt-in."""
@@ -631,7 +767,10 @@ _SID = "notice-session-0001"
 # interactive Claude Code session, racing on one telemetry config.
 _HOOK_NOTICE_SCRIPT = """
 import io, os
+from agent_trace import telemetry
 from agent_trace.entry import main
+# HOME is a temp directory here, which would suppress the notice.
+telemetry._home_in_temp_dir = lambda: False
 session_id = sys.argv[2]
 wait_for_start()
 os.environ["CLAUDE_CODE_ENTRYPOINT"] = "cli"
