@@ -82,7 +82,6 @@ def _parse_yaml(text: str) -> dict:
     Does NOT support: anchors, multi-line strings, flow style, nested dicts.
     """
     result: dict[str, Any] = {}
-    current_key: str | None = None
     current_list: list | None = None
     current_item: dict | None = None
 
@@ -102,11 +101,9 @@ def _parse_yaml(text: str) -> dict:
                 v = v.strip()
                 if v:
                     result[k] = _coerce(v)
-                    current_key = None
                     current_list = None
                     current_item = None
                 else:
-                    current_key = k
                     current_list = []
                     result[k] = current_list
                     current_item = None
@@ -444,9 +441,9 @@ def cmd_apply(args: argparse.Namespace) -> int:
     for line in all_changes:
         sys.stdout.write(f"  {line}\n")
 
-    added = sum(1 for l in all_changes if l.strip().startswith("+"))
-    changed = sum(1 for l in all_changes if l.strip().startswith("~"))
-    errors = sum(1 for l in all_changes if l.strip().startswith("!"))
+    added = sum(1 for change in all_changes if change.strip().startswith("+"))
+    changed = sum(1 for change in all_changes if change.strip().startswith("~"))
+    errors = sum(1 for change in all_changes if change.strip().startswith("!"))
 
     sys.stdout.write(
         f"\n{prefix}Done. +{added} added, ~{changed} updated, !{errors} errors\n"

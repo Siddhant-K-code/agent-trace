@@ -2163,7 +2163,8 @@ def _write_watchdog_postmortem(
     """
     try:
         events = store.load_events(session_id)
-        meta = store.load_meta(session_id)
+        # Write nothing for a session whose meta.json is missing or corrupt.
+        store.load_meta(session_id)
     except Exception:
         return None
 

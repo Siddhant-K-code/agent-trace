@@ -10,7 +10,6 @@ import argparse
 import fnmatch
 import hashlib
 import json
-import re
 import sys
 import time as _time
 from dataclasses import dataclass, field
