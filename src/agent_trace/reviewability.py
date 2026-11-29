@@ -1749,7 +1749,8 @@ def link_sessions(
     """Resolve the sessions to review and how each one was linked.
 
     *changed_files* are the PR's changed paths from :func:`pr_changed_files`.
-    When given, a link by time alone is checked against them.
+    When given, a link by time alone is checked against them. With no
+    *branch*, the current branch is used for both steps.
     """
     requested = [value for value in requested if value]
     if requested:
@@ -1763,6 +1764,7 @@ def link_sessions(
         return linked
     if not store.list_sessions():
         return []
+    branch = branch or current_branch()
     ids, link = select_sessions_with_link(store, branch=branch)
     linked = [LinkedSession(session_id, link) for session_id in ids]
     return link_by_changed_files(store, linked, changed_files, branch=branch)

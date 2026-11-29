@@ -1462,10 +1462,13 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertIn("(1 of 2): `src/api.py`", render_markdown(report))
 
     def test_overlap_on_another_branch_is_weak_and_capped(self):
-        self.session("other0000001", "src/auth.py", start=HEAD_TIME - 10, branch="feature/one")
+        self.session("other0000001", "src/auth.py", start=HEAD_TIME - 10, branch="feature/one",
+                     repo="https://github.com/owner/repo")
         changed = pr_changed_files(self.range)
         linked = self.link(changed=changed)
         self.assertEqual(linked, [LinkedSession("other0000001", "file_overlap_other_branch")])
+        # With no branch given, the checked-out branch is used, as for the time link.
+        self.assertEqual(link_sessions(self.store, changed_files=changed), linked)
         report = build_report(self.store, linked, Threshold(), branch=BRANCH,
                               changed_files=changed)
         self.assertEqual(report.to_dict()["evidence"], "weak")
