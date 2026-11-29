@@ -4275,7 +4275,7 @@ workflow.
 
 | Output | Description |
 |---|---|
-| `passed` | `true` if all scorers passed |
+| `passed` | `true` if all scorers passed, `false` if one failed; empty if the eval did not run |
 | `summary-path` | Path to the written eval summary markdown |
 | `review-passed` | `true` or `false` when `review` ran; empty otherwise |
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
