@@ -3,6 +3,7 @@
 # Runs eval scorers on every PR that touches agent config files.
 # Fails the PR if any scorer drops below its threshold.
 # Posts a score summary to the GitHub Actions step summary.
+# The Action also runs the reviewability check and comments on the PR.
 #
 # Prerequisites:
 #   1. Capture at least one session: agent-strace record -- <your-agent-command>
@@ -33,13 +34,11 @@ jobs:
 
       # Uses the reusable action bundled with agent-trace.
       # Results appear in the GitHub Actions step summary automatically.
-      - name: Run agent-trace eval
+      - name: Run agent-trace review and evals
         uses: Siddhant-K-code/agent-trace@v0.128.0
         with:
           baseline: .agent-traces/baselines/main.json
           tolerance: "0.05"
-          post-pr-comment: "true"
-          github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
           # Required only if using the llm_judge scorer.
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

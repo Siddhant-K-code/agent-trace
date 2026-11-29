@@ -99,7 +99,9 @@ jobs:
 
   action-install:
     # Runs the Action from this checkout. uses: ./ has no release ref, so the
-    # install step must install the checkout, not a PyPI release.
+    # install step must install the checkout, not a PyPI release. Every input
+    # is a default, so this also checks that a repository with no traces and
+    # no eval config gets a passing review and no eval.
     runs-on: ubuntu-latest
 
     steps:
@@ -109,8 +111,6 @@ jobs:
 
       - name: Run the Action
         uses: ./
-        with:
-          run-eval: "false"
 
       - name: Check the CLI came from the checkout
         shell: bash

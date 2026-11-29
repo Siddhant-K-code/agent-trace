@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/agent-strace)](https://pypi.org/project/agent-strace/)
 [![Python](https://img.shields.io/pypi/pyversions/agent-strace)](https://pypi.org/project/agent-strace/)
 [![CI](https://github.com/Siddhant-K-code/agent-trace/actions/workflows/test.yml/badge.svg)](https://github.com/Siddhant-K-code/agent-trace/actions/workflows/test.yml)
-[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-agent--trace%20eval-blue?logo=github)](https://github.com/marketplace/actions/agent-trace-eval)
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-agent--trace%20review-blue?logo=github)](https://github.com/marketplace/actions/agent-trace-review)
 [![Open VSX](https://img.shields.io/open-vsx/v/Siddhant-K-code/agent-strace)](https://open-vsx.org/extension/Siddhant-K-code/agent-strace)
 [![VS Marketplace](https://img.shields.io/badge/VS%20Marketplace-v0.3.0-blue?logo=visual-studio-code)](https://marketplace.visualstudio.com/items?itemName=Siddhant-K-code.agent-strace)
 [![License](https://img.shields.io/github/license/Siddhant-K-code/agent-trace)](LICENSE)
@@ -80,14 +80,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
       - uses: Siddhant-K-code/agent-trace@v0.128.0
         with:
-          run-eval: "false"
-          review: "true"
+          review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: report
-          post-pr-comment: "true"
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
+
+With the defaults, the Action reviews on every run and comments on `pull_request` events. A comment it cannot post is a warning, not a failure.
 
 No CI? Paste `agent-strace review --format markdown` into the pull request body. That is the author's own claim, so the Action is the stronger path. See the [pull request evidence workflow](docs/ai-agent-pr-evidence.md) and the [Action reference](docs/review.md#github-action).
 
@@ -139,7 +139,7 @@ Traces stay local in `.agent-traces/`, with secret redaction on by default ([sec
 
 ## Labs
 
-`agent-strace --help` shows the core commands. Experimental and specialist ones are in [labs](docs/labs.md) (`agent-strace labs`), including [OpenTelemetry export](docs/production.md), the [collector server](docs/server.md), [auto-instrumentation](docs/integrations.md), `eval` gates, and `watch`. The Action still runs `eval` unless you set `run-eval: "false"`.
+`agent-strace --help` shows the core commands. Experimental and specialist ones are in [labs](docs/labs.md) (`agent-strace labs`), including [OpenTelemetry export](docs/production.md), the [collector server](docs/server.md), [auto-instrumentation](docs/integrations.md), `eval` gates, and `watch`. The Action runs `eval` only when `.agent-evals.yaml` exists, or with `run-eval: "true"`.
 
 ## Docs
 

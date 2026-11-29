@@ -24,6 +24,8 @@
 #   COGNITIVE_DEBT_MODE      false, report, or check
 #   ARTIFACT_URL             https URL of the uploaded evidence artifact (check)
 #   REVIEW_POST_COMMENT      true to post or update the PR comment (check)
+#   PR_COMMENT_FAILURE       warning to report a failed post as a warning and
+#                            keep the check result; error (default) fails (check)
 #   PR_HEAD_REPOSITORY       head repository of the pull request
 #   PR_BASE_REPOSITORY       repository running the workflow
 
@@ -377,8 +379,12 @@ check() {
       post_status=0
       agent-strace --trace-dir "$trace_dir" pr-comment --review "${args[@]}" || post_status=$?
       if [ "$post_status" -ne 0 ] && [ "$post_status" -ne "$status" ]; then
-        echo "::error::The PR comment was not posted."
-        status=$post_status
+        if [ "${PR_COMMENT_FAILURE:-error}" = "warning" ]; then
+          echo "::warning::The PR comment was not posted. Give the job pull-requests: write, or set post-pr-comment to false."
+        else
+          echo "::error::The PR comment was not posted."
+          status=$post_status
+        fi
       fi
     fi
   fi

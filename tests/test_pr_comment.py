@@ -1017,13 +1017,13 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(args.repo, "group/project")
         self.assertEqual(args.pr, 17)
 
-    def test_composite_action_registers_safe_opt_in_comment_step(self):
+    def test_composite_action_registers_safe_comment_step(self):
         action = (Path(__file__).parents[1] / "action.yml").read_text()
         self.assertIn('bash "$GITHUB_ACTION_PATH/scripts/install-agent-strace.sh"', action)
         self.assertNotIn("pip install agent-trace", action)
         self.assertIn("  post-pr-comment:\n", action)
         self.assertIn("  github-token:\n", action)
-        self.assertIn("inputs.post-pr-comment == 'true'", action)
+        self.assertIn("steps.resolve.outputs.post-pr-comment == 'true'", action)
         self.assertIn("GITHUB_TOKEN: ${{ inputs.github-token }}", action)
         self.assertIn("PR_HEAD_REPOSITORY", action)
         self.assertIn("No agent-trace sessions found; skipping PR comment", action)

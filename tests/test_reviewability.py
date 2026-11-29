@@ -1630,10 +1630,11 @@ class TestAction(unittest.TestCase):
                      "cognitive-debt-status", "cognitive-debt-result", "artifacts-dir",
                      "evidence-artifact-url"):
             self.assertIn(f"  {name}:\n", action)
-        self.assertIn("if: ${{ inputs.run-eval == 'true' }}", action)
-        self.assertIn("inputs.post-pr-comment == 'true' && inputs.review != 'true'", action)
-        self.assertEqual(action.count("if: ${{ always() && inputs.review == 'true' }}"), 2)
-        self.assertEqual(action.count("always() && inputs.review == 'true' && "), 2)
+        self.assertIn("if: ${{ steps.resolve.outputs.run-eval == 'true' }}", action)
+        self.assertIn("steps.resolve.outputs.post-pr-comment == 'true' && "
+                      "steps.resolve.outputs.review != 'true'", action)
+        self.assertEqual(action.count("if: ${{ always() && steps.resolve.outputs.review == 'true' }}"), 2)
+        self.assertEqual(action.count("always() && steps.resolve.outputs.review == 'true' && "), 2)
         self.assertIn('bash "$GITHUB_ACTION_PATH/scripts/pr-evidence.sh" prepare', action)
         self.assertIn('bash "$GITHUB_ACTION_PATH/scripts/pr-evidence.sh" check', action)
         self.assertIn("name: agent-trace-pr-evidence", action)
@@ -1816,6 +1817,71 @@ class TestActionScript(unittest.TestCase):
         failed = self.run_script("check", PR_HEAD_REPOSITORY="o/r", SHIM_COMMENT_EXIT="1", **base)
         self.assertEqual(failed.returncode, 1)
         self.assertIn("PR comment was not posted", failed.stdout)
+
+    def resolve(self, **env) -> dict[str, str]:
+        self.output.write_text("")
+        result = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "resolve-inputs.sh")], cwd=self.work,
+            env={**self.env, "EVAL_CONFIG": ".agent-evals.yaml", "TOKEN_SET": "true", **env},
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return self.outputs()
+
+    def action_env(self, resolved: dict[str, str], **env) -> dict[str, str]:
+        # The env the Action gives pr-evidence.sh when every input is a default.
+        return {
+            "REVIEW_POST_COMMENT": resolved["post-pr-comment"],
+            "PR_COMMENT_FAILURE": resolved["comment-failure"],
+            "COGNITIVE_DEBT_MODE": "report",
+            "REVIEW_NOTE": "true",
+            "GITHUB_TOKEN": "token",
+            "PR_BASE_REPOSITORY": "o/r",
+            **env,
+        }
+
+    def test_all_defaults_on_push_without_traces_or_config(self):
+        shutil.rmtree(self.trace_dir, ignore_errors=True)
+        resolved = self.resolve(GITHUB_EVENT_NAME="push")
+        self.assertEqual(resolved["run-eval"], "false")
+        self.assertEqual(resolved["upload-traces"], "false")
+        self.assertEqual(resolved["review"], "true")
+        self.assertEqual(resolved["post-pr-comment"], "false")
+        env = self.action_env(resolved, GITHUB_HEAD_REF="", PR_HEAD_REPOSITORY="")
+        prepared = self.run_script("prepare", **env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr + prepared.stdout)
+        checked = self.run_script("check", **env)
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        out = self.outputs()
+        self.assertEqual(out["review-result"], "pass")
+        self.assertEqual(out["evidence"], "none")
+        self.assertEqual(out["passed"], "true")
+        self.assertNotIn("::error::", checked.stdout + prepared.stdout)
+        self.assertEqual(self.calls("pr-comment"), [])
+
+    def test_auto_comment_failure_is_a_warning(self):
+        resolved = self.resolve(GITHUB_EVENT_NAME="pull_request")
+        self.assertEqual(resolved["post-pr-comment"], "true")
+        env = self.action_env(resolved, PR_HEAD_REPOSITORY="o/r", SHIM_COMMENT_EXIT="1")
+        quiet = self.run_script("check", **env)
+        self.assertEqual(quiet.returncode, 0, quiet.stderr + quiet.stdout)
+        self.assertIn("skipping PR comment", quiet.stdout)
+        self.assertEqual(self.calls("pr-comment"), [])
+
+        _good_session(self.store)
+        warned = self.run_script("check", **env)
+        self.assertEqual(warned.returncode, 0, warned.stderr + warned.stdout)
+        self.assertIn("::warning::The PR comment was not posted.", warned.stdout)
+        self.assertNotIn("::error::", warned.stdout)
+        self.assertEqual(len(self.calls("pr-comment")), 1)
+        out = self.outputs()
+        self.assertEqual(out["review-result"], "pass")
+        self.assertEqual(out["passed"], "true")
+
+        failed = self.run_script("check", **{**env, "PR_COMMENT_FAILURE": "error"})
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("::error::The PR comment was not posted.", failed.stdout)
+        self.assertEqual(self.outputs()["passed"], "false")
 
     def git(self, *args: str, env: dict | None = None) -> str:
         proc = subprocess.run(
