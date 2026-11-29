@@ -781,6 +781,14 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
 
         meta = _mutate_meta_or_none(store, session_id, _end)
 
+    if meta is not None and claimed and provider == "copilot":
+        # Before session_end, so what the transcript adds belongs to the
+        # session it ends. Off unless AGENT_STRACE_ENRICH is set; bounded.
+        from .agent_transcript_import import enrich_on_session_end
+
+        enrich_on_session_end(store, session_id, input_data)
+        meta = _load_meta_or_none(store, session_id) or meta
+
     if meta is not None and claimed:
         event_data = {} if duration_ms is None else {"duration_ms": duration_ms}
         for key in ("reason", "stop_reason", "cwd", "transcript_path", "hook_event_name"):

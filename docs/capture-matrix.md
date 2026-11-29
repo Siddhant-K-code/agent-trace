@@ -94,6 +94,7 @@ versioned, reproducible provider fixture for the adapter contract.
   - A failed shell command arrives as a normal `PostToolUse` with the error text in `tool_response` and no exit code, so it is recorded as a `tool_result`, not an `error`.
   - Token usage is recorded only on Codex `0.164.0` and later, and only once `PostModelRequest` is trusted. `llm_response` events have no request event, `parent_id` or duration.
   - Shell calls arrive as tool `Bash` with `tool_input.command`; file and command detail depends on those payloads.
+- Transcript: for a run without hooks, [`agent-strace import`](commands.md#copilot-and-codex-transcripts) builds a session from its rollout in `$CODEX_HOME/sessions`. Codex hooks already record response text and token usage, so enrichment is Copilot-only.
 - Local verification: trust every AgentTrace command in `/hooks`, record one
   small session, exit it cleanly, then run
   `agent-strace setup --cli codex --verify --live`.
@@ -117,12 +118,13 @@ versioned, reproducible provider fixture for the adapter contract.
   - `userPromptTransformed` fired after every `userPromptSubmitted`, in the parent and in subagents, with `prompt` and `transformedPrompt` (the prompt with a `<current_datetime>` block prepended).
   - `permissionRequest` fired for every shell and file-writing call, including calls granted with `--allow-tool`. For the denied call it was followed by `notification` with `notification_type` `permission_prompt`.
   - `preMcpToolCall`, `preCompact` and `errorOccurred` did not fire in these runs.
+- Transcript: Copilot writes every session to `~/.copilot/session-state/<sessionId>/events.jsonl` (under `$COPILOT_HOME` when set), with response text, models, token usage and the outcome of every tool call. [`agent-strace import`](commands.md#copilot-and-codex-transcripts) builds a full session from that file when no hooks ran, and [`import --enrich`](commands.md#enriching-a-copilot-hook-session) adds what the hooks missed to a hook-captured session. The format is undocumented, so both read it defensively.
 - Known gaps:
-  - `agentStop` carries a stop reason and transcript path but no response text, so stop events have empty text.
-  - Hook payloads carry no model name or token usage.
+  - `agentStop` carries a stop reason and transcript path but no response text, so stop events have empty text. [`import --enrich --with-text`](commands.md#enriching-a-copilot-hook-session), or `AGENT_STRACE_ENRICH=text` at session end, adds the response text from the session's `events.jsonl`.
+  - Hook payloads carry no model name or token usage. [`import --enrich`](commands.md#enriching-a-copilot-hook-session), or `AGENT_STRACE_ENRICH=1` at session end, adds both from the session's `events.jsonl`.
   - Subagent hooks carry no tool call ID, so a subagent's `parent_event_id` is set only when exactly one `task` call is pending. Before `1.0.107`, tool hooks carry no call ID either, and results are paired with calls by tool name.
   - A shell command that exits non-zero arrives as `postToolUse` with `resultType` `success`. The exit code is only in the result text, so it is recorded as a `tool_result`, not an `error`.
-  - A tool denied at the permission prompt leaves its `tool_call` without a result or error. The `permissionRequest` and `notification` hooks that report the denial are not registered, and neither are `userPromptTransformed`, `preCompact` or `errorOccurred`.
+  - A tool denied at the permission prompt leaves its `tool_call` without a result or error. The `permissionRequest` and `notification` hooks that report the denial are not registered, and neither are `userPromptTransformed`, `preCompact` or `errorOccurred`. [`import --enrich`](commands.md#enriching-a-copilot-hook-session) adds the outcome from the session's `events.jsonl`.
   - Child hooks in `1.0.107` and some `1.0.103-0` runs carry `agentId`, `agentType` and `parentAgentId`; agent-strace links only from the parent's subagent hooks and does not use them.
   - File and command activity is visible only in tool arguments and results; no `file_write` events are recorded.
   - Stores written before agent-strace 0.97.0 have no metadata for subagent sessions. Run `agent-strace backfill-meta --apply` to make them visible.
