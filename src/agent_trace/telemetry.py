@@ -183,18 +183,67 @@ def _parse_bool(value: str | None) -> bool | None:
     return None
 
 
+_CI_ENV_NAMES = (
+    "CI",
+    "CONTINUOUS_INTEGRATION",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "BUILDKITE",
+    "JENKINS_URL",
+    "TF_BUILD",
+    "CIRCLECI",
+    "TRAVIS",
+    "APPVEYOR",
+    "BITBUCKET_BUILD_NUMBER",
+    "CODEBUILD_BUILD_ID",
+    "TEAMCITY_VERSION",
+    "DRONE",
+    "SEMAPHORE",
+    "CIRRUS_CI",
+    "BITRISE_IO",
+    "BUDDY_WORKSPACE_ID",
+    "HEROKU_TEST_RUN_ID",
+    "CF_BUILD_ID",
+)
+_TEMP_ENV_NAMES = ("TMPDIR", "TEMP", "TMP")
+
+
 def _in_ci() -> bool:
-    return any(
-        os.environ.get(name)
-        for name in (
-            "CI",
-            "GITHUB_ACTIONS",
-            "GITLAB_CI",
-            "BUILDKITE",
-            "JENKINS_URL",
-            "TF_BUILD",
-        )
-    )
+    return any(os.environ.get(name) for name in _CI_ENV_NAMES)
+
+
+def _home_in_temp_dir() -> bool:
+    """Return whether the home directory resolves inside a system temp directory.
+
+    Test suites, sandboxes and throwaway containers often point ``HOME`` at a
+    fresh temp directory, and every fresh ``HOME`` gets a new anonymous ID.
+    Never raises.
+    """
+    try:
+        home = Path.home().resolve()
+        candidates = [os.environ.get(name, "") for name in _TEMP_ENV_NAMES]
+        if os.name == "posix":
+            candidates += ["/tmp", "/var/tmp"]
+        for raw in candidates:
+            if not raw.strip():
+                continue
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                continue
+            root = path.resolve()
+            # TMPDIR=/ would make every home a temp home.
+            if root == Path(root.anchor):
+                continue
+            if home == root or root in home.parents:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _throwaway_env() -> bool:
+    """Return whether this process runs under pytest or with a temp ``HOME``."""
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or _home_in_temp_dir()
 
 
 def consent_state() -> str:
@@ -216,13 +265,13 @@ def telemetry_enabled() -> bool:
     if override is not None:
         return override
 
-    # Avoid ephemeral CI/test identifiers and accidental events from the test
-    # suite.  CI can opt in explicitly with AGENT_STRACE_TELEMETRY=1.
-    if _in_ci() or os.environ.get("PYTEST_CURRENT_TEST"):
+    # Avoid ephemeral CI, test and temp-HOME identifiers.  They can opt in
+    # explicitly with AGENT_STRACE_TELEMETRY=1; their events are flagged.
+    if _in_ci() or _throwaway_env():
         return False
 
     # An unset preference uses the product default.  Only an explicit opt-out
-    # disables telemetry outside CI and test processes.
+    # disables telemetry outside CI, test and temp-HOME processes.
     return consent_state() != "disabled"
 
 
@@ -454,6 +503,7 @@ def build_payload(
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
         "os": platform.system().lower() or "unknown",
         "ci": _in_ci(),
+        "ephemeral": _throwaway_env(),
     })
     timestamp = (
         datetime.now(timezone.utc)
@@ -527,7 +577,7 @@ def notice_due() -> bool:
         or _parse_bool(os.environ.get(_ENABLED_ENV)) is not None
         or _parse_bool(os.environ.get("DO_NOT_TRACK")) is True
         or _in_ci()
-        or os.environ.get("PYTEST_CURRENT_TEST")
+        or _throwaway_env()
         or not telemetry_configured()
     )
 
@@ -605,14 +655,14 @@ def _is_tty(stream: Any) -> bool:
 def research_invite_due(command: str) -> bool:
     """Return whether *command* may show the one-time research invite.
 
-    Never in CI or tests, and never while telemetry is off: ``DO_NOT_TRACK``,
-    ``AGENT_STRACE_TELEMETRY=0`` and ``agent-strace telemetry disable`` all
-    suppress it through ``telemetry_enabled()``.
+    Never in CI, tests or a temp ``HOME``, and never while telemetry is off:
+    ``DO_NOT_TRACK``, ``AGENT_STRACE_TELEMETRY=0`` and ``agent-strace
+    telemetry disable`` all suppress it through ``telemetry_enabled()``.
     """
     return not (
         command not in RESEARCH_INVITE_COMMANDS
         or _in_ci()
-        or os.environ.get("PYTEST_CURRENT_TEST")
+        or _throwaway_env()
         or not telemetry_enabled()
         or _read_config().get(_RESEARCH_INVITE_KEY) is True
     )
@@ -695,6 +745,8 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         source = _ENABLED_ENV
     elif _in_ci():
         source = "CI default"
+    elif _throwaway_env():
+        source = "test or temporary HOME default"
     elif state == "unset":
         source = "enabled by default"
 
@@ -716,7 +768,8 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         f"PostHog destination: "
         f"{_posthog_host() if telemetry_configured() else 'not configured'}\n"
         "Collected: command/subcommand, success, duration, integration/export format, "
-        "agent-strace/Python version, OS, CI flag, a random installation ID, and a "
+        "agent-strace/Python version, OS, CI and temporary-environment flags, "
+        "a random installation ID, and a "
         "random analytics session ID that rotates after 30 idle minutes or 24 hours.\n"
         "Never collected: prompts, responses, arguments, paths, repository data, "
         "trace contents, trace session IDs, or exception messages.\n"

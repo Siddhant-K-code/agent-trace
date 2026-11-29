@@ -233,8 +233,10 @@ configuration paths.
 agent-strace telemetry [status|enable|disable]
 ```
 Show or change the anonymous product telemetry preference. Telemetry is enabled
-by default outside CI, but events are sent only after the one-time notice has
-been shown or telemetry was explicitly enabled. The notice appears on an
+by default outside CI, test runs and temporary home directories (see
+[Throwaway environments](telemetry.md#throwaway-environments)), but events are
+sent only after the one-time notice has been shown or telemetry was explicitly
+enabled. The notice appears on an
 interactive command, or as a hook message at the start of an interactive Claude
 Code, Codex, or Gemini CLI session (see
 [When sending starts](telemetry.md#when-sending-starts));
@@ -242,7 +244,8 @@ Code, Codex, or Gemini CLI session (see
 [research invite](telemetry.md#research-invite) was shown. `disable` persists an
 opt-out and deletes the local anonymous installation ID. `DO_NOT_TRACK=1` or
 `AGENT_STRACE_TELEMETRY=0` always disables collection;
-`AGENT_STRACE_TELEMETRY=1` explicitly enables it, including in CI. See
+`AGENT_STRACE_TELEMETRY=1` explicitly enables it, including in CI and those
+environments. See
 [telemetry.md](telemetry.md) for the exact event schema and maintainer setup.
 
 ### `import`

@@ -407,6 +407,40 @@ def _read_active_session(provider: str = "claude") -> str | None:
     return None
 
 
+def _run_start_path(session_id: str) -> Path:
+    """Return where the latest start of *session_id*'s current run is kept."""
+    return _get_state_dir() / f".run-start.{session_id.encode('utf-8').hex()}.json"
+
+
+def _write_run_start(session_id: str, started_at: float) -> None:
+    """Remember when this run began, for the product telemetry duration only.
+
+    A resumed session keeps its original ``started_at`` in meta.json, so a
+    duration from there spans every earlier run and the idle time between them.
+    """
+    try:
+        _run_start_path(session_id).write_text(
+            json.dumps({"started_at": started_at}), encoding="utf-8", newline="\n"
+        )
+    except (OSError, ValueError):
+        pass
+
+
+def _read_run_start(session_id: str) -> float | None:
+    try:
+        data = json.loads(_run_start_path(session_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return usable_time(data.get("started_at")) if isinstance(data, dict) else None
+
+
+def _clear_run_start(session_id: str) -> None:
+    try:
+        _run_start_path(session_id).unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
 def _resolve_session_id(input_data: dict, provider: str = "claude") -> str | None:
     """Return the agent-trace session ID for this hook invocation.
 
@@ -721,6 +755,13 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         os.environ[_provider_env(provider)] = session_id
 
     _write_active_session(meta.session_id, provider=provider)
+    # A resume starts a new run of a session whose started_at stays at its
+    # first start; telemetry measures the run from here. compact continues
+    # the current run. A fresh start's run begins at started_at.
+    if source == "resume":
+        _write_run_start(meta.session_id, time.time())
+    elif source != "compact":
+        _clear_run_start(meta.session_id)
     pending_path = _pending_calls_path(provider, store.base_dir)
     with store.write_lock():
         _write_pending_calls({}, provider, path=pending_path)
@@ -757,6 +798,8 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
 
     claimed = False
     duration_ms: float | None = None
+    run_duration_ms: float | None = None
+    run_started = _read_run_start(session_id)
     meta = _load_meta_or_none(store, session_id)
     if meta:
         ended_at = time.time()
@@ -767,7 +810,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
         # Reloading under the lock also keeps counters written by concurrent
         # hooks since the load above.
         def _end(current: SessionMeta) -> None:
-            nonlocal claimed, duration_ms
+            nonlocal claimed, duration_ms, run_duration_ms
             if current.ended_at is not None:
                 return
             claimed = True
@@ -778,6 +821,13 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
             if started is not None:
                 duration_ms = usable_number((ended_at - started) * 1000)
             current.total_duration_ms = 0 if duration_ms is None else duration_ms
+            # Telemetry reports this run only: from the latest start or
+            # resume, not from the session's first start.
+            run_duration_ms = duration_ms
+            if run_started is not None and run_started <= ended_at and (
+                started is None or started <= run_started
+            ):
+                run_duration_ms = usable_number((ended_at - run_started) * 1000)
 
         meta = _mutate_meta_or_none(store, session_id, _end)
 
@@ -802,12 +852,13 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
             "capture_method": "hooks",
             "success": usable_count(meta.errors) == 0,
         }
-        if duration_ms is not None:
-            properties["duration_ms"] = int(duration_ms)
+        if run_duration_ms is not None:
+            properties["duration_ms"] = int(run_duration_ms)
         _product_telemetry.capture(_product_telemetry.SESSION_COMPLETED, properties)
 
     _clear_active_session(provider=provider)
     _clear_pending_calls(store, session_id, provider=provider)
+    _clear_run_start(session_id)
 
 
 def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:

@@ -1573,6 +1573,7 @@ class TestTenantExportAndDelete(TenantTestCase):
                 "AGENT_STRACE_TENANT_ID": tenant,
             }):
                 handle_session_start({"session_id": raw_session, "source": "startup"})
+                handle_session_start({"session_id": raw_session, "source": "resume"})
                 handle_pre_tool({
                     "session_id": raw_session,
                     "tool_name": "Read",
@@ -1590,10 +1591,13 @@ class TestTenantExportAndDelete(TenantTestCase):
         state_suffix = f".v2.claude.{local_hex}.{state_digest}"
         scoped_marker = f".active-session{state_suffix}"
         pending = f".pending-calls{state_suffix}.json"
+        run_start = f".run-start.{local_session.encode().hex()}.json"
         self.assertTrue((one.base_dir / scoped_marker).exists())
         self.assertTrue((two.base_dir / scoped_marker).exists())
         self.assertTrue((one.base_dir / pending).exists())
         self.assertTrue((two.base_dir / pending).exists())
+        self.assertTrue((one.base_dir / run_start).exists())
+        self.assertTrue((two.base_dir / run_start).exists())
 
         legacy_marker = root / ".active-session.legacy"
         legacy_pending = root / ".pending-calls.legacy.json"
@@ -1603,8 +1607,10 @@ class TestTenantExportAndDelete(TenantTestCase):
         delete_tenant_data(one, "tenant-one")
         self.assertFalse((one.base_dir / scoped_marker).exists())
         self.assertFalse((one.base_dir / pending).exists())
+        self.assertFalse((one.base_dir / run_start).exists())
         self.assertTrue((two.base_dir / scoped_marker).exists())
         self.assertTrue((two.base_dir / pending).exists())
+        self.assertTrue((two.base_dir / run_start).exists())
         self.assertTrue(legacy_marker.exists())
         self.assertTrue(legacy_pending.exists())
 

@@ -1028,6 +1028,15 @@ class TraceStore:
                         pending.unlink()
                 except OSError:
                     continue
+            for session_id in deleted_ids:
+                if require_unambiguous and has_surviving_session(session_id):
+                    continue
+                run_start = root / f".run-start.{session_id.encode('utf-8').hex()}.json"
+                try:
+                    if not run_start.is_symlink():
+                        run_start.unlink(missing_ok=True)
+                except OSError:
+                    continue
 
         if self.base_dir != self.storage_root:
             cleanup(self.base_dir, require_unambiguous=False)
