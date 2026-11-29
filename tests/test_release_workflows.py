@@ -241,10 +241,15 @@ class TestReleaseWorkflows(unittest.TestCase):
             {path.name for path in workflows},
         )
         for path in workflows:
-            actions = re.findall(r"^\s*uses:\s+\S+@(\S+)", path.read_text(), re.MULTILINE)
-            for revision in actions:
-                with self.subTest(workflow=path.name, revision=revision):
-                    self.assertRegex(revision, r"^[0-9a-f]{40}$")
+            refs = re.findall(
+                r"^\s*(?:-\s+)?uses:\s*['\"]?([^\s'\"]+)", path.read_text(), re.MULTILINE
+            )
+            actions = [ref for ref in refs if not ref.startswith("./")]
+            with self.subTest(workflow=path.name):
+                self.assertTrue(actions)
+            for action in actions:
+                with self.subTest(workflow=path.name, action=action):
+                    self.assertRegex(action, r"^[^@\s]+@[0-9a-f]{40}$")
 
     def test_workflow_tokens_are_read_only_unless_a_job_asks(self):
         for path in sorted(WORKFLOWS.glob("*.y*ml")):
