@@ -26,7 +26,7 @@ jobs:
 
       - name: Install minimum supported PDF extra
         if: matrix.python-version == '3.12'
-        run: python -m pip install "reportlab==4.0.4"
+        run: python -m pip install --require-hashes -r .github/requirements/pdf-minimum.txt
 
       - name: Run tests
         run: python -m unittest discover -s tests -v
@@ -139,10 +139,23 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: vscode-extension/package-lock.json
+          cache-dependency-path: |
+            vscode-extension/package-lock.json
+            .github/vscode-publish-tools/package-lock.json
 
       - name: Install dependencies
         run: npm ci
 
       - name: Compile and test extension
         run: npm test
+
+      # Packages with the locked release tools, so an update to them or to the
+      # extension that breaks packaging fails here, not at publish time.
+      - name: Install packaging tool
+        working-directory: .github/vscode-publish-tools
+        run: |
+          npm ci --ignore-scripts
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Package extension
+        run: vsce package --out agent-strace.vsix

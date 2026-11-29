@@ -44,7 +44,9 @@ With `--commits RANGE` or `--otel-logs FILE`, the evidence health finding also
 lists [external evidence](evidence-health.md#external-evidence): Entire
 checkpoints, including a trailer present but not pushed, Copilot cloud agent
 commits (the `Agent-Logs-Url` trailer, or the agent as commit author or
-co-author when the trailer is absent), and Claude Code `safety_event` records. Each signal
+co-author when the trailer is absent), Claude Code `Claude-Session` links,
+declared assistance (`Assisted-by` and `Generated-by` trailers and agent
+`Co-authored-by` lines), and Claude Code `safety_event` records. Each signal
 has a source, a status and a confidence. They are reported, not graded.
 
 Statuses:
@@ -236,7 +238,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - uses: Siddhant-K-code/agent-trace@v0.127.0
+      - uses: Siddhant-K-code/agent-trace@v0.127.1
         with:
           run-eval: "false"
           review: "true"

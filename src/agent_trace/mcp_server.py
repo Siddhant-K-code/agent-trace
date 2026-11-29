@@ -288,9 +288,10 @@ _TOOLS: list[dict] = [
                 "commits": {
                     "type": "string",
                     "description": (
-                        "Git revision range to read Entire-Checkpoint and Agent-Logs-Url "
-                        "trailers and Copilot cloud agent authors and co-authors from, such "
-                        "as origin/main..HEAD. Reported, not graded."
+                        "Git revision range to read Entire-Checkpoint, Agent-Logs-Url, "
+                        "Claude-Session, Assisted-by and Generated-by trailers, agent "
+                        "co-authors, and Copilot cloud agent authors from, such as "
+                        "origin/main..HEAD. Reported, not graded."
                     ),
                     "default": "",
                 },

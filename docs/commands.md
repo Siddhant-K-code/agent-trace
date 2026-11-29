@@ -590,7 +590,7 @@ declares known gaps, so their sessions are at least `partial`.
 | Flag | Description |
 |---|---|
 | `--format text\|json` | Output format (default: `text`) |
-| `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint` and `Agent-Logs-Url` trailers and Copilot cloud agent authors and co-authors from |
+| `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by` and `Generated-by` trailers, agent co-authors, and Copilot cloud agent authors from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read `safety_event` from |
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
@@ -680,7 +680,7 @@ the reasons or the exit code.
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
-| `external` | Only with `--commits` or `--otel-logs`: `commits`, `otel_logs` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_code_otel` or `commit_trailers`), `subject`, `status`, `confidence`, `detail` and `facts` |
+| `external` | Only with `--commits` or `--otel-logs`: `commits`, `otel_logs` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `assisted_by`, `generated_by`, `agent_coauthor`, `claude_code_otel` or `commit_trailers`), `subject`, `status`, `confidence`, `detail` and `facts` |
 
 `capture_matrix_version` is empty when no entry was applied, while
 `capture_matrix.version` always names the matrix that was consulted. To list
@@ -3172,7 +3172,7 @@ never printed. See [review.md](review.md).
 | `--cognitive-debt FILE` | JSON from `cognitive-debt --format json`. Reads `schema_version` 1 and `status`. `unknown` is unavailable, never a pass. |
 | `--cognitive-debt-mode report\|check` | `report` adds the result. `check` also fails unless the result is a pass (default: `report`). |
 | `--artifact-url URL` | https URL of the uploaded artifact. Without it, files are shown as not uploaded. |
-| `--commits RANGE` | Git revision range to read `Entire-Checkpoint` and `Agent-Logs-Url` trailers and Copilot cloud agent authors and co-authors from |
+| `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by` and `Generated-by` trailers, agent co-authors, and Copilot cloud agent authors from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export to read `safety_event` from |
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
@@ -4004,7 +4004,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.127.0
+  - uses: Siddhant-K-code/agent-trace@v0.127.1
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json

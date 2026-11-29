@@ -1,0 +1,66 @@
+# Dependabot version updates: one grouped PR per ecosystem and directory each
+# week. A release must be 7 days old before it is proposed. Security updates
+# ignore that cooldown.
+version: 2
+updates:
+  # Workflows in .github/workflows and the composite action in action.yml.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: npm
+    directories:
+      - /vscode-extension
+      - /.github/vscode-publish-tools
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        patterns: ["*"]
+    ignore:
+      # Must not pass engines.vscode in vscode-extension/package.json, or vsce
+      # refuses to package the extension.
+      - dependency-name: "@types/vscode"
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: chore(deps)
+
+  # Hash-pinned CI requirements, compiled from the .in files by pip-compile.
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      pip:
+        patterns: ["*"]
+    # The .in files are the manifests, so Pillow and other transitive pins
+    # only get version updates when every dependency type is allowed.
+    allow:
+      - dependency-type: all
+    ignore:
+      # pdf-minimum.in holds the lowest reportlab pyproject.toml allows.
+      - dependency-name: reportlab
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: docker
+    directory: /.devcontainer
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore(devcontainer)
