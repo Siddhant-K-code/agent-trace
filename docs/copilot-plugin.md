@@ -53,6 +53,11 @@ agent-strace timeline
 agent-strace lint
 ```
 
+The skill and the trace analyst also cover the step before a pull request
+opens: `agent-strace review --format markdown` for the PR body, and
+`agent-strace share --dry-run` before writing an evidence packet. See
+[review.md](review.md).
+
 The hooks capture session starts and ends, prompts, successful and failed tool
 calls, agent-stop events, and subagent starts and stops exposed by Copilot CLI.
 Subagents started with the `task` tool are linked to their parent session, so

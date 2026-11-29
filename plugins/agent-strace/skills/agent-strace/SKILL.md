@@ -1,6 +1,6 @@
 ---
 name: agent-strace
-description: Trace and investigate Claude Code, GitHub Copilot CLI, or OpenAI Codex sessions with agent-strace. Use when the user wants to capture an agent session, replay activity, explain a decision, diagnose repeated tool calls or failures, inspect cost, or audit a recorded session.
+description: Trace and investigate Claude Code, GitHub Copilot CLI, or OpenAI Codex sessions with agent-strace. Use when the user wants to capture an agent session, replay activity, explain a decision, diagnose repeated tool calls or failures, inspect cost, audit a recorded session, or check or review an agent's pull request before opening it.
 ---
 
 # agent-strace
@@ -50,6 +50,34 @@ agent-strace compare <session-a> <session-b>
 Resolve an omitted session ID with `agent-strace list`. Prefer text output for
 interactive analysis and JSON only when structured processing is necessary.
 Report exact session IDs and event numbers for material findings.
+
+## Before you open a PR
+
+Check what the sessions linked to this branch did and did not prove, and put
+the result in the PR body:
+
+```bash
+agent-strace review --format markdown
+```
+
+It reports rationale, scope, validation, stewardship, and evidence health from
+captured evidence only: validation counts checks run inside the session, not
+CI results, and no LLM writes or judges any of it. Paste the output as
+printed. If a finding is `missing` or `partial`, fix the gap or say why in the
+PR.
+
+Before handing evidence to a reviewer, preview what the packet would include,
+then write it:
+
+```bash
+agent-strace share --dry-run
+agent-strace share
+```
+
+`share` uses the latest session; pass an ID from a `Session:` line of
+`agent-strace review` to pick another. The packet is written to
+`session-<id>.html` and omits prompts, responses, commands, paths, and tool
+values. Do not commit it. Never paste raw prompts or tool output into the PR.
 
 ## Safety
 
