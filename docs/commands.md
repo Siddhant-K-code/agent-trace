@@ -3394,6 +3394,19 @@ the review note on the head commit count as linked. The check's state is one of 
 as top-level `disclosure`. The PR description is never printed. The config
 keys are `disclosure`, `disclosure_patterns` and `disclosure_sources`.
 
+A `--commits A..B` range also gives the files the PR changes
+(`git diff A...B`). In a pull request job without it, they come from the base
+branch in `GITHUB_BASE_REF`. A session found only by commit time must have
+written one of them: the session that wrote the most is linked by
+`file_overlap` when it was recorded in this repository, and by the weak
+`file_overlap_unverified` when its repository is not known. Sessions recorded
+in another repository are skipped. With no overlap the report has no session,
+unless the time-linked session's capture shows no file writes. Scope lists the
+changed files no linked session wrote as `facts.pr_files_not_written` (at most
+50, with `facts.pr_files_not_written_count`). JSON
+has a top-level `evidence`: `linked`, `weak` (a weak session link caps every
+confidence at `low`), or `none`. See [the PR's changed files](review.md#the-prs-changed-files).
+
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,
 unreadable `--pr-body`, a `--commits` value that is not a revision range,
@@ -4256,7 +4269,7 @@ workflow.
 | `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes). |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export, passed as `--otel-logs` to the check |
 | `review-agent-trace-records` | none | Agent Trace records file, passed as `--agent-trace-records` to the check and to cognitive debt |
-| `review-note` | `true` | With `review` and no session in `trace-dir`: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |
+| `review-note` | `true` | With `review` and no session in `trace-dir` linked to the PR: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |
 | `review-commits` | none | Git revision range for [external evidence](evidence-health.md#external-evidence), such as `origin/${{ github.base_ref }}..HEAD`. Needs `fetch-depth: 0`. Also the commit messages the disclosure check reads. |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export in the workspace, for external evidence |
 | `review-disclosure` | none | With `review`: `off`, `report`, or `check`, the [disclosure check](review.md#disclosure). `check` also fails on `evidence_not_declared` or `agent_signoff`. Empty uses the config file, then `off`. |
@@ -4270,6 +4283,7 @@ workflow.
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
 | `review-markdown-path` | Path to `review.md` on the runner |
 | `review-json-path` | Path to `review.json` on the runner |
+| `review-evidence` | `linked`, `weak`, or `none`: how the reviewed sessions were linked. Empty if `review` did not run. See [evidence](review.md#evidence). |
 | `evidence-packet-path` | Path to the metadata-only evidence packet; empty if not generated |
 | `cognitive-debt-json-path` | Path to the schema v1 cognitive debt JSON; empty if not generated |
 | `cognitive-debt-badge-path` | Path to the Shields endpoint JSON; empty if not generated |

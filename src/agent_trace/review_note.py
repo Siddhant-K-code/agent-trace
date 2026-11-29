@@ -996,12 +996,14 @@ def report_with_note(
     external: ExternalEvidence | None = None,
     disclosure: DisclosureConfig | None = None,
     cwd: str | None = None,
+    changed_files: Sequence[str] | None = None,
 ) -> ReviewReport:
     """Build the report from sessions, or from a review note when none is linked."""
     if linked:
         report = build_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure,
+            changed_files=changed_files,
         )
         return replace(report, note=NoteEvidence("skipped"))
     evidence = find_note(commits_range=external.commits if external else "", cwd=cwd)
@@ -1013,6 +1015,7 @@ def report_with_note(
     report = build_report(
         store, [], threshold, branch=branch, artifacts=artifacts, external=external,
         disclosure=disclosure,
+        changed_files=changed_files,
     )
     return replace(report, note=evidence)
 
