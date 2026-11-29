@@ -138,6 +138,20 @@ OpenTelemetry export (`export --format otlp`, `--format otlp-genai` and
 `--backend`) is labs too, though `export` itself is plumbing. See
 [production.md](production.md).
 
+## Labs freeze
+
+No new labs commands. The default help is for reviewing an agent's pull
+request, and most returning installs still stop at `replay` and `explain`.
+Until `review` use shows up in the real-installs cohort of
+[product telemetry](telemetry.md), new work goes into the core commands, as a
+flag or a subcommand, not into a new labs command. The maintainer lifts the
+freeze based on that cohort.
+
+A labs command can still move into the default help, or be deprecated as
+described below. Before 1.0.0, the same cohort data decides which labs
+commands are kept, moved into the default help or deprecated. `stats` and
+`watch` are the first candidates to move.
+
 ## What changes later
 
 A labs command that is later deprecated prints a one-line warning on stderr,

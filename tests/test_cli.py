@@ -36,6 +36,20 @@ except ImportError:
     from tests.test_store import INVALID_SESSION_ARGUMENTS, make_run1_not_a_session
 
 SRC_ROOT = Path(agent_trace.__file__).resolve().parent.parent
+# The labs commands when labs was frozen (docs/labs.md, "Labs freeze"). A
+# command may leave labs; none may join without the maintainer lifting the freeze.
+FROZEN_LABS_COMMANDS = frozenset({
+    "record", "record-http", "auto",
+    "stats", "timeline", "diff", "why", "compare", "lint", "postmortem", "standup",
+    "context-score", "skills", "skills-eval", "compaction", "token-budget",
+    "freshness", "config-watch", "optimize", "a2a-tree",
+    "eval", "score", "baseline", "freeze", "regression", "sample", "drift", "fingerprint",
+    "watch", "approval", "audit", "audit-tools", "mcp-scan", "policy", "verify",
+    "identity", "workspace",
+    "cost", "budget-report", "team-report", "dashboard", "oncall", "curve", "inflation",
+    "server", "auth", "rbac", "apply", "config-diff", "tenant", "retention",
+    "org-report", "compliance", "compliance-report", "audit-readiness",
+})
 # Only a command that reads the session outside the store can print this.
 OUTSIDE_MARKER = "outside-the-store-5e2b"
 
@@ -260,6 +274,9 @@ class TestFocusedHelp(unittest.TestCase):
         ]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(set(names), self.commands)
+
+    def test_no_command_joins_labs(self):
+        self.assertEqual(set(self.flat(cli.LABS_GROUPS)) - FROZEN_LABS_COMMANDS, set())
 
     def test_default_help_lists_only_the_focused_commands(self):
         text = self.parser.format_help()

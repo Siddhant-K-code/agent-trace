@@ -153,6 +153,7 @@ from .models import EventType, SessionMeta, TraceEvent, usable_count
 from .otlp_proto import PROTOCOL_JSON, resolve_protocol
 from .proxy import MCPProxy
 from .replay import format_event, format_summary, list_sessions, replay_session
+from .review_hint import maybe_print_review_hint
 from .store import (
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
@@ -409,6 +410,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
         output_path = getattr(args, "output", "") or f"session-{session_id[:12]}.html"
         replay_to_html(store, session_id, output_path=output_path)
         sys.stdout.write(f"HTML replay written to {output_path}\n")
+        maybe_print_review_hint(store, session_id, args.trace_dir)
         return 0
 
     replay_session(
@@ -419,6 +421,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
         live=args.live,
         limit=getattr(args, "limit", None),
     )
+    maybe_print_review_hint(store, session_id, args.trace_dir)
     return 0
 
 

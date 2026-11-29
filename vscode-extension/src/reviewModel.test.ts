@@ -7,6 +7,7 @@ import {
   buildReviewModel,
   loadStoredReview,
   renderMinimizedReviewHtml,
+  REVIEW_HINT,
   ReviewAnnotation,
 } from "./reviewModel";
 import { SessionMeta, TraceEvent } from "./traceStore";
@@ -108,6 +109,31 @@ test("representative fixture projects review evidence", () => {
         `${entry.event_id} summary ${JSON.stringify(review.items[index].summary)} lacks ${JSON.stringify(fact)}`,
       );
     }
+  }
+});
+
+test("a session with git context points at agent-strace review", () => {
+  const events = fixtureEvents();
+  const hint = (attribution: unknown, sessionId = "fixture-review-001") =>
+    buildReviewModel({
+      session_id: sessionId,
+      started_at: events[0].timestamp,
+      tool_calls: 0,
+      errors: 0,
+      total_tokens: 0,
+      attribution,
+    }, events).review_hint;
+
+  assert.deepEqual(hint({ git_branch: "feature/login" }), {
+    text: REVIEW_HINT,
+    command: "agent-strace review fixture-review-001",
+  });
+  assert.equal(hint({ git_branch: "HEAD", git_commit: "abc123" })?.command,
+    "agent-strace review fixture-review-001");
+  assert.equal(hint({ git_branch: "old id" }, "old id")?.command, "agent-strace review 'old id'");
+  for (const attribution of [undefined, null, "main", ["git_branch"], {},
+    { git_branch: "HEAD" }, { git_branch: " ", git_commit: "" }, { git_branch: 7 }]) {
+    assert.equal(hint(attribution), null, JSON.stringify(attribution));
   }
 });
 

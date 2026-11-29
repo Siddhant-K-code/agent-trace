@@ -77,6 +77,45 @@ export interface ReviewModel {
   filters: Array<{ id: string; count: number }>;
   items: ReviewItem[];
   unresolved_annotations: Array<ReviewAnnotation & { correction: boolean }>;
+  review_hint: ReviewHint | null;
+}
+
+export interface ReviewHint {
+  text: string;
+  command: string;
+}
+
+export const REVIEW_HINT = "Review what this session proved before you open a PR:";
+
+/** Shell-quote like Python's shlex.quote, so the command matches the CLI hint. */
+function shellQuote(value: string): string {
+  if (value === "") {
+    return "''";
+  }
+  return /^[\w@%+=:,./-]+$/.test(value)
+    ? value
+    : `'${value.split("'").join("'\"'\"'")}'`;
+}
+
+/**
+ * Point at `agent-strace review` when the session ran on a git branch or
+ * commit. A detached HEAD records the branch as `HEAD`, which names no branch.
+ */
+export function reviewHint(meta: SessionMeta): ReviewHint | null {
+  const attribution = meta.attribution;
+  if (typeof attribution !== "object" || attribution === null || Array.isArray(attribution)) {
+    return null;
+  }
+  const record = attribution as Record<string, unknown>;
+  const branch = typeof record.git_branch === "string" ? record.git_branch.trim() : "";
+  const commit = typeof record.git_commit === "string" ? record.git_commit.trim() : "";
+  if (!commit && (!branch || branch === "HEAD")) {
+    return null;
+  }
+  return {
+    text: REVIEW_HINT,
+    command: `agent-strace review ${shellQuote(meta.session_id)}`,
+  };
 }
 
 const FILTERS = [
@@ -562,6 +601,7 @@ export function buildReviewModel(
     filters: FILTERS.map((id) => ({ id, count: counts.get(id) ?? 0 })),
     items: projection.items,
     unresolved_annotations: projection.unresolvedAnnotations,
+    review_hint: reviewHint(meta),
   };
 }
 

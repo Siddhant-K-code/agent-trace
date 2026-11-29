@@ -70,6 +70,17 @@
     font-weight: 500;
     overflow-wrap: anywhere;
   }
+  #review-hint {
+    margin-top: 8px;
+    font-size: 10px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  #review-hint code {
+    font-family: var(--vscode-editor-font-family);
+    color: var(--vscode-textPreformat-foreground);
+    user-select: all;
+  }
   #active-tool {
     margin-top: 7px;
     min-height: 13px;
@@ -334,6 +345,7 @@
     <span class="fact">Duration<strong id="fact-duration">Not recorded</strong></span>
     <span class="fact">Privacy<strong id="fact-privacy">Not recorded</strong></span>
   </div>
+  <div id="review-hint" style="display:none"></div>
   <div id="active-tool"></div>
   <div id="actions" style="display:none">
     <button id="compare">Compare</button>
@@ -413,6 +425,19 @@
     if (milliseconds < 60000) return (milliseconds / 1000).toFixed(1) + ' s';
     return Math.floor(milliseconds / 60000) + ' m ' + Math.round((milliseconds % 60000) / 1000) + ' s';
   }
+  function renderReviewHint(hint) {
+    const element = document.getElementById('review-hint');
+    if (hint && hint.command) {
+      element.replaceChildren(
+        document.createTextNode(hint.text + ' '),
+        node('code', '', hint.command),
+      );
+      element.style.display = '';
+    } else {
+      element.replaceChildren();
+      element.style.display = 'none';
+    }
+  }
   function renderHeader(review, controls) {
     const session = review.session;
     document.getElementById('title').textContent = 'Session ' + session.session_id;
@@ -428,6 +453,7 @@
     document.getElementById('fact-privacy').textContent =
       review.privacy.redaction_mode.replaceAll('_', ' ') + ' | ' +
       review.privacy.content_mode.replaceAll('_', ' ');
+    renderReviewHint(review.review_hint);
     document.getElementById('active-tool').textContent = controls && controls.activeTool
       ? 'Active tool: ' + controls.activeTool + (controls.cost ? ' | $' + controls.cost : '')
       : controls && controls.cost ? 'Estimated cost: $' + controls.cost : '';
@@ -704,6 +730,7 @@
     ['fact-start', 'fact-end', 'fact-duration', 'fact-privacy'].forEach((id) => {
       document.getElementById(id).textContent = 'Not recorded';
     });
+    renderReviewHint(null);
     document.getElementById('active-tool').textContent = '';
     document.getElementById('actions').style.display = 'none';
     document.getElementById('verify-capture').style.display = 'none';

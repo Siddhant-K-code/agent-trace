@@ -32,6 +32,7 @@ from .models import (
     usable_time,
 )
 from .review import _tool_command, build_review_projection
+from .review_hint import session_review_hint
 from .store import TraceStore
 
 REVIEW_SURFACE_SCHEMA_VERSION = 1
@@ -445,6 +446,7 @@ def build_session_review(
         ],
         "items": items,
         "unresolved_annotations": unresolved_annotations,
+        "review_hint": session_review_hint(meta.attribution, session_id),
     }
 
 

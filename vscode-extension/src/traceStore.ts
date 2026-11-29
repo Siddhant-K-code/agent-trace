@@ -54,6 +54,7 @@ export interface SessionMeta {
   tool_calls: number;
   errors: number;
   total_tokens: number;
+  attribution?: unknown;
 }
 
 /** Aggregated per-file access counts for the current session. */
