@@ -754,9 +754,13 @@ def build_session(
 def _emit_tool(block: dict[str, Any], stamp: float | None, emit) -> None:
     """Emit a tool call, its file writes and its result."""
     name = block.get("name") if isinstance(block.get("name"), str) else "unknown"
-    inputs = block.get("input") if isinstance(block.get("input"), dict) else {}
+    raw = block.get("input")
+    inputs = raw if isinstance(raw, dict) else {}
     tool_use_id = block.get("id") if isinstance(block.get("id"), str) else ""
-    call_data: dict[str, Any] = {"tool_name": name, "arguments": inputs}
+    # Input may be any JSON value; plain text (such as an apply_patch patch)
+    # is stored as is, which the patch readers accept.
+    arguments = raw if isinstance(raw, (dict, str)) else {}
+    call_data: dict[str, Any] = {"tool_name": name, "arguments": arguments}
     if tool_use_id:
         call_data["tool_use_id"] = tool_use_id
     call = emit(EventType.TOOL_CALL, call_data, stamp)

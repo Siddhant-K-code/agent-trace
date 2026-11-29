@@ -29,6 +29,7 @@ from agent_trace.entire_checkpoint import (
     read_entire_sessions,
     session_id_for,
 )
+from agent_trace.event_data import event_paths
 from agent_trace.health import assess_session, load_capture_matrix, redaction_state_for
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.reviewability import cmd_review
@@ -267,6 +268,20 @@ class TestReadCheckpoint(_EntireRepo):
         self.assertEqual(session.meta.errors, 0)
         writes = [(e.data["path"], e.data.get("diff")) for e in _of(session.events, EventType.FILE_WRITE)]
         self.assertEqual(writes, [("a.py", "@@ -1 +1 @@"), ("old.py", None), ("new.py", None)])
+
+    def test_patch_text_input_is_kept(self):
+        patch = "*** Begin Patch\n*** Update File: calc.py\n@@\n-a\n+b\n*** End Patch\n"
+        lines = [_assistant("2026-01-02T10:00:01Z", [
+            _tool("p1", "apply_patch", patch, "Success"),
+            _tool("p2", "apply_patch", {"input": patch}, "Success"),
+        ], "codex")]
+        self.checkpoint(CLAUDE_ID, [_session(lines, agent="Codex")])
+        self.linked_commit(CLAUDE_ID)
+        [session] = self.read().sessions
+        calls = _of(session.events, EventType.TOOL_CALL)
+        self.assertEqual(calls[0].data["arguments"], patch)
+        self.assertEqual(calls[1].data["arguments"], {"input": patch})
+        self.assertEqual(event_paths(calls[0]), ["calc.py"])
 
     def test_secrets_redacted_before_trimming(self):
         output = "x" * 3000 + f" token={TOKEN} " + "y" * 9000 + "\nRan 1 test in 0.1s\n\nOK\n"
