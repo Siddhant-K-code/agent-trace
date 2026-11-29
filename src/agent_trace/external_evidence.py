@@ -116,8 +116,10 @@ _COPILOT_URL_RE = re.compile(
     r"^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
     r"/sessions/[A-Za-z0-9_-]{1,128}/?$"
 )
+# Greedy groups with the name stripped by the caller keep matching linear in
+# the line; a lazy group before ``\s*`` is quadratic on a long space run.
 _COAUTHOR_LINE_RE = re.compile(
-    r"^\s*(?:[*-]\s+)?Co-authored-by:\s*(.*?)\s*<([^<>\s]*)>\s*$", re.IGNORECASE
+    r"^\s*(?:[*-]\s+)?Co-authored-by:(.*)<([^<>\s]*)>\s*$", re.IGNORECASE
 )
 # The agent's GitHub noreply address. Other Copilot identities, such as the
 # Copilot App (223556219), have a different numeric ID and do not match.
@@ -126,14 +128,14 @@ _COPILOT_AGENT_EMAIL_RE = re.compile(
     re.IGNORECASE,
 )
 _CLAUDE_SESSION_LINE_RE = re.compile(
-    r"^\s*(?:[*-]\s+)?" + CLAUDE_SESSION_TRAILER + r":\s*(\S.*?)\s*$", re.IGNORECASE
+    r"^\s*(?:[*-]\s+)?" + CLAUDE_SESSION_TRAILER + r":\s*(\S.*)$", re.IGNORECASE
 )
 _CLAUDE_SESSION_URL_RE = re.compile(r"^https://claude\.ai/code/session_[A-Za-z0-9_-]{1,128}/?$")
 _ASSISTED_BY_LINE_RE = re.compile(
-    r"^\s*(?:[*-]\s+)?" + ASSISTED_BY_TRAILER + r":\s*(\S.*?)\s*$", re.IGNORECASE
+    r"^\s*(?:[*-]\s+)?" + ASSISTED_BY_TRAILER + r":\s*(\S.*)$", re.IGNORECASE
 )
 _GENERATED_BY_LINE_RE = re.compile(
-    r"^\s*(?:[*-]\s+)?" + GENERATED_BY_TRAILER + r":\s*(\S.*?)\s*$", re.IGNORECASE
+    r"^\s*(?:[*-]\s+)?" + GENERATED_BY_TRAILER + r":\s*(\S.*)$", re.IGNORECASE
 )
 # The Linux kernel 7.2 form: AGENT_NAME:MODEL_VERSION, then optional tools.
 _KERNEL_AGENT_MODEL_RE = re.compile(
@@ -386,14 +388,12 @@ def copilot_agent_coauthored(message: str) -> bool:
 
 def _trailer_values(message: str, pattern: re.Pattern[str]) -> list[str]:
     """Return each distinct value of one trailer on any line, whitespace collapsed."""
-    values: list[str] = []
+    values: dict[str, None] = {}
     for line in message.replace("\r\n", "\n").split("\n"):
         match = pattern.match(line)
         if match:
-            value = " ".join(match.group(1).split())
-            if value not in values:
-                values.append(value)
-    return values
+            values.setdefault(" ".join(match.group(1).split()), None)
+    return list(values)
 
 
 def claude_session_urls(message: str) -> list[str]:
@@ -433,16 +433,15 @@ def agent_identity(name: str, email: str) -> str | None:
 
 def _agent_coauthor_lines(message: str) -> list[tuple[str, str]]:
     """Return distinct ``(agent label, co-author name)`` pairs, on any line."""
-    pairs: list[tuple[str, str]] = []
+    pairs: dict[tuple[str, str], None] = {}
     for line in message.replace("\r\n", "\n").split("\n"):
         match = _COAUTHOR_LINE_RE.match(line)
         if not match:
             continue
         agent = agent_identity(match.group(1), match.group(2))
-        pair = (agent or "", " ".join(match.group(1).split()))
-        if agent and pair not in pairs:
-            pairs.append(pair)
-    return pairs
+        if agent:
+            pairs.setdefault((agent, " ".join(match.group(1).split())), None)
+    return list(pairs)
 
 
 def agent_coauthors(message: str) -> list[str]:
@@ -460,7 +459,7 @@ def agent_coauthors(message: str) -> list[str]:
 
 def printable_value(value: str) -> str:
     """Return a trailer value if it is short plain text, else ``""``."""
-    return value if _PRINTABLE_RE.match(value) else ""
+    return value if _PRINTABLE_RE.fullmatch(value) else ""
 
 
 def _assisted_by_facts(value: str) -> dict[str, Any]:
@@ -726,10 +725,11 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
     assisted_commits: dict[str, list[str]] = {}
     generated_commits: dict[str, list[str]] = {}
     coauthor_commits: dict[str, list[str]] = {}
-    coauthor_names: dict[str, list[str]] = {}
+    coauthor_names: dict[str, dict[str, None]] = {}
     for sha, name, email, message in reversed(commits):
         authored = is_copilot_agent(name, email)
-        coauthored = copilot_agent_coauthored(message)
+        coauthor_pairs = _agent_coauthor_lines(message)
+        coauthored = any(agent == AGENT_COPILOT_CLOUD for agent, _ in coauthor_pairs)
         if authored or coauthored:
             agent_commits.append(sha)
             agent_authored += authored
@@ -751,15 +751,15 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
                 shas = declared.setdefault(printable_value(value), [])
                 if not shas or shas[-1] != sha:
                     shas.append(sha)
-        for agent, coauthor in _agent_coauthor_lines(message):
+        for agent, coauthor in coauthor_pairs:
             if agent == AGENT_COPILOT_CLOUD:
                 continue
             shas = coauthor_commits.setdefault(agent, [])
             if not shas or shas[-1] != sha:
                 shas.append(sha)
-            names = coauthor_names.setdefault(agent, [])
-            if printable_value(coauthor) and coauthor not in names:
-                names.append(coauthor)
+            names = coauthor_names.setdefault(agent, {})
+            if printable_value(coauthor):
+                names.setdefault(coauthor, None)
 
     signals: list[ExternalSignal] = []
     if checkpoint_commits:
@@ -871,7 +871,7 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
             "exists.",
             agent, {
                 "agent": agent,
-                "names": coauthor_names[agent],
+                "names": list(coauthor_names[agent]),
                 "commits": shas,
             },
         ))

@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -29,6 +30,7 @@ from agent_trace.external_evidence import (
     final_trailer_block,
     generated_by_tools,
     is_copilot_agent,
+    printable_value,
 )
 from agent_trace.health import cmd_health
 from agent_trace.models import EventType, SessionMeta, TraceEvent
@@ -177,6 +179,38 @@ class TestTrailerParsing(unittest.TestCase):
         )
         self.assertEqual(agent_coauthors(message), ["claude_code", "codex", "copilot_cloud_agent"])
         self.assertEqual(agent_coauthors("x\n\nThanks Claude <noreply@anthropic.com>\n"), [])
+
+    def test_printable_value_refuses_a_trailing_newline(self):
+        self.assertEqual(printable_value("Claude Code (Claude Opus 5.5)"), "Claude Code (Claude Opus 5.5)")
+        for value in ("x\n", "x\r", "`x`", ""):
+            with self.subTest(value=value):
+                self.assertEqual(printable_value(value), "")
+
+    def test_long_commit_text_is_read_fast(self):
+        # Commit messages come from the pull request and have no size limit.
+        # Each shape took seconds before the trailer patterns were made linear.
+        run = " " * 200_000
+        shapes = {
+            "Assisted-by space run": f"Assisted-by: a{run}x\n",
+            "Generated-by space run": f"Generated-by: a{run}x\n",
+            "Claude-Session space run": f"Claude-Session: a{run}x\n",
+            "co-author space run": f"Co-authored-by: a{run}x\n",
+            "co-author leading space run": f"Co-authored-by:{run}x <noreply@openai.com\n",
+            "distinct values": "".join(f"Assisted-by: tool {i}\n" for i in range(50_000)),
+            "distinct co-authors": "".join(
+                f"Co-authored-by: Claude {i} <noreply@anthropic.com>\n" for i in range(50_000)
+            ),
+        }
+        for name, message in shapes.items():
+            with self.subTest(name):
+                for parse in (assisted_by_tools, generated_by_tools, claude_session_urls,
+                              agent_coauthors, copilot_agent_coauthored):
+                    start = time.thread_time()
+                    parse(message)
+                    self.assertLess(time.thread_time() - start, 1.0, parse.__name__)
+        self.assertEqual(assisted_by_tools(shapes["Assisted-by space run"]), ["a x"])
+        self.assertEqual(len(assisted_by_tools(shapes["distinct values"])), 50_000)
+        self.assertEqual(agent_coauthors(f"Co-authored-by:{run}Codex  <noreply@openai.com> \n"), ["codex"])
 
 
 @unittest.skipUnless(HAS_GIT, "git is required")
