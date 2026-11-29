@@ -193,10 +193,12 @@ named as `unreadable`, matching Entire, which then uploads nothing.
 
 The signal above says only whether a checkpoint exists. `review --entire`
 reads the checkpoints themselves as sessions when no agent-trace session is
-linked; see [`review`](commands.md#entire-checkpoints-in-review). It reads,
-with git, each checkpoint's `metadata.json` and, for each session in it, the
-session's `metadata.json`, its compact transcript `transcript.jsonl` and its
-`prompt.txt`. It never reads `full.jsonl`, the agent's native transcript.
+linked; see [`review`](commands.md#entire-checkpoints-in-review).
+[`import --entire`](commands.md#entire-checkpoints) stores them in the trace
+store with the same reader, and skips a session that is already there. The
+reader reads, with git, each checkpoint's `metadata.json` and, for each session
+in it, the session's `metadata.json`, its compact transcript `transcript.jsonl`
+and its `prompt.txt`. It never reads `full.jsonl`, the agent's native transcript.
 Sessions of other kinds, such as Entire's own review runs, are skipped. A
 session that spans several checkpoints is joined into one.
 

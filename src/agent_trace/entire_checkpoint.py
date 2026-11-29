@@ -20,10 +20,12 @@ the ``entire`` capture-matrix entry, so its evidence is partial at best.
 
 from __future__ import annotations
 
+import argparse
 import bisect
 import contextlib
 import json
 import re
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -35,6 +37,7 @@ from .agent_transcript_import import _json_object as _json_line
 from .external_evidence import (
     ENTIRE_FETCH_REFSPEC,
     ENTIRE_V1_BRANCH,
+    ExternalEvidenceError,
     _git,
     entire_checkpoints,
     entire_ref_spellings,
@@ -44,11 +47,12 @@ from .external_evidence import (
 )
 from .failures import count_session_errors
 from .fileutil import split_lf_lines
+from .inert import inert
 from .jsonl_import import _usable_session_id
 from .models import EventType, SessionMeta, TraceEvent
 from .pairing import link_response
 from .redact import redact_data_with_status, redaction_enabled
-from .store import TraceStore
+from .store import TraceStore, refusal_reason
 from .transcript_import import _timestamp
 
 COMPACT_VERSION = 1
@@ -818,19 +822,24 @@ def read_entire_sessions(
     return read
 
 
+def import_session(store: TraceStore, session: ImportedSession) -> bool:
+    """Write a session to a store; return False when it is already there.
+
+    A session already in the store, captured by hooks or imported from a
+    transcript or a checkpoint, has the same ID and is left as it is.
+    """
+    if store.create_session(session.meta, if_missing=True) is None:
+        return False
+    store.append_events(session.meta.session_id, session.events)
+    return True
+
+
 def import_sessions(store: TraceStore, sessions: Sequence[ImportedSession]) -> list[tuple[str, bool]]:
     """Write sessions to a store. An existing session is left as it is.
 
     Return ``(session_id, created)`` for each.
     """
-    written: list[tuple[str, bool]] = []
-    for session in sessions:
-        if store.create_session(session.meta, if_missing=True) is None:
-            written.append((session.meta.session_id, False))
-            continue
-        store.append_events(session.meta.session_id, session.events)
-        written.append((session.meta.session_id, True))
-    return written
+    return [(session.meta.session_id, import_session(store, session)) for session in sessions]
 
 
 @contextlib.contextmanager
@@ -846,6 +855,64 @@ def entire_store(rev_range: str, cwd: str | None = None) -> Iterator[tuple[Trace
         yield store, read
 
 
+def cmd_import_entire(args: argparse.Namespace) -> int:
+    """CLI handler for ``agent-strace import --entire``."""
+    rev_range = getattr(args, "commits", "") or ""
+    entire = getattr(args, "entire", None)
+    if entire is None:
+        sys.stderr.write("import: --commits needs --entire\n")
+        return 2
+    other = [flag for flag, value in (
+        ("a path", getattr(args, "path", None)),
+        ("--discover", getattr(args, "discover", False)),
+        ("--enrich", getattr(args, "enrich", False)),
+        ("--with-text", getattr(args, "with_text", False)),
+    ) if value]
+    if other:
+        sys.stderr.write(f"import: --entire cannot be combined with {', '.join(other)}\n")
+        return 2
+    ids = list(entire)
+    if not rev_range and not ids:
+        sys.stderr.write("import: --entire needs checkpoint IDs or --commits RANGE\n")
+        return 2
+    try:
+        store = TraceStore(args.trace_dir)
+        read = read_entire_sessions(rev_range or None, ids, redact=store.redact)
+    except (EntireCheckpointError, ExternalEvidenceError, OSError, ValueError) as exc:
+        sys.stderr.write(f"import: {inert(exc)}\n")
+        return 2
+    for note in read.notes():
+        sys.stderr.write(f"import: {note}\n")
+    if not read.sessions:
+        sys.stderr.write("import: no Entire session was read\n")
+        return 1
+    failed = 0
+    for session in read.sessions:
+        session_id = session.meta.session_id
+        source = f"checkpoint {', '.join(session.checkpoint_ids)}"
+        try:
+            created = import_session(store, session)
+        except (OSError, ValueError) as exc:
+            failed += 1
+            sys.stderr.write(
+                f"import: cannot import session {session_id} from {source}: "
+                f"{inert(refusal_reason(exc))}\n"
+            )
+            continue
+        if not created:
+            sys.stderr.write(
+                f"Skipped session {session_id} from {source}: already in the store "
+                "(captured by hooks or imported before); nothing written\n"
+            )
+            continue
+        agent = inert(session.meta.agent_name or "unknown agent")
+        sys.stderr.write(
+            f"Imported session {session_id} ({agent}, {len(session.events)} events) "
+            f"from {source}\n"
+        )
+    return 1 if failed else 0
+
+
 __all__ = [
     "ENTIRE_MODE",
     "ENTIRE_PROVIDER",
@@ -858,7 +925,9 @@ __all__ = [
     "build_session",
     "checkpoints_in_range",
     "clean_prompt",
+    "cmd_import_entire",
     "entire_store",
+    "import_session",
     "import_sessions",
     "infer_root",
     "locate_checkpoint",

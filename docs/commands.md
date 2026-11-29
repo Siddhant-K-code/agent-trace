@@ -253,8 +253,9 @@ environments. See
 agent-strace import <path.jsonl>
 agent-strace import --discover [--claude-dir DIR] [--copilot-dir DIR] [--codex-dir DIR]
 agent-strace import --enrich [--with-text] <events.jsonl>
+agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]
 ```
-Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl` or a Codex rollout. A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session).
+Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl` or a Codex rollout. A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
 
 `--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
 
@@ -456,6 +457,54 @@ the file is larger or slower, or enrichment fails for any other reason, it
 adds nothing, prints one `agent-strace: enrichment skipped: <reason>` line to
 stderr and the hook still succeeds. With `AGENT_STRACE_ENDPOINT` set, the
 events are in the collector, not the local store, so enrichment is skipped.
+
+#### Entire checkpoints
+
+`agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]` imports
+the sessions recorded in Entire checkpoints into the trace store. It reads
+them from this clone with git alone, from refs under
+`refs/entire/checkpoints/` or the `entire/checkpoints/v1` branch: nothing is
+fetched and no Entire account is needed. It is the reader that
+[`review --entire`](#entire-checkpoints-in-review) uses, so what is read, what
+is never read (`full.jsonl`) and how text is redacted and scrubbed are the
+same; see [Sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint).
+
+| Flag | Description |
+|---|---|
+| `--entire [CHECKPOINT_ID ...]` | Import the sessions of these checkpoints, and of those that `--commits` names. Cannot be combined with a path, `--discover`, `--enrich` or `--with-text`. |
+| `--commits RANGE` | With `--entire`, also import the checkpoints that `Entire-Checkpoint` trailers in this git revision range name, such as `origin/main..HEAD` |
+
+Each Entire session becomes one agent-trace session, named as the agent-strace
+hooks and transcript imports name it: the first 16 characters of the agent's
+own session ID. A session that spans several checkpoints is joined into one.
+A session whose checkpoint records no usable agent session ID is named
+`entire-` and a name made from the ID it records, or
+`entire-<checkpoint ID>-<index>` when it records none.
+
+A session already in the trace store is not imported again, whether the hooks
+captured it, it was imported from the agent's transcript, or an earlier
+`import --entire` wrote it. It is left as it is, and one line goes to stderr:
+`Skipped session <id> from checkpoint <checkpoint ID>: already in the store
+(captured by hooks or imported before); nothing written`. Each imported
+session prints `Imported session <id> (<agent>, <n> events) from checkpoint
+<checkpoint ID>`.
+
+[`share`](#share), [`cognitive-debt`](#cognitive-debt) and [`health`](#health)
+then work on the imported sessions, as [`review`](#review) does by session ID.
+`health` grades them `partial` at best, with the reason `provider_blind_spot`:
+see [Sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint).
+
+A checkpoint not in the clone is named on stderr with the command to fetch
+pushed checkpoints:
+`git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'`.
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| `0` | Every session read was imported or skipped as already in the store |
+| `1` | No session was read, or a session could not be written to the store, such as one that was erased |
+| `2` | No checkpoint ID or range, an invalid checkpoint ID, a path, `--discover`, `--enrich` or `--with-text` with `--entire`, `--commits` without `--entire`, a `--commits` value that is not a revision range or that git cannot read, or a checkpoint that cannot be read |
 
 ---
 
