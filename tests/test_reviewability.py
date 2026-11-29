@@ -1630,6 +1630,22 @@ class TestFileOverlapLinking(_StoreCase):
             found = _pr_files_written(written, ["README.md", "src/Auth.py"], "C:/Repo")
         self.assertEqual(found, {"README.md", "src/Auth.py"})
 
+    def test_relative_writes_match_whole_trailing_components(self):
+        changed = ["a/__init__.py", "b/__init__.py", "a/b/__init__.py", "src/auth.py"]
+        cases = {
+            "__init__.py": {"a/__init__.py", "b/__init__.py", "a/b/__init__.py"},
+            "b/__init__.py": {"b/__init__.py", "a/b/__init__.py"},
+            "a/b/__init__.py": {"a/b/__init__.py"},
+            "th.py": set(), "rc/auth.py": set(), "x/src/auth.py": set(),
+        }
+        for written, expected in cases.items():
+            with self.subTest(written=written):
+                self.assertEqual(_pr_files_written([written], changed), expected)
+        # Many files with one name are matched without comparing every pair.
+        changed = [f"pkg{i}/__init__.py" for i in range(10_000)]
+        written = [f"pkg{i}/__init__.py" for i in range(0, 10_000, 2)]
+        self.assertEqual(len(_pr_files_written(written, changed)), 5_000)
+
     def test_time_link_stays_when_capture_shows_no_writes(self):
         self.session("bash00000001", "", start=HEAD_TIME - 10)
         changed = pr_changed_files(self.range)
