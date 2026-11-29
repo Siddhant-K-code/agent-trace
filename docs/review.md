@@ -48,6 +48,10 @@ co-author when the trailer is absent), Claude Code `Claude-Session` links,
 declared assistance (`Assisted-by` and `Generated-by` trailers and agent
 `Co-authored-by` lines), and Claude Code `safety_event` records. Each signal
 has a source, a status and a confidence. They are reported, not graded.
+`--commits` also reads [git-ai notes](git-ai-and-agent-trace.md), and
+`--agent-trace-records FILE` reads Agent Trace records. Their line counts are
+external signals too, and the Scope finding lists the files with agent lines
+that no linked session wrote. Scope keeps its status.
 
 Statuses:
 
@@ -273,7 +277,10 @@ the source and version installed.
 To list external evidence, set `review-commits` to a range such as
 `origin/${{ github.base_ref }}..HEAD`, with `fetch-depth: 0` on the checkout,
 and `review-otel-logs` to a Claude Code OpenTelemetry export in the workspace.
-They pass `--commits` and `--otel-logs` to the check.
+They pass `--commits` and `--otel-logs` to the check. `actions/checkout` does
+not fetch git notes, so to read [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes)
+run `git fetch origin 'refs/notes/ai:refs/notes/ai' || true` after the
+checkout.
 
 ### Artifacts
 

@@ -60,6 +60,8 @@ The text report prints `relative_path` when it is set and `path` otherwise, so a
 
 [Agent-written lines](cognitive-debt-review-coverage.md#agent-written-lines) lists the write tools and argument shapes counted for each agent. [Review evidence](cognitive-debt-review-coverage.md#review-evidence) lists every review signal and its weight. Commits, merged pull requests, co-author trailers and words in commit messages are not review evidence.
 
+`--commits RANGE` and `--agent-trace-records FILE` also count agent lines from [git-ai notes and Agent Trace records](git-ai-and-agent-trace.md#cognitive-debt). The JSON report then has a top-level `external_attribution` list, and each workflow and session has a `source`.
+
 Malformed trace data, malformed write-tool arguments, malformed local review records, and malformed GitHub review responses fail closed. The command writes no report or badge when input validation fails.
 
 ## Shields badge

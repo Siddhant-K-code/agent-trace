@@ -290,8 +290,19 @@ _TOOLS: list[dict] = [
                     "description": (
                         "Git revision range to read Entire-Checkpoint, Agent-Logs-Url, "
                         "Claude-Session, Assisted-by and Generated-by trailers, agent "
-                        "co-authors, and Copilot cloud agent authors from, such as "
-                        "origin/main..HEAD. Reported, not graded."
+                        "co-authors, Copilot cloud agent authors, and git-ai notes "
+                        "(refs/notes/ai) from, such as origin/main..HEAD. Reported, "
+                        "not graded."
+                    ),
+                    "default": "",
+                },
+                "agent_trace_records": {
+                    "type": "string",
+                    "description": (
+                        "Path to Agent Trace (agent-trace.dev) records to read line "
+                        "attribution from: one JSON record, a JSON array, or JSON Lines. "
+                        "Relative paths resolve against the server's working directory. "
+                        "Reported, not graded."
                     ),
                     "default": "",
                 },
@@ -672,6 +683,7 @@ def _tool_review(store: TraceStore, args: dict) -> str:
         )
         external = collect_external_evidence(
             _text_arg(args, "commits"), _text_arg(args, "otel_logs"),
+            agent_trace_records=_text_arg(args, "agent_trace_records"),
         )
         branch = _text_arg(args, "branch") or current_branch()
         linked = link_sessions(store, [v.strip() for v in raw_ids], branch=branch)

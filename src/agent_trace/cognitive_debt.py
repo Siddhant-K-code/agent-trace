@@ -110,6 +110,9 @@ class SessionDebt:
     git_available: bool = True
     repository: str = "(unknown)"
     unknown_authorship_lines: int = 0
+    # "" for a captured session. For lines another tool attributed, the
+    # line_attribution source: git_ai_notes or agent_trace_records.
+    source: str = ""
 
     @property
     def unreviewed_lines(self) -> int:
@@ -174,6 +177,8 @@ class CognitiveDebtReport:
     sessions: list[SessionDebt]
     rows: dict[str, dict]
     git_available: bool
+    # One entry per --commits or --agent-trace-records source.
+    external_attribution: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def total_agent_written_lines(self) -> int:
@@ -530,6 +535,10 @@ def _recorded_relative_path(path: str, root: str) -> str | None:
 def _repository(meta: SessionMeta, cwd: str) -> str:
     attr = _meta_attr(meta)
     remote = str(attr.get("git_repo") or "") or _git(cwd, "remote", "get-url", "origin")
+    return _repository_name(remote, cwd)
+
+
+def _repository_name(remote: str, cwd: str) -> str:
     match = re.search(r"(?:^|[:/])([^/:]+)/([^/]+?)(?:\.git)?$", remote)
     if match:
         return f"{match.group(1)}/{match.group(2)}"
@@ -1297,6 +1306,133 @@ def analyze_session_debt(
     )
 
 
+EXTERNAL_WORKFLOW_LABELS = {
+    "git_ai_notes": "git-ai notes",
+    "agent_trace_records": "Agent Trace",
+}
+
+
+def _external_inputs(commits: str, records: str) -> list[tuple[Any, bool]]:
+    """Read --commits and --agent-trace-records as ``(AttributionSet, read)``.
+
+    A clone without refs/notes/ai gives an empty git-ai set with ``read``
+    False, not an error. A source that cannot be read, or whose every note or
+    record is malformed, raises CognitiveDebtInputError.
+    """
+    from .external_evidence import ExternalEvidenceError, validate_range
+    from .line_attribution import (
+        AttributionSet,
+        read_agent_trace_records,
+        read_git_ai_notes,
+    )
+
+    sets: list[tuple[Any, bool]] = []
+    if commits:
+        try:
+            rev_range = validate_range(commits)
+        except ExternalEvidenceError as exc:
+            raise CognitiveDebtInputError(str(exc)) from exc
+        notes = read_git_ai_notes(rev_range, os.getcwd())
+        sets.append(
+            (notes, True) if notes is not None
+            else (AttributionSet("git_ai_notes", rev_range), False)
+        )
+    if records:
+        sets.append((read_agent_trace_records(records), True))
+    for attr, _read in sets:
+        what = "git-ai notes" if attr.source == "git_ai_notes" else "Agent Trace records"
+        if attr.read_error:
+            raise CognitiveDebtInputError(f"{what} {attr.subject}: {attr.read_error}")
+        if attr.all_malformed:
+            raise CognitiveDebtInputError(
+                f"{what} {attr.subject}: every one was malformed, so none was used"
+            )
+    return sets
+
+
+def analyze_external_debt(
+    attr: Any,
+    captured: list[str],
+    cwd: str,
+    github_token: str = "",
+    *,
+    notes_ref: bool = True,
+) -> tuple[SessionDebt | None, dict[str, Any]]:
+    """Measure review coverage of the agent lines one attribution source names.
+
+    Lines from a conversation a reported session captured are left to that
+    session. Return the workflow, or None when the source names no agent
+    lines, and the entry for ``external_attribution``.
+    """
+    from .line_attribution import NOTES_FETCH, attribution_facts
+
+    git_ai = attr.source == "git_ai_notes"
+    entry: dict[str, Any] = {
+        "source": attr.source,
+        "label": "git-ai notes" if git_ai else "Agent Trace records",
+        "subject": attr.subject,
+    }
+    if git_ai:
+        entry["notes_ref"] = notes_ref
+        if not notes_ref:
+            entry["fetch"] = NOTES_FETCH
+    entry.update(attribution_facts(attr, captured))
+    files = [item for item in attr.files(captured) if item.agent_lines]
+    if not files:
+        return None, entry
+
+    git_ok = _git_available(cwd)
+    toplevel = _git(cwd, "rev-parse", "--show-toplevel") if git_ok else ""
+    branch = (_git(cwd, "branch", "--show-current") if git_ok else "") or "(unknown)"
+    repository = _repository_name(_git(cwd, "remote", "get-url", "origin"), cwd)
+    rev = _review_rev(toplevel, branch) if toplevel else None
+    debts: list[FileDebt] = []
+    total_reviewed = 0
+    for item in files:
+        lines = item.agent_lines
+        if not toplevel:
+            reviewed, signals, known = 0, ["git_unavailable"], False
+        elif item.written_at is None:
+            reviewed, signals, known = 0, ["write_time_unknown"], False
+        else:
+            # A git-ai note sits on the commit that holds the lines, so that
+            # commit counts: look from one second before it.
+            reviewed, signals, known = _review_for_file(
+                toplevel, item.path, item.written_at - 1, lines, rev=rev
+            )
+            gh_reviewed, gh_signals = _github_review_for_file(
+                toplevel, branch, item.path, github_token, lines, item.written_at
+            )
+            reviewed = max(reviewed, gh_reviewed)
+            known = known or bool(gh_reviewed or gh_signals)
+            signals = sorted(set(signals) | set(gh_signals))
+        debts.append(FileDebt(
+            path=item.path,
+            agent_written_lines=lines,
+            human_reviewed_lines=reviewed,
+            review_signals=signals,
+            review_state="known" if known else "unknown",
+            relative_path=item.path,
+        ))
+        total_reviewed += reviewed
+    times = [item.written_at for item in files if item.written_at is not None]
+    prefix = "git-ai" if git_ai else "agent-trace"
+    workflow = SessionDebt(
+        session_id=f"{prefix}:{attr.subject}",
+        started_at=min(times) if times else 0.0,
+        branch=branch,
+        author="(unknown)",
+        agent_written_lines=sum(item.agent_lines for item in files),
+        human_reviewed_lines=total_reviewed,
+        files=debts,
+        git_available=bool(toplevel),
+        repository=repository,
+        source=attr.source,
+    )
+    entry["workflow_id"] = workflow.session_id
+    return workflow, entry
+
+
 def _row_key(group_by: str, session: SessionDebt) -> str:
     if group_by == "branch":
         return session.branch
@@ -1311,7 +1447,13 @@ def build_cognitive_debt_report(
     group_by: str = "repository",
     threshold: float = 0.7,
     github_token: str = "",
+    *,
+    commits: str = "",
+    agent_trace_records: str = "",
 ) -> CognitiveDebtReport:
+    """Build the report. ``commits`` and ``agent_trace_records`` add the agent
+    lines git-ai notes and Agent Trace records name, one workflow per source,
+    whatever the reporting window."""
     if not 0.0 <= threshold <= 1.0:
         raise CognitiveDebtInputError("threshold must be between 0 and 1")
     if window_start >= window_end:
@@ -1349,12 +1491,27 @@ def build_cognitive_debt_report(
         # store refuses to read.
         raise CognitiveDebtSessionNotFoundError(session_id)
 
+    external_sets = _external_inputs(commits, agent_trace_records)
     sessions = [
         analyze_session_debt(
             store, meta, github_token=github_token, name_session=not session_id
         )
         for meta in metas
     ]
+    captured = [
+        value
+        for meta in metas
+        for value in (meta.session_id, usable_text(getattr(meta, "conversation_id", "")))
+        if value
+    ]
+    external_attribution: list[dict[str, Any]] = []
+    for attr, read in external_sets:
+        workflow, entry = analyze_external_debt(
+            attr, captured, os.getcwd(), github_token, notes_ref=read
+        )
+        external_attribution.append(entry)
+        if workflow is not None:
+            sessions.append(workflow)
     rows: dict[str, dict] = {}
     for session in sessions:
         key = _row_key(group_by, session)
@@ -1407,6 +1564,7 @@ def build_cognitive_debt_report(
         sessions=sessions,
         rows=rows,
         git_available=all(s.git_available for s in sessions) if sessions else _git_available(os.getcwd()),
+        external_attribution=external_attribution,
     )
 
 
@@ -1417,6 +1575,44 @@ def _fmt_date(ts: float) -> str:
 
 def _fmt_score(score: float | None) -> str:
     return "unknown" if score is None else f"{score:.2f}"
+
+
+def _workflow_label(session: SessionDebt) -> str:
+    return EXTERNAL_WORKFLOW_LABELS.get(session.source) or session.session_id[:12]
+
+
+def _format_external_attribution(entries: list[dict[str, Any]], w: Any) -> None:
+    w("External attribution (self-reported by the tool that wrote the lines):\n")
+    for entry in entries:
+        subject = inert(str(entry["subject"]))
+        if entry.get("notes_ref") is False:
+            w(
+                f"  {entry['label']} ({subject}): no refs/notes/ai in this clone; "
+                f"fetch it with {entry['fetch']}\n"
+            )
+            continue
+        if "commits_read" in entry:
+            noted, total = entry["commits_with_notes"], entry["commits_read"]
+            read = (
+                f"{noted} of {total} {'commit' if total == 1 else 'commits'} "
+                f"{'has' if noted == 1 else 'have'} a note"
+            )
+        else:
+            total = entry["records_read"]
+            read = f"{total} {'record' if total == 1 else 'records'} read"
+        if entry.get("truncated"):
+            read += ", capped"
+        w(f"  {entry['label']} ({subject}), {read}:\n")
+        for label, key, note in (
+            ("AI lines", "ai_lines", "counted as agent-written"),
+            ("Mixed lines", "mixed_lines", "AI and human; counted as agent-written"),
+            ("Human lines", "human_lines", "not counted"),
+            ("Unknown lines", "unknown_lines", "not counted"),
+            ("Already captured", "already_captured_lines",
+             "counted once, under the session that captured them"),
+            ("Malformed", "malformed", "notes or records skipped"),
+        ):
+            w(f"    {label + ':':<18}{entry[key]:>8}  ({note})\n")
 
 
 def format_cognitive_debt_text(report: CognitiveDebtReport, out: TextIO = sys.stdout) -> None:
@@ -1434,6 +1630,9 @@ def format_cognitive_debt_text(report: CognitiveDebtReport, out: TextIO = sys.st
         f"of {report.total_agent_written_lines} agent-written lines\n"
     )
     w("\n")
+    if report.external_attribution:
+        _format_external_attribution(report.external_attribution, w)
+        w("\n")
     if not report.sessions:
         w("No workflow trace evidence was available for this period.\n")
         return
@@ -1447,7 +1646,7 @@ def format_cognitive_debt_text(report: CognitiveDebtReport, out: TextIO = sys.st
         if session.agent_written_lines <= 0:
             continue
         w(
-            f"{session.session_id[:12]:<14}  {inert(session.branch[:20]):<20}  "
+            f"{_workflow_label(session):<14}  {inert(session.branch[:20]):<20}  "
             f"{session.agent_written_lines:>7}  {session.human_reviewed_lines:>8}  "
             f"{session.unreviewed_lines:>10}  {session.unknown_review_lines:>7}  "
             f"{session.status(report.threshold):<15}\n"
@@ -1469,7 +1668,7 @@ def format_cognitive_debt_text(report: CognitiveDebtReport, out: TextIO = sys.st
         w(f"\nWorkflows above the unreviewed threshold ({report.threshold:g}):\n")
         for session in high[:5]:
             w(
-                f"  {session.session_id[:12]}: {session.agent_written_lines} agent-written lines, "
+                f"  {_workflow_label(session)}: {session.agent_written_lines} agent-written lines, "
                 f"{session.human_reviewed_lines} reviewed\n"
             )
 
@@ -1477,7 +1676,10 @@ def format_cognitive_debt_text(report: CognitiveDebtReport, out: TextIO = sys.st
     if zero_review:
         w("\nFiles with zero human review:\n")
         for session, file_debt in zero_review[:10]:
-            w(f"  {inert(file_debt.display_path)} ({file_debt.agent_written_lines} lines, session {session.session_id[:12]})\n")
+            w(
+                f"  {inert(file_debt.display_path)} ({file_debt.agent_written_lines} lines, "
+                f"session {_workflow_label(session)})\n"
+            )
 
     unknown_review = report.unknown_review_files
     if unknown_review:
@@ -1485,7 +1687,7 @@ def format_cognitive_debt_text(report: CognitiveDebtReport, out: TextIO = sys.st
         for session, file_debt in unknown_review[:10]:
             w(
                 f"  {inert(file_debt.display_path)} "
-                f"({file_debt.agent_written_lines} lines, workflow {session.session_id[:12]})\n"
+                f"({file_debt.agent_written_lines} lines, workflow {_workflow_label(session)})\n"
             )
 
 
@@ -1541,6 +1743,7 @@ def format_cognitive_debt_json(report: CognitiveDebtReport) -> str:
     workflows = [
         {
             "workflow_id": session.session_id,
+            "source": session.source or "captured_session",
             "started_at": session.started_at,
             "repository": session.repository,
             "branch": session.branch,
@@ -1596,6 +1799,7 @@ def format_cognitive_debt_json(report: CognitiveDebtReport) -> str:
         ),
         "groups": list(report.rows.values()),
         "workflows": workflows,
+        "external_attribution": report.external_attribution,
         "interpretation": {
             "measures_review_coverage": True,
             "measures_code_quality": False,
@@ -1612,6 +1816,7 @@ def format_cognitive_debt_json(report: CognitiveDebtReport) -> str:
         "sessions": [
             {
                 "session_id": session.session_id,
+                "source": session.source or "captured_session",
                 "started_at": session.started_at,
                 "branch": session.branch,
                 "agent_written_lines": session.agent_written_lines,
@@ -1700,6 +1905,8 @@ def cmd_cognitive_debt(args: argparse.Namespace) -> int:
             group_by=group_by,
             threshold=threshold,
             github_token=getattr(args, "github_token", "") or "",
+            commits=getattr(args, "commits", "") or "",
+            agent_trace_records=getattr(args, "agent_trace_records", "") or "",
         )
     except CognitiveDebtSessionNotFoundError as exc:
         sys.stderr.write(f"{exc}\n")

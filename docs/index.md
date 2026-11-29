@@ -50,6 +50,9 @@ A review can only use what the agent's session recorded.
   [external evidence](evidence-health.md#external-evidence) from Entire,
   Copilot cloud agent commits, Claude Code session links, `Assisted-by`,
   `Generated-by` and agent co-author trailers, and Claude Code OpenTelemetry.
+- [git-ai notes and Agent Trace records](git-ai-and-agent-trace.md): line
+  attribution other tools record, read by `review` and `cognitive-debt`.
+  This project is not the Agent Trace spec.
 - [Platform-team install](platform-install.md): machine-wide, metadata-only
   capture through Copilot CLI policy hooks and Claude Code managed settings.
 

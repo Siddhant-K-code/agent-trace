@@ -3015,6 +3015,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="atomically write output to a file")
     p_debt.add_argument("--github-token", default="",
                         help="GitHub token for optional PR review/comment enrichment")
+    p_debt.add_argument("--commits", default="", metavar="RANGE",
+                        help="also count the agent lines git-ai notes (refs/notes/ai) "
+                             "attribute in this revision range, such as origin/main..HEAD")
+    p_debt.add_argument("--agent-trace-records", dest="agent_trace_records", default="",
+                        metavar="FILE",
+                        help="also count the agent lines these Agent Trace (agent-trace.dev) "
+                             "records attribute: JSON, a JSON array, or JSON Lines")
 
     # context-score
     p_context_score = sub.add_parser(

@@ -20,6 +20,8 @@
 - [`share`](docs/commands.md#share) writes a privacy-minimized evidence packet for the reviewer.
 - [`cognitive-debt`](docs/cognitive-debt.md) shows how much agent-written code merged without review.
 
+`agent-strace` is not the [Agent Trace](https://agent-trace.dev/) spec from Cursor and Cognition, but `review` and `cognitive-debt` [read its records and git-ai notes](docs/git-ai-and-agent-trace.md).
+
 > [!WARNING]
 > Experimental. Do not treat it as a production security boundary without your own threat model, controls, and testing.
 

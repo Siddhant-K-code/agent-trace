@@ -85,6 +85,18 @@ to platform paths before these checks and before git runs. Other URI schemes,
 file URIs with a non-local host, query or fragment, and paths that cannot be
 converted are `not_in_checkout` and remain unknown.
 
+### Lines from git-ai notes and Agent Trace records
+
+`cognitive-debt --commits RANGE` also counts the `ai` and `mixed` lines in the
+[git-ai notes](git-ai-and-agent-trace.md) of those commits, and
+`--agent-trace-records FILE` counts them from Agent Trace records. Each source
+is one workflow. The text report shows AI and mixed lines on separate lines,
+so a failing `check` shows how much of its count is mixed. A line that a
+reported session already captured is counted once, under that session. These
+lines come from the tool that wrote them, not from a recorded write, and their
+line numbers are per commit or record. See
+[How lines are counted](git-ai-and-agent-trace.md#how-lines-are-counted).
+
 ## Review evidence
 
 Each file gets the weight of its strongest signal. Its reviewed lines are its
@@ -183,6 +195,9 @@ only an alias for repository grouping and never emits an individual ranking.
   patch attribution model. They are exact only when the payload holds the new
   text. Claude Code `replace_all` edits count once, a `NotebookEdit` replace
   counts the whole new cell, and lines that a later write removes still count.
+- Lines from git-ai notes and Agent Trace records are self-reported by the
+  tool that wrote them. agent-strace checks their shape, not their truth. A
+  line rewritten by a later commit in the range counts again.
 - A write the user denied still counts when the provider records no result for
   it.
 - From another checkout, a session that started in a subdirectory, or that
@@ -207,4 +222,5 @@ compliance result.
 - [Cognitive debt command](commands.md#cognitive-debt)
 - [Capture matrix](capture-matrix.md)
 - [Evidence health](evidence-health.md)
+- [git-ai notes and Agent Trace records](git-ai-and-agent-trace.md)
 - [AI agent pull request evidence](ai-agent-pr-evidence.md)
