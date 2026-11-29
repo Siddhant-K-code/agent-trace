@@ -416,6 +416,10 @@ class _Scrubber:
         key = self.text(key)
         return redact_value(key) if self.redact else key
 
+    def meta(self, value: str) -> str:
+        """Scrub a string that goes to meta.json, which event redaction does not cover."""
+        return self.key(value)
+
     def data(self, data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """Return scrubbed data and whether any redaction marker is in it."""
         scrubbed = self.value(data)
@@ -598,15 +602,18 @@ def build_session(
     session_id, conversation_id = session_id_for(
         entire_session_id, f"{checkpoint_ids[0]}-{sessions[0].index}",
     )
+    if scrub.meta(conversation_id) != conversation_id:
+        # The agent's own ID is kept as it is or not at all: it must hold no path or secret.
+        conversation_id = ""
     agent_id = next(
         (line["agent"] for line in lines if isinstance(line.get("agent"), str) and line["agent"]),
         "",
     )
     # Entire's display name, such as "Claude Code". The compact ID, such as
     # "claude-code", can equal an agent-trace hook name and is kept apart.
-    agent = _text(first_meta.get("agent")) or agent_id
-    model = _text(last_meta.get("model"))
-    branch = _text(last_meta.get("branch"))
+    agent = scrub.meta(_text(first_meta.get("agent")) or agent_id)
+    model = scrub.meta(_text(last_meta.get("model")))
+    branch = scrub.meta(_text(last_meta.get("branch")))
     created = _timestamp(first_meta.get("created_at"))
     stamps = [stamp for stamp in (_timestamp(line.get("ts")) for line in lines) if stamp]
     events: list[TraceEvent] = []
@@ -706,7 +713,7 @@ def build_session(
         total_tokens=tokens,
         total_duration_ms=max(0.0, (ended - started) * 1000),
         attribution={key: value for key, value in (
-            ("git_branch", branch), ("git_author", author),
+            ("git_branch", branch), ("git_author", scrub.meta(author)),
         ) if value},
         conversation_id=conversation_id,
     )

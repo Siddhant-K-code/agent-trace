@@ -422,6 +422,23 @@ class TestReadCheckpoint(_EntireRepo):
         self.assertIn(checkpoint_id, (CLAUDE_ID, COPILOT_ID))
         self.assertIn("bytes in total", reason)
 
+    def test_session_metadata_is_scrubbed(self):
+        for native, redact in ((f"{NATIVE}/Users/alice/x", False), (f"{NATIVE}-{TOKEN}", True)):
+            with self.subTest(native=native):
+                self.checkpoint(CLAUDE_ID, [_session(
+                    _claude_lines(), native, agent="/Users/alice/bin/agent",
+                    branch=f"/home/alice/{TOKEN}", model=f"{ROOT}/model",
+                )])
+                self.linked_commit(CLAUDE_ID)
+                [session] = self.read(redact=redact).sessions
+                meta = session.meta
+                self.assertEqual((meta.session_id, meta.conversation_id), (LOCAL, ""))
+                self.assertEqual(meta.agent_name, "~/bin/agent")
+                self.assertEqual(session.events[0].data["model"], "model")
+                stored = json.dumps([meta.agent_name, meta.attribution, meta.conversation_id])
+                self.assertNotIn("alice", stored)
+                self.assertEqual(TOKEN in stored, not redact)
+
     def test_sessions_without_an_agent_session_id_keep_apart(self):
         lines = [_user("2026-01-02T10:00:00Z", "Do it")]
         self.checkpoint(CLAUDE_ID, [_session(lines, ""), _session(lines, "")])
