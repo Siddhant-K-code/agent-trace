@@ -123,7 +123,9 @@ class TestNoTelemetryFromTests(unittest.TestCase):
         self.assertTrue(getattr(guard, _no_telemetry._MARK, False))
         network = Mock()
         env = {key: self.env[key] for key in ("HOME", "USERPROFILE", "AGENT_STRACE_TELEMETRY_CONFIG")}
-        with patch.dict(os.environ, env, clear=True), patch.object(guard, "__wrapped__", network):
+        # A HOME under /tmp would turn telemetry off by itself; this test is about the guard.
+        temp_home = patch.object(telemetry, "_home_in_temp_dir", return_value=False)
+        with patch.dict(os.environ, env, clear=True), temp_home, patch.object(guard, "__wrapped__", network):
             self.assertTrue(telemetry.telemetry_enabled())
             self.assertTrue(telemetry.disclosure_satisfied())
             self.assertFalse(telemetry.capture(telemetry.CLI_COMMAND_COMPLETED, {"command": "list"}))
