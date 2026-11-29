@@ -723,6 +723,24 @@ class TestReviewWithEntire(_EntireRepo):
         )
         self.assertFalse(Path(self.trace_dir).exists())
 
+    def test_markdown_lists_the_checkpoint_session_as_a_strong_link(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        code, out, err = self.run_cmd(cmd_review, "review", "--entire", "--format", "markdown",
+                                      "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Check: **pass**.", out)
+        sessions = out.split("**Linked sessions**\n\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(sessions, (
+            f"- `{LOCAL}` (Entire checkpoint), linked by `entire_checkpoint`: "
+            "Entire checkpoint named by an Entire-Checkpoint trailer in --commits"
+        ))
+        self.assertNotIn("Weak link", out)
+        self.assertNotIn("No session evidence", out)
+        [evidence] = [line for line in out.splitlines() if line.startswith("| Evidence ")]
+        self.assertIn("| partial | high |", evidence)
+        self.assertIn("Linked by: entire checkpoint.", evidence)
+
     def test_range_over_the_commit_cap_exits_2(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
         self.linked_commit(CLAUDE_ID)
