@@ -128,12 +128,14 @@ class TestConfig(unittest.TestCase):
             "  disclosure: report\n"
             "  disclosure_patterns:\n"
             "    - \"- [x] AI was used\"\n"
-            "    - Assisted-by:\n"
+            "    - Assisted-by:  # trailer\n"
+            "    - 'AI use: #ai-assisted'  # tag\n"
             "  disclosure_sources: pr_body\n"
         )
         config = load_disclosure()
         self.assertEqual(config.mode, "report")
-        self.assertEqual(config.patterns, ("- [x] AI was used", "Assisted-by:"))
+        self.assertEqual(config.patterns,
+                         ("- [x] AI was used", "Assisted-by:", "AI use: #ai-assisted"))
         self.assertEqual(config.sources, ("pr_body",))
         self.assertEqual(config.source, ".agent-strace.yaml")
         self.assertEqual(load_disclosure(mode="check").source, ".agent-strace.yaml + flags")
@@ -269,6 +271,20 @@ class TestStates(unittest.TestCase):
                                      [LinkedSession("s1", "branch")], None)
         self.assertEqual(declared.state, "consistent")
 
+    def test_truncated_description_without_a_match_is_not_compared(self):
+        session = [LinkedSession("s1", "branch")]
+        truncated = DisclosureConfig("check", DEFAULT_PATTERNS, ("pr_body",), "flags",
+                                     "no ai", "gitlab_ci", True)
+        result = assess_disclosure(truncated, session, None)
+        self.assertEqual((result.state, result.fails_check), ("not_compared", False))
+        self.assertIn("truncated before any pattern matched", result.detail)
+        self.assertIn("the full PR description (--pr-body FILE)", result.detail)
+        self.assertEqual(dict(result.lines())["Declared"],
+                         "PR description (truncated) matches no pattern")
+        matched = DisclosureConfig("check", DEFAULT_PATTERNS, ("pr_body",), "flags",
+                                   "Assisted-by: X", "gitlab_ci", True)
+        self.assertEqual(assess_disclosure(matched, session, None).state, "consistent")
+
     def test_json_never_holds_the_pr_body(self):
         body = "Secret plan zebra-quartz-77\nAssisted-by: Claude"
         result = assess_disclosure(_config(body=body), [], None)
@@ -361,6 +377,10 @@ class TestCommits(unittest.TestCase):
         self.assertIn("Copilot cloud agent) in 2 commits", result.detail)
         self.assertEqual(dict(result.lines())["Signed-off-by"], "Copilot cloud agent in 2 commits")
         self.assertFalse(self.assess("report").fails_check)
+        pr_only = self.assess(body="Assisted-by: Copilot", sources=("pr_body",))
+        self.assertEqual((pr_only.state, pr_only.comparison), ("agent_signoff", "declared_no_evidence"))
+        self.assertNotIn("commits", pr_only.to_dict()["declared"])
+        self.assertEqual(len(pr_only.to_dict()["agent_signoffs"]), 2)
 
     def test_signoff_outside_the_trailer_block_is_ignored(self):
         self.commit(f"fix: a\n\nSigned-off-by: Copilot <{AGENT_EMAIL}>\n\nMore text.\n")

@@ -251,7 +251,7 @@ agent-strace review --disclosure check  # in CI, the PR description comes from t
 | `declared_no_evidence` | declared, no evidence found | Declared, and no evidence in the sources read. Inconclusive: evidence can live elsewhere, such as a session that was not recorded. | no |
 | `evidence_not_declared` | evidence, not declared | Evidence was found, and no declaration matched the project's settings | yes |
 | `agent_signoff` | agent Signed-off-by present | A `Signed-off-by` trailer names an AI agent | yes |
-| `not_compared` | not compared | Nothing declares, and a configured source could not be read | no |
+| `not_compared` | not compared | Nothing declares, and a configured source could not be read, or the PR description was truncated before a pattern matched | no |
 
 `report` adds the result and never changes the exit code. `check` also fails
 on `evidence_not_declared` and `agent_signoff`. The wording says what was read
@@ -269,8 +269,10 @@ Two sources are read, set by `disclosure_sources`:
 
 The PR description comes from `--pr-body FILE`, then the GitHub
 `pull_request` event payload, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`
-(which GitLab truncates to 2,700 characters). At most 256 KiB are read. Its
-text is never printed: the output lists the patterns that matched.
+(which GitLab truncates to 2,700 characters). At most 256 KiB are read. A
+truncated description that matches no pattern gives `not_compared`, because the
+declaration may sit in the part that was cut. Its text is never printed: the
+output lists the patterns that matched.
 
 Patterns are matched as case-insensitive substrings, one line at a time, never
 as regular expressions. The default patterns are `Assisted-by:`,
@@ -302,10 +304,9 @@ declaration for that commit.
 
 `Signed-off-by` certifies the Developer Certificate of Origin, which only a
 person can do. The Linux kernel's rules say AI agents must not add it. When
-`--commits` is read,
-a `Signed-off-by` in a commit's final trailer block that names the Copilot
-cloud agent gives `agent_signoff`. `comparison` in JSON keeps the state the
-comparison gave.
+`--commits` is given, whatever `disclosure_sources` says, a `Signed-off-by` in
+a commit's final trailer block that names the Copilot cloud agent gives
+`agent_signoff`. `comparison` in JSON keeps the state the comparison gave.
 
 ### Configure
 

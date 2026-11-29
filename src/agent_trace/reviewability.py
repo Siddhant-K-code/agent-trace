@@ -456,7 +456,6 @@ class ReviewReport:
 # ---------------------------------------------------------------------------
 
 _NULL_SCALARS = frozenset({"", "null", "~"})
-_YAML_COMMENT_RE = re.compile(r"(^|\s)#.*$")
 _YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$")
 
 
@@ -536,6 +535,27 @@ def _yaml_scalar(raw: str, where: str) -> Any:
     return text
 
 
+def _strip_yaml_comment(raw: str) -> str:
+    """Drop a ``#`` comment that starts the line or follows a space, outside quotes.
+
+    A quote opens a quoted scalar only where a value starts: at the start of
+    the line or after ``:``, ``-``, ``[`` or ``,``.
+    """
+    quote = ""
+    previous = ""
+    for index, char in enumerate(raw):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"" and previous in ("", ":", "-", "[", ","):
+            quote = char
+        elif char == "#" and (index == 0 or raw[index - 1].isspace()):
+            return raw[:index]
+        if not char.isspace():
+            previous = char
+    return raw
+
+
 def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
     """Parse the top-level ``review:`` block of a YAML file.
 
@@ -543,7 +563,7 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
     Anything else inside the block raises, so the check fails closed.
     """
     lines = [
-        (number, _YAML_COMMENT_RE.sub("", raw).rstrip())
+        (number, _strip_yaml_comment(raw).rstrip())
         for number, raw in enumerate(text.splitlines(), start=1)
     ]
     block: list[tuple[int, str]] = []

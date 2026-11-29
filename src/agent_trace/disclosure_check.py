@@ -479,7 +479,8 @@ class DisclosureResult:
 
     @property
     def declared(self) -> bool:
-        return bool(self.matched) or bool(self.commits and self.commits.declaring)
+        commit_declared = "commits" in self.sources and bool(self.commits and self.commits.declaring)
+        return bool(self.matched) or commit_declared
 
     @property
     def shows_agent(self) -> bool:
@@ -501,12 +502,19 @@ class DisclosureResult:
                 "Certificate of Origin."
             )
         if self.state == "not_compared":
-            unread = _join([SOURCE_NAMES[name] for name in self.unread])
+            parts: list[str] = []
+            missing: list[str] = []
             read = [SOURCE_NAMES[name] for name in self.sources if name not in self.unread]
             hints = []
             if "pr_body" in self.unread:
-                hints.append("the PR description (--pr-body FILE, or a pull_request event)")
+                if self.pr_body_read:
+                    parts.append("the PR description was truncated before any pattern matched")
+                    hints.append("the full PR description (--pr-body FILE)")
+                else:
+                    missing.append(SOURCE_NAMES["pr_body"])
+                    hints.append("the PR description (--pr-body FILE, or a pull_request event)")
             if "commits" in self.unread:
+                missing.append(SOURCE_NAMES["commits"])
                 if self.commits is not None and self.commits.read_error:
                     hints.append("the history the commit range needs (fetch-depth: 0)")
                 else:
@@ -515,7 +523,9 @@ class DisclosureResult:
                 f", and the {_join(read)} declare{'s' if len(read) == 1 else ''} no AI assistance"
                 if read else ""
             )
-            return f"Not compared: the {unread} could not be read{declared}. To compare, give {_join(hints)}."
+            if missing:
+                parts.append(f"the {_join(missing)} could not be read")
+            return f"Not compared: {_join(parts)}{declared}. To compare, give {_join(hints)}."
         if self.state == "declared_no_evidence":
             return (
                 "AI assistance is declared, and no agent evidence was found in the sources "
@@ -537,14 +547,13 @@ class DisclosureResult:
         wrap = code or (lambda text: text)
         declared: list[str] = []
         if "pr_body" in self.sources:
+            name = "PR description (truncated)" if self.pr_body_truncated else "PR description"
             if not self.pr_body_read:
                 declared.append("PR description not read")
             elif self.matched:
-                declared.append(
-                    "PR description matches " + ", ".join(wrap(item) for item in self.matched)
-                )
+                declared.append(f"{name} matches " + ", ".join(wrap(item) for item in self.matched))
             else:
-                declared.append("PR description matches no pattern")
+                declared.append(f"{name} matches no pattern")
         if "commits" in self.sources:
             side = self.commits
             if side is None or not side.read:
@@ -626,7 +635,8 @@ def assess_disclosure(
     """
     pr_read = "pr_body" in config.sources and config.pr_body is not None
     matched = tuple(match_patterns(config.pr_body, config.patterns)) if pr_read else ()
-    commits = read_commit_side(external, cwd) if "commits" in config.sources else None
+    # Sign-offs are read from any --commits range, whichever sources declare.
+    commits = read_commit_side(external, cwd)
     commit_source = "commits" in config.sources
 
     sessions = tuple(item.session_id for item in linked if item.link in _STRONG_LINKS)
@@ -639,12 +649,14 @@ def assess_disclosure(
             signals.append(signal.source)
 
     unread = []
-    if "pr_body" in config.sources and not pr_read:
+    if "pr_body" in config.sources and (
+        not pr_read or (config.pr_body_truncated and not matched)
+    ):
         unread.append("pr_body")
-    if commit_source and not (commits and commits.read):
+    if commit_source and not commits.read:
         unread.append("commits")
 
-    declared = bool(matched) or bool(commits and commits.declaring)
+    declared = bool(matched) or (commit_source and bool(commits.declaring))
     observed = bool(sessions or signals)
     if declared:
         comparison = "consistent" if observed else "declared_no_evidence"
@@ -652,7 +664,7 @@ def assess_disclosure(
         comparison = "not_compared"
     else:
         comparison = "evidence_not_declared" if observed else "consistent"
-    state = "agent_signoff" if commits is not None and commits.signoffs else comparison
+    state = "agent_signoff" if commits.signoffs else comparison
     return DisclosureResult(
         config.mode, state, comparison, config.sources, config.patterns,
         pr_read, config.pr_body_from if pr_read else "", config.pr_body_truncated and pr_read,
