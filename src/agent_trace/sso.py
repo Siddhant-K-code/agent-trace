@@ -29,18 +29,15 @@ CLI token storage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 import secrets
 import sys
 import time
 import urllib.parse
 import urllib.request
 import urllib.error
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from .fileutil import file_lock, write_atomic
 

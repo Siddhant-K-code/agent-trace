@@ -10,7 +10,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, TextIO
 
 from ..event_data import UnusableTimestampError, require_usable_timestamps
@@ -89,9 +89,6 @@ def run_eval(
             session_id=session_id,
         )
         results.append(result)
-
-    passed = sum(1 for r in results if r.passed)
-    failed = len(results) - passed
 
     return EvalReport(
         session_id=session_id,

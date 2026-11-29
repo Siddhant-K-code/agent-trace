@@ -302,6 +302,22 @@ class TestReleaseWorkflows(unittest.TestCase):
             (WORKFLOWS / "test.yml").read_text(),
         )
 
+    def test_lint_job_runs_hash_pinned_ruff(self):
+        requirements = ROOT / ".github" / "requirements"
+        pin = re.search(r"^ruff==(\S+)$", (requirements / "lint.in").read_text(), re.MULTILINE)
+        self.assertIsNotNone(pin)
+        self.assertRegex((requirements / "lint.txt").read_text(), rf"(?m)^ruff=={re.escape(pin.group(1))} \\$")
+
+        workflow = (WORKFLOWS / "test.yml").read_text()
+        lint_job = workflow.split("\n  lint:\n", 1)[1].split("\n  windows:\n", 1)[0]
+        self.assertIn("pip install --require-hashes -r .github/requirements/lint.txt", lint_job)
+        self.assertIn("run: ruff check", lint_job)
+
+        # CI and dev only (ADR-0003): no package metadata names ruff.
+        pyproject = (ROOT / "pyproject.toml").read_text()
+        self.assertNotIn("ruff", pyproject.partition("\n[tool.")[0])
+        self.assertIn('select = ["E4", "E7", "E9", "F"]', pyproject)
+
     def test_tests_run_on_windows_with_read_only_token(self):
         workflow = (WORKFLOWS / "test.yml").read_text()
 

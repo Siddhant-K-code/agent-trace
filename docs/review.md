@@ -235,8 +235,10 @@ check knows the files the PR changes, it reads them before it trusts a
 The newest 200 sessions in the trace directory are read. Paths each one
 wrote (edit tools, Codex `apply_patch` changes and shell redirection,
 relative to the session's working directory) are compared with the
-repository paths. An absolute path counts only when it is inside this
-checkout, so a file with the same name in another repository never matches.
+repository paths. `.` and `..` are resolved first, and a path that leaves
+the working directory, such as `../README.md`, is made absolute against it.
+An absolute path counts only when it is inside this checkout, so a file with
+the same name in another repository never matches.
 
 Whether a session belongs to this repository comes from its recorded
 `git_repo` remote and `working_dir`:
@@ -247,7 +249,8 @@ Whether a session belongs to this repository comes from its recorded
   branch equal to the PR branch.
 - A session recorded on another branch is `file_overlap_other_branch`.
 - A remote with a repository name that none of this checkout's remotes has
-  is another repository: the session is skipped.
+  is another repository, even when the working directory is inside this
+  checkout (a nested clone or a submodule): the session is skipped.
 - Anything else, such as no recorded remote or a fork with the same
   repository name, is `file_overlap_unverified`.
 
@@ -267,9 +270,10 @@ The Scope finding then lists the changed files no linked session wrote, in
 text and markdown as "Changed in the PR, not written by a linked session" (5
 paths, then a count) and in JSON as `facts.pr_files_not_written`, with
 `facts.pr_files` the number of changed files. JSON lists at most 50 paths;
-`facts.pr_files_not_written_count` is the full count. It does not change
-Scope's status. A PR that changes more than 10,000 files is treated as one
-whose files are unknown.
+`facts.pr_files_not_written_count` is the full count. With no linked
+session, every changed file is listed. It does not change Scope's status. A
+PR that changes more than 10,000 files is treated as one whose files are
+unknown.
 
 ### Evidence
 
@@ -378,10 +382,11 @@ line, and put template instructions in an HTML comment so they never match.
 
 ### Observed
 
-- A session linked `explicit` or `branch`, or read from an Entire checkpoint
-  with [`--entire`](commands.md#entire-checkpoints-in-review)
-  (`entire_checkpoint`). Sessions linked by `commit_time` or as the `latest`
-  are listed and not counted.
+- A session linked `explicit`, `branch` or `file_overlap`, or read from an
+  Entire checkpoint with [`--entire`](commands.md#entire-checkpoints-in-review)
+  (`entire_checkpoint`). Sessions found by a weak link (`commit_time`,
+  `latest`, `file_overlap_other_branch` or `file_overlap_unverified`) are
+  listed and not counted.
 - With `--from-note`, a session in the [review note](#review-notes) on the
   head commit. Sessions in a note found by a weak link are listed and not
   counted.
@@ -540,9 +545,10 @@ The `review-note` fetch of `refs/notes/agent-strace` is separate and
 unchanged.
 
 When at least one named checkpoint is in the clone, the check runs with
-`--entire`. With `review-note` on and no session in `trace-dir`, it also fetches the
-review note and passes `--from-note`: the note is read only when no checkpoint
-session is, for example when every checkpoint is skipped as unreadable.
+`--entire`. With `review-note` on and no session in `trace-dir` linked to the
+pull request, it also fetches the review note and passes `--from-note`: the
+note is read only when no checkpoint session is, for example when every
+checkpoint is skipped as unreadable.
 Checkpoint transcripts are read into a temporary store that is removed after
 the run, never into `trace-dir`, so `upload-traces` never
 uploads them. A checkpoint is reported by the author and unsigned. The PR
@@ -639,7 +645,8 @@ GitHub does not show them.
 
 In CI, `review --from-note` and `pr-comment --review --from-note` read the
 note when no session is linked. The Action does this by default. With
-`review: "true"` and no session in `trace-dir`, it:
+`review: "true"` and no session in `trace-dir` linked to the pull request,
+for example when no recorded session wrote one of its files, it:
 
 1. fetches `refs/notes/agent-strace` from the pull request's head repository,
    which is `origin` or the fork;

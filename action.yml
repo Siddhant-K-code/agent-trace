@@ -64,7 +64,7 @@ inputs:
     description: Path to an Agent Trace records file (one record, a JSON array, or JSON Lines) in the workspace. Reported, not graded; cognitive debt also counts the agent lines it names.
     default: ""
   review-note:
-    description: With review and no session in trace-dir, fetch refs/notes/agent-strace from the pull request head repository and read the review note the author published with review --publish-note. Its findings were reported by the author's machine and are unsigned. true or false.
+    description: With review and no session in trace-dir linked to the pull request, fetch refs/notes/agent-strace from the pull request head repository and read the review note the author published with review --publish-note. Its findings were reported by the author's machine and are unsigned. true or false.
     default: "true"
   review-disclosure:
     description: Compare the AI assistance the pull request declares (PR description patterns, commit messages from review-commits) with the agent evidence. off skips it, report adds it to the review, check also fails the check on evidence, not declared or an agent Signed-off-by. Empty uses the review block in .agent-strace.yaml, then off.

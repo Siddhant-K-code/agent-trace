@@ -49,7 +49,7 @@ from .event_data import (
 )
 # ERROR_TYPE_* and LLMFailure stay importable from here.
 from .failures import (
-    ERROR_TYPE_CANCELLED,
+    ERROR_TYPE_CANCELLED as ERROR_TYPE_CANCELLED,
     ERROR_TYPE_OTHER,
     LLMFailure,
     error_text as _error_text,

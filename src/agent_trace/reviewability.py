@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import sys
 from dataclasses import dataclass, field, replace
@@ -1595,7 +1596,7 @@ def _pr_files_written(
         by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
     found: set[str] = set()
     for path in written:
-        if path.startswith("/") or _WINDOWS_ABSOLUTE_RE.match(path):
+        if _is_absolute(path):
             relative = _repo_path(path, root)
             if relative in changed_set:
                 found.add(relative)
@@ -1606,12 +1607,40 @@ def _pr_files_written(
     return found
 
 
+def _is_absolute(path: str) -> bool:
+    return path.startswith("/") or bool(_WINDOWS_ABSOLUTE_RE.match(path))
+
+
+def _written_paths(events: list[TraceEvent]) -> list[str]:
+    """Return the paths a session wrote, with ``.`` and ``..`` resolved.
+
+    A relative path that leaves the session's working directory, such as
+    ``../README.md``, is made absolute against it, so it is matched only
+    inside this checkout. It is left out when the working directory is not
+    known.
+    """
+    cwd = _session_cwd(events)
+    found: list[str] = []
+    for path in session_file_activity(events).written:
+        if _is_absolute(path):
+            found.append(path)
+            continue
+        value = posixpath.normpath(path)
+        if value == ".." or value.startswith("../"):
+            if not _is_absolute(cwd):
+                continue
+            value = posixpath.normpath(f"{cwd.rstrip('/')}/{value}")
+        if value != ".":
+            found.append(value)
+    return list(dict.fromkeys(found))
+
+
 def _session_writes(store: TraceStore, session_id: str) -> list[str]:
     """Return the paths a session wrote, or [] when its events cannot be read."""
     try:
         events = store.load_events(session_id)
         require_object_event_data(events, session_id=session_id)
-        return session_file_activity(events).written
+        return _written_paths(events)
     except (OSError, ValueError, TypeError):
         return []
 
@@ -1620,9 +1649,11 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     """True when the session ran in this repository, False when it ran in another.
 
     The session's recorded ``git_repo`` remote or ``working_dir`` decides.
-    A remote that matches none of this checkout's remotes but has the same
-    repository name, such as a fork, is not known to be another repository.
-    None means unknown.
+    A remote with a repository name none of this checkout's remotes has is
+    another repository, even when the working directory is inside this
+    checkout, as in a nested clone or a submodule. A remote that matches
+    none of this checkout's remotes but has the same repository name, such
+    as a fork, is not known to be another repository. None means unknown.
     """
     attribution = usable_object(meta.attribution)
     remote = attribution.get("git_repo")
@@ -1630,13 +1661,13 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     working_dir = attribution.get("working_dir")
     if identity and identity in checkout.remotes:
         return True
+    names = {remote_name.rsplit("/", 1)[-1] for remote_name in checkout.remotes}
+    if identity and names and identity.rsplit("/", 1)[-1] not in names:
+        return False
     if isinstance(working_dir, str) and working_dir and checkout.root:
         real_dir, real_root = _real(working_dir), _real(checkout.root)
         if real_dir and real_root and _inside(real_dir, real_root):
             return True
-    names = {remote_name.rsplit("/", 1)[-1] for remote_name in checkout.remotes}
-    if identity and names and identity.rsplit("/", 1)[-1] not in names:
-        return False
     return None
 
 
@@ -1745,18 +1776,13 @@ def _with_pr_files(
     """List the PR's changed files that no linked session wrote, as facts.
 
     ``pr_files_not_written`` holds the first 50 paths and
-    ``pr_files_not_written_count`` the full count.
+    ``pr_files_not_written_count`` the full count. With no linked session,
+    every changed file is listed.
     """
-    if changed_files is None or not sessions:
+    if changed_files is None:
         return finding
-    written = [
-        path for session in sessions for path in session_file_activity(session.events).written
-    ]
-    root = (
-        _checkout(".").root
-        if any(path.startswith("/") or _WINDOWS_ABSOLUTE_RE.match(path) for path in written)
-        else ""
-    )
+    written = [path for session in sessions for path in _written_paths(session.events)]
+    root = _checkout(".").root if any(_is_absolute(path) for path in written) else ""
     covered = _pr_files_written(written, changed_files, root)
     missing = [path for path in changed_files if path not in covered]
     facts = dict(finding.facts)
@@ -1872,7 +1898,8 @@ def external_agents(external: ExternalEvidence | None) -> list[str]:
 _NO_SESSION_HEADLINE = "No session evidence"
 _NO_SESSION_TEXT = "No recorded agent session is linked to this change."
 _WEAK_TEXT = (
-    "Weak link: the session was linked by time or recorded on another branch. "
+    "Weak link: the session was linked by time, recorded on another branch, "
+    "or not known to be from this repository. "
     "Every finding's confidence is capped at low."
 )
 
@@ -1886,7 +1913,8 @@ def _headline(report: ReviewReport) -> tuple[str, str]:
             detail += " External evidence shows agent involvement (not graded): "
             detail += ", ".join(agents) + "."
         return _NO_SESSION_HEADLINE, detail
-    if report.evidence == "weak" and report.note is None:
+    # A review note that was used explains its own weak link.
+    if report.evidence == "weak" and getattr(report.note, "state", "") != "used":
         return "", _WEAK_TEXT
     return "", ""
 

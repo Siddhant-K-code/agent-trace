@@ -250,6 +250,9 @@ class TestStates(unittest.TestCase):
             ("no ai", [], "consistent", False),
             ("no ai", [LinkedSession("s1", "commit_time")], "consistent", False),
             ("no ai", [LinkedSession("s1", "latest")], "consistent", False),
+            ("no ai", [LinkedSession("s1", "file_overlap")], "evidence_not_declared", True),
+            ("no ai", [LinkedSession("s1", "file_overlap_unverified")], "consistent", False),
+            ("no ai", [LinkedSession("s1", "file_overlap_other_branch")], "consistent", False),
             (None, session, "not_compared", False),
         ]
         for body, linked, state, fails in cases:

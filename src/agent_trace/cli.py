@@ -111,7 +111,7 @@ from .assignment import cmd_score
 from .token_budget import cmd_token_budget
 from . import telemetry as _product_telemetry
 from .anonymize import cmd_anonymize_export
-from .integrations import detect_and_instrument, _INTEGRATIONS
+from .integrations import _INTEGRATIONS
 from .budget_report import cmd_budget_report
 from .team_report import cmd_team_report
 from .org_report import cmd_org_report
@@ -170,7 +170,6 @@ from .subagent import (
     in_session_subagents,
     short_agent_id,
 )
-from .why import cmd_why
 
 
 def _print_live_event(event: TraceEvent) -> None:
@@ -1133,7 +1132,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
     print()
 
     if tool_counts:
-        print(f"  Tool Call Frequency:")
+        print("  Tool Call Frequency:")
         for name, count in sorted(tool_counts.items(), key=lambda x: -x[1]):
             avg_ms = ""
             if name in tool_durations:
@@ -1148,7 +1147,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
     subagents = [sub for sub in in_session_subagents(events) if sub.tool_calls or sub.errors]
     if subagents:
-        print(f"\n  Subagent Tool Calls:")
+        print("\n  Subagent Tool Calls:")
         for sub in subagents:
             label = f"{inert(sub.agent_type)} {inert(short_agent_id(sub.agent_id))}".strip()
             errors_str = f"  {sub.errors} errors" if sub.errors else ""
