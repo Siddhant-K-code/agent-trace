@@ -189,6 +189,43 @@ The push policy in `.git/entire/checkpoint-push-policy` (`automatic`, the
 default, or `manual`) is named in the detail. A policy that cannot be read is
 named as `unreadable`, matching Entire, which then uploads nothing.
 
+#### Sessions read from a checkpoint
+
+The signal above says only whether a checkpoint exists. `review --entire`
+reads the checkpoints themselves as sessions when no agent-trace session is
+linked; see [`review`](commands.md#entire-checkpoints-in-review). It reads,
+with git, each checkpoint's `metadata.json` and, for each session in it, the
+session's `metadata.json`, its compact transcript `transcript.jsonl` and its
+`prompt.txt`. It never reads `full.jsonl`, the agent's native transcript.
+Sessions of other kinds, such as Entire's own review runs, are skipped. A
+session that spans several checkpoints is joined into one.
+
+Every string is scrubbed of the project root and home directories, and
+agent-strace's secret redaction runs before any text is cut, unless redaction
+is turned off. The `session_start` the reader writes records the mode
+`entire-checkpoint` and `redaction` as `on` or `off`. A session is named the
+way the agent's hooks name it, by the first 16 characters of the agent's own
+session ID, so a session captured by hooks and read from a checkpoint has one
+ID. A checkpoint session without that ID is named
+`entire-<checkpoint ID>-<index>`.
+
+Evidence health applies the `entire` entry of the
+[capture matrix](capture-matrix.md#entire-checkpoints), with the capture
+method `checkpoint_import`. Its known gaps make every such session `partial`
+with the reason `provider_blind_spot`, never `healthy`, even when its event
+stream is clean:
+
+- The checkpoint is read after the session, not captured by hooks while it
+  ran. It is the session author's own record and is unsigned.
+- The compact transcript leaves out reasoning, system prompts, approval
+  decisions and subagent transcripts, and long tool results keep only their
+  start and end.
+- The session start and end events are written by agent-strace; the
+  checkpoint records neither, and some turns carry no timestamp.
+
+In `review`, the Evidence health finding is then `partial` with high
+confidence, and its facts name the provider `entire` and the reason code.
+
 ### Copilot cloud agent
 
 GitHub's March 2026 changelog says Copilot cloud agent commits are authored by

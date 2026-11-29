@@ -751,10 +751,14 @@ Each reason has a `kind`:
 The provider comes only from hook-written evidence: the `session_start` and
 stop events the hooks record, or the metadata the hooks write when a session's
 first hook was not SessionStart. Names set with `record --name`, the SDK or an
-importer are not used. When no matrix entry applies, no provider limitations
-are assessed and a note says why. This covers sessions recorded by the MCP
-proxy, exec wrapper or SDK, imported sessions, providers without an entry
-(Gemini CLI, Cursor) and sessions whose events name more than one provider.
+importer are not used. A session read from an
+[Entire checkpoint](evidence-health.md#entire-checkpoints), whose
+`session_start` mode is `entire-checkpoint`, applies the `entire` entry when no
+hook evidence names a provider. When no matrix entry applies, no provider
+limitations are assessed and a note says why. This covers sessions recorded by
+the MCP proxy, exec wrapper or SDK, other imported sessions, providers without
+an entry (Gemini CLI, Cursor) and sessions whose events name more than one
+provider.
 
 Whether the session has finished:
 
@@ -777,9 +781,9 @@ the reasons or the exit code.
 
 - Event types are counted per type, in a fixed order. Only types present in
   the trace are listed.
-- The redaction mode comes from the `session_start` events that hooks and the
-  Copilot and Codex transcript imports write. Each
-  one records `redaction` as `on` or `off`, including resume and compact
+- The redaction mode comes from the `session_start` events that hooks, the
+  Copilot and Codex transcript imports and the Entire checkpoint reader write.
+  Each one records `redaction` as `on` or `off`, including resume and compact
   starts. The mode is `on` or `off` when every session start recorded the same
   value, `mixed` when they differ or only some recorded it, and `not_recorded`
   when none did. Sessions recorded before hooks wrote the field and sessions
@@ -801,7 +805,7 @@ the reasons or the exit code.
 | `status`, `reasons`, `provider`, `capture_method`, `capture_matrix_version`, `observed_start`, `observed_end`, `event_count`, `schema_version` | The evidence-health result. Each reason has `code`, `message`, `kind` and `event_id` |
 | `session_id` | The resolved session |
 | `session_finalized` | `true`, `false` (active) or `null` (not known) |
-| `provider_source` | `hook_events`, `hook_metadata` or `null` |
+| `provider_source` | `hook_events`, `hook_metadata`, `checkpoint_import` (an Entire checkpoint session) or `null` |
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
@@ -3305,7 +3309,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--artifact-url URL]
                     [--commits RANGE] [--otel-logs FILE]
                     [--agent-trace-records FILE]
-                    [--publish-note | --from-note]
+                    [--publish-note | --from-note | --entire]
                     [--disclosure off|report|check] [--pr-body FILE]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
@@ -3334,6 +3338,7 @@ never printed. See [review.md](review.md).
 | `--from-note` | When no session is linked, read the findings from the review note for the head commit |
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
+| `--entire` | When no session is linked by name or branch, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. Needs `--commits`; cannot be combined with `--publish-note` or `--from-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3364,6 +3369,26 @@ author's machine and are unsigned, and JSON adds a top-level `note`:
 | `covered_commits` | Only when used: commits checked that the note names |
 | `reported_by`, `signed` | Only when used: always `author` and `false` |
 | `published_at`, `tool`, `note_head`, `head_patch_id`, `branch`, `sessions` | Only when used: from the note |
+
+#### Entire checkpoints in review
+
+`--entire` reads each checkpoint that an `Entire-Checkpoint` trailer in the
+`--commits` range names, from refs under `refs/entire/checkpoints/` or the
+`entire/checkpoints/v1` branch, and reviews its sessions instead of the
+agent-trace sessions. Nothing is fetched, written to the repository or kept in
+the trace store: the sessions live in a temporary store for the run. Each
+session is linked as `entire_checkpoint`, a strong link. The Evidence health
+finding grades it `partial`, never `present`, with the reason
+`provider_blind_spot`: a checkpoint is the session author's own record, read
+after the session from Entire's compact transcript, and is unsigned. See
+[Entire checkpoints](evidence-health.md#entire-checkpoints) for what is read
+and how a session is graded.
+
+A session named on the command line or matched by branch takes precedence:
+the checkpoints are not read, and stderr says so. When no Entire session is
+read, stderr names any checkpoint not in the clone with the fetch command, and
+the review falls back to agent-trace sessions. A checkpoint that cannot be
+read exits `2`.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the

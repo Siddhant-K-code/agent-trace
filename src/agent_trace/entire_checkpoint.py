@@ -1,0 +1,777 @@
+"""Read Entire checkpoints as agent-trace sessions.
+
+Entire (entireio/cli) stores each checkpoint in git: a parentless commit
+under ``refs/entire/checkpoints/<shard>/<id>``, or a directory on the legacy
+``entire/checkpoints/v1`` branch. A commit links to it with an
+``Entire-Checkpoint: <id>`` trailer. This module reads the checkpoint's
+metadata, compact transcript (format v1) and prompts with git alone, and maps
+them to agent-trace events, so ``review``, ``share`` and ``cognitive-debt``
+can use them. It needs no Entire account, no network and no LLM.
+
+It never reads ``full.jsonl``, the agent's native transcript, which can hold
+the system prompt and account identifiers. Every string is scrubbed of the
+project root and home directories, and secret redaction runs before any text
+is trimmed.
+
+A session is named as agent-strace hooks and transcript imports name it: the
+first 16 characters of the agent's own session ID. ``health`` grades it with
+the ``entire`` capture-matrix entry, so its evidence is partial at best.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+import tempfile
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any, Iterator, Sequence
+
+from .agent_transcript_import import _conversation_id
+from .agent_transcript_import import _json_object as _json_line
+from .external_evidence import (
+    ENTIRE_FETCH_REFSPEC,
+    ENTIRE_V1_BRANCH,
+    _git,
+    entire_checkpoints,
+    entire_ref_spellings,
+    is_checkpoint_id,
+    read_commits,
+    validate_range,
+)
+from .failures import count_session_errors
+from .fileutil import split_lf_lines
+from .jsonl_import import _usable_session_id
+from .models import EventType, SessionMeta, TraceEvent
+from .pairing import link_response
+from .redact import redact_data_with_status, redaction_enabled
+from .store import TraceStore
+from .transcript_import import _timestamp
+
+COMPACT_VERSION = 1
+SESSION_PREFIX = "entire-"
+# The session_start mode the reader writes, and the capture-matrix entry that
+# health applies to a session that carries it.
+ENTIRE_MODE = "entire-checkpoint"
+ENTIRE_PROVIDER = "entire"
+PROMPT_SEPARATOR = "\n\n---\n\n"
+SHORT_SHA = 12
+
+MAX_BLOB_BYTES = 64 * 1024 * 1024
+MAX_SESSIONS_PER_CHECKPOINT = 64
+MAX_PROMPT_CHARS = 16_000
+MAX_TEXT_CHARS = 2_000
+RESULT_HEAD_CHARS = 2_000
+RESULT_TAIL_CHARS = 6_000
+
+_SESSION_ID_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+# Older Entire versions prefix the agent's session ID with the date.
+_DATED_SESSION_ID = re.compile(r"^\d{4}-\d{2}-\d{2}-(.+)$")
+# Wrappers Entire's compact converter strips from user text. Stripped again in
+# case a transcript was written by an older converter.
+_STRIPPED_TAGS = re.compile(
+    r"<(ide_[a-z_]+|system-reminder|command-name|command-message|command-args|"
+    r"local-command-stdout|local-command-caveat)\b[^>]*>.*?</\1>",
+    re.DOTALL,
+)
+_UNWRAPPED_TAGS = re.compile(r"</?user_query>")
+# Text an agent CLI injects as a user turn: environment, instructions, skills.
+_INJECTED_PREFIXES = (
+    "<environment_context>",
+    "<permissions",
+    "<collaboration_mode>",
+    "<skills_instructions>",
+    "<apps_instructions>",
+    "<plugins_instructions>",
+    "<recommended_plugins>",
+    "<user_action>",
+    "<subagent_notification>",
+    "<turn_aborted>",
+    "# AGENTS.md",
+)
+_HOME_PATTERNS = (
+    re.compile(r"/Users/[^/\s\"'`<>]+"),
+    re.compile(r"/home/[^/\s\"'`<>]+"),
+    re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"'`<>]+"),
+)
+_ENTIRE_MARKER = re.compile(r"\bREDACTED\b|\[REDACTED_[A-Z_]+\]")
+_PATH_INPUT_KEYS = ("file_path", "path", "filePath", "notebook_path")
+
+
+class EntireCheckpointError(ValueError):
+    """A checkpoint or range cannot be read."""
+
+
+# ---------------------------------------------------------------------------
+# Git reading
+# ---------------------------------------------------------------------------
+
+def _blob(rev: str, path: str, cwd: str | None) -> str | None:
+    """Return a blob's text, or None when it is missing or over the size cap."""
+    size = _git(["cat-file", "-s", f"{rev}:{path}"], cwd)
+    if size is None:
+        return None
+    try:
+        too_big = int(size.strip()) > MAX_BLOB_BYTES
+    except ValueError:
+        return None
+    if too_big:
+        raise EntireCheckpointError(f"{path} in checkpoint is over {MAX_BLOB_BYTES} bytes")
+    return _git(["cat-file", "blob", f"{rev}:{path}"], cwd)
+
+
+def _json_object(text: str | None) -> dict[str, Any] | None:
+    """Parse a JSON object, as transcript imports do: None when too deep."""
+    return None if text is None else _json_line(text)
+
+
+def _v1_heads(cwd: str | None) -> list[str]:
+    out = _git(["for-each-ref", "--format=%(refname)", "refs/heads/", "refs/remotes/"], cwd)
+    if out is None:
+        return []
+    suffix = "/" + ENTIRE_V1_BRANCH
+    local = f"refs/heads/{ENTIRE_V1_BRANCH}"
+    names = [line for line in out.split("\n") if line == local or (
+        line.startswith("refs/remotes/") and line.endswith(suffix)
+    )]
+    return sorted(names, key=lambda name: name != local)
+
+
+def locate_checkpoint(checkpoint_id: str, cwd: str | None = None) -> tuple[str, str, str] | None:
+    """Return ``(backend, commit, path prefix)`` for a checkpoint in this clone, or None.
+
+    The git-refs backend is tried first, with the shard in any case, then the
+    legacy v1 branch, local before remote-tracking.
+    """
+    if not is_checkpoint_id(checkpoint_id):
+        raise EntireCheckpointError(f"not an Entire checkpoint ID: {checkpoint_id!r}")
+    for ref in entire_ref_spellings(checkpoint_id):
+        sha = _git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd)
+        if sha and _git(["cat-file", "-e", f"{sha.strip()}:metadata.json"], cwd) is not None:
+            return "git-refs", sha.strip(), ""
+    prefix = f"{checkpoint_id[:2]}/{checkpoint_id[2:]}/"
+    for head in _v1_heads(cwd):
+        sha = _git(["rev-parse", "--verify", "--quiet", f"{head}^{{commit}}"], cwd)
+        if sha and _git(["cat-file", "-e", f"{sha.strip()}:{prefix}metadata.json"], cwd) is not None:
+            return "git-branch", sha.strip(), prefix
+    return None
+
+
+@dataclass
+class CheckpointSession:
+    """One agent session's part of one checkpoint."""
+
+    index: int
+    metadata: dict[str, Any]
+    lines: list[dict[str, Any] | None]
+    start: int | None
+    prompts: list[str]
+    unsupported_lines: int = 0
+
+    @property
+    def session_id(self) -> str:
+        value = self.metadata.get("session_id")
+        return value if isinstance(value, str) else ""
+
+    def own_lines(self) -> list[dict[str, Any] | None]:
+        return self.lines[self.start or 0:]
+
+
+@dataclass
+class Checkpoint:
+    checkpoint_id: str
+    backend: str
+    summary: dict[str, Any]
+    sessions: list[CheckpointSession]
+    skipped_sessions: int = 0
+
+
+def _session_dirs(rev: str, prefix: str, cwd: str | None) -> list[int]:
+    tree = f"{rev}:{prefix}" if prefix else f"{rev}:"
+    out = _git(["ls-tree", "--name-only", tree], cwd)
+    if out is None:
+        return []
+    indexes = sorted(int(name) for name in out.split("\n") if name.isdigit())
+    return indexes[:MAX_SESSIONS_PER_CHECKPOINT]
+
+
+def _compact_lines(text: str | None) -> tuple[list[dict[str, Any] | None], int]:
+    """Parse a compact transcript. Keep one slot per line so slice offsets hold."""
+    if text is None:
+        return [], 0
+    lines: list[dict[str, Any] | None] = []
+    unsupported = 0
+    raw = split_lf_lines(text)
+    if raw and raw[-1] == "":
+        raw.pop()
+    for line in raw:
+        value = _json_object(line) if line.strip() else None
+        if value is not None and value.get("v") != COMPACT_VERSION:
+            unsupported += 1
+            value = None
+        lines.append(value)
+    return lines, unsupported
+
+
+def read_checkpoint(checkpoint_id: str, cwd: str | None = None) -> Checkpoint | None:
+    """Read a checkpoint from this clone. Return None when it is not here."""
+    found = locate_checkpoint(checkpoint_id, cwd)
+    if found is None:
+        return None
+    backend, rev, prefix = found
+    summary = _json_object(_blob(rev, prefix + "metadata.json", cwd))
+    if summary is None:
+        raise EntireCheckpointError(f"checkpoint {checkpoint_id}: metadata.json is not a JSON object")
+    checkpoint = Checkpoint(checkpoint_id, backend, summary, [])
+    for index in _session_dirs(rev, prefix, cwd):
+        base = f"{prefix}{index}/"
+        metadata = _json_object(_blob(rev, base + "metadata.json", cwd))
+        if metadata is None:
+            continue
+        kind = metadata.get("kind")
+        if isinstance(kind, str) and kind:
+            checkpoint.skipped_sessions += 1
+            continue
+        lines, unsupported = _compact_lines(_blob(rev, base + "transcript.jsonl", cwd))
+        prompt_text = _blob(rev, base + "prompt.txt", cwd) or ""
+        prompts = [part for part in prompt_text.split(PROMPT_SEPARATOR) if part.strip()]
+        start = metadata.get("compact_transcript_start")
+        if not (isinstance(start, int) and not isinstance(start, bool) and start >= 0):
+            start = None
+        checkpoint.sessions.append(CheckpointSession(
+            index, metadata, lines, start, prompts, unsupported,
+        ))
+    return checkpoint
+
+
+# ---------------------------------------------------------------------------
+# Mapping to agent-trace events
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class LinkedCheckpoint:
+    """A checkpoint named by ``Entire-Checkpoint`` trailers in a commit range."""
+
+    checkpoint_id: str
+    commits: tuple[str, ...]
+    author_email: str
+
+
+@dataclass
+class ImportedSession:
+    meta: SessionMeta
+    events: list[TraceEvent]
+    checkpoint_ids: list[str]
+    entire_session_id: str
+
+
+@dataclass
+class EntireRead:
+    """What reading a range or a list of checkpoints produced."""
+
+    sessions: list[ImportedSession] = field(default_factory=list)
+    found: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    skipped_sessions: int = 0
+    unsupported_lines: int = 0
+
+    def notes(self) -> list[str]:
+        notes: list[str] = []
+        if self.missing:
+            notes.append(
+                f"{len(self.missing)} Entire checkpoint(s) not in this clone: "
+                f"{', '.join(self.missing)}. Fetch them with "
+                f"git fetch origin '{ENTIRE_FETCH_REFSPEC}'."
+            )
+        if self.skipped_sessions:
+            notes.append(
+                f"Skipped {self.skipped_sessions} Entire session(s) that are not agent "
+                "work sessions, such as entire review runs."
+            )
+        if self.unsupported_lines:
+            notes.append(
+                f"Skipped {self.unsupported_lines} transcript line(s) that are not "
+                f"compact transcript v{COMPACT_VERSION}."
+            )
+        return notes
+
+
+def clean_prompt(text: str) -> str:
+    """Return the user's own words, or "" for text an agent CLI injected."""
+    value = _UNWRAPPED_TAGS.sub("", _STRIPPED_TAGS.sub("", text)).strip()
+    if not value:
+        return ""
+    if value.startswith(_INJECTED_PREFIXES):
+        return ""
+    if "<INSTRUCTIONS>" in value and "AGENTS.md instructions" in value:
+        return ""
+    return value
+
+
+class _Scrubber:
+    """Rewrite local paths and redact secrets in event data."""
+
+    def __init__(self, root: str, redact: bool) -> None:
+        self.root = root.rstrip("/\\")
+        self.redact = redact
+
+    def text(self, value: str) -> str:
+        if self.root:
+            for root in dict.fromkeys((self.root, self.root.replace("/", "\\"))):
+                value = value.replace(root + "/", "").replace(root + "\\", "")
+                value = value.replace(root, ".")
+        for pattern in _HOME_PATTERNS:
+            value = pattern.sub("~", value)
+        return value
+
+    def value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, list):
+            return [self.value(item) for item in value]
+        if isinstance(value, dict):
+            return {key: self.value(item) for key, item in value.items()}
+        return value
+
+    def data(self, data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Return scrubbed data and whether any redaction marker is in it."""
+        scrubbed = self.value(data)
+        changed = False
+        if self.redact:
+            scrubbed, changed = redact_data_with_status(scrubbed)
+        marked = bool(_ENTIRE_MARKER.search(json.dumps(scrubbed, ensure_ascii=False)))
+        return scrubbed, changed or marked
+
+
+def _absolute_paths(lines: Sequence[dict[str, Any] | None]) -> list[str]:
+    paths: list[str] = []
+    for line in lines:
+        for block in _blocks(line):
+            if block.get("type") != "tool_use":
+                continue
+            inputs = block.get("input")
+            if isinstance(inputs, dict):
+                for key in _PATH_INPUT_KEYS:
+                    if isinstance(inputs.get(key), str):
+                        paths.append(inputs[key])
+                for change in inputs.get("changes") or []:
+                    if isinstance(change, dict) and isinstance(change.get("path"), str):
+                        paths.append(change["path"])
+            result = block.get("result")
+            if isinstance(result, dict):
+                info = result.get("file")
+                if isinstance(info, dict) and isinstance(info.get("filePath"), str):
+                    paths.append(info["filePath"])
+    return [path.replace("\\", "/") for path in paths if path.startswith("/") or re.match(
+        r"^[A-Za-z]:[\\/]", path,
+    )]
+
+
+def infer_root(lines: Sequence[dict[str, Any] | None], files_touched: Sequence[str]) -> str:
+    """Return the project root, from absolute tool paths that end in a touched file.
+
+    Codex results carry the command's working directory, used when no file
+    path matches.
+    """
+    votes: Counter[str] = Counter()
+    touched = [path.strip("/") for path in files_touched if isinstance(path, str) and path.strip("/")]
+    for path in _absolute_paths(lines):
+        for rel in touched:
+            if path.endswith("/" + rel):
+                votes[path[: -len(rel) - 1]] += 1
+    if votes:
+        return votes.most_common(1)[0][0]
+    for line in lines:
+        for block in _blocks(line):
+            result = block.get("result") if block.get("type") == "tool_use" else None
+            if isinstance(result, dict) and isinstance(result.get("cwd"), str):
+                cwd = result["cwd"].replace("\\", "/").rstrip("/")
+                if cwd.startswith("/") or re.match(r"^[A-Za-z]:/", cwd):
+                    return cwd
+    return ""
+
+
+def _blocks(line: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(line, dict):
+        return []
+    content = line.get("content")
+    if not isinstance(content, list):
+        return []
+    return [block for block in content if isinstance(block, dict)]
+
+
+def _trim(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return text[:limit] + f"\n[agent-strace: {len(text) - limit} characters omitted]", True
+
+
+def _trim_result(text: str) -> tuple[str, bool]:
+    """Keep the head and the tail, where exit codes and runner summaries are."""
+    limit = RESULT_HEAD_CHARS + RESULT_TAIL_CHARS
+    if len(text) <= limit:
+        return text, False
+    omitted = len(text) - limit
+    return (
+        text[:RESULT_HEAD_CHARS]
+        + f"\n[agent-strace: {omitted} characters omitted]\n"
+        + text[-RESULT_TAIL_CHARS:]
+    ), True
+
+
+def _merge_lines(parts: Sequence[CheckpointSession]) -> list[dict[str, Any]]:
+    """Return one session's transcript lines across its checkpoints, oldest first.
+
+    Each checkpoint's file holds the session so far, so when every part has an
+    offset the newest file is read from the earliest offset. Legacy files
+    without offsets are deltas and are joined; a head line that repeats the
+    previous tail line replaces it.
+    """
+    if not parts:
+        return []
+    if all(part.start is not None for part in parts):
+        start = min(part.start or 0 for part in parts)
+        return [line for line in parts[-1].lines[start:] if line is not None]
+    merged: list[dict[str, Any]] = []
+    for part in parts:
+        own = [line for line in part.own_lines() if line is not None]
+        if merged and own and _line_key(merged[-1]) == _line_key(own[0]):
+            merged[-1] = own.pop(0)
+        merged.extend(own)
+    return merged
+
+
+def _line_key(line: dict[str, Any]) -> tuple[Any, ...]:
+    return (line.get("type"), line.get("ts"), line.get("id"))
+
+
+def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
+    """Return ``(session_id, conversation_id)`` for an Entire session.
+
+    The session is named by the agent's own session ID, the rule of hooks and
+    transcript imports: its first 16 characters, so a session already in the
+    store under that name is the same session. Older Entire versions prefix
+    that ID with the date, which is dropped. When the checkpoint carries no
+    usable ID, the name is ``entire-`` and the ID, or ``fallback``, and the
+    conversation ID is empty.
+    """
+    native = entire_session_id
+    dated = _DATED_SESSION_ID.match(native)
+    if dated:
+        native = dated.group(1)
+    session_id = _usable_session_id(native[:16])
+    if session_id:
+        return session_id, _conversation_id(native, session_id)
+    safe = _SESSION_ID_UNSAFE.sub("-", entire_session_id).strip(".-")
+    safe = safe or _SESSION_ID_UNSAFE.sub("-", fallback).strip(".-")
+    return (SESSION_PREFIX + safe)[:128], ""
+
+
+def _tokens(line: dict[str, Any]) -> int:
+    total = 0
+    for key in ("input_tokens", "output_tokens"):
+        value = line.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            total += value
+    return total
+
+
+def build_session(
+    parts: Sequence[tuple[Checkpoint, CheckpointSession, LinkedCheckpoint | None]],
+    *,
+    redact: bool | None = None,
+) -> ImportedSession:
+    """Map one Entire session, across its checkpoints in the range, to a session."""
+    if not parts:
+        raise EntireCheckpointError("no checkpoint parts to import")
+    redact = redaction_enabled() if redact is None else redact
+    sessions = [part for _, part, _ in parts]
+    first_meta = sessions[0].metadata
+    last_meta = sessions[-1].metadata
+    checkpoint_ids = list(dict.fromkeys(checkpoint.checkpoint_id for checkpoint, _, _ in parts))
+    # Short SHAs: a full 40-character SHA reads as a hex token to secret redaction.
+    commits = list(dict.fromkeys(
+        sha[:SHORT_SHA] for _, _, link in parts if link is not None for sha in link.commits
+    ))
+    author = next((link.author_email for _, _, link in parts if link and link.author_email), "")
+    files_touched: list[str] = []
+    for part in sessions:
+        for path in part.metadata.get("files_touched") or []:
+            if isinstance(path, str) and path not in files_touched:
+                files_touched.append(path)
+    lines = _merge_lines(sessions)
+    scrub = _Scrubber(infer_root(lines, files_touched), redact)
+
+    entire_session_id = sessions[0].session_id
+    session_id, conversation_id = session_id_for(
+        entire_session_id, f"{checkpoint_ids[0]}-{sessions[0].index}",
+    )
+    agent_id = next(
+        (line["agent"] for line in lines if isinstance(line.get("agent"), str) and line["agent"]),
+        "",
+    )
+    # Entire's display name, such as "Claude Code". The compact ID, such as
+    # "claude-code", can equal an agent-trace hook name and is kept apart.
+    agent = str(first_meta.get("agent") or agent_id)
+    model = str(last_meta.get("model") or "")
+    branch = str(last_meta.get("branch") or "")
+    created = _timestamp(first_meta.get("created_at"))
+    stamps = [stamp for stamp in (_timestamp(line.get("ts")) for line in lines) if stamp]
+    events: list[TraceEvent] = []
+    clock = [stamps[0] if stamps else created or time.time()]
+
+    def emit(
+        event_type: EventType,
+        data: dict[str, Any],
+        stamp: float | None = None,
+        trims: dict[str, int] | None = None,
+    ) -> TraceEvent:
+        """Scrub and redact, then trim, so no secret is cut in half and kept."""
+        if stamp is not None:
+            clock[0] = max(clock[0], stamp)
+        scrubbed, redacted = scrub.data(data)
+        for key, limit in (trims or {}).items():
+            value = scrubbed.get(key)
+            if not isinstance(value, str):
+                continue
+            if limit:
+                scrubbed[key] = _trim(value, limit)[0]
+            else:
+                scrubbed[key], truncated = _trim_result(value)
+                if truncated:
+                    scrubbed["output_truncated"] = True
+        event = TraceEvent(
+            event_type, clock[0], session_id=session_id, data=scrubbed, redacted=redacted,
+        )
+        events.append(event)
+        return event
+
+    from .hooks import REDACTION_MODE_KEY, REDACTION_OFF, REDACTION_ON
+
+    start_data: dict[str, Any] = {
+        "mode": ENTIRE_MODE,
+        "source": "entire",
+        "entire_agent": agent_id or agent,
+        "entire_session_id": entire_session_id,
+        "checkpoint_ids": checkpoint_ids,
+        "commits": commits,
+        "branch": branch,
+        "files_touched": files_touched,
+        REDACTION_MODE_KEY: REDACTION_ON if redact else REDACTION_OFF,
+    }
+    if model:
+        start_data["model"] = model
+    cli_version = parts[-1][0].summary.get("cli_version")
+    if isinstance(cli_version, str) and cli_version:
+        start_data["entire_cli_version"] = cli_version
+    emit(EventType.SESSION_START, start_data)
+
+    tool_calls = tokens = 0
+    for line in lines:
+        stamp = _timestamp(line.get("ts"))
+        tokens += _tokens(line)
+        kind = line.get("type")
+        for block in _blocks(line):
+            block_type = block.get("type")
+            if kind == "user" and block_type in (None, "text"):
+                text = block.get("text")
+                prompt = clean_prompt(text) if isinstance(text, str) else ""
+                if prompt:
+                    emit(EventType.USER_PROMPT, {"prompt": prompt}, stamp, {"prompt": MAX_PROMPT_CHARS})
+            elif kind == "assistant" and block_type == "text":
+                text = block.get("text")
+                if isinstance(text, str) and text.strip():
+                    data = {"text": text}
+                    if isinstance(line.get("model"), str):
+                        data["model"] = line["model"]
+                    emit(EventType.ASSISTANT_RESPONSE, data, stamp, {"text": MAX_TEXT_CHARS})
+            elif block_type == "tool_use":
+                tool_calls += 1
+                _emit_tool(block, stamp, emit)
+
+    if not lines:
+        for part in sessions:
+            for prompt in part.prompts:
+                cleaned = clean_prompt(prompt)
+                if cleaned:
+                    emit(EventType.USER_PROMPT, {"prompt": cleaned}, None, {"prompt": MAX_PROMPT_CHARS})
+        for path in files_touched:
+            emit(EventType.FILE_WRITE, {"path": path, "source": "entire files_touched"})
+
+    emit(EventType.SESSION_END, {"mode": ENTIRE_MODE})
+    started = events[0].timestamp
+    ended = events[-1].timestamp
+    meta = SessionMeta(
+        session_id=session_id,
+        started_at=started,
+        ended_at=ended,
+        agent_name=agent,
+        command=f"imported from Entire checkpoint {', '.join(checkpoint_ids)}",
+        tool_calls=tool_calls,
+        # The count validate and health check: error events and failed model
+        # requests. A failed tool call is a tool result marked as an error.
+        errors=count_session_errors(events),
+        total_tokens=tokens,
+        total_duration_ms=max(0.0, (ended - started) * 1000),
+        attribution={key: value for key, value in (
+            ("git_branch", branch), ("git_author", author),
+        ) if value},
+        conversation_id=conversation_id,
+    )
+    return ImportedSession(meta, events, checkpoint_ids, entire_session_id)
+
+
+def _emit_tool(block: dict[str, Any], stamp: float | None, emit) -> None:
+    """Emit a tool call, its file writes and its result."""
+    name = block.get("name") if isinstance(block.get("name"), str) else "unknown"
+    inputs = block.get("input") if isinstance(block.get("input"), dict) else {}
+    tool_use_id = block.get("id") if isinstance(block.get("id"), str) else ""
+    call_data: dict[str, Any] = {"tool_name": name, "arguments": inputs}
+    if tool_use_id:
+        call_data["tool_use_id"] = tool_use_id
+    call = emit(EventType.TOOL_CALL, call_data, stamp)
+    result = block.get("result") if isinstance(block.get("result"), dict) else None
+    declined = bool(result and result.get("declined") is True)
+    if name == "FileChange" and not declined:
+        for change in inputs.get("changes") or []:
+            if not isinstance(change, dict):
+                continue
+            for key in ("path", "move_path"):
+                path = change.get(key)
+                if isinstance(path, str) and path:
+                    write: dict[str, Any] = {"path": path, "tool_use_id": tool_use_id}
+                    if isinstance(change.get("kind"), str):
+                        write["kind"] = change["kind"]
+                    if key == "path" and isinstance(change.get("diff"), str):
+                        write["diff"] = change["diff"]
+                    emit(EventType.FILE_WRITE, write)
+    if result is None:
+        return
+    output = result.get("output")
+    data: dict[str, Any] = {"tool_name": name, "result": output if isinstance(output, str) else ""}
+    if tool_use_id:
+        data["tool_use_id"] = tool_use_id
+    code = result.get("exitCode")
+    if isinstance(code, int) and not isinstance(code, bool):
+        data["exit_code"] = code
+    # A declined call never ran, so it is neither a pass nor a failure.
+    failed = result.get("status") == "error" and not declined
+    if failed:
+        data["is_error"] = True
+    if declined:
+        data["declined"] = True
+    response = emit(EventType.TOOL_RESULT, data, None, {"result": 0})
+    link_response(response, call.event_id, call.timestamp)
+
+
+# ---------------------------------------------------------------------------
+# Ranges and import
+# ---------------------------------------------------------------------------
+
+def checkpoints_in_range(rev_range: str, cwd: str | None = None) -> list[LinkedCheckpoint]:
+    """Return checkpoints the range's commits link to, oldest commit first."""
+    rev_range = validate_range(rev_range)
+    commits = read_commits(rev_range, cwd)
+    if commits is None:
+        raise EntireCheckpointError(f"cannot read commits in {rev_range}")
+    order: list[str] = []
+    linked: dict[str, tuple[list[str], str]] = {}
+    for sha, _name, email, message in reversed(commits):
+        ids, _unlinked = entire_checkpoints(message)
+        for checkpoint_id in ids:
+            if checkpoint_id not in linked:
+                order.append(checkpoint_id)
+                linked[checkpoint_id] = ([], email)
+            linked[checkpoint_id][0].append(sha)
+    return [
+        LinkedCheckpoint(checkpoint_id, tuple(linked[checkpoint_id][0]), linked[checkpoint_id][1])
+        for checkpoint_id in order
+    ]
+
+
+def read_entire_sessions(
+    rev_range: str | None = None,
+    checkpoint_ids: Sequence[str] = (),
+    cwd: str | None = None,
+    *,
+    redact: bool | None = None,
+) -> EntireRead:
+    """Read the checkpoints a range links to, plus any named ones, as sessions."""
+    links: list[LinkedCheckpoint] = checkpoints_in_range(rev_range, cwd) if rev_range else []
+    known = {link.checkpoint_id for link in links}
+    for checkpoint_id in checkpoint_ids:
+        if not is_checkpoint_id(checkpoint_id):
+            raise EntireCheckpointError(f"not an Entire checkpoint ID: {checkpoint_id!r}")
+        if checkpoint_id not in known:
+            links.append(LinkedCheckpoint(checkpoint_id, (), ""))
+            known.add(checkpoint_id)
+    read = EntireRead()
+    grouped: dict[str, list[tuple[Checkpoint, CheckpointSession, LinkedCheckpoint]]] = {}
+    for link in links:
+        checkpoint = read_checkpoint(link.checkpoint_id, cwd)
+        if checkpoint is None:
+            read.missing.append(link.checkpoint_id)
+            continue
+        read.found.append(link.checkpoint_id)
+        read.skipped_sessions += checkpoint.skipped_sessions
+        for part in checkpoint.sessions:
+            read.unsupported_lines += part.unsupported_lines
+            key = part.session_id or f"{checkpoint.checkpoint_id}/{part.index}"
+            grouped.setdefault(key, []).append((checkpoint, part, link))
+    for parts in grouped.values():
+        parts.sort(key=lambda item: _timestamp(item[1].metadata.get("created_at")) or 0.0)
+        read.sessions.append(build_session(parts, redact=redact))
+    read.sessions.sort(key=lambda item: item.meta.started_at)
+    return read
+
+
+def import_sessions(store: TraceStore, sessions: Sequence[ImportedSession]) -> list[tuple[str, bool]]:
+    """Write sessions to a store. An existing session is left as it is.
+
+    Return ``(session_id, created)`` for each.
+    """
+    written: list[tuple[str, bool]] = []
+    for session in sessions:
+        if store.create_session(session.meta, if_missing=True) is None:
+            written.append((session.meta.session_id, False))
+            continue
+        store.append_events(session.meta.session_id, session.events)
+        written.append((session.meta.session_id, True))
+    return written
+
+
+@contextlib.contextmanager
+def entire_store(rev_range: str, cwd: str | None = None) -> Iterator[tuple[TraceStore, EntireRead]]:
+    """Yield a temporary store holding the range's Entire sessions, and what was read."""
+    redact = redaction_enabled()
+    read = read_entire_sessions(rev_range, cwd=cwd, redact=redact)
+    with tempfile.TemporaryDirectory(
+        prefix="agent-strace-entire-", ignore_cleanup_errors=True,
+    ) as tmp:
+        store = TraceStore(tmp, redact=redact, use_workspace_env=False)
+        import_sessions(store, read.sessions)
+        yield store, read
+
+
+__all__ = [
+    "ENTIRE_MODE",
+    "ENTIRE_PROVIDER",
+    "Checkpoint",
+    "CheckpointSession",
+    "EntireCheckpointError",
+    "EntireRead",
+    "ImportedSession",
+    "LinkedCheckpoint",
+    "build_session",
+    "checkpoints_in_range",
+    "clean_prompt",
+    "entire_store",
+    "import_sessions",
+    "infer_root",
+    "locate_checkpoint",
+    "read_checkpoint",
+    "read_entire_sessions",
+    "session_id_for",
+]

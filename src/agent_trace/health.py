@@ -19,6 +19,7 @@ from typing import Any, Sequence, TextIO
 from .agent_transcript_import import TRANSCRIPT_START_MODES
 from .backfill import hook_agent_names
 from .disclosure import count_redacted_events
+from .entire_checkpoint import ENTIRE_MODE, ENTIRE_PROVIDER
 from .evidence_health import (
     EvidenceHealthReasonKind,
     EvidenceHealthResult,
@@ -54,6 +55,8 @@ CAPTURE_MATRIX_SCHEMA_VERSION = 1
 REDACTION_MIXED = "mixed"
 REDACTION_NOT_RECORDED = "not_recorded"
 _RECORDED_REDACTION_MODES = (REDACTION_ON, REDACTION_OFF)
+# Importer session_start modes that record the redaction mode they applied.
+_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE}
 _REDACTION_LABELS = {
     REDACTION_ON: "on (recorded at session start)",
     REDACTION_OFF: "off (recorded at session start)",
@@ -71,7 +74,11 @@ _ENTRY_FIELDS = (
     "last_verified",
     "coverage",
 )
-_SOURCE_LABELS = {"hook_events": "hook events", "hook_metadata": "hook metadata"}
+_SOURCE_LABELS = {
+    "hook_events": "hook events",
+    "hook_metadata": "hook metadata",
+    "checkpoint_import": "Entire checkpoint import",
+}
 _FINALIZED_LABELS = {
     True: "yes",
     False: "no (active-session marker present)",
@@ -189,6 +196,10 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
     Sessions whose first hook was not SessionStart fall back to the metadata
     the hooks write for them. A name chosen with ``record --name``, the SDK or
     an importer is never used, because it does not identify a hook surface.
+
+    A session with no hook provider whose ``session_start`` was written by the
+    Entire checkpoint reader gets the ``entire`` entry. Its known gaps make
+    the session ``partial`` at best, so the marker can only lower a status.
     """
     providers = sorted({_AGENT_PROVIDER[name] for name in hook_agent_names(list(events))})
     if len(providers) > 1:
@@ -197,7 +208,17 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
         return ProviderEvidence(providers[0], "hook_events")
     if _implicit_hook_session(meta):
         return ProviderEvidence(_AGENT_PROVIDER[meta.agent_name], "hook_metadata")
+    if any(_is_entire_start(event) for event in events):
+        return ProviderEvidence(ENTIRE_PROVIDER, "checkpoint_import")
     return ProviderEvidence()
+
+
+def _is_entire_start(event: TraceEvent) -> bool:
+    return (
+        event.event_type == EventType.SESSION_START
+        and isinstance(event.data, dict)
+        and event.data.get("mode") == ENTIRE_MODE
+    )
 
 
 @dataclass(frozen=True)
@@ -337,7 +358,7 @@ def _session_start_redaction(event: TraceEvent) -> str:
     data = event.data if isinstance(event.data, dict) else {}
     mode = data.get(REDACTION_MODE_KEY)
     if mode in _RECORDED_REDACTION_MODES and (
-        hook_agent_names([event]) or data.get("mode") in TRANSCRIPT_START_MODES
+        hook_agent_names([event]) or data.get("mode") in _RECORDING_IMPORT_MODES
     ):
         return mode
     return REDACTION_NOT_RECORDED
@@ -347,11 +368,11 @@ def redaction_state_for(meta: SessionMeta, events: Sequence[TraceEvent]) -> Reda
     """Report redaction from what the trace records, without guessing the mode.
 
     Hooks record the mode on each ``session_start`` they write, and so do
-    Copilot and Codex transcript imports and enrichment. Older traces and
-    other capture paths read as ``not_recorded``. When the first
-    hook was not SessionStart and resume or compact kept that metadata, the
-    implicit start counts as ``not_recorded``. Zero redacted events does not
-    prove that redaction was on.
+    Copilot and Codex transcript imports, enrichment and the Entire checkpoint
+    reader. Older traces and other capture paths read as ``not_recorded``.
+    When the first hook was not SessionStart and resume or compact kept that
+    metadata, the implicit start counts as ``not_recorded``. Zero redacted
+    events does not prove that redaction was on.
     """
     starts = tuple(
         _session_start_redaction(event)

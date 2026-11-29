@@ -30,6 +30,7 @@ from .disclosure_check import (
     parse_config as parse_disclosure_config,
     with_pr_body,
 )
+from .entire_checkpoint import entire_store
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
@@ -90,12 +91,13 @@ LINK_LABELS = {
     "note_rewritten": "review note copied to the head from another commit",
     "note_commit": "review note on an older commit of the branch",
     "note_patch_id": "review note on a commit with the same patch ID",
+    "entire_checkpoint": "Entire checkpoint named by an Entire-Checkpoint trailer in --commits",
     "none": "no session linked",
 }
 DEFAULT_CONFIG_PATHS = (".agent-strace.yaml", ".agent-strace.yml", ".agent-strace.json")
 DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/review.md"
 
-_STRONG_LINKS = frozenset({"explicit", "branch"})
+_STRONG_LINKS = frozenset({"explicit", "branch", "entire_checkpoint"})
 _EXIT_CODE_RE = re.compile(r"exit(?:ed with)?[ _]code['\"]?\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
 _SUBSTITUTION_RE = re.compile(r"\$\(|`|<\(|>\(")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -1750,6 +1752,31 @@ def threshold_from_args(args: argparse.Namespace) -> Threshold:
     )
 
 
+def _entire_report(
+    rev_range: str,
+    threshold: Threshold,
+    *,
+    branch: str,
+    artifacts: Artifacts | None,
+    external: ExternalEvidence | None,
+    disclosure: DisclosureConfig | None = None,
+) -> ReviewReport | None:
+    """Review the Entire checkpoints the range links to. None if none was read."""
+    with entire_store(rev_range) as (store, read):
+        for note in read.notes():
+            sys.stderr.write(f"review: {note}\n")
+        if not read.sessions:
+            sys.stderr.write("review: no Entire session was read; reviewing agent-trace sessions\n")
+            return None
+        linked = [
+            LinkedSession(session.meta.session_id, "entire_checkpoint") for session in read.sessions
+        ]
+        return build_report(
+            store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure,
+        )
+
+
 def cmd_review(args: argparse.Namespace) -> int:
     """CLI handler for ``agent-strace review``."""
     try:
@@ -1763,22 +1790,42 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     publish = bool(getattr(args, "publish_note", False))
     from_note = bool(getattr(args, "from_note", False))
+    use_entire = bool(getattr(args, "entire", False))
+    rev_range = getattr(args, "commits", "") or ""
     if publish and from_note:
         sys.stderr.write("review: --publish-note and --from-note cannot be combined\n")
+        return 2
+    if use_entire and (publish or from_note):
+        sys.stderr.write(
+            "review: --entire cannot be combined with --publish-note or --from-note\n"
+        )
+        return 2
+    if use_entire and not rev_range:
+        sys.stderr.write("review: --entire needs --commits RANGE\n")
         return 2
 
     store = TraceStore(args.trace_dir)
     branch = getattr(args, "branch", "") or current_branch()
     try:
         linked = link_sessions(store, getattr(args, "session_id", None) or (), branch=branch)
-        if from_note:
+        report = None
+        if use_entire and any(item.link in _STRONG_LINKS for item in linked):
+            sys.stderr.write(
+                "review: an agent-trace session is linked, so Entire checkpoints are not read\n"
+            )
+        elif use_entire:
+            report = _entire_report(
+                rev_range, threshold, branch=branch, artifacts=artifacts, external=external,
+                disclosure=disclosure,
+            )
+        if report is None and from_note:
             from .review_note import report_with_note
 
             report = report_with_note(
                 store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
                 disclosure=disclosure,
             )
-        else:
+        elif report is None:
             report = build_report(
                 store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
                 disclosure=disclosure,

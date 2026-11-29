@@ -162,6 +162,39 @@
         "File and command activity is visible only in tool arguments and results; no file_write events are recorded.",
         "Recorded sessions name the github-copilot agent, so health and evidence reports apply the GitHub Copilot CLI matrix entry rather than this one."
       ]
+    },
+    {
+      "id": "entire",
+      "name": "Entire checkpoints",
+      "capture_method": "checkpoint_import",
+      "setup_command": "agent-strace review --entire --commits RANGE",
+      "config_location": "refs/entire/checkpoints/ or the entire/checkpoints/v1 branch",
+      "rollback": "Nothing to roll back: agent-strace reads checkpoints with git and changes nothing in the repository, in Entire's settings or in any agent's hooks.",
+      "verification_status": "unverified",
+      "tested_version": null,
+      "last_verified": null,
+      "fixture_test_reference": null,
+      "coverage": {
+        "session_start": "provider_defined",
+        "session_end": "provider_defined",
+        "prompt": "captured",
+        "response": "captured",
+        "tool": "captured",
+        "file": "provider_defined",
+        "command": "provider_defined",
+        "error": "provider_defined",
+        "stop": "unavailable"
+      },
+      "privacy": "Entire redacts secrets before it writes a checkpoint. agent-strace reads only metadata.json, transcript.jsonl and prompt.txt, never full.jsonl, removes the project root and home directories from every string, and runs its own secret redaction before any text is cut.",
+      "known_gaps": [
+        "Read from a checkpoint after the session, not captured by agent-strace hooks while it ran. A checkpoint is the session author's own record and carries no signature.",
+        "Only the checkpoint metadata, the compact transcript (transcript.jsonl) and prompt.txt are read. full.jsonl, the agent's native transcript, is never read, so reasoning, system prompts and anything else the compact format leaves out are absent.",
+        "Long tool results keep only their start and end, and long prompts and assistant text only their start. Text is cut after secret redaction.",
+        "Approval decisions, permission modes and subagent transcripts are not read.",
+        "Turn timestamps can be missing or shared by several events; an event without one takes the time of the event before it.",
+        "Exit codes are recorded only when the agent's compact transcript carries them; failed tool calls are tool results marked as errors, not error events.",
+        "Session start and end events are written by agent-strace from the checkpoint; a checkpoint records neither."
+      ]
     }
   ]
 }
