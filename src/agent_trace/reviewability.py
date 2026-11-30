@@ -76,6 +76,7 @@ from .pr_comment import (
     _path_from_event,
     _safe_code_text,
     _table_text,
+    _unapplied_patches,
     current_branch,
     head_commit_timestamp,
     pull_request_head_sha,
@@ -1202,6 +1203,7 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
     for rank, session in enumerate(_ordered(sessions)):
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
+        unapplied = _unapplied_patches(session.events)
         for index, event in enumerate(session.events):
             # Order writes and runs by when each finished: the linked result,
             # else the event itself. Copilot CLI starts tool calls in parallel
@@ -1211,8 +1213,12 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
             if event.event_type == EventType.TOOL_CALL:
                 tool_calls += 1
             if _is_apply_patch(event):
-                # A hooked Codex patch keeps its text in ``command``; it is not a shell run.
-                writes.extend((key, _normalise_path(path, cwd)) for path in _patch_targets(event))
+                # A hooked Codex patch keeps its text in ``command``; it is not a
+                # shell run. A failed or declined patch changed nothing.
+                if index not in unapplied:
+                    writes.extend(
+                        (key, _normalise_path(path, cwd)) for path in _patch_targets(event)
+                    )
                 continue
             if _is_write(event):
                 writes.append((key, _normalise_path(_path_from_event(event), cwd)))
@@ -2330,13 +2336,15 @@ def _entire_report(
     external: ExternalEvidence | None,
     disclosure: DisclosureConfig | None = None,
     changed_files: Sequence[str] | None = None,
+    prog: str = "review",
+    fallback: str = "agent-trace sessions",
 ) -> ReviewReport | None:
     """Review the Entire checkpoints the range links to. None if none was read."""
     with entire_store(rev_range) as (store, read):
         for note in read.notes():
-            sys.stderr.write(f"review: {note}\n")
+            sys.stderr.write(f"{prog}: {note}\n")
         if not read.sessions:
-            sys.stderr.write("review: no Entire session was read; reviewing agent-trace sessions\n")
+            sys.stderr.write(f"{prog}: no Entire session was read; reviewing {fallback}\n")
             return None
         linked = [
             LinkedSession(session.meta.session_id, "entire_checkpoint") for session in read.sessions
@@ -2345,6 +2353,77 @@ def _entire_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, changed_files=changed_files,
         )
+
+
+def evidence_args_error(
+    *, use_entire: bool, rev_range: str, publish: bool = False, from_note: bool = False,
+) -> str | None:
+    """Return why the evidence flags of ``review`` or ``pr-comment --review`` conflict.
+
+    ``--entire`` and ``--from-note`` combine: the note is read only when no
+    Entire session is.
+    """
+    if publish and from_note:
+        return "--publish-note and --from-note cannot be combined"
+    if use_entire and publish:
+        return "--entire cannot be combined with --publish-note"
+    if use_entire and not rev_range:
+        return "--entire needs --commits RANGE"
+    return None
+
+
+def report_by_evidence_order(
+    store: TraceStore,
+    linked: Sequence[LinkedSession],
+    threshold: Threshold,
+    *,
+    branch: str,
+    artifacts: Artifacts | None,
+    external: ExternalEvidence | None,
+    disclosure: DisclosureConfig | None = None,
+    use_entire: bool = False,
+    from_note: bool = False,
+    rev_range: str = "",
+    prog: str = "review",
+    changed_files: Sequence[str] | None = None,
+) -> tuple[ReviewReport, str]:
+    """Build the report from the first evidence that can be read.
+
+    The order is: agent-trace sessions linked by name, branch or the pull
+    request's changed files, then, with
+    *use_entire*, the Entire checkpoints the range names, then, with
+    *from_note*, the review note, which is read when no Entire session was.
+    Returns the report and its source:
+    ``"entire"``, ``"note"`` or ``"sessions"``.
+    """
+    if use_entire and any(item.link in _STRONG_LINKS for item in linked):
+        # The range is still checked, so an unreadable one exits 2 either way.
+        checkpoints_in_range(rev_range)
+        sys.stderr.write(
+            f"{prog}: an agent-trace session is linked, so Entire checkpoints are not read\n"
+        )
+    elif use_entire:
+        report = _entire_report(
+            rev_range, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure, changed_files=changed_files, prog=prog,
+            # report_with_note reads linked sessions before the note.
+            fallback="the review note" if from_note and not linked else "agent-trace sessions",
+        )
+        if report is not None:
+            return report, "entire"
+    if from_note:
+        from .review_note import report_with_note
+
+        report = report_with_note(
+            store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure, changed_files=changed_files,
+        )
+        return report, "note"
+    report = build_report(
+        store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+        disclosure=disclosure, changed_files=changed_files,
+    )
+    return report, "sessions"
 
 
 def cmd_review(args: argparse.Namespace) -> int:
@@ -2362,16 +2441,11 @@ def cmd_review(args: argparse.Namespace) -> int:
     from_note = bool(getattr(args, "from_note", False))
     use_entire = bool(getattr(args, "entire", False))
     rev_range = getattr(args, "commits", "") or ""
-    if publish and from_note:
-        sys.stderr.write("review: --publish-note and --from-note cannot be combined\n")
-        return 2
-    if use_entire and (publish or from_note):
-        sys.stderr.write(
-            "review: --entire cannot be combined with --publish-note or --from-note\n"
-        )
-        return 2
-    if use_entire and not rev_range:
-        sys.stderr.write("review: --entire needs --commits RANGE\n")
+    error = evidence_args_error(
+        use_entire=use_entire, rev_range=rev_range, publish=publish, from_note=from_note,
+    )
+    if error:
+        sys.stderr.write(f"review: {error}\n")
         return 2
 
     # --entire reads the store only to find a linked session; it never writes it.
@@ -2382,32 +2456,11 @@ def cmd_review(args: argparse.Namespace) -> int:
         linked = link_sessions(
             store, getattr(args, "session_id", None) or (), branch=branch, changed_files=changed
         )
-        report = None
-        if use_entire and any(item.link in _STRONG_LINKS for item in linked):
-            # The range is still checked, so an unreadable one exits 2 either way.
-            checkpoints_in_range(rev_range)
-            sys.stderr.write(
-                "review: an agent-trace session is linked, so Entire checkpoints are not read\n"
-            )
-        elif use_entire:
-            report = _entire_report(
-                rev_range, threshold, branch=branch, artifacts=artifacts, external=external,
-                disclosure=disclosure, changed_files=changed,
-            )
-        if report is None and from_note:
-            from .review_note import report_with_note
-
-            report = report_with_note(
-                store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
-                disclosure=disclosure,
-                changed_files=changed,
-            )
-        elif report is None:
-            report = build_report(
-                store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
-                disclosure=disclosure,
-                changed_files=changed,
-            )
+        report, _ = report_by_evidence_order(
+            store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure, use_entire=use_entire, from_note=from_note,
+            rev_range=rev_range, changed_files=changed,
+        )
         if publish:
             from .review_note import PUSH_HINT, publish_note
 
@@ -2453,6 +2506,7 @@ __all__ = [
     "classify_validation",
     "cmd_review",
     "disclosure_from_args",
+    "evidence_args_error",
     "external_agents",
     "link_by_changed_files",
     "link_sessions",
@@ -2461,6 +2515,7 @@ __all__ = [
     "pr_changed_files",
     "read_cognitive_debt",
     "render_markdown",
+    "report_by_evidence_order",
     "runner_summaries",
     "threshold_from_args",
 ]
