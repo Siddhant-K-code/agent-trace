@@ -209,7 +209,8 @@ is turned off. The `session_start` the reader writes records the mode
 way the agent's hooks name it, by the first 16 characters of the agent's own
 session ID, so a session captured by hooks and read from a checkpoint has one
 ID. Older Entire versions put the date before that ID; the dated and undated
-forms are one session. A checkpoint session without that ID is named
+forms are one session. A checkpoint session without that ID, or whose ID would
+put part of a path or a secret in its name, is named
 `entire-<checkpoint ID>-<index>`. When two sessions in the range get the same
 name, the first is read and the other is skipped with a note on stderr.
 

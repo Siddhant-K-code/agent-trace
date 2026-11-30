@@ -411,6 +411,50 @@ class TestRenderCostCapture(unittest.TestCase):
         self.assertIn("| `two` | 2m 14s | $0.2000 | 142 |", body)
 
 
+class TestRenderReviewLayout(unittest.TestCase):
+    SECTION = "Check: **pass**. No finding fails the threshold.\n\n| Finding | Status |\n"
+
+    def test_review_leads_and_session_details_follow_the_findings(self):
+        body = render_comment([_summary()], share_url="https://x.test/{session_id}",
+                              review_section=self.SECTION)
+        self.assertTrue(body.startswith(
+            f"{COMMENT_MARKER}\n## agent-trace review\n\nCheck: **pass**."))
+        order = [body.index(text) for text in (
+            "| Finding |", "<details>\n<summary>Session details</summary>", "| **Session** |",
+            "### What the agent did", "### Flags", "agent-strace replay abc123",
+            "[view the HTML replay]", "</details>")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(body.count("<details>"), 1)
+        self.assertNotIn("session summary", body)
+
+    def test_cost_and_model_are_dropped_when_no_session_captured_them(self):
+        uncaptured = {"cost_usd": None, "models": []}
+        single = render_comment([_summary(**uncaptured)], review_section=self.SECTION)
+        multi = render_comment([_summary("one", **uncaptured), _summary("two", **uncaptured)],
+                               review_section=self.SECTION)
+        for body in (single, multi):
+            self.assertNotIn("not captured", body)
+            self.assertNotIn("Cost", body)
+            self.assertNotIn("Model", body)
+        self.assertIn("| **Session** | `abc123` · 2m 14s |\n| **Tool calls** | 142 |\n"
+                      "| **Status** | completed |", single)
+        self.assertIn("| Session | Duration | Tool calls | Status |\n|---|---:|---:|---|\n"
+                      "| `one` | 2m 14s | 142 | completed |", multi)
+        # The plain comment keeps both rows.
+        self.assertIn("| **Model** | not captured |", render_comment([_summary(**uncaptured)]))
+
+    def test_cost_and_model_stay_when_any_session_captured_them(self):
+        single = render_comment([_summary()], review_section=self.SECTION)
+        self.assertIn("| **Cost** | $0.3100 (estimate) |", single)
+        self.assertIn("| **Model** | claude-opus-4-6 |", single)
+        multi = render_comment([_summary("one", cost_usd=None, models=[]),
+                                _summary("two", cost_usd=0.2, models=[])],
+                               review_section=self.SECTION)
+        self.assertIn("| Session | Duration | Est. cost | Tool calls | Status |", multi)
+        self.assertIn("| `one` | 2m 14s | not captured | 142 | completed |", multi)
+        self.assertIn("| `two` | 2m 14s | $0.2000 | 142 | completed |", multi)
+
+
 class TestSessionSelection(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1152,7 +1196,8 @@ class TestPayloadTrace(unittest.TestCase):
                 stdout, posted = self._run(*flags)
                 self.assertEqual(stdout, "Created agent-trace comment on PR #7.\n")
                 self.assertEqual(posted, [body])
-                self.assertEqual("### Reviewability" in body, bool(flags))
+                self.assertEqual("## agent-trace review\n" in body, bool(flags))
+                self.assertEqual("<summary>Session details</summary>" in body, bool(flags))
                 for line in body.split("\n"):
                     self.assertTrue(line.isprintable(), ascii(line))
                 self.assertIn(f"| **Model** | {PAYLOAD_MARKDOWN} |", body)
