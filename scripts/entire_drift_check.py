@@ -79,9 +79,12 @@ def run(
     step: str, check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     try:
+        # A new session has no controlling terminal, so Entire's git hooks
+        # cannot prompt on /dev/tty when the check runs from a shell.
         proc = subprocess.run(
             list(argv), cwd=cwd, env=env, input=stdin, capture_output=True, text=True,
-            timeout=TIMEOUT,
+            timeout=TIMEOUT, start_new_session=True,
+            **({} if stdin is not None else {"stdin": subprocess.DEVNULL}),
         )
     except subprocess.TimeoutExpired as exc:
         raise Drift(f"{step}: timed out after {TIMEOUT}s") from exc
@@ -121,6 +124,8 @@ def isolated_env(work: Path, entire: Path, git: str) -> dict[str, str]:
         "GIT_CONFIG_GLOBAL": str(gitconfig),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
+        # Entire asks whether to link each commit unless it runs in CI.
+        "CI": "1",
         "ENTIRE_TELEMETRY_OPTOUT": "1",
         "ENTIRE_NO_AUTO_UPDATE": "1",
         "DO_NOT_TRACK": "1",
