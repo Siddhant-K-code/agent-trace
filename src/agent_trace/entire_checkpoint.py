@@ -1031,7 +1031,11 @@ def cmd_import_entire(args: argparse.Namespace) -> int:
         sys.stderr.write("import: no Entire session was read\n")
         return 1
     failed = 0
-    stored = _stored_names(store)
+    try:
+        stored = _stored_names(store)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"import: cannot read the trace store: {inert(refusal_reason(exc))}\n")
+        return 1
     for session in read.sessions:
         session_id = session.meta.session_id
         source = f"checkpoint {', '.join(session.checkpoint_ids)}"

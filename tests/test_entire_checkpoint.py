@@ -1053,6 +1053,13 @@ class TestImportEntire(_EntireRepo):
         self.assertEqual(events_path.read_text(encoding="utf-8"), before)
         self.assertEqual(os.listdir(events_path.parent), ["events.ndjson"])
 
+    def test_trace_store_that_cannot_be_listed_is_reported(self):
+        Path(self.trace_dir).write_text("not a directory", encoding="utf-8")
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, r"^import: cannot read the trace store: \S.*\n$")
+        self.assertEqual(Path(self.trace_dir).read_text(encoding="utf-8"), "not a directory")
+
     def test_session_whose_event_stream_cannot_be_created_leaves_no_metadata(self):
         events_path = Path(self.trace_dir) / LOCAL / "events.ndjson"
         events_path.mkdir(parents=True)
