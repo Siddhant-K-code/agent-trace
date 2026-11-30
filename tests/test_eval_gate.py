@@ -346,6 +346,36 @@ class TestRunEvalGate(GateTestCase):
                 with self.assertRaisesRegex(ValueError, "could not read baseline"):
                     load_gate_baseline(path)
 
+    def test_baseline_score_that_is_not_finite_is_refused(self):
+        path = Path(self.tmp.name) / "baseline.json"
+        for text in (
+            '{"no-errors": NaN}',
+            '{"no-errors": Infinity}',
+            '{"no-errors": -Infinity}',
+            '{"no-errors": 1e400}',
+            '{"no-errors": {"score": NaN}}',
+            '{"version": 1, "scores": {"no-errors": NaN}}',
+        ):
+            with self.subTest(text):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(
+                    ValueError, "^baseline score for 'no-errors' must be finite$"
+                ):
+                    load_gate_baseline(path)
+
+    def test_int_too_large_for_a_float_is_named(self):
+        config = EvalConfig(evals=[
+            EvalCriterionConfig("no-errors", "error_count", "above", threshold=10**400),
+            EvalCriterionConfig("calls", "tool_call_count", "above", threshold=100),
+        ])
+        report = run_eval_gate(
+            self.store, self.meta.session_id, config, baseline={"calls": 10**400}
+        )
+        self.assertEqual(
+            [result.reason for result in report.results],
+            ["threshold for 'no-errors' is too large", "baseline score is too large"],
+        )
+
     def test_github_summary_markdown(self):
         report = run_eval_gate(self.store, self.meta.session_id, self._config())
         path = Path(self.tmp.name) / "summary.md"
@@ -435,6 +465,93 @@ class TestGateCommand(GateTestCase):
         self.assertEqual(code, 0)
         self.assertEqual([(item["score"], item["passed"]) for item in results], [("killed", True)])
         self.assertNotIn("int too large", stdout.getvalue() + stderr.getvalue())
+
+    def _gate_with_baseline(self, baseline_text, calls_fail_on="above", fmt="table", save=False):
+        root = Path(self.tmp.name)
+        threshold = 0 if calls_fail_on in ("below", "at_or_below") else 100
+        config_path = root / ".agent-evals.yaml"
+        config_path.write_text(
+            "evals:\n"
+            "  - name: calls\n"
+            "    scorer: tool_call_count\n"
+            f"    threshold: {threshold}\n"
+            f"    fail_on: {calls_fail_on}\n"
+            "  - name: done\n"
+            "    scorer: session_status\n"
+            "    expected: completed\n"
+            "    fail_on: not_equal\n"
+        )
+        baseline_path = root / "baseline.json"
+        baseline_path.write_text(baseline_text, encoding="utf-8")
+        save_path = root / "saved.json"
+        summary_path = root / "summary.md"
+        for path in (save_path, summary_path):
+            path.unlink(missing_ok=True)
+        args = argparse.Namespace(
+            trace_dir=self.tmp.name,
+            session_id=self.meta.session_id,
+            config=str(config_path),
+            format=fmt,
+            baseline=str(baseline_path),
+            save_baseline=str(save_path) if save else None,
+            tolerance=0.0,
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": str(summary_path)}):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cmd_eval_gate(args)
+        return code, stdout.getvalue(), stderr.getvalue(), save_path.exists(), summary_path.exists()
+
+    def test_baseline_score_it_cannot_compare_is_refused(self):
+        huge = "1" + "0" * 400
+        cases = [
+            ('{"calls": true}', "'calls' must be numeric"),
+            ('{"calls": false}', "'calls' must be numeric"),
+            ('{"calls": "abc"}', "'calls' must be numeric"),
+            ('{"calls": "NaN"}', "'calls' must be finite"),
+            ('{"calls": "1e400"}', "'calls' must be finite"),
+            ('{"calls": %s}' % huge, "'calls' is too large"),
+            ('{"calls": -%s}' % huge, "'calls' is too large"),
+            ('{"calls": NaN}', "'calls' must be finite"),
+            ('{"calls": 3, "done": Infinity}', "'done' must be finite"),
+            ('{"calls": 3, "other": NaN}', "'other' must be finite"),
+        ]
+        for text, why in cases:
+            for save in (False, True):
+                with self.subTest(text=text[:40], save=save):
+                    self.assertEqual(
+                        self._gate_with_baseline(text, save=save),
+                        (1, "", f"Baseline error: baseline score for {why}\n", False, False),
+                    )
+        for fail_on in ("above", "at_or_above", "below", "at_or_below"):
+            with self.subTest(fail_on=fail_on):
+                self.assertEqual(
+                    self._gate_with_baseline('{"calls": "abc"}', calls_fail_on=fail_on)[:3],
+                    (1, "", "Baseline error: baseline score for 'calls' must be numeric\n"),
+                )
+
+    def test_baseline_score_it_can_compare_is_read(self):
+        code, out, err, _, summary = self._gate_with_baseline(
+            '{"calls": "3", "done": "completed"}', fmt="json"
+        )
+        self.assertEqual((code, err, summary), (0, "", True))
+        rows = json.loads(out)["results"]
+        self.assertEqual(
+            [(row["score"], row["baseline"], row["regressed"]) for row in rows],
+            [(3, "3", False), ("completed", "completed", False)],
+        )
+        # equal and not_equal compare any finite score as it is.
+        for value, baseline in (("true", True), ('"NaN"', "NaN"), ("1" + "0" * 400, 10**400)):
+            with self.subTest(value=value[:10]):
+                code, out, err, _, _ = self._gate_with_baseline(
+                    '{"done": %s}' % value, fmt="json"
+                )
+                self.assertEqual((code, err), (1, ""))
+                rows = json.loads(out)["results"]
+                self.assertEqual(
+                    (rows[1]["score"], rows[1]["baseline"], rows[1]["regressed"]),
+                    ("completed", baseline, True),
+                )
 
 
 if __name__ == "__main__":
