@@ -31,7 +31,7 @@ versioned, reproducible provider fixture for the adapter contract.
 | OpenAI Codex | `agent-strace setup --cli codex` | start + end | captured | captured | provider-defined | verified, 0.167.0-alpha.3.2 |
 | GitHub Copilot CLI | `agent-strace setup --cli copilot` | start + end, first prompt can arrive before start | prompt only | captured | provider-defined; errors captured | verified, 1.0.107 |
 | GitHub Copilot cloud agent | `agent-strace setup --cli copilot-cloud` | **partial**: start + end per job, only when streamed to a collector | prompt only | captured | provider-defined; errors captured | unverified |
-| Entire checkpoints | none: read by `agent-strace review --entire` | written by agent-strace, not recorded | captured, from the compact transcript | captured | provider-defined | unverified |
+| Entire checkpoints | none: read by `agent-strace review --entire` and `import --entire` | written by agent-strace, not recorded | captured, from the compact transcript | captured | provider-defined | unverified |
 
 ## Claude Code
 
@@ -161,10 +161,10 @@ Coverage is **partial**, and the entry is **unverified**: no live cloud agent jo
 
 ## Entire checkpoints
 
-Entire records agent sessions as git checkpoints. `agent-strace review --entire --commits RANGE` reads the checkpoints that `Entire-Checkpoint` trailers in the range name as sessions; nothing is installed. Every session read this way is graded `partial`: see [sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint). The entry is **unverified**: the reader is tested against checkpoints built from Entire's format in temporary repositories, not against a pinned Entire release. For the reviewer workflow, in CI and in a local clone, see [Review PRs from Entire users](review.md#review-prs-from-entire-users).
+Entire records agent sessions as git checkpoints. `agent-strace review --entire --commits RANGE` reads the checkpoints that `Entire-Checkpoint` trailers in the range name as sessions, and [`agent-strace import --entire`](commands.md#entire-checkpoints) stores them in the trace store; nothing is installed. Every session read this way is graded `partial`: see [sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint). The entry is **unverified**: the reader is tested against checkpoints built from Entire's format in temporary repositories, not against a pinned Entire release. For the reviewer workflow, in CI and in a local clone, see [Review PRs from Entire users](review.md#review-prs-from-entire-users).
 
 - Config: refs/entire/checkpoints/ or the entire/checkpoints/v1 branch, in the clone. A normal clone or fetch does not bring the refs; fetch them with `git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'`.
-- Rollback: nothing to roll back. agent-strace reads checkpoints with git and changes nothing in the repository, in Entire's settings or in any agent's hooks.
+- Rollback: nothing to roll back. agent-strace reads checkpoints with git and changes nothing in the repository, in Entire's settings or in any agent's hooks. `import --entire` writes only to the trace store; delete a session's directory there to remove it.
 - Read: each checkpoint's `metadata.json` and, for each session, its `metadata.json`, its compact transcript `transcript.jsonl` and its `prompt.txt`. When a session has no compact transcript, its prompts come from `prompt.txt` and its file writes from the files its metadata lists.
 - Never read: `full.jsonl`, the agent's native transcript.
 - Privacy: Entire redacts secrets before it writes a checkpoint. agent-strace removes the project root and home directories from every string and runs its own secret redaction before any text is cut.

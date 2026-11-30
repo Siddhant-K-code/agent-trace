@@ -22,7 +22,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .correlation import correlate_tool_events
 from .cost import cost_inputs_captured, estimate_cost
+from .entire_checkpoint import EntireCheckpointError
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
@@ -154,6 +156,36 @@ def _patch_targets(event: TraceEvent) -> list[str]:
     return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
 
 
+def _patch_refused(result: TraceEvent) -> bool:
+    """True when a patch result says it failed or was declined, and nothing
+    in it says it applied."""
+    data = result.data
+    code = data.get("exit_code")
+    code = code if isinstance(code, int) and not isinstance(code, bool) else None
+    passed = data.get("success") is True or data.get("ok") is True or code == 0
+    refused = (
+        result.event_type == EventType.ERROR
+        or data.get("is_error") is True
+        or data.get("declined") is True
+        or data.get("success") is False
+        or data.get("ok") is False
+        or (code is not None and code != 0)
+    )
+    return refused and not passed
+
+
+def _unapplied_patches(events: list[TraceEvent]) -> set[int]:
+    """Indexes of ``apply_patch`` calls whose one correlated result says the
+    patch failed or was declined, so it changed no file."""
+    if not any(map(_is_apply_patch, events)):
+        return set()
+    correlation = correlate_tool_events(events)
+    return {
+        call for result, call in correlation.outcome_calls.items()
+        if _is_apply_patch(events[call]) and _patch_refused(events[result])
+    }
+
+
 def _file_activity(
     events: list[TraceEvent], cwd: str | None = None
 ) -> tuple[list[str], list[str], dict[str, int]]:
@@ -161,13 +193,17 @@ def _file_activity(
 
     With ``cwd``, paths are made relative to it first, so ``/tmp/x/a.py``,
     ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. An
-    ``apply_patch`` call writes every file it names.
+    ``apply_patch`` call writes every file it names, unless its result says
+    it failed or was declined.
     """
     read_counts: Counter[str] = Counter()
     modified: set[str] = set()
+    unapplied = _unapplied_patches(events)
 
-    for event in events:
+    for index, event in enumerate(events):
         if _is_apply_patch(event):
+            if index in unapplied:
+                continue
             for patched in _patch_targets(event):
                 modified.add(normalise_path(patched, cwd) if cwd is not None else patched)
             continue
@@ -847,13 +883,21 @@ NO_SESSION_NOTE = (
 )
 
 
+ENTIRE_LEAD = (
+    "No agent-trace session was linked to this pull request, so the findings "
+    "below read the Entire checkpoints named in its commits. "
+    "Checkpoints are reported by the author, not derived in CI."
+)
+
+
 def render_review_comment(review_section: str, lead: str | None = None) -> str:
     """Render the PR comment for ``pr-comment --review`` when no session exists.
 
     It carries the same marker as :func:`render_comment`, so a later run with
     a session updates the same comment. The review section leads with the
     check result, then says that no session is linked. *lead*, as when the
-    findings come from a review note, follows the check result.
+    findings come from a review note or Entire checkpoints, follows the check
+    result.
     """
 
     if not review_section:
@@ -1213,27 +1257,38 @@ def _platform_token(platform: str) -> tuple[str, str]:
 def cmd_pr_comment(args: argparse.Namespace) -> int:
     """CLI handler for ``agent-strace pr-comment``."""
 
-    store = TraceStore(args.trace_dir)
+    use_entire = bool(getattr(args, "entire", False))
+    # --entire reads the store only to find a linked session; it never writes it.
+    store = TraceStore(args.trace_dir, read_only=use_entire)
     platform = str(getattr(args, "platform", "github") or "github").lower()
     requested = getattr(args, "session_id", None)
     branch = current_branch()
     review = bool(getattr(args, "review", False))
     from_note = bool(getattr(args, "from_note", False))
+    rev_range = getattr(args, "commits", "") or ""
     review_exit = 0
     lead = None
 
-    if from_note and not review:
-        sys.stderr.write("pr-comment: --from-note needs --review\n")
-        return 2
+    for flag, given in (("--from-note", from_note), ("--entire", use_entire)):
+        if given and not review:
+            sys.stderr.write(f"pr-comment: {flag} needs --review\n")
+            return 2
     if review:
         from .external_evidence import ExternalEvidenceError, external_from_args
         from .reviewability import (
             ReviewConfigError,
             artifacts_from_args,
             disclosure_from_args,
+            evidence_args_error,
             threshold_from_args,
         )
 
+        error = evidence_args_error(
+            use_entire=use_entire, rev_range=rev_range, from_note=from_note,
+        )
+        if error:
+            sys.stderr.write(f"pr-comment: {error}\n")
+            return 2
         try:
             threshold = threshold_from_args(args)
             disclosure = disclosure_from_args(args)
@@ -1244,14 +1299,37 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
             return 2
 
     try:
+        review_section = ""
         if review:
-            from .reviewability import link_sessions, pr_changed_files
+            from .review_note import comment_lead
+            from .reviewability import (
+                link_sessions,
+                pr_changed_files,
+                render_markdown,
+                report_by_evidence_order,
+            )
 
             changed = pr_changed_files(external.commits if external else "")
             linked = link_sessions(
                 store, [requested] if requested else [], branch=branch, changed_files=changed
             )
-            session_ids = [item.session_id for item in linked]
+            report, source = report_by_evidence_order(
+                store, linked, threshold, branch=branch, artifacts=artifacts,
+                external=external, disclosure=disclosure, use_entire=use_entire,
+                from_note=from_note, rev_range=rev_range, prog="pr-comment",
+                changed_files=changed,
+            )
+            if source == "entire":
+                # The findings did not read the sessions linked here, so the
+                # comment neither checks nor summarizes them.
+                session_ids = []
+                lead = ENTIRE_LEAD
+            else:
+                session_ids = [item.session_id for item in linked]
+                if source == "note":
+                    lead = comment_lead(report)
+            review_section = render_markdown(report, heading="")
+            review_exit = report.exit_code
         else:
             session_ids, _ = select_sessions_with_link(store, requested, branch=branch)
         # summarize_session reads the data and the timestamp of every event.
@@ -1264,27 +1342,6 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
             getattr(args, "share_url", "")
             or os.environ.get("AGENT_STRACE_REPLAY_URL", "")
         )
-        review_section = ""
-        if review:
-            from .reviewability import build_report, render_markdown
-
-            if from_note:
-                from .review_note import comment_lead, report_with_note
-
-                report = report_with_note(
-                    store, linked, threshold, branch=branch, artifacts=artifacts,
-                    external=external, disclosure=disclosure,
-                    changed_files=changed,
-                )
-                lead = comment_lead(report)
-            else:
-                report = build_report(
-                    store, linked, threshold, branch=branch, artifacts=artifacts,
-                    external=external, disclosure=disclosure,
-                    changed_files=changed,
-                )
-            review_section = render_markdown(report, heading="")
-            review_exit = report.exit_code
         if summaries:
             body = render_comment(
                 summaries, share_url=share_url, review_section=review_section
@@ -1320,6 +1377,10 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         )
     except (NonObjectEventDataError, UnusableTimestampError):
         raise
+    except EntireCheckpointError as exc:
+        # An unreadable or too long --commits range is a usage error, as in review.
+        sys.stderr.write(f"pr-comment: {exc}\n")
+        return 2
     except (PRCommentError, OSError, ValueError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"pr-comment: {exc}\n")
         return 1

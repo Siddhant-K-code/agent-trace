@@ -29,6 +29,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 import unicodedata
@@ -423,6 +424,34 @@ def _refuse_non_finite_timestamp(event: TraceEvent) -> None:
     """
     if isinstance(event.timestamp, float) and not math.isfinite(event.timestamp):
         raise ValueError("event timestamp must be a finite number")
+
+
+_PUBLISH_MARKER = ".publish.json"
+
+
+def _discard_interrupted_publish(meta_path: Path, events_path: Path, marker_path: Path) -> bool:
+    """Undo what a killed ``publish_session`` left; return False if other data is there.
+
+    The caller holds the store lock. The marker records the size and digest
+    of the event stream that call wrote. A stream that differs holds events
+    a hook appended since, and is left as it is, marker included.
+    """
+    if not meta_path.exists():
+        try:
+            record = json.loads(marker_path.read_text(encoding="utf-8"))
+            size, digest = record["events_bytes"], record["events_sha256"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if events_path.exists() and events_path.stat().st_size:
+            if events_path.stat().st_size != size:
+                return False
+            if hashlib.sha256(events_path.read_bytes()).hexdigest() != digest:
+                return False
+            os.truncate(events_path, 0)
+    # With meta.json in place, the call that left the marker wrote the session whole.
+    with contextlib.suppress(OSError):
+        marker_path.unlink()
+    return True
 
 
 def _refuse_unwritable_event(event: TraceEvent) -> None:
@@ -1211,6 +1240,21 @@ class TraceStore:
                     "tagging session would create a cross-tenant child link"
                 )
 
+    def _stamp_new_meta(self, meta: SessionMeta) -> None:
+        """Give new metadata its workspace and tenant, then redact it.
+
+        The caller holds the write lock.
+        """
+        # Stamp workspace_id onto meta so it's visible in exports/reports
+        if self.workspace_id and not getattr(meta, "workspace_id", ""):
+            meta.workspace_id = self.workspace_id
+        meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+        if meta.tenant_id == "":
+            meta.tenant_id = os.environ.get(_TENANT_ENV, "").strip()
+            meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+        self._enforce_parent_tenant(meta, inherit=True)
+        self._redact_meta(meta)
+
     def create_session(
         self,
         meta: SessionMeta,
@@ -1225,19 +1269,11 @@ class TraceStore:
         With ``preserve_parent_link=True`` a parent link already stored for the
         session is kept when ``meta`` carries none.
         """
-        # Stamp workspace_id onto meta so it's visible in exports/reports
         with self.write_lock():
             _validate_meta_ids(meta, strict_session=True)
             if self._session_was_erased(meta.session_id):
                 raise ValueError(f"session {meta.session_id} was erased and cannot be recreated")
-            if self.workspace_id and not getattr(meta, "workspace_id", ""):
-                meta.workspace_id = self.workspace_id
-            meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
-            if meta.tenant_id == "":
-                meta.tenant_id = os.environ.get(_TENANT_ENV, "").strip()
-                meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
-            self._enforce_parent_tenant(meta, inherit=True)
-            self._redact_meta(meta)
+            self._stamp_new_meta(meta)
             d = self._session_dir(meta.session_id)
             existing_meta_path = self._session_file(
                 meta.session_id, "meta.json", "session metadata"
@@ -1382,18 +1418,127 @@ class TraceStore:
                 text = fh.read()
                 refuse_lines_not_utf8(session_id, text)
                 last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1] if text.strip() else ""
-                lines = []
-                for event in events:
-                    event.session_id = session_id
-                    if tenant_id:
-                        event.tenant_id = tenant_id
-                    self._redact_event(event)
-                    if not event.prev_hash:
-                        event.prev_hash = hashlib.sha256(last_line.encode()).hexdigest() if last_line else ""
-                    last_line = event.to_json()
-                    lines.append(last_line + "\n")
-                fh.write("".join(lines))
+                fh.write("".join(self._chained_lines(session_id, events, tenant_id, last_line)))
                 fh.flush()
+
+    def _chained_lines(
+        self, session_id: str, events: list[TraceEvent], tenant_id: str, last_line: str,
+    ) -> list[str]:
+        """Redact events and chain their hashes on from ``last_line``; return their lines."""
+        lines = []
+        for event in events:
+            event.session_id = session_id
+            if tenant_id:
+                event.tenant_id = tenant_id
+            self._redact_event(event)
+            if not event.prev_hash:
+                event.prev_hash = hashlib.sha256(last_line.encode()).hexdigest() if last_line else ""
+            last_line = event.to_json()
+            lines.append(last_line + "\n")
+        return lines
+
+    def publish_session(
+        self,
+        meta: SessionMeta,
+        events: Iterable[TraceEvent],
+        *,
+        aliases: Iterable[str] = (),
+    ) -> Path | None:
+        """Write a new session's metadata and events as one transaction.
+
+        The existence check, both writes and any cleanup hold one store lock,
+        and ``meta.json`` is written last, atomically, so no reader or retry
+        sees the session before its events are in place. When the session's
+        ``meta.json`` exists, its event stream already holds events (a hook
+        wrote them before the metadata), or a session is stored under one of
+        ``aliases`` (other IDs of the same session, such as the agent's full
+        session ID), nothing is written and None is returned. A session erased
+        under its ID or an alias raises ValueError naming the session ID: an
+        alias, which can hold text kept out of the metadata, is never printed.
+        A failed write removes only what this call wrote. A process killed
+        before ``meta.json`` is written leaves a marker, and the next call
+        removes the events that process wrote and writes the session, unless
+        the stream has changed since: then it holds a hook's events, and
+        nothing is written.
+        """
+        events = list(events)
+        for event in events:
+            _refuse_unwritable_event(event)
+            event.tenant_id = validate_optional_tenant_id(event.tenant_id)
+        aliases = [alias for alias in aliases if alias]
+        with self.write_lock():
+            _validate_meta_ids(meta, strict_session=True)
+            session_id = meta.session_id
+            if any(self._session_was_erased(name) for name in (session_id, *aliases)):
+                raise ValueError(f"session {session_id} was erased and cannot be recreated")
+            meta_path = self._session_file(session_id, "meta.json", "session metadata")
+            events_path = self._session_file(session_id, "events.ndjson", "event stream")
+            marker_path = self._session_file(session_id, _PUBLISH_MARKER, "publish marker")
+            if marker_path.exists() and not _discard_interrupted_publish(
+                meta_path, events_path, marker_path
+            ):
+                return None
+            # A hook can append events before it writes the session's
+            # metadata. Such a session is already captured, and mixing its
+            # events with these would duplicate them and break its counters.
+            if meta_path.exists() or (events_path.exists() and events_path.stat().st_size):
+                return None
+            for alias in aliases:
+                # An alias the store refuses as a directory name names no session.
+                with contextlib.suppress(ValueError):
+                    if self._meta_exists(alias):
+                        return None
+            self._stamp_new_meta(meta)
+            for event in events:
+                if event.session_id and event.session_id != session_id:
+                    raise ValueError("event session ID does not match target session")
+                if event.tenant_id and event.tenant_id != meta.tenant_id:
+                    raise ValueError(
+                        f"event tenant {event.tenant_id!r} does not match "
+                        f"session tenant {meta.tenant_id!r}"
+                    )
+            text = meta.to_json()
+            lines = "".join(self._chained_lines(session_id, events, meta.tenant_id, ""))
+            stream = lines.encode("utf-8")
+            directory = self._session_dir(session_id)
+            new_directory = not directory.exists()
+            new_stream = not events_path.exists()
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                # Created as create_session creates it; the other files take its mode.
+                events_path.touch()
+                mode = stat.S_IMODE(events_path.stat().st_mode)
+                # A process killed before meta.json is written leaves this
+                # marker, so a later call can tell its events from a hook's.
+                _write_atomic(marker_path, json.dumps({
+                    "events_bytes": len(stream),
+                    "events_sha256": hashlib.sha256(stream).hexdigest(),
+                }), mode=mode)
+                _write_atomic(events_path, lines, mode=mode)
+                _write_atomic(meta_path, text, mode=mode)
+            except BaseException:
+                # meta.json is written last: once it exists the session is
+                # whole and is kept. Every store writer holds the lock, so the
+                # stream holds only what this call wrote.
+                if not meta_path.exists():
+                    try:
+                        if new_stream:
+                            events_path.unlink(missing_ok=True)
+                        else:
+                            os.truncate(events_path, 0)
+                    except OSError:
+                        pass
+                    else:
+                        with contextlib.suppress(OSError):
+                            marker_path.unlink(missing_ok=True)
+                        if new_directory:
+                            with contextlib.suppress(OSError):
+                                directory.rmdir()
+                raise
+            # A marker left here is removed by the next call.
+            with contextlib.suppress(OSError):
+                marker_path.unlink()
+        return directory
 
     def update_meta(
         self, meta: SessionMeta, *, preserve_parent_link: bool = False

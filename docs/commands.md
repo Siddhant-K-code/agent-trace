@@ -253,8 +253,9 @@ environments. See
 agent-strace import <path.jsonl>
 agent-strace import --discover [--claude-dir DIR] [--copilot-dir DIR] [--codex-dir DIR]
 agent-strace import --enrich [--with-text] <events.jsonl>
+agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]
 ```
-Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl` or a Codex rollout. A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session).
+Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl` or a Codex rollout. A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
 
 `--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
 
@@ -456,6 +457,74 @@ the file is larger or slower, or enrichment fails for any other reason, it
 adds nothing, prints one `agent-strace: enrichment skipped: <reason>` line to
 stderr and the hook still succeeds. With `AGENT_STRACE_ENDPOINT` set, the
 events are in the collector, not the local store, so enrichment is skipped.
+
+#### Entire checkpoints
+
+`agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]` imports
+the sessions recorded in Entire checkpoints into the trace store. It reads
+them from this clone with git alone, from refs under
+`refs/entire/checkpoints/` or the `entire/checkpoints/v1` branch: nothing is
+fetched and no Entire account is needed. It is the reader that
+[`review --entire`](#entire-checkpoints-in-review) uses, so what is read, what
+is never read (`full.jsonl`) and how text is redacted and scrubbed are the
+same; see [Sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint).
+
+| Flag | Description |
+|---|---|
+| `--entire [CHECKPOINT_ID ...]` | Import the sessions of these checkpoints, and of those that `--commits` names. Cannot be combined with a path, `--discover`, `--enrich` or `--with-text`. |
+| `--commits RANGE` | With `--entire`, also import the checkpoints that `Entire-Checkpoint` trailers in this git revision range name, such as `origin/main..HEAD` |
+
+Each Entire session becomes one agent-trace session, named as the agent-strace
+hooks and transcript imports name it: the first 16 characters of the agent's
+own session ID. A session that spans several checkpoints is joined into one.
+A session whose checkpoint records no usable agent session ID is named
+`entire-` and a name made from the ID it records, or
+`entire-<checkpoint ID>-<index>` when it records none.
+
+A session already in the trace store is not imported again, whether the hooks
+captured it, it was imported from the agent's transcript, or an earlier
+`import --entire` wrote it. That includes a Claude Code JSONL import, which
+names the session by the agent's full session ID. It is left as it is, and
+one line goes to stderr:
+`Skipped session <id> from checkpoint <checkpoint ID>: already in the store
+(captured by hooks or imported before); nothing written`. Each imported
+session prints `Imported session <id> (<agent>, <n> events) from checkpoint
+<checkpoint ID>`.
+
+A session that `tenant delete` erased, under its 16-character ID or the
+agent's full session ID, is not written again; stderr names it with
+`import: cannot import session <id> from checkpoint <checkpoint ID>: session
+<id> was erased and cannot be recreated`. The agent's full session ID counts
+for this check and the one above even when it holds a path or a secret, which
+keeps it out of the imported session's metadata. Each session is written whole
+or not at all: its events first, then its `meta.json`, under one store lock. If
+a write fails, such as on a full disk, the import removes only what it wrote,
+so the next import writes the session. An import killed before it writes
+`meta.json` leaves a `.publish.json` marker in the session directory, and the
+next import replaces the events it wrote. Otherwise a session directory that
+holds events but no `meta.json`, such as one a hook wrote to before the
+session's metadata or after the kill, counts as already in the store: it is
+skipped and left as it is.
+
+[`share`](#share), [`cognitive-debt`](#cognitive-debt) and [`health`](#health)
+then work on the imported sessions, as [`review`](#review) does by session ID.
+`health` grades them `partial` at best, with the reason `provider_blind_spot`:
+see [Sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint).
+
+A checkpoint not in the clone is named on stderr with the command to fetch
+pushed checkpoints:
+`git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'`.
+A checkpoint that cannot be read, such as one whose `metadata.json` is not a
+JSON object or holds a file over 64 MiB, is skipped and named on stderr with
+the reason; the other checkpoints are still imported.
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| `0` | Every session read was imported or skipped as already in the store |
+| `1` | No session was read, because every checkpoint was missing, unreadable or held no agent session; the trace store could not be read, such as when `--trace-dir` is a file; or a session could not be written to the store, such as one that was erased |
+| `2` | No checkpoint ID or range, an invalid checkpoint ID, a path, `--discover`, `--enrich` or `--with-text` with `--entire`, `--commits` without `--entire`, or a `--commits` value that is empty or not a revision range, that git cannot read or that has more than 500 commits |
 
 ---
 
@@ -3240,7 +3309,7 @@ agent-strace pr-comment [SESSION_ID] [--dry-run] [--platform github|gitlab]
                            [--artifact-url URL]
                            [--commits RANGE] [--otel-logs FILE]
                            [--agent-trace-records FILE]
-                           [--from-note]
+                           [--from-note] [--entire]
                            [--disclosure off|report|check] [--pr-body FILE]
 ```
 Post a structured session summary to the current branch's open pull request or
@@ -3298,6 +3367,7 @@ on macOS); paths outside it keep only their last three components.
 | `--otel-logs FILE` | With `--review`: add external evidence from a Claude Code OpenTelemetry export. Ignored without `--review`. |
 | `--agent-trace-records FILE` | With `--review`: add external evidence from [Agent Trace](git-ai-and-agent-trace.md) records. Ignored without `--review`. |
 | `--from-note` | With `--review` and no session linked: read the findings from the [review note](review.md#review-notes) on the head commit. The comment says they were reported by the author's machine. Exits 2 without `--review`. |
+| `--entire` | With `--review`, when no session is linked by name, by branch or by the pull request's changed files: read the findings from the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, as [`review --entire`](#entire-checkpoints-in-review) does. The comment says the findings read the Entire checkpoints named in the pull request's commits, which the author reports, and quotes no transcript text. When no checkpoint can be read, the comment is the one without `--entire`, which with `--from-note` reads the review note. Needs `--review` and `--commits`. Exits 2 otherwise, and for an invalid or unreadable `--commits` range or one of more than 500 commits, as `review --entire` does. |
 | `--disclosure off\|report\|check` | With `--review`: the [disclosure check](review.md#disclosure). See [`review`](#review). |
 | `--pr-body FILE` | With `--review` and the disclosure check: the PR description to match. See [`review`](#review). |
 
@@ -3325,7 +3395,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--artifact-url URL]
                     [--commits RANGE] [--otel-logs FILE]
                     [--agent-trace-records FILE]
-                    [--publish-note | --from-note | --entire]
+                    [--publish-note | --from-note] [--entire]
                     [--disclosure off|report|check] [--pr-body FILE]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
@@ -3354,7 +3424,7 @@ never printed. See [review.md](review.md).
 | `--from-note` | When no session is linked, read the findings from the review note for the head commit |
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
-| `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. Needs `--commits`; cannot be combined with `--publish-note` or `--from-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
+| `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. With `--from-note`, the review note is read when no checkpoint session is. Needs `--commits`; cannot be combined with `--publish-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3405,17 +3475,22 @@ A session named on the command line, matched by branch, or that wrote the
 pull request's changed files (`file_overlap`) takes precedence:
 the checkpoints are not read, and stderr says so. When no Entire session is
 read, stderr names any checkpoint not in the clone with the fetch command, and
-the review falls back to agent-trace sessions. A checkpoint that cannot be
-read, such as one whose `metadata.json` is not a JSON object, that holds a file
-over 64 MiB or more than 64 session directories, is skipped and named on stderr
-with the reason; the other checkpoints are still read. So is a session within a
-checkpoint that cannot be turned into an agent-trace session. A field of the
-wrong type, such as a `files_touched` that is not a list, reads as absent. One
-review reads at most 512 MiB from checkpoints in total; checkpoints past that
-are skipped the same way. An invalid or unreadable `--commits` range exits `2`,
-even when a linked session means the checkpoints are not read. So does a range
-of more than 500 commits, since checkpoints are read from at most 500; narrow
-`--commits`.
+the review falls back to the review note with `--from-note`, else to agent-trace
+sessions. `pr-comment --review --entire` builds its findings the same way, and
+also opens the trace store read-only. When it reads the checkpoints, it
+neither reads nor summarizes the weakly linked agent-trace sessions. In
+the GitHub Action, `review-fetch-agent-refs` fetches the checkpoints a pull
+request names; see [evidence order](review.md#evidence-order). A checkpoint
+that cannot be read, such as one whose `metadata.json` is not a JSON object,
+that holds a file over 64 MiB or more than 64 session directories, is skipped
+and named on stderr with the reason; the other checkpoints are still read. So
+is a session within a checkpoint that cannot be turned into an agent-trace
+session. A field of the wrong type, such as a `files_touched` that is not a
+list, reads as absent. One review reads at most 512 MiB from checkpoints in
+total; checkpoints past that are skipped the same way. An invalid or
+unreadable `--commits` range exits `2`, even when a linked session means the
+checkpoints are not read. So does a range of more than 500 commits, since
+checkpoints are read from at most 500; narrow `--commits`.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the
@@ -4267,7 +4342,7 @@ you follow the `backfill-meta` steps under [`list`](#list).
 
 ## GitHub Actions
 
-The `agent-trace eval` composite action runs evals in CI, posts a scored table to the GitHub Actions step summary, and exits non-zero on regression. It can also run the [reviewability check](review.md) as a required status check.
+The `agent-trace review` composite action runs the [reviewability check](review.md) on a pull request, writes the table to the GitHub Actions step summary, posts or updates one PR comment, and fails the step per the threshold, so it works as a required status check. When the eval config exists, it also runs evals, adds a scored table to the step summary, and exits non-zero on regression.
 
 ```yaml
 permissions:
@@ -4280,8 +4355,6 @@ steps:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
       tolerance: "0.05"
-      post-pr-comment: "true"
-      github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 The Action runs the direct `eval` on the latest session in `trace-dir`. Save
@@ -4295,7 +4368,7 @@ workflow.
 
 | Input | Default | Description |
 |---|---|---|
-| `config` | `.agent-evals.yaml` | Eval config file |
+| `config` | `.agent-evals.yaml` | Eval config file. With `run-eval: auto`, the eval runs only when this file exists. |
 | `baseline` | none | Baseline scores file for regression gating |
 | `save-baseline` | none | Path to write current scores as a new baseline |
 | `tolerance` | `0.05` | Max allowed score regression (0.0 to 1.0) |
@@ -4303,14 +4376,15 @@ workflow.
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
-| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but a review note was used, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
-| `github-token` | none | Token for PR comments; pass `${{ secrets.GITHUB_TOKEN }}` |
-| `run-eval` | `true` | Run `agent-strace eval`. Set `false` for a review-only job. |
-| `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when `run-eval` is `true`, so a review-only job uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
-| `review` | `false` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. |
+| `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
+| `github-token` | `${{ github.token }}` | Token for PR comments. The workflow token needs `pull-requests: write`. |
+| `run-eval` | `auto` | Run `agent-strace eval`. `auto` runs it only when the `config` file exists, `true` always runs it, `false` never does. Any other value fails the step. |
+| `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when the eval runs, so a job without the eval uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
+| `review` | `true` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. `false` skips it. |
 | `review-fail-on` | none | Statuses that fail the check. Empty uses the config file, then `missing`. |
 | `review-min-confidence` | none | Lowest confidence that can fail. Empty uses the config file, then `medium`. |
-| `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes). |
+| `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes), and the Entire checkpoints its trailers name, unless `review-fetch-agent-refs` is `false`. |
+| `review-fetch-agent-refs` | `auto` | With `review` and `review-commits`: read-only fetch of agent evidence refs from the PR head repository, `refs/notes/ai` and the Entire checkpoints that `Entire-Checkpoint` trailers in the range name, so the check reads the checkpoints when no agent-trace session is linked. It grades their sessions like agent-trace sessions, so their findings can fail the check per the threshold. See [evidence order](review.md#evidence-order). `auto` and `true` fetch; `true` without `review-commits` adds a notice. `false` fetches neither. A range over 500 commits adds a notice and skips the checkpoints. A failed fetch never fails the job; any other value fails the step. |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export, passed as `--otel-logs` to the check |
 | `review-agent-trace-records` | none | Agent Trace records file, passed as `--agent-trace-records` to the check and to cognitive debt |
 | `review-note` | `true` | With `review` and no session in `trace-dir` linked to the PR: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |
@@ -4321,7 +4395,7 @@ workflow.
 
 | Output | Description |
 |---|---|
-| `passed` | `true` if all scorers passed |
+| `passed` | `true` if all scorers passed, `false` if one failed; empty if the eval did not run |
 | `summary-path` | Path to the written eval summary markdown |
 | `review-passed` | `true` or `false` when `review` ran; empty otherwise |
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
@@ -4349,8 +4423,9 @@ unpinned `agent-strace`.
 
 When the eval step runs, the trace directory is uploaded as the `agent-traces`
 artifact, also when the eval fails. It can hold prompt and tool content. A
-review-only job (`run-eval: "false"`) does not upload it. Set `upload-traces`
-to `true` to upload it on every run, or `false` to never upload it.
+job without the eval (no eval config, or `run-eval: "false"`) does not upload
+it. Set `upload-traces` to `true` to upload it on every run, or `false` to
+never upload it.
 With `review`, the evidence packet and cognitive debt files are uploaded as
 `agent-trace-pr-evidence`, and `review.json` and `review.md` as
 `agent-trace-pr-review`. See [review.md](review.md#github-action).

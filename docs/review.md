@@ -237,7 +237,9 @@ check knows the files the PR changes, it reads them before it trusts a
 The newest 200 sessions in the trace directory are read. Paths each one
 wrote (edit tools, Codex `apply_patch` changes and shell redirection,
 relative to the session's working directory) are compared with the
-repository paths. `.` and `..` are resolved first, and a path that leaves
+repository paths. An `apply_patch` call whose result says it failed or was
+declined wrote nothing, and does not count as a write after the last test
+run either. `.` and `..` are resolved first, and a path that leaves
 the working directory, such as `../README.md`, is made absolute against it.
 An absolute path counts only when it is inside this checkout, so a file with
 the same name in another repository never matches.
@@ -470,21 +472,30 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
       - uses: Siddhant-K-code/agent-trace@v0.129.0
         with:
-          run-eval: "false"
-          review: "true"
+          review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
-          post-pr-comment: "true"
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
+
+The defaults are `review: "true"`, `post-pr-comment: auto`,
+`github-token: ${{ github.token }}` and `run-eval: auto`. The eval runs only
+when its `config` file (default `.agent-evals.yaml`) exists, so in a repository
+without one this job runs the check alone.
 
 The step posts or updates one PR comment. It leads with the check result and
 why, then the evidence headline, each linked session with its source (an
 agent-trace session, a review note, or an Entire checkpoint) and how it was
 linked, and the five findings. The session summary, flags, and replay commands
-follow in a collapsed **Session details** block. When `trace-dir` has no
-session, it posts only if a [review note](#review-notes) was used, or if the
+follow in a collapsed **Session details** block. With `post-pr-comment: auto`,
+it posts on `pull_request` and `pull_request_target` events. A comment it
+cannot post, for example without `pull-requests: write`, is a warning and
+leaves the result unchanged. Set `post-pr-comment: "true"` to post on any
+event and fail the step when the comment is not posted, or `"false"` to never
+post. When `trace-dir` has no
+session, it posts only if a [review note](#review-notes) or
+[Entire checkpoints](#evidence-order) were read, or if the
 external evidence from `review-commits`, `review-otel-logs` or
 `review-agent-trace-records` shows agent
 involvement: `shows_agent` is `true` in `review.json` (see
@@ -520,6 +531,50 @@ request head repository for its [git-ai notes](git-ai-and-agent-trace.md#ci-fetc
 Set `review-agent-trace-records` to an Agent Trace records file in the
 workspace to pass `--agent-trace-records` to the check and to cognitive debt.
 
+### Evidence order
+
+The check reads the first of these that it finds:
+
+1. Agent-trace sessions in `trace-dir` linked to the pull request by branch
+   or by [the files it changes](#the-prs-changed-files).
+2. The [Entire checkpoints](evidence-health.md#entire-checkpoints) that
+   `Entire-Checkpoint` trailers in `review-commits` name, read as with
+   [`review --entire`](commands.md#entire-checkpoints-in-review).
+3. The [review note](#review-notes) on the head commit, when `review-note` is
+   `true`.
+
+A plain checkout fetches no `refs/entire/` refs, so with `review-commits` set
+the Action fetches them, and `refs/notes/ai` for the git-ai notes, from the
+pull request head repository. `review-fetch-agent-refs` controls this: `auto`
+(the default) and `true` fetch, `false` fetches neither. The fetch is
+read-only, and a failed fetch never fails the job. It fetches only the
+`refs/entire/checkpoints/<shard>/<id>` refs for the IDs the trailers name, at
+most 50, and skips the network when the clone already has them. When the head
+repository has none of those refs but has the `entire/checkpoints/v1` branch,
+it fetches that branch into
+`refs/remotes/agent-strace-pr/entire/checkpoints/v1`. It never makes the
+clone shallow. Checkpoints already in the clone are read even with `false`.
+When `review-commits` has more than 500 commits, the most `review --entire`
+reads, the Action adds a notice and neither fetches nor reads checkpoints.
+The `review-note` fetch of `refs/notes/agent-strace` is separate and
+unchanged.
+
+When at least one named checkpoint is in the clone, the check runs with
+`--entire`. With `review-note` on and no session in `trace-dir` linked to the
+pull request, it also fetches the review note and passes `--from-note`: the
+note is read only when no checkpoint session is, for example when every
+checkpoint is skipped as unreadable. The check grades checkpoint sessions
+like agent-trace sessions, so their findings can fail it per the
+[threshold](#threshold). When the check reads the checkpoints
+instead of a session in `trace-dir` that is linked only weakly, the Action
+makes no evidence packet or cognitive debt report for that session, so
+neither covers a session the check did not review.
+Checkpoint transcripts are read into a temporary store that is removed after
+the run, never into `trace-dir`, so `upload-traces` never
+uploads them. A checkpoint is reported by the author and unsigned. The PR
+comment says its findings read the Entire checkpoints named in the pull
+request's commits, and never quotes transcript text.
+
 To run the [disclosure check](#disclosure), set `review-disclosure` to
 `report` or `check`. It reads the PR description from the `pull_request`
 event, and the commit messages from `review-commits`. Add `edited` to the
@@ -537,8 +592,6 @@ on:
           fetch-depth: 0
       - uses: Siddhant-K-code/agent-trace@v0.129.0
         with:
-          run-eval: "false"
-          review: "true"
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
 ```
@@ -548,9 +601,9 @@ then `off`.
 
 ### Artifacts
 
-With `review: "true"`, the Action takes the first linked session and writes
-the files below. `share` writes one session per packet, so with several linked
-sessions the review names the session the packet covers.
+With `review` on (the default), the Action takes the first linked session and
+writes the files below. `share` writes one session per packet, so with several
+linked sessions the review names the session the packet covers.
 
 | File | Artifact | Made by |
 |---|---|---|
@@ -569,8 +622,8 @@ The `agent-traces` artifact holds the whole trace directory, which can hold
 prompt and tool content. Anyone with read access to the repository can
 download it, which on a public repository is any signed-in GitHub user. With the
 default `upload-traces: auto` it is uploaded only when the eval step runs, so
-the review-only job above does not upload it. Set `upload-traces: "true"` to
-upload it on every run, as earlier versions did.
+the job above uploads it only in a repository with an eval config. Set
+`upload-traces: "true"` to upload it on every run, as earlier versions did.
 
 ### Cognitive debt
 
@@ -619,8 +672,8 @@ GitHub does not show them.
 
 In CI, `review --from-note` and `pr-comment --review --from-note` read the
 note when no session is linked. The Action does this by default. With
-`review: "true"` and no session in `trace-dir` linked to the pull request,
-for example when no recorded session wrote one of its files, it:
+`review` on and no session in `trace-dir` linked to the pull request, for
+example when no recorded session wrote one of its files, it:
 
 1. fetches `refs/notes/agent-strace` from the pull request's head repository,
    which is `origin` or the fork;
