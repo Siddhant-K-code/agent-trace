@@ -249,7 +249,7 @@ class TestActionWiring(unittest.TestCase):
                 self.assertRegex(ref, r"^[^@\s]+@[0-9a-f]{40}$")
 
 
-class TestTraceUpload(unittest.TestCase):
+class ActionSteps:
     def setUp(self):
         self.action = (ROOT / "action.yml").read_text(encoding="utf-8")
 
@@ -259,22 +259,43 @@ class TestTraceUpload(unittest.TestCase):
                 return block
         self.fail(f"action.yml has no step named {name!r}")
 
-    def decide(self, upload_traces: str, eval_runs: str) -> tuple[subprocess.CompletedProcess, str]:
-        step = self.step("Check upload-traces input")
-        script = textwrap.dedent(step.split("      run: |\n", 1)[1])
+    def default(self, name: str) -> str:
+        match = re.search(
+            rf"\n  {re.escape(name)}:\n    description: [^\n]+\n    default: ([^\n]*)\n", self.action,
+        )
+        self.assertIsNotNone(match, name)
+        return match.group(1).strip('"')
+
+
+class TestResolveInputs(ActionSteps, unittest.TestCase):
+    MODE_INPUTS = ("run-eval", "review", "post-pr-comment", "upload-traces")
+
+    def resolve(self, config: bool = False, **env: str) -> tuple[subprocess.CompletedProcess, dict]:
         with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "output"
+            work = Path(tmp)
+            output = work / "output"
             output.touch()
-            env = {
+            if config:
+                (work / ".agent-evals.yaml").write_text("scorers: []\n")
+            full = {
                 "PATH": os.environ.get("PATH", ""),
-                "UPLOAD_TRACES": upload_traces,
-                "EVAL_RUNS": eval_runs,
                 "GITHUB_OUTPUT": str(output),
+                "EVAL_CONFIG": ".agent-evals.yaml",
+                "GITHUB_EVENT_NAME": "pull_request",
+                "TOKEN_SET": "true",
+                **env,
             }
             result = subprocess.run(
-                ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30,
+                ["bash", str(ROOT / "scripts" / "resolve-inputs.sh")], cwd=work, env=full,
+                capture_output=True, text=True, timeout=30,
             )
-            return result, output.read_text()
+            pairs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            return result, pairs
+
+    def resolved(self, config: bool = False, **env: str) -> dict:
+        result, outputs = self.resolve(config, **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return outputs
 
     def test_upload_artifact_steps_share_one_pinned_commit(self):
         refs = set(re.findall(r"uses: actions/upload-artifact@(.+)", self.action))
@@ -282,45 +303,190 @@ class TestTraceUpload(unittest.TestCase):
         # Dependabot writes the full version (# v7.0.2) when it bumps a pin.
         self.assertRegex(refs.pop(), r"^[0-9a-f]{40} # v\d+(\.\d+){0,2}$")
 
-    def test_trace_upload_follows_the_decision_step(self):
-        self.assertRegex(
-            self.action, r'\n  upload-traces:\n    description: [^\n]+\n    default: "auto"\n',
-        )
+    def test_first_step_resolves_the_mode_inputs(self):
         # The check runs first, so a bad value fails before anything else.
         first = self.action.split("\n  steps:\n    - name: ", 1)[1]
-        self.assertTrue(first.startswith("Check upload-traces input\n"))
-        decision = self.step("Check upload-traces input")
-        self.assertIn("      id: trace-upload\n", decision)
-        self.assertIn("UPLOAD_TRACES: ${{ inputs.upload-traces }}", decision)
-        # auto reads the same expression that runs the eval step.
-        self.assertIn("EVAL_RUNS: ${{ inputs.run-eval == 'true' }}", decision)
-        self.assertIn("if: ${{ inputs.run-eval == 'true' }}", self.step("Run evals"))
-        self.assertIn(
-            "if: ${{ always() && steps.trace-upload.outputs.upload == 'true' }}",
-            self.step("Upload trace artifacts"),
-        )
+        self.assertTrue(first.startswith("Resolve inputs\n"))
+        step = self.step("Resolve inputs")
+        self.assertIn("      id: resolve\n", step)
+        self.assertIn('run: bash "$GITHUB_ACTION_PATH/scripts/resolve-inputs.sh"', step)
+        for env, name in (("RUN_EVAL", "run-eval"), ("EVAL_CONFIG", "config"), ("REVIEW", "review"),
+                          ("POST_PR_COMMENT", "post-pr-comment"), ("UPLOAD_TRACES", "upload-traces")):
+            self.assertIn(f"{env}: ${{{{ inputs.{name} }}}}", step)
+        # Only whether a token is set reaches this step, not the token.
+        self.assertIn("TOKEN_SET: ${{ inputs.github-token != '' }}", step)
+        # Later steps read the resolved values, never the raw inputs.
+        for name in self.MODE_INPUTS:
+            with self.subTest(name=name):
+                self.assertEqual(self.action.count(f"inputs.{name} "), 1)
+        self.assertIn("if: ${{ steps.resolve.outputs.run-eval == 'true' }}", self.step("Run evals"))
+        self.assertIn("if: ${{ always() && steps.resolve.outputs.upload-traces == 'true' }}",
+                      self.step("Upload trace artifacts"))
+        for name in ("Prepare PR evidence", "Upload PR evidence", "Reviewability check",
+                     "Upload review report"):
+            with self.subTest(step=name):
+                self.assertIn("if: ${{ always() && steps.resolve.outputs.review == 'true'",
+                              self.step(name))
+        comment = self.step("Post agent-trace PR comment")
+        self.assertIn("steps.resolve.outputs.post-pr-comment == 'true'", comment)
+        check = self.step("Reviewability check")
+        self.assertIn("REVIEW_POST_COMMENT: ${{ steps.resolve.outputs.post-pr-comment }}", check)
+        for name in ("Post agent-trace PR comment", "Reviewability check"):
+            with self.subTest(step=name):
+                self.assertIn("PR_COMMENT_FAILURE: ${{ steps.resolve.outputs.comment-failure }}",
+                              self.step(name))
+
+    def test_defaults_are_review_first(self):
+        self.assertEqual(self.default("run-eval"), "auto")
+        self.assertEqual(self.default("review"), "true")
+        self.assertEqual(self.default("post-pr-comment"), "auto")
+        self.assertEqual(self.default("upload-traces"), "auto")
+        self.assertEqual(self.default("github-token"), "${{ github.token }}")
+        self.assertTrue(self.action.startswith("name: agent-trace review\n"))
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
-    def test_decision_per_value(self):
-        for upload_traces, eval_runs, want in (
-            ("auto", "true", "true"),
-            ("auto", "false", "false"),
-            ("", "true", "true"),
-            ("", "false", "false"),
-            ("true", "false", "true"),
-            ("false", "true", "false"),
+    def test_all_defaults(self):
+        defaults = {
+            "RUN_EVAL": self.default("run-eval"),
+            "REVIEW": self.default("review"),
+            "POST_PR_COMMENT": self.default("post-pr-comment"),
+            "UPLOAD_TRACES": self.default("upload-traces"),
+        }
+        push = self.resolved(GITHUB_EVENT_NAME="push", **defaults)
+        self.assertEqual(push, {"run-eval": "false", "review": "true", "post-pr-comment": "false",
+                                "comment-failure": "warning", "upload-traces": "false"})
+        pull = self.resolved(config=True, **defaults)
+        self.assertEqual(pull, {"run-eval": "true", "review": "true", "post-pr-comment": "true",
+                                "comment-failure": "warning", "upload-traces": "true"})
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_run_eval(self):
+        for value, config, want in (
+            ("auto", True, "true"),
+            ("auto", False, "false"),
+            ("", True, "true"),
+            ("", False, "false"),
+            ("true", False, "true"),
+            ("True", False, "true"),
+            ("false", True, "false"),
+            ("FALSE", True, "false"),
         ):
-            with self.subTest(upload_traces=upload_traces, eval_runs=eval_runs):
-                result, output = self.decide(upload_traces, eval_runs)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output, f"upload={want}\n")
+            with self.subTest(value=value, config=config):
+                self.assertEqual(self.resolved(config, RUN_EVAL=value)["run-eval"], want)
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
-    def test_unknown_value_fails_and_uploads_nothing(self):
-        result, output = self.decide("yes", "true")
+    def test_run_eval_auto_needs_a_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "evals.yaml"
+            self.assertEqual(self.resolved(RUN_EVAL="auto", EVAL_CONFIG=str(config))["run-eval"], "false")
+            config.mkdir()
+            self.assertEqual(self.resolved(RUN_EVAL="auto", EVAL_CONFIG=str(config))["run-eval"], "false")
+            self.assertEqual(self.resolved(RUN_EVAL="auto", EVAL_CONFIG="")["run-eval"], "false")
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_review(self):
+        for value, want in (("true", "true"), ("", "true"), ("TRUE", "true"),
+                            ("false", "false"), ("False", "false")):
+            with self.subTest(value=value):
+                self.assertEqual(self.resolved(REVIEW=value)["review"], want)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_post_pr_comment(self):
+        for value, event, token, want, failure in (
+            ("auto", "pull_request", "true", "true", "warning"),
+            ("auto", "pull_request_target", "true", "true", "warning"),
+            ("", "pull_request", "true", "true", "warning"),
+            ("auto", "pull_request", "false", "false", "warning"),
+            ("auto", "pull_request_target", "false", "false", "warning"),
+            ("auto", "push", "true", "false", "warning"),
+            ("auto", "workflow_dispatch", "true", "false", "warning"),
+            ("auto", "issue_comment", "true", "false", "warning"),
+            ("auto", "", "true", "false", "warning"),
+            ("true", "push", "false", "true", "error"),
+            ("True", "pull_request", "true", "true", "error"),
+            ("false", "pull_request", "true", "false", "error"),
+        ):
+            with self.subTest(value=value, event=event, token=token):
+                out = self.resolved(POST_PR_COMMENT=value, GITHUB_EVENT_NAME=event, TOKEN_SET=token)
+                self.assertEqual((out["post-pr-comment"], out["comment-failure"]), (want, failure))
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_upload_traces_follows_the_resolved_eval(self):
+        for upload, run_eval, config, want in (
+            ("auto", "auto", True, "true"),
+            ("auto", "auto", False, "false"),
+            ("", "auto", True, "true"),
+            ("auto", "true", False, "true"),
+            ("auto", "false", True, "false"),
+            ("true", "false", False, "true"),
+            ("false", "true", True, "false"),
+        ):
+            with self.subTest(upload=upload, run_eval=run_eval, config=config):
+                out = self.resolved(config, UPLOAD_TRACES=upload, RUN_EVAL=run_eval)
+                self.assertEqual(out["upload-traces"], want)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_unknown_value_fails_and_sets_nothing(self):
+        for env, message in (
+            ({"RUN_EVAL": "yes"}, "run-eval must be auto, true, or false."),
+            ({"REVIEW": "auto"}, "review must be true or false."),
+            ({"POST_PR_COMMENT": "on"}, "post-pr-comment must be auto, true, or false."),
+            ({"UPLOAD_TRACES": "yes"}, "upload-traces must be auto, true, or false."),
+        ):
+            with self.subTest(env=env):
+                result, outputs = self.resolve(True, **env)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"::error::{message}", result.stdout)
+                self.assertEqual(outputs, {})
+        result, outputs = self.resolve(RUN_EVAL="1", REVIEW="1")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("::error::upload-traces must be auto, true, or false.", result.stdout)
-        self.assertEqual(output, "")
+        self.assertEqual(result.stdout.count("::error::"), 2)
+        self.assertEqual(outputs, {})
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is required")
+class TestEvalCommentStep(ActionSteps, unittest.TestCase):
+    def post(self, failure: str, exit_code: int) -> subprocess.CompletedProcess:
+        script = textwrap.dedent(self.step("Post agent-trace PR comment").split("      run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            shim = bin_dir / "agent-strace"
+            shim.write_text(f"#!/bin/sh\necho posting\nexit {exit_code}\n")
+            shim.chmod(0o755)
+            session = root / "traces" / "abc"
+            session.mkdir(parents=True)
+            (session / "meta.json").write_text("{}")
+            env = {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PR_COMMENT_TRACE_DIR": str(root / "traces"),
+                "PR_COMMENT_FAILURE": failure,
+                "PR_HEAD_REPOSITORY": "o/r",
+                "PR_BASE_REPOSITORY": "o/r",
+            }
+            # GitHub runs a bash step as bash -e -o pipefail.
+            return subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script], env=env,
+                capture_output=True, text=True, timeout=30,
+            )
+
+    def test_auto_failure_is_a_warning(self):
+        result = self.post("warning", 1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning::The PR comment was not posted.", result.stdout)
+
+    def test_explicit_failure_fails_the_step(self):
+        result = self.post("error", 3)
+        self.assertEqual(result.returncode, 3)
+        self.assertNotIn("::warning::", result.stdout)
+
+    def test_success_is_quiet(self):
+        for failure in ("warning", "error"):
+            with self.subTest(failure=failure):
+                result = self.post(failure, 0)
+                self.assertEqual(result.returncode, 0)
+                self.assertNotIn("::", result.stdout)
 
 
 if __name__ == "__main__":

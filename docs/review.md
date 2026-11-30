@@ -472,20 +472,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
       - uses: Siddhant-K-code/agent-trace@v0.129.0
         with:
-          run-eval: "false"
-          review: "true"
+          review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
-          post-pr-comment: "true"
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
+
+The defaults are `review: "true"`, `post-pr-comment: auto`,
+`github-token: ${{ github.token }}` and `run-eval: auto`. The eval runs only
+when its `config` file (default `.agent-evals.yaml`) exists, so in a repository
+without one this job runs the check alone.
 
 The step posts or updates one PR comment. It leads with the check result and
 why, then the evidence headline, each linked session with its source (an
 agent-trace session, a review note, or an Entire checkpoint) and how it was
 linked, and the five findings. The session summary, flags, and replay commands
-follow in a collapsed **Session details** block. When `trace-dir` has no
+follow in a collapsed **Session details** block. With `post-pr-comment: auto`,
+it posts on `pull_request` and `pull_request_target` events. A comment it
+cannot post, for example without `pull-requests: write`, is a warning and
+leaves the result unchanged. Set `post-pr-comment: "true"` to post on any
+event and fail the step when the comment is not posted, or `"false"` to never
+post. When `trace-dir` has no
 session, it posts only if a [review note](#review-notes) or
 [Entire checkpoints](#evidence-order) were read, or if the
 external evidence from `review-commits`, `review-otel-logs` or
@@ -582,8 +590,6 @@ on:
           fetch-depth: 0
       - uses: Siddhant-K-code/agent-trace@v0.129.0
         with:
-          run-eval: "false"
-          review: "true"
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
 ```
@@ -593,9 +599,9 @@ then `off`.
 
 ### Artifacts
 
-With `review: "true"`, the Action takes the first linked session and writes
-the files below. `share` writes one session per packet, so with several linked
-sessions the review names the session the packet covers.
+With `review` on (the default), the Action takes the first linked session and
+writes the files below. `share` writes one session per packet, so with several
+linked sessions the review names the session the packet covers.
 
 | File | Artifact | Made by |
 |---|---|---|
@@ -614,8 +620,8 @@ The `agent-traces` artifact holds the whole trace directory, which can hold
 prompt and tool content. Anyone with read access to the repository can
 download it, which on a public repository is any signed-in GitHub user. With the
 default `upload-traces: auto` it is uploaded only when the eval step runs, so
-the review-only job above does not upload it. Set `upload-traces: "true"` to
-upload it on every run, as earlier versions did.
+the job above uploads it only in a repository with an eval config. Set
+`upload-traces: "true"` to upload it on every run, as earlier versions did.
 
 ### Cognitive debt
 
@@ -664,8 +670,8 @@ GitHub does not show them.
 
 In CI, `review --from-note` and `pr-comment --review --from-note` read the
 note when no session is linked. The Action does this by default. With
-`review: "true"` and no session in `trace-dir` linked to the pull request,
-for example when no recorded session wrote one of its files, it:
+`review` on and no session in `trace-dir` linked to the pull request, for
+example when no recorded session wrote one of its files, it:
 
 1. fetches `refs/notes/agent-strace` from the pull request's head repository,
    which is `origin` or the fork;
