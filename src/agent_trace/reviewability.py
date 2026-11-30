@@ -20,7 +20,7 @@ import re
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Sequence, TextIO
+from typing import Any, Callable, Iterable, Mapping, Sequence, TextIO
 
 from .approval import list_requests
 from .correlation import correlate_tool_events
@@ -534,6 +534,11 @@ class ReviewReport:
         if self.note is not None:
             payload["note"] = self.note.to_dict()
         return payload
+
+
+# Called with a report, the store holding its sessions, and each Entire
+# session's checkpoint IDs.
+ReportCallback = Callable[[ReviewReport, TraceStore, Mapping[str, Sequence[str]]], None]
 
 
 # ---------------------------------------------------------------------------
@@ -2338,8 +2343,12 @@ def _entire_report(
     changed_files: Sequence[str] | None = None,
     prog: str = "review",
     fallback: str = "agent-trace sessions",
+    on_report: ReportCallback | None = None,
 ) -> ReviewReport | None:
-    """Review the Entire checkpoints the range links to. None if none was read."""
+    """Review the Entire checkpoints the range links to. None if none was read.
+
+    *on_report* is called while the temporary store still holds the sessions.
+    """
     with entire_store(rev_range) as (store, read):
         for note in read.notes():
             sys.stderr.write(f"{prog}: {note}\n")
@@ -2349,10 +2358,13 @@ def _entire_report(
         linked = [
             LinkedSession(session.meta.session_id, "entire_checkpoint") for session in read.sessions
         ]
-        return build_report(
+        report = build_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, changed_files=changed_files,
         )
+        if on_report is not None:
+            on_report(report, store, {s.meta.session_id: s.checkpoint_ids for s in read.sessions})
+        return report
 
 
 def evidence_args_error(
@@ -2386,6 +2398,7 @@ def report_by_evidence_order(
     rev_range: str = "",
     prog: str = "review",
     changed_files: Sequence[str] | None = None,
+    on_report: ReportCallback | None = None,
 ) -> tuple[ReviewReport, str]:
     """Build the report from the first evidence that can be read.
 
@@ -2395,6 +2408,10 @@ def report_by_evidence_order(
     *from_note*, the review note, which is read when no Entire session was.
     Returns the report and its source:
     ``"entire"``, ``"note"`` or ``"sessions"``.
+
+    *on_report* is called with the report, the store that holds its
+    sessions, and the Entire checkpoint IDs of each session read from them,
+    before a temporary Entire store is removed.
     """
     if use_entire and any(item.link in _STRONG_LINKS for item in linked):
         # The range is still checked, so an unreadable one exits 2 either way.
@@ -2408,6 +2425,7 @@ def report_by_evidence_order(
             disclosure=disclosure, changed_files=changed_files, prog=prog,
             # report_with_note reads linked sessions before the note.
             fallback="the review note" if from_note and not linked else "agent-trace sessions",
+            on_report=on_report,
         )
         if report is not None:
             return report, "entire"
@@ -2418,12 +2436,16 @@ def report_by_evidence_order(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, changed_files=changed_files,
         )
-        return report, "note"
-    report = build_report(
-        store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
-        disclosure=disclosure, changed_files=changed_files,
-    )
-    return report, "sessions"
+        source = "note"
+    else:
+        report = build_report(
+            store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure, changed_files=changed_files,
+        )
+        source = "sessions"
+    if on_report is not None:
+        on_report(report, store, {})
+    return report, source
 
 
 def cmd_review(args: argparse.Namespace) -> int:
@@ -2451,6 +2473,17 @@ def cmd_review(args: argparse.Namespace) -> int:
     # --entire reads the store only to find a linked session; it never writes it.
     store = TraceStore(args.trace_dir, read_only=use_entire)
     branch = getattr(args, "branch", "") or current_branch()
+    junit = getattr(args, "junit", "") or ""
+    change_record = getattr(args, "change_record", "") or ""
+    sessions: list[dict[str, Any]] = []
+    on_report = None
+    if change_record:
+        from .review_gate import session_entries
+
+        def on_report(
+            report: ReviewReport, source: TraceStore, checkpoints: Mapping[str, Sequence[str]],
+        ) -> None:
+            sessions[:] = session_entries(report, source, checkpoints)
     try:
         changed = pr_changed_files(external.commits if external else "")
         linked = link_sessions(
@@ -2459,7 +2492,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         report, _ = report_by_evidence_order(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, use_entire=use_entire, from_note=from_note,
-            rev_range=rev_range, changed_files=changed,
+            rev_range=rev_range, changed_files=changed, on_report=on_report,
         )
         if publish:
             from .review_note import PUSH_HINT, publish_note
@@ -2477,14 +2510,13 @@ def cmd_review(args: argparse.Namespace) -> int:
         sys.stderr.write(f"review: {exc}\n")
         return 2
 
-    junit = getattr(args, "junit", "") or ""
-    if junit:
-        from .review_gate import write_gate_outputs
+    if junit or change_record:
+        from .review_gate import GateOutputError, write_gate_outputs
 
         try:
-            write_gate_outputs(report, junit=junit)
-        except (OSError, ValueError) as exc:
-            sys.stderr.write(f"review: cannot write --junit: {exc}\n")
+            write_gate_outputs(report, junit=junit, change_record=change_record, sessions=sessions)
+        except GateOutputError as exc:
+            sys.stderr.write(f"review: {exc}\n")
             return 2
 
     output = getattr(args, "format", "text")

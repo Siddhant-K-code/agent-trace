@@ -732,6 +732,37 @@ Pipelines and Bitbucket Pipelines build a merge commit, which carries no note,
 so there also pass `--commits origin/<target>..HEAD` and fetch enough history
 for that range (Azure checks out one commit unless `fetchDepth: 0` is set).
 
+### Change record
+
+`--change-record FILE` writes one `agent-strace-change-record/v1` JSON record
+for the pull or merge request. Change-management controls such as SOC 2 CC8.1
+and ISO/IEC 27001:2022 Annex A 8.32 ask who requested a change, what it
+touched, how it was tested and who approved it. An auditor samples a change
+and follows it from the request to its approval and pipeline. The record is
+the agent part of that trail. Keep it as a pipeline artifact.
+
+| Field | Holds |
+|---|---|
+| `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions (including a merge queue run, which names its pull request), GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. Outside CI, only the head SHA. |
+| `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. |
+| `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate |
+| `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. |
+| `gate` | result, exit code, threshold and failing findings, plus the cognitive debt and disclosure results when those checks are on |
+| `maps_to` | the criteria the record is evidence toward. It is not an attestation that they are met. |
+| `limits` | what the record does not show, such as a weakly linked session, an author-reported one or an unattributed one |
+| `integrity` | `record_sha256` over the record without that field |
+
+`source_trace_sha256` equals the value in that session's evidence packet
+manifest, so the record, the packet and the trace can be matched later.
+`driven_by` is written only from explicit attribution (actor, engineer, user
+or git author), never from an OS user or host name. The record holds no prompt
+text, command strings or generation time, so the same review gives the same
+record.
+
+Like `--junit`, the record is written before the review prints, and only when
+the review exits `0` or `1`. With both flags, both files are written or
+neither is.
+
 ## Review notes
 
 The trace directory stays on your machine. A review note carries the review

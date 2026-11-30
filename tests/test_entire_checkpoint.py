@@ -760,6 +760,24 @@ class TestReviewWithEntire(_EntireRepo):
         self.assertIn("| partial | high |", evidence)
         self.assertIn("Linked by: entire checkpoint.", evidence)
 
+    def test_change_record_names_the_checkpoint(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        path = self.tmp / "change.json"
+        code, _, err = self.review("--entire", "--change-record", str(path))
+        self.assertEqual((code, err), (0, ""))
+        record = json.loads(path.read_text(encoding="utf-8"))
+        [session] = record["agent_involvement"]["sessions"]
+        self.assertEqual(
+            (session["session_id"], session["link_strength"], session["evidence_source"],
+             session["entire_checkpoints"]),
+            (LOCAL, "strong", "entire_checkpoint", [CLAUDE_ID]),
+        )
+        self.assertRegex(session["source_trace_sha256"], r"^sha256:[0-9a-f]{64}$")
+        self.assertTrue(any("Entire checkpoint the author pushed" in line
+                            for line in record["limits"]))
+        self.assertFalse(Path(self.trace_dir).exists())
+
     def test_range_over_the_commit_cap_exits_2(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
         self.linked_commit(CLAUDE_ID)

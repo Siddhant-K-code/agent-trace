@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import io
+import json
 import os
+import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from unittest.mock import patch
 
 from agent_trace.cli import build_parser
 from agent_trace.disclosure_check import DisclosureResult
-from agent_trace.review_gate import render_junit
+from agent_trace.evidence_packet import build_evidence_packet, canonical_digest
+from agent_trace.fileutil import commit_atomic
+from agent_trace.review_gate import (
+    CHANGE_RECORD_SCHEMA,
+    CHANGE_SECTIONS,
+    build_change_record,
+    change_context,
+    render_junit,
+    session_entries,
+)
+from agent_trace.review_note import NoteEvidence
 from agent_trace.reviewability import (
     FINDING_LABELS,
     FINDINGS,
@@ -27,9 +40,18 @@ from agent_trace.reviewability import (
 from agent_trace.store import TraceStore
 
 try:
-    from test_reviewability import BRANCH, SECRET_PROMPT, _good_session
+    from test_reviewability import BRANCH, SECRET_PROMPT, _Builder, _good_session
 except ImportError:  # pragma: no cover - run as a package module
-    from tests.test_reviewability import BRANCH, SECRET_PROMPT, _good_session
+    from tests.test_reviewability import BRANCH, SECRET_PROMPT, _Builder, _good_session
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+MERGE_SHA = "fedcba9876543210fedcba9876543210fedcba98"
+# What a change record names when no CI system is detected.
+LOCAL_CHANGE = {
+    "forge": None, "ci": None, "repository": None, "id": None, "url": None,
+    "source_branch": None, "target_branch": None, "head_sha": SHA, "event": None,
+    "pipeline_url": None,
+}
 
 
 def _suite(xml: str) -> tuple[ET.Element, ET.Element]:
@@ -199,6 +221,282 @@ class TestJUnit(_Case):
         self.assertIsNone(suite.find(".//evil"))
 
 
+def _ci_env(**values: str):
+    """Patch the environment to hold only *values* and what git needs."""
+    env = {
+        key: os.environ[key] for key in ("PATH", "HOME", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP")
+        if key in os.environ
+    }
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, **values)
+    return patch.dict(os.environ, env, clear=True)
+
+
+class TestChangeContext(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def event(self, payload: dict) -> str:
+        path = os.path.join(self.tmp.name, "event.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        return path
+
+    def github(self, payload: dict, **values: str):
+        return _ci_env(
+            GITHUB_ACTIONS="true", GITHUB_REPOSITORY="octo/app", GITHUB_RUN_ID="55",
+            GITHUB_EVENT_PATH=self.event(payload), GITHUB_SHA=MERGE_SHA, **values,
+        )
+
+    def test_github_pull_request(self):
+        payload = {"pull_request": {
+            "number": 12, "head": {"ref": "agent/fix", "sha": SHA}, "base": {"ref": "main"},
+        }}
+        with self.github(payload, GITHUB_EVENT_NAME="pull_request"):
+            change = change_context()
+        self.assertEqual(change, {
+            "forge": "github", "ci": "github-actions", "repository": "octo/app", "id": "12",
+            "url": "https://github.com/octo/app/pull/12", "source_branch": "agent/fix",
+            "target_branch": "main", "head_sha": SHA, "event": "pull_request",
+            "pipeline_url": "https://github.com/octo/app/actions/runs/55",
+        })
+
+    def test_github_merge_queue_names_the_pull_request(self):
+        queue = f"gh-readonly-queue/main/pr-34-{SHA}"
+        payload = {"merge_group": {
+            "head_ref": f"refs/heads/{queue}", "base_ref": "refs/heads/main", "head_sha": MERGE_SHA,
+        }}
+        with self.github(payload, GITHUB_EVENT_NAME="merge_group"):
+            change = change_context()
+        self.assertEqual(change["id"], "34")
+        self.assertEqual(change["url"], "https://github.com/octo/app/pull/34")
+        self.assertEqual(change["source_branch"], queue)
+        self.assertEqual(change["target_branch"], "main")
+        self.assertEqual(change["head_sha"], MERGE_SHA)
+        payload["merge_group"]["head_ref"] = "refs/heads/some-other-queue"
+        with self.github(payload, GITHUB_EVENT_NAME="merge_group"):
+            self.assertIsNone(change_context()["id"])
+
+    def test_github_push(self):
+        with self.github({}, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main"):
+            change = change_context()
+        self.assertEqual(
+            (change["id"], change["url"], change["source_branch"], change["head_sha"]),
+            (None, None, "main", MERGE_SHA),
+        )
+        with self.github({}, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1"):
+            self.assertIsNone(change_context()["source_branch"])
+
+    def test_gitlab_merge_request_names_the_head_not_the_merge_commit(self):
+        with _ci_env(
+            GITLAB_CI="true", CI_PROJECT_PATH="group/app", CI_MERGE_REQUEST_IID="8",
+            CI_MERGE_REQUEST_PROJECT_URL="https://gitlab.example/group/app/",
+            CI_MERGE_REQUEST_SOURCE_BRANCH_NAME="agent/fix",
+            CI_MERGE_REQUEST_TARGET_BRANCH_NAME="main",
+            CI_MERGE_REQUEST_SOURCE_BRANCH_SHA=SHA, CI_COMMIT_SHA=MERGE_SHA,
+            CI_PIPELINE_SOURCE="merge_request_event",
+            CI_PIPELINE_URL="https://gitlab.example/group/app/-/pipelines/9",
+        ):
+            change = change_context()
+        self.assertEqual(change, {
+            "forge": "gitlab", "ci": "gitlab-ci", "repository": "group/app", "id": "8",
+            "url": "https://gitlab.example/group/app/-/merge_requests/8",
+            "source_branch": "agent/fix", "target_branch": "main", "head_sha": SHA,
+            "event": "merge_request_event",
+            "pipeline_url": "https://gitlab.example/group/app/-/pipelines/9",
+        })
+
+    def test_bitbucket_pull_request(self):
+        with _ci_env(
+            BITBUCKET_BUILD_NUMBER="3", BITBUCKET_REPO_FULL_NAME="team/app", BITBUCKET_PR_ID="4",
+            BITBUCKET_BRANCH="agent/fix", BITBUCKET_PR_DESTINATION_BRANCH="main",
+            BITBUCKET_COMMIT=SHA,
+        ):
+            change = change_context()
+        self.assertEqual(change, {
+            "forge": "bitbucket", "ci": "bitbucket-pipelines", "repository": "team/app",
+            "id": "4", "url": "https://bitbucket.org/team/app/pull-requests/4",
+            "source_branch": "agent/fix", "target_branch": "main", "head_sha": SHA,
+            "event": "pull_request",
+            "pipeline_url": "https://bitbucket.org/team/app/pipelines/results/3",
+        })
+
+    def test_azure_pipelines_for_github_and_azure_repos(self):
+        common = dict(
+            TF_BUILD="True", SYSTEM_COLLECTIONURI="https://dev.azure.com/org/",
+            SYSTEM_TEAMPROJECT="My Project", BUILD_BUILDID="77", BUILD_REASON="PullRequest",
+            BUILD_REPOSITORY_NAME="app", SYSTEM_PULLREQUEST_PULLREQUESTID="900",
+            SYSTEM_PULLREQUEST_SOURCECOMMITID=SHA, BUILD_SOURCEVERSION=MERGE_SHA,
+            BUILD_SOURCEBRANCH="refs/pull/5/merge",
+        )
+        with _ci_env(
+            **common, BUILD_REPOSITORY_PROVIDER="GitHub",
+            BUILD_REPOSITORY_URI="https://github.com/octo/app.git",
+            SYSTEM_PULLREQUEST_PULLREQUESTNUMBER="5",
+            SYSTEM_PULLREQUEST_SOURCEBRANCH="agent/fix", SYSTEM_PULLREQUEST_TARGETBRANCH="main",
+        ):
+            change = change_context()
+        self.assertEqual(change, {
+            "forge": "github", "ci": "azure-pipelines", "repository": "app", "id": "5",
+            "url": "https://github.com/octo/app/pull/5", "source_branch": "agent/fix",
+            "target_branch": "main", "head_sha": SHA, "event": "PullRequest",
+            "pipeline_url": "https://dev.azure.com/org/My%20Project/_build/results?buildId=77",
+        })
+        with _ci_env(
+            **common, BUILD_REPOSITORY_PROVIDER="TfsGit",
+            BUILD_REPOSITORY_URI="https://dev.azure.com/org/My%20Project/_git/app",
+            SYSTEM_PULLREQUEST_SOURCEBRANCH="refs/heads/agent/fix",
+            SYSTEM_PULLREQUEST_TARGETBRANCH="refs/heads/main",
+        ):
+            change = change_context()
+        self.assertEqual(
+            (change["forge"], change["id"], change["url"], change["source_branch"],
+             change["target_branch"], change["head_sha"]),
+            ("azure-repos", "900",
+             "https://dev.azure.com/org/My%20Project/_git/app/pullrequest/900",
+             "agent/fix", "main", SHA),
+        )
+
+    def test_gerrit(self):
+        with _ci_env(
+            GERRIT_CHANGE_NUMBER="1234", GERRIT_PATCHSET_NUMBER="3", GERRIT_PROJECT="app",
+            GERRIT_BRANCH="main", GERRIT_PATCHSET_REVISION=SHA,
+            GERRIT_CHANGE_URL="https://review.example/c/app/+/1234",
+            GERRIT_EVENT_TYPE="patchset-created", JENKINS_URL="https://ci.example/",
+            BUILD_URL="https://ci.example/job/app/9/",
+        ):
+            change = change_context()
+        self.assertEqual(change, {
+            "forge": "gerrit", "ci": "jenkins", "repository": "app", "id": "1234,3",
+            "url": "https://review.example/c/app/+/1234", "source_branch": None,
+            "target_branch": "main", "head_sha": SHA, "event": "patchset-created",
+            "pipeline_url": "https://ci.example/job/app/9/",
+        })
+
+    def test_outside_ci_names_only_the_local_head(self):
+        repo = self.tmp.name
+        with _ci_env(
+            GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+            GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
+        ):
+            subprocess.run(["git", "init", "-q", "--template=", repo], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-q", "--allow-empty", "-m", "x"],
+                           check=True)
+            head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            change = change_context(repo)
+        self.assertEqual(change, {**LOCAL_CHANGE, "head_sha": head})
+        with _ci_env():
+            self.assertEqual(change_context(os.path.join(repo, "missing")),
+                             {**LOCAL_CHANGE, "head_sha": None})
+
+
+class TestChangeRecord(_Case):
+    def record(self, report, change=None, checkpoints=None):
+        sessions = session_entries(report, self.store, checkpoints)
+        return build_change_record(report, sessions, change=change or dict(LOCAL_CHANGE))
+
+    def test_record_holds_the_evidence_and_no_prompt_or_command(self):
+        sid = _good_session(self.store)
+        report = self.report(sid)
+        record = self.record(report)
+        self.assertEqual(record["schema"], CHANGE_RECORD_SCHEMA)
+        self.assertEqual(record["generated_by"]["command"], "review")
+        self.assertEqual(list(record["evidence"]), [CHANGE_SECTIONS[name][0] for name in FINDINGS])
+        testing = record["evidence"]["testing"]
+        self.assertEqual(testing["finding"], "validation")
+        self.assertFalse(testing["fails_gate"])
+        self.assertEqual(record["gate"]["result"], "pass")
+        self.assertEqual(record["gate"]["exit_code"], 0)
+        self.assertEqual(record["approval"], {"recorded": False, "join_on": {
+            "forge": None, "repository": None, "change_id": None, "head_sha": SHA,
+        }})
+        [session] = record["agent_involvement"]["sessions"]
+        self.assertEqual(
+            (session["session_id"], session["link"], session["link_strength"],
+             session["evidence_source"], session["agent"], session["started_at"]),
+            (sid, "branch", "strong", "trace", "claude-code", "1970-01-01T00:16:40Z"),
+        )
+        packet = build_evidence_packet(self.store, sid)
+        self.assertEqual(session["source_trace_sha256"],
+                         packet.manifest["integrity"]["source_trace_sha256"])
+        unsigned = {key: value for key, value in record["integrity"].items()
+                    if key != "record_sha256"}
+        self.assertEqual(record["integrity"]["record_sha256"],
+                         canonical_digest({**record, "integrity": unsigned}))
+        text = json.dumps(record)
+        for secret in (SECRET_PROMPT, "pytest tests -q", "ruff check src", "also run the linter"):
+            self.assertNotIn(secret, text)
+        # No generation time: the same review gives the same record.
+        self.assertEqual(record, self.record(self.report(sid)))
+
+    def test_failing_finding_is_marked(self):
+        sid = _good_session(self.store)
+        record = self.record(self.report(sid, threshold=load_threshold(fail_on="partial")))
+        self.assertEqual(record["gate"]["result"], "fail")
+        self.assertEqual(record["gate"]["exit_code"], 1)
+        self.assertEqual(record["gate"]["failing"], ["evidence"])
+        self.assertTrue(record["evidence"]["evidence_health"]["fails_gate"])
+
+    def test_limits_name_weak_links_and_unattributed_sessions(self):
+        driven = _Builder(self.store, "driven0001aa", attribution={"actor_id": "octocat"})
+        driven.prompt()
+        driven.save()
+        host = _Builder(self.store, "hostuser01aa",
+                        attribution={"os_user": "dev", "hostname": "laptop"})
+        host.prompt()
+        host.save()
+        record = self.record(self.report("driven0001aa", "hostuser01aa", link="commit_time"))
+        sessions = record["agent_involvement"]["sessions"]
+        self.assertEqual([s["driven_by"] for s in sessions], ["octocat", None])
+        self.assertEqual({s["link_strength"] for s in sessions}, {"weak"})
+        text = json.dumps(record)
+        self.assertNotIn("laptop", text)
+        limits = record["limits"]
+        self.assertIn("No CI system was detected, so the change and pipeline are not named.",
+                      limits)
+        self.assertEqual(sum("Confirm it belongs to this change." in line for line in limits), 2)
+        self.assertEqual(sum(line.startswith("Who drove 1 session(s)") for line in limits), 1)
+
+    def test_no_sessions(self):
+        record = self.record(self.report(), change={**LOCAL_CHANGE, "forge": "github"})
+        self.assertEqual(record["agent_involvement"]["sessions"], [])
+        self.assertEqual(record["agent_involvement"]["evidence"], "none")
+        self.assertIn(
+            "No agent session was linked. That does not show that no agent took part.",
+            record["limits"],
+        )
+        self.assertFalse(any("No CI system" in line for line in record["limits"]))
+
+    def test_review_note_session_is_described_from_the_note(self):
+        sid = _good_session(self.store)
+        note = {"sessions": [{
+            "session_id": sid, "event_count": 9, "events_sha256": "a" * 64, "chain": "b" * 64,
+        }]}
+        report = self.report(sid, link="note", note=NoteEvidence(
+            "used", note=note, match="head", commit=SHA,
+        ))
+        empty = TraceStore(os.path.join(self.tmp.name, "empty"))
+        sessions = session_entries(report, empty)
+        [session] = build_change_record(report, sessions, change=dict(LOCAL_CHANGE))[
+            "agent_involvement"]["sessions"]
+        self.assertEqual(session["evidence_source"], "review_note")
+        self.assertEqual(session["review_note"], {
+            "commit": SHA, "match": "head", "event_count": 9, "events_sha256": "a" * 64,
+            "chain": "b" * 64,
+        })
+        self.assertIsNone(session["source_trace_sha256"])
+        limits = build_change_record(report, sessions, change=dict(LOCAL_CHANGE))["limits"]
+        self.assertTrue(any("author-reported and unsigned" in line for line in limits))
+        self.assertFalse(any("no source trace digest" in line for line in limits))
+
+    def test_text_that_is_not_unicode_is_escaped(self):
+        sid = _good_session(self.store)
+        record = self.record(self.report(sid, branch="agent/\udcff"))
+        json.dumps(record, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(record["agent_involvement"]["linked_branch"], "agent/\\udcff")
+
+
 class TestReviewJUnitFlag(_Case):
     def run_review(self, *argv):
         args = build_parser().parse_args(["--trace-dir", str(self.store.base_dir), "review", *argv])
@@ -234,6 +532,83 @@ class TestReviewJUnitFlag(_Case):
         path = os.path.join(self.tmp.name, "review.junit.xml")
         code, _, _ = self.run_review("nosuchsession", "--junit", path)
         self.assertEqual(code, 2)
+        self.assertFalse(os.path.exists(path))
+
+
+class TestReviewChangeRecordFlag(TestReviewJUnitFlag):
+    def run_review(self, *argv):
+        with patch("agent_trace.review_gate.change_context", return_value=dict(LOCAL_CHANGE)):
+            return super().run_review(*argv)
+
+    def test_writes_both_files(self):
+        sid = _good_session(self.store)
+        junit = os.path.join(self.tmp.name, "out", "review.junit.xml")
+        path = os.path.join(self.tmp.name, "out", "change.json")
+        for argv, expected in (((), 0), (("--fail-on", "partial"), 1)):
+            with self.subTest(argv=argv):
+                code, out, _ = self.run_review("--junit", junit, "--change-record", path, *argv)
+                self.assertEqual(code, expected)
+                self.assertIn("Reviewability:", out)
+                with open(path, encoding="utf-8") as handle:
+                    record = json.load(handle)
+                self.assertEqual(record["gate"]["exit_code"], code)
+                [session] = record["agent_involvement"]["sessions"]
+                self.assertEqual(session["session_id"], sid)
+                self.assertIsNotNone(session["source_trace_sha256"])
+                self.assertTrue(os.path.exists(junit))
+
+    def test_a_failed_write_leaves_neither_file(self):
+        _good_session(self.store)
+        junit = os.path.join(self.tmp.name, "review.junit.xml")
+        blocker = os.path.join(self.tmp.name, "file")
+        with open(blocker, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        code, out, err = self.run_review(
+            "--junit", junit, "--change-record", os.path.join(blocker, "change.json"),
+        )
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("review: cannot write --change-record:", err)
+        self.assertFalse(os.path.exists(junit))
+
+    def test_a_failed_write_keeps_an_existing_file(self):
+        _good_session(self.store)
+        junit = os.path.join(self.tmp.name, "review.junit.xml")
+        with open(junit, "w", encoding="utf-8") as handle:
+            handle.write("previous run")
+        blocker = os.path.join(self.tmp.name, "file")
+        with open(blocker, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        before = sorted(os.listdir(self.tmp.name))
+        code, out, _err = self.run_review(
+            "--junit", junit, "--change-record", os.path.join(blocker, "change.json"),
+        )
+        self.assertEqual((code, out), (2, ""))
+        with open(junit, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "previous run")
+        # The staged file is gone too.
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), before)
+
+    def test_a_failed_rename_removes_the_file_written(self):
+        _good_session(self.store)
+        junit = os.path.join(self.tmp.name, "review.junit.xml")
+        record = os.path.join(self.tmp.name, "change.json")
+        before = sorted(os.listdir(self.tmp.name))
+
+        def commit(temporary, path):
+            if str(path) == record:
+                raise OSError("rename failed")
+            commit_atomic(temporary, path)
+
+        with patch("agent_trace.review_gate.commit_atomic", side_effect=commit):
+            code, out, err = self.run_review("--junit", junit, "--change-record", record)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("review: cannot write --change-record: rename failed", err)
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), before)
+        _good_session(self.store)
+        path = os.path.join(self.tmp.name, "review.out")
+        code, out, err = self.run_review("--junit", path, "--change-record", "./review.out")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("review: --junit and --change-record name the same file", err)
         self.assertFalse(os.path.exists(path))
 
 

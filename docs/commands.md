@@ -3397,7 +3397,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--agent-trace-records FILE]
                     [--publish-note | --from-note] [--entire]
                     [--disclosure off|report|check] [--pr-body FILE]
-                    [--junit FILE]
+                    [--junit FILE] [--change-record FILE]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
 validation, stewardship, and evidence health. Each finding has a status
@@ -3427,6 +3427,7 @@ never printed. See [review.md](review.md).
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
 | `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. With `--from-note`, the review note is read when no checkpoint session is. Needs `--commits`; cannot be combined with `--publish-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
 | `--junit FILE` | Also write the review as JUnit XML, for the test report and merge check of GitLab, Azure Pipelines, Bitbucket Pipelines, Jenkins or any CI that reads JUnit. See [gate merges on any forge](review.md#gate-merges-on-any-forge). |
+| `--change-record FILE` | Also write a JSON change record of the pull or merge request, for change-management evidence. See [change record](review.md#change-record). |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3537,11 +3538,21 @@ the linked sessions. The file holds no prompt text, command strings or
 timestamps. It is written before the review prints, and only when the review
 exits `0` or `1`: when the review exits `2`, an existing file is left as it was.
 
+`--change-record` writes one `agent-strace-change-record/v1` JSON record: the
+pull or merge request and pipeline, read from the CI environment; each linked
+session with its link, evidence source and `source_trace_sha256`, the digest
+its evidence packet records; the five findings as request, scope, testing,
+human oversight and evidence health; the gate result; the keys to join the
+forge's approval on; and what the record does not show. It holds no prompt
+text, command strings or generation time. It is written like `--junit`, and
+with both flags both files are written or neither is. The two flags cannot
+name the same file.
+
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,
 unreadable `--pr-body`, a `--commits` value that is not a revision range,
 `--publish-note` with `--from-note`, a note that could not be published, or a
-`--junit` file that could not be written.
+`--junit` or `--change-record` file that could not be written.
 
 ### `sample`
 ```
