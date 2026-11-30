@@ -30,6 +30,10 @@
 #   REVIEW_STRICT_LINKS      true to pass --strict-links, so a session linked by
 #                            time, another branch, or an unknown repository is
 #                            refused; false (default)
+#   REVIEW_CI_CHECKS         true to pass --ci-checks, so the check reads the
+#                            check runs and statuses on the head commit; false
+#                            (default) (check). The step reads CI once: its
+#                            runs share it through AGENT_STRACE_CI_CHECKS_CACHE
 #   COGNITIVE_DEBT_MODE      false, report, check, or auto (default): auto is false
 #                            on pull_request, pull_request_target and
 #                            merge_group, else report
@@ -50,6 +54,7 @@ output_file="${GITHUB_OUTPUT:-/dev/null}"
 cognitive_mode="${COGNITIVE_DEBT_MODE:-auto}"
 note_mode="${REVIEW_NOTE:-true}"
 strict_mode="${REVIEW_STRICT_LINKS:-false}"
+ci_mode="${REVIEW_CI_CHECKS:-false}"
 fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"
 notes_ref="refs/notes/agent-strace"
 git_ai_ref="refs/notes/ai"
@@ -226,6 +231,16 @@ check_strict_mode() {
     true | false) ;;
     *)
       echo "::error::review-strict-links must be true or false."
+      exit 2
+      ;;
+  esac
+}
+
+check_ci_mode() {
+  case "$ci_mode" in
+    true | false) ;;
+    *)
+      echo "::error::review-ci-checks must be true or false."
       exit 2
       ;;
   esac
@@ -613,6 +628,7 @@ check() {
   check_cognitive_mode
   check_note_mode
   check_strict_mode
+  check_ci_mode
   check_fetch_mode
   merge_group_commits notice
   mkdir -p "$dir" || exit 2
@@ -658,6 +674,15 @@ check() {
   fi
   if [ "$strict_mode" = "true" ]; then
     args+=(--strict-links)
+  fi
+  ci_cache=""
+  if [ "$ci_mode" = "true" ]; then
+    args+=(--ci-checks)
+    # The review runs and the PR comment below share one CI read, so they
+    # agree. The file is new for each step: CI can change between steps.
+    ci_cache="$base_tmp/agent-trace-ci-checks-$$.json"
+    rm -f "$ci_cache"
+    export AGENT_STRACE_CI_CHECKS_CACHE="$ci_cache"
   fi
   args+=(--evidence-packet "$packet")
   if [ "$cognitive_mode" != "false" ]; then
@@ -734,6 +759,9 @@ check() {
     fi
   fi
 
+  if [ -n "$ci_cache" ]; then
+    rm -f "$ci_cache"
+  fi
   if [ "$status" -eq 0 ]; then
     emit passed true
   else

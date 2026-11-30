@@ -23,6 +23,16 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence, TextIO
 
 from .approval import list_requests
+from .ci_crosscheck import (
+    CIResult,
+    Claim,
+    apply_crosscheck,
+    ci_line,
+    claim_phrase,
+    crosscheck_line,
+    read_ci,
+    reads_ci,
+)
 from .correlation import correlate_tool_events
 from .cognitive_debt import _remote_identity
 from .disclosure_check import (
@@ -1217,11 +1227,26 @@ def _is_write(event: TraceEvent) -> bool:
     )
 
 
-def assess_validation(sessions: Sequence[_Session]) -> Finding:
+def assess_validation(sessions: Sequence[_Session], ci: CIResult | None = None) -> Finding:
+    """Grade the test and check runs in the sessions.
+
+    The latest "tests passed" claim in assistant text is checked against the
+    runs, and with *ci* against the CI state of the head commit. See
+    :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
+    """
+    finding, runs, claim, tool_calls = _validation(sessions)
+    return apply_crosscheck(finding, runs, claim, tool_calls=tool_calls, ci=ci)
+
+
+def _validation(
+    sessions: Sequence[_Session],
+) -> tuple[Finding, list[dict[str, Any]], Claim | None, int]:
     if not sessions:
-        return _inconclusive("validation", "No session is linked, so no test runs were found.")
+        finding = _inconclusive("validation", "No session is linked, so no test runs were found.")
+        return finding, [], None, 0
     runs: list[dict[str, Any]] = []
     writes: list[tuple[tuple[float, int, int], str]] = []
+    claim: Claim | None = None
     shell_calls = 0
     tool_calls = 0
     for rank, session in enumerate(_ordered(sessions)):
@@ -1236,6 +1261,11 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
             key = (float(session.events[done].timestamp), rank, done)
             if event.event_type == EventType.TOOL_CALL:
                 tool_calls += 1
+            if event.event_type == EventType.ASSISTANT_RESPONSE and isinstance(event.data, dict):
+                phrase = claim_phrase(event.data.get("text"))
+                if phrase and (claim is None or key > claim.key):
+                    claim = Claim(phrase, session.session_id, key)
+                continue
             if _is_apply_patch(event):
                 # A hooked Codex patch keeps its text in ``command``; it is not a
                 # shell run. A failed or declined patch changed nothing.
@@ -1292,9 +1322,11 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
                 f"No known test or check command among "
                 f"{_plural(shell_calls, 'shell command')}."
             )
-            return Finding("validation", "missing", "medium", source, detail, facts)
+            finding = Finding("validation", "missing", "medium", source, detail, facts)
+            return finding, runs, claim, tool_calls
         detail = "No tool calls captured, so test runs cannot be assessed."
-        return Finding("validation", "inconclusive", "low", source, detail, facts)
+        finding = Finding("validation", "inconclusive", "low", source, detail, facts)
+        return finding, runs, claim, tool_calls
 
     runs.sort(key=lambda item: item["key"])
     latest: dict[str, dict[str, Any]] = {}
@@ -1340,8 +1372,12 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
         ) + "."
     if all(run["outcome"] == "passed" for run in final) and not stale:
         exact = all(run["exit_code"] is not None for run in final)
-        return Finding("validation", "present", "high" if exact else "medium", source, detail, facts)
-    return Finding("validation", "partial", "medium", source, detail, facts)
+        finding = Finding(
+            "validation", "present", "high" if exact else "medium", source, detail, facts,
+        )
+    else:
+        finding = Finding("validation", "partial", "medium", source, detail, facts)
+    return finding, runs, claim, tool_calls
 
 
 def assess_stewardship(sessions: Sequence[_Session], store: TraceStore) -> Finding:
@@ -1913,8 +1949,15 @@ def _with_pr_files(
 
 
 def _capped(findings: Sequence[Finding]) -> tuple[Finding, ...]:
-    """Lower every confidence to low, for a weak link."""
-    return tuple(replace(finding, confidence="low") for finding in findings)
+    """Lower every confidence to low, for a weak link, with the cross-check's."""
+    capped = []
+    for finding in findings:
+        facts = finding.facts
+        crosscheck = facts.get("crosscheck")
+        if isinstance(crosscheck, dict) and crosscheck.get("confidence"):
+            facts = {**facts, "crosscheck": {**crosscheck, "confidence": "low"}}
+        capped.append(replace(finding, confidence="low", facts=facts))
+    return tuple(capped)
 
 
 def build_report(
@@ -1928,14 +1971,16 @@ def build_report(
     external: ExternalEvidence | None = None,
     disclosure: DisclosureConfig | None = None,
     changed_files: Sequence[str] | None = None,
+    ci: CIResult | None = None,
 ) -> ReviewReport:
+    """Grade the linked sessions. *ci* is the head commit's CI from --ci-checks."""
     matrix = matrix or load_capture_matrix()
     sessions = _load_sessions(store, linked, matrix)
     scope = _with_external_scope(assess_scope(sessions), sessions, external)
     findings = (
         assess_rationale(sessions),
         _with_pr_files(scope, sessions, changed_files),
-        assess_validation(sessions),
+        assess_validation(sessions, ci),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
     )
@@ -2135,6 +2180,9 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             more = f" (+{count - len(shown)} more)" if count > len(shown) else ""
             named = ", ".join(inert(path) for path in shown)
             w(f"  {_NOT_WRITTEN} ({count} of {total}): {named}{more}\n")
+        for line in (crosscheck_line(finding.facts), ci_line(finding.facts)):
+            if line:
+                w(f"  {line}\n")
         w(f"  Source: {inert(finding.source)}\n")
     if report.external is not None:
         w(f"\nExternal evidence ({report.external.inputs()}):\n")
@@ -2154,7 +2202,10 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
         for label, value in _artifact_lines(
                 report.artifacts, markdown=False, sessions=report.sessions):
             w(f"{label + ':':<16} {value}\n")
-    w("\nCaptured evidence only. CI results are not read. See docs/review.md.\n")
+    if report_reads_ci(report):
+        w("\nCaptured evidence and CI on the head commit. See docs/review.md.\n")
+    else:
+        w("\nCaptured evidence only. CI results are not read. See docs/review.md.\n")
 
 
 def _artifact_lines(
@@ -2312,10 +2363,14 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             for label, value in _artifact_lines(
                 report.artifacts, markdown=True, sessions=report.sessions)
         )
+    validation = (
+        "Validation is also checked against CI on the head commit."
+        if report_reads_ci(report) else "Validation is in-session only, not CI."
+    )
     lines.extend([
         "",
-        "<sub>Deterministic summary of captured session evidence. Validation is "
-        "in-session only, not CI. Missing capture is reported, not guessed. "
+        f"<sub>Deterministic summary of captured session evidence. {validation} "
+        "Missing capture is reported, not guessed. "
         f"[How to read this]({DOCS_URL})</sub>",
         "",
     ])
@@ -2355,6 +2410,23 @@ def add_link_arguments(parser: argparse.ArgumentParser) -> None:
         help="review only sessions named, matched by branch, or that wrote the PR's files "
              "in this repository; refuse a session linked by time, recorded on another "
              "branch, or not known to be from this repository",
+    )
+
+
+def add_ci_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the CI flag shared by ``review`` and ``pr-comment --review``."""
+    parser.add_argument(
+        "--ci-checks", dest="ci_checks", action="store_true",
+        help="also read the GitHub check runs and commit statuses on the head commit and "
+             "check the session's test runs and claims against them (needs GITHUB_TOKEN "
+             "or GH_TOKEN with checks: read and statuses: read)",
+    )
+
+
+def report_reads_ci(report: ReviewReport) -> bool:
+    """True when the report's validation finding holds CI read by --ci-checks."""
+    return any(
+        finding.name == "validation" and reads_ci(finding.facts) for finding in report.findings
     )
 
 
@@ -2424,6 +2496,7 @@ def _entire_report(
     fallback: str = "agent-trace sessions",
     on_report: ReportCallback | None = None,
     workspace_id: str = "",
+    ci: CIResult | None = None,
 ) -> ReviewReport | None:
     """Review the Entire checkpoints the range links to. None if none was read.
 
@@ -2441,7 +2514,7 @@ def _entire_report(
         ]
         report = build_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
-            disclosure=disclosure, changed_files=changed_files,
+            disclosure=disclosure, changed_files=changed_files, ci=ci,
         )
         if on_report is not None:
             on_report(report, store, {s.meta.session_id: s for s in read.sessions})
@@ -2450,14 +2523,17 @@ def _entire_report(
 
 def evidence_args_error(
     *, use_entire: bool, rev_range: str, publish: bool = False, from_note: bool = False,
+    ci_checks: bool = False,
 ) -> str | None:
     """Return why the evidence flags of ``review`` or ``pr-comment --review`` conflict.
 
     ``--entire`` and ``--from-note`` combine: the note is read only when no
-    Entire session is.
+    Entire session is. A published note records the sessions, not CI.
     """
     if publish and from_note:
         return "--publish-note and --from-note cannot be combined"
+    if publish and ci_checks:
+        return "--publish-note and --ci-checks cannot be combined"
     if use_entire and publish:
         return "--entire cannot be combined with --publish-note"
     if use_entire and not rev_range:
@@ -2481,6 +2557,7 @@ def report_by_evidence_order(
     changed_files: Sequence[str] | None = None,
     on_report: ReportCallback | None = None,
     strict_links: bool = False,
+    ci: CIResult | None = None,
 ) -> tuple[ReviewReport, str]:
     """Build the report from the first evidence that can be read.
 
@@ -2490,6 +2567,7 @@ def report_by_evidence_order(
     *from_note*, the review note, which is read when no Entire session was.
     With *strict_links*, weakly linked sessions are refused first, so the
     Entire checkpoints or the review note can still be read in their place.
+    *ci*, read by ``--ci-checks``, goes to the validation finding.
     Returns the report and its source:
     ``"entire"``, ``"note"`` or ``"sessions"``.
 
@@ -2503,7 +2581,7 @@ def report_by_evidence_order(
             store, kept, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, use_entire=use_entire, from_note=from_note,
             rev_range=rev_range, prog=prog, changed_files=changed_files,
-            on_report=on_report,
+            on_report=on_report, ci=ci,
         )
         return replace(report, strict_links=True, refused=refused), source
     if use_entire and any(item.link in _STRONG_LINKS for item in linked):
@@ -2518,7 +2596,7 @@ def report_by_evidence_order(
             disclosure=disclosure, changed_files=changed_files, prog=prog,
             # report_with_note reads linked sessions before the note.
             fallback="the review note" if from_note and not linked else "agent-trace sessions",
-            on_report=on_report, workspace_id=store.workspace_id,
+            on_report=on_report, workspace_id=store.workspace_id, ci=ci,
         )
         if report is not None:
             return report, "entire"
@@ -2527,13 +2605,13 @@ def report_by_evidence_order(
 
         report = report_with_note(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
-            disclosure=disclosure, changed_files=changed_files,
+            disclosure=disclosure, changed_files=changed_files, ci=ci,
         )
         source = "note"
     else:
         report = build_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
-            disclosure=disclosure, changed_files=changed_files,
+            disclosure=disclosure, changed_files=changed_files, ci=ci,
         )
         source = "sessions"
     if on_report is not None:
@@ -2556,8 +2634,10 @@ def cmd_review(args: argparse.Namespace) -> int:
     from_note = bool(getattr(args, "from_note", False))
     use_entire = bool(getattr(args, "entire", False))
     rev_range = getattr(args, "commits", "") or ""
+    ci_checks = bool(getattr(args, "ci_checks", False))
     error = evidence_args_error(
         use_entire=use_entire, rev_range=rev_range, publish=publish, from_note=from_note,
+        ci_checks=ci_checks,
     )
     if error:
         sys.stderr.write(f"review: {error}\n")
@@ -2595,6 +2675,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             disclosure=disclosure, use_entire=use_entire, from_note=from_note,
             rev_range=rev_range, changed_files=changed, on_report=on_report,
             strict_links=bool(getattr(args, "strict_links", False)),
+            ci=read_ci(rev_range=rev_range, prog="review") if ci_checks else None,
         )
         if publish:
             from .review_note import PUSH_HINT, publish_note
@@ -2648,6 +2729,7 @@ __all__ = [
     "ReviewReport",
     "Threshold",
     "add_artifact_arguments",
+    "add_ci_arguments",
     "add_link_arguments",
     "add_threshold_arguments",
     "artifacts_from_args",
@@ -2665,6 +2747,7 @@ __all__ = [
     "read_cognitive_debt",
     "render_markdown",
     "report_by_evidence_order",
+    "report_reads_ci",
     "runner_summaries",
     "strict_link_split",
     "threshold_from_args",

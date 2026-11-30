@@ -1449,6 +1449,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
     review = bool(getattr(args, "review", False))
     from_note = bool(getattr(args, "from_note", False))
     rev_range = getattr(args, "commits", "") or ""
+    ci_checks = bool(getattr(args, "ci_checks", False))
     review_exit = 0
     lead = None
 
@@ -1456,6 +1457,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         ("--from-note", from_note),
         ("--entire", use_entire),
         ("--strict-links", bool(getattr(args, "strict_links", False))),
+        ("--ci-checks", ci_checks),
     ):
         if given and not review:
             sys.stderr.write(f"pr-comment: {flag} needs --review\n")
@@ -1491,6 +1493,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
     try:
         review_section = ""
         if review:
+            from .ci_crosscheck import read_ci
             from .review_note import comment_lead
             from .reviewability import (
                 link_sessions,
@@ -1510,6 +1513,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                 external=external, disclosure=disclosure, use_entire=use_entire,
                 from_note=from_note, rev_range=rev_range, prog="pr-comment",
                 changed_files=changed, strict_links=strict,
+                ci=read_ci(rev_range=rev_range, prog="pr-comment") if ci_checks else None,
             )
             if strict:
                 # The comment summarizes only the sessions the review kept.

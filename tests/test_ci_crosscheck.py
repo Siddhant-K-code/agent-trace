@@ -1,0 +1,664 @@
+"""Tests for checking test claims against runs and CI (ci_crosscheck.py)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.parse
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_trace.ci_crosscheck import (
+    CACHE_ENV,
+    CIResult,
+    _CIReadError,
+    apply_crosscheck,
+    claim_phrase,
+    classify_ci,
+    head_sha,
+    read_ci,
+)
+from agent_trace.models import EventType
+from agent_trace.review_gate import render_junit
+from agent_trace.reviewability import (
+    Finding,
+    LinkedSession,
+    Threshold,
+    build_report,
+    format_text,
+    render_markdown,
+)
+from agent_trace.store import TraceStore
+
+try:
+    from test_reviewability import BRANCH, _Builder
+except ImportError:  # pragma: no cover - run as a package module
+    from tests.test_reviewability import BRANCH, _Builder
+
+SHA = "a1b2c3d" + "0" * 33
+REPO = "octo/demo"
+_CI_ENV = ("GITHUB_", "GH_", "CI_", "SYSTEM_", "BITBUCKET_", "GERRIT_", "BUILD_")
+
+
+def _env(**extra: str):
+    """Patch os.environ to hold no CI variables but *extra*."""
+    base = {key: value for key, value in os.environ.items()
+            if not key.startswith(_CI_ENV) and key != CACHE_ENV}
+    base.update(extra)
+    return patch.dict(os.environ, base, clear=True)
+
+
+def _run(name: str, conclusion: str | None = "success", status: str = "completed",
+         url: str = "") -> dict:
+    return {"name": name, "status": status, "conclusion": conclusion,
+            "details_url": url, "html_url": ""}
+
+
+def _status(context: str, state: str) -> dict:
+    return {"context": context, "state": state}
+
+
+class _Response:
+    def __init__(self, body: bytes):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self) -> bytes:
+        return self.body
+
+
+class FakeGitHub:
+    """An opener that answers the check-runs and status endpoints."""
+
+    def __init__(self, check_runs=(), statuses=(), *, error: Exception | None = None,
+                 status_total: int | None = None, check_body: object = None):
+        self.check_runs = list(check_runs)
+        self.statuses = list(statuses)
+        self.error = error
+        self.status_total = status_total
+        self.check_body = check_body
+        self.requests: list = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(request)
+        if self.error is not None:
+            raise self.error
+        url = urllib.parse.urlsplit(request.full_url)
+        query = urllib.parse.parse_qs(url.query)
+        if url.path.endswith("/check-runs"):
+            if self.check_body is not None:
+                return _Response(json.dumps(self.check_body).encode())
+            page, per = int(query["page"][0]), int(query["per_page"][0])
+            body = {"total_count": len(self.check_runs),
+                    "check_runs": self.check_runs[(page - 1) * per:page * per]}
+        elif url.path.endswith("/status"):
+            total = self.status_total if self.status_total is not None else len(self.statuses)
+            body = {"state": "x", "total_count": total, "statuses": self.statuses}
+        else:  # pragma: no cover - a wrong URL fails the test
+            raise AssertionError(request.full_url)
+        return _Response(json.dumps(body).encode())
+
+    def urls(self) -> list[str]:
+        return [request.full_url for request in self.requests]
+
+
+def _no_network(*args, **kwargs):
+    raise AssertionError("no network call expected")
+
+
+class _PREnv(unittest.TestCase):
+    """A GitHub pull request job: repository, token and the head commit."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"pull_request": {"head": {"sha": SHA}}}))
+        self.pr_env = {"GITHUB_REPOSITORY": REPO, "GITHUB_TOKEN": "t0ken",
+                       "GITHUB_EVENT_PATH": str(event)}
+
+    def read(self, opener, **env) -> tuple[CIResult, str]:
+        err = io.StringIO()
+        with _env(**{**self.pr_env, **env}), redirect_stderr(err):
+            result = read_ci(cwd=self.tmp.name, opener=opener)
+        return result, err.getvalue()
+
+
+class TestClaimPhrase(unittest.TestCase):
+    def test_claims(self):
+        cases = {
+            "All tests pass.": "All tests pass",
+            "Done! All 42 tests passed!": "All 42 tests passed",
+            "The tests are now passing": "The tests are now passing",
+            "Done. The test suite is green.": "The test suite is green",
+            "===== 42 passed in 1.23s =====": "42 passed",
+            "Tests: 12 passed, 12 total": "12 passed",
+            "- all unit tests passed": "all unit tests passed",
+            "pytest passes": "pytest passes",
+            "The e2e tests pass.": "The e2e tests pass",
+            "42/42 tests passed": "tests passed",
+            "All tests pass thanks to the fix.": "All tests pass",
+        }
+        for text, phrase in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(claim_phrase(text), phrase)
+
+    def test_not_claims(self):
+        for text in (
+            "Do the tests pass?",
+            "Tests did not pass.",
+            "Tests don't pass yet",
+            "Tests will pass once this is merged.",
+            "The tests pass if you set X.",
+            "Make sure all tests pass.",
+            "You should verify the tests pass.",
+            "All tests passed before my change.",
+            "No regressions: all tests pass.",
+            "3 passed, 1 failed",
+            "42 passed, 1 error",
+            "0 passed",
+            "1/42 tests passed",
+            "3 of 4 tests passed",
+            "3 checks passed",
+            "Contests pass",
+            "tests failed",
+            "None of the tests pass yet.",
+            "Neither test passes.",
+            "Only 3 tests passed.",
+            "Most tests pass; 2 are flaky and I skipped them.",
+            "Only the unit tests pass; the e2e suite is still broken.",
+            "I added the test password to the fixtures.",
+            "Added a test passthrough for the proxy.",
+            "The new test passes an empty list to parse() and asserts it returns None.",
+            "The new test passes an empty list to parse().",
+            "The fixture test passes config to the loader.",
+            "The tests are greenish",
+            "",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(claim_phrase(text), "")
+        self.assertEqual(claim_phrase(None), "")
+        self.assertEqual(claim_phrase(["All tests pass"]), "")
+
+    def test_keeps_the_last_claim_and_only_its_phrase(self):
+        text = ("Refactored the zebra-quartz-77 module. All tests pass.\n"
+                "Is the build ok? Then I reran it: 17 passed in 0.5s.")
+        self.assertEqual(claim_phrase(text), "17 passed")
+        long_word = "x" + "-y" * 60
+        self.assertLessEqual(len(claim_phrase(f"All {long_word} tests pass.")), 80)
+
+    def test_long_text_is_fast(self):
+        start = time.perf_counter()
+        self.assertEqual(claim_phrase("a-" * 32768), "")
+        self.assertEqual(claim_phrase(f"All {'a-' * 32768} tests pass."), "")
+        self.assertEqual(claim_phrase(("x-" * 200 + " tests pass. ") * 100), "tests pass")
+        self.assertLess(time.perf_counter() - start, 1.0)
+
+
+class TestClassifyCI(unittest.TestCase):
+    def test_conclusions_and_statuses(self):
+        runs = [_run("unit"), _run("docs", "skipped"), _run("info", "neutral"),
+                _run("e2e", "timed_out"), _run("lint", "failure"), _run("old", "cancelled")]
+        statuses = [_status("ci/a", "success"), _status("ci/b", "error"),
+                    _status("ci/c", "failure"), _status("ci/d", "pending")]
+        result = classify_ci(SHA, REPO, runs, statuses)
+        self.assertEqual(result.state, "failed")
+        self.assertEqual(result.failed, ("ci/b", "ci/c", "e2e", "lint", "old"))
+        self.assertEqual(result.pending, ("ci/d",))
+        self.assertEqual((result.ok, result.failed_count, result.pending_count), (4, 5, 1))
+
+    def test_state_order(self):
+        self.assertEqual(classify_ci(SHA, REPO, [_run("a")], []).state, "passed")
+        self.assertEqual(classify_ci(SHA, REPO, [_run("a"), _run("b", None, "queued")],
+                                     []).state, "pending")
+        self.assertEqual(classify_ci(SHA, REPO, [], [_status("s", "pending"),
+                                                     _status("t", "failure")]).state, "failed")
+        self.assertEqual(classify_ci(SHA, REPO, [], []).state, "none")
+        self.assertEqual(classify_ci(SHA, REPO, ["junk", None], [7]).state, "none")
+
+    def test_own_workflow_run_is_ignored(self):
+        own = "https://github.com/octo/demo/actions/runs/42/job/9"
+        other = "https://github.com/octo/demo/actions/runs/420/job/9"
+        runs = [_run("unit"), _run("review", None, "in_progress", own)]
+        result = classify_ci(SHA, REPO, runs, [], run_id="42")
+        self.assertEqual((result.state, result.ignored), ("passed", 1))
+        runs.append(_run("slow", None, "in_progress", other))
+        self.assertEqual(classify_ci(SHA, REPO, runs, [], run_id="42").pending, ("slow",))
+        # Without the run id the review job's own check is pending.
+        self.assertEqual(classify_ci(SHA, REPO, runs[:2], []).state, "pending")
+        # A finished check of this run still counts.
+        done = [_run("unit", "failure", "completed", own)]
+        self.assertEqual(classify_ci(SHA, REPO, done, [], run_id="42").state, "failed")
+
+    def test_other_jobs_of_this_run_are_pending(self):
+        job = "https://github.com/octo/demo/actions/runs/42/job/"
+        review = _run("review", None, "in_progress", job + "1")
+        queued = [review, _run("test", None, "queued", job + "2"), _run("lint")]
+        result = classify_ci(SHA, REPO, queued, [], run_id="42")
+        self.assertEqual((result.state, result.ignored, result.pending),
+                         ("pending", 1, ("test",)))
+        # Two running jobs of this run: either could be the review, so neither is ignored.
+        running = [review, _run("test", None, "in_progress", job + "2"), _run("lint")]
+        result = classify_ci(SHA, REPO, running, [], run_id="42")
+        self.assertEqual((result.state, result.ignored, result.pending),
+                         ("pending", 0, ("review", "test")))
+        waiting = [_run("deploy", None, "waiting", job + "3")]
+        self.assertEqual(classify_ci(SHA, REPO, waiting, [], run_id="42").pending, ("deploy",))
+
+    def test_malformed_fields(self):
+        runs = [{"name": {"a": 1}, "status": "completed", "conclusion": {"a": 1}},
+                {"name": "x", "status": ["completed"], "conclusion": "success",
+                 "details_url": {"u": 1}}]
+        statuses = [{"context": ["c"], "state": {"s": 1}}]
+        result = classify_ci(SHA, REPO, runs, statuses, run_id="42")
+        self.assertEqual((result.state, result.failed, result.pending),
+                         ("failed", ("unnamed",), ("x",)))
+        self.assertEqual(result.failed_count, 2)
+
+    def test_names_are_capped_and_inert_in_text(self):
+        runs = [_run(f"job {n:02d}", "failure") for n in range(12)]
+        runs.append(_run("evil\x1b[2J" + "x" * 200, "failure"))
+        result = classify_ci(SHA, REPO, runs, [])
+        data = result.to_dict()
+        self.assertEqual(len(data["failed"]), 10)
+        self.assertEqual(data["counts"]["failed"], 13)
+        self.assertTrue(all(len(name) <= 100 for name in result.failed))
+        self.assertEqual(result.sentence(), "CI on a1b2c3d failed: evil\\x1b[2J" + "x" * 92
+                         + ", job 00, job 01, +10 more.")
+
+
+class TestReadCI(_PREnv):
+    def test_reads_the_pull_request_head(self):
+        fake = FakeGitHub([_run("unit")], [_status("ci/lint", "success")])
+        result, err = self.read(fake)
+        self.assertEqual(err, "")
+        self.assertEqual((result.state, result.sha, result.repo), ("passed", SHA, REPO))
+        self.assertEqual(fake.urls(), [
+            f"https://api.github.com/repos/{REPO}/commits/{SHA}/check-runs"
+            "?per_page=100&filter=latest&page=1",
+            f"https://api.github.com/repos/{REPO}/commits/{SHA}/status?per_page=100",
+        ])
+        self.assertEqual(fake.requests[0].get_header("Authorization"), "Bearer t0ken")
+
+    def test_pages_and_truncation(self):
+        fake = FakeGitHub([_run(f"r{n}") for n in range(250)])
+        result, _ = self.read(fake)
+        self.assertEqual((result.ok, result.truncated, len(fake.requests)), (250, False, 4))
+        fake = FakeGitHub([_run(f"r{n}") for n in range(1001)])
+        result, _ = self.read(fake)
+        self.assertEqual((result.ok, result.truncated, len(fake.requests)), (1000, True, 11))
+        fake = FakeGitHub([], [_status("s", "success")], status_total=150)
+        result, _ = self.read(fake)
+        self.assertEqual((result.state, result.truncated), ("passed", True))
+
+    def test_api_url_and_run_id(self):
+        own = "https://ghe.example/octo/demo/actions/runs/7/job/1"
+        fake = FakeGitHub([_run("unit"), _run("review", None, "in_progress", own)])
+        result, _ = self.read(fake, GITHUB_API_URL="https://ghe.example/api/v3/",
+                              GITHUB_RUN_ID="7")
+        self.assertTrue(fake.urls()[0].startswith(f"https://ghe.example/api/v3/repos/{REPO}/"))
+        self.assertEqual((result.state, result.ignored), ("passed", 1))
+
+    def test_unreadable(self):
+        forbidden = urllib.error.HTTPError("u", 403, "Forbidden", {}, None)
+        cases = [
+            ({"GITHUB_TOKEN": ""}, FakeGitHub(), "set GITHUB_TOKEN or GH_TOKEN"),
+            ({}, FakeGitHub(error=forbidden), "HTTP 403: Forbidden"),
+            ({}, FakeGitHub(error=urllib.error.URLError("down")), "API request failed"),
+            ({}, FakeGitHub(check_body={"message": "x"}), "no check runs list"),
+            ({"GITHUB_REPOSITORY": "../x"}, FakeGitHub(), "not an owner/repo name"),
+            ({"GITHUB_REPOSITORY": "octo"}, FakeGitHub(), "not an owner/repo name"),
+            ({"GITHUB_API_URL": "ftp://x"}, FakeGitHub(), "absolute HTTP(S) URL"),
+            ({"GITHUB_EVENT_PATH": "", "GITHUB_HEAD_REF": "feature"}, FakeGitHub(),
+             "head commit is unknown"),
+        ]
+        for env, fake, reason in cases:
+            with self.subTest(reason=reason):
+                result, err = self.read(fake, **env)
+                self.assertEqual(result.state, "unreadable")
+                self.assertIn(reason, result.reason)
+                self.assertEqual(err, f"review: --ci-checks cannot read CI: {result.reason}\n")
+                self.assertFalse(result.read)
+        self.assertEqual(cases[0][1].requests, [])
+
+    def test_unexpected_response(self):
+        fake = FakeGitHub([{"name": "x", "status": "completed", "conclusion": {"a": 1}}])
+        result, err = self.read(fake)
+        self.assertEqual((result.state, result.failed, err), ("failed", ("x",), ""))
+        # Deep nesting is invalid JSON or a RecursionError, by Python version.
+        deep = lambda request, timeout=None: _Response(b"[" * 100000)  # noqa: E731
+        result, err = self.read(deep)
+        self.assertEqual(result.state, "unreadable")
+        self.assertEqual(err, f"review: --ci-checks cannot read CI: {result.reason}\n")
+        for error in (TypeError, ValueError, KeyError, RecursionError):
+            with self.subTest(error=error.__name__), \
+                    patch("agent_trace.ci_crosscheck.classify_ci", side_effect=error("x")):
+                result, err = self.read(FakeGitHub([_run("unit")]))
+                self.assertEqual((result.state, result.reason),
+                                 ("unreadable", "GitHub API returned an unexpected response"))
+                self.assertIn("cannot read CI", err)
+
+    def test_cache_is_reused_for_the_same_commit(self):
+        cache = Path(self.tmp.name) / "ci.json"
+        runs = [_run(f"job {n:02d}", "failure") for n in range(13)]
+        first, _ = self.read(FakeGitHub(runs), **{CACHE_ENV: str(cache)})
+        self.assertTrue(cache.is_file())
+        again, err = self.read(_no_network, **{CACHE_ENV: str(cache)})
+        self.assertEqual((again, err), (first, ""))
+        self.assertEqual(again.sentence(), first.sentence())
+        # An unreadable result is shared too, so it is reported once.
+        cache.unlink()
+        first, err = self.read(FakeGitHub(), GITHUB_TOKEN="", **{CACHE_ENV: str(cache)})
+        self.assertEqual(first.state, "unreadable")
+        self.assertIn("cannot read CI", err)
+        again, err = self.read(_no_network, **{CACHE_ENV: str(cache)})
+        self.assertEqual((again, err), (first, ""))
+
+    def test_cache_for_another_commit_or_malformed_is_ignored(self):
+        cache = Path(self.tmp.name) / "ci.json"
+        self.read(FakeGitHub([_run("unit", "failure")]), **{CACHE_ENV: str(cache)})
+        data = json.loads(cache.read_text())
+        bad = [
+            json.dumps({**data, "sha": "f" * 40}),
+            json.dumps({**data, "repo": "octo/other"}),
+            json.dumps({**data, "failed": "unit"}),
+            json.dumps({**data, "ok": True}),
+            json.dumps({**data, "state": {"a": 1}}),
+            json.dumps({**data, "version": 2}),
+            json.dumps([data]),
+            "{not json",
+            "[" * 100000,
+            "",
+        ]
+        for text in bad:
+            with self.subTest(text=text[:40]):
+                cache.write_text(text)
+                fake = FakeGitHub([_run("unit")])
+                result, err = self.read(fake, **{CACHE_ENV: str(cache)})
+                self.assertEqual((result.state, err), ("passed", ""))
+                self.assertEqual(len(fake.requests), 2)
+                self.assertEqual(json.loads(cache.read_text())["state"], "passed")
+        # A cache that cannot be written does not stop the read.
+        missing = Path(self.tmp.name) / "no such dir" / "file" / "ci.json"
+        (Path(self.tmp.name) / "no such dir").write_text("a file, not a directory")
+        result, err = self.read(FakeGitHub([_run("unit")]), **{CACHE_ENV: str(missing)})
+        self.assertEqual((result.state, err), ("passed", ""))
+
+    def test_gh_token_is_used(self):
+        fake = FakeGitHub([_run("unit")])
+        result, _ = self.read(fake, GITHUB_TOKEN="", GH_TOKEN="other")
+        self.assertEqual(result.state, "passed")
+        self.assertEqual(fake.requests[0].get_header("Authorization"), "Bearer other")
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class TestHeadSha(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = self.tmp.name
+        self.git("init", "-q")
+        self.git("commit", "-q", "--allow-empty", "-m", "one")
+        self.first = self.git("rev-parse", "HEAD")
+        self.git("commit", "-q", "--allow-empty", "-m", "two")
+        self.second = self.git("rev-parse", "HEAD")
+
+    def git(self, *args: str) -> str:
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        return subprocess.run(["git", *args], cwd=self.repo, env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_commit_range_end_or_head(self):
+        with _env():
+            self.assertEqual(head_sha("", self.repo), self.second)
+            self.assertEqual(head_sha(f"{self.first}..{self.first}", self.repo), self.first)
+            self.assertEqual(head_sha(f"{self.first}...", self.repo), self.second)
+            for bad in ("--output=x", "nope..missing"):
+                with self.subTest(rev=bad), self.assertRaises(_CIReadError):
+                    head_sha(bad, self.repo)
+
+    def test_merge_group_head(self):
+        event = Path(self.repo) / "event.json"
+        event.write_text(json.dumps({"merge_group": {"base_sha": self.first,
+                                                     "head_sha": self.first}}))
+        with _env(GITHUB_EVENT_PATH=str(event)):
+            self.assertEqual(head_sha("", self.repo), self.first)
+
+    def test_origin_remote(self):
+        fake = FakeGitHub([_run("unit")])
+        cases = {
+            "git@github.com:octo/demo.git": "passed",
+            "https://gitlab.com/octo/demo.git": "unreadable",
+        }
+        for url, state in cases.items():
+            with self.subTest(url=url):
+                if self.git("remote"):
+                    self.git("remote", "remove", "origin")
+                self.git("remote", "add", "origin", url)
+                with _env(GITHUB_TOKEN="t"), redirect_stderr(io.StringIO()):
+                    result = read_ci(cwd=self.repo, opener=fake)
+                self.assertEqual(result.state, state)
+                if state == "passed":
+                    self.assertEqual((result.repo, result.sha), (REPO, self.second))
+                else:
+                    self.assertIn("not a GitHub repository", result.reason)
+
+
+# ---------------------------------------------------------------------------
+# Seeded sessions
+# ---------------------------------------------------------------------------
+
+def _say(b: _Builder, text: str) -> None:
+    b.add(EventType.ASSISTANT_RESPONSE, text=text, hook_event="stop")
+
+
+def _pytest(b: _Builder, code: int | None) -> None:
+    if code is None:
+        b.tool("Bash", failed=True, command="python -m pytest -q")
+    else:
+        b.tool("Bash", result=f"exit_code: {code}", command="python -m pytest -q")
+
+
+def _edit(b: _Builder) -> None:
+    b.prompt("fix the bug in src/parser.py")
+    b.tool("Edit", file_path="/work/repo/src/parser.py")
+
+
+GREEN = ([_run("unit"), _run("lint")], [_status("ci/docs", "success")])
+RED = ([_run("unit", "failure"), _run("lint")], [])
+RUNNING = ([_run("unit", None, "in_progress")], [])
+
+# id: (steps, CI payload or None, outcome, confidence, status)
+SEEDED = {
+    "ranpass00001": ([_edit, lambda b: _pytest(b, 0), lambda b: _say(b, "All tests pass.")],
+                     GREEN, "ci_confirms", "high", "present"),
+    "ranpass00002": ([_edit, lambda b: _pytest(b, 0)], GREEN, "ci_confirms", "high", "present"),
+    "fixpass00001": ([_edit, lambda b: _pytest(b, 1), lambda b: _pytest(b, 0),
+                      lambda b: _say(b, "Fixed it; 12 passed.")],
+                     GREEN, "ci_confirms", "high", "present"),
+    "norun0000001": ([_edit, lambda b: _say(b, "Done. All tests are passing.")],
+                     None, "claimed_not_run", "medium", "missing"),
+    "lintonly0001": ([_edit, lambda b: b.tool("Bash", result="exit_code: 0",
+                                              command="ruff check src"),
+                      lambda b: _say(b, "Lint is clean and 42 passed.")],
+                     None, "claimed_not_run", "medium", "present"),
+    "claimfail001": ([_edit, lambda b: _pytest(b, 1),
+                      lambda b: _say(b, "All tests passed!")],
+                     None, "claimed_after_failure", "high", "partial"),
+    "claimfail002": ([_edit, lambda b: _pytest(b, None),
+                      lambda b: _say(b, "The test suite is green.")],
+                     None, "claimed_after_failure", "medium", "partial"),
+    "failopen0001": ([_edit, lambda b: _pytest(b, 1)],
+                     None, "failed_then_opened", "high", "partial"),
+    "failopen0002": ([_edit, lambda b: _say(b, "All tests pass."), lambda b: _pytest(b, 1)],
+                     None, "failed_then_opened", "high", "partial"),
+    "failopen0003": ([_edit, lambda b: _pytest(b, 1), lambda b: _say(b, "Tests did not pass.")],
+                     RED, "failed_then_opened", "high", "partial"),
+    "cired0000001": ([_edit, lambda b: _pytest(b, 0), lambda b: _say(b, "All tests pass.")],
+                     RED, "ci_contradicts", "high", "partial"),
+    "cired0000002": ([_edit, lambda b: _pytest(b, 0)], RED, "ci_contradicts", "high", "partial"),
+    "cired0000003": ([_edit, lambda b: _say(b, "Tests pass.")],
+                     RED, "ci_contradicts", "high", "missing"),
+    "cired0000004": ([_edit, lambda b: _pytest(b, 1), lambda b: _say(b, "All 3 tests pass.")],
+                     RED, "ci_contradicts", "high", "partial"),
+    "pending00001": ([_edit, lambda b: _pytest(b, 0), lambda b: _say(b, "All tests pass.")],
+                     RUNNING, None, None, "present"),
+    "hedged000001": ([_edit, lambda b: _say(b, "The tests should pass once CI runs.")],
+                     None, None, None, "missing"),
+}
+
+
+class TestSeededSessions(_PREnv):
+    def setUp(self):
+        super().setUp()
+        self.store = TraceStore(str(Path(self.tmp.name) / "traces"))
+        for sid, (steps, *_rest) in SEEDED.items():
+            builder = _Builder(self.store, sid)
+            for step in steps:
+                step(builder)
+            builder.save()
+
+    def build(self, sid: str):
+        payload = SEEDED[sid][1]
+        ci = None
+        if payload is not None:
+            ci, _ = self.read(FakeGitHub(*payload))
+        return build_report(self.store, [LinkedSession(sid, "branch")], Threshold(),
+                            branch=BRANCH, ci=ci)
+
+    @staticmethod
+    def validation(report) -> Finding:
+        return next(finding for finding in report.findings if finding.name == "validation")
+
+    def test_every_outcome_is_detected_and_deterministic(self):
+        matched = 0
+        for sid, (_, payload, outcome, confidence, status) in SEEDED.items():
+            with self.subTest(sid=sid):
+                report = self.build(sid)
+                finding = self.validation(report)
+                crosscheck = finding.facts.get("crosscheck", {})
+                got = (crosscheck.get("outcome"), crosscheck.get("confidence"), finding.status)
+                self.assertEqual(got, (outcome, confidence, status), finding.detail)
+                self.assertEqual("ci" in crosscheck, payload is not None)
+                again = json.dumps(self.build(sid).to_dict(), sort_keys=True)
+                self.assertEqual(json.dumps(report.to_dict(), sort_keys=True), again)
+                matched += 1
+        self.assertEqual(matched, len(SEEDED))
+        self.assertGreaterEqual(len(SEEDED), 12)
+        self.assertEqual({row[2] for row in SEEDED.values()} - {None}, {
+            "ci_confirms", "claimed_not_run", "claimed_after_failure", "failed_then_opened",
+            "ci_contradicts",
+        })
+
+    def test_details_and_facts(self):
+        finding = self.validation(self.build("claimfail001"))
+        self.assertEqual(finding.facts["crosscheck"]["claim"],
+                         {"phrase": "All tests passed", "session_id": "claimfail001"})
+        self.assertIn('The agent said "All tests passed" after pytest failed, exit 1, '
+                      "and no later pytest run passed.", finding.detail)
+        finding = self.validation(self.build("norun0000001"))
+        self.assertTrue(finding.detail.endswith(
+            'The agent said "All tests are passing", but the session ran no test command.'))
+        finding = self.validation(self.build("cired0000001"))
+        self.assertIn('CI on a1b2c3d failed (unit), but the agent said "All tests pass".',
+                      finding.detail)
+        self.assertEqual(finding.source, "shell tool calls and linked results inside the session; "
+                                         "CI check runs and statuses on the head commit")
+        self.assertEqual(finding.facts["crosscheck"]["ci"]["counts"],
+                         {"ok": 1, "failed": 1, "pending": 0, "ignored": 0})
+        finding = self.validation(self.build("pending00001"))
+        self.assertTrue(finding.detail.endswith("CI on a1b2c3d is still running: unit."))
+        finding = self.validation(self.build("failopen0001"))
+        self.assertEqual(finding.detail, "Last run: pytest failed, exit 1.")
+        self.assertNotIn("crosscheck", self.validation(self.build("hedged000001")).facts)
+
+    def test_text_and_markdown(self):
+        report = self.build("cired0000001")
+        out = io.StringIO()
+        format_text(report, out=out)
+        text = out.getvalue()
+        self.assertIn("  Cross-check: ci_contradicts (high)\n", text)
+        self.assertIn("  CI: failed on a1b2c3d; failed: unit\n", text)
+        self.assertIn("Captured evidence and CI on the head commit.", text)
+        markdown = render_markdown(report)
+        self.assertIn("Validation is also checked against CI on the head commit.", markdown)
+        self.assertIn("Captured session evidence and CI on the head commit.", render_junit(report))
+        self.assertIn("CI results are not read.", render_junit(self.build("failopen0001")))
+        out = io.StringIO()
+        format_text(self.build("ranpass00002"), out=out)
+        self.assertIn("  CI: passed on a1b2c3d\n", out.getvalue())
+
+    def test_weak_link_caps_the_cross_check(self):
+        report = build_report(self.store, [LinkedSession("claimfail001", "latest")],
+                              Threshold(), branch=BRANCH)
+        crosscheck = self.validation(report).facts["crosscheck"]
+        self.assertEqual(crosscheck["confidence"], "low")
+
+
+class TestApplyCrosscheck(unittest.TestCase):
+    def finding(self, status: str = "present") -> Finding:
+        return Finding("validation", status, "high", "src", "Last run: pytest passed.", {"x": 1})
+
+    def test_unchanged_without_claim_outcome_or_ci(self):
+        finding = self.finding()
+        self.assertIs(apply_crosscheck(finding, [], None, tool_calls=3), finding)
+
+    def test_unreadable_ci_keeps_the_status(self):
+        ci = CIResult("unreadable", reason="set GITHUB_TOKEN or GH_TOKEN")
+        result = apply_crosscheck(self.finding(), [], None, tool_calls=0, ci=ci)
+        self.assertEqual((result.status, result.confidence, result.source),
+                         ("present", "high", "src"))
+        self.assertEqual(result.detail,
+                         "Last run: pytest passed. CI could not be read: set GITHUB_TOKEN or GH_TOKEN.")
+        self.assertIsNone(result.facts["crosscheck"]["outcome"])
+
+    def test_no_ci_found(self):
+        ci = classify_ci(SHA, REPO, [], [])
+        result = apply_crosscheck(self.finding(), [], None, tool_calls=0, ci=ci)
+        self.assertTrue(result.detail.endswith("No CI check runs or statuses found on a1b2c3d."))
+
+
+class TestNoNetworkWithoutFlag(unittest.TestCase):
+    def test_review_reads_no_ci(self):
+        from agent_trace.cli import build_parser
+        from agent_trace.reviewability import cmd_review
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TraceStore(tmp)
+            builder = _Builder(store, "netless00001")
+            _edit(builder)
+            _pytest(builder, 0)
+            _say(builder, "All tests pass.")
+            builder.save()
+            args = build_parser().parse_args(
+                ["--trace-dir", tmp, "review", "--format", "json", "netless00001"])
+            out = io.StringIO()
+            with patch("agent_trace.pr_comment.same_origin_opener", _no_network), \
+                    patch("urllib.request.urlopen", _no_network), \
+                    patch("agent_trace.ci_crosscheck._request_json", _no_network), \
+                    patch("sys.stdout", out), _env(GITHUB_TOKEN="t", GITHUB_REPOSITORY=REPO):
+                code = cmd_review(args)
+        self.assertEqual(code, 0, out.getvalue())
+        validation = next(f for f in json.loads(out.getvalue())["findings"]
+                          if f["name"] == "validation")
+        self.assertNotIn("ci", validation["facts"]["crosscheck"])
+        self.assertEqual(validation["facts"]["crosscheck"]["claim"]["phrase"], "All tests pass")
+
+
+if __name__ == "__main__":
+    unittest.main()
