@@ -896,7 +896,7 @@ include:
 | `job-name` | `agent-review` | Name of the job |
 | `stage` | `test` | Stage the job runs in |
 | `image` | `python:3.12` | Image with Python, pip and git |
-| `version` | the tag's version | agent-strace version to install. Empty installs the latest. |
+| `version` | the tag's version | agent-strace version to install. Empty installs the latest. Use a version no older than the tag: older versions reject review flags the job passes, such as `--junit`, and the job then fails. |
 | `trace-dir` | `.agent-traces` | Directory of committed or restored sessions |
 | `fail-on`, `min-confidence` | empty | Passed as `--fail-on` and `--min-confidence`. Empty uses the [threshold](#threshold) from `.agent-strace.yaml`, then the defaults. |
 | `review-note` | `true` | Fetch `refs/notes/agent-strace` and pass `--from-note` |
