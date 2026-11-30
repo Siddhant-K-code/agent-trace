@@ -12,7 +12,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -988,6 +988,8 @@ GITHUB_CHANGE = {
 GITHUB_JOIN_ON = {"forge": "github", "repository": "octo/app", "change_id": "12", "head_sha": SHA}
 PULL_URL = "https://api.github.com/repos/octo/app/pulls/12"
 TOKEN = "ghs_not_a_real_token"
+# Nothing listens on the discard port, so a request that is sent fails at once.
+UNREACHABLE_API = "http://127.0.0.1:9"
 NOT_READ = "Approval is not recorded here. The forge holds it: join on approval.join_on."
 
 
@@ -1199,17 +1201,47 @@ class TestApprovals(_Case):
                          [{"reviewer": "rev-a", "commit_id": SHA, "on_head": True}])
         self.assertEqual(approval["independent"], "yes")
 
-    def test_the_head_comes_from_github(self):
-        cases = {
-            "merge queue": {**GITHUB_CHANGE, "event": "merge_group", "head_sha": None},
-            "merge commit": {**GITHUB_CHANGE, "head_sha": MERGE_SHA},
-        }
-        for name, change in cases.items():
+    def test_without_a_reviewed_head_the_head_comes_from_github(self):
+        change = {**GITHUB_CHANGE, "event": "merge_group", "head_sha": None}
+        record = self.record(_FakeGitHub([_review("reviewer1")]), change=change)
+        approval = record["approval"]
+        self.assertEqual((approval["head_sha"], approval["independent"]), (SHA, "yes"))
+        self.assertTrue(approval["approvals"][0]["on_head"])
+        self.assertIsNone(approval["join_on"]["head_sha"])
+        self.assertFalse(any("has moved on" in line for line in record["limits"]))
+
+    def test_approvals_are_compared_with_the_reviewed_head(self):
+        moved = (f"The pull request's head on GitHub has moved on from the reviewed head "
+                 f"{MERGE_SHA[:12]} to {SHA[:12]}. Approvals are compared with "
+                 f"{MERGE_SHA[:12]}, so an approval of {SHA[:12]} is not on_head.")
+        change = {**GITHUB_CHANGE, "head_sha": MERGE_SHA}
+        record = self.record(_FakeGitHub(
+            [_review("reviewer1"), _review("reviewer2", "CHANGES_REQUESTED")]), change=change)
+        approval = record["approval"]
+        self.assertEqual(approval["head_sha"], MERGE_SHA)
+        self.assertEqual(approval["join_on"]["head_sha"], MERGE_SHA)
+        self.assertEqual([(a["reviewer"], a["on_head"]) for a in approval["approvals"]],
+                         [("reviewer1", False)])
+        self.assertEqual(approval["changes_requested"],
+                         [{"reviewer": "reviewer2", "commit_id": SHA, "on_head": False}])
+        self.assertEqual(approval["independent"], "none")
+        self.assertIn(moved, record["limits"])
+
+        approval = self.record(_FakeGitHub(
+            [_review("reviewer1", commit=MERGE_SHA), _review("reviewer2")]), change=change,
+        )["approval"]
+        self.assertEqual([(a["reviewer"], a["on_head"]) for a in approval["approvals"]],
+                         [("reviewer1", True), ("reviewer2", False)])
+        self.assertEqual(approval["independent"], "yes")
+
+        for name, head in (("the same head", SHA), ("in upper case", SHA.upper())):
             with self.subTest(name):
-                approval = self.record(_FakeGitHub([_review("reviewer1")]), change=change)[
-                    "approval"]
-                self.assertEqual((approval["head_sha"], approval["independent"]), (SHA, "yes"))
-                self.assertEqual(approval["join_on"]["head_sha"], change["head_sha"])
+                record = self.record(_FakeGitHub([_review("reviewer1")]),
+                                     change={**GITHUB_CHANGE, "head_sha": head})
+                self.assertEqual(record["approval"]["head_sha"], head)
+                self.assertTrue(record["approval"]["approvals"][0]["on_head"])
+                self.assertEqual(record["approval"]["independent"], "yes")
+                self.assertFalse(any("has moved on" in line for line in record["limits"]))
 
     def test_long_lists_are_read_a_page_at_a_time_up_to_a_cap(self):
         comments = [_review("talker", "COMMENTED")] * 150
@@ -1341,8 +1373,13 @@ class TestApprovals(_Case):
             "a network error": (_FakeGitHub(error=urllib.error.URLError("refused")), "refused"),
             "a timeout": (_FakeGitHub(error=TimeoutError("timed out")), "timed out"),
             "a cut-off response": (
-                _FakeGitHub(error=lambda: http.client.IncompleteRead(b"{", 10)), "bytes read"),
-            "a bad URL": (_FakeGitHub(error=ValueError("unknown url type")), "unknown url"),
+                _FakeGitHub(error=lambda: http.client.IncompleteRead(b"{", 10)),
+                "API request failed: IncompleteRead"),
+            "a bad URL": (_FakeGitHub(error=ValueError(f"unknown url type: {TOKEN}")),
+                          "GitHub API request failed: ValueError"),
+            "a header that repeats the token": (
+                _FakeGitHub(error=ValueError(f"Invalid header value b'Bearer {TOKEN}\\n'")),
+                "GitHub API request failed: ValueError"),
             "JSON that is not valid": (_FakeGitHub(pull=b"<html>"), "invalid JSON"),
         }
         for name, (github, detail) in cases.items():
@@ -1361,6 +1398,23 @@ class TestApprovals(_Case):
             read_github_approvals(GITHUB_CHANGE, opener=github)
         self.assertEqual(github.urls[0], "https://ghe.example/api/v3/repos/octo/app/pulls/12")
 
+    def test_a_token_a_header_cannot_carry_never_reaches_the_warning(self):
+        for token in (f"{TOKEN}\n", f"{TOKEN}\r\n", f"ghs\t{TOKEN}", f"{TOKEN}\u2028"):
+            with self.subTest(token=token), \
+                    _ci_env(GITHUB_TOKEN=token, GITHUB_API_URL=UNREACHABLE_API):
+                read = read_github_approvals(GITHUB_CHANGE)
+                self.assertEqual(read, {
+                    "reason": "invalid_token",
+                    "detail": "the GitHub token holds a character that is not printable, "
+                              "such as a newline",
+                })
+        # A printable token that HTTP headers cannot encode fails as the
+        # request is built, and only the error's type is reported.
+        with _ci_env(GITHUB_TOKEN=f"{TOKEN}\u2603", GITHUB_API_URL=UNREACHABLE_API):
+            read = read_github_approvals(GITHUB_CHANGE)
+        self.assertEqual(read, {"reason": "unreadable",
+                                "detail": "GitHub API request failed: UnicodeEncodeError"})
+
     def test_the_same_answers_give_the_same_record(self):
         sid = self.session("driven0001aa", "octocat")
         reviews = [_review("rev-b"), _review("rev-a", commit=MERGE_SHA), _review("octocat")]
@@ -1378,16 +1432,20 @@ class TestApprovals(_Case):
 
 
 class TestReviewApprovalsFlag(_Case):
-    def run_review(self, *argv, change=GITHUB_CHANGE, github=None, token=TOKEN):
+    def run_review(self, *argv, change=GITHUB_CHANGE, github=None, token=TOKEN, real=False):
+        """Run review against *github*, or with *real*, against a real request to nowhere."""
         args = build_parser().parse_args(["--trace-dir", str(self.store.base_dir), "review", *argv])
         out, err = io.StringIO(), io.StringIO()
         env = {"GITHUB_TOKEN": token} if token else {}
+        if real:
+            env["GITHUB_API_URL"] = UNREACHABLE_API
+        opener = nullcontext() if real else patch(
+            "agent_trace.pr_comment.same_origin_opener", return_value=github or _FakeGitHub())
         with redirect_stdout(out), redirect_stderr(err), _ci_env(**env), \
                 patch("agent_trace.reviewability.current_branch", return_value=BRANCH), \
                 patch("agent_trace.reviewability.pr_changed_files", return_value=None), \
                 patch("agent_trace.review_gate.change_context", return_value=dict(change)), \
-                patch("agent_trace.pr_comment.same_origin_opener",
-                      return_value=github or _FakeGitHub()):
+                opener:
             code = cmd_review(args)
         return code, out.getvalue(), err.getvalue()
 
@@ -1469,6 +1527,27 @@ class TestReviewApprovalsFlag(_Case):
                     self.assertFalse(record["approval"]["recorded"])
                     self.assertEqual(record["gate"]["exit_code"], expected)
                     self.assertNotIn("secret response body", self.read(path))
+
+    def test_the_warning_never_holds_the_token(self):
+        _good_session(self.store)
+        path = os.path.join(self.tmp.name, "change.json")
+        cases = {
+            "a token with a newline": (
+                f"{TOKEN}\n", "invalid_token",
+                "the GitHub token holds a character that is not printable, such as a newline"),
+            "a token a header cannot encode": (
+                f"{TOKEN}\u2603", "unreadable", "GitHub API request failed: UnicodeEncodeError"),
+        }
+        for name, (token, reason, detail) in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_review(
+                    "--change-record", path, "--approvals", token=token, real=True)
+                self.assertEqual(code, 0)
+                self.assertIn("Reviewability:", out)
+                self.assertEqual(err, f"review: approval not recorded ({reason}): {detail}\n")
+                self.assertNotIn(TOKEN, err)
+                self.assertNotIn(TOKEN, self.read(path))
+                self.assertEqual(json.loads(self.read(path))["approval"]["reason"], reason)
 
 
 if __name__ == "__main__":

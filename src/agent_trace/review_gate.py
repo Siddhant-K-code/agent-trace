@@ -21,9 +21,9 @@ join it on. It holds no prompt text or command strings.
 
 ``--approvals`` also reads a GitHub pull request's reviews and commits from the
 GitHub API into the record's approval block, and says whether an approval of
-the head came from someone other than the pull request's author, a commit
-author or a linked session's operator. A bot's approval is listed but never
-counts as independent. It never changes the gate.
+the head the record describes came from someone other than the pull request's
+author, a commit author or a linked session's operator. A bot's approval is
+listed but never counts as independent. It never changes the gate.
 
 Both files are written before the review prints, and only when the review
 exits 0 or 1. When both are asked for, both are written or neither is, and
@@ -51,6 +51,7 @@ from . import __version__
 from .entire_checkpoint import ImportedSession
 from .evidence_packet import canonical_digest, source_trace_digest
 from .fileutil import commit_atomic, discard_staged, stage_atomic
+from .http_post import post_error_detail
 from .inert import escape_surrogates, inert
 from .models import usable_time
 from .pr_comment import (
@@ -134,6 +135,7 @@ APPROVAL_REASONS = {
     "no_pull_request": "the change names no pull request",
     "invalid_change": "the repository or pull request number is not valid",
     "no_token": "no GITHUB_TOKEN or GH_TOKEN is set",
+    "invalid_token": "the GitHub token holds a character that is not printable, such as a newline",
     "unreadable": "the GitHub API could not be read",
 }
 
@@ -722,16 +724,19 @@ def read_github_approvals(
 ) -> dict[str, Any]:
     """Read the reviews and commits of the GitHub pull request *change* names.
 
-    Returns the pull request's author and head SHA, each reviewer's latest
-    review in a deciding state (``APPROVED``, ``CHANGES_REQUESTED`` or
-    ``DISMISSED``; a comment never changes it), the logins that authored or
-    committed its commits, and whether a list had more than was read.
+    Returns the pull request's author and its head SHA on GitHub now, each
+    reviewer's latest review in a deciding state (``APPROVED``,
+    ``CHANGES_REQUESTED`` or ``DISMISSED``; a comment never changes it), the
+    logins that authored or committed its commits, and whether a list had
+    more than was read.
 
     When nothing can be read, returns ``reason``, a key of
     :data:`APPROVAL_REASONS`, and ``detail`` for one warning line, which
-    holds neither the token nor a response body. Every value is checked: an
-    entry whose login is not valid is skipped, a SHA that is not valid is
-    None, and a response of the wrong shape means nothing was read.
+    holds neither the token nor a response body. An error other than an HTTP
+    or network one is named only by its type, since a header error repeats
+    the header and so the token. Every value is checked: an entry whose login
+    is not valid is skipped, a SHA that is not valid is None, and a response
+    of the wrong shape means nothing was read.
     """
     if change.get("forge") != "github":
         return _unread("not_github")
@@ -747,6 +752,8 @@ def read_github_approvals(
     token = _platform_token("github")[0]
     if not token:
         return _unread("no_token")
+    if not token.isprintable():
+        return _unread("invalid_token")
     try:
         api = _validate_api_url(os.environ.get("GITHUB_API_URL", "") or DEFAULT_GITHUB_API_URL)
         pull_url = f"{api}/repos/{repository}/pulls/{number}"
@@ -766,8 +773,10 @@ def read_github_approvals(
         )
     except _Unexpected as exc:
         return _unread("unreadable", f"GitHub API returned an unexpected response: {exc}")
-    except (PRCommentError, OSError, ValueError, http.client.HTTPException) as exc:
+    except PRCommentError as exc:
         return _unread("unreadable", inert(exc))
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return _unread("unreadable", f"GitHub API request failed: {post_error_detail(exc)}")
     decisions: dict[str, dict[str, Any]] = {}
     # GitHub lists reviews oldest first, so a later one replaces an earlier one.
     for review in reviews:
@@ -824,12 +833,19 @@ def _approval(
     read: Mapping[str, Any] | None,
     sessions: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Return the change record's approval block from what --approvals read."""
+    """Return the change record's approval block from what --approvals read.
+
+    Approvals are compared with the head the record describes,
+    ``join_on["head_sha"]``, so they are the approvals of the commit the
+    findings are about. Only when the record names no head, as in a merge
+    queue, are they compared with the head GitHub reports now.
+    """
     if read is None:
         return {"recorded": False, "join_on": join_on}
     if "reason" in read:
         return {"recorded": False, "source": "github", "reason": read["reason"], "join_on": join_on}
-    head, author = read["head_sha"].lower(), read["author"].lower()
+    reviewed = join_on["head_sha"] or read["head_sha"]
+    head, author = reviewed.lower(), read["author"].lower()
     committers = {login.lower() for login in read["commit_authors"]}
     operators = [s["driven_by"] for s in sessions if isinstance(s.get("driven_by"), str)]
     approvals, changes_requested = [], []
@@ -864,7 +880,7 @@ def _approval(
         "recorded": True,
         "source": "github",
         "author": read["author"],
-        "head_sha": read["head_sha"],
+        "head_sha": reviewed,
         "approvals": approvals,
         "changes_requested": changes_requested,
         "commit_authors": list(read["commit_authors"]),
@@ -874,7 +890,9 @@ def _approval(
     }
 
 
-def _approval_limits(approval: Mapping[str, Any], sessions: list[dict[str, Any]]) -> list[str]:
+def _approval_limits(
+    approval: Mapping[str, Any], sessions: list[dict[str, Any]], github_head: str | None,
+) -> list[str]:
     reason = approval.get("reason")
     if not approval["recorded"] and reason is None:
         return ["Approval is not recorded here. The forge holds it: join on approval.join_on."]
@@ -891,6 +909,13 @@ def _approval_limits(approval: Mapping[str, Any], sessions: list[dict[str, Any]]
         "driven_by can be an email or a name, so a different format is a non-match, "
         "not proof of a different person.",
     ]
+    reviewed = approval["head_sha"]
+    if github_head is not None and github_head.lower() != reviewed.lower():
+        limits.append(
+            "The pull request's head on GitHub has moved on from the reviewed head "
+            f"{reviewed[:12]} to {github_head[:12]}. Approvals are compared with "
+            f"{reviewed[:12]}, so an approval of {github_head[:12]} is not on_head."
+        )
     unattributed = sum(session["driven_by"] is None for session in sessions)
     if unattributed:
         limits.append(
@@ -916,10 +941,11 @@ def _limits(
     sessions: list[dict[str, Any]],
     refused: Sequence[LinkedSession],
     approval: Mapping[str, Any],
+    github_head: str | None = None,
     *, reads_ci: bool = False,
 ) -> list[str]:
     limits = [
-        *_approval_limits(approval, sessions),
+        *_approval_limits(approval, sessions, github_head),
         "CI check runs and statuses on the head commit were read once, into "
         "evidence.testing.facts.crosscheck.ci. The pipeline record holds them in full."
         if reads_ci else "CI results are not read. The pipeline record holds them.",
@@ -1058,7 +1084,9 @@ def build_change_record(
                     "Not an attestation that they are met.",
         },
         "limits": _limits(
-            change, sessions, report.refused, approval, reads_ci=report_reads_ci(report),
+            change, sessions, report.refused, approval,
+            approvals.get("head_sha") if approvals is not None else None,
+            reads_ci=report_reads_ci(report),
         ),
         "integrity": {
             "algorithm": "sha256",

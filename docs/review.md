@@ -1150,8 +1150,8 @@ The `approval` block then holds:
 |---|---|
 | `recorded`, `source` | `true` and `github`. `source` names the API the approvals were read from, not the forge. |
 | `author` | the pull request author's login |
-| `head_sha` | the pull request's head as GitHub reports it, which approvals are compared with. A merge queue record has no `change.head_sha`, so the head is read from GitHub. |
-| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head`, `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request) and `matches_operator` |
+| `head_sha` | the head approvals are compared with: `change.head_sha`, the head the findings describe. A merge queue record has no `change.head_sha`, so it is the pull request's head as GitHub reports it. |
+| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request) and `matches_operator` |
 | `changes_requested` | each reviewer whose deciding review requested changes, with its `commit_id` and `on_head` |
 | `commit_authors` | the logins GitHub links to the authors and committers of the pull request's commits, without `web-flow`, the committer of changes made in GitHub's web UI. No email or name is written. |
 | `independent` | `yes` when an approval of the head is from someone who is not a bot, is not the author, did not author or commit a commit and does not match a session operator; `no` when the head has approvals but none of them is; `none` when no approval is on the head |
@@ -1177,6 +1177,12 @@ Approvals usually arrive after the pull request opens, so a record written on a
 in: on `merge_group`, or on `pull_request_review` with `types: [submitted]`.
 Approvals can change after that; the forge holds their current state.
 
+The pull request's head on GitHub can move on from `change.head_sha` before the
+record is written: a push lands before the job runs, or an older run is re-run.
+Approvals are still compared with `change.head_sha`, so an approval of the newer
+head is not `on_head` and does not make `independent` `yes`, and `limits` names
+both heads.
+
 On `pull_request_review`, GitHub does not always set `GITHUB_HEAD_REF`, so the
 review may not find the branch to link sessions by. Pass
 `--branch "${{ github.event.pull_request.head.ref }}"`, or `--commits` with the
@@ -1188,9 +1194,13 @@ When the approvals cannot be read, the block holds `recorded: false`,
 `source: github` (the API it would have read, also for `not_github`), a
 `reason` and `join_on`, `limits` says why, and one warning line goes to
 stderr. The reasons are `not_github`, `no_pull_request`, `invalid_change` (the
-repository or pull request number is not valid), `no_token` and `unreadable`
-(an HTTP, network or response error). Approvals never change the printed
-review, its exit code, `gate` or the JUnit file.
+repository or pull request number is not valid), `no_token`, `invalid_token`
+(the token holds a character that is not printable, such as a newline, so it is
+not sent) and `unreadable` (an HTTP, network or response error). The warning
+gives an HTTP error's status and reason or a network error's reason. Any other
+error is named only by its type, so the warning never holds the token.
+Approvals never change the printed review, its exit code, `gate` or the JUnit
+file.
 
 ## Review notes
 
