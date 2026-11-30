@@ -802,6 +802,23 @@ class TestReviewWithEntire(_EntireRepo):
         self.assertEqual(packet.manifest["integrity"]["source_trace_sha256"],
                          session["source_trace_sha256"])
 
+    def test_change_record_digest_matches_the_import_in_a_workspace(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        path = self.tmp / "change.json"
+        with patch.dict(os.environ, {"AGENT_STRACE_WORKSPACE": "team-a"}):
+            code, _, err = self.review("--entire", "--change-record", str(path))
+            self.assertEqual((code, err), (0, ""))
+            code, _, err = self.run_cmd(cmd_import, "import", "--entire", "--commits",
+                                        f"{self.base}..HEAD")
+            self.assertEqual(code, 0, err)
+            store = TraceStore(self.trace_dir)
+        self.assertEqual(store.load_meta(LOCAL).workspace_id, "team-a")
+        [session] = json.loads(path.read_text(encoding="utf-8"))["agent_involvement"]["sessions"]
+        self.assertEqual(session["source_trace_sha256"],
+                         build_evidence_packet(store, LOCAL).manifest["integrity"]
+                         ["source_trace_sha256"])
+
     def test_change_record_leaves_out_the_times_of_an_undated_checkpoint(self):
         lines = [{key: value for key, value in line.items() if key != "ts"}
                  for line in _claude_lines()]

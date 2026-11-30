@@ -997,14 +997,23 @@ def import_sessions(store: TraceStore, sessions: Sequence[ImportedSession]) -> l
 
 
 @contextlib.contextmanager
-def entire_store(rev_range: str, cwd: str | None = None) -> Iterator[tuple[TraceStore, EntireRead]]:
-    """Yield a temporary store holding the range's Entire sessions, and what was read."""
+def entire_store(
+    rev_range: str, cwd: str | None = None, *, workspace_id: str = "",
+) -> Iterator[tuple[TraceStore, EntireRead]]:
+    """Yield a temporary store holding the range's Entire sessions, and what was read.
+
+    The store is in *workspace_id*, not the one ``AGENT_STRACE_WORKSPACE``
+    names, and stamps it on each session as ``import --entire`` does there, so
+    a session's digest equals the digest of the session imported into it.
+    """
     redact = redaction_enabled()
     read = read_entire_sessions(rev_range, cwd=cwd, redact=redact)
     with tempfile.TemporaryDirectory(
         prefix="agent-strace-entire-", ignore_cleanup_errors=True,
     ) as tmp:
-        store = TraceStore(tmp, redact=redact, use_workspace_env=False)
+        store = TraceStore(
+            tmp, workspace_id=workspace_id, redact=redact, use_workspace_env=False,
+        )
         import_sessions(store, read.sessions)
         yield store, read
 

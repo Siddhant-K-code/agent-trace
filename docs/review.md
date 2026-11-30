@@ -760,7 +760,7 @@ the agent part of that trail. Keep it as a pipeline artifact.
 
 | Field | Holds |
 |---|---|
-| `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
+| `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
 | `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. |
 | `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. |
@@ -775,7 +775,7 @@ the digest of the events the findings were assessed from, so events a running
 agent appends after the review read the session do not change it. A
 session read from Entire checkpoints gets the same digest on every run, equal
 to the packet of the session that `import --entire --commits` stores from the
-same range. There is no digest, and `limits` says why, for an Entire
+same range in the same `AGENT_STRACE_WORKSPACE`. There is no digest, and `limits` says why, for an Entire
 checkpoint that carries no timestamps (its start and end are left out too) or
 for a trace that holds text that is not valid Unicode or a number that is not
 valid JSON.

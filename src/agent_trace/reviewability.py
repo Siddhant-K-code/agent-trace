@@ -2349,12 +2349,14 @@ def _entire_report(
     prog: str = "review",
     fallback: str = "agent-trace sessions",
     on_report: ReportCallback | None = None,
+    workspace_id: str = "",
 ) -> ReviewReport | None:
     """Review the Entire checkpoints the range links to. None if none was read.
 
+    The sessions are read into a temporary store in *workspace_id*.
     *on_report* is called while the temporary store still holds the sessions.
     """
-    with entire_store(rev_range) as (store, read):
+    with entire_store(rev_range, workspace_id=workspace_id) as (store, read):
         for note in read.notes():
             sys.stderr.write(f"{prog}: {note}\n")
         if not read.sessions:
@@ -2430,7 +2432,7 @@ def report_by_evidence_order(
             disclosure=disclosure, changed_files=changed_files, prog=prog,
             # report_with_note reads linked sessions before the note.
             fallback="the review note" if from_note and not linked else "agent-trace sessions",
-            on_report=on_report,
+            on_report=on_report, workspace_id=store.workspace_id,
         )
         if report is not None:
             return report, "entire"

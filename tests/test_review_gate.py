@@ -394,34 +394,46 @@ class TestChangeContext(unittest.TestCase):
                 if change["forge"] != "gerrit":
                     self.assertEqual(change["source_branch"], current_branch())
 
+    def join_on(self, change):
+        store = TraceStore(os.path.join(self.tmp.name, "traces"))
+        report = build_report(store, [], Threshold(), branch="b")
+        return build_change_record(report, [], change=change)["approval"]["join_on"]
+
     def test_azure_pipelines_for_github_and_azure_repos(self):
         common = dict(
             TF_BUILD="True", SYSTEM_COLLECTIONURI="https://dev.azure.com/org/",
             SYSTEM_TEAMPROJECT="My Project", BUILD_BUILDID="77", BUILD_REASON="PullRequest",
-            BUILD_REPOSITORY_NAME="app", SYSTEM_PULLREQUEST_PULLREQUESTID="900",
+            SYSTEM_PULLREQUEST_PULLREQUESTID="900",
             SYSTEM_PULLREQUEST_SOURCECOMMITID=SHA, BUILD_SOURCEVERSION=MERGE_SHA,
             BUILD_SOURCEBRANCH="refs/pull/5/merge",
         )
         with _ci_env(
-            **common, BUILD_REPOSITORY_PROVIDER="GitHub",
+            **common, BUILD_REPOSITORY_PROVIDER="GitHub", BUILD_REPOSITORY_NAME="octo/app",
             BUILD_REPOSITORY_URI="https://github.com/octo/app.git",
             SYSTEM_PULLREQUEST_PULLREQUESTNUMBER="5",
             SYSTEM_PULLREQUEST_SOURCEBRANCH="agent/fix", SYSTEM_PULLREQUEST_TARGETBRANCH="main",
         ):
             change = change_context()
+        self.assertEqual(self.join_on(change), {
+            "forge": "github", "repository": "octo/app", "change_id": "5", "head_sha": SHA,
+        })
         self.assertEqual(change, {
-            "forge": "github", "ci": "azure-pipelines", "repository": "app", "id": "5",
+            "forge": "github", "ci": "azure-pipelines", "repository": "octo/app", "id": "5",
             "url": "https://github.com/octo/app/pull/5", "source_branch": "agent/fix",
             "target_branch": "main", "head_sha": SHA, "event": "PullRequest",
             "pipeline_url": "https://dev.azure.com/org/My%20Project/_build/results?buildId=77",
         })
         with _ci_env(
-            **common, BUILD_REPOSITORY_PROVIDER="TfsGit",
+            **common, BUILD_REPOSITORY_PROVIDER="TfsGit", BUILD_REPOSITORY_NAME="app",
             BUILD_REPOSITORY_URI="https://dev.azure.com/org/My%20Project/_git/app",
             SYSTEM_PULLREQUEST_SOURCEBRANCH="refs/heads/agent/fix",
             SYSTEM_PULLREQUEST_TARGETBRANCH="refs/heads/main",
         ):
             change = change_context()
+        self.assertEqual(self.join_on(change), {
+            "forge": "azure-repos", "repository": "org/My Project/app", "change_id": "900",
+            "head_sha": SHA,
+        })
         self.assertEqual(
             (change["forge"], change["id"], change["url"], change["source_branch"],
              change["target_branch"], change["head_sha"]),
@@ -429,6 +441,26 @@ class TestChangeContext(unittest.TestCase):
              "https://dev.azure.com/org/My%20Project/_git/app/pullrequest/900",
              "agent/fix", "main", SHA),
         )
+
+    def test_azure_repository_is_named_as_its_host_names_it(self):
+        cases = [
+            ("GitHub", "app", "https://github.com/octo/app.git", "octo/app"),
+            ("GitHub", "octo/app", "", "octo/app"),
+            ("GitHub", "app", "not a url", "app"),
+            ("TfsGit", "app", "https://org@dev.azure.com/org/My%20Project/_git/app", "org/My Project/app"),
+            ("TfsGit", "app", "https://org.visualstudio.com/My%20Project/_git/app", "My Project/app"),
+            ("TfsGit", "app", "https://host/tfs/Coll/Proj/_git/app", "tfs/Coll/Proj/app"),
+            ("TfsGit", "", "https://dev.azure.com/org/Proj/_git/app", "org/Proj/app"),
+            ("TfsGit", "app", "https://dev.azure.com/org/Proj/app", "app"),
+            ("TfsGit", "app", "https://[bad/_git/app", "app"),
+            ("Bitbucket", "ws/app", "https://bitbucket.org/ws/app.git", "ws/app"),
+        ]
+        for provider, name, uri, expected in cases:
+            with self.subTest(provider=provider, uri=uri), _ci_env(
+                TF_BUILD="True", BUILD_REPOSITORY_PROVIDER=provider,
+                BUILD_REPOSITORY_NAME=name, BUILD_REPOSITORY_URI=uri,
+            ):
+                self.assertEqual(change_context()["repository"], expected)
 
     def test_gerrit(self):
         with _ci_env(

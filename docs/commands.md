@@ -3552,8 +3552,12 @@ regular file, such as a directory, is refused before either is written. The two
 flags cannot name the same file, which on a file system that ignores case
 includes names that differ only in case. A merge queue run records no head
 SHA, and a GitLab merge request from a fork is named in the target project.
-The branches and head SHA are read as the review reads them to link sessions.
-An Entire session's digest is the same on every run.
+The branches and head SHA are read as the review reads them to link sessions,
+and the repository is named as its host names it (on Azure Repos, with its
+organization and project).
+An Entire session's digest is the same on every run, and equals that of the
+session `import --entire --commits` stores from the same range in the same
+workspace.
 
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,

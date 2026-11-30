@@ -36,7 +36,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 from . import __version__
@@ -411,6 +411,34 @@ _AZURE_FORGES = {
 }
 
 
+def _azure_repository(forge: str | None, uri: str) -> str | None:
+    """Name the repository as its host does, as approvals are joined on.
+
+    ``BUILD_REPOSITORY_NAME`` is ``owner/repo`` for a GitHub repository but
+    only the repository's own name in Azure Repos, so the path before
+    ``/_git/`` in ``BUILD_REPOSITORY_URI`` (organization and project) is
+    added to it.
+    """
+    name = _env("BUILD_REPOSITORY_NAME")
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return name
+    if parts.scheme not in ("http", "https"):
+        return name
+    if forge == "github":
+        if name and "/" in name:
+            return name
+        path = unquote(parts.path).strip("/").removesuffix(".git")
+        return _value(path) if path.count("/") == 1 else name
+    if forge == "azure-repos" and "/_git/" in parts.path:
+        prefix, _, repo = parts.path.partition("/_git/")
+        repo = name or unquote(repo).strip("/")
+        prefix = unquote(prefix).strip("/")
+        return _value(f"{prefix}/{repo}" if prefix and repo else repo)
+    return name
+
+
 def _azure(cwd: str) -> dict[str, Any]:
     collection = (_env("SYSTEM_COLLECTIONURI") or "").rstrip("/")
     project = _env("SYSTEM_TEAMPROJECT")
@@ -430,7 +458,7 @@ def _azure(cwd: str) -> dict[str, Any]:
     return {
         "forge": forge,
         "ci": "azure-pipelines",
-        "repository": _env("BUILD_REPOSITORY_NAME"),
+        "repository": _azure_repository(forge, repo_uri),
         "id": pr,
         "url": url,
         "source_branch": _value(_ci_source_branch()),
