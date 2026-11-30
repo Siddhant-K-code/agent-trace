@@ -644,8 +644,10 @@ The ref in `uses:` decides the CLI version. A release tag `vX.Y.Z` installs
 release, the step retries for about 45 seconds and then installs the Action
 checkout of that tag. A branch, commit SHA, or `uses: ./` installs the Action
 checkout. Set `agent-strace-version` to install a different version from
-PyPI; the step fails if that version is not installable. The step log names
-the source and version installed.
+PyPI; the step fails if that version is not installable. Use a version no
+older than the Action ref: the Action passes review flags, such as `--junit`
+and `--change-record`, that older versions reject, and the check then ends in
+error. The step log names the source and version installed.
 
 To list external evidence, set `review-commits` to a range such as
 `origin/${{ github.base_ref }}..HEAD`, with `fetch-depth: 0` on the checkout,

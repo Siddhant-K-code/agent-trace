@@ -96,10 +96,10 @@ outputs:
     description: Path to review.json on the runner
     value: ${{ steps.review.outputs.review-json-path }}
   review-junit-path:
-    description: "Path to review.junit.xml on the runner: the review as JUnit XML, one test case per finding, with a failure exactly when the check fails. Empty if the check did not run or ended in error."
+    description: "Path to review.junit.xml on the runner: the review as JUnit XML, one test case per finding, with a failure exactly when review-result is fail. Empty if review did not run or ended in error."
     value: ${{ steps.review.outputs.review-junit-path }}
   change-record-path:
-    description: "Path to change-record.json on the runner: the agent-strace-change-record/v1 record of the pull request, for change-management evidence. It holds no prompt or command text. Empty if the check did not run or ended in error."
+    description: "Path to change-record.json on the runner: the agent-strace-change-record/v1 record of the pull request, for change-management evidence. It holds no prompt or command text. Empty if review did not run or ended in error."
     value: ${{ steps.review.outputs.change-record-path }}
   review-evidence:
     description: "linked, weak, or none: how the reviewed sessions were linked to the pull request. Empty if the check did not run."

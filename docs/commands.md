@@ -4431,7 +4431,7 @@ workflow.
 | `trace-dir` | `.agent-traces` | Session storage directory |
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
-| `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
+| `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. Use a version no older than the Action ref: the Action's scripts pass review flags that older versions reject, and the check then ends in error. |
 | `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
 | `github-token` | `${{ github.token }}` | Token for PR comments, and in a [merge queue](review.md#merge-queues) to read the pull request a `gh-readonly-queue/*` branch tests. The workflow token needs `pull-requests: write` to post. |
 | `run-eval` | `auto` | Run `agent-strace eval`. `auto` runs it only when the `config` file exists, `true` always runs it, `false` never does. Any other value fails the step. |
@@ -4475,7 +4475,7 @@ The Action ref you pin decides the CLI version:
 |---|---|
 | Release tag `vX.Y.Z` | `agent-strace==X.Y.Z` from PyPI. Right after a release PyPI can lag, so the step retries for about 45 seconds, then installs the Action checkout of that tag. |
 | Branch, commit SHA, other tag, or `uses: ./` | The Action checkout, so the code matches the ref |
-| Any ref, with `agent-strace-version` set | That version from PyPI. The step fails if it is not installable. |
+| Any ref, with `agent-strace-version` set | That version from PyPI. The step fails if it is not installable. It must be no older than the Action ref. |
 
 The step logs the source and version it installed. It never installs an
 unpinned `agent-strace`.
