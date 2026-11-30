@@ -1421,11 +1421,12 @@ class TraceStore:
         The existence check, both writes and any cleanup hold one store lock,
         and ``meta.json`` is written last, atomically, so no reader or retry
         sees the session before its events are in place. When the session's
-        ``meta.json`` exists, or a session is stored under one of ``aliases``
-        (other IDs of the same session, such as the agent's full session ID),
-        nothing is written and None is returned. A session erased under its ID
-        or an alias raises ValueError. A failed write removes only what this
-        call wrote: events already in the session directory are kept.
+        ``meta.json`` exists, its event stream already holds events (a hook
+        wrote them before the metadata), or a session is stored under one of
+        ``aliases`` (other IDs of the same session, such as the agent's full
+        session ID), nothing is written and None is returned. A session erased
+        under its ID or an alias raises ValueError. A failed write removes
+        only what this call wrote.
         """
         events = list(events)
         for event in events:
@@ -1439,7 +1440,11 @@ class TraceStore:
                 if self._session_was_erased(name):
                     raise ValueError(f"session {name} was erased and cannot be recreated")
             meta_path = self._session_file(session_id, "meta.json", "session metadata")
-            if meta_path.exists():
+            events_path = self._session_file(session_id, "events.ndjson", "event stream")
+            # A hook can append events before it writes the session's
+            # metadata. Such a session is already captured, and mixing its
+            # events with these would duplicate them and break its counters.
+            if meta_path.exists() or (events_path.exists() and events_path.stat().st_size):
                 return None
             for alias in aliases:
                 # An alias the store refuses as a directory name names no session.
@@ -1457,33 +1462,23 @@ class TraceStore:
                     )
             text = meta.to_json()
             directory = self._session_dir(session_id)
-            events_path = self._session_file(session_id, "events.ndjson", "event stream")
             new_directory = not directory.exists()
-            # Events a hook appended before the session's metadata existed.
-            kept = events_path.stat().st_size if events_path.exists() else None
+            new_stream = not events_path.exists()
             try:
                 directory.mkdir(parents=True, exist_ok=True)
-                with open(
-                    events_path, "a+", encoding="utf-8", errors="surrogateescape", newline="\n"
-                ) as fh:
-                    fh.seek(0)
-                    existing = fh.read()
-                    refuse_lines_not_utf8(session_id, existing)
-                    last_line = (
-                        existing.rstrip("\r\n").rsplit("\n", 1)[-1] if existing.strip() else ""
-                    )
-                    fh.write("".join(self._chained_lines(session_id, events, meta.tenant_id, last_line)))
+                with open(events_path, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write("".join(self._chained_lines(session_id, events, meta.tenant_id, "")))
                     fh.flush()
                     os.fsync(fh.fileno())
                 _write_atomic(meta_path, text, mode=stat.S_IMODE(events_path.stat().st_mode))
             except BaseException:
-                # Every store writer holds the lock, so the file holds nothing
-                # past ``kept`` that this call did not write.
+                # Every store writer holds the lock, so the stream holds only
+                # what this call wrote.
                 with contextlib.suppress(OSError):
-                    if kept is None:
+                    if new_stream:
                         events_path.unlink(missing_ok=True)
                     else:
-                        os.truncate(events_path, kept)
+                        os.truncate(events_path, 0)
                 if new_directory:
                     with contextlib.suppress(OSError):
                         directory.rmdir()

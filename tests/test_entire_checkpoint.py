@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import os
@@ -1037,21 +1036,22 @@ class TestImportEntire(_EntireRepo):
         self.assert_imported_on_retry()
         self.assertTrue(self.snapshot(LOCAL)[1])
 
-    def test_failed_write_keeps_events_already_in_the_session_directory(self):
-        # A hook can append events before the session's metadata exists.
+    def test_session_a_hook_wrote_events_for_without_metadata_is_skipped(self):
+        # A hook can append events before it writes the session's metadata.
         TraceStore(self.trace_dir).append_event(
-            LOCAL, TraceEvent(EventType.USER_PROMPT, 1.0, data={"prompt": "from a hook"}),
+            LOCAL, TraceEvent(EventType.TOOL_CALL, 1.0, data={"tool_name": "Bash"}),
         )
         events_path = Path(self.trace_dir) / LOCAL / "events.ndjson"
         before = events_path.read_text(encoding="utf-8")
-        self.import_failing_on_metadata()
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertEqual(
+            err,
+            f"Skipped session {LOCAL} from checkpoint {CLAUDE_ID}: already in the store "
+            "(captured by hooks or imported before); nothing written\n",
+        )
         self.assertEqual(events_path.read_text(encoding="utf-8"), before)
-        self.assertFalse((Path(self.trace_dir) / LOCAL / "meta.json").exists())
-        self.assert_imported_on_retry()
-        lines = events_path.read_text(encoding="utf-8").splitlines(keepends=True)
-        self.assertEqual(lines[0], before)
-        self.assertEqual(json.loads(lines[1])["prev_hash"],
-                         hashlib.sha256(before.rstrip("\n").encode()).hexdigest())
+        self.assertEqual(os.listdir(events_path.parent), ["events.ndjson"])
 
     def test_session_whose_event_stream_cannot_be_created_leaves_no_metadata(self):
         events_path = Path(self.trace_dir) / LOCAL / "events.ndjson"

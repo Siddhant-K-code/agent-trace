@@ -675,12 +675,19 @@ class TestTraceStore(unittest.TestCase):
         self.assertNotIn(secret, "".join(stored[1]))
         self.assertIn('"tenant_id":"acme"', stored[1][1])
 
-    def test_publish_session_writes_nothing_for_a_stored_alias_or_a_refused_event(self):
+    def test_publish_session_writes_nothing_for_a_stored_session_or_a_refused_event(self):
         self.store.create_session(SessionMeta(session_id="full-agent-id", started_at=1.0))
         meta = SessionMeta(session_id="short-id", started_at=1.0)
         event = TraceEvent(event_type=EventType.USER_PROMPT, data={"prompt": "hi"})
         self.assertIsNone(self.store.publish_session(meta, [event], aliases=["full-agent-id"]))
         self.assertFalse((Path(self.tmpdir) / "short-id").exists())
+        self.store.append_event("hook-only", TraceEvent(event_type=EventType.USER_PROMPT, data={"prompt": "x"}))
+        stream = Path(self.tmpdir) / "hook-only" / "events.ndjson"
+        before = stream.read_text(encoding="utf-8")
+        hook_meta = SessionMeta(session_id="hook-only", started_at=1.0)
+        self.assertIsNone(self.store.publish_session(hook_meta, [event]))
+        self.assertEqual(stream.read_text(encoding="utf-8"), before)
+        self.assertFalse((Path(self.tmpdir) / "hook-only" / "meta.json").exists())
         event.tenant_id = "other"
         with self.assertRaisesRegex(ValueError, "does not match session tenant"):
             self.store.publish_session(meta, [event])
