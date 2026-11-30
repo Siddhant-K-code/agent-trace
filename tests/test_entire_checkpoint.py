@@ -920,6 +920,15 @@ class TestPrCommentWithEntire(_EntireRepo):
             self.assertNotIn(text, out)
         self.assertFalse(Path(self.trace_dir).exists())
 
+    def test_comment_leaves_an_existing_trace_dir_unwritten(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        Path(self.trace_dir).mkdir()
+        code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(ENTIRE_LEAD, out)
+        self.assertEqual(list(Path(self.trace_dir).iterdir()), [])
+
     def test_comment_without_a_readable_checkpoint_is_unchanged(self):
         self.linked_commit(CLAUDE_ID)
         code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")

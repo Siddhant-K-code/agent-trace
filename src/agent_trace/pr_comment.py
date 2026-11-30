@@ -1256,13 +1256,14 @@ def _platform_token(platform: str) -> tuple[str, str]:
 def cmd_pr_comment(args: argparse.Namespace) -> int:
     """CLI handler for ``agent-strace pr-comment``."""
 
-    store = TraceStore(args.trace_dir)
+    use_entire = bool(getattr(args, "entire", False))
+    # --entire reads the store only to find a linked session; it never writes it.
+    store = TraceStore(args.trace_dir, read_only=use_entire)
     platform = str(getattr(args, "platform", "github") or "github").lower()
     requested = getattr(args, "session_id", None)
     branch = current_branch()
     review = bool(getattr(args, "review", False))
     from_note = bool(getattr(args, "from_note", False))
-    use_entire = bool(getattr(args, "entire", False))
     rev_range = getattr(args, "commits", "") or ""
     review_exit = 0
     lead = None
