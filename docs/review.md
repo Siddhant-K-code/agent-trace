@@ -1103,7 +1103,7 @@ artifact and gives its path as the `change-record-path` output.
 | `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. Its source branch is the pull request's head branch that review read to link sessions (see [merge queues](#merge-queues)). When review did not read it, because the API call failed or `--branch` was given, it is the queue's branch, and `limits` says so. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
 | `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
 | `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
-| `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. |
+| `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. With `--approvals`, the GitHub pull request's approvals as they were when the record was written: see [approvals](#approvals). |
 | `gate` | result, exit code, threshold and failing findings, plus the cognitive debt and disclosure results when those checks are on |
 | `maps_to` | the criteria the record is evidence toward. It is not an attestation that they are met. |
 | `limits` | what the record does not show, such as a weakly linked session, an author-reported one, an unattributed one or one `--strict-links` refused |
@@ -1133,6 +1133,74 @@ refused before either is written, and if a rename still fails after the other
 file was replaced, that file gets its previous content back. The two flags
 cannot name the same file. On a file system that ignores case, such as the
 macOS and Windows defaults, names that differ only in case are the same file.
+
+#### Approvals
+
+`--approvals`, which needs `--change-record`, reads the pull request's reviews
+and commits from the GitHub API when the record is written, and says whether
+someone other than the people who wrote the change approved its head. It reads
+only a GitHub pull request that the record's `change` names. The token comes
+from `GITHUB_TOKEN`, or `GH_TOKEN` when that is not set, and needs read access
+to pull requests: in GitHub Actions, `permissions: pull-requests: read`. On
+GitHub Enterprise Server, `GITHUB_API_URL` names the API; Actions sets it.
+
+The `approval` block then holds:
+
+| Field | Holds |
+|---|---|
+| `recorded`, `source` | `true` and `github`. `source` names the API the approvals were read from, not the forge. |
+| `author` | the pull request author's login |
+| `head_sha` | the head approvals are compared with: `change.head_sha`, the head the findings describe. A merge queue record has no `change.head_sha`, so it is the pull request's head as GitHub reports it. |
+| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request) and `matches_operator` |
+| `changes_requested` | each reviewer whose deciding review requested changes, with its `commit_id` and `on_head` |
+| `commit_authors` | the logins GitHub links to the authors and committers of the pull request's commits, without `web-flow`, the committer of changes made in GitHub's web UI. No email or name is written. |
+| `independent` | `yes` when an approval of the head is from someone who is not a bot, is not the author, did not author or commit a commit and does not match a session operator; `no` when the head has approvals but none of them is; `none` when no approval is on the head |
+| `truncated` | `true` when GitHub may list more reviews or commits than were read: the first 1,000 reviews are read, and GitHub lists at most 250 commits |
+| `join_on` | the same keys as without `--approvals` |
+
+A reviewer's deciding review is their latest one that approved, requested
+changes or was dismissed. A comment does not change it, and a dismissed
+approval is in neither list. An approval from an account GitHub reports as type
+`Bot` is listed with that `reviewer_type`, but never makes `independent` `yes`:
+a bot approves for whoever set it up. When the only approvals of the head are
+from bots, `independent` is `no`, and `limits` says how many approvals are from
+bots.
+
+`matches_operator` compares text: it is `true` when a linked session's
+`driven_by` is the reviewer's login, or an email whose local part is the login
+or GitHub's noreply form `ID+login`, ignoring case. `driven_by` can be a name or
+another email, so `false` is not proof of a different person. A session with no
+`driven_by` is not compared, and `limits` says how many there are.
+
+Approvals usually arrive after the pull request opens, so a record written on a
+`pull_request` `opened` run usually says `none`. Write it once the approval is
+in: on `merge_group`, or on `pull_request_review` with `types: [submitted]`.
+Approvals can change after that; the forge holds their current state.
+
+The pull request's head on GitHub can move on from `change.head_sha` before the
+record is written: a push lands before the job runs, or an older run is re-run.
+Approvals are still compared with `change.head_sha`, so an approval of the newer
+head is not `on_head` and does not make `independent` `yes`, and `limits` names
+both heads.
+
+On `pull_request_review`, GitHub does not always set `GITHUB_HEAD_REF`, so the
+review may not find the branch to link sessions by. Pass
+`--branch "${{ github.event.pull_request.head.ref }}"`, or `--commits` with the
+pull request's base and head, such as
+`--commits "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"`
+with enough history fetched for that range, so the sessions still link.
+
+When the approvals cannot be read, the block holds `recorded: false`,
+`source: github` (the API it would have read, also for `not_github`), a
+`reason` and `join_on`, `limits` says why, and one warning line goes to
+stderr. The reasons are `not_github`, `no_pull_request`, `invalid_change` (the
+repository or pull request number is not valid), `no_token`, `invalid_token`
+(the token holds a character that is not printable ASCII, such as a newline, so
+it is not sent) and `unreadable` (an HTTP, network or response error). The warning
+gives an HTTP error's status and reason or a network error's reason. Any other
+error is named only by its type, so the warning never holds the token.
+Approvals never change the printed review, its exit code, `gate` or the JUnit
+file.
 
 ## Review notes
 
