@@ -2335,6 +2335,13 @@ class TestAction(unittest.TestCase):
         self.assertIn("REVIEW_CI_CHECKS: ${{ inputs.review-ci-checks }}", check)
         self.assertIn("GITHUB_TOKEN: ${{ inputs.github-token }}", check)
 
+    def test_approvals_reach_the_check_step(self):
+        action = (ROOT / "action.yml").read_text()
+        self.assertIn('  review-approvals:\n', action)
+        self.assertEqual(action.count("REVIEW_APPROVALS: ${{ inputs.review-approvals }}"), 1)
+        check = action.split('scripts/pr-evidence.sh" check')[0].rsplit("\n    - name:", 1)[1]
+        self.assertIn("REVIEW_APPROVALS: ${{ inputs.review-approvals }}", check)
+
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
 class TestActionScript(unittest.TestCase):
@@ -2740,6 +2747,45 @@ class TestActionScript(unittest.TestCase):
         bad = self.run_script("check", REVIEW_CI_CHECKS="yes")
         self.assertEqual(bad.returncode, 2)
         self.assertIn("::error::review-ci-checks must be true or false.", bad.stdout)
+
+    def test_approvals_reach_only_the_change_record_run(self):
+        _good_session(self.store)
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"pull_request": {
+            "number": 7, "head": {"ref": BRANCH, "sha": "a1b2c3d" + "0" * 33}}}))
+        github = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "octo/demo",
+                  "GITHUB_EVENT_NAME": "pull_request_review", "GITHUB_EVENT_PATH": str(event)}
+        prepared = self.run_script("prepare", REVIEW_APPROVALS="true", **github)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertNotIn("--approvals", json.dumps(self.calls("review")))
+        self.log.unlink(missing_ok=True)
+        checked = self.run_script("check", REVIEW_APPROVALS="true", **github)
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        json_run, markdown_run = self.check_calls()
+        self.assertIn("--approvals", json_run)
+        self.assertNotIn("--approvals", markdown_run)
+        probes = [row for row in self.calls("review") if row not in self.check_calls()]
+        for row in probes:
+            self.assertNotIn("--approvals", row)
+        # No token here: the record says why, the review warns once and passes.
+        self.assertEqual(checked.stderr.count("approval not recorded (no_token)"), 1,
+                         checked.stderr)
+        out = self.outputs()
+        self.assertEqual(out["review-result"], "pass")
+        record = json.loads(Path(out["change-record-path"]).read_text())
+        self.assertEqual(record["change"]["id"], "7")
+        self.assertFalse(record["approval"]["recorded"])
+        self.assertEqual(record["approval"]["reason"], "no_token")
+        self.log.unlink(missing_ok=True)
+        loose = self.run_script("check", **github)
+        self.assertEqual(loose.returncode, 0, loose.stderr)
+        self.assertNotIn("--approvals", json.dumps(self.calls("review")))
+        self.assertNotIn("approval not recorded", loose.stderr)
+        record = json.loads(Path(self.outputs()["change-record-path"]).read_text())
+        self.assertNotIn("reason", record["approval"])
+        bad = self.run_script("check", REVIEW_APPROVALS="yes")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("::error::review-approvals must be true or false.", bad.stdout)
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_merge_group_reads_the_queued_commits(self):

@@ -1190,6 +1190,12 @@ pull request's base and head, such as
 `--commits "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"`
 with enough history fetched for that range, so the sessions still link.
 
+In the GitHub Action, set `review-approvals: "true"` and give the job
+`pull-requests: read`. The Action passes `--approvals` to the review run that
+writes `change-record.json`, not to the other runs, and the check result does
+not change. On `pull_request_review`, set `review-commits` to the pull request's
+base and head as above.
+
 When the approvals cannot be read, the block holds `recorded: false`,
 `source: github` (the API it would have read, also for `not_github`), a
 `reason` and `join_on`, `limits` says why, and one warning line goes to

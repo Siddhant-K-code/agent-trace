@@ -35,6 +35,9 @@
 #                            check runs and statuses on the head commit; false
 #                            (default) (check). The step reads CI once: its
 #                            runs share it through AGENT_STRACE_CI_CHECKS_CACHE
+#   REVIEW_APPROVALS         true to pass --approvals with --change-record, so
+#                            the record holds the pull request's GitHub
+#                            approvals; false (default) (check)
 #   COGNITIVE_DEBT_MODE      false, report, check, or auto (default): auto is false
 #                            on pull_request, pull_request_target and
 #                            merge_group, else report
@@ -56,6 +59,7 @@ cognitive_mode="${COGNITIVE_DEBT_MODE:-auto}"
 note_mode="${REVIEW_NOTE:-true}"
 strict_mode="${REVIEW_STRICT_LINKS:-false}"
 ci_mode="${REVIEW_CI_CHECKS:-false}"
+approvals_mode="${REVIEW_APPROVALS:-false}"
 fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"
 notes_ref="refs/notes/agent-strace"
 git_ai_ref="refs/notes/ai"
@@ -244,6 +248,16 @@ check_ci_mode() {
     true | false) ;;
     *)
       echo "::error::review-ci-checks must be true or false."
+      exit 2
+      ;;
+  esac
+}
+
+check_approvals_mode() {
+  case "$approvals_mode" in
+    true | false) ;;
+    *)
+      echo "::error::review-approvals must be true or false."
       exit 2
       ;;
   esac
@@ -633,6 +647,7 @@ check() {
   check_note_mode
   check_strict_mode
   check_ci_mode
+  check_approvals_mode
   check_fetch_mode
   merge_group_commits notice
   mkdir -p "$dir" || exit 2
@@ -702,9 +717,14 @@ check() {
   # The JSON run alone writes the gate files, so they hold the same review.
   # A run that exits 2 writes neither, so nothing is left from an earlier run.
   rm -f "$review_junit" "$change_record"
+  gate_args=(--junit "$review_junit" --change-record "$change_record")
+  # --approvals needs --change-record, so only this run reads the approvals.
+  if [ "$approvals_mode" = "true" ]; then
+    gate_args+=(--approvals)
+  fi
   status=0
   agent-strace --trace-dir "$trace_dir" review --format json "${args[@]}" \
-    --junit "$review_junit" --change-record "$change_record" > "$review_json" || status=$?
+    "${gate_args[@]}" > "$review_json" || status=$?
   agent-strace --trace-dir "$trace_dir" review --format markdown "${args[@]}" > "$review_md" || true
 
   case "$status" in
