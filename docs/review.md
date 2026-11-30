@@ -766,8 +766,8 @@ In the [GitHub Action](#github-action), set `review-commits` and check out
 with `fetch-depth: 0`. With
 `review-fetch-agent-refs` at its default, `auto`, the Action fetches the
 checkpoints that the trailers name from the pull request head repository,
-including a fork. When one can be read, the check runs with `--entire`. See
-[Evidence order](#evidence-order).
+including a fork. When a named checkpoint is in the clone, the check runs
+with `--entire`. See [Evidence order](#evidence-order).
 
 A session linked by name, by branch or by the pull request's changed files
 takes precedence, so a branch with agent-strace sessions is reviewed from
@@ -800,8 +800,8 @@ What to expect:
   never uploads the sessions.
 - On a public repository, pushed checkpoints can be fetched by anyone. Entire
   says so when it is enabled.
-- `review --entire` cannot be combined with `--publish-note` or
-  `--from-note`.
+- `review --entire` cannot be combined with `--publish-note`. With
+  `--from-note`, the review note is read when no checkpoint session is.
 - `review` does not run Entire's own review, which uses LLM reviewer agents.
   The two answer different questions and can run on the same pull request.
 
