@@ -443,18 +443,67 @@ def _git(cwd: str | Path, *args: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def _branch_name(value: str, *, bare: bool = True) -> str:
+    """Return the branch a CI variable names, or "" for any other ref.
+
+    ``refs/heads/NAME`` gives NAME. With *bare*, a value that is not a ref is
+    already a branch name: Azure Pipelines gives one for GitHub repositories.
+    """
+
+    value = value.strip()
+    if value.startswith("refs/heads/"):
+        return value[len("refs/heads/"):]
+    return value if bare and not value.startswith("refs/") else ""
+
+
 def current_branch(cwd: str | Path = ".") -> str:
-    """Return the source branch in CI or the current local Git branch."""
+    """Return the source branch in CI or the current local Git branch.
+
+    Bitbucket Pipelines and Azure Pipelines check out a detached ``HEAD``, so
+    their source branch comes from ``BITBUCKET_BRANCH``, and from
+    ``SYSTEM_PULLREQUEST_SOURCEBRANCH`` or a ``refs/heads/`` value of
+    ``BUILD_SOURCEBRANCH``.
+    """
 
     return (
         os.environ.get("GITHUB_HEAD_REF", "")
         or os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "")
         or os.environ.get("CI_COMMIT_REF_NAME", "")
+        or os.environ.get("BITBUCKET_BRANCH", "")
+        or _branch_name(os.environ.get("SYSTEM_PULLREQUEST_SOURCEBRANCH", ""))
+        or _branch_name(os.environ.get("BUILD_SOURCEBRANCH", ""), bare=False)
         or _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
     )
 
 
+def pull_request_base_branch() -> str:
+    """Return the branch a pull request job targets, or "" outside one.
+
+    GitHub sets ``GITHUB_BASE_REF``, GitLab
+    ``CI_MERGE_REQUEST_TARGET_BRANCH_NAME``, Bitbucket Pipelines
+    ``BITBUCKET_PR_DESTINATION_BRANCH``, Azure Pipelines
+    ``SYSTEM_PULLREQUEST_TARGETBRANCH``, and the Jenkins Gerrit Trigger
+    ``GERRIT_BRANCH`` for a change.
+    """
+
+    gerrit = os.environ.get("GERRIT_BRANCH", "") if os.environ.get("GERRIT_CHANGE_NUMBER") else ""
+    return (
+        os.environ.get("GITHUB_BASE_REF", "")
+        or os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "")
+        or os.environ.get("BITBUCKET_PR_DESTINATION_BRANCH", "")
+        or _branch_name(os.environ.get("SYSTEM_PULLREQUEST_TARGETBRANCH", ""))
+        or gerrit
+    ).strip()
+
+
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+
+# (variable set only in a pull request job, variable holding its head SHA)
+_PULL_REQUEST_HEAD_VARS = (
+    ("BITBUCKET_PR_ID", "BITBUCKET_COMMIT"),
+    ("SYSTEM_PULLREQUEST_PULLREQUESTID", "SYSTEM_PULLREQUEST_SOURCECOMMITID"),
+    ("GERRIT_CHANGE_NUMBER", "GERRIT_PATCHSET_REVISION"),
+)
 
 
 def pull_request_head_sha() -> tuple[bool, str]:
@@ -463,8 +512,11 @@ def pull_request_head_sha() -> tuple[bool, str]:
     In a GitHub pull request job the checkout is usually a synthetic merge
     commit, so ``HEAD`` is not the PR head. The head SHA comes from the event
     payload. GitLab merged results pipelines expose it in
-    ``CI_MERGE_REQUEST_SOURCE_BRANCH_SHA``. The SHA is empty when the job is
-    a pull request but the head cannot be read.
+    ``CI_MERGE_REQUEST_SOURCE_BRANCH_SHA``. Azure Pipelines also builds a
+    merge commit and names the head in ``SYSTEM_PULLREQUEST_SOURCECOMMITID``.
+    Bitbucket Pipelines names it in ``BITBUCKET_COMMIT`` and the Jenkins
+    Gerrit Trigger in ``GERRIT_PATCHSET_REVISION``. The SHA is empty when the
+    job is a pull request but the head cannot be read.
     """
 
     event_path = os.environ.get("GITHUB_EVENT_PATH", "")
@@ -486,6 +538,10 @@ def pull_request_head_sha() -> tuple[bool, str]:
             or os.environ.get("CI_COMMIT_SHA", "")
         )
         return True, sha if _SHA_RE.match(sha) else ""
+    for marker, key in _PULL_REQUEST_HEAD_VARS:
+        if os.environ.get(marker):
+            sha = os.environ.get(key, "").strip()
+            return True, sha if _SHA_RE.match(sha) else ""
     return False, ""
 
 
@@ -1402,6 +1458,7 @@ __all__ = [
     "current_branch",
     "head_commit_timestamp",
     "post_or_update_comment",
+    "pull_request_base_branch",
     "pull_request_head_sha",
     "render_comment",
     "render_review_comment",

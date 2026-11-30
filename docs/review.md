@@ -201,12 +201,27 @@ Stewardship counts turns and decisions. It does not rank or score people.
 `commit_time` matches only a session whose start time is usable. When no
 session has a usable start time, `latest` is used.
 
-In a pull request job, `commit_time` uses the PR head commit from the event
-payload (`pull_request.head.sha` on GitHub, `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA`
-on GitLab), not the synthetic merge commit that `actions/checkout` creates.
-That commit must be in the clone. Check out the head SHA as in the example
-below. If the head SHA is unavailable, the `commit_time` link is skipped and
-`latest` is used.
+In a pull request job, `commit_time` uses the PR head commit that the CI
+system names (see the table below), not the synthetic merge commit that
+`actions/checkout` or Azure Pipelines creates. That commit must be in the
+clone. Check out the head SHA as in the example below. If the head SHA is
+unavailable, the `commit_time` link is skipped and `latest` is used.
+
+The PR branch, head commit and target branch come from these variables,
+read in row order: the first one set wins. Outside a pull request job the
+head commit is `HEAD`.
+
+| CI system | PR branch | Head commit | Target branch |
+|---|---|---|---|
+| GitHub Actions | `GITHUB_HEAD_REF` | `pull_request.head.sha` in the event payload | `GITHUB_BASE_REF` |
+| GitLab CI | `CI_MERGE_REQUEST_SOURCE_BRANCH_NAME`, else `CI_COMMIT_REF_NAME` | `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA`, else `CI_COMMIT_SHA` | `CI_MERGE_REQUEST_TARGET_BRANCH_NAME` |
+| Bitbucket Pipelines | `BITBUCKET_BRANCH` | `BITBUCKET_COMMIT` when `BITBUCKET_PR_ID` is set | `BITBUCKET_PR_DESTINATION_BRANCH` |
+| Azure Pipelines | `SYSTEM_PULLREQUEST_SOURCEBRANCH`, else a `refs/heads/` value of `BUILD_SOURCEBRANCH` | `SYSTEM_PULLREQUEST_SOURCECOMMITID` when `SYSTEM_PULLREQUEST_PULLREQUESTID` is set | `SYSTEM_PULLREQUEST_TARGETBRANCH` |
+| Jenkins Gerrit Trigger | the checked-out branch | `GERRIT_PATCHSET_REVISION` when `GERRIT_CHANGE_NUMBER` is set | `GERRIT_BRANCH` when `GERRIT_CHANGE_NUMBER` is set |
+| Anywhere else | the checked-out branch | `HEAD` | none: pass `--commits BASE..HEAD` |
+
+Azure branch values may be `refs/heads/NAME` (Azure Repos) or a bare name
+(GitHub repositories); both work.
 
 `commit_time`, `latest`, `file_overlap_other_branch` and
 `file_overlap_unverified` are weak session links. Every finding's confidence is capped at `low`, and a `present` evidence
@@ -227,10 +242,10 @@ check knows the files the PR changes, it reads them before it trusts a
 - With `--commits A..B` (or `A...B`), the changed files are
   `git diff --name-only A...B`: what the PR adds or modifies since the merge
   base. Deleted files are left out.
-- Without `--commits`, in a pull request job, the base branch comes from
-  `GITHUB_BASE_REF` (GitLab: `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`) and is
-  read from `refs/remotes/origin/BASE`, so the checkout needs
-  `fetch-depth: 0`. The PR head is the one `commit_time` uses.
+- Without `--commits`, in a pull request job, the base is the target branch
+  from the table above, read from `refs/remotes/origin/BASE`, so the checkout
+  needs that branch fetched (`fetch-depth: 0` on GitHub). The PR head is the
+  one `commit_time` uses.
 - Otherwise, or when git cannot read them, the files are unknown and links
   work as above.
 
