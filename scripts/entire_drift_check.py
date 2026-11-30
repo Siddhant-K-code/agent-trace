@@ -21,7 +21,8 @@ legacy entire/checkpoints/v1 branch) the script:
    the commit and checks that the session was read from the checkpoint.
 
 Exit status: 0 when every backend passes, 1 when Entire's output drifted from
-what agent-strace reads, 2 for bad arguments or a missing tool.
+what agent-strace reads, 2 for bad arguments, a missing tool or a work
+directory that cannot be created.
 POSIX only. See docs/capture-matrix.md#format-drift-check.
 """
 
@@ -46,12 +47,16 @@ BRANCH = "feature/word-count"
 COMMIT_MESSAGE = "Add word_count helper"
 TRAILER = re.compile(r"^Entire-Checkpoint:\s*(\S+)\s*$", re.MULTILINE)
 CORE_FINDINGS = ("rationale", "scope", "validation")
-# Reader notes that mean the checkpoint was found but not understood.
+# Reader notes that mean the checkpoint was found but not understood, or that
+# part of it was dropped. The synthetic session is one agent work session, so
+# a skipped or duplicate session is drift too.
 DRIFT_NOTES = (
     "no Entire session was read",
     "could not be read",
     "not compact transcript",
     "not in this clone",
+    "that are not agent work sessions",
+    "whose agent-trace session ID",
 )
 TIMEOUT = 120
 
@@ -369,7 +374,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     entire = Path(args.entire).resolve()
     backends = BACKENDS if args.backend == "all" else (args.backend,)
 
-    root = Path(tempfile.mkdtemp(prefix="entire-drift-", dir=args.work_dir)).resolve()
+    try:
+        root = Path(tempfile.mkdtemp(prefix="entire-drift-", dir=args.work_dir)).resolve()
+    except OSError as exc:
+        print(f"entire drift check: cannot create a temporary directory: {exc}", file=sys.stderr)
+        print("\nresult: error")
+        return 2
     status = 0
     try:
         probe = root / "probe"

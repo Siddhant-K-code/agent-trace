@@ -186,7 +186,7 @@ The workflow runs twice on `ubuntu-latest`: once with a pinned Entire release, `
 
 1. creates a temporary git repository with its own `HOME`, XDG directories and git config, and enables Entire for Claude Code with telemetry, the update check and session pushes off;
 2. replays a synthetic Claude Code transcript, [`tests/fixtures/entire_drift/claude-code-transcript.jsonl`](../tests/fixtures/entire_drift/claude-code-transcript.jsonl), through Entire's Claude Code hooks (`entire hooks claude-code session-start`, `user-prompt-submit` and `stop`), applies the session's edits and commits them, so Entire's git hooks add the `Entire-Checkpoint` trailer and write the checkpoint. No model, account or network is used;
-3. runs `agent-strace review --entire --format json` and `agent-strace import --entire` on the commit, and fails unless the session is read from the checkpoint with its prompt and its `Read`, `Edit` and `Bash` tool calls, and review finds rationale, scope or validation evidence.
+3. runs `agent-strace review --entire --format json` and `agent-strace import --entire` on the commit, and fails unless the session is read from the checkpoint with its prompt and its `Read`, `Edit` and `Bash` tool calls, review finds rationale, scope or validation evidence, and neither command reports a checkpoint or session it skipped.
 
 It does this once with the `refs/entire/checkpoints/` refs and once with the `entire/checkpoints/v1` branch. The report, with the Entire version, its SHA-256 and what drifted, is written to the run summary. The check passed with Entire 0.11.6, 0.12.0, 0.13.1, 0.13.5 and 0.13.6-nightly.202611280615 on 2026-11-30. A passing run does not make the entry verified: the session is synthetic and no agent ran.
 
@@ -197,7 +197,7 @@ ENTIRE_BIN=/path/to/entire python3 scripts/entire_drift_check.py
 python3 scripts/entire_drift_check.py --entire /path/to/entire --backend refs --keep
 ```
 
-The script never uses your home directory, your git config or an existing repository. `--backend` checks one backend (`refs` or `branch`) instead of both, and `--keep` keeps the temporary repositories for inspection. Exit status 0 means every backend passed, 1 means agent-strace did not read what that Entire release wrote, and 2 means invalid arguments or a missing tool.
+The script never uses your home directory, your git config or an existing repository. `--backend` checks one backend (`refs` or `branch`) instead of both, and `--keep` keeps the temporary repositories for inspection. Exit status 0 means every backend passed, 1 means agent-strace did not read what that Entire release wrote, and 2 means invalid arguments, a missing tool or a work directory that cannot be created.
 
 When the newest release fails, compare the kept repository's checkpoint with the reader in `src/agent_trace/entire_checkpoint.py`. To move the pin, set `PINNED_TAG` and `PINNED_SHA256` in the workflow to a release tag and the SHA-256 on the `entire_linux_amd64.tar.gz` line of that release's `checksums.txt`.
 
