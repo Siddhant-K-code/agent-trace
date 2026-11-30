@@ -19,6 +19,12 @@ A session read from the trace directory or from Entire checkpoints carries
 the digest its evidence packet records. The forge keeps the approval, so the record names the keys to
 join it on. It holds no prompt text or command strings.
 
+``--approvals`` also reads a GitHub pull request's reviews and commits from the
+GitHub API into the record's approval block, and says whether an approval of
+the head came from someone other than the pull request's author, a commit
+author or a linked session's operator. A bot's approval is listed but never
+counts as independent. It never changes the gate.
+
 Both files are written before the review prints, and only when the review
 exits 0 or 1. When both are asked for, both are written or neither is, and
 they cannot name the same file.
@@ -27,13 +33,15 @@ they cannot name the same file.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -47,10 +55,16 @@ from .inert import escape_surrogates, inert
 from .models import usable_time
 from .pr_comment import (
     _SHA_RE,
+    DEFAULT_GITHUB_API_URL,
+    PRCommentError,
     _ci_source_branch,
     _full_sha,
     _git,
     merge_queue_pull_request,
+    _platform_token,
+    _request_json,
+    _valid_project,
+    _validate_api_url,
     pull_request_base_branch,
     pull_request_head_sha,
 )
@@ -99,6 +113,29 @@ _CHANGE_KEYS = (
 _DOCS = "See https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/review.md"
 _FOOTER = f"Captured session evidence only. CI results are not read. {_DOCS}"
 _CI_FOOTER = f"Captured session evidence and CI on the head commit. {_DOCS}"
+# A GitHub login: letters, digits and hyphens, at most 39, not starting with a
+# hyphen. A GitHub App's bot account adds "[bot]".
+_LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
+_BOT_SUFFIX = "[bot]"
+_BOT_TYPE = "Bot"
+_ACCOUNT_TYPE_RE = re.compile(r"[A-Za-z]{1,32}")
+_PULL_NUMBER_RE = re.compile(r"[1-9][0-9]{0,18}")
+# The account GitHub names as the committer of a change made in its web UI.
+_WEB_COMMITTER = "web-flow"
+_PAGE_SIZE = 100
+_REVIEW_PAGES = 10
+# GitHub lists at most 250 commits of a pull request.
+_COMMIT_PAGES = 3
+# A reviewer's latest review in one of these states is their decision.
+_DECISIVE_STATES = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+# Why --approvals recorded nothing -> what the warning and limits say.
+APPROVAL_REASONS = {
+    "not_github": "the change is not a GitHub pull request",
+    "no_pull_request": "the change names no pull request",
+    "invalid_change": "the repository or pull request number is not valid",
+    "no_token": "no GITHUB_TOKEN or GH_TOKEN is set",
+    "unreadable": "the GitHub API could not be read",
+}
 
 
 def _text(value: object) -> str:
@@ -639,12 +676,250 @@ def session_entries(
     return entries
 
 
+# ---------------------------------------------------------------------------
+# Approvals, read from the GitHub API with --approvals
+# ---------------------------------------------------------------------------
+
+class _Unexpected(Exception):
+    """The GitHub API answered with something other than what it documents."""
+
+
+def _login(account: Any) -> str | None:
+    """Return the login of a GitHub user object, or None when it is not a valid one."""
+    if not isinstance(account, dict) or not isinstance(account.get("login"), str):
+        return None
+    login = account["login"]
+    name = login.removesuffix(_BOT_SUFFIX) if account.get("type") == _BOT_TYPE else login
+    return login if _LOGIN_RE.fullmatch(name) else None
+
+
+def _account_type(account: Any) -> str | None:
+    kind = account.get("type") if isinstance(account, dict) else None
+    return kind if isinstance(kind, str) and _ACCOUNT_TYPE_RE.fullmatch(kind) else None
+
+
+def _github_pages(
+    url: str, token: str, pages: int, opener: Callable[..., Any] | None,
+) -> tuple[list[Any], bool]:
+    """Return the items on the first *pages* pages of a GitHub list, and whether more may follow."""
+    items: list[Any] = []
+    for page in range(1, pages + 1):
+        chunk = _request_json("GET", f"{url}&page={page}", token, platform="github", opener=opener)
+        if not isinstance(chunk, list):
+            raise _Unexpected("a page of reviews or commits is not a list")
+        items.extend(chunk)
+        if len(chunk) < _PAGE_SIZE:
+            return items, False
+    return items, True
+
+
+def _unread(reason: str, detail: str = "") -> dict[str, Any]:
+    return {"reason": reason, "detail": detail or APPROVAL_REASONS[reason]}
+
+
+def read_github_approvals(
+    change: Mapping[str, Any], *, opener: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Read the reviews and commits of the GitHub pull request *change* names.
+
+    Returns the pull request's author and head SHA, each reviewer's latest
+    review in a deciding state (``APPROVED``, ``CHANGES_REQUESTED`` or
+    ``DISMISSED``; a comment never changes it), the logins that authored or
+    committed its commits, and whether a list had more than was read.
+
+    When nothing can be read, returns ``reason``, a key of
+    :data:`APPROVAL_REASONS`, and ``detail`` for one warning line, which
+    holds neither the token nor a response body. Every value is checked: an
+    entry whose login is not valid is skipped, a SHA that is not valid is
+    None, and a response of the wrong shape means nothing was read.
+    """
+    if change.get("forge") != "github":
+        return _unread("not_github")
+    repository, number = change.get("repository"), change.get("id")
+    if not number:
+        return _unread("no_pull_request")
+    if not (
+        isinstance(repository, str) and _valid_project(repository, "github")
+        and all(part.strip(".") for part in repository.split("/"))
+        and isinstance(number, str) and _PULL_NUMBER_RE.fullmatch(number)
+    ):
+        return _unread("invalid_change")
+    token = _platform_token("github")[0]
+    if not token:
+        return _unread("no_token")
+    try:
+        api = _validate_api_url(os.environ.get("GITHUB_API_URL", "") or DEFAULT_GITHUB_API_URL)
+        pull_url = f"{api}/repos/{repository}/pulls/{number}"
+        pull = _request_json("GET", pull_url, token, platform="github", opener=opener)
+        if not isinstance(pull, dict):
+            raise _Unexpected("the pull request is not an object")
+        head = pull.get("head")
+        author = _login(pull.get("user"))
+        head_sha = _sha(head.get("sha")) if isinstance(head, dict) else None
+        if author is None or head_sha is None:
+            raise _Unexpected("the pull request has no valid author or head")
+        reviews, more_reviews = _github_pages(
+            f"{pull_url}/reviews?per_page={_PAGE_SIZE}", token, _REVIEW_PAGES, opener,
+        )
+        commits, more_commits = _github_pages(
+            f"{pull_url}/commits?per_page={_PAGE_SIZE}", token, _COMMIT_PAGES, opener,
+        )
+    except _Unexpected as exc:
+        return _unread("unreadable", f"GitHub API returned an unexpected response: {exc}")
+    except (PRCommentError, OSError, ValueError, http.client.HTTPException) as exc:
+        return _unread("unreadable", inert(exc))
+    decisions: dict[str, dict[str, Any]] = {}
+    # GitHub lists reviews oldest first, so a later one replaces an earlier one.
+    for review in reviews:
+        if not isinstance(review, dict) or review.get("state") not in _DECISIVE_STATES:
+            continue
+        reviewer = _login(review.get("user"))
+        if reviewer is None:
+            continue
+        decisions[reviewer.lower()] = {
+            "reviewer": reviewer,
+            "reviewer_type": _account_type(review.get("user")),
+            "state": review["state"],
+            "commit_id": _sha(review.get("commit_id")),
+        }
+    authors: dict[str, str] = {}
+    for commit in commits:
+        if not isinstance(commit, dict):
+            continue
+        for role in ("author", "committer"):
+            login = _login(commit.get(role))
+            if login is not None and login.lower() != _WEB_COMMITTER:
+                authors.setdefault(login.lower(), login)
+    count = pull.get("commits")
+    unlisted = isinstance(count, int) and not isinstance(count, bool) and count > len(commits)
+    return {
+        "author": author,
+        "head_sha": head_sha,
+        "decisions": [decisions[key] for key in sorted(decisions)],
+        "commit_authors": [authors[key] for key in sorted(authors)],
+        "truncated": more_reviews or more_commits or unlisted,
+    }
+
+
+def _matches_operator(login: str, driven_by: str) -> bool:
+    """Return True when the text of *driven_by* names the GitHub *login*.
+
+    It does when it is the login, or an email whose local part is the login
+    or GitHub's noreply form ``ID+login``. Case is ignored. A name, or an
+    email from another account, does not match, so a False is not proof of
+    a different person.
+    """
+    text, login = driven_by.strip().lower(), login.lower()
+    if text == login:
+        return True
+    local, at, _domain = text.rpartition("@")
+    if not at:
+        return False
+    prefix, plus, name = local.partition("+")
+    return local == login or bool(plus and re.fullmatch(r"[0-9]+", prefix) and name == login)
+
+
+def _approval(
+    join_on: dict[str, Any],
+    read: Mapping[str, Any] | None,
+    sessions: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Return the change record's approval block from what --approvals read."""
+    if read is None:
+        return {"recorded": False, "join_on": join_on}
+    if "reason" in read:
+        return {"recorded": False, "source": "github", "reason": read["reason"], "join_on": join_on}
+    head, author = read["head_sha"].lower(), read["author"].lower()
+    committers = {login.lower() for login in read["commit_authors"]}
+    operators = [s["driven_by"] for s in sessions if isinstance(s.get("driven_by"), str)]
+    approvals, changes_requested = [], []
+    for decision in read["decisions"]:
+        reviewer = decision["reviewer"]
+        on_head = (decision["commit_id"] or "").lower() == head
+        if decision["state"] == "APPROVED":
+            approvals.append({
+                "reviewer": reviewer,
+                "reviewer_type": decision["reviewer_type"],
+                "commit_id": decision["commit_id"],
+                "on_head": on_head,
+                "is_author": reviewer.lower() == author,
+                "authored_commits": reviewer.lower() in committers,
+                "matches_operator": any(_matches_operator(reviewer, op) for op in operators),
+            })
+        elif decision["state"] == "CHANGES_REQUESTED":
+            changes_requested.append(
+                {"reviewer": reviewer, "commit_id": decision["commit_id"], "on_head": on_head}
+            )
+    on_head = [item for item in approvals if item["on_head"]]
+    # A bot approves for whoever set it up, so its approval is never independent.
+    if any(
+        item["reviewer_type"] != _BOT_TYPE
+        and not (item["is_author"] or item["authored_commits"] or item["matches_operator"])
+        for item in on_head
+    ):
+        independent = "yes"
+    else:
+        independent = "no" if on_head else "none"
+    return {
+        "recorded": True,
+        "source": "github",
+        "author": read["author"],
+        "head_sha": read["head_sha"],
+        "approvals": approvals,
+        "changes_requested": changes_requested,
+        "commit_authors": list(read["commit_authors"]),
+        "independent": independent,
+        "truncated": bool(read["truncated"]),
+        "join_on": join_on,
+    }
+
+
+def _approval_limits(approval: Mapping[str, Any], sessions: list[dict[str, Any]]) -> list[str]:
+    reason = approval.get("reason")
+    if not approval["recorded"] and reason is None:
+        return ["Approval is not recorded here. The forge holds it: join on approval.join_on."]
+    if not approval["recorded"]:
+        return [
+            f"Approval could not be read ({reason}): {APPROVAL_REASONS.get(reason, reason)}. "
+            "The forge holds it: join on approval.join_on."
+        ]
+    limits = [
+        "Approvals were read from GitHub when the record was written and can change later. "
+        "The forge holds the current state: join on approval.join_on.",
+        "An approver matches a session operator only when driven_by is the approver's login, "
+        "or an email whose local part is the login or GitHub's noreply form (ID+login). "
+        "driven_by can be an email or a name, so a different format is a non-match, "
+        "not proof of a different person.",
+    ]
+    unattributed = sum(session["driven_by"] is None for session in sessions)
+    if unattributed:
+        limits.append(
+            f"{unattributed} session(s) have no driven_by, so their operator was not "
+            "compared with the approvers."
+        )
+    bots = sum(item["reviewer_type"] == _BOT_TYPE for item in approval["approvals"])
+    if bots:
+        limits.append(
+            f"{bots} approval(s) are from accounts GitHub reports as bots. They are listed "
+            "but do not count as independent."
+        )
+    if approval["truncated"]:
+        limits.append(
+            "GitHub listed more reviews or commits than were read, so the approvals and "
+            "commit authors may be incomplete."
+        )
+    return limits
+
+
 def _limits(
-    change: dict[str, Any], sessions: list[dict[str, Any]], refused: Sequence[LinkedSession],
+    change: dict[str, Any],
+    sessions: list[dict[str, Any]],
+    refused: Sequence[LinkedSession],
+    approval: Mapping[str, Any],
     *, reads_ci: bool = False,
 ) -> list[str]:
     limits = [
-        "Approval is not recorded here. The forge holds it: join on approval.join_on.",
+        *_approval_limits(approval, sessions),
         "CI check runs and statuses on the head commit were read once, into "
         "evidence.testing.facts.crosscheck.ci. The pipeline record holds them in full."
         if reads_ci else "CI results are not read. The pipeline record holds them.",
@@ -721,10 +996,12 @@ def build_change_record(
     sessions: Sequence[dict[str, Any]],
     *,
     change: dict[str, Any] | None = None,
+    approvals: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the change record for *report*. It never holds prompt text.
 
-    *sessions* comes from :func:`session_entries`.
+    *sessions* comes from :func:`session_entries`. *approvals* comes from
+    :func:`read_github_approvals`; without it, approval is not recorded.
     """
     change = change_context() if change is None else change
     sessions = [dict(session) for session in sessions]
@@ -752,6 +1029,12 @@ def build_change_record(
         gate["artifacts"] = report.artifacts.to_dict()
     if report.disclosure is not None:
         gate["disclosure"] = report.disclosure.to_dict()
+    approval = _approval({
+        "forge": change["forge"],
+        "repository": change["repository"],
+        "change_id": change["id"],
+        "head_sha": change["head_sha"],
+    }, approvals, sessions)
     record: dict[str, Any] = {
         "schema": CHANGE_RECORD_SCHEMA,
         "generated_by": {"tool": "agent-strace", "version": __version__, "command": "review"},
@@ -767,22 +1050,16 @@ def build_change_record(
             ],
         },
         "evidence": evidence,
-        "approval": {
-            "recorded": False,
-            "join_on": {
-                "forge": change["forge"],
-                "repository": change["repository"],
-                "change_id": change["id"],
-                "head_sha": change["head_sha"],
-            },
-        },
+        "approval": approval,
         "gate": gate,
         "maps_to": {
             "criteria": [dict(item) for item in MAPS_TO],
             "note": "Evidence toward these change-management criteria. "
                     "Not an attestation that they are met.",
         },
-        "limits": _limits(change, sessions, report.refused, reads_ci=report_reads_ci(report)),
+        "limits": _limits(
+            change, sessions, report.refused, approval, reads_ci=report_reads_ci(report),
+        ),
         "integrity": {
             "algorithm": "sha256",
             "source_trace_digest_scope": (
@@ -814,6 +1091,10 @@ def add_gate_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--change-record", default="", metavar="FILE",
         help="also write a JSON change record of the pull request, for change-management evidence",
+    )
+    parser.add_argument(
+        "--approvals", action="store_true",
+        help="with --change-record, read the GitHub pull request's approvals into the record",
     )
 
 
@@ -938,6 +1219,7 @@ def write_gate_outputs(
     change_record: str = "",
     sessions: Sequence[dict[str, Any]] = (),
     change: dict[str, Any] | None = None,
+    approvals: bool = False,
 ) -> None:
     """Render every requested file, then write them atomically together.
 
@@ -945,6 +1227,10 @@ def write_gate_outputs(
     before any path is replaced, and a path that is there but is not a
     regular file is refused first. When a rename still fails, each file
     already replaced gets its previous content back. Raises GateOutputError.
+
+    With *approvals*, the change record holds the approvals read from
+    GitHub. When they cannot be read, the record says why and one warning
+    line goes to stderr; the files are still written.
     """
     if junit and change_record and _same_file(junit, change_record):
         raise GateOutputError("--junit and --change-record name the same file")
@@ -953,7 +1239,13 @@ def write_gate_outputs(
         if junit:
             outputs.append(("--junit", junit, render_junit(report)))
         if change_record:
-            record = build_change_record(report, sessions, change=change)
+            change = change_context() if change is None else change
+            read = read_github_approvals(change) if approvals else None
+            if read is not None and "reason" in read:
+                sys.stderr.write(
+                    f"review: approval not recorded ({read['reason']}): {read['detail']}\n"
+                )
+            record = build_change_record(report, sessions, change=change, approvals=read)
             text = json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
             outputs.append(("--change-record", change_record, text))
     except ValueError as exc:
@@ -973,12 +1265,14 @@ def write_gate_outputs(
 
 
 __all__ = [
+    "APPROVAL_REASONS",
     "CHANGE_RECORD_SCHEMA",
     "JUNIT_SUITE",
     "GateOutputError",
     "add_gate_arguments",
     "build_change_record",
     "change_context",
+    "read_github_approvals",
     "render_junit",
     "session_entries",
     "write_gate_outputs",

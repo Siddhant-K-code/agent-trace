@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+import urllib.error
+import urllib.parse
 import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -31,6 +34,7 @@ from agent_trace.review_gate import (
     _same_file,
     build_change_record,
     change_context,
+    read_github_approvals,
     render_junit,
     session_entries,
 )
@@ -974,6 +978,497 @@ class TestReviewChangeRecordFlag(TestReviewJUnitFlag):
         self.assertIsNone(session["source_trace_sha256"])
         self.assertTrue(any(f"Session {sid} has no source trace digest" in line
                             and "not valid JSON" in line for line in record["limits"]))
+
+
+# The pull request --approvals reads in these tests.
+GITHUB_CHANGE = {
+    **LOCAL_CHANGE, "forge": "github", "ci": "github-actions", "repository": "octo/app",
+    "id": "12", "url": "https://github.com/octo/app/pull/12", "event": "pull_request",
+}
+GITHUB_JOIN_ON = {"forge": "github", "repository": "octo/app", "change_id": "12", "head_sha": SHA}
+PULL_URL = "https://api.github.com/repos/octo/app/pulls/12"
+TOKEN = "ghs_not_a_real_token"
+NOT_READ = "Approval is not recorded here. The forge holds it: join on approval.join_on."
+
+
+def _user(login, kind="User"):
+    return {"login": login, "type": kind}
+
+
+def _review(login, state="APPROVED", commit=SHA, kind="User"):
+    return {"user": _user(login, kind), "state": state, "commit_id": commit}
+
+
+def _commit(author="author1", committer="web-flow"):
+    return {"author": _user(author) if author else None,
+            "committer": _user(committer) if committer else None}
+
+
+class _Response:
+    def __init__(self, body: bytes):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.body
+
+
+class _FakeGitHub:
+    """Answer the reads --approvals makes, a page at a time, and keep each request."""
+
+    def __init__(self, reviews=(), commits=None, *, pull=None, error=None):
+        self.reviews = reviews
+        self.commits = [_commit()] if commits is None else commits
+        self.pull = pull if pull is not None else {
+            "user": _user("author1"), "head": {"sha": SHA}, "commits": len(self.commits),
+        }
+        self.error = error
+        self.requests = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(request)
+        if self.error is not None:
+            raise self.error() if callable(self.error) else self.error
+        url = urllib.parse.urlsplit(request.full_url)
+        if url.path.endswith("/pulls/12"):
+            body = self.pull
+        else:
+            items = self.reviews if url.path.endswith("/reviews") else self.commits
+            query = dict(urllib.parse.parse_qsl(url.query))
+            size, page = int(query["per_page"]), int(query["page"])
+            body = items if isinstance(items, dict) else list(items)[(page - 1) * size:page * size]
+        return _Response(body if isinstance(body, bytes) else json.dumps(body).encode("utf-8"))
+
+    def open(self, request, timeout=None):
+        return self(request, timeout)
+
+    @property
+    def urls(self):
+        return [request.full_url for request in self.requests]
+
+
+class TestApprovals(_Case):
+    def setUp(self):
+        super().setUp()
+        env = _ci_env(GITHUB_TOKEN=TOKEN)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def session(self, session_id, driven_by):
+        builder = _Builder(self.store, session_id, attribution={"actor_id": driven_by})
+        builder.prompt()
+        return builder.save()
+
+    def record(self, github, *session_ids, change=None):
+        change = dict(change or GITHUB_CHANGE)
+        report = self.report(*session_ids)
+        sessions = session_entries(report, self.store)
+        read = read_github_approvals(change, opener=github)
+        return build_change_record(report, sessions, change=change, approvals=read)
+
+    def test_an_outside_approval_of_the_head_is_independent(self):
+        github = _FakeGitHub([_review("reviewer1")], [_commit("author1", "web-flow")])
+        record = self.record(github)
+        self.assertEqual(record["approval"], {
+            "recorded": True,
+            "source": "github",
+            "author": "author1",
+            "head_sha": SHA,
+            "approvals": [{
+                "reviewer": "reviewer1", "reviewer_type": "User", "commit_id": SHA,
+                "on_head": True, "is_author": False, "authored_commits": False,
+                "matches_operator": False,
+            }],
+            "changes_requested": [],
+            "commit_authors": ["author1"],
+            "independent": "yes",
+            "truncated": False,
+            "join_on": GITHUB_JOIN_ON,
+        })
+        self.assertEqual(github.urls, [
+            PULL_URL,
+            f"{PULL_URL}/reviews?per_page=100&page=1",
+            f"{PULL_URL}/commits?per_page=100&page=1",
+        ])
+        for request in github.requests:
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(request.get_header("Authorization"), f"Bearer {TOKEN}")
+        limits = record["limits"]
+        self.assertNotIn(NOT_READ, limits)
+        self.assertTrue(limits[0].startswith("Approvals were read from GitHub when the record"))
+        self.assertTrue(limits[1].startswith("An approver matches a session operator only"))
+        self.assertFalse(any("no driven_by" in line or "more reviews" in line for line in limits))
+        self.assertNotIn(TOKEN, json.dumps(record))
+
+    def test_an_approver_who_wrote_the_change_is_not_independent(self):
+        cases = {
+            "pull request author": ([_review("author1")], [_commit()], "is_author"),
+            "commit author": ([_review("helper")], [_commit(), _commit("helper")],
+                              "authored_commits"),
+            "committer, in another case": ([_review("Helper")], [_commit("author1", "helper")],
+                                           "authored_commits"),
+        }
+        for name, (reviews, commits, flag) in cases.items():
+            with self.subTest(name):
+                approval = self.record(_FakeGitHub(reviews, commits))["approval"]
+                [item] = approval["approvals"]
+                self.assertTrue(item[flag])
+                self.assertEqual(approval["independent"], "no")
+        approval = self.record(_FakeGitHub([_review("author1")], [_commit("helper")]))["approval"]
+        self.assertEqual(approval["commit_authors"], ["helper"])
+
+    def test_an_approver_who_drove_a_session_is_not_independent(self):
+        matches = ("octocat", "OctoCat@example.com", "12345+octocat@users.noreply.github.com")
+        others = ("Octo Cat", "octocat-dev", "octocat.dev@example.com",
+                  "x1+octocat@users.noreply.github.com")
+        for index, driven_by in enumerate((*matches, *others)):
+            with self.subTest(driven_by=driven_by):
+                sid = self.session(f"driven{index:04d}aa", driven_by)
+                approval = self.record(_FakeGitHub([_review("octocat")]), sid)["approval"]
+                [item] = approval["approvals"]
+                self.assertEqual(item["matches_operator"], driven_by in matches)
+                self.assertEqual(approval["independent"], "no" if driven_by in matches else "yes")
+        host = _Builder(self.store, "hostuser01aa",
+                        attribution={"os_user": "octocat", "hostname": "laptop"})
+        host.prompt()
+        host.save()
+        record = self.record(_FakeGitHub([_review("octocat")]), "driven0000aa", "hostuser01aa")
+        self.assertEqual(record["approval"]["independent"], "no")
+        self.assertIn("1 session(s) have no driven_by, so their operator was not compared "
+                      "with the approvers.", record["limits"])
+
+    def test_no_approval_of_the_head_is_none(self):
+        cases = {
+            "no reviews": [],
+            "an older commit": [_review("reviewer1", commit=MERGE_SHA)],
+            "changes requested": [_review("reviewer1", "CHANGES_REQUESTED")],
+            "a comment": [_review("reviewer1", "COMMENTED")],
+        }
+        for name, reviews in cases.items():
+            with self.subTest(name):
+                approval = self.record(_FakeGitHub(reviews))["approval"]
+                self.assertEqual(approval["independent"], "none")
+        approval = self.record(_FakeGitHub(
+            [_review("reviewer1", commit=MERGE_SHA), _review("author1")]
+        ))["approval"]
+        self.assertEqual(approval["independent"], "no")
+        self.assertEqual([(a["reviewer"], a["on_head"]) for a in approval["approvals"]],
+                         [("author1", True), ("reviewer1", False)])
+
+    def test_a_bot_approval_is_listed_but_not_independent(self):
+        bot = _review("ci-app[bot]", kind="Bot")
+        record = self.record(_FakeGitHub([bot]))
+        approval = record["approval"]
+        self.assertEqual(approval["approvals"], [{
+            "reviewer": "ci-app[bot]", "reviewer_type": "Bot", "commit_id": SHA,
+            "on_head": True, "is_author": False, "authored_commits": False,
+            "matches_operator": False,
+        }])
+        self.assertEqual(approval["independent"], "no")
+        self.assertIn("1 approval(s) are from accounts GitHub reports as bots. They are "
+                      "listed but do not count as independent.", record["limits"])
+        cases = {
+            "a person on the head": ([bot, _review("reviewer1")], "yes"),
+            "a person on an older commit": ([bot, _review("reviewer1", commit=MERGE_SHA)], "no"),
+            "a bot on an older commit": ([_review("ci-app[bot]", commit=MERGE_SHA, kind="Bot")],
+                                         "none"),
+        }
+        for name, (reviews, independent) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.record(_FakeGitHub(reviews))["approval"]["independent"],
+                                 independent)
+        limits = self.record(_FakeGitHub([_review("reviewer1")]))["limits"]
+        self.assertFalse(any("bots" in line for line in limits))
+
+    def test_a_reviewers_latest_deciding_review_counts(self):
+        approval = self.record(_FakeGitHub([
+            _review("rev-a", commit=MERGE_SHA), _review("rev-a", "CHANGES_REQUESTED"),
+            _review("rev-b"), _review("rev-b", "COMMENTED", commit=None),
+            _review("rev-c", commit=MERGE_SHA), _review("rev-c", "DISMISSED"),
+            _review("rev-d", "CHANGES_REQUESTED", commit=MERGE_SHA), _review("rev-d"),
+            _review("rev-e", "PENDING"),
+        ]))["approval"]
+        self.assertEqual([(a["reviewer"], a["commit_id"]) for a in approval["approvals"]],
+                         [("rev-b", SHA), ("rev-d", SHA)])
+        self.assertEqual(approval["changes_requested"],
+                         [{"reviewer": "rev-a", "commit_id": SHA, "on_head": True}])
+        self.assertEqual(approval["independent"], "yes")
+
+    def test_the_head_comes_from_github(self):
+        cases = {
+            "merge queue": {**GITHUB_CHANGE, "event": "merge_group", "head_sha": None},
+            "merge commit": {**GITHUB_CHANGE, "head_sha": MERGE_SHA},
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                approval = self.record(_FakeGitHub([_review("reviewer1")]), change=change)[
+                    "approval"]
+                self.assertEqual((approval["head_sha"], approval["independent"]), (SHA, "yes"))
+                self.assertEqual(approval["join_on"]["head_sha"], change["head_sha"])
+
+    def test_long_lists_are_read_a_page_at_a_time_up_to_a_cap(self):
+        comments = [_review("talker", "COMMENTED")] * 150
+        github = _FakeGitHub([*comments, _review("reviewer1")], [_commit()] * 250)
+        record = self.record(github)
+        self.assertEqual(record["approval"]["independent"], "yes")
+        self.assertFalse(record["approval"]["truncated"])
+        self.assertEqual(sum("/reviews?" in url for url in github.urls), 2)
+        self.assertEqual(sum("/commits?" in url for url in github.urls), 3)
+        self.assertIn(f"{PULL_URL}/commits?per_page=100&page=3", github.urls)
+
+        more = "GitHub listed more reviews or commits than were read"
+        self.assertFalse(any(more in line for line in record["limits"]))
+        cases = {
+            "reviews": _FakeGitHub([_review("talker", "COMMENTED")] * 1000 + [_review("late")]),
+            "commits": _FakeGitHub([_review("reviewer1")], [_commit()] * 250),
+        }
+        cases["commits"].pull["commits"] = 300
+        for name, github in cases.items():
+            with self.subTest(name):
+                record = self.record(github)
+                self.assertTrue(record["approval"]["truncated"])
+                self.assertTrue(any(more in line for line in record["limits"]))
+        self.assertEqual(sum("/reviews?" in url for url in cases["reviews"].urls), 10)
+        self.assertEqual(cases["reviews"].urls[-2], f"{PULL_URL}/reviews?per_page=100&page=10")
+        self.assertEqual(self.record(cases["reviews"])["approval"]["independent"], "none")
+
+    def test_values_that_are_not_valid_are_skipped(self):
+        github = _FakeGitHub([
+            "not a review", None, 7, ["APPROVED"],
+            {"user": None, "state": "APPROVED", "commit_id": SHA},
+            {"user": {"login": 7}, "state": "APPROVED", "commit_id": SHA},
+            _review("-hyphen"), _review("x" * 40), _review("evil\u202eone"), _review("a b"),
+            # Only a bot account has the suffix.
+            _review("fake[bot]"),
+            {"user": _user("rev-a"), "state": ["APPROVED"], "commit_id": SHA},
+            {"user": _user("rev-b"), "state": {"APPROVED": True}, "commit_id": SHA},
+            _review("ci-app[bot]", kind="Bot"),
+            {"user": {"login": "rev-c", "type": "<b>"}, "state": "APPROVED",
+             "commit_id": "not-a-sha"},
+            {"user": _user("rev-d"), "state": "APPROVED", "commit_id": 42},
+        ], [
+            None, 3, "commit", {"author": "author1"}, {"author": {"login": "bad login"}},
+            {"author": {"login": ["author2"]}, "committer": _user("Web-Flow")},
+            _commit("author1", "web-flow"),
+        ], pull={"user": _user("author1"), "head": {"sha": SHA}, "commits": "99"})
+        record = self.record(github)
+        approval = record["approval"]
+        self.assertEqual(approval["approvals"], [
+            {"reviewer": "ci-app[bot]", "reviewer_type": "Bot", "commit_id": SHA,
+             "on_head": True, "is_author": False, "authored_commits": False,
+             "matches_operator": False},
+            {"reviewer": "rev-c", "reviewer_type": None, "commit_id": None, "on_head": False,
+             "is_author": False, "authored_commits": False, "matches_operator": False},
+            {"reviewer": "rev-d", "reviewer_type": "User", "commit_id": None, "on_head": False,
+             "is_author": False, "authored_commits": False, "matches_operator": False},
+        ])
+        self.assertEqual(approval["commit_authors"], ["author1"])
+        self.assertEqual((approval["independent"], approval["truncated"]), ("no", False))
+        text = json.dumps(record, ensure_ascii=False)
+        for value in ("\u202e", "fake[bot]", "not-a-sha", "<b>", "bad login"):
+            self.assertNotIn(value, text)
+
+    def test_a_response_of_the_wrong_shape_reads_nothing(self):
+        cases = {
+            "a pull request that is a list": _FakeGitHub(pull=[]),
+            "no head": _FakeGitHub(pull={"user": _user("author1")}),
+            "a head that is text": _FakeGitHub(pull={"user": _user("author1"), "head": SHA}),
+            "a head that is not a SHA": _FakeGitHub(
+                pull={"user": _user("author1"), "head": {"sha": "main"}}),
+            "an author that is not valid": _FakeGitHub(
+                pull={"user": _user("a b"), "head": {"sha": SHA}}),
+            "reviews that are not a list": _FakeGitHub({"message": "Not Found"}),
+            "commits that are not a list": _FakeGitHub(commits={"message": "Not Found"}),
+        }
+        for name, github in cases.items():
+            with self.subTest(name):
+                read = read_github_approvals(GITHUB_CHANGE, opener=github)
+                self.assertEqual(read["reason"], "unreadable")
+                self.assertIn("GitHub API returned an unexpected response", read["detail"])
+                record = self.record(github)
+                self.assertEqual(record["approval"], {
+                    "recorded": False, "source": "github", "reason": "unreadable",
+                    "join_on": GITHUB_JOIN_ON,
+                })
+                self.assertEqual(record["limits"][0], (
+                    "Approval could not be read (unreadable): the GitHub API could not be "
+                    "read. The forge holds it: join on approval.join_on."
+                ))
+
+    def test_nothing_is_asked_without_a_github_pull_request_and_a_token(self):
+        cases = [
+            ("not_github", LOCAL_CHANGE),
+            ("not_github", {**GITHUB_CHANGE, "forge": "gitlab"}),
+            ("no_pull_request", {**GITHUB_CHANGE, "id": None}),
+            ("invalid_change", {**GITHUB_CHANGE, "repository": None}),
+            ("invalid_change", {**GITHUB_CHANGE, "repository": "octo/app/pulls"}),
+            ("invalid_change", {**GITHUB_CHANGE, "repository": "octo/.."}),
+            ("invalid_change", {**GITHUB_CHANGE, "repository": "octo/app?per_page=1"}),
+            ("invalid_change", {**GITHUB_CHANGE, "id": "12/../13"}),
+            ("invalid_change", {**GITHUB_CHANGE, "id": "012"}),
+            ("invalid_change", {**GITHUB_CHANGE, "id": 12}),
+        ]
+        for reason, change in cases:
+            with self.subTest(reason=reason, change=change):
+                github = _FakeGitHub([_review("reviewer1")])
+                record = self.record(github, change=change)
+                self.assertEqual(github.requests, [])
+                self.assertEqual(record["approval"]["reason"], reason)
+                self.assertFalse(record["approval"]["recorded"])
+                self.assertTrue(record["limits"][0].startswith(
+                    f"Approval could not be read ({reason}): "))
+        github = _FakeGitHub([_review("reviewer1")])
+        with _ci_env():
+            read = read_github_approvals(GITHUB_CHANGE, opener=github)
+        self.assertEqual(read, {"reason": "no_token",
+                                "detail": "no GITHUB_TOKEN or GH_TOKEN is set"})
+        with _ci_env(GH_TOKEN=TOKEN):
+            read = read_github_approvals(GITHUB_CHANGE, opener=github)
+        self.assertEqual(read["head_sha"], SHA)
+
+    def test_a_failed_read_records_why_and_holds_no_secret(self):
+        def http_error():
+            return urllib.error.HTTPError(
+                PULL_URL, 502, "Bad Gateway", {}, io.BytesIO(b"secret response body"))
+
+        cases = {
+            "an HTTP error": (_FakeGitHub(error=http_error), "HTTP 502: Bad Gateway"),
+            "a network error": (_FakeGitHub(error=urllib.error.URLError("refused")), "refused"),
+            "a timeout": (_FakeGitHub(error=TimeoutError("timed out")), "timed out"),
+            "a cut-off response": (
+                _FakeGitHub(error=lambda: http.client.IncompleteRead(b"{", 10)), "bytes read"),
+            "a bad URL": (_FakeGitHub(error=ValueError("unknown url type")), "unknown url"),
+            "JSON that is not valid": (_FakeGitHub(pull=b"<html>"), "invalid JSON"),
+        }
+        for name, (github, detail) in cases.items():
+            with self.subTest(name):
+                read = read_github_approvals(GITHUB_CHANGE, opener=github)
+                self.assertEqual(read["reason"], "unreadable")
+                self.assertIn(detail, read["detail"])
+                self.assertNotIn(TOKEN, read["detail"])
+                self.assertNotIn("secret response body", read["detail"])
+        github = _FakeGitHub([_review("reviewer1")])
+        with patch.dict(os.environ, {"GITHUB_API_URL": "file:///etc"}):
+            read = read_github_approvals(GITHUB_CHANGE, opener=github)
+        self.assertEqual(read["reason"], "unreadable")
+        self.assertEqual(github.requests, [])
+        with patch.dict(os.environ, {"GITHUB_API_URL": "https://ghe.example/api/v3/"}):
+            read_github_approvals(GITHUB_CHANGE, opener=github)
+        self.assertEqual(github.urls[0], "https://ghe.example/api/v3/repos/octo/app/pulls/12")
+
+    def test_the_same_answers_give_the_same_record(self):
+        sid = self.session("driven0001aa", "octocat")
+        reviews = [_review("rev-b"), _review("rev-a", commit=MERGE_SHA), _review("octocat")]
+        commits = [_commit("author1"), _commit("helper")]
+        first = self.record(_FakeGitHub(reviews, commits), sid)
+        second = self.record(_FakeGitHub(reviews[::-1], commits[::-1]), sid)
+        self.assertEqual(first, second)
+        self.assertEqual([a["reviewer"] for a in first["approval"]["approvals"]],
+                         ["octocat", "rev-a", "rev-b"])
+        report = self.report(sid)
+        unread = build_change_record(report, session_entries(report, self.store),
+                                     change=dict(GITHUB_CHANGE))
+        self.assertNotEqual(first["integrity"]["record_sha256"],
+                            unread["integrity"]["record_sha256"])
+
+
+class TestReviewApprovalsFlag(_Case):
+    def run_review(self, *argv, change=GITHUB_CHANGE, github=None, token=TOKEN):
+        args = build_parser().parse_args(["--trace-dir", str(self.store.base_dir), "review", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        env = {"GITHUB_TOKEN": token} if token else {}
+        with redirect_stdout(out), redirect_stderr(err), _ci_env(**env), \
+                patch("agent_trace.reviewability.current_branch", return_value=BRANCH), \
+                patch("agent_trace.reviewability.pr_changed_files", return_value=None), \
+                patch("agent_trace.review_gate.change_context", return_value=dict(change)), \
+                patch("agent_trace.pr_comment.same_origin_opener",
+                      return_value=github or _FakeGitHub()):
+            code = cmd_review(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_approvals_needs_a_change_record(self):
+        _good_session(self.store)
+        junit = os.path.join(self.tmp.name, "review.junit.xml")
+        for argv in ((), ("--junit", junit)):
+            with self.subTest(argv=argv):
+                github = _FakeGitHub()
+                code, out, err = self.run_review("--approvals", *argv, github=github)
+                self.assertEqual((code, out, err),
+                                 (2, "", "review: --approvals needs --change-record FILE\n"))
+                self.assertEqual(github.requests, [])
+                self.assertFalse(os.path.exists(junit))
+
+    def test_without_the_flag_nothing_is_read(self):
+        _good_session(self.store)
+        path = os.path.join(self.tmp.name, "change.json")
+        github = _FakeGitHub([_review("reviewer1")])
+        with patch("agent_trace.review_gate._request_json",
+                   side_effect=AssertionError("no request without --approvals")):
+            code, _out, err = self.run_review("--change-record", path, github=github)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(github.requests, [])
+        record = json.loads(self.read(path))
+        self.assertEqual(record["approval"], {"recorded": False, "join_on": GITHUB_JOIN_ON})
+        self.assertEqual(record["limits"][0], NOT_READ)
+
+    def test_approvals_go_into_the_record_and_leave_the_gate_alone(self):
+        _good_session(self.store)
+        junit = os.path.join(self.tmp.name, "review.junit.xml")
+        path = os.path.join(self.tmp.name, "change.json")
+        for argv, expected in (((), 0), (("--fail-on", "partial"), 1)):
+            with self.subTest(argv=argv):
+                runs = []
+                for flag in ((), ("--approvals",)):
+                    github = _FakeGitHub([_review("reviewer1")])
+                    code, out, err = self.run_review(
+                        "--junit", junit, "--change-record", path, *flag, *argv, github=github)
+                    self.assertEqual((code, err), (expected, ""))
+                    runs.append((out, self.read(junit), json.loads(self.read(path))))
+                    self.assertEqual(len(github.requests), 3 if flag else 0)
+                (out, xml, plain), (out_read, xml_read, read) = runs
+                self.assertEqual((out_read, xml_read), (out, xml))
+                self.assertEqual(read["gate"], plain["gate"])
+                self.assertEqual(read["gate"]["exit_code"], expected)
+                self.assertEqual(read["approval"]["independent"], "yes")
+
+    def test_an_approval_that_cannot_be_read_warns_and_keeps_the_exit_code(self):
+        _good_session(self.store)
+        path = os.path.join(self.tmp.name, "change.json")
+
+        def http_error():
+            return urllib.error.HTTPError(
+                PULL_URL, 502, "Bad Gateway", {}, io.BytesIO(b"secret response body"))
+
+        cases = {
+            "unreadable": (
+                dict(github=_FakeGitHub(error=http_error)),
+                "Github API request failed with HTTP 502: Bad Gateway",
+            ),
+            "no_token": (dict(token=""), "no GITHUB_TOKEN or GH_TOKEN is set"),
+            "not_github": (dict(change=LOCAL_CHANGE), "the change is not a GitHub pull request"),
+        }
+        for reason, (kwargs, detail) in cases.items():
+            for argv, expected in (((), 0), (("--fail-on", "partial"), 1)):
+                with self.subTest(reason=reason, argv=argv):
+                    code, out, err = self.run_review(
+                        "--change-record", path, "--approvals", *argv, **kwargs)
+                    self.assertEqual(code, expected)
+                    self.assertIn("Reviewability:", out)
+                    self.assertEqual(err, f"review: approval not recorded ({reason}): {detail}\n")
+                    record = json.loads(self.read(path))
+                    self.assertEqual(record["approval"]["reason"], reason)
+                    self.assertFalse(record["approval"]["recorded"])
+                    self.assertEqual(record["gate"]["exit_code"], expected)
+                    self.assertNotIn("secret response body", self.read(path))
 
 
 if __name__ == "__main__":

@@ -2639,6 +2639,9 @@ def cmd_review(args: argparse.Namespace) -> int:
         use_entire=use_entire, rev_range=rev_range, publish=publish, from_note=from_note,
         ci_checks=ci_checks,
     )
+    approvals = bool(getattr(args, "approvals", False))
+    if not error and approvals and not getattr(args, "change_record", ""):
+        error = "--approvals needs --change-record FILE"
     if error:
         sys.stderr.write(f"review: {error}\n")
         return 2
@@ -2701,6 +2704,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             write_gate_outputs(
                 report, junit=junit, change_record=change_record, sessions=sessions,
                 change=change,
+                approvals=approvals,
             )
         except GateOutputError as exc:
             sys.stderr.write(f"review: {exc}\n")
