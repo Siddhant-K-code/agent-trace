@@ -426,6 +426,34 @@ def _refuse_non_finite_timestamp(event: TraceEvent) -> None:
         raise ValueError("event timestamp must be a finite number")
 
 
+_PUBLISH_MARKER = ".publish.json"
+
+
+def _discard_interrupted_publish(meta_path: Path, events_path: Path, marker_path: Path) -> bool:
+    """Undo what a killed ``publish_session`` left; return False if other data is there.
+
+    The caller holds the store lock. The marker records the size and digest
+    of the event stream that call wrote. A stream that differs holds events
+    a hook appended since, and is left as it is, marker included.
+    """
+    if not meta_path.exists():
+        try:
+            record = json.loads(marker_path.read_text(encoding="utf-8"))
+            size, digest = record["events_bytes"], record["events_sha256"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if events_path.exists() and events_path.stat().st_size:
+            if events_path.stat().st_size != size:
+                return False
+            if hashlib.sha256(events_path.read_bytes()).hexdigest() != digest:
+                return False
+            os.truncate(events_path, 0)
+    # With meta.json in place, the call that left the marker wrote the session whole.
+    with contextlib.suppress(OSError):
+        marker_path.unlink()
+    return True
+
+
 def _refuse_unwritable_event(event: TraceEvent) -> None:
     """Raise ValueError for an event the store would write but not read back.
 
@@ -1427,7 +1455,11 @@ class TraceStore:
         session ID), nothing is written and None is returned. A session erased
         under its ID or an alias raises ValueError naming the session ID: an
         alias, which can hold text kept out of the metadata, is never printed.
-        A failed write removes only what this call wrote.
+        A failed write removes only what this call wrote. A process killed
+        before ``meta.json`` is written leaves a marker, and the next call
+        removes the events that process wrote and writes the session, unless
+        the stream has changed since: then it holds a hook's events, and
+        nothing is written.
         """
         events = list(events)
         for event in events:
@@ -1441,6 +1473,11 @@ class TraceStore:
                 raise ValueError(f"session {session_id} was erased and cannot be recreated")
             meta_path = self._session_file(session_id, "meta.json", "session metadata")
             events_path = self._session_file(session_id, "events.ndjson", "event stream")
+            marker_path = self._session_file(session_id, _PUBLISH_MARKER, "publish marker")
+            if marker_path.exists() and not _discard_interrupted_publish(
+                meta_path, events_path, marker_path
+            ):
+                return None
             # A hook can append events before it writes the session's
             # metadata. Such a session is already captured, and mixing its
             # events with these would duplicate them and break its counters.
@@ -1461,28 +1498,46 @@ class TraceStore:
                         f"session tenant {meta.tenant_id!r}"
                     )
             text = meta.to_json()
+            lines = "".join(self._chained_lines(session_id, events, meta.tenant_id, ""))
+            stream = lines.encode("utf-8")
             directory = self._session_dir(session_id)
             new_directory = not directory.exists()
             new_stream = not events_path.exists()
             try:
                 directory.mkdir(parents=True, exist_ok=True)
-                with open(events_path, "a", encoding="utf-8", newline="\n") as fh:
-                    fh.write("".join(self._chained_lines(session_id, events, meta.tenant_id, "")))
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                _write_atomic(meta_path, text, mode=stat.S_IMODE(events_path.stat().st_mode))
+                # Created as create_session creates it; the other files take its mode.
+                events_path.touch()
+                mode = stat.S_IMODE(events_path.stat().st_mode)
+                # A process killed before meta.json is written leaves this
+                # marker, so a later call can tell its events from a hook's.
+                _write_atomic(marker_path, json.dumps({
+                    "events_bytes": len(stream),
+                    "events_sha256": hashlib.sha256(stream).hexdigest(),
+                }), mode=mode)
+                _write_atomic(events_path, lines, mode=mode)
+                _write_atomic(meta_path, text, mode=mode)
             except BaseException:
-                # Every store writer holds the lock, so the stream holds only
-                # what this call wrote.
-                with contextlib.suppress(OSError):
-                    if new_stream:
-                        events_path.unlink(missing_ok=True)
+                # meta.json is written last: once it exists the session is
+                # whole and is kept. Every store writer holds the lock, so the
+                # stream holds only what this call wrote.
+                if not meta_path.exists():
+                    try:
+                        if new_stream:
+                            events_path.unlink(missing_ok=True)
+                        else:
+                            os.truncate(events_path, 0)
+                    except OSError:
+                        pass
                     else:
-                        os.truncate(events_path, 0)
-                if new_directory:
-                    with contextlib.suppress(OSError):
-                        directory.rmdir()
+                        with contextlib.suppress(OSError):
+                            marker_path.unlink(missing_ok=True)
+                        if new_directory:
+                            with contextlib.suppress(OSError):
+                                directory.rmdir()
                 raise
+            # A marker left here is removed by the next call.
+            with contextlib.suppress(OSError):
+                marker_path.unlink()
         return directory
 
     def update_meta(

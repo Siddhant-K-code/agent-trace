@@ -22,6 +22,7 @@ except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
 from agent_trace import entire_checkpoint
+from agent_trace import store as store_module
 from agent_trace.agent_transcript_import import import_copilot_transcript
 from agent_trace.cli import build_parser
 from agent_trace.cognitive_debt import cmd_cognitive_debt
@@ -1045,7 +1046,14 @@ class TestImportEntire(_EntireRepo):
 
     def import_failing_on_metadata(self) -> None:
         """Import with the metadata write failing."""
-        with patch("agent_trace.store._write_atomic", side_effect=OSError("No space left on device")):
+        write = store_module._write_atomic
+
+        def no_space_for_metadata(path, text, **kwargs):
+            if Path(path).name == "meta.json":
+                raise OSError("No space left on device")
+            write(path, text, **kwargs)
+
+        with patch("agent_trace.store._write_atomic", no_space_for_metadata):
             code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
         self.assertEqual((code, out), (1, ""))
         self.assertIn(f"cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "

@@ -499,9 +499,12 @@ for this check and the one above even when it holds a path or a secret, which
 keeps it out of the imported session's metadata. Each session is written whole
 or not at all: its events first, then its `meta.json`, under one store lock. If
 a write fails, such as on a full disk, the import removes only what it wrote,
-so the next import writes the session. A session directory that holds events
-but no `meta.json`, such as one a hook wrote to before the session's metadata,
-counts as already in the store: it is skipped and left as it is.
+so the next import writes the session. An import killed before it writes
+`meta.json` leaves a `.publish.json` marker in the session directory, and the
+next import replaces the events it wrote. Otherwise a session directory that
+holds events but no `meta.json`, such as one a hook wrote to before the
+session's metadata or after the kill, counts as already in the store: it is
+skipped and left as it is.
 
 [`share`](#share), [`cognitive-debt`](#cognitive-debt) and [`health`](#health)
 then work on the imported sessions, as [`review`](#review) does by session ID.

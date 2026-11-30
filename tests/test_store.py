@@ -693,6 +693,66 @@ class TestTraceStore(unittest.TestCase):
             self.store.publish_session(meta, [event])
         self.assertFalse((Path(self.tmpdir) / "short-id").exists())
 
+    def publish_killed(self, store_dir: str, *, after_metadata: bool = False) -> None:
+        """Run publish_session in a child killed as it writes meta.json, or just after."""
+        script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from agent_trace import store\n"
+            "from agent_trace.models import EventType, SessionMeta, TraceEvent\n"
+            "write = store._write_atomic\n"
+            "def killed(path, text, **kwargs):\n"
+            "    if Path(path).name == 'meta.json':\n"
+            f"        if {after_metadata!r}:\n"
+            "            write(path, text, **kwargs)\n"
+            "        os._exit(9)\n"
+            "    write(path, text, **kwargs)\n"
+            "store._write_atomic = killed\n"
+            "events = [TraceEvent(event_type=EventType.USER_PROMPT, timestamp=1.0 + i,\n"
+            "                     data={'prompt': f'p{i}'}) for i in range(3)]\n"
+            "store.TraceStore(sys.argv[1], use_workspace_env=False).publish_session(\n"
+            "    SessionMeta(session_id='killed01', started_at=1.0), events)\n"
+        )
+        env = without_telemetry({k: v for k, v in os.environ.items() if not k.startswith("AGENT_STRACE_")})
+        env["PYTHONPATH"] = str(SRC_ROOT)
+        result = subprocess.run([sys.executable, "-c", script, store_dir], env=env,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 9, result.stderr)
+
+    def test_publish_session_killed_before_its_metadata_is_written_on_the_next_call(self):
+        store_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, store_dir, True)
+        session_dir = Path(store_dir) / "killed01"
+        self.publish_killed(store_dir)
+        self.assertFalse((session_dir / "meta.json").exists())
+        self.assertTrue((session_dir / "events.ndjson").stat().st_size)
+        store = TraceStore(store_dir, use_workspace_env=False)
+        events = [TraceEvent(event_type=EventType.USER_PROMPT, timestamp=1.0, data={"prompt": "again"})]
+        self.assertEqual(store.publish_session(SessionMeta(session_id="killed01", started_at=1.0), events),
+                         session_dir)
+        self.assertEqual([e.data["prompt"] for e in store.load_events("killed01")], ["again"])
+        self.assertEqual(sorted(os.listdir(session_dir)), ["events.ndjson", "meta.json"])
+
+    def test_publish_session_killed_keeps_what_others_wrote(self):
+        for after_metadata in (False, True):
+            with self.subTest(after_metadata=after_metadata):
+                store_dir = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, store_dir, True)
+                session_dir = Path(store_dir) / "killed01"
+                self.publish_killed(store_dir, after_metadata=after_metadata)
+                store = TraceStore(store_dir, use_workspace_env=False)
+                # A hook appends to the session after the kill.
+                store.append_event("killed01", TraceEvent(event_type=EventType.TOOL_CALL, data={"tool_name": "Bash"}))
+                before = {name: (session_dir / name).read_bytes() for name in os.listdir(session_dir)
+                          if name != ".publish.json"}
+                event = TraceEvent(event_type=EventType.USER_PROMPT, timestamp=1.0, data={"prompt": "again"})
+                self.assertIsNone(store.publish_session(SessionMeta(session_id="killed01", started_at=1.0),
+                                                        [event]))
+                after = {name: (session_dir / name).read_bytes() for name in os.listdir(session_dir)
+                         if name != ".publish.json"}
+                self.assertEqual(after, before)
+                self.assertEqual(len(after["events.ndjson"].splitlines()), 4)
+
     def test_load_events_keeps_a_raw_line_separator_inside_a_value(self):
         for separator in RAW_SEPARATORS:
             with self.subTest(separator=hex(ord(separator))):
