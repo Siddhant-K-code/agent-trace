@@ -1,5 +1,5 @@
-name: agent-trace eval
-description: Run agent-trace evals and a PR reviewability check in CI. Upload PR evidence artifacts, post results to the step summary or the PR, and fail on regression or a missing review signal.
+name: agent-trace review
+description: Review an agent's pull request. See what its recorded session did and did not prove, in the step summary and a PR comment, and fail on a missing review signal. Optionally run agent evals.
 author: Siddhant-K-code
 branding:
   icon: activity
@@ -31,20 +31,20 @@ inputs:
     description: agent-strace version to install from PyPI, such as 0.108.1. Empty installs the version of the Action ref, vX.Y.Z from PyPI, any other ref from the Action checkout.
     default: ""
   post-pr-comment:
-    description: Post or update an agent session summary on the pull request. With review, a pull request with no session gets a comment only when a review note was used, review-commits or review-otel-logs evidence shows agent involvement, or the review-disclosure check fails.
-    default: "false"
+    description: Post or update an agent session summary on the pull request. auto posts on pull_request and pull_request_target events when github-token is set, and a failed post is a warning that leaves the result unchanged. true posts on any event and a failed post fails the step. false never posts. With review, a pull request with no session gets a comment only when a review note was used, review-commits or review-otel-logs evidence shows agent involvement, or the review-disclosure check fails.
+    default: "auto"
   github-token:
-    description: GitHub token used only when post-pr-comment is true
-    default: ""
+    description: GitHub token used only to post the PR comment. The default workflow token needs pull-requests write permission.
+    default: ${{ github.token }}
   run-eval:
-    description: Run agent-strace eval. Set to false for a review-only workflow.
-    default: "true"
+    description: Run agent-strace eval. auto runs it only when the config file exists. true always runs it, false never does.
+    default: "auto"
   upload-traces:
-    description: Upload trace-dir as the agent-traces artifact. It can hold prompt and tool content. auto uploads only when run-eval is true, so a review-only run uploads no raw traces. true uploads on every run, as before this input. false never uploads.
+    description: Upload trace-dir as the agent-traces artifact. It can hold prompt and tool content. auto uploads only when the eval runs, so a run without the eval uploads no raw traces. true uploads on every run, as before this input. false never uploads.
     default: "auto"
   review:
-    description: Run the reviewability check and fail the step per the threshold
-    default: "false"
+    description: Run the reviewability check and fail the step per the threshold. false skips it.
+    default: "true"
   review-fail-on:
     description: Statuses that fail the check (comma list or none). Empty uses the review block in .agent-strace.yaml, then missing.
     default: ""
@@ -72,7 +72,7 @@ inputs:
 
 outputs:
   passed:
-    description: "true if all scorers passed, false otherwise"
+    description: "true if all scorers passed, false if one failed, empty if the eval did not run"
     value: ${{ steps.eval.outputs.passed }}
   summary-path:
     description: Path to the written eval summary markdown file
@@ -117,23 +117,17 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Check upload-traces input
-      id: trace-upload
+    - name: Resolve inputs
+      id: resolve
       shell: bash
       env:
+        RUN_EVAL: ${{ inputs.run-eval }}
+        EVAL_CONFIG: ${{ inputs.config }}
+        REVIEW: ${{ inputs.review }}
+        POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
+        TOKEN_SET: ${{ inputs.github-token != '' }}
         UPLOAD_TRACES: ${{ inputs.upload-traces }}
-        EVAL_RUNS: ${{ inputs.run-eval == 'true' }}
-      run: |
-        case "${UPLOAD_TRACES:-auto}" in
-          auto) upload="$EVAL_RUNS" ;;
-          true) upload=true ;;
-          false) upload=false ;;
-          *)
-            echo "::error::upload-traces must be auto, true, or false."
-            exit 2
-            ;;
-        esac
-        echo "upload=$upload" >> "$GITHUB_OUTPUT"
+      run: bash "$GITHUB_ACTION_PATH/scripts/resolve-inputs.sh"
 
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -150,7 +144,7 @@ runs:
 
     - name: Run evals
       id: eval
-      if: ${{ inputs.run-eval == 'true' }}
+      if: ${{ steps.resolve.outputs.run-eval == 'true' }}
       shell: bash
       env:
         EVAL_CONFIG: ${{ inputs.config }}
@@ -181,7 +175,7 @@ runs:
         fi
 
     - name: Upload trace artifacts
-      if: ${{ always() && steps.trace-upload.outputs.upload == 'true' }}
+      if: ${{ always() && steps.resolve.outputs.upload-traces == 'true' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: agent-traces
@@ -189,25 +183,32 @@ runs:
         if-no-files-found: ignore
 
     - name: Post agent-trace PR comment
-      if: ${{ always() && inputs.post-pr-comment == 'true' && inputs.review != 'true' }}
+      if: ${{ always() && steps.resolve.outputs.post-pr-comment == 'true' && steps.resolve.outputs.review != 'true' }}
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PR_COMMENT_TRACE_DIR: ${{ inputs.trace-dir }}
+        PR_COMMENT_FAILURE: ${{ steps.resolve.outputs.comment-failure }}
         PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         PR_BASE_REPOSITORY: ${{ github.repository }}
       run: |
         if [ -n "$PR_HEAD_REPOSITORY" ] && [ "$PR_HEAD_REPOSITORY" != "$PR_BASE_REPOSITORY" ]; then
           echo "::notice::Skipping PR comment for a fork because pull_request tokens are read-only."
         elif find "$PR_COMMENT_TRACE_DIR" -mindepth 2 -name meta.json -print -quit 2>/dev/null | grep -q .; then
-          agent-strace --trace-dir "$PR_COMMENT_TRACE_DIR" pr-comment
+          status=0
+          agent-strace --trace-dir "$PR_COMMENT_TRACE_DIR" pr-comment || status=$?
+          if [ "$status" -ne 0 ] && [ "$PR_COMMENT_FAILURE" = "warning" ]; then
+            echo "::warning::The PR comment was not posted. Give the job pull-requests: write, or set post-pr-comment to false."
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
         else
           echo "::notice::No agent-trace sessions found; skipping PR comment."
         fi
 
     - name: Prepare PR evidence
       id: evidence
-      if: ${{ always() && inputs.review == 'true' }}
+      if: ${{ always() && steps.resolve.outputs.review == 'true' }}
       shell: bash
       env:
         AGENT_TRACE_DIR: ${{ inputs.trace-dir }}
@@ -220,7 +221,7 @@ runs:
 
     - name: Upload PR evidence
       id: upload-evidence
-      if: ${{ always() && inputs.review == 'true' && steps.evidence.outputs.artifacts-dir != '' }}
+      if: ${{ always() && steps.resolve.outputs.review == 'true' && steps.evidence.outputs.artifacts-dir != '' }}
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -233,7 +234,7 @@ runs:
 
     - name: Reviewability check
       id: review
-      if: ${{ always() && inputs.review == 'true' }}
+      if: ${{ always() && steps.resolve.outputs.review == 'true' }}
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -245,7 +246,8 @@ runs:
         REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}
         REVIEW_NOTE: ${{ inputs.review-note }}
         REVIEW_DISCLOSURE: ${{ inputs.review-disclosure }}
-        REVIEW_POST_COMMENT: ${{ inputs.post-pr-comment }}
+        REVIEW_POST_COMMENT: ${{ steps.resolve.outputs.post-pr-comment }}
+        PR_COMMENT_FAILURE: ${{ steps.resolve.outputs.comment-failure }}
         COGNITIVE_DEBT_MODE: ${{ inputs.cognitive-debt }}
         ARTIFACT_URL: ${{ steps.upload-evidence.outputs.artifact-url }}
         PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
@@ -253,7 +255,7 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/scripts/pr-evidence.sh" check
 
     - name: Upload review report
-      if: ${{ always() && inputs.review == 'true' && (steps.review.outputs.review-json-path != '' || steps.review.outputs.review-markdown-path != '') }}
+      if: ${{ always() && steps.resolve.outputs.review == 'true' && (steps.review.outputs.review-json-path != '' || steps.review.outputs.review-markdown-path != '') }}
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
