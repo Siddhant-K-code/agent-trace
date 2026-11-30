@@ -40,6 +40,10 @@ GIT_AI_REF = "refs/notes/ai"
 LEGACY_BRANCH = "refs/heads/entire/checkpoints/v1"
 LEGACY_FETCHED = "refs/remotes/agent-review/entire/checkpoints/v1"
 FORK_URL = "https://git.example.test/fork/r"
+# Variables a CI runner sets that review reads to find the branch and head.
+# The author's local run must not see the runner's own pull request.
+_RUNNER_PREFIXES = ("GITHUB_", "GH_", "CI_", "GITLAB_", "BITBUCKET_", "SYSTEM_", "BUILD_",
+                    "GERRIT_")
 
 _SHIM = """#!{python}
 import json, os, sys
@@ -450,8 +454,11 @@ class TestJobScript(unittest.TestCase):
             [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(author_traces.base_dir),
              "review", "--publish-note"],
             cwd=self.author, capture_output=True, text=True,
-            env=without_telemetry({**os.environ, **self.git_env,
-                                   "PYTHONPATH": str(ROOT / "src")}),
+            env=without_telemetry({
+                **{key: value for key, value in os.environ.items()
+                   if not key.startswith(_RUNNER_PREFIXES)},
+                **self.git_env, "PYTHONPATH": str(ROOT / "src"),
+            }),
         )
         self.assertEqual(published.returncode, 0, published.stderr)
         self.publish(NOTES_REF)
