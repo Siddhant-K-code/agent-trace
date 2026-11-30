@@ -20,6 +20,7 @@ from agent_trace.fileutil import commit_atomic
 from agent_trace.review_gate import (
     CHANGE_RECORD_SCHEMA,
     CHANGE_SECTIONS,
+    _same_file,
     build_change_record,
     change_context,
     render_junit,
@@ -272,10 +273,12 @@ class TestChangeContext(unittest.TestCase):
         self.assertEqual(change["url"], "https://github.com/octo/app/pull/34")
         self.assertEqual(change["source_branch"], queue)
         self.assertEqual(change["target_branch"], "main")
-        self.assertEqual(change["head_sha"], MERGE_SHA)
+        # The queue's commit is not the pull request's head.
+        self.assertIsNone(change["head_sha"])
         payload["merge_group"]["head_ref"] = "refs/heads/some-other-queue"
         with self.github(payload, GITHUB_EVENT_NAME="merge_group"):
-            self.assertIsNone(change_context()["id"])
+            change = change_context()
+        self.assertEqual((change["id"], change["head_sha"]), (None, None))
 
     def test_github_push(self):
         with self.github({}, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main"):
@@ -305,6 +308,18 @@ class TestChangeContext(unittest.TestCase):
             "event": "merge_request_event",
             "pipeline_url": "https://gitlab.example/group/app/-/pipelines/9",
         })
+
+    def test_gitlab_fork_merge_request_names_the_target_project(self):
+        with _ci_env(
+            GITLAB_CI="true", CI_PROJECT_PATH="fork/app", CI_MERGE_REQUEST_IID="8",
+            CI_MERGE_REQUEST_PROJECT_PATH="group/app",
+            CI_MERGE_REQUEST_PROJECT_URL="https://gitlab.example/group/app",
+        ):
+            change = change_context()
+        self.assertEqual(
+            (change["repository"], change["id"], change["url"]),
+            ("group/app", "8", "https://gitlab.example/group/app/-/merge_requests/8"),
+        )
 
     def test_bitbucket_pull_request(self):
         with _ci_env(
@@ -392,8 +407,8 @@ class TestChangeContext(unittest.TestCase):
 
 
 class TestChangeRecord(_Case):
-    def record(self, report, change=None, checkpoints=None):
-        sessions = session_entries(report, self.store, checkpoints)
+    def record(self, report, change=None, entire=None):
+        sessions = session_entries(report, self.store, entire)
         return build_change_record(report, sessions, change=change or dict(LOCAL_CHANGE))
 
     def test_record_holds_the_evidence_and_no_prompt_or_command(self):
@@ -457,6 +472,15 @@ class TestChangeRecord(_Case):
                       limits)
         self.assertEqual(sum("Confirm it belongs to this change." in line for line in limits), 2)
         self.assertEqual(sum(line.startswith("Who drove 1 session(s)") for line in limits), 1)
+
+    def test_merge_queue_says_why_the_head_is_missing(self):
+        change = {**LOCAL_CHANGE, "forge": "github", "ci": "github-actions",
+                  "event": "merge_group", "head_sha": None}
+        limits = self.record(self.report(), change=change)["limits"]
+        self.assertEqual(sum("head_sha is not recorded" in line for line in limits), 1)
+        change["event"] = "pull_request"
+        limits = self.record(self.report(), change=change)["limits"]
+        self.assertFalse(any("head_sha is not recorded" in line for line in limits))
 
     def test_no_sessions(self):
         record = self.record(self.report(), change={**LOCAL_CHANGE, "forge": "github"})
@@ -604,12 +628,111 @@ class TestReviewChangeRecordFlag(TestReviewJUnitFlag):
         self.assertEqual((code, out), (2, ""))
         self.assertIn("review: cannot write --change-record: rename failed", err)
         self.assertEqual(sorted(os.listdir(self.tmp.name)), before)
+
+    def test_a_failed_rename_puts_back_the_file_replaced(self):
+        _good_session(self.store)
+        junit = os.path.join(self.tmp.name, "review.junit.xml")
+        record = os.path.join(self.tmp.name, "change.json")
+        for path in (junit, record):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("previous run")
+        before = sorted(os.listdir(self.tmp.name))
+
+        def commit(temporary, path):
+            if str(path) == record:
+                raise OSError("rename failed")
+            commit_atomic(temporary, path)
+
+        with patch("agent_trace.review_gate.commit_atomic", side_effect=commit):
+            code, out, err = self.run_review("--junit", junit, "--change-record", record)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("review: cannot write --change-record: rename failed", err)
+        for path in (junit, record):
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "previous run")
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), before)
+
+    def test_a_target_that_is_not_a_file_is_refused_before_anything_is_written(self):
+        _good_session(self.store)
+        junit = os.path.join(self.tmp.name, "review.junit.xml")
+        with open(junit, "w", encoding="utf-8") as handle:
+            handle.write("previous run")
+        directory = os.path.join(self.tmp.name, "change.json")
+        os.mkdir(directory)
+        before = sorted(os.listdir(self.tmp.name))
+        code, out, err = self.run_review("--junit", junit, "--change-record", directory)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("review: cannot write --change-record: not a regular file", err)
+        with open(junit, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "previous run")
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), before)
+        self.assertEqual(os.listdir(directory), [])
+
+    def test_the_same_file_for_both_flags_is_refused(self):
         _good_session(self.store)
         path = os.path.join(self.tmp.name, "review.out")
         code, out, err = self.run_review("--junit", path, "--change-record", "./review.out")
         self.assertEqual((code, out), (2, ""))
         self.assertIn("review: --junit and --change-record name the same file", err)
         self.assertFalse(os.path.exists(path))
+
+    def test_names_that_differ_only_in_case_follow_the_file_system(self):
+        _good_session(self.store)
+        probe = os.path.join(self.tmp.name, "probe")
+        with open(probe, "w", encoding="utf-8"):
+            pass
+        ignores_case = os.path.exists(os.path.join(self.tmp.name, "PROBE"))
+        os.unlink(probe)
+        junit = os.path.join(self.tmp.name, "out.xml")
+        record = os.path.join(self.tmp.name, "OUT.xml")
+        before = sorted(os.listdir(self.tmp.name))
+        code, out, err = self.run_review("--junit", junit, "--change-record", record)
+        if ignores_case:
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("review: --junit and --change-record name the same file", err)
+            self.assertEqual(sorted(os.listdir(self.tmp.name)), before)
+        else:
+            self.assertEqual(code, 0)
+            self.assertEqual(sorted(os.listdir(self.tmp.name)),
+                             sorted([*before, "out.xml", "OUT.xml"]))
+        # Once one exists, the file system answers directly.
+        with open(junit, "w", encoding="utf-8") as handle:
+            handle.write("previous run")
+        self.assertEqual(_same_file(junit, record), ignores_case)
+
+    def test_case_only_names_ask_the_nearest_directory_that_exists(self):
+        base = os.path.join(self.tmp.name, "new")
+        for ignores_case in (True, False):
+            with self.subTest(ignores_case=ignores_case), \
+                    patch("agent_trace.review_gate._ignores_case",
+                          return_value=ignores_case) as probe:
+                self.assertEqual(
+                    _same_file(os.path.join(base, "Out", "a.xml"),
+                               os.path.join(base, "out", "a.xml")),
+                    ignores_case,
+                )
+                probe.assert_called_once_with(os.path.realpath(self.tmp.name))
+                self.assertFalse(_same_file(os.path.join(base, "a.xml"),
+                                            os.path.join(base, "b.xml")))
+                probe.assert_called_once()
+
+    def test_a_number_that_is_not_json_leaves_the_digest_out(self):
+        sid = _good_session(self.store)
+        events = self.store._session_file(sid, "events.ndjson", "event stream")
+        with open(events, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "event_type": "decision", "timestamp": 1100.0, "event_id": "nan000000001",
+                "session_id": sid, "data": {"score": float("nan")},
+            }) + "\n")
+        path = os.path.join(self.tmp.name, "change.json")
+        code, _out, err = self.run_review("--change-record", path)
+        self.assertIn(code, (0, 1), err)
+        with open(path, encoding="utf-8") as handle:
+            record = json.load(handle)
+        [session] = record["agent_involvement"]["sessions"]
+        self.assertIsNone(session["source_trace_sha256"])
+        self.assertTrue(any(f"Session {sid} has no source trace digest" in line
+                            and "not valid JSON" in line for line in record["limits"]))
 
 
 if __name__ == "__main__":

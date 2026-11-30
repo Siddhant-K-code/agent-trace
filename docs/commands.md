@@ -3545,8 +3545,12 @@ its evidence packet records; the five findings as request, scope, testing,
 human oversight and evidence health; the gate result; the keys to join the
 forge's approval on; and what the record does not show. It holds no prompt
 text, command strings or generation time. It is written like `--junit`, and
-with both flags both files are written or neither is. The two flags cannot
-name the same file.
+with both flags both files are written or neither is: a path that is not a
+regular file, such as a directory, is refused before either is written. The two
+flags cannot name the same file, which on a file system that ignores case
+includes names that differ only in case. A merge queue run records no head
+SHA, and a GitLab merge request from a fork is named in the target project.
+An Entire session's digest is the same on every run.
 
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,

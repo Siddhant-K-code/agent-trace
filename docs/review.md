@@ -743,7 +743,7 @@ the agent part of that trail. Keep it as a pipeline artifact.
 
 | Field | Holds |
 |---|---|
-| `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions (including a merge queue run, which names its pull request), GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. Outside CI, only the head SHA. |
+| `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. A GitLab merge request from a fork is named in the target project, which owns its ID. Outside CI, only the head SHA. |
 | `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. |
 | `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. |
@@ -753,7 +753,13 @@ the agent part of that trail. Keep it as a pipeline artifact.
 | `integrity` | `record_sha256` over the record without that field |
 
 `source_trace_sha256` equals the value in that session's evidence packet
-manifest, so the record, the packet and the trace can be matched later.
+manifest, so the record, the packet and the trace can be matched later. A
+session read from Entire checkpoints gets the same digest on every run, equal
+to the packet of the session that `import --entire --commits` stores from the
+same range. There is no digest, and `limits` says why, for an Entire
+checkpoint that carries no timestamps (its start and end are left out too) or
+for a trace that holds text that is not valid Unicode or a number that is not
+valid JSON.
 `driven_by` is written only from explicit attribution (actor, engineer, user
 or git author), never from an OS user or host name. The record holds no prompt
 text, command strings or generation time, so the same review gives the same
@@ -761,7 +767,11 @@ record.
 
 Like `--junit`, the record is written before the review prints, and only when
 the review exits `0` or `1`. With both flags, both files are written or
-neither is.
+neither is: a path that is a directory or anything else but a regular file is
+refused before either is written, and if a rename still fails after the other
+file was replaced, that file gets its previous content back. The two flags
+cannot name the same file. On a file system that ignores case, such as the
+macOS and Windows defaults, names that differ only in case are the same file.
 
 ## Review notes
 

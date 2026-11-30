@@ -15,12 +15,13 @@ review gives the same file.
 It names the change and pipeline from the CI environment, the linked agent
 sessions and where each one's evidence came from, what the findings show
 about the request, scope, testing and human oversight, and the gate result.
-A session read from the trace directory carries the digest its evidence
-packet records. The forge keeps the approval, so the record names the keys to
+A session read from the trace directory or from Entire checkpoints carries
+the digest its evidence packet records. The forge keeps the approval, so the record names the keys to
 join it on. It holds no prompt text or command strings.
 
 Both files are written before the review prints, and only when the review
-exits 0 or 1. When both are asked for, both are written or neither is.
+exits 0 or 1. When both are asked for, both are written or neither is, and
+they cannot name the same file.
 """
 
 from __future__ import annotations
@@ -29,6 +30,9 @@ import argparse
 import json
 import os
 import re
+import shutil
+import stat
+import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -36,6 +40,7 @@ from urllib.parse import quote
 from xml.sax.saxutils import escape, quoteattr
 
 from . import __version__
+from .entire_checkpoint import ImportedSession
 from .evidence_packet import canonical_digest, source_trace_digest
 from .fileutil import commit_atomic, discard_staged, stage_atomic
 from .inert import escape_surrogates, inert
@@ -312,6 +317,8 @@ def _github() -> dict[str, Any]:
         )
     elif isinstance(group, dict):
         # The merge queue tests a temporary branch that names the pull request.
+        # Its commit merges the pull request into the queue, so it is not the
+        # pull request's head, and the event does not name that head.
         head_ref = _branch(group.get("head_ref"), bare=False)
         match = _MERGE_QUEUE_RE.match(head_ref or "")
         number = match.group(1) if match else None
@@ -320,12 +327,14 @@ def _github() -> dict[str, Any]:
             url=f"{server}/{repo}/pull/{number}" if number and repo else None,
             source_branch=head_ref,
             target_branch=_branch(group.get("base_ref"), bare=False),
-            head_sha=_sha(group.get("head_sha")),
         )
     else:
         change.update(
             source_branch=_branch(os.environ.get("GITHUB_REF", ""), bare=False),
-            head_sha=_sha(os.environ.get("GITHUB_SHA")),
+            head_sha=(
+                None if change["event"] == "merge_group"
+                else _sha(os.environ.get("GITHUB_SHA"))
+            ),
         )
     run_id = _env("GITHUB_RUN_ID")
     if repo and run_id:
@@ -338,7 +347,8 @@ def _gitlab() -> dict[str, Any]:
     change: dict[str, Any] = {
         "forge": "gitlab",
         "ci": "gitlab-ci",
-        "repository": _env("CI_PROJECT_PATH"),
+        # A merge request from a fork runs in the fork; its IID is the target project's.
+        "repository": _env("CI_MERGE_REQUEST_PROJECT_PATH") or _env("CI_PROJECT_PATH"),
         "event": _env("CI_PIPELINE_SOURCE"),
         "pipeline_url": _env("CI_PIPELINE_URL"),
     }
@@ -498,8 +508,10 @@ def _scrub(value: Any) -> Any:
 def _trace_digest(meta: Any, events: Sequence[Any]) -> str | None:
     try:
         return source_trace_digest(meta, events)
-    except UnicodeEncodeError:
-        # Its evidence packet cannot be built either, so there is nothing to join.
+    except ValueError:
+        # Text that is not valid Unicode, or a NaN or infinite number, is not
+        # canonical JSON. Its evidence packet cannot be built either, so there
+        # is nothing to join.
         return None
 
 
@@ -524,14 +536,13 @@ def _entry(linked: LinkedSession, source: str, **fields: Any) -> dict[str, Any]:
 def session_entries(
     report: ReviewReport,
     store: TraceStore,
-    checkpoints: Mapping[str, Sequence[str]] | None = None,
+    entire: Mapping[str, ImportedSession] | None = None,
 ) -> list[dict[str, Any]]:
     """Describe each linked session for the change record.
 
-    Call it while *store* holds the report's sessions. *checkpoints* maps a
-    session read from Entire checkpoints to their IDs. A session from a
+    Call it while *store* holds the report's sessions. *entire* maps a
+    session read from Entire checkpoints to what was read. A session from a
     review note is described from the note, so *store* is not read for it.
-    Raises ValueError when a session cannot be digested.
     """
     note = report.note
     if note is not None and note.state == "used" and note.note is not None:
@@ -547,22 +558,28 @@ def session_entries(
                 "chain": item.get("chain"),
             }))
         return entries
-    checkpoints = checkpoints or {}
+    entire = entire or {}
     entries = []
     for linked in report.sessions:
         meta = store.load_meta(linked.session_id)
         events = store.load_events(linked.session_id)
         identifier, confidence = session_engineer_attribution(meta)
-        entire = linked.link == "entire_checkpoint"
+        from_entire = linked.link == "entire_checkpoint"
+        imported = entire.get(linked.session_id) if from_entire else None
+        # An undated checkpoint is stored at the time it was read, which
+        # changes on every run, so its times and digest are not written.
+        undated = imported is not None and imported.undated
         entries.append(_entry(
             linked,
-            "entire_checkpoint" if entire else "trace",
+            "entire_checkpoint" if from_entire else "trace",
             agent=meta.agent_name or None,
-            started_at=_iso(meta.started_at),
-            ended_at=_iso(meta.ended_at),
+            started_at=None if undated else _iso(meta.started_at),
+            ended_at=None if undated else _iso(meta.ended_at),
             driven_by=identifier if confidence == "explicit" else None,
-            source_trace_sha256=_trace_digest(meta, events),
-            entire_checkpoints=list(checkpoints.get(linked.session_id, ())) if entire else None,
+            source_trace_sha256=None if undated else _trace_digest(meta, events),
+            entire_checkpoints=(
+                list(imported.checkpoint_ids if imported else ()) if from_entire else None
+            ),
         ))
     return entries
 
@@ -576,6 +593,11 @@ def _limits(change: dict[str, Any], sessions: list[dict[str, Any]]) -> list[str]
     ]
     if change["forge"] is None:
         limits.append("No CI system was detected, so the change and pipeline are not named.")
+    if change["ci"] == "github-actions" and change["event"] == "merge_group":
+        limits.append(
+            "The merge queue tests a temporary merge commit and does not name the pull "
+            "request's head, so head_sha is not recorded. Join on the pull request ID."
+        )
     if not sessions:
         limits.append("No agent session was linked. That does not show that no agent took part.")
     for session in sessions:
@@ -596,10 +618,18 @@ def _limits(change: dict[str, Any], sessions: list[dict[str, Any]]) -> list[str]
                 "The checkpoint is author-reported and unsigned."
             )
     for session in sessions:
-        if session["evidence_source"] != "review_note" and session["source_trace_sha256"] is None:
+        if session["evidence_source"] == "review_note" or session["source_trace_sha256"]:
+            continue
+        if session["evidence_source"] == "entire_checkpoint" and session["started_at"] is None:
+            # A dated checkpoint session always has a start; see session_entries.
+            limits.append(
+                f"Session {session['session_id']} has no start, end or source trace digest: "
+                "its Entire checkpoint carries no timestamps."
+            )
+        else:
             limits.append(
                 f"Session {session['session_id']} has no source trace digest: its trace "
-                "holds text that is not valid Unicode."
+                "holds text that is not valid Unicode or a number that is not valid JSON."
             )
     unattributed = sum(session["driven_by"] is None for session in sessions)
     if unattributed:
@@ -707,8 +737,118 @@ def add_gate_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _ignores_case(directory: str) -> bool:
+    """Return True when names in *directory* that differ only in case name one file."""
+    try:
+        handle, probe = tempfile.mkstemp(dir=directory, prefix=".agent-strace-case-")
+    except OSError:
+        # Nothing can be written there, so staging the file will say why.
+        return False
+    os.close(handle)
+    try:
+        head, name = os.path.split(probe)
+        return os.path.samefile(probe, os.path.join(head, name.swapcase()))
+    except OSError:
+        return False
+    finally:
+        discard_staged(probe)
+
+
 def _same_file(first: str, second: str) -> bool:
-    return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
+    """Return True when *first* and *second* name one file, or will once written."""
+    first, second = os.path.realpath(first), os.path.realpath(second)
+    if os.path.normcase(first) == os.path.normcase(second):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        pass
+    if os.path.lexists(first) or os.path.lexists(second):
+        # Had they been one file, the other name would have found it.
+        return False
+    if first.casefold() != second.casefold():
+        return False
+    # Neither is there yet and the names differ only in case, so they name
+    # one file exactly when the file system ignores case. Ask the deepest
+    # directory they share that exists: a new directory keeps its parent's rule.
+    try:
+        directory = os.path.commonpath([first, second])
+    except ValueError:
+        return False
+    while not os.path.isdir(directory) and os.path.dirname(directory) != directory:
+        directory = os.path.dirname(directory)
+    return _ignores_case(directory)
+
+
+def _refuse_non_regular(path: str) -> None:
+    """Raise ValueError when *path* is there but is not a regular file, such as a directory."""
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"not a regular file: {path}")
+
+
+def _keep_copy(path: str) -> str | None:
+    """Copy the file at *path* to a new hidden sibling and return its name, or None."""
+    if not os.path.lexists(path):
+        return None
+    directory, name = os.path.split(os.path.abspath(path))
+    handle, previous = tempfile.mkstemp(dir=directory, prefix=f".{name}.", suffix=".previous")
+    os.close(handle)
+    try:
+        shutil.copyfile(path, previous)
+        shutil.copymode(path, previous)
+    except BaseException:
+        discard_staged(previous)
+        raise
+    return previous
+
+
+def _put_back(done: Sequence[tuple[str, str | None]]) -> list[str]:
+    """Undo *done*: give each path its previous file back, or remove the new one.
+
+    Return the names of previous files that could not be put back. They are
+    kept, not removed.
+    """
+    kept = []
+    for path, previous in reversed(done):
+        try:
+            if previous is None:
+                os.unlink(path)
+            else:
+                commit_atomic(previous, path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            if previous is not None:
+                kept.append(previous)
+    return kept
+
+
+def _commit_together(staged: Sequence[tuple[str, str, str]]) -> None:
+    """Replace each path with its staged file, or leave every path as it was."""
+    done: list[tuple[str, str | None]] = []
+    for position, (flag, path, temporary) in enumerate(staged):
+        previous = None
+        try:
+            # A later rename can still fail, so keep a copy of what each
+            # path held. The last rename has nothing after it to undo.
+            if position < len(staged) - 1:
+                previous = _keep_copy(path)
+            commit_atomic(temporary, path)
+        except OSError as exc:
+            if previous is not None:
+                discard_staged(previous)
+            message = f"cannot write {flag}: {exc}"
+            for kept in _put_back(done):
+                message += f"; the previous file is kept as {kept}"
+            raise GateOutputError(message) from exc
+        done.append((path, previous))
+    for _path, previous in done:
+        if previous is not None:
+            discard_staged(previous)
 
 
 def write_gate_outputs(
@@ -721,8 +861,9 @@ def write_gate_outputs(
     """Render every requested file, then write them atomically together.
 
     Both are written or neither is: every file is staged next to its path
-    before any path is replaced, so a file that cannot be written leaves
-    each existing one as it was. Raises GateOutputError.
+    before any path is replaced, and a path that is there but is not a
+    regular file is refused first. When a rename still fails, each file
+    already replaced gets its previous content back. Raises GateOutputError.
     """
     if junit and change_record and _same_file(junit, change_record):
         raise GateOutputError("--junit and --change-record name the same file")
@@ -740,23 +881,11 @@ def write_gate_outputs(
     try:
         for flag, path, text in outputs:
             try:
+                _refuse_non_regular(path)
                 staged.append((flag, path, stage_atomic(path, text)))
             except (OSError, ValueError) as exc:
                 raise GateOutputError(f"cannot write {flag}: {exc}") from exc
-        committed: list[str] = []
-        for flag, path, temporary in staged:
-            try:
-                commit_atomic(temporary, path)
-            except OSError as exc:
-                # Rare: a rename in the same directory failed after another
-                # succeeded. Remove the one written rather than leave half.
-                for done in committed:
-                    try:
-                        os.unlink(done)
-                    except OSError:
-                        pass
-                raise GateOutputError(f"cannot write {flag}: {exc}") from exc
-            committed.append(path)
+        _commit_together(staged)
     finally:
         for _flag, _path, temporary in staged:
             discard_staged(temporary)

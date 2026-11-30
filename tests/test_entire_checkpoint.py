@@ -34,6 +34,7 @@ from agent_trace.entire_checkpoint import (
     session_id_for,
 )
 from agent_trace.event_data import event_paths
+from agent_trace.evidence_packet import build_evidence_packet
 from agent_trace.health import assess_session, cmd_health, load_capture_matrix, redaction_state_for
 from agent_trace.hooks import _PROVIDER_ENV, hook_main
 from agent_trace.jsonl_import import cmd_import, import_jsonl
@@ -255,6 +256,19 @@ class TestReadCheckpoint(_EntireRepo):
         self.assertNotIn(SYSTEM_PROMPT, stored)
         stamps = [event.timestamp for event in events]
         self.assertEqual(stamps, sorted(stamps))
+
+    def test_every_read_gives_the_same_event_ids(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines()),
+                                    _session(_claude_lines(), "other-session")])
+        self.linked_commit(CLAUDE_ID)
+        first, second = self.read().sessions, self.read().sessions
+        ids = [[event.event_id for event in session.events] for session in first]
+        self.assertEqual(ids, [[event.event_id for event in session.events] for session in second])
+        flat = [event_id for session_ids in ids for event_id in session_ids]
+        self.assertEqual(len(set(flat)), len(flat))
+        for event_id in flat:
+            self.assertRegex(event_id, r"^[0-9a-f]{12}$")
+        self.assertFalse(any(session.undated for session in first))
 
     def test_tool_outcomes(self):
         lines = [
@@ -777,6 +791,34 @@ class TestReviewWithEntire(_EntireRepo):
         self.assertTrue(any("Entire checkpoint the author pushed" in line
                             for line in record["limits"]))
         self.assertFalse(Path(self.trace_dir).exists())
+        # Every run gives the same record, and the digest is the imported trace's.
+        again = self.tmp / "again.json"
+        self.assertEqual(self.review("--entire", "--change-record", str(again))[0], 0)
+        self.assertEqual(again.read_bytes(), path.read_bytes())
+        code, _, err = self.run_cmd(cmd_import, "import", "--entire", "--commits",
+                                    f"{self.base}..HEAD")
+        self.assertEqual(code, 0, err)
+        packet = build_evidence_packet(TraceStore(self.trace_dir), LOCAL)
+        self.assertEqual(packet.manifest["integrity"]["source_trace_sha256"],
+                         session["source_trace_sha256"])
+
+    def test_change_record_leaves_out_the_times_of_an_undated_checkpoint(self):
+        lines = [{key: value for key, value in line.items() if key != "ts"}
+                 for line in _claude_lines()]
+        self.checkpoint(CLAUDE_ID, [_session(lines, created_at=None)])
+        self.linked_commit(CLAUDE_ID)
+        self.assertTrue(self.read().sessions[0].undated)
+        path = self.tmp / "change.json"
+        code, _, err = self.review("--entire", "--change-record", str(path))
+        self.assertIn(code, (0, 1), err)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        [session] = record["agent_involvement"]["sessions"]
+        self.assertEqual(
+            (session["started_at"], session["ended_at"], session["source_trace_sha256"]),
+            (None, None, None),
+        )
+        self.assertTrue(any(f"Session {LOCAL} has no start, end or source trace digest" in line
+                            for line in record["limits"]))
 
     def test_range_over_the_commit_cap_exits_2(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])

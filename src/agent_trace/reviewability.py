@@ -34,7 +34,7 @@ from .disclosure_check import (
     parse_config as parse_disclosure_config,
     with_pr_body,
 )
-from .entire_checkpoint import checkpoints_in_range, entire_store
+from .entire_checkpoint import ImportedSession, checkpoints_in_range, entire_store
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
@@ -536,9 +536,9 @@ class ReviewReport:
         return payload
 
 
-# Called with a report, the store holding its sessions, and each Entire
-# session's checkpoint IDs.
-ReportCallback = Callable[[ReviewReport, TraceStore, Mapping[str, Sequence[str]]], None]
+# Called with a report, the store holding its sessions, and each session
+# read from Entire checkpoints by its session ID.
+ReportCallback = Callable[[ReviewReport, TraceStore, Mapping[str, ImportedSession]], None]
 
 
 # ---------------------------------------------------------------------------
@@ -2363,7 +2363,7 @@ def _entire_report(
             disclosure=disclosure, changed_files=changed_files,
         )
         if on_report is not None:
-            on_report(report, store, {s.meta.session_id: s.checkpoint_ids for s in read.sessions})
+            on_report(report, store, {s.meta.session_id: s for s in read.sessions})
         return report
 
 
@@ -2410,8 +2410,8 @@ def report_by_evidence_order(
     ``"entire"``, ``"note"`` or ``"sessions"``.
 
     *on_report* is called with the report, the store that holds its
-    sessions, and the Entire checkpoint IDs of each session read from them,
-    before a temporary Entire store is removed.
+    sessions, and each session read from Entire checkpoints, before a
+    temporary Entire store is removed.
     """
     if use_entire and any(item.link in _STRONG_LINKS for item in linked):
         # The range is still checked, so an unreadable one exits 2 either way.
@@ -2481,9 +2481,9 @@ def cmd_review(args: argparse.Namespace) -> int:
         from .review_gate import session_entries
 
         def on_report(
-            report: ReviewReport, source: TraceStore, checkpoints: Mapping[str, Sequence[str]],
+            report: ReviewReport, source: TraceStore, entire: Mapping[str, ImportedSession],
         ) -> None:
-            sessions[:] = session_entries(report, source, checkpoints)
+            sessions[:] = session_entries(report, source, entire)
     try:
         changed = pr_changed_files(external.commits if external else "")
         linked = link_sessions(
