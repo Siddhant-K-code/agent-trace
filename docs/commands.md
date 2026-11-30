@@ -4267,7 +4267,7 @@ you follow the `backfill-meta` steps under [`list`](#list).
 
 ## GitHub Actions
 
-The `agent-trace eval` composite action runs evals in CI, posts a scored table to the GitHub Actions step summary, and exits non-zero on regression. It can also run the [reviewability check](review.md) as a required status check.
+The `agent-trace review` composite action runs the [reviewability check](review.md) on a pull request, writes the table to the GitHub Actions step summary, posts or updates one PR comment, and fails the step per the threshold, so it works as a required status check. When the eval config exists, it also runs evals, adds a scored table to the step summary, and exits non-zero on regression.
 
 ```yaml
 permissions:
@@ -4280,8 +4280,6 @@ steps:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
       tolerance: "0.05"
-      post-pr-comment: "true"
-      github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 The Action runs the direct `eval` on the latest session in `trace-dir`. Save
@@ -4295,7 +4293,7 @@ workflow.
 
 | Input | Default | Description |
 |---|---|---|
-| `config` | `.agent-evals.yaml` | Eval config file |
+| `config` | `.agent-evals.yaml` | Eval config file. With `run-eval: auto`, the eval runs only when this file exists. |
 | `baseline` | none | Baseline scores file for regression gating |
 | `save-baseline` | none | Path to write current scores as a new baseline |
 | `tolerance` | `0.05` | Max allowed score regression (0.0 to 1.0) |
@@ -4303,11 +4301,11 @@ workflow.
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
-| `post-pr-comment` | `false` | Post or update the structured session summary on the PR. With `review`, also posts when no session exists but a review note was used, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
-| `github-token` | none | Token for PR comments; pass `${{ secrets.GITHUB_TOKEN }}` |
-| `run-eval` | `true` | Run `agent-strace eval`. Set `false` for a review-only job. |
-| `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when `run-eval` is `true`, so a review-only job uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
-| `review` | `false` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. |
+| `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. With `review`, also posts when no session exists but a review note was used, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
+| `github-token` | `${{ github.token }}` | Token for PR comments. The workflow token needs `pull-requests: write`. |
+| `run-eval` | `auto` | Run `agent-strace eval`. `auto` runs it only when the `config` file exists, `true` always runs it, `false` never does. Any other value fails the step. |
+| `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when the eval runs, so a job without the eval uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
+| `review` | `true` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. `false` skips it. |
 | `review-fail-on` | none | Statuses that fail the check. Empty uses the config file, then `missing`. |
 | `review-min-confidence` | none | Lowest confidence that can fail. Empty uses the config file, then `medium`. |
 | `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes). |
@@ -4321,7 +4319,7 @@ workflow.
 
 | Output | Description |
 |---|---|
-| `passed` | `true` if all scorers passed |
+| `passed` | `true` if all scorers passed, `false` if one failed; empty if the eval did not run |
 | `summary-path` | Path to the written eval summary markdown |
 | `review-passed` | `true` or `false` when `review` ran; empty otherwise |
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
@@ -4349,8 +4347,9 @@ unpinned `agent-strace`.
 
 When the eval step runs, the trace directory is uploaded as the `agent-traces`
 artifact, also when the eval fails. It can hold prompt and tool content. A
-review-only job (`run-eval: "false"`) does not upload it. Set `upload-traces`
-to `true` to upload it on every run, or `false` to never upload it.
+job without the eval (no eval config, or `run-eval: "false"`) does not upload
+it. Set `upload-traces` to `true` to upload it on every run, or `false` to
+never upload it.
 With `review`, the evidence packet and cognitive debt files are uploaded as
 `agent-trace-pr-evidence`, and `review.json` and `review.md` as
 `agent-trace-pr-review`. See [review.md](review.md#github-action).

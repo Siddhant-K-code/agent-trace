@@ -48,7 +48,7 @@ not passing.
 
 ## GitHub Action artifacts
 
-With `review: "true"`, the Action can generate and upload:
+With `review` on (the default), the Action can generate and upload:
 
 - a metadata-only `evidence-packet.html`;
 - schema v1 `cognitive-debt.json`;
