@@ -2885,8 +2885,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_note_arguments(p_pr_comment, publish=False)
     p_pr_comment.add_argument(
         "--entire", action="store_true",
-        help="with --review, when no agent-trace session is linked by name or branch, review "
-             "the Entire checkpoints that the --commits range's Entire-Checkpoint trailers name",
+        help="with --review, when no agent-trace session is linked by name, branch or the "
+             "PR's changed files, review the Entire checkpoints that the --commits range's "
+             "Entire-Checkpoint trailers name",
     )
 
     # review
