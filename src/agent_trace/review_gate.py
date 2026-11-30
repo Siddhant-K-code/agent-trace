@@ -547,7 +547,10 @@ def session_entries(
 ) -> list[dict[str, Any]]:
     """Describe each linked session for the change record.
 
-    Call it while *store* holds the report's sessions. *entire* maps a
+    A session is described from the metadata and events its findings were
+    assessed from, so events a running agent appends later do not change its
+    digest. *store* is read only for a session the report does not hold, so
+    call it while *store* holds the report's sessions. *entire* maps a
     session read from Entire checkpoints to what was read. A session from a
     review note is described from the note, so *store* is not read for it.
     """
@@ -568,8 +571,9 @@ def session_entries(
     entire = entire or {}
     entries = []
     for linked in report.sessions:
-        meta = store.load_meta(linked.session_id)
-        events = store.load_events(linked.session_id)
+        meta, events = report.assessed.get(linked.session_id) or (
+            store.load_meta(linked.session_id), store.load_events(linked.session_id),
+        )
         identifier, confidence = session_engineer_attribution(meta)
         from_entire = linked.link == "entire_checkpoint"
         imported = entire.get(linked.session_id) if from_entire else None

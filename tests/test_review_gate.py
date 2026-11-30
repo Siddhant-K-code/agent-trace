@@ -17,6 +17,7 @@ from agent_trace.cli import build_parser
 from agent_trace.disclosure_check import DisclosureResult
 from agent_trace.evidence_packet import build_evidence_packet, canonical_digest
 from agent_trace.fileutil import commit_atomic
+from agent_trace.models import EventType, TraceEvent
 from agent_trace.pr_comment import current_branch, pull_request_base_branch, pull_request_head_sha
 from agent_trace.review_gate import (
     CHANGE_RECORD_SCHEMA,
@@ -772,6 +773,19 @@ class TestReviewChangeRecordFlag(TestReviewJUnitFlag):
                 self.assertFalse(_same_file(os.path.join(base, "a.xml"),
                                             os.path.join(base, "b.xml")))
                 probe.assert_called_once()
+
+    def test_the_digest_is_of_the_events_the_findings_were_assessed_from(self):
+        sid = _good_session(self.store)
+        report = self.report(sid)
+        packet = build_evidence_packet(self.store, sid)
+        # A running agent appends an event after the review read the session.
+        self.store.append_event(sid, TraceEvent(
+            event_type=EventType.ERROR, timestamp=1100.0, session_id=sid,
+            data={"message": "tests failed"},
+        ))
+        [session] = session_entries(report, self.store)
+        self.assertEqual(session["source_trace_sha256"],
+                         packet.manifest["integrity"]["source_trace_sha256"])
 
     def test_a_number_that_is_not_json_leaves_the_digest_out(self):
         sid = _good_session(self.store)

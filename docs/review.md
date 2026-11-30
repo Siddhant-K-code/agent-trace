@@ -770,7 +770,9 @@ the agent part of that trail. Keep it as a pipeline artifact.
 | `integrity` | `record_sha256` over the record without that field |
 
 `source_trace_sha256` equals the value in that session's evidence packet
-manifest, so the record, the packet and the trace can be matched later. A
+manifest, so the record, the packet and the trace can be matched later. It is
+the digest of the events the findings were assessed from, so events a running
+agent appends after the review read the session do not change it. A
 session read from Entire checkpoints gets the same digest on every run, equal
 to the packet of the session that `import --entire --commits` stores from the
 same range. There is no digest, and `limits` says why, for an Entire

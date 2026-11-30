@@ -476,6 +476,10 @@ class ReviewReport:
     disclosure: DisclosureResult | None = None
     # A review_note.NoteEvidence when --from-note was given.
     note: Any = None
+    # The metadata and events the findings were assessed from, by session ID.
+    assessed: Mapping[str, tuple[SessionMeta, list[TraceEvent]]] = field(
+        default_factory=dict, repr=False, compare=False,
+    )
 
     @property
     def failing(self) -> tuple[Finding, ...]:
@@ -1898,7 +1902,10 @@ def build_report(
         assess_disclosure(disclosure, linked, external)
         if disclosure is not None and disclosure.enabled else None
     )
-    report = ReviewReport(branch, tuple(linked), findings, threshold, artifacts, external, result)
+    report = ReviewReport(
+        branch, tuple(linked), findings, threshold, artifacts, external, result,
+        assessed={s.session_id: (s.meta, s.events) for s in sessions},
+    )
     if report.evidence == "weak":
         report = replace(report, findings=_capped(findings))
     return report
