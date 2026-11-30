@@ -248,6 +248,8 @@ class TestEvidencePacket(unittest.TestCase):
             "explicitly_shareable_only",
         )
         self.assertEqual(manifest["provenance"]["provider"], "copilot")
+        self.assertEqual(manifest["provenance"]["evidence_source"], "agent-trace session")
+        self.assertIsNone(manifest["provenance"]["entire_checkpoint"])
         self.assertNotEqual(manifest["evidence_health"]["status"], "")
         for key in (
             "source_trace_sha256",

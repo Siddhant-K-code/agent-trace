@@ -997,6 +997,17 @@ A session already in the store, captured by hooks or imported from the agent's
 transcript, is not imported twice. See
 [`import --entire`](commands.md#entire-checkpoints).
 
+To hand a reviewer the evidence for one session, write a packet from it:
+
+```bash
+agent-strace share <session-id> -o session.html
+```
+
+The packet says it came from an Entire checkpoint and names the checkpoint
+and the commits. Values the checkpoint does not record show `not recorded`.
+Files from the checkpoint's `files_touched` list are marked as listed, not
+observed writes. See [`share`](commands.md#share).
+
 What to expect:
 
 - The reader reads each session's `metadata.json`, `prompt.txt` and compact

@@ -510,6 +510,8 @@ skipped and left as it is.
 then work on the imported sessions, as [`review`](#review) does by session ID.
 `health` grades them `partial` at best, with the reason `provider_blind_spot`:
 see [Sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint).
+A `share` packet labels them `Entire checkpoint` and names the checkpoint and
+commits; see [`share`](#share).
 
 A checkpoint not in the clone is named on stderr with the command to fetch
 pushed checkpoints:
@@ -3204,6 +3206,16 @@ The packet's `Est. cost` and its estimated cost breakdown appear only when the
 trace records a model name or token usage. Otherwise `Est. cost` says `not
 captured` and no breakdown is shown.
 
+The packet names where its evidence came from: `agent-trace session` for a
+session recorded by hooks or added with `import`, and `Entire checkpoint` for
+one added with [`import --entire`](#entire-checkpoints). An Entire packet also
+names the checkpoint IDs and, after `import --entire --commits`, the commits
+whose trailers name them. A file write made from the checkpoint's
+`files_touched` list says it is listed there, not an observed write. A value
+the checkpoint does not record, such as the start time, the duration, or the
+tool calls of a session without a compact transcript, shows `not recorded`
+instead of a time or a zero.
+
 | Flag | Description |
 |---|---|
 | `session-id` | Session ID or prefix (default: latest session) |
@@ -3225,7 +3237,10 @@ a full-content warning. `--postmortem` now returns an actionable error unless
 Every packet embeds a versioned disclosure manifest with the packet schema,
 agent-strace version, selected mode, evidence-health result, provider and
 capture provenance, redaction and anonymization state, limitations, behavior
-counts, and deterministic SHA-256 integrity references. Source traces and
+counts, and deterministic SHA-256 integrity references. Its provenance holds
+`evidence_source` and, for an Entire checkpoint, `entire_checkpoint` with the
+checkpoint IDs, the commits, and `not_recorded`, the values the checkpoint
+does not record; otherwise `entire_checkpoint` is null. Source traces and
 annotation sidecars are read-only inputs and are not changed.
 
 `--dry-run` matches the selected output mode. Without `--include-content`, it

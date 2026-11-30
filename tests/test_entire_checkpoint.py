@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import html
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +36,7 @@ from agent_trace.entire_checkpoint import (
     session_id_for,
 )
 from agent_trace.event_data import event_paths
+from agent_trace.evidence_packet import build_evidence_packet
 from agent_trace.health import assess_session, cmd_health, load_capture_matrix, redaction_state_for
 from agent_trace.hooks import _PROVIDER_ENV, hook_main
 from agent_trace.jsonl_import import cmd_import, import_jsonl
@@ -216,6 +219,14 @@ def _findings(report: dict) -> dict[str, tuple[str, str]]:
 
 def _of(events, event_type: EventType) -> list:
     return [event for event in events if event.event_type == event_type]
+
+
+def _packet_header(page: str) -> dict[str, str]:
+    """Return the label and value of each item in a share packet's header."""
+    items = re.findall(
+        r'<div class="meta-label">([^<]*)</div>\s*<div class="meta-value"[^>]*>([^<]*)</div>', page,
+    )
+    return {html.unescape(label): html.unescape(value) for label, value in items}
 
 
 class TestReadCheckpoint(_EntireRepo):
@@ -1442,6 +1453,64 @@ class TestImportEntire(_EntireRepo):
         )
         self.assertEqual(code, 0)
         self.assertIn(LOCAL, out)
+
+    def test_share_packet_names_the_checkpoint_and_commit(self):
+        commit = self.git("rev-parse", "HEAD")[:12]
+        self.run_cmd(cmd_import, "import", "--entire", "--commits", f"{self.base}..HEAD")
+        code, page, _ = self.run_cmd(cmd_share, "share", LOCAL, "--stdout")
+        self.assertEqual(code, 0)
+        header = _packet_header(page)
+        self.assertEqual(
+            {key: header[key] for key in ("Evidence source", "Checkpoint", "Commits", "Started",
+                                          "Duration", "Tool calls", "LLM requests")},
+            {"Evidence source": "Entire checkpoint", "Checkpoint": CLAUDE_ID, "Commits": commit,
+             "Started": "2026-01-02 10:00:00 UTC", "Duration": "4.0s", "Tool calls": "3",
+             "LLM requests": "not recorded"},
+        )
+        self.assertIn("| Source: Entire checkpoint", page)
+        self.assertNotIn(ROOT, page)
+        # The footer names the second the page was generated; the rest is the same.
+        generated = re.compile(r"\| \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC \|")
+        again = self.run_cmd(cmd_share, "share", LOCAL, "--stdout")[1]
+        self.assertEqual(generated.sub("|", again), generated.sub("|", page))
+
+    def test_share_packet_without_a_compact_transcript(self):
+        native = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+        session = {**_session([], native, agent="", created_at="", files_touched=["src/a.py"]),
+                   "prompts": [f"Refactor the parser; key {TOKEN}"]}
+        self.checkpoint(COPILOT_ID, [session])
+        self.linked_commit(COPILOT_ID)
+        self.run_cmd(cmd_import, "import", "--entire", "--commits", f"{self.base}..HEAD")
+        listed = "listed in checkpoint files_touched, not an observed write"
+        for argv, write in ((), f"file {listed}"), (("--include-content",), f"src/a.py ({listed})"):
+            with self.subTest(argv=argv):
+                code, page, _ = self.run_cmd(cmd_share, "share", native[:16], "--stdout", *argv)
+                self.assertEqual(code, 0)
+                header = _packet_header(page)
+                for key in ("Started", "Duration", "Tool calls", "LLM requests", "Errors"):
+                    self.assertEqual(header[key], "not recorded", key)
+                self.assertEqual(header.get("Agent"), "not recorded" if argv else None)
+                self.assertEqual(header["Checkpoint"], COPILOT_ID)
+                self.assertIn(write, page)
+                self.assertNotIn(TOKEN, page)
+
+    def test_share_reads_an_import_made_before_the_transcript_field(self):
+        native = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+        self.checkpoint(COPILOT_ID, [_session([], native)])
+        self.linked_commit(COPILOT_ID)
+        self.run_cmd(cmd_import, "import", "--entire", COPILOT_ID)
+        events = Path(self.trace_dir) / native[:16] / "events.ndjson"
+        records = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
+        for key in ("transcript", "timestamps"):
+            del records[0]["data"][key]
+        events.write_bytes("".join(json.dumps(record) + "\n" for record in records).encode("utf-8"))
+        packet = build_evidence_packet(TraceStore(self.trace_dir), native[:16])
+        entire = packet.manifest["provenance"]["entire_checkpoint"]
+        self.assertEqual(
+            (entire["checkpoint_ids"], entire["commits"], entire["transcript"], entire["timestamps"]),
+            ([COPILOT_ID], [], False, None),
+        )
+        self.assertEqual(entire["not_recorded"], ["duration", "tool_calls", "errors", "llm_requests"])
 
     def test_import_usage_and_bad_id(self):
         for argv, code, message in (
