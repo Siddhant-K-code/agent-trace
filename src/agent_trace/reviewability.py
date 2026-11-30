@@ -79,8 +79,11 @@ from .pr_comment import (
     _unapplied_patches,
     current_branch,
     head_commit_timestamp,
+    merge_group_range,
+    merge_queue_pull_request,
     pull_request_base_branch,
     pull_request_head_sha,
+    resolve_merge_queue_branch,
     select_sessions_with_link,
     session_file_activity,
 )
@@ -476,6 +479,9 @@ class ReviewReport:
     disclosure: DisclosureResult | None = None
     # A review_note.NoteEvidence when --from-note was given.
     note: Any = None
+    # --strict-links: sessions linked only weakly are refused, not reviewed.
+    strict_links: bool = False
+    refused: tuple[LinkedSession, ...] = ()
     # The metadata and events the findings were assessed from, by session ID.
     assessed: Mapping[str, tuple[SessionMeta, list[TraceEvent]]] = field(
         default_factory=dict, repr=False, compare=False,
@@ -526,6 +532,13 @@ class ReviewReport:
             "sessions": [
                 {"session_id": linked.session_id, "link": linked.link} for linked in self.sessions
             ],
+            **({
+                "strict_links": True,
+                "refused_sessions": [
+                    {"session_id": linked.session_id, "link": linked.link}
+                    for linked in self.refused
+                ],
+            } if self.strict_links else {}),
             "threshold": self.threshold.to_dict(),
             "failing": [finding.name for finding in self.failing],
             "findings": [finding.to_dict() for finding in self.findings],
@@ -1535,6 +1548,11 @@ def _changed_files_spec(commits: str, cwd: str | Path = ".") -> str:
         if "..." in commits:
             return commits
         return commits.replace("..", "...", 1) if ".." in commits else ""
+    # A merge_group job has no base branch; its event names the queue's
+    # parent commit and the commit that adds this pull request to it.
+    queued = merge_group_range()
+    if queued:
+        return queued
     base = pull_request_base_branch()
     if not _BASE_REF_RE.match(base) or ".." in base or base.endswith(("/", ".lock")):
         return ""
@@ -1558,7 +1576,8 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, 
     With ``--commits A..B`` (or ``A...B``) this is ``git diff A...B``.
     Without it, in a pull request job, the target branch from
     :func:`pull_request_base_branch` is read from ``refs/remotes/origin`` and
-    diffed against the PR head the same way.
+    diffed against the PR head the same way. In a GitHub ``merge_group``
+    job it is the event's ``base_sha...head_sha``.
     Deleted files are left out. None means the files are unknown: no range
     or base, another range form, a git failure, an empty diff, or more than
     10,000 files.
@@ -1766,7 +1785,8 @@ def link_by_changed_files(
       PR branch;
     - ``file_overlap_other_branch`` (weak) when it was recorded on another
       branch;
-    - ``file_overlap_unverified`` (weak) otherwise.
+    - ``file_overlap_unverified`` (weak) otherwise, and for a session that
+      recorded any branch when *branch* is an unresolved merge queue branch.
 
     A session recorded in another repository is skipped. A stronger link
     wins, then more files, then the start closest to the head commit. When
@@ -1780,7 +1800,11 @@ def link_by_changed_files(
         return list(linked)
     head_time = head_commit_timestamp(cwd)
     checkout = _checkout(cwd)
-    known_branch = branch if branch != "HEAD" else ""
+    # A merge queue branch is never a session's recorded branch, so it says
+    # nothing about where a session was recorded, and cannot vouch for one
+    # recorded on any branch.
+    queue = merge_queue_pull_request(branch) is not None
+    known_branch = "" if branch == "HEAD" or queue else branch
     index = _SuffixIndex(changed_files)
     best: tuple[tuple[int, int, float, float, str], LinkedSession] | None = None
     # Sessions that may still stand for the PR when none wrote its files:
@@ -1800,6 +1824,8 @@ def link_by_changed_files(
         recorded = "" if recorded == "HEAD" else recorded
         if recorded and known_branch and recorded != branch:
             rank, link = 2, "file_overlap_other_branch"
+        elif queue and recorded:
+            rank, link = 1, "file_overlap_unverified"
         elif match or (recorded and recorded == known_branch):
             rank, link = 0, "file_overlap"
         else:
@@ -1847,6 +1873,20 @@ def link_sessions(
     ids, link = select_sessions_with_link(store, branch=branch)
     linked = [LinkedSession(session_id, link) for session_id in ids]
     return link_by_changed_files(store, linked, changed_files, branch=branch)
+
+
+def strict_link_split(
+    linked: Sequence[LinkedSession],
+) -> tuple[list[LinkedSession], tuple[LinkedSession, ...]]:
+    """Split *linked* into the sessions ``--strict-links`` keeps and those it refuses.
+
+    A session named on the command line, matched by branch, or found by
+    ``file_overlap`` is kept. One linked by time, recorded on another branch,
+    or not known to be from this repository is refused.
+    """
+    kept = [item for item in linked if item.link in _STRONG_LINKS]
+    refused = tuple(item for item in linked if item.link not in _STRONG_LINKS)
+    return kept, refused
 
 
 def _with_pr_files(
@@ -1994,6 +2034,12 @@ def _headline(report: ReviewReport) -> tuple[str, str]:
         if agents:
             detail += " External evidence shows agent involvement (not graded): "
             detail += ", ".join(agents) + "."
+        if report.refused:
+            count = len(report.refused)
+            detail += (
+                f" --strict-links refused {count} weakly linked "
+                f"session{'s' if count != 1 else ''}."
+            )
         return _NO_SESSION_HEADLINE, detail
     # A review note that was used explains its own weak link.
     if report.evidence == "weak" and getattr(report.note, "state", "") != "used":
@@ -2025,15 +2071,20 @@ def _verdict_line(report: ReviewReport) -> str:
 
 def _linked_session_lines(report: ReviewReport) -> list[str]:
     """Return a Markdown list of the linked sessions, their source, and their link."""
+    return _session_lines(report.sessions)
+
+
+def _session_lines(sessions: Sequence[LinkedSession]) -> list[str]:
+    """Return a Markdown list of *sessions*, their source, and their link."""
     lines = []
-    for linked in report.sessions[:_SESSION_PREVIEW]:
+    for linked in sessions[:_SESSION_PREVIEW]:
         label = LINK_LABELS.get(linked.link)
         lines.append(
             f"- `{_safe_code_text(linked.session_id)}` ({session_source(linked.link)}), "
             f"linked by `{_safe_code_text(linked.link)}`" + (f": {label}" if label else "")
         )
-    if len(report.sessions) > _SESSION_PREVIEW:
-        lines.append(f"- +{len(report.sessions) - _SESSION_PREVIEW} more")
+    if len(sessions) > _SESSION_PREVIEW:
+        lines.append(f"- +{len(sessions) - _SESSION_PREVIEW} more")
     return lines
 
 
@@ -2049,6 +2100,9 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             w(f"Session:   {inert(linked.session_id)} ({LINK_LABELS[linked.link]})\n")
     else:
         w(f"Session:   none ({LINK_LABELS['none']})\n")
+    for linked in report.refused:
+        label = LINK_LABELS.get(linked.link, linked.link)
+        w(f"Refused:   {inert(linked.session_id)} ({inert(label)}; --strict-links)\n")
     w(f"Evidence:  {report.evidence}\n")
     w(f"Threshold: {report.threshold.describe().replace('`', '')} ({report.threshold.source})\n\n")
     if detail and not headline:
@@ -2190,6 +2244,15 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         lines.extend(["**Linked sessions**", ""])
         lines.extend(_linked_session_lines(report))
         lines.append("")
+    if report.refused:
+        count = len(report.refused)
+        lines.extend([
+            f"**Strict links.** Refused {count} weakly linked "
+            f"session{'s' if count != 1 else ''}, not reviewed:",
+            "",
+        ])
+        lines.extend(_session_lines(report.refused))
+        lines.append("")
     lines.extend([
         "| Finding | Status | Confidence | Evidence | Source |",
         "|---|---|---|---|---|",
@@ -2281,6 +2344,16 @@ def add_threshold_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--config", default=None, metavar="FILE",
         help="config file with a review block (default: .agent-strace.yaml if present)",
+    )
+
+
+def add_link_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the session link flags shared by ``review`` and ``pr-comment --review``."""
+    parser.add_argument(
+        "--strict-links", dest="strict_links", action="store_true",
+        help="review only sessions named, matched by branch, or that wrote the PR's files "
+             "in this repository; refuse a session linked by time, recorded on another "
+             "branch, or not known to be from this repository",
     )
 
 
@@ -2406,6 +2479,7 @@ def report_by_evidence_order(
     prog: str = "review",
     changed_files: Sequence[str] | None = None,
     on_report: ReportCallback | None = None,
+    strict_links: bool = False,
 ) -> tuple[ReviewReport, str]:
     """Build the report from the first evidence that can be read.
 
@@ -2413,6 +2487,8 @@ def report_by_evidence_order(
     request's changed files, then, with
     *use_entire*, the Entire checkpoints the range names, then, with
     *from_note*, the review note, which is read when no Entire session was.
+    With *strict_links*, weakly linked sessions are refused first, so the
+    Entire checkpoints or the review note can still be read in their place.
     Returns the report and its source:
     ``"entire"``, ``"note"`` or ``"sessions"``.
 
@@ -2420,6 +2496,15 @@ def report_by_evidence_order(
     sessions, and each session read from Entire checkpoints, before a
     temporary Entire store is removed.
     """
+    if strict_links:
+        kept, refused = strict_link_split(linked)
+        report, source = report_by_evidence_order(
+            store, kept, threshold, branch=branch, artifacts=artifacts, external=external,
+            disclosure=disclosure, use_entire=use_entire, from_note=from_note,
+            rev_range=rev_range, prog=prog, changed_files=changed_files,
+            on_report=on_report,
+        )
+        return replace(report, strict_links=True, refused=refused), source
     if use_entire and any(item.link in _STRONG_LINKS for item in linked):
         # The range is still checked, so an unreadable one exits 2 either way.
         checkpoints_in_range(rev_range)
@@ -2479,7 +2564,9 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     # --entire reads the store only to find a linked session; it never writes it.
     store = TraceStore(args.trace_dir, read_only=use_entire)
-    branch = getattr(args, "branch", "") or current_branch()
+    branch = getattr(args, "branch", "") or resolve_merge_queue_branch(
+        current_branch(), prog="review"
+    )
     junit = getattr(args, "junit", "") or ""
     change_record = getattr(args, "change_record", "") or ""
     sessions: list[dict[str, Any]] = []
@@ -2491,6 +2578,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             report: ReviewReport, source: TraceStore, entire: Mapping[str, ImportedSession],
         ) -> None:
             sessions[:] = session_entries(report, source, entire)
+
     try:
         changed = pr_changed_files(external.commits if external else "")
         linked = link_sessions(
@@ -2500,6 +2588,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, use_entire=use_entire, from_note=from_note,
             rev_range=rev_range, changed_files=changed, on_report=on_report,
+            strict_links=bool(getattr(args, "strict_links", False)),
         )
         if publish:
             from .review_note import PUSH_HINT, publish_note
@@ -2549,6 +2638,7 @@ __all__ = [
     "ReviewReport",
     "Threshold",
     "add_artifact_arguments",
+    "add_link_arguments",
     "add_threshold_arguments",
     "artifacts_from_args",
     "build_report",
@@ -2566,5 +2656,6 @@ __all__ = [
     "render_markdown",
     "report_by_evidence_order",
     "runner_summaries",
+    "strict_link_split",
     "threshold_from_args",
 ]

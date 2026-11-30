@@ -233,7 +233,8 @@ links: evidence confidence drops to `low` and a `present` evidence result
 becomes `partial`, as described under [review notes](#review-notes).
 
 With no linked session, every finding is `inconclusive` at `low` confidence.
-The default threshold passes in that case.
+The default threshold passes in that case. To fail a pull request that no
+strongly linked session stands behind, use [strict links](#strict-links).
 
 ### The PR's changed files
 
@@ -295,6 +296,114 @@ paths, then a count) and in JSON as `facts.pr_files_not_written`, with
 session, every changed file is listed. It does not change Scope's status. A
 PR that changes more than 10,000 files is treated as one whose files are
 unknown.
+
+### Strict links
+
+`--strict-links` reviews only agent-trace sessions with a strong link: named
+on the command line (`explicit`), matched by branch (`branch`), or that wrote
+the PR's changed files in this repository (`file_overlap`). A session linked
+by `commit_time`, `latest`, `file_overlap_other_branch` or
+`file_overlap_unverified` is refused. The report lists it as refused and does
+not review it, and JSON adds `strict_links: true` and `refused_sessions`, each
+with `session_id` and `link`. With `--entire` or `--from-note`, the Entire
+checkpoints or the review note are then read in its place, as when no session
+is linked. A review note is not a session: one found by a weak note link is
+still read, at `low` evidence confidence. In the Action, set
+`review-strict-links: "true"`.
+
+Without strict links, a weak link caps every finding at `low`, so it cannot
+fail the default threshold. With strict links, a refused session leaves every
+finding `inconclusive` at `low`, which the default threshold also passes. To
+also fail a pull request that no strongly linked session, Entire checkpoint or
+review note stands behind, add a second gate next to the default one.
+`--fail-on` replaces the default `missing` threshold instead of adding to it,
+so the Evidence-only gate is a separate run:
+
+```bash
+agent-strace review --strict-links
+agent-strace review --strict-links --fail-on inconclusive --min-confidence low --findings evidence
+```
+
+Evidence is also `inconclusive` for a linked session whose capture health is
+`unknown`, so the second run fails that too. In the Action, keep the default
+threshold and fail on the `review-evidence` output, which is `linked` only
+when every reviewed session, checkpoint or note has a strong link:
+
+```yaml
+      - uses: Siddhant-K-code/agent-trace@v0.130.0
+        id: agent-review
+        with:
+          review-strict-links: "true"
+      - if: steps.agent-review.outputs.review-evidence != 'linked'
+        run: |
+          echo "::error::No strongly linked session, Entire checkpoint or review note"
+          exit 1
+```
+
+### Merge queues
+
+In a GitHub `merge_group` job, the checkout is the queue's branch,
+`gh-readonly-queue/<base>/pr-<number>-<sha>`, which no session was recorded
+on. `review` and `pr-comment --review`:
+
+- read the pull request number from that branch, or from `GITHUB_REF` when the
+  checkout is a detached `HEAD`, then read the pull request's head branch from
+  `GET /repos/{owner}/{repo}/pulls/{number}` with `GITHUB_TOKEN` or
+  `GH_TOKEN`, and link sessions by it. This runs only in GitHub Actions. When
+  the pull request cannot be read, stderr says so and sessions are linked by
+  [the files it changes](#the-prs-changed-files), never by the queue branch.
+  The queue branch cannot confirm a recorded branch, so a session recorded on
+  any branch is then `file_overlap_unverified`.
+- without `--commits`, read the changed files from the event's
+  `merge_group.base_sha...head_sha`: this pull request's changes, not those of
+  the pull requests ahead of it in the queue. Both commits must be in the
+  clone, so use `fetch-depth: 0`.
+
+`commit_time` uses the time of the queue's commit, made when the pull request
+entered the queue, so it is even less likely to name the right session.
+`--strict-links` refuses it. The review note lookup starts at the queue's
+commit, which has no note, then reads the `--commits` range: a merge commit
+queue finds the note on the pull request's own commit (`note_commit`), a
+rebase queue finds it by patch ID (`note_patch_id`), and a squash queue only
+when the pull request has one commit. All are weak note links.
+
+The Action, on `merge_group`:
+
+- sets `review-commits` to the event's `base_sha..head_sha` when it is empty
+  and both commits are in the clone, and otherwise adds a notice that says
+  why no range is read (for missing commits, it asks for `fetch-depth: 0`);
+- passes `github-token` to both steps, so the session it links matches the one
+  the check reviews;
+- fetches review notes and Entire checkpoints from `origin`, never from a
+  fork;
+- with `cognitive-debt: auto`, skips cognitive debt, and with
+  `post-pr-comment: auto`, posts no comment.
+
+```yaml
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  reviewability:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: Siddhant-K-code/agent-trace@v0.130.0
+        with:
+          # Empty on merge_group, where the Action reads the range from the event.
+          review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
+          review-strict-links: "true"
+```
+
+`github.base_ref` is set only on `pull_request` and `pull_request_target`.
 
 ### Evidence
 
@@ -656,8 +765,8 @@ never reads the badge color.
 `unknown` means review coverage could not be measured. It is never a pass. With
 `report`, the result is shown and does not change the exit code.
 
-The `cognitive-debt` input defaults to `auto`: `false` on `pull_request` and
-`pull_request_target`, `report` on any other event. Cognitive debt reads
+The `cognitive-debt` input defaults to `auto`: `false` on `pull_request`,
+`pull_request_target` and `merge_group`, `report` on any other event. Cognitive debt reads
 GitHub reviews of merged pull requests only, so before merge it cannot see the
 review of the pull request it runs on, and the result is unreviewed or
 unknown. Run it on the default branch after merge or on a schedule. An explicit
@@ -950,6 +1059,9 @@ What to expect:
   `--from-note`, the review note is read when no checkpoint session is.
 - `review` does not run Entire's own review, which uses LLM reviewer agents.
   The two answer different questions and can run on the same pull request.
+- A weekly [format drift check](capture-matrix.md#format-drift-check) reads
+  the checkpoints that a pinned Entire release and the newest one write, so a
+  change in Entire's checkpoint layout shows up before a reviewer meets it.
 
 ## Sample comment section
 

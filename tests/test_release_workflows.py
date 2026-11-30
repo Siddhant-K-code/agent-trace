@@ -246,6 +246,28 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertIn("GITHUB_STEP_SUMMARY", workflow)
         self.assertIn('exit "$status"', workflow)
 
+    def test_entire_drift_runs_only_on_schedule_or_dispatch_and_verifies_checksums(self):
+        workflow = (WORKFLOWS / "entire-drift.yml").read_text()
+        triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+
+        self.assertIn("schedule:", triggers)
+        self.assertIn("workflow_dispatch:", triggers)
+        self.assertNotIn("pull_request", triggers)
+        self.assertNotIn("push:", triggers)
+        self.assertNotIn(": write", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("- channel: pinned", workflow)
+        self.assertIn("- channel: latest", workflow)
+        self.assertRegex(workflow, r"\n          PINNED_SHA256: [0-9a-f]{64}\n")
+        self.assertIn("sha256sum -c --strict expected.sha256", workflow)
+        self.assertLess(
+            workflow.index("sha256sum -c"), workflow.index("tar -xzf entire_linux_amd64.tar.gz")
+        )
+        self.assertIn("python scripts/entire_drift_check.py", workflow)
+        for name in ("ENTIRE_TELEMETRY_OPTOUT", "ENTIRE_NO_AUTO_UPDATE", "DO_NOT_TRACK"):
+            self.assertIn(f'{name}: "1"', workflow)
+        self.assertIn('AGENT_STRACE_TELEMETRY: "0"', workflow)
+
     def test_workflow_actions_are_pinned_to_commits(self):
         workflows = sorted(WORKFLOWS.glob("*.y*ml"))
         self.assertLessEqual(

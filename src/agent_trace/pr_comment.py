@@ -566,6 +566,113 @@ def pull_request_head_sha(cwd: str | Path = ".") -> tuple[bool, str]:
     return False, ""
 
 
+def merge_group_range() -> str:
+    """Return ``base_sha...head_sha`` from a GitHub ``merge_group`` event, or "".
+
+    ``base_sha`` is the merge group's parent commit, so the range holds the
+    changes of the pull request being merged and none from pull requests
+    ahead of it in the queue.
+    """
+
+    group = _github_event().get("merge_group")
+    if not isinstance(group, dict):
+        return ""
+    base, head = group.get("base_sha"), group.get("head_sha")
+    if not (isinstance(base, str) and isinstance(head, str)):
+        return ""
+    if not (_SHA_RE.match(base) and _SHA_RE.match(head)):
+        return ""
+    return f"{base}...{head}"
+
+
+# GitHub names the branch it tests a merge group on
+# gh-readonly-queue/<base branch>/pr-<number>-<head SHA>.
+_MERGE_QUEUE_RE = re.compile(
+    r"^(?:refs/heads/)?gh-readonly-queue/.+/pr-([1-9][0-9]{0,9})-[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$"
+)
+# A pull request head branch read back from the API.
+_HEAD_REF_RE = re.compile(r"^[^\x00-\x20\x7f~^:?*\[\\]{1,255}$")
+
+
+def merge_queue_pull_request(branch: str) -> int | None:
+    """Return the pull request number a GitHub merge queue branch tests, or None."""
+    match = _MERGE_QUEUE_RE.match(branch.strip())
+    return int(match.group(1)) if match else None
+
+
+def merge_queue_branch(branch: str) -> str:
+    """Return the GitHub merge queue branch this job tests, or "".
+
+    That is *branch* when it is a merge queue branch, else ``GITHUB_REF`` in a
+    ``merge_group`` job, whose checkout can be a detached ``HEAD``.
+    """
+
+    if merge_queue_pull_request(branch) is not None:
+        return branch.strip()
+    if os.environ.get("GITHUB_EVENT_NAME") == "merge_group":
+        ref = os.environ.get("GITHUB_REF", "")
+        if merge_queue_pull_request(ref) is not None:
+            return ref.strip()
+    return ""
+
+
+def merge_queue_head_ref(
+    branch: str, *, opener: Callable[..., Any] | None = None
+) -> str:
+    """Return the head branch of the pull request a merge queue job tests.
+
+    Returns "" when :func:`merge_queue_branch` finds no merge queue branch or
+    the job is not a GitHub Actions job. Reads
+    ``GET /repos/{GITHUB_REPOSITORY}/pulls/{N}`` with ``GITHUB_TOKEN`` or
+    ``GH_TOKEN``. Raises PRCommentError when the pull request cannot be read.
+    """
+
+    number = merge_queue_pull_request(merge_queue_branch(branch))
+    if number is None or os.environ.get("GITHUB_ACTIONS") != "true":
+        return ""
+    project = os.environ.get("GITHUB_REPOSITORY", "")
+    if not _valid_project(project, "github"):
+        raise PRCommentError("GITHUB_REPOSITORY is not an owner/repo name")
+    api_url = _validate_api_url(os.environ.get("GITHUB_API_URL", "") or DEFAULT_GITHUB_API_URL)
+    token, _ = _platform_token("github")
+    data = _request_json(
+        "GET", f"{api_url}/repos/{project}/pulls/{number}", token,
+        platform="github", opener=opener,
+    )
+    head = data.get("head") if isinstance(data, dict) else None
+    ref = head.get("ref") if isinstance(head, dict) else None
+    if not isinstance(ref, str) or not _HEAD_REF_RE.match(ref):
+        raise PRCommentError(f"GitHub API returned no head branch for pull request #{number}")
+    return ref
+
+
+def resolve_merge_queue_branch(
+    branch: str, *, prog: str, opener: Callable[..., Any] | None = None
+) -> str:
+    """Return the branch to link sessions by in a GitHub merge queue job.
+
+    In a merge queue job that is the head branch of the pull request being
+    merged. When that cannot be read, a warning is written and the merge
+    queue branch is returned: :func:`reviewability.link_by_changed_files`
+    treats it as unknown, so sessions are linked by the files the pull
+    request changes. Outside a merge queue job *branch* is returned.
+    """
+
+    queue = merge_queue_branch(branch)
+    if not queue:
+        return branch
+    try:
+        ref = merge_queue_head_ref(queue, opener=opener)
+    except PRCommentError as exc:
+        sys.stderr.write(
+            f"{prog}: cannot read the head branch of pull request "
+            f"#{merge_queue_pull_request(queue)} in the merge queue: {exc}. "
+            "Sessions are linked by the files it changes, not by branch.\n"
+        )
+        return queue
+    return ref or queue
+
+
 def head_commit_timestamp(cwd: str | Path = ".") -> float | None:
     """Commit time of the branch head, or None when it cannot be resolved.
 
@@ -1339,14 +1446,17 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir, read_only=use_entire)
     platform = str(getattr(args, "platform", "github") or "github").lower()
     requested = getattr(args, "session_id", None)
-    branch = current_branch()
     review = bool(getattr(args, "review", False))
     from_note = bool(getattr(args, "from_note", False))
     rev_range = getattr(args, "commits", "") or ""
     review_exit = 0
     lead = None
 
-    for flag, given in (("--from-note", from_note), ("--entire", use_entire)):
+    for flag, given in (
+        ("--from-note", from_note),
+        ("--entire", use_entire),
+        ("--strict-links", bool(getattr(args, "strict_links", False))),
+    ):
         if given and not review:
             sys.stderr.write(f"pr-comment: {flag} needs --review\n")
             return 2
@@ -1375,6 +1485,9 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
             sys.stderr.write(f"pr-comment: {exc}\n")
             return 2
 
+    branch = current_branch()
+    if platform == "github":
+        branch = resolve_merge_queue_branch(branch, prog="pr-comment")
     try:
         review_section = ""
         if review:
@@ -1384,18 +1497,23 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                 pr_changed_files,
                 render_markdown,
                 report_by_evidence_order,
+                strict_link_split,
             )
 
             changed = pr_changed_files(external.commits if external else "")
             linked = link_sessions(
                 store, [requested] if requested else [], branch=branch, changed_files=changed
             )
+            strict = bool(getattr(args, "strict_links", False))
             report, source = report_by_evidence_order(
                 store, linked, threshold, branch=branch, artifacts=artifacts,
                 external=external, disclosure=disclosure, use_entire=use_entire,
                 from_note=from_note, rev_range=rev_range, prog="pr-comment",
-                changed_files=changed,
+                changed_files=changed, strict_links=strict,
             )
+            if strict:
+                # The comment summarizes only the sessions the review kept.
+                linked, _ = strict_link_split(linked)
             if source == "entire":
                 # The findings did not read the sessions linked here, so the
                 # comment neither checks nor summarizes them.

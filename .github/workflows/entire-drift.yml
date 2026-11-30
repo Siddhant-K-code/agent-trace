@@ -1,0 +1,118 @@
+name: Entire format drift
+
+# Installs a pinned Entire release and the newest one, pre-releases included,
+# verifies each tarball against its SHA-256, has Entire write checkpoints from
+# a fixed synthetic transcript with no model, account or network, and reads
+# them back with agent-strace review --entire and import --entire. It runs on
+# a schedule and on demand only, so pull requests never fail because Entire
+# shipped a release. See docs/capture-matrix.md#format-drift-check.
+
+on:
+  schedule:
+    - cron: "23 7 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    name: Entire ${{ matrix.channel }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: pinned
+          - channel: latest
+    env:
+      ENTIRE_TELEMETRY_OPTOUT: "1"
+      ENTIRE_NO_AUTO_UPDATE: "1"
+      DO_NOT_TRACK: "1"
+      AGENT_STRACE_TELEMETRY: "0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download and verify Entire
+        id: entire
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ matrix.channel }}
+          # The pinned release and its entire_linux_amd64.tar.gz SHA-256, from
+          # the release's checksums.txt. Bump both together.
+          PINNED_TAG: v0.13.5
+          PINNED_SHA256: b32753f75e2b9deab57b501d790cec74878fca9df687acd3eded8e1248ba8b9f
+        run: |
+          set -euo pipefail
+          if [ "$CHANNEL" = pinned ]; then
+            tag="$PINNED_TAG"
+          else
+            tag="$(gh release list --repo entireio/cli --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')"
+          fi
+          if ! printf '%s\n' "$tag" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?'; then
+            echo "::error::Unexpected Entire release tag: $tag"
+            exit 1
+          fi
+          dir="$RUNNER_TEMP/entire"
+          mkdir -p "$dir/bin"
+          gh release download "$tag" --repo entireio/cli --dir "$dir" \
+            --pattern entire_linux_amd64.tar.gz --pattern checksums.txt
+          cd "$dir"
+          if [ "$CHANNEL" = pinned ]; then
+            printf '%s  entire_linux_amd64.tar.gz\n' "$PINNED_SHA256" > expected.sha256
+          else
+            grep -Ex '[0-9a-f]{64}  entire_linux_amd64\.tar\.gz' checksums.txt > expected.sha256 || true
+            if [ "$(wc -l < expected.sha256)" -ne 1 ]; then
+              echo "::error::checksums.txt for $tag has no single entry for entire_linux_amd64.tar.gz"
+              exit 1
+            fi
+          fi
+          if ! sha256sum -c --strict expected.sha256; then
+            echo "::error::entire_linux_amd64.tar.gz for $tag does not match its SHA-256"
+            exit 1
+          fi
+          tar -xzf entire_linux_amd64.tar.gz -C bin entire
+          {
+            echo "tag=$tag"
+            echo "sha256=$(cut -d' ' -f1 expected.sha256)"
+            echo "bin=$dir/bin/entire"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check agent-strace reads Entire checkpoints
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          ENTIRE_BIN: ${{ steps.entire.outputs.bin }}
+          ENTIRE_TAG: ${{ steps.entire.outputs.tag }}
+          ENTIRE_SHA256: ${{ steps.entire.outputs.sha256 }}
+        run: |
+          report="$RUNNER_TEMP/entire-drift.txt"
+          status=0
+          python scripts/entire_drift_check.py > "$report" 2>&1 || status=$?
+          cat "$report"
+          {
+            echo "## Entire format drift: $CHANNEL ($ENTIRE_TAG)"
+            echo
+            echo "entire_linux_amd64.tar.gz SHA-256: \`$ENTIRE_SHA256\`"
+            echo
+            echo '```text'
+            cat "$report"
+            echo '```'
+            if [ "$status" -eq 1 ]; then
+              echo
+              echo "agent-strace does not read what this Entire release writes: see docs/capture-matrix.md#format-drift-check."
+            elif [ "$status" -ne 0 ]; then
+              echo
+              echo "The check could not run (exit status $status): see the report above."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
