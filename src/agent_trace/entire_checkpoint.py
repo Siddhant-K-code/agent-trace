@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import contextlib
+import hashlib
 import json
 import re
 import sys
@@ -309,6 +310,8 @@ class ImportedSession:
     events: list[TraceEvent]
     checkpoint_ids: list[str]
     entire_session_id: str
+    # True when the checkpoint carries no timestamp, so the read time stands in.
+    undated: bool = False
 
 
 @dataclass
@@ -699,7 +702,11 @@ def build_session(
     created = _timestamp(first_meta.get("created_at"))
     stamps = [stamp for stamp in (_timestamp(line.get("ts")) for line in lines) if stamp]
     events: list[TraceEvent] = []
+    undated = not stamps and not created
     clock = [stamps[0] if stamps else created or time.time()]
+    # Event IDs are derived, not random, so every read of the same checkpoint
+    # gives the same events and the same source trace digest.
+    seed = f"{checkpoint_ids[0]}/{sessions[0].index}"
 
     def emit(
         event_type: EventType,
@@ -723,6 +730,7 @@ def build_session(
                     scrubbed["output_truncated"] = True
         event = TraceEvent(
             event_type, clock[0], session_id=session_id, data=scrubbed, redacted=redacted,
+            event_id=hashlib.sha256(f"{seed}/{len(events)}".encode()).hexdigest()[:12],
         )
         events.append(event)
         return event
@@ -804,7 +812,7 @@ def build_session(
         ) if value},
         conversation_id=conversation_id,
     )
-    return ImportedSession(meta, events, checkpoint_ids, entire_session_id)
+    return ImportedSession(meta, events, checkpoint_ids, entire_session_id, undated)
 
 
 def _emit_tool(block: dict[str, Any], stamp: float | None, emit) -> None:
@@ -999,14 +1007,23 @@ def import_sessions(store: TraceStore, sessions: Sequence[ImportedSession]) -> l
 
 
 @contextlib.contextmanager
-def entire_store(rev_range: str, cwd: str | None = None) -> Iterator[tuple[TraceStore, EntireRead]]:
-    """Yield a temporary store holding the range's Entire sessions, and what was read."""
+def entire_store(
+    rev_range: str, cwd: str | None = None, *, workspace_id: str = "",
+) -> Iterator[tuple[TraceStore, EntireRead]]:
+    """Yield a temporary store holding the range's Entire sessions, and what was read.
+
+    The store is in *workspace_id*, not the one ``AGENT_STRACE_WORKSPACE``
+    names, and stamps it on each session as ``import --entire`` does there, so
+    a session's digest equals the digest of the session imported into it.
+    """
     redact = redaction_enabled()
     read = read_entire_sessions(rev_range, cwd=cwd, redact=redact)
     with tempfile.TemporaryDirectory(
         prefix="agent-strace-entire-", ignore_cleanup_errors=True,
     ) as tmp:
-        store = TraceStore(tmp, redact=redact, use_workspace_env=False)
+        store = TraceStore(
+            tmp, workspace_id=workspace_id, redact=redact, use_workspace_env=False,
+        )
         import_sessions(store, read.sessions)
         yield store, read
 

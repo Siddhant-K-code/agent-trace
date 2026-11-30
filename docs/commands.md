@@ -3414,7 +3414,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--publish-note | --from-note] [--entire]
                     [--strict-links]
                     [--disclosure off|report|check] [--pr-body FILE]
-                    [--junit FILE]
+                    [--junit FILE] [--change-record FILE]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
 validation, stewardship, and evidence health. Each finding has a status
@@ -3445,6 +3445,7 @@ never printed. See [review.md](review.md).
 | `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. With `--from-note`, the review note is read when no checkpoint session is. Needs `--commits`; cannot be combined with `--publish-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
 | `--strict-links` | Review only agent-trace sessions named on the command line, matched by branch, or that wrote the pull request's files in this repository (`file_overlap`). A session linked by `commit_time`, `latest`, `file_overlap_other_branch` or `file_overlap_unverified` is refused: listed as refused, not reviewed, and with `--entire` or `--from-note` the Entire checkpoints or the review note are read in its place. Review notes are not session links, so a note found by a weak note link is still read, with `low` evidence confidence. With no session left every finding is `inconclusive`, which the default threshold passes. `--fail-on` replaces the default threshold, so fail such a pull request with a second, Evidence-only run: `--fail-on inconclusive --min-confidence low --findings evidence`. See [strict links](review.md#strict-links). |
 | `--junit FILE` | Also write the review as JUnit XML, for the test report and merge check of GitLab, Azure Pipelines, Bitbucket Pipelines, Jenkins or any CI that reads JUnit. See [gate merges on any forge](review.md#gate-merges-on-any-forge). |
+| `--change-record FILE` | Also write a JSON change record of the pull or merge request, for change-management evidence. See [change record](review.md#change-record). |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3557,11 +3558,34 @@ the linked sessions. The file holds no prompt text, command strings or
 timestamps. It is written before the review prints, and only when the review
 exits `0` or `1`: when the review exits `2`, an existing file is left as it was.
 
+`--change-record` writes one `agent-strace-change-record/v1` JSON record: the
+pull or merge request and pipeline, read from the CI environment; each linked
+session with its link, evidence source and `source_trace_sha256`, the digest
+its evidence packet records; the five findings as request, scope, testing,
+human oversight and evidence health; the gate result; the keys to join the
+forge's approval on; and what the record does not show. It holds no prompt
+text, command strings or generation time. It is written like `--junit`, and
+with both flags both files are written or neither is: a path that is not a
+regular file, such as a directory, is refused before either is written. The two
+flags cannot name the same file, which on a file system that ignores case
+includes names that differ only in case. A merge queue run records no head
+SHA, and its source branch is the pull request's head branch that the review
+read. A pull request job whose event payload cannot be read records no head
+SHA either, and the record's limits say so. A GitLab merge request from a fork
+is named in the target project.
+Sessions that `--strict-links` refused are listed as refused.
+The branches and head SHA are read as the review reads them to link sessions,
+and the repository is named as its host names it (on Azure Repos, with its
+organization and project).
+An Entire session's digest is the same on every run, and equals that of the
+session `import --entire --commits` stores from the same range in the same
+workspace.
+
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,
 unreadable `--pr-body`, a `--commits` value that is not a revision range,
 `--publish-note` with `--from-note`, a note that could not be published, or a
-`--junit` file that could not be written.
+`--junit` or `--change-record` file that could not be written.
 
 ### `sample`
 ```

@@ -90,7 +90,7 @@ jobs:
 
 With the defaults, the Action reviews on every run and comments on `pull_request` events. A comment it cannot post is a warning, not a failure.
 
-On GitLab, Azure Pipelines, Bitbucket Pipelines or Jenkins, `agent-strace review --junit FILE` writes the findings as a JUnit test report, and the job's exit code gates the merge. See [gate merges on any forge](docs/review.md#gate-merges-on-any-forge).
+On GitLab, Azure Pipelines, Bitbucket Pipelines or Jenkins, `agent-strace review --junit FILE` writes the findings as a JUnit test report, and the job's exit code gates the merge. `--change-record FILE` also writes a JSON record of the change for change-management evidence. See [gate merges on any forge](docs/review.md#gate-merges-on-any-forge).
 
 No CI? Paste `agent-strace review --format markdown` into the pull request body. That is the author's own claim, so the Action is the stronger path. See the [pull request evidence workflow](docs/ai-agent-pr-evidence.md) and the [Action reference](docs/review.md#github-action).
 

@@ -465,6 +465,11 @@ def current_branch(cwd: str | Path = ".") -> str:
     ``BUILD_SOURCEBRANCH``.
     """
 
+    return _ci_source_branch() or _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+
+
+def _ci_source_branch() -> str:
+    """Return the source branch the CI variables name, or "" without one."""
     return (
         os.environ.get("GITHUB_HEAD_REF", "")
         or os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "")
@@ -472,7 +477,6 @@ def current_branch(cwd: str | Path = ".") -> str:
         or os.environ.get("BITBUCKET_BRANCH", "")
         or _branch_name(os.environ.get("SYSTEM_PULLREQUEST_SOURCEBRANCH", ""))
         or _branch_name(os.environ.get("BUILD_SOURCEBRANCH", ""), bare=False)
-        or _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
     )
 
 

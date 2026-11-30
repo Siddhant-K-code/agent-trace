@@ -74,6 +74,23 @@ def _event_dict(event: TraceEvent) -> dict[str, Any]:
     return payload
 
 
+def canonical_digest(value: Any) -> str:
+    """Return the ``sha256:`` digest of *value* as sorted, compact UTF-8 JSON."""
+    return _digest(value)
+
+
+def source_trace_digest(meta: SessionMeta, events: Sequence[TraceEvent]) -> str:
+    """Return the digest a packet manifest records as ``source_trace_sha256``.
+
+    It covers the stored session metadata and the ordered source events, so
+    another record that carries it can be joined to the session's packet.
+    """
+    return _digest({
+        "meta": json.loads(meta.to_json()),
+        "events": [_event_dict(event) for event in events],
+    })
+
+
 def _annotation_dict(annotation: Annotation) -> dict[str, Any]:
     return asdict(annotation)
 
@@ -497,10 +514,7 @@ def _build_manifest(
             "source_trace_digest_scope": (
                 "canonical session metadata and decoded ordered source events"
             ),
-            "source_trace_sha256": _digest({
-                "meta": json.loads(meta.to_json()),
-                "events": [_event_dict(event) for event in source_events],
-            }),
+            "source_trace_sha256": source_trace_digest(meta, source_events),
             "packet_events_digest_scope": "canonical selected packet events",
             "packet_events_sha256": _digest(
                 [_event_dict(event) for event in selected_events]

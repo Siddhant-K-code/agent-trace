@@ -257,6 +257,26 @@ def write_atomic(
     are refused unless *allow_symlinks* is set, in which case a symlinked
     target is replaced by a regular file.
     """
+    temporary_name = stage_atomic(path, text, mode=mode, allow_symlinks=allow_symlinks)
+    try:
+        commit_atomic(temporary_name, path)
+    except BaseException:
+        discard_staged(temporary_name)
+        raise
+
+
+def stage_atomic(
+    path: str | Path,
+    text: str,
+    *,
+    mode: int | None = None,
+    allow_symlinks: bool = False,
+) -> str:
+    """Write *text* to a unique sibling temporary file of *path* and return its name.
+
+    The first half of ``write_atomic``: *path* is not touched. Replace it
+    with ``commit_atomic``, or remove the file with ``discard_staged``.
+    """
     path = Path(path)
     if not allow_symlinks and (path.is_symlink() or path.parent.is_symlink()):
         raise ValueError(f"refusing symlinked atomic write path: {path.name}")
@@ -279,15 +299,26 @@ def write_atomic(
             os.chmod(temporary_name, mode)
         elif path.exists():
             os.chmod(temporary_name, path.stat().st_mode)
-        _replace(temporary_name, path)
-        temporary_name = ""
-        fsync_directory(path.parent)
+        staged, temporary_name = temporary_name, ""
+        return staged
     finally:
         if temporary_name:
-            try:
-                Path(temporary_name).unlink()
-            except OSError:
-                pass
+            discard_staged(temporary_name)
+
+
+def commit_atomic(temporary_name: str, path: str | Path) -> None:
+    """Atomically replace *path* with a file from ``stage_atomic``."""
+    path = Path(path)
+    _replace(temporary_name, path)
+    fsync_directory(path.parent)
+
+
+def discard_staged(temporary_name: str) -> None:
+    """Remove a file from ``stage_atomic`` that was not committed. Errors are ignored."""
+    try:
+        Path(temporary_name).unlink()
+    except OSError:
+        pass
 
 
 def _replace(source: str, target: Path) -> None:
