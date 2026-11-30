@@ -18,7 +18,12 @@ from agent_trace.disclosure_check import DisclosureResult
 from agent_trace.evidence_packet import build_evidence_packet, canonical_digest
 from agent_trace.fileutil import commit_atomic
 from agent_trace.models import EventType, TraceEvent
-from agent_trace.pr_comment import current_branch, pull_request_base_branch, pull_request_head_sha
+from agent_trace.pr_comment import (
+    PRCommentError,
+    current_branch,
+    pull_request_base_branch,
+    pull_request_head_sha,
+)
 from agent_trace.review_gate import (
     CHANGE_RECORD_SCHEMA,
     CHANGE_SECTIONS,
@@ -39,6 +44,7 @@ from agent_trace.reviewability import (
     build_report,
     cmd_review,
     load_threshold,
+    report_by_evidence_order,
 )
 from agent_trace.store import TraceStore
 
@@ -277,10 +283,26 @@ class TestChangeContext(unittest.TestCase):
         self.assertEqual(change["target_branch"], "main")
         # The queue's commit is not the pull request's head.
         self.assertIsNone(change["head_sha"])
-        payload["merge_group"]["head_ref"] = "refs/heads/some-other-queue"
+        # review read the pull request's head branch, so the record names it.
         with self.github(payload, GITHUB_EVENT_NAME="merge_group"):
+            change = change_context(queue_head_branch="agent/fix")
+        self.assertEqual((change["id"], change["source_branch"]), ("34", "agent/fix"))
+        # The pull request number is read as review reads it.
+        for head_ref in ("refs/heads/some-other-queue",
+                         "refs/heads/gh-readonly-queue/main/pr-34-0123abc",
+                         f"refs/heads/gh-readonly-queue/main/pr-034-{SHA}"):
+            with self.subTest(head_ref=head_ref):
+                payload["merge_group"]["head_ref"] = head_ref
+                with self.github(payload, GITHUB_EVENT_NAME="merge_group"):
+                    change = change_context()
+                self.assertEqual((change["id"], change["head_sha"]), (None, None))
+        # Without the merge_group payload, GITHUB_REF names the queue's branch.
+        with self.github({}, GITHUB_EVENT_NAME="merge_group", GITHUB_REF=f"refs/heads/{queue}"):
             change = change_context()
-        self.assertEqual((change["id"], change["head_sha"]), (None, None))
+        self.assertEqual(
+            (change["id"], change["source_branch"], change["target_branch"], change["head_sha"]),
+            ("34", queue, None, None),
+        )
 
     def test_github_push(self):
         with self.github({}, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main"):
@@ -565,12 +587,43 @@ class TestChangeRecord(_Case):
 
     def test_merge_queue_says_why_the_head_is_missing(self):
         change = {**LOCAL_CHANGE, "forge": "github", "ci": "github-actions",
-                  "event": "merge_group", "head_sha": None}
+                  "event": "merge_group", "head_sha": None, "source_branch": "agent/fix"}
         limits = self.record(self.report(), change=change)["limits"]
         self.assertEqual(sum("head_sha is not recorded" in line for line in limits), 1)
+        self.assertFalse(any("head branch was not read" in line for line in limits))
+        change["source_branch"] = f"gh-readonly-queue/main/pr-34-{SHA}"
+        limits = self.record(self.report(), change=change)["limits"]
+        self.assertEqual(sum("head branch was not read" in line for line in limits), 1)
         change["event"] = "pull_request"
         limits = self.record(self.report(), change=change)["limits"]
         self.assertFalse(any("head_sha is not recorded" in line for line in limits))
+        self.assertFalse(any("head branch was not read" in line for line in limits))
+
+    def test_strict_links_records_the_sessions_kept_and_refused(self):
+        kept = _good_session(self.store)
+        weak = _Builder(self.store, "weaklink0001", branch="feature/other")
+        weak.prompt()
+        weak.save()
+        seen = []
+        report, _ = report_by_evidence_order(
+            self.store, [LinkedSession(kept, "branch"), LinkedSession("weaklink0001", "latest")],
+            Threshold(), branch=BRANCH, artifacts=None, external=None, strict_links=True,
+            on_report=lambda report, store, entire: seen.append(
+                session_entries(report, store, entire)),
+        )
+        [sessions] = seen
+        record = build_change_record(report, sessions, change=dict(LOCAL_CHANGE))
+        involvement = record["agent_involvement"]
+        self.assertEqual([s["session_id"] for s in involvement["sessions"]], [kept])
+        self.assertTrue(involvement["strict_links"])
+        self.assertEqual(involvement["refused_sessions"],
+                         [{"session_id": "weaklink0001", "link": "latest"}])
+        self.assertEqual(sum(line.startswith("--strict-links refused 1 weakly linked")
+                             for line in record["limits"]), 1)
+        record = self.record(self.report(kept))
+        self.assertEqual((record["agent_involvement"]["strict_links"],
+                          record["agent_involvement"]["refused_sessions"]), (False, []))
+        self.assertFalse(any("--strict-links" in line for line in record["limits"]))
 
     def test_no_sessions(self):
         record = self.record(self.report(), change={**LOCAL_CHANGE, "forge": "github"})
@@ -818,6 +871,47 @@ class TestReviewChangeRecordFlag(TestReviewJUnitFlag):
         [session] = session_entries(report, self.store)
         self.assertEqual(session["source_trace_sha256"],
                          packet.manifest["integrity"]["source_trace_sha256"])
+
+    def test_a_merge_queue_record_names_the_branch_review_linked(self):
+        sid = _good_session(self.store)
+        queue = f"gh-readonly-queue/main/pr-34-{SHA}"
+        event = os.path.join(self.tmp.name, "event.json")
+        with open(event, "w", encoding="utf-8") as handle:
+            json.dump({"merge_group": {
+                "head_ref": f"refs/heads/{queue}", "base_ref": "refs/heads/main",
+                "head_sha": MERGE_SHA,
+            }}, handle)
+        path = os.path.join(self.tmp.name, "change.json")
+        args = build_parser().parse_args([
+            "--trace-dir", str(self.store.base_dir), "review", "--change-record", path,
+        ])
+        for head_ref, branch in ((lambda *_a, **_k: BRANCH, BRANCH),
+                                 (PRCommentError("HTTP 404"), queue)):
+            with self.subTest(branch=branch), _ci_env(
+                GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="merge_group",
+                GITHUB_REPOSITORY="octo/app", GITHUB_EVENT_PATH=event,
+                GITHUB_REF=f"refs/heads/{queue}",
+            ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                    patch("agent_trace.reviewability.current_branch", return_value="HEAD"), \
+                    patch("agent_trace.reviewability.pr_changed_files", return_value=None), \
+                    patch("agent_trace.pr_comment.merge_queue_head_ref", side_effect=head_ref):
+                self.assertEqual(cmd_review(args), 0)
+                with open(path, encoding="utf-8") as handle:
+                    record = json.load(handle)
+                change = record["change"]
+                self.assertEqual(
+                    (change["id"], change["source_branch"], change["target_branch"],
+                     change["head_sha"]),
+                    ("34", branch, "main", None),
+                )
+                if branch == BRANCH:
+                    self.assertEqual(record["agent_involvement"]["linked_branch"], BRANCH)
+                    [session] = record["agent_involvement"]["sessions"]
+                    self.assertEqual((session["session_id"], session["link"]), (sid, "branch"))
+                self.assertEqual(
+                    any("head branch was not read" in line for line in record["limits"]),
+                    branch == queue,
+                )
 
     def test_a_number_that_is_not_json_leaves_the_digest_out(self):
         sid = _good_session(self.store)

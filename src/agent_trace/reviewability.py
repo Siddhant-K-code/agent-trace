@@ -80,6 +80,7 @@ from .pr_comment import (
     current_branch,
     head_commit_timestamp,
     merge_group_range,
+    merge_queue_branch,
     merge_queue_pull_request,
     pull_request_base_branch,
     pull_request_head_sha,
@@ -2564,9 +2565,14 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     # --entire reads the store only to find a linked session; it never writes it.
     store = TraceStore(args.trace_dir, read_only=use_entire)
-    branch = getattr(args, "branch", "") or resolve_merge_queue_branch(
-        current_branch(), prog="review"
-    )
+    branch = getattr(args, "branch", "") or ""
+    # The head branch of the pull request a merge queue job tests, once read.
+    queue_head_branch = ""
+    if not branch:
+        found = current_branch()
+        branch = resolve_merge_queue_branch(found, prog="review")
+        queue = merge_queue_branch(found)
+        queue_head_branch = branch if queue and branch != queue else ""
     junit = getattr(args, "junit", "") or ""
     change_record = getattr(args, "change_record", "") or ""
     sessions: list[dict[str, Any]] = []
@@ -2607,10 +2613,14 @@ def cmd_review(args: argparse.Namespace) -> int:
         return 2
 
     if junit or change_record:
-        from .review_gate import GateOutputError, write_gate_outputs
+        from .review_gate import GateOutputError, change_context, write_gate_outputs
 
+        change = change_context(queue_head_branch=queue_head_branch) if change_record else None
         try:
-            write_gate_outputs(report, junit=junit, change_record=change_record, sessions=sessions)
+            write_gate_outputs(
+                report, junit=junit, change_record=change_record, sessions=sessions,
+                change=change,
+            )
         except GateOutputError as exc:
             sys.stderr.write(f"review: {exc}\n")
             return 2

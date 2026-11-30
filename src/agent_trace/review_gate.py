@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import stat
 import tempfile
@@ -50,6 +49,7 @@ from .pr_comment import (
     _ci_source_branch,
     _full_sha,
     _git,
+    merge_queue_pull_request,
     pull_request_base_branch,
     pull_request_head_sha,
 )
@@ -90,8 +90,6 @@ MAPS_TO = (
     {"framework": "AICPA Trust Services Criteria (SOC 2)", "criterion": "CC8.1"},
     {"framework": "ISO/IEC 27001:2022", "criterion": "Annex A 8.32 Change management"},
 )
-# A GitHub merge queue branch: gh-readonly-queue/<base>/pr-<number>-<sha>.
-_MERGE_QUEUE_RE = re.compile(r"^gh-readonly-queue/.+/pr-(\d+)-[0-9a-fA-F]+$")
 _CHANGE_KEYS = (
     "forge", "ci", "repository", "id", "url", "source_branch", "target_branch",
     "head_sha", "event", "pipeline_url",
@@ -297,7 +295,7 @@ def _github_payload() -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _github() -> dict[str, Any]:
+def _github(queue_head_branch: str = "") -> dict[str, Any]:
     server = (_env("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
     repo = _env("GITHUB_REPOSITORY")
     payload = _github_payload()
@@ -320,26 +318,24 @@ def _github() -> dict[str, Any]:
             target_branch=_value(base.get("ref")),
             head_sha=_sha(head.get("sha")),
         )
-    elif isinstance(group, dict):
+    elif isinstance(group, dict) or change["event"] == "merge_group":
         # The merge queue tests a temporary branch that names the pull request.
         # Its commit merges the pull request into the queue, so it is not the
-        # pull request's head, and the event does not name that head.
-        head_ref = _branch(group.get("head_ref"))
-        match = _MERGE_QUEUE_RE.match(head_ref or "")
-        number = match.group(1) if match else None
+        # pull request's head, and the event names neither that head nor its
+        # branch. review reads the branch from the API: *queue_head_branch*.
+        group = group if isinstance(group, dict) else {}
+        queue = _branch(group.get("head_ref")) or _branch(os.environ.get("GITHUB_REF", ""))
+        number = _value(merge_queue_pull_request(queue or ""))
         change.update(
             id=number,
             url=f"{server}/{repo}/pull/{number}" if number and repo else None,
-            source_branch=head_ref,
+            source_branch=_value(queue_head_branch) or queue,
             target_branch=_branch(group.get("base_ref")),
         )
     else:
         change.update(
             source_branch=_branch(os.environ.get("GITHUB_REF", "")),
-            head_sha=(
-                None if change["event"] == "merge_group"
-                else _sha(os.environ.get("GITHUB_SHA"))
-            ),
+            head_sha=_sha(os.environ.get("GITHUB_SHA")),
         )
     run_id = _env("GITHUB_RUN_ID")
     if repo and run_id:
@@ -493,16 +489,18 @@ def _gerrit(cwd: str) -> dict[str, Any]:
     }
 
 
-def change_context(cwd: str = ".") -> dict[str, Any]:
+def change_context(cwd: str = ".", *, queue_head_branch: str = "") -> dict[str, Any]:
     """Name the change under review from the CI environment.
 
     Reads GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines and
     the Jenkins Gerrit Trigger. Outside CI, ``forge`` is None and
-    ``head_sha`` is the local ``HEAD``.
+    ``head_sha`` is the local ``HEAD``. In a GitHub merge queue job,
+    *queue_head_branch* is the head branch of the pull request, as review
+    read it; without it, the source branch is the queue's branch.
     """
     change: dict[str, Any] = dict.fromkeys(_CHANGE_KEYS)
     if os.environ.get("GITHUB_ACTIONS") == "true":
-        change.update(_github())
+        change.update(_github(queue_head_branch))
     elif os.environ.get("GITLAB_CI") == "true":
         change.update(_gitlab())
     elif os.environ.get("BITBUCKET_BUILD_NUMBER"):
@@ -623,7 +621,9 @@ def session_entries(
     return entries
 
 
-def _limits(change: dict[str, Any], sessions: list[dict[str, Any]]) -> list[str]:
+def _limits(
+    change: dict[str, Any], sessions: list[dict[str, Any]], refused: Sequence[LinkedSession],
+) -> list[str]:
     limits = [
         "Approval is not recorded here. The forge holds it: join on approval.join_on.",
         "CI results are not read. The pipeline record holds them.",
@@ -637,8 +637,18 @@ def _limits(change: dict[str, Any], sessions: list[dict[str, Any]]) -> list[str]
             "The merge queue tests a temporary merge commit and does not name the pull "
             "request's head, so head_sha is not recorded. Join on the pull request ID."
         )
+        if merge_queue_pull_request(change["source_branch"] or "") is not None:
+            limits.append(
+                "The pull request's head branch was not read, so source_branch is the "
+                "merge queue's branch."
+            )
     if not sessions:
         limits.append("No agent session was linked. That does not show that no agent took part.")
+    if refused:
+        limits.append(
+            f"--strict-links refused {len(refused)} weakly linked session(s), listed in "
+            "agent_involvement.refused_sessions. Their evidence is not assessed here."
+        )
     for session in sessions:
         name = session["session_id"]
         if session["link_strength"] == "weak":
@@ -724,6 +734,11 @@ def build_change_record(
             "linked_branch": report.branch or None,
             "evidence": report.evidence,
             "sessions": sessions,
+            "strict_links": report.strict_links,
+            "refused_sessions": [
+                {"session_id": linked.session_id, "link": linked.link}
+                for linked in report.refused
+            ],
         },
         "evidence": evidence,
         "approval": {
@@ -741,7 +756,7 @@ def build_change_record(
             "note": "Evidence toward these change-management criteria. "
                     "Not an attestation that they are met.",
         },
-        "limits": _limits(change, sessions),
+        "limits": _limits(change, sessions, report.refused),
         "integrity": {
             "algorithm": "sha256",
             "source_trace_digest_scope": (
@@ -896,6 +911,7 @@ def write_gate_outputs(
     junit: str = "",
     change_record: str = "",
     sessions: Sequence[dict[str, Any]] = (),
+    change: dict[str, Any] | None = None,
 ) -> None:
     """Render every requested file, then write them atomically together.
 
@@ -911,7 +927,7 @@ def write_gate_outputs(
         if junit:
             outputs.append(("--junit", junit, render_junit(report)))
         if change_record:
-            record = build_change_record(report, sessions)
+            record = build_change_record(report, sessions, change=change)
             text = json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
             outputs.append(("--change-record", change_record, text))
     except ValueError as exc:
