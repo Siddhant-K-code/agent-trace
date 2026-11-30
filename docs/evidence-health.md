@@ -205,7 +205,12 @@ session that spans several checkpoints is joined into one.
 Every string is scrubbed of the project root and home directories, and
 agent-strace's secret redaction runs before any text is cut, unless redaction
 is turned off. The `session_start` the reader writes records the mode
-`entire-checkpoint` and `redaction` as `on` or `off`. A session is named the
+`entire-checkpoint` and `redaction` as `on` or `off`. It also records
+`transcript`, whether the session had a compact transcript, and `timestamps`,
+where event times came from: `transcript`, `checkpoint_created_at`, or
+`import_time` when the checkpoint gives no time. Without a compact transcript,
+each file in the session's `files_touched` list becomes a `file_write` with
+the source `entire files_touched`. A session is named the
 way the agent's hooks name it, by the first 16 characters of the agent's own
 session ID, so a session captured by hooks and read from a checkpoint has one
 ID. Older Entire versions put the date before that ID; the dated and undated

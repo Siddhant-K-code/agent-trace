@@ -6,16 +6,25 @@ import copy
 import hashlib
 import json
 import os
+import re
 from dataclasses import asdict, dataclass
 from pathlib import PurePath
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from . import __version__
 from .annotate import Annotation, load_annotations
 from .disclosure import DisclosurePreview, build_disclosure_preview
+from .entire_checkpoint import (
+    ENTIRE_MODE,
+    ENTIRE_PROVIDER,
+    FILES_TOUCHED_SOURCE,
+    TIMESTAMP_SOURCES,
+)
 from .event_data import event_id_of, parent_id_of, require_object_event_data
+from .external_evidence import is_checkpoint_id
 from .health import HealthReport, assess_session, load_capture_matrix
-from .models import EventType, SessionMeta, TraceEvent
+from .models import EventType, SessionMeta, TraceEvent, usable_number, usable_text
+from .reviewability import session_source
 from .session_outcome import (
     _PATH_KEYS,
     BehaviorAnalysis as _BehaviorAnalysis,
@@ -27,6 +36,9 @@ from .store import TraceStore
 
 EVIDENCE_PACKET_SCHEMA = "agent-strace.evidence-packet"
 EVIDENCE_PACKET_SCHEMA_VERSION = 1
+# The session_source() link for a session imported from an Entire checkpoint.
+ENTIRE_SOURCE_LINK = "entire_checkpoint"
+_SHORT_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 
 
 @dataclass(frozen=True)
@@ -118,6 +130,87 @@ def _copy_safe_fields(data: Mapping[str, Any], keys: Sequence[str]) -> dict[str,
     return result
 
 
+def _is_checkpoint_id(value: str) -> bool:
+    return value.isascii() and value.isalnum() and is_checkpoint_id(value)
+
+
+def _valid_strings(
+    data: Mapping[str, Any],
+    key: str,
+    valid: Callable[[str], object],
+) -> list[str]:
+    values = data.get(key)
+    if not isinstance(values, list):
+        return []
+    return list(dict.fromkeys(
+        value for value in values if isinstance(value, str) and valid(value)
+    ))
+
+
+def _entire_start_fields(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the fields of an Entire import's session_start a packet keeps.
+
+    Checkpoint IDs and short commit SHAs tie the session to the pull request
+    and hold no session content. A value of any other shape is dropped.
+    """
+    result: dict[str, Any] = {
+        "checkpoint_ids": _valid_strings(data, "checkpoint_ids", _is_checkpoint_id),
+        "commits": _valid_strings(data, "commits", _SHORT_SHA_RE.fullmatch),
+    }
+    if isinstance(data.get("transcript"), bool):
+        result["transcript"] = data["transcript"]
+    if data.get("timestamps") in TIMESTAMP_SOURCES:
+        result["timestamps"] = data["timestamps"]
+    return result
+
+
+def _is_entire_start(event: TraceEvent) -> bool:
+    return event.event_type == EventType.SESSION_START and event.data.get("mode") == ENTIRE_MODE
+
+
+def _entire_provenance(
+    meta: SessionMeta,
+    events: Sequence[TraceEvent],
+) -> dict[str, Any] | None:
+    """Return the checkpoint a session was imported from and what it does not record."""
+    start = next((event.data for event in events if _is_entire_start(event)), None)
+    if start is None:
+        return None
+    fields = _entire_start_fields(start)
+    transcript = fields.get("transcript")
+    if transcript is None and any(
+        event.event_type == EventType.FILE_WRITE
+        and event.data.get("source") == FILES_TOUCHED_SOURCE
+        for event in events
+    ):
+        # An import made before the field: the reader writes files_touched
+        # only when the checkpoint has no compact transcript.
+        transcript = False
+    not_recorded = []
+    if fields.get("timestamps") == "import_time":
+        not_recorded.append("started_at")
+    stamps = [
+        stamp
+        for stamp in (usable_number(event.timestamp) for event in events)
+        if stamp is not None
+    ]
+    if not stamps or max(stamps) <= min(stamps):
+        not_recorded.append("duration")
+    if transcript is False:
+        not_recorded.extend(("tool_calls", "errors"))
+    # The reader writes no model request events.
+    not_recorded.append("llm_requests")
+    if not usable_text(meta.agent_name):
+        not_recorded.append("agent")
+    return {
+        "checkpoint_ids": fields["checkpoint_ids"],
+        "commits": fields["commits"],
+        "transcript": transcript,
+        "timestamps": fields.get("timestamps"),
+        "not_recorded": not_recorded,
+    }
+
+
 def _health_manifest_payload(health: HealthReport) -> dict[str, Any]:
     result = health.result
     reasons = []
@@ -175,6 +268,8 @@ def _minimized_data(
             data,
             ("provider", "source", "mode", "hook_event", "redaction"),
         )
+        if _is_entire_start(event):
+            result.update(_entire_start_fields(data))
         omitted = sorted(set(data) - set(result))
         if omitted:
             result["omitted_fields"] = omitted
@@ -247,6 +342,8 @@ def _minimized_data(
             "content_omitted": True,
         }
         result.update(_path_category(_first_value(data, _PATH_KEYS)))
+        if event_type == EventType.FILE_WRITE and data.get("source") == FILES_TOUCHED_SOURCE:
+            result["source"] = FILES_TOUCHED_SOURCE
         return result
 
     if event_type in (EventType.LLM_REQUEST, EventType.LLM_RESPONSE):
@@ -349,6 +446,7 @@ def _build_manifest(
     health: HealthReport,
     behavior: BehaviorSummary,
     include_content: bool,
+    entire: dict[str, Any] | None,
 ) -> dict[str, Any]:
     mode = "include_content" if include_content else "minimized"
     health_payload = _health_manifest_payload(health)
@@ -370,6 +468,8 @@ def _build_manifest(
             "conflicting_providers": list(health.provider.conflicting),
             "capture_method": health.result.capture_method or "unknown",
             "capture_matrix_version": health.result.capture_matrix_version or "unknown",
+            "evidence_source": session_source(ENTIRE_SOURCE_LINK if entire else ""),
+            "entire_checkpoint": entire,
         },
         "evidence_health": health_payload,
         "behavior": behavior.to_dict(),
@@ -474,6 +574,11 @@ def build_evidence_packet(
         health=health,
         behavior=behavior.summary,
         include_content=include_content,
+        entire=(
+            _entire_provenance(meta, source_events)
+            if health.provider.provider == ENTIRE_PROVIDER
+            else None
+        ),
     )
     return EvidencePacket(
         meta=meta,

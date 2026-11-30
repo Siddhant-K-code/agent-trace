@@ -62,6 +62,11 @@ SESSION_PREFIX = "entire-"
 # health applies to a session that carries it.
 ENTIRE_MODE = "entire-checkpoint"
 ENTIRE_PROVIDER = "entire"
+# The source of a file_write event made from a checkpoint's files_touched list:
+# a file the checkpoint names, not a write seen by a tool call.
+FILES_TOUCHED_SOURCE = "entire files_touched"
+# Where the session_start "timestamps" field says event times came from.
+TIMESTAMP_SOURCES = ("transcript", "checkpoint_created_at", "import_time")
 PROMPT_SEPARATOR = "\n\n---\n\n"
 SHORT_SHA = 12
 
@@ -733,6 +738,11 @@ def build_session(
         "commits": commits,
         "branch": branch,
         "files_touched": files_touched,
+        # Without a compact transcript there are no tool calls or turn times.
+        "transcript": bool(lines),
+        "timestamps": (
+            "transcript" if stamps else "checkpoint_created_at" if created else "import_time"
+        ),
         REDACTION_MODE_KEY: REDACTION_ON if redact else REDACTION_OFF,
     }
     if model:
@@ -772,7 +782,7 @@ def build_session(
                 if cleaned:
                     emit(EventType.USER_PROMPT, {"prompt": cleaned}, None, {"prompt": MAX_PROMPT_CHARS})
         for path in files_touched:
-            emit(EventType.FILE_WRITE, {"path": path, "source": "entire files_touched"})
+            emit(EventType.FILE_WRITE, {"path": path, "source": FILES_TOUCHED_SOURCE})
 
     emit(EventType.SESSION_END, {"mode": ENTIRE_MODE})
     started = events[0].timestamp

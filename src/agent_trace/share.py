@@ -20,6 +20,7 @@ from .disclosure import (
     NonObjectEventDataError,
     require_object_event_data,
 )
+from .entire_checkpoint import FILES_TOUCHED_SOURCE
 from .event_data import (
     UnusableTimestampError,
     object_field,
@@ -129,9 +130,15 @@ def _event_summary(event: TraceEvent) -> str:
             return f"file read; {d.get('path_kind', 'path')} value omitted"
         return str(d.get("uri", ""))
     if et == EventType.FILE_WRITE:
+        listed = d.get("source") == FILES_TOUCHED_SOURCE
         if d.get("content_omitted"):
+            if listed:
+                return "file listed in checkpoint files_touched, not an observed write"
             return f"file write; {d.get('path_kind', 'path')} value omitted"
-        return str(d.get("uri", ""))
+        path = str(d.get("uri") or d.get("path") or "")
+        if listed:
+            return f"{path} (listed in checkpoint files_touched, not an observed write)"
+        return path
     if et == EventType.SESSION_START:
         cmd = d.get("command", [])
         if isinstance(cmd, list):
@@ -627,6 +634,7 @@ def _render_packet_summary(packet: EvidencePacket) -> str:
 <h2>Evidence Health</h2>
 <div class="phase-meta">
   Status: <strong>{_esc(health["status"])}</strong>
+  | Source: {_esc(packet.manifest["provenance"].get("evidence_source") or "unknown")}
   | Provider: {_esc(packet.manifest["provenance"]["provider"])}
   | Capture: {_esc(packet.manifest["provenance"]["capture_method"])}
 </div>
@@ -688,17 +696,24 @@ def render_html(
     duration = (usable_number(meta.total_duration_ms) or 0.0) / 1000
     status = "FAILED" if any(p.failed for p in explain.phases) else "OK"
     status_color = "#f85149" if status == "FAILED" else "#3fb950"
+    provenance = packet.manifest["provenance"]
+    entire = provenance.get("entire_checkpoint") or {}
+    not_recorded = set(entire.get("not_recorded") or ())
+
+    def recorded(field: str, value: str) -> str:
+        return "not recorded" if field in not_recorded else value
 
     # Header meta items
     meta_items = [
         ("Session", meta.session_id),
         ("Mode", packet.preview.mode),
-        ("Started", started.strftime("%Y-%m-%d %H:%M:%S UTC")),
-        ("Duration", f"{duration:.1f}s"),
+        ("Evidence source", provenance.get("evidence_source") or "unknown"),
+        ("Started", recorded("started_at", started.strftime("%Y-%m-%d %H:%M:%S UTC"))),
+        ("Duration", recorded("duration", f"{duration:.1f}s")),
         ("Events", str(len(events))),
-        ("Tool calls", str(usable_count(meta.tool_calls))),
-        ("LLM requests", str(usable_count(meta.llm_requests))),
-        ("Errors", str(usable_count(meta.errors))),
+        ("Tool calls", recorded("tool_calls", str(usable_count(meta.tool_calls)))),
+        ("LLM requests", recorded("llm_requests", str(usable_count(meta.llm_requests)))),
+        ("Errors", recorded("errors", str(usable_count(meta.errors)))),
         ("Est. cost", total_cost_str),
         ("Status", status),
         ("Evidence health", packet.health.result.status.value),
@@ -706,9 +721,14 @@ def render_html(
         ("Capture", packet.health.result.capture_method or "unknown"),
         ("Redaction", packet.health.redaction.mode),
     ]
+    links = [
+        (label, ", ".join(entire.get(key) or ()))
+        for label, key in (("Checkpoint", "checkpoint_ids"), ("Commits", "commits"))
+    ]
+    meta_items[3:3] = [(label, value) for label, value in links if value]
     agent = usable_text(meta.agent_name)
-    if content_included and agent:
-        meta_items.insert(1, ("Agent", agent))
+    if content_included and (agent or "agent" in not_recorded):
+        meta_items.insert(1, ("Agent", agent or "not recorded"))
 
     meta_html = ""
     for label, value in meta_items:
