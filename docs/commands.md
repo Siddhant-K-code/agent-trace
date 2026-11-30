@@ -4458,6 +4458,8 @@ workflow.
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
 | `review-markdown-path` | Path to `review.md` on the runner |
 | `review-json-path` | Path to `review.json` on the runner |
+| `review-junit-path` | Path to `review.junit.xml` on the runner: the review as JUnit XML, with a failure exactly when `review-result` is `fail`. Empty if `review` did not run or ended in error. See [gate merges on any forge](review.md#gate-merges-on-any-forge). |
+| `change-record-path` | Path to `change-record.json` on the runner: the `agent-strace-change-record/v1` record of the pull request. Empty if `review` did not run or ended in error. See [change record](review.md#change-record). |
 | `review-evidence` | `linked`, `weak`, or `none`: how the reviewed sessions were linked. Empty if `review` did not run. See [evidence](review.md#evidence). |
 | `evidence-packet-path` | Path to the metadata-only evidence packet; empty if not generated |
 | `cognitive-debt-json-path` | Path to the schema v1 cognitive debt JSON; empty if not generated |
@@ -4484,7 +4486,7 @@ job without the eval (no eval config, or `run-eval: "false"`) does not upload
 it. Set `upload-traces` to `true` to upload it on every run, or `false` to
 never upload it.
 With `review`, the evidence packet and cognitive debt files are uploaded as
-`agent-trace-pr-evidence`, and `review.json` and `review.md` as
-`agent-trace-pr-review`. See [review.md](review.md#github-action).
+`agent-trace-pr-evidence`, and `review.json`, `review.md`, `review.junit.xml`
+and `change-record.json` as `agent-trace-pr-review`. See [review.md](review.md#github-action).
 
 [Marketplace listing](https://github.com/marketplace/actions/agent-trace-eval)
