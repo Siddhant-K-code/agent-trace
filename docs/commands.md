@@ -3555,7 +3555,9 @@ regular file, such as a directory, is refused before either is written. The two
 flags cannot name the same file, which on a file system that ignores case
 includes names that differ only in case. A merge queue run records no head
 SHA, and its source branch is the pull request's head branch that the review
-read. A GitLab merge request from a fork is named in the target project.
+read. A pull request job whose event payload cannot be read records no head
+SHA either, and the record's limits say so. A GitLab merge request from a fork
+is named in the target project.
 Sessions that `--strict-links` refused are listed as refused.
 The branches and head SHA are read as the review reads them to link sessions,
 and the repository is named as its host names it (on Azure Repos, with its

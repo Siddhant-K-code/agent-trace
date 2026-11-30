@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -283,6 +284,10 @@ def _branch(value: Any) -> str | None:
     return (text[len("refs/heads/"):] or None) if text.startswith("refs/heads/") else None
 
 
+# A pull_request job's GITHUB_REF.
+_PULL_REF_RE = re.compile(r"^refs/pull/([1-9][0-9]{0,9})/(?:merge|head)$")
+
+
 def _github_payload() -> dict[str, Any]:
     path = os.environ.get("GITHUB_EVENT_PATH", "")
     if not path:
@@ -331,6 +336,18 @@ def _github(queue_head_branch: str = "") -> dict[str, Any]:
             url=f"{server}/{repo}/pull/{number}" if number and repo else None,
             source_branch=_value(queue_head_branch) or queue,
             target_branch=_branch(group.get("base_ref")),
+        )
+    elif _env("GITHUB_HEAD_REF"):
+        # A pull request job whose event payload cannot be read. GITHUB_SHA is
+        # a merge commit (pull_request) or the base branch (pull_request_target),
+        # so the head is not named, as pull_request_head_sha does.
+        match = _PULL_REF_RE.match(os.environ.get("GITHUB_REF", "").strip())
+        number = match.group(1) if match else None
+        change.update(
+            id=number,
+            url=f"{server}/{repo}/pull/{number}" if number and repo else None,
+            source_branch=_value(_ci_source_branch()),
+            target_branch=_value(pull_request_base_branch()),
         )
     else:
         change.update(
@@ -642,6 +659,11 @@ def _limits(
                 "The pull request's head branch was not read, so source_branch is the "
                 "merge queue's branch."
             )
+    elif change["forge"] is not None and change["head_sha"] is None:
+        limits.append(
+            "The CI environment does not name the change's head commit, so head_sha is "
+            "null. Join on the change ID."
+        )
     if not sessions:
         limits.append("No agent session was linked. That does not show that no agent took part.")
     if refused:

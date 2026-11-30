@@ -304,6 +304,29 @@ class TestChangeContext(unittest.TestCase):
             ("34", queue, None, None),
         )
 
+    def test_github_pull_request_without_its_payload_names_no_head(self):
+        bad = os.path.join(self.tmp.name, "bad.json")
+        with open(bad, "w", encoding="utf-8") as handle:
+            handle.write("{")
+        cases = {
+            "pull_request": ("refs/pull/12/merge", "12"),
+            "pull_request_target": ("refs/heads/main", None),
+        }
+        for event, (ref, number) in cases.items():
+            for path in (os.path.join(self.tmp.name, "missing.json"), bad):
+                with self.subTest(event=event, path=os.path.basename(path)), _ci_env(
+                    GITHUB_ACTIONS="true", GITHUB_REPOSITORY="octo/app", GITHUB_EVENT_PATH=path,
+                    GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_SHA=MERGE_SHA,
+                    GITHUB_HEAD_REF="agent/fix", GITHUB_BASE_REF="main",
+                ):
+                    change = change_context()
+                    self.assertEqual(pull_request_head_sha("."), (True, ""))
+                self.assertEqual(
+                    (change["id"], change["source_branch"], change["target_branch"],
+                     change["head_sha"]),
+                    (number, "agent/fix", "main", None),
+                )
+
     def test_github_push(self):
         with self.github({}, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main"):
             change = change_context()
@@ -598,6 +621,11 @@ class TestChangeRecord(_Case):
         limits = self.record(self.report(), change=change)["limits"]
         self.assertFalse(any("head_sha is not recorded" in line for line in limits))
         self.assertFalse(any("head branch was not read" in line for line in limits))
+        missing = "The CI environment does not name the change's head commit"
+        self.assertEqual(sum(line.startswith(missing) for line in limits), 1)
+        for value in ({"head_sha": SHA}, {"event": "merge_group"}, {"forge": None}):
+            limits = self.record(self.report(), change={**change, **value})["limits"]
+            self.assertFalse(any(line.startswith(missing) for line in limits), value)
 
     def test_strict_links_records_the_sessions_kept_and_refused(self):
         kept = _good_session(self.store)
