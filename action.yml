@@ -52,10 +52,10 @@ inputs:
     description: Lowest confidence that can fail the check (low, medium, high). Empty uses config, then medium.
     default: ""
   review-commits:
-    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud agent authors and git-ai notes from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Fetches refs/notes/ai and the Entire checkpoints the trailers name from the pull request head repository, unless review-fetch-agent-refs is false. Reported, not graded, except by review-disclosure; cognitive debt also counts the agent lines the git-ai notes name.
+    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud agent authors and git-ai notes from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Fetches refs/notes/ai and the Entire checkpoints the trailers name from the pull request head repository, unless review-fetch-agent-refs is false. The trailers, authors and git-ai notes are reported, not graded, except by review-disclosure; cognitive debt also counts the agent lines the git-ai notes name. Entire checkpoint sessions the check reads are graded like agent-trace sessions.
     default: ""
   review-fetch-agent-refs:
-    description: Read-only fetch of agent evidence refs (Entire checkpoints and git-ai notes) for the review-commits range from the pull request head repository, so review reads the Entire checkpoints when no agent-trace session is linked. Never fails the job. auto or true fetch them when review-commits is set; false fetches nothing.
+    description: Read-only fetch of agent evidence refs (Entire checkpoints and git-ai notes) for the review-commits range from the pull request head repository, so review reads the Entire checkpoints when no agent-trace session is linked. It grades their sessions like agent-trace sessions, so their findings can fail the check per the threshold. A failed fetch never fails the job. auto or true fetch them when review-commits is set; false fetches nothing.
     default: "auto"
   review-otel-logs:
     description: Path to a Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read safety_event from. Reported, not graded.

@@ -547,7 +547,7 @@ A plain checkout fetches no `refs/entire/` refs, so with `review-commits` set
 the Action fetches them, and `refs/notes/ai` for the git-ai notes, from the
 pull request head repository. `review-fetch-agent-refs` controls this: `auto`
 (the default) and `true` fetch, `false` fetches neither. The fetch is
-read-only and never fails the job. It fetches only the
+read-only, and a failed fetch never fails the job. It fetches only the
 `refs/entire/checkpoints/<shard>/<id>` refs for the IDs the trailers name, at
 most 50, and skips the network when the clone already has them. When the head
 repository has none of those refs but has the `entire/checkpoints/v1` branch,
@@ -563,7 +563,9 @@ When at least one named checkpoint is in the clone, the check runs with
 `--entire`. With `review-note` on and no session in `trace-dir` linked to the
 pull request, it also fetches the review note and passes `--from-note`: the
 note is read only when no checkpoint session is, for example when every
-checkpoint is skipped as unreadable. When the check reads the checkpoints
+checkpoint is skipped as unreadable. The check grades checkpoint sessions
+like agent-trace sessions, so their findings can fail it per the
+[threshold](#threshold). When the check reads the checkpoints
 instead of a session in `trace-dir` that is linked only weakly, the Action
 makes no evidence packet or cognitive debt report for that session, so
 neither covers a session the check did not review.
