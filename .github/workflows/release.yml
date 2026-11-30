@@ -89,6 +89,11 @@ jobs:
           )
           server = json.loads(Path("server.json").read_text())
           gemini_extension = _gemini_extension_manifest()
+          component = re.search(
+              r'^    version:\n      default: "([^"]*)"$',
+              Path("templates/agent-review.yml").read_text(),
+              re.M,
+          )
 
           versions = {
               "plugin.json": plugin["version"],
@@ -109,14 +114,20 @@ jobs:
               "server.json": server["version"],
               "server.json PyPI package": server["packages"][0]["version"],
               "generated Gemini extension": gemini_extension["version"],
+              "templates/agent-review.yml GitLab component version": (
+                  component.group(1) if component else "missing"
+              ),
           }
-          action_pin = re.compile(r"Siddhant-K-code/agent-trace@v(\d+\.\d+\.\d+)")
+          action_pin = re.compile(
+              r"Siddhant-K-code/agent-trace(@|/)v(\d+\.\d+\.\d+)"
+          )
           pinned = [Path("README.md"), *Path("docs").rglob("*"), *Path("examples").rglob("*")]
           for path in sorted(p for p in pinned if p.is_file()):
               text = path.read_text(encoding="utf-8", errors="ignore")
               for number, line in enumerate(text.splitlines(), 1):
                   for match in action_pin.finditer(line):
-                      versions[f"{path}:{number} Action pin"] = match.group(1)
+                      kind = "Action pin" if match.group(1) == "@" else "GitLab component URL"
+                      versions[f"{path}:{number} {kind}"] = match.group(2)
           mismatches = [
               f"{source}: expected {expected}, found {version}"
               for source, version in versions.items()

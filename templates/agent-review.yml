@@ -1,0 +1,244 @@
+# GitLab CI/CD component: run agent-strace review as a merge request gate.
+# Include it from a release tag with include:remote. See "Gate merges on any
+# forge" in docs/review.md.
+spec:
+  inputs:
+    job-name:
+      default: agent-review
+      description: Name of the review job.
+    stage:
+      default: test
+      description: Stage the review job runs in.
+    image:
+      default: python:3.12
+      description: Image with Python, pip and git.
+    version:
+      default: "0.130.0"
+      description: agent-strace version to install from PyPI. Empty installs the latest. Use a version no older than the tag, since older versions reject review flags the job passes.
+    trace-dir:
+      default: .agent-traces
+      description: Directory of committed or restored agent-trace sessions.
+    fail-on:
+      default: ""
+      description: Finding statuses that fail the job (review --fail-on). Empty uses the config file, then missing.
+    min-confidence:
+      default: ""
+      description: Lowest confidence that can fail the job (review --min-confidence). Empty uses the config file, then medium.
+    review-note:
+      type: boolean
+      default: true
+      description: Fetch the review note (refs/notes/agent-strace) and pass --from-note.
+    entire:
+      type: boolean
+      default: true
+      description: Fetch the Entire checkpoints that Entire-Checkpoint trailers in the merge request name, and pass --entire.
+    git-ai:
+      type: boolean
+      default: true
+      description: Fetch git-ai notes (refs/notes/ai), which review reads for the merge request's commits.
+    strict-links:
+      type: boolean
+      default: false
+      description: Pass --strict-links, so a session linked only by time or a guessed branch is not linked.
+    junit:
+      default: agent-review.junit.xml
+      description: Path of the JUnit XML report, uploaded as the job's test report.
+    args:
+      default: ""
+      description: Extra review arguments, as shell words.
+---
+$[[ inputs.job-name ]]:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    # Full history, so the merge request's diff base is in the clone.
+    GIT_DEPTH: "0"
+    AGENT_REVIEW_VERSION: "$[[ inputs.version ]]"
+    AGENT_REVIEW_TRACE_DIR: "$[[ inputs.trace-dir ]]"
+    AGENT_REVIEW_FAIL_ON: "$[[ inputs.fail-on ]]"
+    AGENT_REVIEW_MIN_CONFIDENCE: "$[[ inputs.min-confidence ]]"
+    AGENT_REVIEW_JUNIT: "$[[ inputs.junit ]]"
+  script:
+    - |
+      if [ -n "$AGENT_REVIEW_VERSION" ]; then
+        pip install --quiet "agent-strace==$AGENT_REVIEW_VERSION"
+      else
+        pip install --quiet agent-strace
+      fi
+    - |
+      # Evidence refs come from the merge request's source project, then
+      # origin: exact refs only, never shallow, protocol v2, no credential
+      # prompt, and at most 120 seconds per command. A failed fetch is a
+      # notice, never a job failure.
+      remote_git() {
+        if command -v timeout > /dev/null 2>&1; then
+          GIT_TERMINAL_PROMPT=0 timeout 120 git -c protocol.version=2 "$@"
+        else
+          GIT_TERMINAL_PROMPT=0 git -c protocol.version=2 "$@"
+        fi
+      }
+
+      # Fetch ref $1 (described as $2) from the first source that has it.
+      fetch_ref() {
+        for source in $fetch_sources; do
+          if remote_git fetch --quiet --no-tags "$source" "+$1:$1" > /dev/null 2>&1; then
+            echo "Fetched $1 from $source."
+            return 0
+          fi
+        done
+        echo "No $2 fetched: the merge request's project has no $1, or it could not be read."
+      }
+
+      # Fetch the refs/entire/checkpoints/<shard>/<id> refs for the IDs in
+      # checkpoint_ids, where <shard> is the ID's last two characters in
+      # either case. Each ID comes from the first source that has it, so a
+      # fork's checkpoints and origin's are both fetched. When a source has
+      # none of the IDs still missing, fetch its legacy entire/checkpoints/v1
+      # branch instead, from the first source that has one.
+      fetch_checkpoints() {
+        wanted=" $(printf '%s ' $checkpoint_ids)"
+        remaining=$checkpoint_count
+        fetched=0
+        legacy_fetched=""
+        for source in $fetch_sources; do
+          [ "$remaining" -gt 0 ] || break
+          listing="$(remote_git ls-remote "$source" 'refs/entire/checkpoints/*' \
+            refs/heads/entire/checkpoints/v1 2> /dev/null)" || continue
+          refs=""
+          ids=" "
+          found=0
+          legacy=""
+          for ref in $(printf '%s\n' "$listing" | cut -f2); do
+            if [ "$ref" = refs/heads/entire/checkpoints/v1 ]; then
+              legacy=1
+              continue
+            fi
+            id="${ref##*/}"
+            shard="${ref%/*}"
+            shard="${shard##*/}"
+            case "$wanted" in
+              *" $id "*) ;;
+              *) continue ;;
+            esac
+            # One ref per ID, even when a source has both shard cases.
+            case "$ids" in
+              *" $id "*) continue ;;
+            esac
+            if [ "$ref" = "refs/entire/checkpoints/$shard/$id" ] && [ "${#shard}" -eq 2 ] \
+              && [ "$(printf '%s' "$shard" | tr 'A-Z' 'a-z')" = "$(printf '%s' "${id#"${id%??}"}" | tr 'A-Z' 'a-z')" ]; then
+              refs="$refs +$ref:$ref"
+              ids="$ids$id "
+              found=$((found + 1))
+            fi
+          done
+          if [ -n "$refs" ]; then
+            if remote_git fetch --quiet --no-tags "$source" $refs > /dev/null 2>&1; then
+              echo "Fetched $found of $checkpoint_count Entire checkpoint refs from $source."
+              fetched=$((fetched + found))
+              remaining=$((remaining - found))
+              for id in $ids; do
+                wanted="${wanted%%" $id "*} ${wanted#*" $id "}"
+              done
+            fi
+          elif [ -n "$legacy" ] && [ -z "$legacy_fetched" ]; then
+            if remote_git fetch --quiet --no-tags "$source" \
+              +refs/heads/entire/checkpoints/v1:refs/remotes/agent-review/entire/checkpoints/v1 > /dev/null 2>&1; then
+              echo "Fetched the legacy Entire branch entire/checkpoints/v1 from $source."
+              legacy_fetched=1
+            fi
+          fi
+        done
+        if [ "$fetched" -eq 0 ] && [ -z "$legacy_fetched" ]; then
+          echo "No Entire checkpoints fetched: the merge request's project has none of the $checkpoint_count named, or it could not be read."
+        fi
+      }
+
+      fetch_sources=origin
+      if [ -n "${CI_MERGE_REQUEST_SOURCE_PROJECT_ID:-}" ] \
+        && [ "$CI_MERGE_REQUEST_SOURCE_PROJECT_ID" != "${CI_PROJECT_ID:-}" ]; then
+        fork="${CI_MERGE_REQUEST_SOURCE_PROJECT_URL:-}"
+        case "$fork/" in
+          https://?*/?*/) ;;
+          *) fork="" ;;
+        esac
+        case "$fork/" in
+          *[!A-Za-z0-9._:/-]* | */./* | */../*) fork="" ;;
+        esac
+        if [ -n "$fork" ]; then
+          fetch_sources="$fork.git origin"
+        else
+          echo "Not fetching from the merge request's source project: its URL is not valid."
+        fi
+      fi
+
+      # A merged results pipeline checks out a merge commit, so the head is
+      # the source branch SHA when GitLab sets it.
+      base="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}"
+      head="${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-${CI_COMMIT_SHA:-}}"
+      case "$base" in "" | *[!0123456789abcdef]*) base="" ;; esac
+      case "$head" in "" | *[!0123456789abcdef]*) head="" ;; esac
+      review_range=""
+      if [ -n "$base" ] && [ -n "$head" ]; then
+        review_range="$base..$head"
+      else
+        echo "No merge request diff base, so review runs without --commits."
+      fi
+
+      if [ "$[[ inputs.review-note ]]" = true ]; then
+        fetch_ref refs/notes/agent-strace "review note"
+      fi
+      if [ "$[[ inputs.git-ai ]]" = true ] && [ -n "$review_range" ]; then
+        fetch_ref refs/notes/ai "git-ai notes"
+      fi
+
+      checkpoint_ids=""
+      if [ "$[[ inputs.entire ]]" = true ] && [ -n "$review_range" ]; then
+        checkpoint_ids="$(git log --max-count=500 \
+          --format='%(trailers:key=Entire-Checkpoint,valueonly)' "$review_range" -- 2> /dev/null \
+          | LC_ALL=C grep -E '^([0123456789abcdef]{12}|[01234567][0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25})$' \
+          | awk '!seen[$0]++' | head -n 50)" || true
+      fi
+      if [ -n "$checkpoint_ids" ]; then
+        # review --entire refuses a range of more than 500 commits.
+        commits="$(git rev-list --count --max-count=501 "$review_range" -- 2> /dev/null)" || commits=501
+        if [ "$commits" -gt 500 ]; then
+          echo "The merge request has more than 500 commits, so Entire checkpoints are not fetched or read."
+          checkpoint_ids=""
+        fi
+      fi
+      if [ -n "$checkpoint_ids" ]; then
+        checkpoint_count="$(printf '%s\n' "$checkpoint_ids" | wc -l | tr -d ' ')"
+        fetch_checkpoints
+      fi
+    - |
+      # Evidence order: linked agent-trace sessions, then Entire checkpoints,
+      # then the review note. review's exit code is the job's result.
+      set -- review --junit "$AGENT_REVIEW_JUNIT"
+      if [ -n "$AGENT_REVIEW_TRACE_DIR" ]; then
+        set -- --trace-dir "$AGENT_REVIEW_TRACE_DIR" "$@"
+      fi
+      if [ -n "$AGENT_REVIEW_FAIL_ON" ]; then
+        set -- "$@" --fail-on "$AGENT_REVIEW_FAIL_ON"
+      fi
+      if [ -n "$AGENT_REVIEW_MIN_CONFIDENCE" ]; then
+        set -- "$@" --min-confidence "$AGENT_REVIEW_MIN_CONFIDENCE"
+      fi
+      if [ -n "$review_range" ]; then
+        set -- "$@" --commits "$review_range"
+      fi
+      if [ -n "$checkpoint_ids" ]; then
+        set -- "$@" --entire
+      fi
+      if [ "$[[ inputs.review-note ]]" = true ]; then
+        set -- "$@" --from-note
+      fi
+      if [ "$[[ inputs.strict-links ]]" = true ]; then
+        set -- "$@" --strict-links
+      fi
+      agent-strace "$@" $[[ inputs.args ]]
+  artifacts:
+    when: always
+    reports:
+      junit: $[[ inputs.junit ]]

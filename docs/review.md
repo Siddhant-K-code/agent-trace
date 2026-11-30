@@ -440,7 +440,7 @@ with `session_id` and `link`. With `--entire` or `--from-note`, the Entire
 checkpoints or the review note are then read in its place, as when no session
 is linked. A review note is not a session: one found by a weak note link is
 still read, at `low` evidence confidence. In the Action, set
-`review-strict-links: "true"`.
+`review-strict-links: "true"`; in the GitLab component, `strict-links: true`.
 
 Without strict links, a weak link caps every finding at `low`, so it cannot
 fail the default threshold. With strict links, a refused session leaves every
@@ -935,28 +935,35 @@ file. When `review` exits `2`, no file is written.
 | Bitbucket Cloud | The minimum successful builds merge check. It blocks the merge on Premium and warns on other plans. | Write the file under `test-results/`, which Pipelines reads automatically |
 | Gerrit with Jenkins | A submit requirement on the `Verified` label, voted from the build result (for example by the Gerrit Trigger plugin) | The `junit` step |
 
-GitLab:
+GitLab: include the [`agent-review` component](#gitlab-component) from a
+release tag, with `workflow: rules` in `.gitlab-ci.yml` so that GitLab creates
+merge request pipelines (see [the component](#gitlab-component)).
 
 ```yaml
-agent-review:
-  image: python:3.12
+workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  script:
-    - pip install agent-strace
-    - agent-strace review --junit agent-review.junit.xml
-  artifacts:
-    when: always
-    reports:
-      junit: agent-review.junit.xml
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+include:
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.130.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
 
 ```yaml
+steps:
+- checkout: self
+  fetchDepth: 0
+  persistCredentials: true
 - bash: |
     pip install agent-strace
-    agent-strace review --branch "${SYSTEM_PULLREQUEST_SOURCEBRANCH#refs/heads/}" \
+    git fetch --no-tags origin '+refs/notes/*:refs/notes/*' \
+      '+refs/entire/checkpoints/*:refs/entire/checkpoints/*' || true
+    agent-strace review --from-note --entire \
+      --commits "origin/${SYSTEM_PULLREQUEST_TARGETBRANCH#refs/heads/}..HEAD" \
       --junit "$(Build.ArtifactStagingDirectory)/agent-review.junit.xml"
   displayName: Agent review
 - task: PublishTestResults@2
@@ -976,19 +983,106 @@ pipelines:
       - step:
           name: Agent review
           image: python:3.12
+          clone:
+            depth: full
           script:
             - pip install agent-strace
-            - agent-strace review --branch "$BITBUCKET_BRANCH" --junit test-results/agent-review.xml
+            - git fetch --no-tags origin '+refs/notes/*:refs/notes/*' '+refs/entire/checkpoints/*:refs/entire/checkpoints/*' || true
+            - agent-strace review --from-note --entire --commits "origin/$BITBUCKET_PR_DESTINATION_BRANCH..HEAD" --junit test-results/agent-review.xml
 ```
 
-The GitLab and Bitbucket default images have no Python 3 `pip`, so the
-snippets set `image: python:3.12`.
+The Bitbucket default image has no Python 3 `pip`, so the snippet sets
+`image: python:3.12`. The component does the same on GitLab.
 
 The job must see the sessions: commit `.agent-traces`, restore it before the
-step, or fetch a [review note](#review-notes) and add `--from-note`. Azure
-Pipelines and Bitbucket Pipelines build a merge commit, which carries no note,
-so there also pass `--commits origin/<target>..HEAD` and fetch enough history
-for that range (Azure checks out one commit unless `fetchDepth: 0` is set).
+step, or fetch a [review note](#review-notes) and add `--from-note`. A CI
+clone has no notes and no `refs/entire/` refs, so the snippets fetch them from
+`origin`. A fetch that finds nothing does not fail the step. `review` reads
+the pull request's branch, head commit and target branch from the CI
+variables (see [How sessions are linked](#how-sessions-are-linked)), so it
+finds the note on the head commit although Azure Pipelines and Bitbucket
+Pipelines build a merge commit. `--commits origin/<target>..HEAD` names the
+commits whose [Entire checkpoints](#review-prs-from-entire-users) and
+[git-ai notes](git-ai-and-agent-trace.md) are read. It needs the full
+history: `fetchDepth: 0` on Azure, `clone: depth: full` on Bitbucket. Azure
+removes the checkout's token after checkout unless `persistCredentials: true`
+is set. `--entire` reads at most 500 commits and exits `2` on a longer range,
+so drop it there.
+
+### GitLab component
+
+`templates/agent-review.yml` is a GitLab CI/CD component. It adds one job
+that runs on merge request pipelines with `GIT_DEPTH: "0"`. The job:
+
+1. installs the agent-strace version the release tag pins;
+2. fetches the review note, the git-ai notes and the Entire checkpoints that
+   `Entire-Checkpoint` trailers in the merge request name;
+3. runs `review --junit` with `--commits` from
+   `CI_MERGE_REQUEST_DIFF_BASE_SHA` to the source branch head, `--from-note`,
+   and `--entire` when a trailer names a checkpoint;
+4. uploads the report with `artifacts:reports:junit`, even when the job fails.
+
+`review`'s exit code is the job's result.
+
+GitLab creates a merge request pipeline only when rules in `.gitlab-ci.yml`
+itself match `merge_request_event`. Rules in an included file, such as the
+job's own, do not count, so without them the job never runs. Add
+`workflow: rules` next to the `include`. The ones below run merge request
+pipelines, and branch pipelines only for branches with no open merge request.
+Set inputs under the `include`:
+
+```yaml
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+include:
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.130.0/templates/agent-review.yml'
+    inputs:
+      fail-on: missing,partial
+```
+
+| Input | Default | Description |
+|---|---|---|
+| `job-name` | `agent-review` | Name of the job |
+| `stage` | `test` | Stage the job runs in |
+| `image` | `python:3.12` | Image with Python, pip and git |
+| `version` | the tag's version | agent-strace version to install. Empty installs the latest. Use a version no older than the tag: older versions reject review flags the job passes, such as `--junit`, and the job then fails. |
+| `trace-dir` | `.agent-traces` | Directory of committed or restored sessions |
+| `fail-on`, `min-confidence` | empty | Passed as `--fail-on` and `--min-confidence`. Empty uses the [threshold](#threshold) from `.agent-strace.yaml`, then the defaults. |
+| `review-note` | `true` | Fetch `refs/notes/agent-strace` and pass `--from-note` |
+| `entire` | `true` | Fetch the named Entire checkpoints and pass `--entire` |
+| `git-ai` | `true` | Fetch `refs/notes/ai` for the git-ai notes |
+| `strict-links` | `false` | Pass `--strict-links`. See [strict links](#strict-links). |
+| `junit` | `agent-review.junit.xml` | Path of the JUnit report |
+| `args` | empty | More `review` arguments, as shell words |
+
+The head is `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` in a merged results
+pipeline, else `CI_COMMIT_SHA`. Like the [GitHub Action](#evidence-order),
+the job fetches exact refs only, from the merge request's source project and
+then `origin`, with no credential prompt and at most 120 seconds per fetch.
+A failed fetch prints a notice and never fails the job. Each named checkpoint
+is fetched from the first of those projects that has it, so checkpoints split
+between a fork and the parent project are all fetched. At most 50 checkpoints
+are fetched. When a project has none of the checkpoints still missing but has
+the `entire/checkpoints/v1` branch, the first such branch is fetched into
+`refs/remotes/agent-review/entire/checkpoints/v1`. Over 500 commits, the job
+prints a notice and neither fetches nor reads checkpoints. Without a diff
+base, `review` runs without `--commits`, so only the review note is fetched.
+
+A merge request from a fork runs its pipeline in the fork project, with the
+fork's CI/CD settings and variables, unless a member of the parent project
+runs it in the parent from the merge request's **Pipelines** tab. Either way
+the job comes from the `.gitlab-ci.yml` on the fork's branch, which the
+merge request can change, so check changes to it before you rely on the
+result.
+
+The repository is on GitHub, so `include:remote` reads the file from the
+release tag. It uses the CI/CD component layout, `spec:inputs` in
+`templates/`, but is not published in the GitLab CI/CD Catalog.
 
 ### Change record
 
@@ -1068,7 +1162,8 @@ example when no recorded session wrote one of its files, it:
 
 Set `review-note: "false"` to turn this off. To fetch from a private
 repository, `actions/checkout` must keep its credentials, which is its
-default.
+default. The [GitLab component](#gitlab-component) fetches the note and
+passes `--from-note` too, unless its `review-note` input is `false`.
 
 The lookup checks the PR head commit, then the commits of `review-commits`,
 newest first. For each commit it uses:
@@ -1157,7 +1252,8 @@ with `fetch-depth: 0`. With
 `review-fetch-agent-refs` at its default, `auto`, the Action fetches the
 checkpoints that the trailers name from the pull request head repository,
 including a fork. When a named checkpoint is in the clone, the check runs
-with `--entire`. See [Evidence order](#evidence-order).
+with `--entire`. See [Evidence order](#evidence-order). On GitLab, the
+[`agent-review` component](#gitlab-component) does the same.
 
 A session linked by name, by branch or by the pull request's changed files
 takes precedence, so a branch with agent-strace sessions is reviewed from
