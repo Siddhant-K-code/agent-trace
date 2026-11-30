@@ -98,6 +98,7 @@ from .policy_backtest import (
 from .pr_comment import cmd_pr_comment
 from .disclosure_check import add_disclosure_arguments as add_review_disclosure_arguments
 from .reviewability import add_artifact_arguments as add_review_artifact_arguments
+from .reviewability import add_link_arguments as add_review_link_arguments
 from .reviewability import add_threshold_arguments as add_review_threshold_arguments
 from .reviewability import cmd_review
 from .review_gate import add_gate_arguments as add_review_gate_arguments
@@ -2890,6 +2891,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_review_threshold_arguments(p_pr_comment)
     add_review_disclosure_arguments(p_pr_comment)
     add_review_artifact_arguments(p_pr_comment)
+    add_review_link_arguments(p_pr_comment)
     add_external_arguments(p_pr_comment)
     add_note_arguments(p_pr_comment, publish=False)
     p_pr_comment.add_argument(
@@ -2919,6 +2921,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_review_threshold_arguments(p_review)
     add_review_disclosure_arguments(p_review)
     add_review_artifact_arguments(p_review)
+    add_review_link_arguments(p_review)
     add_external_arguments(p_review)
     add_note_arguments(p_review, publish=True)
     p_review.add_argument(

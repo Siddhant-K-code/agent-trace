@@ -26,8 +26,13 @@ from agent_trace.pr_comment import (
     _safe_code_text,
     _safe_text,
     cmd_pr_comment,
+    merge_group_range,
+    merge_queue_branch,
+    merge_queue_head_ref,
+    merge_queue_pull_request,
     post_or_update_comment,
     render_comment,
+    resolve_merge_queue_branch,
     resolve_target,
     select_sessions,
     summarize_session,
@@ -674,6 +679,101 @@ class TestTargetResolution(unittest.TestCase):
         )
         self.assertEqual(target.number, 7)
         self.assertIn("group%2Fsub%2Frepo", opener.requests[0][0].full_url)
+
+
+_QUEUE_SHA = "a" * 40
+_QUEUE = f"gh-readonly-queue/main/pr-42-{_QUEUE_SHA}"
+
+
+class TestMergeQueue(unittest.TestCase):
+    """A GitHub merge queue job reviews the pull request it is merging."""
+
+    def env(self, **values):
+        base = {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REF": f"refs/heads/{_QUEUE}",
+                "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "owner/repo",
+                "GITHUB_TOKEN": "secret", "GITHUB_API_URL": "https://api.github.com"}
+        return patch.dict(os.environ, {**base, **values}, clear=True)
+
+    def test_queue_branch_names_the_pull_request(self):
+        self.assertEqual(merge_queue_pull_request(_QUEUE), 42)
+        self.assertEqual(merge_queue_pull_request(f"refs/heads/{_QUEUE}"), 42)
+        self.assertEqual(merge_queue_pull_request(f"gh-readonly-queue/release/v1/pr-7-{'b' * 64}"), 7)
+        for name in ("main", "feature/pr-42", f"gh-readonly-queue/main/pr-0-{_QUEUE_SHA}",
+                     f"gh-readonly-queue/main/pr-42-{'a' * 39}", f"gh-readonly-queue/pr-42-{_QUEUE_SHA}",
+                     f"x/gh-readonly-queue/main/pr-42-{_QUEUE_SHA}"):
+            with self.subTest(name=name):
+                self.assertIsNone(merge_queue_pull_request(name))
+
+    def test_queue_branch_falls_back_to_github_ref_only_in_a_merge_group(self):
+        with self.env():
+            self.assertEqual(merge_queue_branch(_QUEUE), _QUEUE)
+            self.assertEqual(merge_queue_branch("HEAD"), f"refs/heads/{_QUEUE}")
+        with self.env(GITHUB_EVENT_NAME="pull_request"):
+            self.assertEqual(merge_queue_branch("HEAD"), "")
+        with self.env(GITHUB_REF="refs/heads/main"):
+            self.assertEqual(merge_queue_branch("HEAD"), "")
+
+    def test_head_ref_is_read_from_the_pull_request(self):
+        opener = _Opener({"head": {"ref": "feature/auth"}})
+        with self.env():
+            self.assertEqual(merge_queue_head_ref("HEAD", opener=opener), "feature/auth")
+        request = opener.requests[0][0]
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.full_url, "https://api.github.com/repos/owner/repo/pulls/42")
+        self.assertEqual(request.get_header("Authorization"), "Bearer secret")
+
+    def test_head_ref_is_not_read_outside_a_merge_queue_job(self):
+        opener = _Opener()
+        with self.env(GITHUB_ACTIONS=""):
+            self.assertEqual(merge_queue_head_ref(_QUEUE, opener=opener), "")
+        with self.env(GITHUB_EVENT_NAME="push"):
+            self.assertEqual(merge_queue_head_ref("feature", opener=opener), "")
+        self.assertEqual(opener.requests, [])
+
+    def test_unreadable_head_ref_raises(self):
+        for payload in ({}, {"head": {}}, {"head": {"ref": "a b"}}, {"head": {"ref": "x\x1b"}},
+                        {"head": {"ref": ["main"]}}, []):
+            with self.subTest(payload=payload), self.env():
+                with self.assertRaises(PRCommentError):
+                    merge_queue_head_ref("HEAD", opener=_Opener(payload))
+        with self.env(GITHUB_REPOSITORY="not a repo"), self.assertRaises(PRCommentError):
+            merge_queue_head_ref("HEAD", opener=_Opener())
+
+    def test_resolve_warns_and_keeps_the_queue_branch(self):
+        stderr = io.StringIO()
+        error = urllib.error.HTTPError("https://api.github.com", 404, "Not Found", {}, None)
+        with self.env(), patch("sys.stderr", stderr):
+            self.assertEqual(
+                resolve_merge_queue_branch("HEAD", prog="review", opener=_Opener(error)),
+                f"refs/heads/{_QUEUE}",
+            )
+        self.assertIn("review: cannot read the head branch of pull request #42", stderr.getvalue())
+        self.assertIn("linked by the files it changes", stderr.getvalue())
+        with self.env():
+            self.assertEqual(resolve_merge_queue_branch(
+                "HEAD", prog="review", opener=_Opener({"head": {"ref": "feature"}})), "feature")
+        with self.env(GITHUB_EVENT_NAME="push"):
+            self.assertEqual(resolve_merge_queue_branch("feature", prog="review"), "feature")
+
+    def test_merge_group_range_reads_the_event(self):
+        base, head = "b" * 40, "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "event.json"
+            cases = (
+                ({"merge_group": {"base_sha": base, "head_sha": head}}, f"{base}...{head}"),
+                ({"merge_group": {"base_sha": base}}, ""),
+                ({"merge_group": {"base_sha": "--output=x", "head_sha": head}}, ""),
+                ({"merge_group": {"base_sha": 1, "head_sha": head}}, ""),
+                ({"merge_group": "main"}, ""),
+                ({"pull_request": {}}, ""),
+            )
+            for payload, expected in cases:
+                with self.subTest(payload=payload):
+                    path.write_text(json.dumps(payload))
+                    with self.env(GITHUB_EVENT_PATH=str(path)):
+                        self.assertEqual(merge_group_range(), expected)
+            with self.env():
+                self.assertEqual(merge_group_range(), "")
 
 
 class TestCommentPosting(unittest.TestCase):

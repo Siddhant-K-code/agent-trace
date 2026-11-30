@@ -15,7 +15,9 @@
 #   REVIEW_COMMITS           --commits range for the check, the session link
 #                            and cognitive debt; refs/notes/ai is fetched for
 #                            its git-ai notes, and the Entire checkpoints its
-#                            trailers name
+#                            trailers name. Empty in a merge_group run means
+#                            the event's base_sha..head_sha when both commits
+#                            are in the clone
 #   REVIEW_FETCH_AGENT_REFS  auto (default), true, or false: false fetches neither
 #                            refs/notes/ai nor Entire checkpoints
 #   REVIEW_OTEL_LOGS         --otel-logs Claude Code OTel export (check)
@@ -25,8 +27,12 @@
 #   REVIEW_NOTE              true (default) to fetch refs/notes/agent-strace and
 #                            read the review note when no session is found (check)
 #   REVIEW_DISCLOSURE        --disclosure off, report, or check, empty uses config (check)
+#   REVIEW_STRICT_LINKS      true to pass --strict-links, so a session linked by
+#                            time, another branch, or an unknown repository is
+#                            refused; false (default)
 #   COGNITIVE_DEBT_MODE      false, report, check, or auto (default): auto is false
-#                            on pull_request and pull_request_target, else report
+#                            on pull_request, pull_request_target and
+#                            merge_group, else report
 #   ARTIFACT_URL             https URL of the uploaded evidence artifact (check)
 #   REVIEW_POST_COMMENT      true to post or update the PR comment (check)
 #   PR_COMMENT_FAILURE       warning to report a failed post as a warning and
@@ -43,6 +49,7 @@ dir="${PR_EVIDENCE_DIR:-$base_tmp/agent-trace-pr-evidence}"
 output_file="${GITHUB_OUTPUT:-/dev/null}"
 cognitive_mode="${COGNITIVE_DEBT_MODE:-auto}"
 note_mode="${REVIEW_NOTE:-true}"
+strict_mode="${REVIEW_STRICT_LINKS:-false}"
 fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"
 notes_ref="refs/notes/agent-strace"
 git_ai_ref="refs/notes/ai"
@@ -78,13 +85,14 @@ has_sessions() {
 }
 
 # cognitive-debt reads GitHub reviews of merged pull requests only, so before
-# merge it cannot see the review. auto turns it off on a pull request event.
+# merge it cannot see the review. auto turns it off on a pull request event
+# and in a merge queue, where the pull request is not merged yet.
 check_cognitive_mode() {
   case "$cognitive_mode" in
     false | report | check) ;;
     auto)
       case "${GITHUB_EVENT_NAME:-}" in
-        pull_request | pull_request_target)
+        pull_request | pull_request_target | merge_group)
           cognitive_mode=false
           echo "Cognitive debt is off on ${GITHUB_EVENT_NAME}: it does not read open pull requests, so it cannot see this review. Run it on the default branch after merge or on a schedule."
           ;;
@@ -112,11 +120,14 @@ if isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", sid):
 }
 
 # Print the ID of the session review links, with the review-commits range
-# the check uses, or nothing when no session is linked.
+# and link mode the check uses, or nothing when no session is linked.
 linked_session() {
   local review_args=(--format json --fail-on none)
   if [ -n "${REVIEW_COMMITS:-}" ]; then
     review_args+=(--commits "$REVIEW_COMMITS")
+  fi
+  if [ "$strict_mode" = "true" ]; then
+    review_args+=(--strict-links)
   fi
   agent-strace --trace-dir "$trace_dir" review "${review_args[@]}" 2>/dev/null | first_session
 }
@@ -208,6 +219,48 @@ check_note_mode() {
       exit 2
       ;;
   esac
+}
+
+check_strict_mode() {
+  case "$strict_mode" in
+    true | false) ;;
+    *)
+      echo "::error::review-strict-links must be true or false."
+      exit 2
+      ;;
+  esac
+}
+
+# In a merge_group run with review-commits empty, set REVIEW_COMMITS to the
+# commits the merge group adds: base_sha..head_sha from the event payload,
+# when both commits are in the clone. $1 is "notice" to report a range that
+# cannot be read as a workflow notice.
+merge_group_commits() {
+  local range prefix=""
+  [ -z "${REVIEW_COMMITS:-}" ] && [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ] || return 0
+  [ "${1:-}" = "notice" ] && prefix="::notice::"
+  range="$(python3 -c '
+import json, re, sys
+try:
+    group = json.load(open(sys.argv[1], encoding="utf-8"))["merge_group"]
+    base, head = group["base_sha"], group["head_sha"]
+except Exception:
+    sys.exit(0)
+sha = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+if isinstance(base, str) and isinstance(head, str) and sha.fullmatch(base) and sha.fullmatch(head):
+    print(base + ".." + head)
+' "${GITHUB_EVENT_PATH:-}" 2>/dev/null)"
+  if [ -z "$range" ]; then
+    echo "${prefix}review-commits is empty and the merge_group event names no base and head commit, so no commit range is read."
+    return 0
+  fi
+  if ! git cat-file -e "${range%%..*}^{commit}" 2>/dev/null \
+    || ! git cat-file -e "${range##*..}^{commit}" 2>/dev/null; then
+    echo "${prefix}review-commits is empty and the merge group's commits are not in this clone, so no commit range is read. Check out with fetch-depth: 0."
+    return 0
+  fi
+  REVIEW_COMMITS="$range"
+  echo "review-commits is empty; reading the merge group's commits $range."
 }
 
 check_fetch_mode() {
@@ -498,7 +551,9 @@ cognitive_debt() {
 
 prepare() {
   check_cognitive_mode
+  check_strict_mode
   check_fetch_mode
+  merge_group_commits
   mkdir -p "$dir" || exit 2
   rm -f "$packet" "$debt_json" "$debt_badge" "$review_json" "$review_md"
   emit artifacts-dir "$dir"
@@ -557,7 +612,9 @@ prepare() {
 check() {
   check_cognitive_mode
   check_note_mode
+  check_strict_mode
   check_fetch_mode
+  merge_group_commits notice
   mkdir -p "$dir" || exit 2
 
   args=()
@@ -598,6 +655,9 @@ check() {
   fi
   if [ -n "${REVIEW_DISCLOSURE:-}" ]; then
     args+=(--disclosure "$REVIEW_DISCLOSURE")
+  fi
+  if [ "$strict_mode" = "true" ]; then
+    args+=(--strict-links)
   fi
   args+=(--evidence-packet "$packet")
   if [ "$cognitive_mode" != "false" ]; then
