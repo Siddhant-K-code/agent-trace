@@ -57,7 +57,13 @@ from pathlib import Path
 from typing import Any
 
 from .fileutil import file_lock, write_atomic
-from .http_post import no_redirect_opener, origin_redirect_hint, redirect_hint, same_origin_opener
+from .http_post import (
+    no_redirect_opener,
+    origin_redirect_hint,
+    printable_ascii,
+    redirect_hint,
+    same_origin_opener,
+)
 from .inert import inert
 from .store import resolve_trace_dir
 from .workspace import create_workspace, list_workspaces
@@ -419,6 +425,12 @@ def cmd_apply(args: argparse.Namespace) -> int:
     server = getattr(args, "server", "") or ""
     auth_key = getattr(args, "auth_key", "") or ""
     base_dir = getattr(args, "dir", None) or resolve_trace_dir(getattr(args, "trace_dir", None))
+
+    if server and auth_key and not printable_ascii(auth_key):
+        sys.stderr.write(
+            "--auth-key holds a character that is not printable ASCII, such as a newline\n"
+        )
+        return 1
 
     cfg = load_config(config_path)
     if not cfg:

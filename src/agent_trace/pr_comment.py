@@ -37,7 +37,7 @@ from .event_data import (
 )
 from .explain import explain_session
 from .failures import count_session_errors
-from .http_post import no_redirect_opener, redirect_hint, same_origin_opener
+from .http_post import no_redirect_opener, printable_ascii, redirect_hint, same_origin_opener
 from .inert import inert
 from .lint import lint_session
 from .models import (
@@ -1111,6 +1111,11 @@ def _request_json(
     opener: Callable[..., Any] | None = None,
     token_header: str = "",
 ) -> Any:
+    if token and not printable_ascii(token):
+        raise PRCommentError(
+            f"{platform.title()} API request not sent: the token holds a character "
+            "that is not printable ASCII, such as a newline"
+        )
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
         "Accept": "application/vnd.github+json" if platform == "github" else "application/json",

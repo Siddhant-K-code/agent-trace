@@ -720,6 +720,19 @@ class TestExportMetricsToOtlp(unittest.TestCase):
 
         self.assertFalse(result)
 
+    def test_unsendable_header_is_not_shown(self):
+        # http.client refused the header with a ValueError that repeated it,
+        # and export crashed with a traceback that showed the key.
+        _add_session(self.store, "m5")
+        cfg = OtlpMetricsConfig(
+            endpoint="http://127.0.0.1:9",
+            headers={"Authorization": "Bearer top-secret\nX: y"},
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertFalse(export_metrics_to_otlp(self.store, ["m5"], cfg))
+        self.assertEqual(stderr.getvalue(), "OTLP metrics export failed: ValueError\n")
+
 
 class TestPostsRefuseRedirects(unittest.TestCase):
     """A followed redirect re-sent the POST as a GET with no body and the key."""

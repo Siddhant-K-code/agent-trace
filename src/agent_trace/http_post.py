@@ -98,6 +98,16 @@ def otlp_traces_url(url: str) -> str:
     return f"{rest[:path_start]}{path}{question_mark}{query}{hash_mark}{fragment}"
 
 
+def printable_ascii(value: str) -> bool:
+    """Tell whether *value* is non-empty printable ASCII.
+
+    Any HTTP header can carry such a value. http.client refuses some other
+    values with a ValueError that repeats the whole header, so a token sent
+    in one must pass this check before the request is made.
+    """
+    return bool(value) and all(" " <= ch <= "~" for ch in value)
+
+
 def parse_header(header: str) -> tuple[str, str]:
     """Return the name and value of a ``NAME: VALUE`` header.
 
@@ -120,7 +130,7 @@ def parse_header(header: str) -> tuple[str, str]:
         )
     if not value:
         raise ValueError("its value is empty")
-    if not all(" " <= ch <= "~" for ch in value):
+    if not printable_ascii(value):
         raise ValueError("its value must contain only printable ASCII")
     return name, value
 
