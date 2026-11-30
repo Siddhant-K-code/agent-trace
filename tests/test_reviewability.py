@@ -52,7 +52,9 @@ from agent_trace.reviewability import (
     pr_changed_files,
     read_cognitive_debt,
     render_markdown,
+    report_by_evidence_order,
     runner_summaries,
+    strict_link_split,
 )
 from agent_trace.review_note import NOTE_LEAD, NOTES_REF, TRUST_TEXT, report_with_note
 from agent_trace.line_attribution import NOTES_REF as GIT_AI_REF
@@ -1487,6 +1489,135 @@ class TestFileOverlapLinking(_StoreCase):
     def link(self, *requested: str, changed=None):
         return link_sessions(self.store, requested, branch=BRANCH, changed_files=changed)
 
+    def test_merge_group_event_names_the_changed_files(self):
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"merge_group": {
+            "base_sha": self.base, "head_sha": self.git("rev-parse", "HEAD")}}))
+        with patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(event)}):
+            self.assertEqual(pr_changed_files(), ("src/api.py", "src/auth.py"))
+            # An explicit range still wins.
+            self.assertIsNone(pr_changed_files("HEAD..HEAD"))
+
+    def test_a_merge_queue_branch_is_not_a_recorded_branch(self):
+        self.session("othr00000001", "src/auth.py", start=HEAD_TIME - 10, branch="feature/other")
+        changed = pr_changed_files(self.range)
+        queue = f"gh-readonly-queue/main/pr-42-{'a' * 40}"
+        self.assertEqual(
+            link_sessions(self.store, (), branch=queue, changed_files=changed),
+            [LinkedSession("othr00000001", "file_overlap_unverified")],
+        )
+        self.assertEqual(
+            link_sessions(self.store, (), branch="feature/x", changed_files=changed),
+            [LinkedSession("othr00000001", "file_overlap_other_branch")],
+        )
+
+    def test_strict_links_keep_only_strong_links(self):
+        links = ("explicit", "branch", "file_overlap", "entire_checkpoint", "commit_time",
+                 "latest", "file_overlap_unverified", "file_overlap_other_branch")
+        kept, refused = strict_link_split([LinkedSession(link, link) for link in links])
+        self.assertEqual([item.link for item in kept], list(links[:4]))
+        self.assertEqual([item.link for item in refused], list(links[4:]))
+
+    def test_strict_links_refuse_a_weak_link(self):
+        self.session("unkn00000001", "src/auth.py", start=HEAD_TIME - 10)
+        changed = pr_changed_files(self.range)
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("unkn00000001", "file_overlap_unverified")])
+
+        common = {"branch": BRANCH, "artifacts": None, "external": None,
+                  "changed_files": changed}
+        loose, _ = report_by_evidence_order(self.store, linked, Threshold(), **common)
+        self.assertEqual(loose.to_dict()["evidence"], "weak")
+        self.assertNotIn("strict_links", loose.to_dict())
+        self.assertNotIn("refused_sessions", loose.to_dict())
+
+        report, source = report_by_evidence_order(self.store, linked, Threshold(),
+                                                  strict_links=True, **common)
+        self.assertEqual(source, "sessions")
+        payload = report.to_dict()
+        self.assertEqual((payload["evidence"], payload["sessions"], payload["strict_links"]),
+                         ("none", [], True))
+        self.assertEqual(payload["refused_sessions"],
+                         [{"session_id": "unkn00000001", "link": "file_overlap_unverified"}])
+        self.assertEqual({(f.status, f.confidence) for f in report.findings},
+                         {("inconclusive", "low")})
+        markdown = render_markdown(report)
+        self.assertIn("--strict-links refused 1 weakly linked session.", markdown)
+        self.assertIn("**Strict links.** Refused 1 weakly linked session, not reviewed:", markdown)
+        self.assertIn("`unkn00000001`", markdown)
+        text = io.StringIO()
+        format_text(report, text)
+        self.assertIn("Refused:   unkn00000001 (", text.getvalue())
+        self.assertIn("; --strict-links)", text.getvalue())
+
+        # A strong link is reviewed as before.
+        strong, _ = report_by_evidence_order(
+            self.store, [LinkedSession("unkn00000001", "explicit")], Threshold(),
+            strict_links=True, **common,
+        )
+        self.assertEqual((strong.to_dict()["evidence"], strong.to_dict()["refused_sessions"]),
+                         ("linked", []))
+        self.assertNotIn("Strict links", render_markdown(strong))
+
+    def run_review(self, *argv: str, **env) -> tuple[int, str, str]:
+        args = build_parser().parse_args(["--trace-dir", self.tmp.name, "review", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env), redirect_stdout(out), redirect_stderr(err):
+            code = cmd_review(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_strict_links_gate_fails_without_a_strong_link(self):
+        self.session("near00000001", "", start=HEAD_TIME - 10)
+        gate = ("--commits", self.range, "--fail-on", "inconclusive", "--min-confidence", "low",
+                "--findings", "evidence", "--format", "json")
+        code, out, _ = self.run_review(*gate)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["sessions"],
+                         [{"session_id": "near00000001", "link": "commit_time"}])
+        code, out, _ = self.run_review("--strict-links", *gate)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["failing"], ["evidence"])
+        code, _, err = self.run_review("--strict-links", "--publish-note")
+        self.assertEqual(code, 2)
+        self.assertIn("nothing to publish", err)
+
+    def merge_queue_env(self) -> dict[str, str]:
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "--detach")
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"merge_group": {"base_sha": self.base, "head_sha": head}}))
+        # Outside GitHub Actions the pull request's head branch is never read.
+        return {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_ACTIONS": "",
+                "GITHUB_REF": f"refs/heads/gh-readonly-queue/main/pr-42-{head}",
+                "GITHUB_EVENT_PATH": str(event)}
+
+    def test_merge_queue_review_links_the_queued_changes(self):
+        self.session("mine00000001", "src/auth.py", start=HEAD_TIME - 10,
+                     repo="https://github.com/owner/repo")
+        code, out, err = self.run_review("--strict-links", "--format", "json",
+                                         **self.merge_queue_env())
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["sessions"],
+                         [{"session_id": "mine00000001", "link": "file_overlap"}])
+        self.assertEqual(payload["refused_sessions"], [])
+        scope = next(f for f in payload["findings"] if f["name"] == "scope")
+        self.assertEqual(scope["facts"]["pr_files_not_written"], ["src/api.py"])
+
+    def test_an_unresolved_queue_branch_confirms_no_recorded_branch(self):
+        # The remote matches, but the queue cannot say which branch the
+        # pull request is, so a session recorded on another branch stays weak.
+        self.session("othr00000001", "src/auth.py", start=HEAD_TIME - 10,
+                     branch="feature/other", repo="https://github.com/owner/repo")
+        code, out, err = self.run_review("--strict-links", "--format", "json",
+                                         **self.merge_queue_env())
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["sessions"], [])
+        self.assertEqual(payload["refused_sessions"],
+                         [{"session_id": "othr00000001", "link": "file_overlap_unverified"}])
+        self.assertEqual(payload["evidence"], "none")
+
     def test_changed_files_from_a_range_or_the_base_branch(self):
         self.assertEqual(pr_changed_files(self.range), ("src/api.py", "src/auth.py"))
         self.assertEqual(pr_changed_files(f"{self.base}...HEAD"), ("src/api.py", "src/auth.py"))
@@ -2073,6 +2204,13 @@ class TestAction(unittest.TestCase):
         self.assertNotIn("eval ", script)
         self.assertNotIn("\u2014", script)
 
+    def test_strict_links_and_merge_queue_token_reach_both_steps(self):
+        action = (ROOT / "action.yml").read_text()
+        self.assertIn("  review-strict-links:\n", action)
+        self.assertEqual(action.count("REVIEW_STRICT_LINKS: ${{ inputs.review-strict-links }}"), 2)
+        prepare = action.split('scripts/pr-evidence.sh" prepare')[0].rsplit("\n    - name:", 1)[1]
+        self.assertIn("GITHUB_TOKEN: ${{ inputs.github-token }}", prepare)
+
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
 class TestActionScript(unittest.TestCase):
@@ -2222,7 +2360,7 @@ class TestActionScript(unittest.TestCase):
     def test_cognitive_debt_auto_is_off_on_pull_request_events(self):
         _good_session(self.store)
         for env in ({}, {"COGNITIVE_DEBT_MODE": "auto"}):
-            for event in ("pull_request", "pull_request_target"):
+            for event in ("pull_request", "pull_request_target", "merge_group"):
                 with self.subTest(event=event, env=env):
                     self.log.unlink(missing_ok=True)
                     prepared = self.run_script("prepare", GITHUB_EVENT_NAME=event, **env)
@@ -2386,6 +2524,78 @@ class TestActionScript(unittest.TestCase):
         base = {"REVIEW_POST_COMMENT": "true", "PR_BASE_REPOSITORY": "o/r",
                 "PR_HEAD_REPOSITORY": "o/r"}
         return self.run_script("check", **{**base, **env})
+
+    def test_strict_links_reach_every_review_call(self):
+        _good_session(self.store)
+        for mode in ("prepare", "check"):
+            with self.subTest(mode=mode):
+                self.log.unlink(missing_ok=True)
+                loose = self.run_script(mode)
+                self.assertEqual(loose.returncode, 0, loose.stderr)
+                self.assertTrue(self.calls("review"))
+                for row in self.calls("review"):
+                    self.assertNotIn("--strict-links", row)
+                self.log.unlink(missing_ok=True)
+                strict = self.run_script(mode, REVIEW_STRICT_LINKS="true")
+                self.assertEqual(strict.returncode, 0, strict.stderr)
+                self.assertTrue(self.calls("review"))
+                for row in self.calls("review"):
+                    self.assertIn("--strict-links", row)
+        self.assertEqual(self.outputs()["evidence"], "linked")
+        self.log.unlink(missing_ok=True)
+        self.check_comment(REVIEW_STRICT_LINKS="true", SHIM_COMMENT_POSTED="1")
+        self.assertIn("--strict-links", self.calls("pr-comment")[0])
+        for mode in ("prepare", "check"):
+            bad = self.run_script(mode, REVIEW_STRICT_LINKS="yes")
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("::error::review-strict-links must be true or false.", bad.stdout)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_merge_group_reads_the_queued_commits(self):
+        base = self.init_repo()
+        self.git("commit", "-q", "--allow-empty", "-m", "queued change")
+        head = self.git("rev-parse", "HEAD")
+        event = Path(self.tmp.name) / "event.json"
+        env = {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_EVENT_PATH": str(event),
+               "GITHUB_HEAD_REF": "", "REVIEW_NOTE": "false"}
+
+        event.write_text(json.dumps({"merge_group": {"base_sha": base, "head_sha": head}}))
+        prepared = self.run_script("prepare", **env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertIn(f"review-commits is empty; reading the merge group's commits {base}..{head}.",
+                      prepared.stdout)
+        checked = self.run_script("check", **env)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        call = self.check_calls()[-1]
+        self.assertEqual(call[call.index("--commits") + 1], f"{base}..{head}")
+        # An explicit review-commits wins.
+        self.log.unlink(missing_ok=True)
+        self.run_script("check", REVIEW_COMMITS="HEAD..HEAD", **env)
+        call = self.check_calls()[-1]
+        self.assertEqual(call[call.index("--commits") + 1], "HEAD..HEAD")
+
+        cases = {
+            "not in this clone": {"base_sha": "a" * 40, "head_sha": "b" * 40},
+            "names no base and head commit": {"base_sha": base},
+        }
+        for message, group in cases.items():
+            with self.subTest(message=message):
+                event.write_text(json.dumps({"merge_group": group}))
+                self.log.unlink(missing_ok=True)
+                prepared = self.run_script("prepare", **env)
+                self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                self.assertIn(message, prepared.stdout)
+                self.assertNotIn("::notice::review-commits", prepared.stdout)
+                checked = self.run_script("check", **env)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertIn("::notice::review-commits is empty and the merge", checked.stdout)
+                self.assertNotIn("--commits", self.check_calls()[-1])
+        # Outside a merge queue the event is not read.
+        event.write_text(json.dumps({"merge_group": {"base_sha": base, "head_sha": head}}))
+        self.log.unlink(missing_ok=True)
+        pushed = self.run_script("check", **{**env, "GITHUB_EVENT_NAME": "push"})
+        self.assertNotIn("merge group", pushed.stdout)
+        self.assertNotIn("--commits", self.check_calls()[-1])
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_no_sessions_comment_needs_an_agent_signal(self):

@@ -3309,7 +3309,7 @@ agent-strace pr-comment [SESSION_ID] [--dry-run] [--platform github|gitlab]
                            [--artifact-url URL]
                            [--commits RANGE] [--otel-logs FILE]
                            [--agent-trace-records FILE]
-                           [--from-note] [--entire]
+                           [--from-note] [--entire] [--strict-links]
                            [--disclosure off|report|check] [--pr-body FILE]
 ```
 Post a structured session summary to the current branch's open pull request or
@@ -3368,6 +3368,7 @@ on macOS); paths outside it keep only their last three components.
 | `--agent-trace-records FILE` | With `--review`: add external evidence from [Agent Trace](git-ai-and-agent-trace.md) records. Ignored without `--review`. |
 | `--from-note` | With `--review` and no session linked: read the findings from the [review note](review.md#review-notes) on the head commit. The comment says they were reported by the author's machine. Exits 2 without `--review`. |
 | `--entire` | With `--review`, when no session is linked by name, by branch or by the pull request's changed files: read the findings from the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, as [`review --entire`](#entire-checkpoints-in-review) does. The comment says the findings read the Entire checkpoints named in the pull request's commits, which the author reports, and quotes no transcript text. When no checkpoint can be read, the comment is the one without `--entire`, which with `--from-note` reads the review note. Needs `--review` and `--commits`. Exits 2 otherwise, and for an invalid or unreadable `--commits` range or one of more than 500 commits, as `review --entire` does. |
+| `--strict-links` | With `--review`: refuse sessions linked only weakly, as [`review --strict-links`](#review) does. The comment lists them as refused and summarizes only the sessions kept. Exits 2 without `--review`. |
 | `--disclosure off\|report\|check` | With `--review`: the [disclosure check](review.md#disclosure). See [`review`](#review). |
 | `--pr-body FILE` | With `--review` and the disclosure check: the PR description to match. See [`review`](#review). |
 
@@ -3396,6 +3397,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--commits RANGE] [--otel-logs FILE]
                     [--agent-trace-records FILE]
                     [--publish-note | --from-note] [--entire]
+                    [--strict-links]
                     [--disclosure off|report|check] [--pr-body FILE]
                     [--junit FILE]
 ```
@@ -3426,6 +3428,7 @@ never printed. See [review.md](review.md).
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
 | `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. With `--from-note`, the review note is read when no checkpoint session is. Needs `--commits`; cannot be combined with `--publish-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
+| `--strict-links` | Review only agent-trace sessions named on the command line, matched by branch, or that wrote the pull request's files in this repository (`file_overlap`). A session linked by `commit_time`, `latest`, `file_overlap_other_branch` or `file_overlap_unverified` is refused: listed as refused, not reviewed, and with `--entire` or `--from-note` the Entire checkpoints or the review note are read in its place. Review notes are not session links, so a note found by a weak note link is still read, with `low` evidence confidence. With no session left every finding is `inconclusive`, which the default threshold passes. `--fail-on` replaces the default threshold, so fail such a pull request with a second, Evidence-only run: `--fail-on inconclusive --min-confidence low --findings evidence`. See [strict links](review.md#strict-links). |
 | `--junit FILE` | Also write the review as JUnit XML, for the test report and merge check of GitLab, Azure Pipelines, Bitbucket Pipelines, Jenkins or any CI that reads JUnit. See [gate merges on any forge](review.md#gate-merges-on-any-forge). |
 
 `--publish-note` prints the push command to stderr. The note holds the
@@ -4391,7 +4394,7 @@ workflow.
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
 | `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
-| `github-token` | `${{ github.token }}` | Token for PR comments. The workflow token needs `pull-requests: write`. |
+| `github-token` | `${{ github.token }}` | Token for PR comments, and in a [merge queue](review.md#merge-queues) to read the pull request a `gh-readonly-queue/*` branch tests. The workflow token needs `pull-requests: write` to post. |
 | `run-eval` | `auto` | Run `agent-strace eval`. `auto` runs it only when the `config` file exists, `true` always runs it, `false` never does. Any other value fails the step. |
 | `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when the eval runs, so a job without the eval uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
 | `review` | `true` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. `false` skips it. |
@@ -4405,7 +4408,8 @@ workflow.
 | `review-commits` | none | Git revision range for [external evidence](evidence-health.md#external-evidence), such as `origin/${{ github.base_ref }}..HEAD`. Needs `fetch-depth: 0`. Also the commit messages the disclosure check reads. |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export in the workspace, for external evidence |
 | `review-disclosure` | none | With `review`: `off`, `report`, or `check`, the [disclosure check](review.md#disclosure). `check` also fails on `evidence_not_declared` or `agent_signoff`. Empty uses the config file, then `off`. |
-| `cognitive-debt` | `auto` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. `auto` is `false` on `pull_request` and `pull_request_target` and `report` on other events: cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge or on a schedule. |
+| `review-strict-links` | `false` | With `review`: `true` passes `--strict-links`, so a session linked only by time, on another branch, or in a repository not known to be this one is refused, not reviewed. See [strict links](review.md#strict-links). Any other value than `true` or `false` fails the step. |
+| `cognitive-debt` | `auto` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. `auto` is `false` on `pull_request`, `pull_request_target` and `merge_group` and `report` on other events: cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge or on a schedule. |
 
 | Output | Description |
 |---|---|
