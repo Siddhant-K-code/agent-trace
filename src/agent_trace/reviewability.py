@@ -79,6 +79,7 @@ from .pr_comment import (
     _unapplied_patches,
     current_branch,
     head_commit_timestamp,
+    pull_request_base_branch,
     pull_request_head_sha,
     select_sessions_with_link,
     session_file_activity,
@@ -1520,7 +1521,7 @@ _BASE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 _WINDOWS_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:/")
 
 
-def _changed_files_spec(commits: str) -> str:
+def _changed_files_spec(commits: str, cwd: str | Path = ".") -> str:
     """Return the ``base...head`` revision spec for the PR's changed files, or ""."""
     if commits:
         # A..B and A...B both name the PR's own changes as git diff A...B,
@@ -1530,13 +1531,10 @@ def _changed_files_spec(commits: str) -> str:
         if "..." in commits:
             return commits
         return commits.replace("..", "...", 1) if ".." in commits else ""
-    base = (
-        os.environ.get("GITHUB_BASE_REF", "")
-        or os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "")
-    ).strip()
+    base = pull_request_base_branch()
     if not _BASE_REF_RE.match(base) or ".." in base or base.endswith(("/", ".lock")):
         return ""
-    in_pull_request, head = pull_request_head_sha()
+    in_pull_request, head = pull_request_head_sha(cwd)
     if in_pull_request and not head:
         return ""
     return f"refs/remotes/origin/{base}...{head or 'HEAD'}"
@@ -1554,14 +1552,14 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, 
     """Return the repository paths the pull request adds or changes, or None.
 
     With ``--commits A..B`` (or ``A...B``) this is ``git diff A...B``.
-    Without it, in a pull request job, the base branch from
-    ``GITHUB_BASE_REF`` or GitLab's target branch is read from
-    ``refs/remotes/origin`` and diffed against the PR head the same way.
+    Without it, in a pull request job, the target branch from
+    :func:`pull_request_base_branch` is read from ``refs/remotes/origin`` and
+    diffed against the PR head the same way.
     Deleted files are left out. None means the files are unknown: no range
     or base, another range form, a git failure, an empty diff, or more than
     10,000 files.
     """
-    spec = _changed_files_spec(commits)
+    spec = _changed_files_spec(commits, cwd)
     if not spec:
         return None
     out = _git_output(

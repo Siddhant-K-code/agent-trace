@@ -27,7 +27,9 @@ from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.pr_comment import (
     COMMENT_MARKER,
     cmd_pr_comment,
+    current_branch,
     head_commit_timestamp,
+    pull_request_base_branch,
     pull_request_head_sha,
     select_sessions_with_link,
 )
@@ -1166,9 +1168,7 @@ class TestPullRequestHead(_StoreCase):
     SHA = "a" * 40
 
     def _env(self, **values):
-        keys = ("GITHUB_EVENT_PATH", "GITHUB_HEAD_REF", "CI_MERGE_REQUEST_IID",
-                "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA", "CI_COMMIT_SHA")
-        env = {key: "" for key in keys}
+        env = {key: "" for key in _CI_ENV}
         env.update(values)
         return patch.dict(os.environ, env)
 
@@ -1235,6 +1235,68 @@ class TestPullRequestHead(_StoreCase):
             self.assertEqual(pull_request_head_sha(), (True, other))
         with self._env(CI_MERGE_REQUEST_IID="5"):
             self.assertEqual(pull_request_head_sha(), (True, ""))
+
+    def test_other_forges_name_the_pull_request_head(self):
+        forges = (
+            ("BITBUCKET_PR_ID", "BITBUCKET_COMMIT"),
+            ("SYSTEM_PULLREQUEST_PULLREQUESTID", "SYSTEM_PULLREQUEST_SOURCECOMMITID"),
+            ("GERRIT_CHANGE_NUMBER", "GERRIT_PATCHSET_REVISION"),
+        )
+        for marker, key in forges:
+            with self.subTest(forge=marker):
+                with self._env(**{marker: "7", key: self.SHA}):
+                    self.assertEqual(pull_request_head_sha(), (True, self.SHA))
+                for bad in ("", "--bad", "a" * 39):
+                    # git knows no commit that a Bitbucket short hash names.
+                    with self._env(**{marker: "7", key: bad}), \
+                            patch("agent_trace.pr_comment._git", return_value=""):
+                        self.assertEqual(pull_request_head_sha(), (True, ""))
+                # The head alone is set on a branch build too: not a pull request.
+                with self._env(**{key: self.SHA}):
+                    self.assertEqual(pull_request_head_sha(), (False, ""))
+
+    def test_bitbucket_short_head_is_expanded_by_git(self):
+        short = self.SHA[:12]
+        calls = []
+
+        def fake_git(cwd, *args):
+            calls.append((cwd, args))
+            return {"repo": self.SHA, "other": "b" * 40}.get(cwd, "")
+
+        with self._env(BITBUCKET_PR_ID="7", BITBUCKET_COMMIT=short), \
+                patch("agent_trace.pr_comment._git", side_effect=fake_git):
+            self.assertEqual(pull_request_head_sha("repo"), (True, self.SHA))
+            # git must name a commit that the short hash abbreviates.
+            self.assertEqual(pull_request_head_sha("other"), (True, ""))
+            self.assertEqual(pull_request_head_sha("missing"), (True, ""))
+        self.assertEqual(calls[0], ("repo", ("rev-parse", "--verify", "--quiet", f"{short}^{{commit}}")))
+        for bad in ("abc12", "--verify", "g" * 12):
+            with self.subTest(bad=bad), self._env(BITBUCKET_PR_ID="7", BITBUCKET_COMMIT=bad), \
+                    patch("agent_trace.pr_comment._git") as git:
+                self.assertEqual(pull_request_head_sha("repo"), (True, ""))
+                git.assert_not_called()
+
+    def test_other_forges_name_the_source_and_target_branch(self):
+        cases = (
+            ({"BITBUCKET_BRANCH": "feature/x", "BITBUCKET_PR_DESTINATION_BRANCH": "main"},
+             "feature/x", "main"),
+            # Azure Repos gives refs/heads/ names; GitHub repositories give bare ones.
+            ({"SYSTEM_PULLREQUEST_SOURCEBRANCH": "refs/heads/feature/x",
+              "SYSTEM_PULLREQUEST_TARGETBRANCH": "refs/heads/main",
+              "BUILD_SOURCEBRANCH": "refs/pull/7/merge"}, "feature/x", "main"),
+            ({"SYSTEM_PULLREQUEST_SOURCEBRANCH": "feature/x",
+              "SYSTEM_PULLREQUEST_TARGETBRANCH": "main"}, "feature/x", "main"),
+            ({"BUILD_SOURCEBRANCH": "refs/heads/feature/x"}, "feature/x", ""),
+            ({"BUILD_SOURCEBRANCH": "refs/pull/7/merge"}, "local", ""),
+            ({"BUILD_SOURCEBRANCH": "$/project/main"}, "local", ""),
+            ({"GERRIT_CHANGE_NUMBER": "7", "GERRIT_BRANCH": "main"}, "local", "main"),
+            ({"GERRIT_BRANCH": "main"}, "local", ""),
+        )
+        for env, branch, base in cases:
+            with self.subTest(env=env), self._env(**env), \
+                    patch("agent_trace.pr_comment._git", return_value="local"):
+                self.assertEqual(current_branch(), branch)
+                self.assertEqual(pull_request_base_branch(), base)
 
 
 class TestCommands(_StoreCase):
@@ -1358,7 +1420,12 @@ class TestCommands(_StoreCase):
 
 _CI_ENV = ("GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GITHUB_EVENT_PATH",
            "GITHUB_HEAD_REF", "CI_MERGE_REQUEST_IID", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA",
-           "CI_COMMIT_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "CI_COMMIT_REF_NAME")
+           "CI_COMMIT_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "CI_COMMIT_REF_NAME",
+           "BITBUCKET_BRANCH", "BITBUCKET_PR_ID", "BITBUCKET_COMMIT",
+           "BITBUCKET_PR_DESTINATION_BRANCH", "SYSTEM_PULLREQUEST_PULLREQUESTID",
+           "SYSTEM_PULLREQUEST_SOURCECOMMITID", "SYSTEM_PULLREQUEST_SOURCEBRANCH",
+           "SYSTEM_PULLREQUEST_TARGETBRANCH", "BUILD_SOURCEBRANCH", "GERRIT_CHANGE_NUMBER",
+           "GERRIT_PATCHSET_REVISION", "GERRIT_BRANCH")
 HEAD_TIME = 1_700_000_000
 
 
@@ -1432,6 +1499,16 @@ class TestFileOverlapLinking(_StoreCase):
         for base in ("-main", "../main", "main.lock", "missing"):
             with self.subTest(base=base), patch.dict(os.environ, {"GITHUB_BASE_REF": base}):
                 self.assertIsNone(pr_changed_files())
+        head = self.git("rev-parse", "HEAD")
+        for env in ({"BITBUCKET_PR_ID": "7", "BITBUCKET_COMMIT": head,
+                     "BITBUCKET_PR_DESTINATION_BRANCH": "main"},
+                    {"SYSTEM_PULLREQUEST_PULLREQUESTID": "7",
+                     "SYSTEM_PULLREQUEST_SOURCECOMMITID": head,
+                     "SYSTEM_PULLREQUEST_TARGETBRANCH": "refs/heads/main"},
+                    {"GERRIT_CHANGE_NUMBER": "7", "GERRIT_PATCHSET_REVISION": head,
+                     "GERRIT_BRANCH": "main"}):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                self.assertEqual(pr_changed_files(), ("src/api.py", "src/auth.py"))
 
     def test_time_link_without_overlap_links_nothing(self):
         self.session("near00000001", "src/other.py", start=HEAD_TIME - 10)

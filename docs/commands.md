@@ -3517,8 +3517,10 @@ as top-level `disclosure`. The PR description is never printed. The config
 keys are `disclosure`, `disclosure_patterns` and `disclosure_sources`.
 
 A `--commits A..B` range also gives the files the PR changes
-(`git diff A...B`). In a pull request job without it, they come from the base
-branch in `GITHUB_BASE_REF`. A session found only by commit time must have
+(`git diff A...B`). In a pull request job without it, they come from the
+target branch the CI system names: `GITHUB_BASE_REF` on GitHub, or the GitLab,
+Bitbucket, Azure Pipelines or Gerrit variable listed in
+[how sessions are linked](review.md#how-sessions-are-linked). A session found only by commit time must have
 written one of them: the session that wrote the most is linked by
 `file_overlap` when it was recorded in this repository, and by the weak
 `file_overlap_unverified` when its repository is not known. Sessions recorded

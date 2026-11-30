@@ -433,7 +433,10 @@ class TestAttributionBranchLink(FieldTest):
     def setUp(self) -> None:
         super().setUp()
         for name in list(os.environ):
-            if name == "CI" or name.startswith(("GITHUB_", "GITLAB_", "CI_", "GIT_")):
+            if name == "CI" or name.startswith((
+                "GITHUB_", "GITLAB_", "CI_", "GIT_", "BITBUCKET_", "SYSTEM_PULLREQUEST_",
+                "BUILD_SOURCEBRANCH", "GERRIT_",
+            )):
                 del os.environ[name]
         # The head commit is closer in time to SECOND than to FIRST.
         commit_date = f"{int(START) + 60} +0000"

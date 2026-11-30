@@ -848,7 +848,7 @@ def find_note(*, commits_range: str = "", cwd: str | None = None) -> NoteEvidenc
     *commits_range*, newest first. For each, a note attached to it wins.
     Otherwise a note published for a commit with the same patch ID is used.
     """
-    in_pr, head = pull_request_head_sha()
+    in_pr, head = pull_request_head_sha(cwd or ".")
     if in_pr and not head:
         return NoteEvidence("not_found", reason="the pull request head commit could not be read")
     head = head.lower() if head else resolve_commit("HEAD", cwd=cwd)
