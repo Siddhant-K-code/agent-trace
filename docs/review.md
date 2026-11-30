@@ -553,7 +553,10 @@ When at least one named checkpoint is in the clone, the check runs with
 `--entire`. With `review-note` on and no session in `trace-dir` linked to the
 pull request, it also fetches the review note and passes `--from-note`: the
 note is read only when no checkpoint session is, for example when every
-checkpoint is skipped as unreadable.
+checkpoint is skipped as unreadable. When the check reads the checkpoints
+instead of a session in `trace-dir` that is linked only weakly, the Action
+makes no evidence packet or cognitive debt report for that session, so
+neither covers a session the check did not review.
 Checkpoint transcripts are read into a temporary store that is removed after
 the run, never into `trace-dir`, so `upload-traces` never
 uploads them. A checkpoint is reported by the author and unsigned. The PR

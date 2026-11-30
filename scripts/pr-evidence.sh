@@ -15,7 +15,7 @@
 #   REVIEW_COMMITS           --commits range for the check, the session link
 #                            and cognitive debt; refs/notes/ai is fetched for
 #                            its git-ai notes, and the Entire checkpoints its
-#                            trailers name (check)
+#                            trailers name
 #   REVIEW_FETCH_AGENT_REFS  auto (default), true, or false: false fetches neither
 #                            refs/notes/ai nor Entire checkpoints
 #   REVIEW_OTEL_LOGS         --otel-logs Claude Code OTel export (check)
@@ -412,6 +412,30 @@ fetch_note() {
   fetch_notes "$notes_ref" "review note"
 }
 
+# Set entire_list to the Entire checkpoints review-commits names, and fetch
+# the ones this clone lacks unless review-fetch-agent-refs is false.
+entire_setup() {
+  entire_list=""
+  [ -n "${REVIEW_COMMITS:-}" ] || return 0
+  entire_list="$(entire_ids)"
+  if [ -n "$entire_list" ] && ! entire_range_fits; then
+    echo "::notice::review-commits has more than $entire_max_commits commits, so Entire checkpoints are not fetched or read."
+    entire_list=""
+  fi
+  if fetch_agent_refs && [ -n "$entire_list" ]; then
+    fetch_entire
+  fi
+}
+
+# Succeed when the check reviews Entire checkpoints instead of the sessions
+# in trace-dir: a named checkpoint is in this clone and review --entire reads
+# it, since no session there is linked by name, branch or changed files.
+entire_reviewed() {
+  [ -n "$entire_list" ] && entire_ready || return 1
+  entire_used <(agent-strace --trace-dir "$trace_dir" review --format json --fail-on none \
+    --commits "$REVIEW_COMMITS" --entire 2>/dev/null)
+}
+
 # Run cognitive-debt for the session in format $1 to file $2, adding
 # --commits $3 and --agent-trace-records $4 when they are not empty.
 run_cognitive_debt() {
@@ -482,6 +506,16 @@ prepare() {
   fi
 
   sid="$(linked_session)"
+  if [ -n "$sid" ]; then
+    # Resolve the evidence the check reads first, so the packet and cognitive
+    # debt never cover a session the check does not review.
+    entire_setup
+    if entire_reviewed; then
+      echo "::notice::The check reviews the Entire checkpoints named in review-commits, not session $sid; no evidence packet or cognitive debt report."
+      emit session-id ""
+      return 0
+    fi
+  fi
   emit session-id "$sid"
   if [ -z "$sid" ]; then
     echo "::notice::No linked session; no evidence packet or cognitive debt report."
@@ -530,14 +564,7 @@ check() {
     if fetch_agent_refs && ! git rev-parse -q --verify "$git_ai_ref" > /dev/null 2>&1; then
       fetch_notes "$git_ai_ref" "git-ai notes"
     fi
-    entire_list="$(entire_ids)"
-    if [ -n "$entire_list" ] && ! entire_range_fits; then
-      echo "::notice::review-commits has more than $entire_max_commits commits, so Entire checkpoints are not fetched or read."
-      entire_list=""
-    fi
-    if fetch_agent_refs && [ -n "$entire_list" ]; then
-      fetch_entire
-    fi
+    entire_setup
     args+=(--commits "$REVIEW_COMMITS")
   elif [ "$fetch_mode" = "true" ]; then
     echo "::notice::review-fetch-agent-refs is true but review-commits is empty, so there are no commits to look up agent evidence refs for."

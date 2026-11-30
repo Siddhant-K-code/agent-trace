@@ -1105,6 +1105,28 @@ class TestActionFetchesAgentRefs(_EntireRepo):
         self.assertNotIn("--entire", self.calls("review")[-1])
         self.assertEqual(self.ci_git("for-each-ref", "refs/entire/").stdout, "")
 
+    def test_prepare_covers_no_local_session_when_checkpoints_are_reviewed(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*")
+        store = TraceStore(self.trace_dir)
+        store.create_session(SessionMeta(session_id="weak-local", started_at=1.0,
+                                         attribution={"git_branch": "other"}))
+        store.append_event("weak-local", TraceEvent(EventType.SESSION_START, 1.0,
+                                                    session_id="weak-local"))
+        env = {"COGNITIVE_DEBT_MODE": "check", "SHIM_COGNITIVE_STATUS": "clean"}
+        prepared = self.run_script("prepare", **env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr + prepared.stdout)
+        self.assertIn("reviews the Entire checkpoints named in review-commits, not session "
+                      "weak-local", prepared.stdout)
+        self.assertEqual((self.calls("share"), self.calls("cognitive-debt")), ([], []))
+        self.assertNotIn("evidence-packet-path", self.output.read_text())
+        checked = self.run_script("check", **env)
+        self.assertEqual(self.review_json()["sessions"],
+                         [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+        self.assertEqual(self.review_json()["artifacts"]["cognitive_debt"]["result"],
+                         "unavailable", checked.stdout)
+
     def test_checkpoint_with_no_readable_session_keeps_the_review_note(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), kind="subagent")])
         self.linked_commit(CLAUDE_ID)
