@@ -17,6 +17,7 @@ from agent_trace.cli import build_parser
 from agent_trace.disclosure_check import DisclosureResult
 from agent_trace.evidence_packet import build_evidence_packet, canonical_digest
 from agent_trace.fileutil import commit_atomic
+from agent_trace.pr_comment import current_branch, pull_request_base_branch, pull_request_head_sha
 from agent_trace.review_gate import (
     CHANGE_RECORD_SCHEMA,
     CHANGE_SECTIONS,
@@ -335,6 +336,62 @@ class TestChangeContext(unittest.TestCase):
             "event": "pull_request",
             "pipeline_url": "https://bitbucket.org/team/app/pipelines/results/3",
         })
+
+    def test_bitbucket_short_head_is_expanded_in_the_directory_given(self):
+        short = SHA[:12]
+        env = dict(BITBUCKET_BUILD_NUMBER="3", BITBUCKET_PR_ID="4", BITBUCKET_COMMIT=short)
+        for full, expected in ((SHA, SHA), ("", None), (MERGE_SHA, None)):
+            with self.subTest(full=full), _ci_env(**env), \
+                    patch("agent_trace.pr_comment._git", return_value=full) as git:
+                self.assertEqual(change_context("repo")["head_sha"], expected)
+                git.assert_called_once_with(
+                    "repo", "rev-parse", "--verify", "--quiet", f"{short}^{{commit}}",
+                )
+
+    def test_bitbucket_azure_and_gerrit_name_what_review_reads(self):
+        azure = dict(
+            TF_BUILD="True", SYSTEM_PULLREQUEST_PULLREQUESTID="900",
+            SYSTEM_PULLREQUEST_SOURCEBRANCH="refs/heads/agent/fix",
+            SYSTEM_PULLREQUEST_TARGETBRANCH="refs/heads/main",
+            BUILD_SOURCEVERSION=MERGE_SHA, BUILD_SOURCEBRANCH="refs/pull/5/merge",
+        )
+        cases = {
+            "bitbucket": ({
+                "BITBUCKET_BUILD_NUMBER": "3", "BITBUCKET_PR_ID": "4",
+                "BITBUCKET_BRANCH": "agent/fix", "BITBUCKET_PR_DESTINATION_BRANCH": "main",
+                "BITBUCKET_COMMIT": SHA[:12],
+            }, ("agent/fix", "main", SHA)),
+            "azure": ({**azure, "SYSTEM_PULLREQUEST_SOURCECOMMITID": SHA},
+                      ("agent/fix", "main", SHA)),
+            # The merge commit is not the head, so no head is named.
+            "azure without the head": (azure, ("agent/fix", "main", None)),
+            "azure branch build": ({
+                "TF_BUILD": "True", "BUILD_SOURCEBRANCH": "refs/heads/main",
+                "BUILD_SOURCEVERSION": MERGE_SHA,
+            }, ("main", None, MERGE_SHA)),
+            "gerrit": ({
+                "GERRIT_CHANGE_NUMBER": "1234", "GERRIT_BRANCH": "main",
+                "GERRIT_PATCHSET_REVISION": SHA,
+            }, (None, "main", SHA)),
+        }
+
+        def git(_cwd, *args):
+            return SHA if args[-1] == f"{SHA[:12]}^{{commit}}" else ""
+
+        for name, (env, expected) in cases.items():
+            with self.subTest(name), _ci_env(**env), \
+                    patch("agent_trace.pr_comment._git", side_effect=git):
+                change = change_context()
+                self.assertEqual(
+                    (change["source_branch"], change["target_branch"], change["head_sha"]),
+                    expected,
+                )
+                in_pull_request, head = pull_request_head_sha()
+                if in_pull_request:
+                    self.assertEqual(change["head_sha"], head or None)
+                self.assertEqual(change["target_branch"], pull_request_base_branch() or None)
+                if change["forge"] != "gerrit":
+                    self.assertEqual(change["source_branch"], current_branch())
 
     def test_azure_pipelines_for_github_and_azure_repos(self):
         common = dict(

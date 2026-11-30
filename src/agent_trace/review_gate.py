@@ -45,7 +45,14 @@ from .evidence_packet import canonical_digest, source_trace_digest
 from .fileutil import commit_atomic, discard_staged, stage_atomic
 from .inert import escape_surrogates, inert
 from .models import usable_time
-from .pr_comment import _SHA_RE, _git
+from .pr_comment import (
+    _SHA_RE,
+    _ci_source_branch,
+    _full_sha,
+    _git,
+    pull_request_base_branch,
+    pull_request_head_sha,
+)
 from .reviewability import (
     _LINKED_LINKS,
     _NOT_WRITTEN,
@@ -272,12 +279,10 @@ def _env(name: str) -> str | None:
     return _value(os.environ.get(name, ""))
 
 
-def _branch(value: Any, *, bare: bool = True) -> str | None:
-    """Return the branch a ref names. With *bare*, a value that is not a ref is one."""
+def _branch(value: Any) -> str | None:
+    """Return the branch a ``refs/heads/`` ref names, or None."""
     text = _value(value) or ""
-    if text.startswith("refs/heads/"):
-        return text[len("refs/heads/"):] or None
-    return text if bare and text and not text.startswith("refs/") else None
+    return (text[len("refs/heads/"):] or None) if text.startswith("refs/heads/") else None
 
 
 def _github_payload() -> dict[str, Any]:
@@ -319,18 +324,18 @@ def _github() -> dict[str, Any]:
         # The merge queue tests a temporary branch that names the pull request.
         # Its commit merges the pull request into the queue, so it is not the
         # pull request's head, and the event does not name that head.
-        head_ref = _branch(group.get("head_ref"), bare=False)
+        head_ref = _branch(group.get("head_ref"))
         match = _MERGE_QUEUE_RE.match(head_ref or "")
         number = match.group(1) if match else None
         change.update(
             id=number,
             url=f"{server}/{repo}/pull/{number}" if number and repo else None,
             source_branch=head_ref,
-            target_branch=_branch(group.get("base_ref"), bare=False),
+            target_branch=_branch(group.get("base_ref")),
         )
     else:
         change.update(
-            source_branch=_branch(os.environ.get("GITHUB_REF", ""), bare=False),
+            source_branch=_branch(os.environ.get("GITHUB_REF", "")),
             head_sha=(
                 None if change["event"] == "merge_group"
                 else _sha(os.environ.get("GITHUB_SHA"))
@@ -373,7 +378,11 @@ def _gitlab() -> dict[str, Any]:
     return change
 
 
-def _bitbucket() -> dict[str, Any]:
+# Bitbucket Pipelines, Azure Pipelines and the Jenkins Gerrit Trigger read the
+# source branch, target branch and head with the helpers review links sessions
+# by, so the record names the branch and commit that were reviewed.
+
+def _bitbucket(cwd: str) -> dict[str, Any]:
     # Bitbucket Pipelines runs only for Bitbucket Cloud repositories.
     base = "https://bitbucket.org"
     repo = _env("BITBUCKET_REPO_FULL_NAME")
@@ -385,9 +394,10 @@ def _bitbucket() -> dict[str, Any]:
         "repository": repo,
         "id": pr,
         "url": f"{base}/{repo}/pull-requests/{pr}" if repo and pr else None,
-        "source_branch": _env("BITBUCKET_BRANCH"),
-        "target_branch": _env("BITBUCKET_PR_DESTINATION_BRANCH"),
-        "head_sha": _sha(os.environ.get("BITBUCKET_COMMIT")),
+        "source_branch": _value(_ci_source_branch()),
+        "target_branch": pull_request_base_branch() or None,
+        # A pull request pipeline abbreviates it, so git expands it.
+        "head_sha": _full_sha(cwd, os.environ.get("BITBUCKET_COMMIT", "").strip()) or None,
         "event": "pull_request" if pr else None,
         "pipeline_url": f"{base}/{repo}/pipelines/results/{build}" if repo and build else None,
     }
@@ -401,7 +411,7 @@ _AZURE_FORGES = {
 }
 
 
-def _azure() -> dict[str, Any]:
+def _azure(cwd: str) -> dict[str, Any]:
     collection = (_env("SYSTEM_COLLECTIONURI") or "").rstrip("/")
     project = _env("SYSTEM_TEAMPROJECT")
     provider = _env("BUILD_REPOSITORY_PROVIDER")
@@ -411,6 +421,7 @@ def _azure() -> dict[str, Any]:
     # GitHub pull requests have a number; Azure Repos ones only an ID.
     pr = _env("SYSTEM_PULLREQUEST_PULLREQUESTNUMBER") if forge == "github" else None
     pr = pr or _env("SYSTEM_PULLREQUEST_PULLREQUESTID")
+    in_pull_request, head = pull_request_head_sha(cwd)
     url = None
     if pr and repo_uri.startswith("https://") and forge == "github":
         url = f"{repo_uri.removesuffix('.git')}/pull/{pr}"
@@ -422,16 +433,12 @@ def _azure() -> dict[str, Any]:
         "repository": _env("BUILD_REPOSITORY_NAME"),
         "id": pr,
         "url": url,
-        "source_branch": (
-            _branch(os.environ.get("SYSTEM_PULLREQUEST_SOURCEBRANCH", "")) if pr else None
-        ) or _branch(os.environ.get("BUILD_SOURCEBRANCH", ""), bare=False),
-        "target_branch": (
-            _branch(os.environ.get("SYSTEM_PULLREQUEST_TARGETBRANCH", "")) if pr else None
-        ),
-        # A pull request build checks out a merge commit; this is the head.
+        "source_branch": _value(_ci_source_branch()),
+        "target_branch": pull_request_base_branch() or None,
+        # A pull request build checks out a merge commit, so BUILD_SOURCEVERSION
+        # is the head only outside one.
         "head_sha": (
-            (_sha(os.environ.get("SYSTEM_PULLREQUEST_SOURCECOMMITID")) if pr else None)
-            or _sha(os.environ.get("BUILD_SOURCEVERSION"))
+            (head or None) if in_pull_request else _sha(os.environ.get("BUILD_SOURCEVERSION"))
         ),
         "event": _env("BUILD_REASON"),
         "pipeline_url": (
@@ -441,7 +448,7 @@ def _azure() -> dict[str, Any]:
     }
 
 
-def _gerrit() -> dict[str, Any]:
+def _gerrit(cwd: str) -> dict[str, Any]:
     change = _env("GERRIT_CHANGE_NUMBER")
     patchset = _env("GERRIT_PATCHSET_NUMBER")
     return {
@@ -451,8 +458,8 @@ def _gerrit() -> dict[str, Any]:
         "id": f"{change},{patchset}" if change and patchset else change,
         "url": _env("GERRIT_CHANGE_URL"),
         "source_branch": None,
-        "target_branch": _env("GERRIT_BRANCH"),
-        "head_sha": _sha(os.environ.get("GERRIT_PATCHSET_REVISION")),
+        "target_branch": pull_request_base_branch() or None,
+        "head_sha": pull_request_head_sha(cwd)[1] or None,
         "event": _env("GERRIT_EVENT_TYPE"),
         "pipeline_url": _env("BUILD_URL"),
     }
@@ -471,11 +478,11 @@ def change_context(cwd: str = ".") -> dict[str, Any]:
     elif os.environ.get("GITLAB_CI") == "true":
         change.update(_gitlab())
     elif os.environ.get("BITBUCKET_BUILD_NUMBER"):
-        change.update(_bitbucket())
+        change.update(_bitbucket(cwd))
     elif os.environ.get("TF_BUILD", "").lower() == "true":
-        change.update(_azure())
+        change.update(_azure(cwd))
     elif os.environ.get("GERRIT_CHANGE_NUMBER"):
-        change.update(_gerrit())
+        change.update(_gerrit(cwd))
     else:
         change["head_sha"] = _sha(_git(cwd, "rev-parse", "HEAD"))
     return change

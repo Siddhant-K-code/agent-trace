@@ -3552,6 +3552,7 @@ regular file, such as a directory, is refused before either is written. The two
 flags cannot name the same file, which on a file system that ignores case
 includes names that differ only in case. A merge queue run records no head
 SHA, and a GitLab merge request from a fork is named in the target project.
+The branches and head SHA are read as the review reads them to link sessions.
 An Entire session's digest is the same on every run.
 
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
