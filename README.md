@@ -81,7 +81,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.129.0
+      - uses: Siddhant-K-code/agent-trace@v0.130.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
 ```
