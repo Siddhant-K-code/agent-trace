@@ -661,7 +661,7 @@ Pipelines, Bitbucket Pipelines and Jenkins show next to the test results:
 |---|---|
 | test case | One per finding, named by its label, plus `Cognitive debt` and `Disclosure` when those checks are on |
 | failure | The finding or check fails the threshold. The message gives the status, confidence and detail. |
-| skipped | An `inconclusive` finding the threshold does not fail, or a check in `report` mode that is not a pass |
+| skipped | An `inconclusive` finding the threshold does not fail, a cognitive debt check in `report` mode that is not a pass, or the disclosure check in `report` mode, whatever its state |
 | passed | Everything else. The evidence is in `system-out`. |
 | suite properties | `result`, `review_result`, `evidence`, `branch`, `threshold`, and each linked session with its source and link |
 
@@ -681,6 +681,7 @@ GitLab:
 
 ```yaml
 agent-review:
+  image: python:3.12
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
@@ -716,13 +717,20 @@ pipelines:
     '**':
       - step:
           name: Agent review
+          image: python:3.12
           script:
             - pip install agent-strace
             - agent-strace review --branch "$BITBUCKET_BRANCH" --junit test-results/agent-review.xml
 ```
 
+The GitLab and Bitbucket default images have no Python 3 `pip`, so the
+snippets set `image: python:3.12`.
+
 The job must see the sessions: commit `.agent-traces`, restore it before the
-step, or fetch a [review note](#review-notes) and add `--from-note`.
+step, or fetch a [review note](#review-notes) and add `--from-note`. Azure
+Pipelines and Bitbucket Pipelines build a merge commit, which carries no note,
+so there also pass `--commits origin/<target>..HEAD` and fetch enough history
+for that range (Azure checks out one commit unless `fetchDepth: 0` is set).
 
 ## Review notes
 
