@@ -230,6 +230,8 @@ stream is clean:
 
 In `review`, the Evidence health finding is then `partial` with high
 confidence, and its facts name the provider `entire` and the reason code.
+For the reviewer workflow, see
+[Review PRs from Entire users](review.md#review-prs-from-entire-users).
 
 ### Copilot cloud agent
 
