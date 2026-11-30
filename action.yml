@@ -70,8 +70,8 @@ inputs:
     description: Compare the AI assistance the pull request declares (PR description patterns, commit messages from review-commits) with the agent evidence. off skips it, report adds it to the review, check also fails the check on evidence, not declared or an agent Signed-off-by. Empty uses the review block in .agent-strace.yaml, then off.
     default: ""
   cognitive-debt:
-    description: Cognitive debt report for the review session. false skips it, report adds it to the review, check also fails the check unless the result is a pass. Status unknown is never a pass.
-    default: "report"
+    description: Cognitive debt report for the review session. false skips it, report adds it to the review, check also fails the check unless the result is a pass. Status unknown is never a pass. auto (the default) is false on pull_request and pull_request_target and report on any other event; cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge or on a schedule.
+    default: "auto"
 
 outputs:
   passed:

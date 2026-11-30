@@ -12,6 +12,7 @@ tool output. It reports counts, fixed labels, and display-safe file paths.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import posixpath
@@ -90,7 +91,7 @@ from .session_paths import (
 )
 from .runner_summary import SUMMARY_RUNNERS, summary_outcome
 from .shell_split import is_operator, split_tokens
-from .store import TraceStore
+from .store import TraceStore, validate_stored_id
 
 SCHEMA_VERSION = 1
 
@@ -123,6 +124,15 @@ LINK_LABELS = {
     "entire_checkpoint": "Entire checkpoint named by an Entire-Checkpoint trailer in --commits",
     "none": "no session linked",
 }
+# Where a linked session's evidence came from, by link. Any other link is a
+# session in the trace directory, recorded by hooks or added with ``import``.
+SESSION_SOURCES = {
+    "note": "review note",
+    "note_rewritten": "review note",
+    "note_commit": "review note",
+    "note_patch_id": "review note",
+    "entire_checkpoint": "Entire checkpoint",
+}
 DEFAULT_CONFIG_PATHS = (".agent-strace.yaml", ".agent-strace.yml", ".agent-strace.json")
 DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/review.md"
 
@@ -133,11 +143,15 @@ _LINKED_LINKS = _STRONG_LINKS | {"note"}
 # checked against the files each session wrote.
 _TIME_LINKS = frozenset({"commit_time", "latest"})
 EVIDENCE_STATES = ("linked", "weak", "none")
+# share writes the HTML-escaped session ID into the packet title. A stored ID
+# may be a legacy one, with spaces, Unicode, or more than 128 characters.
+_PACKET_TITLE_RE = re.compile(rb"<title>agent-trace: ([^<\r\n]{1,2048})</title>")
 _EXIT_CODE_RE = re.compile(r"exit(?:ed with)?[ _]code['\"]?\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
 _SUBSTITUTION_RE = re.compile(r"\$\(|`|<\(|>\(")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PERMISSION_MODE_RE = re.compile(r"^[A-Za-z][A-Za-z_-]{0,31}$")
 _PATH_PREVIEW = 5
+_SESSION_PREVIEW = 10
 
 # Each entry is (token prefix, label, kind). The label is a fixed string, so
 # the report never repeats a recorded command.
@@ -405,6 +419,24 @@ class Artifacts:
         if not path.is_file() or path.stat().st_size == 0:
             return "not_generated"
         return "uploaded" if self.url else "local"
+
+    @property
+    def packet_session(self) -> str:
+        """Return the session ID a packet written by ``share`` names in its title, else ``""``."""
+        if self.packet_state not in ("uploaded", "local"):
+            return ""
+        try:
+            with open(self.evidence_packet, "rb") as handle:
+                head = handle.read(4096)
+        except OSError:
+            return ""
+        match = _PACKET_TITLE_RE.search(head)
+        if not match:
+            return ""
+        try:
+            return validate_stored_id(html.unescape(match.group(1).decode("utf-8")))
+        except (UnicodeDecodeError, ValueError):
+            return ""
 
     @property
     def cognitive_debt_fails(self) -> bool:
@@ -1579,8 +1611,41 @@ def _repo_path(written: str, root: str) -> str:
     return "" if relative == "." else relative.replace(os.sep, "/")
 
 
+class _SuffixIndex:
+    """Changed paths by their last components, so ``b/c.py`` finds ``a/b/c.py``.
+
+    A trie of path components, last first. Each node lists the changed
+    paths that end with the components on the way to it.
+    """
+
+    __slots__ = ("children", "paths")
+
+    def __init__(self, changed: Iterable[str] = ()) -> None:
+        self.children: dict[str, _SuffixIndex] = {}
+        self.paths: list[str] = []
+        for path in changed:
+            node = self
+            for part in reversed(path.split("/")):
+                child = node.children.get(part)
+                if child is None:
+                    child = node.children[part] = _SuffixIndex()
+                node = child
+                node.paths.append(path)
+
+    def ending_with(self, path: str) -> list[str]:
+        node: _SuffixIndex | None = self
+        for part in reversed(path.split("/")):
+            node = node.children.get(part)
+            if node is None:
+                return []
+        return node.paths
+
+
 def _pr_files_written(
-    written: Iterable[str], changed: Sequence[str], root: str = ""
+    written: Iterable[str],
+    changed: Sequence[str],
+    root: str = "",
+    index: _SuffixIndex | None = None,
 ) -> set[str]:
     """Return the changed paths that a written path names.
 
@@ -1588,12 +1653,12 @@ def _pr_files_written(
     the repository root or a directory in it, and stay absolute outside it.
     Git paths are relative to the repository root. An absolute path counts
     only when it is inside *root*, the root of this checkout, so a file of
-    the same name in another repository never matches.
+    the same name in another repository never matches. *index* is a
+    :class:`_SuffixIndex` of *changed*, built once when called per session.
     """
+    if index is None:
+        index = _SuffixIndex(changed)
     changed_set = set(changed)
-    by_name: dict[str, list[str]] = {}
-    for path in changed:
-        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
     found: set[str] = set()
     for path in written:
         if _is_absolute(path):
@@ -1601,9 +1666,7 @@ def _pr_files_written(
             if relative in changed_set:
                 found.add(relative)
             continue
-        for candidate in by_name.get(path.rsplit("/", 1)[-1], ()):
-            if candidate == path or candidate.endswith("/" + path):
-                found.add(candidate)
+        found.update(index.ending_with(path))
     return found
 
 
@@ -1705,6 +1768,7 @@ def link_by_changed_files(
     head_time = head_commit_timestamp(cwd)
     checkout = _checkout(cwd)
     known_branch = branch if branch != "HEAD" else ""
+    index = _SuffixIndex(changed_files)
     best: tuple[tuple[int, int, float, float, str], LinkedSession] | None = None
     # Sessions that may still stand for the PR when none wrote its files:
     # no file writes in their capture, and not recorded in another repository.
@@ -1716,7 +1780,7 @@ def link_by_changed_files(
             continue
         if not writes:
             unseen.add(meta.session_id)
-        overlap = len(_pr_files_written(writes, changed_files, checkout.root))
+        overlap = len(_pr_files_written(writes, changed_files, checkout.root, index))
         if not overlap:
             continue
         recorded = str(usable_object(meta.attribution).get("git_branch", "") or "")
@@ -1751,7 +1815,8 @@ def link_sessions(
     """Resolve the sessions to review and how each one was linked.
 
     *changed_files* are the PR's changed paths from :func:`pr_changed_files`.
-    When given, a link by time alone is checked against them.
+    When given, a link by time alone is checked against them. With no
+    *branch*, the current branch is used for both steps.
     """
     requested = [value for value in requested if value]
     if requested:
@@ -1765,6 +1830,7 @@ def link_sessions(
         return linked
     if not store.list_sessions():
         return []
+    branch = branch or current_branch()
     ids, link = select_sessions_with_link(store, branch=branch)
     linked = [LinkedSession(session_id, link) for session_id in ids]
     return link_by_changed_files(store, linked, changed_files, branch=branch)
@@ -1919,6 +1985,42 @@ def _headline(report: ReviewReport) -> tuple[str, str]:
     return "", ""
 
 
+def session_source(link: str) -> str:
+    """Return where a linked session's evidence came from, for its link."""
+    return SESSION_SOURCES.get(link, "agent-trace session")
+
+
+def _verdict_line(report: ReviewReport) -> str:
+    """Return the Markdown check result, why, and the threshold."""
+    reasons = [
+        f"{finding.label} is `{finding.status}` at {finding.confidence} confidence"
+        for finding in report.failing
+    ]
+    if report.artifacts is not None and report.artifacts.cognitive_debt_fails:
+        reasons.append("cognitive debt is not a pass")
+    if report.disclosure is not None and report.disclosure.fails_check:
+        reasons.append(f"disclosure: {report.disclosure.label}")
+    why = f"Fails: {'; '.join(reasons)}." if reasons else "No finding fails the threshold."
+    return (
+        f"Check: **{'pass' if report.passed else 'fail'}**. {why} "
+        f"Threshold {report.threshold.describe()} ({_table_text(report.threshold.source)})."
+    )
+
+
+def _linked_session_lines(report: ReviewReport) -> list[str]:
+    """Return a Markdown list of the linked sessions, their source, and their link."""
+    lines = []
+    for linked in report.sessions[:_SESSION_PREVIEW]:
+        label = LINK_LABELS.get(linked.link)
+        lines.append(
+            f"- `{_safe_code_text(linked.session_id)}` ({session_source(linked.link)}), "
+            f"linked by `{_safe_code_text(linked.link)}`" + (f": {label}" if label else "")
+        )
+    if len(report.sessions) > _SESSION_PREVIEW:
+        lines.append(f"- +{len(report.sessions) - _SESSION_PREVIEW} more")
+    return lines
+
+
 def format_text(report: ReviewReport, out: TextIO) -> None:
     w = out.write
     headline, detail = _headline(report)
@@ -1978,12 +2080,15 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
         w(f"  {_disclosure_grade(disclosure)}\n")
     if report.artifacts is not None:
         w("\n")
-        for label, value in _artifact_lines(report.artifacts, markdown=False):
+        for label, value in _artifact_lines(
+                report.artifacts, markdown=False, sessions=report.sessions):
             w(f"{label + ':':<16} {value}\n")
     w("\nCaptured evidence only. CI results are not read. See docs/review.md.\n")
 
 
-def _artifact_lines(artifacts: Artifacts, *, markdown: bool) -> list[tuple[str, str]]:
+def _artifact_lines(
+    artifacts: Artifacts, *, markdown: bool, sessions: Sequence[LinkedSession] = (),
+) -> list[tuple[str, str]]:
     def code(text: str) -> str:
         return f"`{_safe_code_text(text)}`" if markdown else text
 
@@ -2001,6 +2106,16 @@ def _artifact_lines(artifacts: Artifacts, *, markdown: bool) -> list[tuple[str, 
             lines.append(("Evidence packet", f"{name} (local file, not uploaded). Metadata only."))
         else:
             lines.append(("Evidence packet", "not generated."))
+        covered = artifacts.packet_session
+        linked_ids = [linked.session_id for linked in sessions]
+        shown = code(covered) if markdown else inert(covered)
+        if covered and covered not in linked_ids:
+            label, value = lines[-1]
+            lines[-1] = (label, f"{value} Covers session {shown}, not a linked session.")
+        elif covered and len(linked_ids) > 1:
+            label, value = lines[-1]
+            value += f" Covers session {shown} only (1 of {len(linked_ids)} linked sessions)."
+            lines[-1] = (label, value)
     cognitive = artifacts.cognitive_debt
     if cognitive is not None or artifacts.cognitive_debt_mode == "check":
         mode = "check" if artifacts.cognitive_debt_mode == "check" else "report only"
@@ -2041,8 +2156,13 @@ def _markdown_line(text: str) -> str:
 
 
 def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability") -> str:
-    """Render a compact Markdown section for a PR comment or step summary."""
-    lines = [heading, ""]
+    """Render a compact Markdown section for a PR comment or step summary.
+
+    The check result comes first, then the evidence headline, the linked
+    sessions, and the findings. An empty ``heading`` leaves the heading out.
+    """
+    lines = [heading, ""] if heading else []
+    lines.extend([_verdict_line(report), ""])
     headline, detail = _headline(report)
     if headline:
         lines.extend([f"**{headline}.** {detail}", ""])
@@ -2050,6 +2170,10 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         lines.extend([detail, ""])
     if report.note is not None and report.note.state != "skipped":
         lines.extend([" ".join(report.note.markdown_lines()), ""])
+    if report.sessions:
+        lines.extend(["**Linked sessions**", ""])
+        lines.extend(_linked_session_lines(report))
+        lines.append("")
     lines.extend([
         "| Finding | Status | Confidence | Evidence | Source |",
         "|---|---|---|---|---|",
@@ -2105,13 +2229,10 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         lines.extend(["", "**Artifacts**", ""])
         lines.extend(
             f"- {label}: {value}"
-            for label, value in _artifact_lines(report.artifacts, markdown=True)
+            for label, value in _artifact_lines(
+                report.artifacts, markdown=True, sessions=report.sessions)
         )
-    result = "pass" if report.passed else "fail"
     lines.extend([
-        "",
-        f"Check: **{result}**. Threshold {report.threshold.describe()} "
-        f"({_table_text(report.threshold.source)}).",
         "",
         "<sub>Deterministic summary of captured session evidence. Validation is "
         "in-session only, not CI. Missing capture is reported, not guessed. "

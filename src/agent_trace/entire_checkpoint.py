@@ -28,7 +28,7 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from .agent_transcript_import import _conversation_id
 from .agent_transcript_import import _json_object as _json_line
@@ -71,6 +71,7 @@ MAX_TEXT_CHARS = 2_000
 RESULT_HEAD_CHARS = 2_000
 RESULT_TAIL_CHARS = 6_000
 
+_ROOT_MATCHES_PER_PATH = 8
 _SESSION_ID_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 # Older Entire versions prefix the agent's session ID with the date.
 _DATED_SESSION_ID = re.compile(r"^\d{4}-\d{2}-\d{2}-(.+)$")
@@ -219,8 +220,7 @@ def _session_dirs(rev: str, prefix: str, cwd: str | None) -> list[int]:
     out = _git(["ls-tree", "--name-only", tree], cwd)
     if out is None:
         return []
-    indexes = sorted(int(name) for name in out.split("\n") if name.isascii() and name.isdigit())
-    return indexes[:MAX_SESSIONS_PER_CHECKPOINT]
+    return sorted(int(name) for name in out.split("\n") if name.isascii() and name.isdigit())
 
 
 def _compact_lines(text: str | None) -> tuple[list[dict[str, Any] | None], int]:
@@ -253,7 +253,14 @@ def read_checkpoint(
     if summary is None:
         raise EntireCheckpointError(f"checkpoint {checkpoint_id}: metadata.json is not a JSON object")
     checkpoint = Checkpoint(checkpoint_id, backend, summary, [])
-    for index in _session_dirs(rev, prefix, cwd):
+    indexes = _session_dirs(rev, prefix, cwd)
+    if len(indexes) > MAX_SESSIONS_PER_CHECKPOINT:
+        # Reading some of them would assess incomplete evidence without a word.
+        raise EntireCheckpointError(
+            f"checkpoint {checkpoint_id}: {len(indexes)} session directories, "
+            f"more than the {MAX_SESSIONS_PER_CHECKPOINT} read"
+        )
+    for index in indexes:
         base = f"{prefix}{index}/"
         metadata = _json_object(_blob(rev, base + "metadata.json", cwd, budget))
         if metadata is None:
@@ -478,11 +485,35 @@ def infer_root(lines: Sequence[dict[str, Any] | None], files_touched: Sequence[s
     path matches.
     """
     votes: Counter[str] = Counter()
-    touched = [path.strip("/") for path in files_touched if isinstance(path, str) and path.strip("/")]
+    # A trie of each touched path's components, last first, so a tool path is
+    # matched against every touched path in one walk of its own components.
+    # A node that ends a touched path holds (first position, count) in it.
+    trie: dict[Any, Any] = {}
+    for position, path in enumerate(files_touched):
+        rel = path.strip("/") if isinstance(path, str) else ""
+        if not rel:
+            continue
+        node = trie
+        for part in reversed(rel.split("/")):
+            node = node.setdefault(part, {})
+        first, count = node.get(None, (position, 0))
+        node[None] = (first, count + 1)
     for path in _absolute_paths(lines):
-        for rel in touched:
-            if path.endswith("/" + rel):
-                votes[path[: -len(rel) - 1]] += 1
+        parts = path.split("/")
+        matches: list[tuple[int, int, int]] = []
+        node = trie
+        for depth in range(1, len(parts)):
+            node = node.get(parts[-depth])
+            if node is None:
+                break
+            if None in node:
+                first, count = node[None]
+                matches.append((first, depth, count))
+        # Vote in files_touched order, so a tie keeps going to the same root.
+        # A real path ends in a few touched paths; the cap bounds the roots
+        # built from one made-up path that ends in thousands.
+        for _, depth, count in sorted(matches)[:_ROOT_MATCHES_PER_PATH]:
+            votes["/".join(parts[:-depth])] += count
     if votes:
         return votes.most_common(1)[0][0]
     for line in lines:
@@ -573,7 +604,9 @@ def _undated(entire_session_id: str) -> str:
     return dated.group(1) if dated else entire_session_id
 
 
-def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
+def session_id_for(
+    entire_session_id: str, fallback: str, scrub: Callable[[str], str] | None = None,
+) -> tuple[str, str]:
     """Return ``(session_id, conversation_id)`` for an Entire session.
 
     The session is named by the agent's own session ID, the rule of hooks and
@@ -582,12 +615,19 @@ def session_id_for(entire_session_id: str, fallback: str) -> tuple[str, str]:
     that ID with the date, which is dropped. When the checkpoint carries no
     usable ID, the name is ``entire-`` and the ID, or ``fallback``, and the
     conversation ID is empty.
+
+    *scrub* rewrites paths and redacts secrets in the whole ID. Text it
+    changes holds a path or a secret, so a name is taken from the ID only
+    when the characters it uses are unchanged; otherwise from ``fallback``.
     """
     native = _undated(entire_session_id)
     session_id = _usable_session_id(native[:16])
+    safe = ""
     if session_id:
-        return session_id, _conversation_id(native, session_id)
-    safe = _SESSION_ID_UNSAFE.sub("-", entire_session_id).strip(".-")
+        if scrub is None or scrub(native)[:16] == session_id:
+            return session_id, _conversation_id(native, session_id)
+    elif scrub is None or scrub(entire_session_id) == entire_session_id:
+        safe = _SESSION_ID_UNSAFE.sub("-", entire_session_id).strip(".-")
     safe = safe or _SESSION_ID_UNSAFE.sub("-", fallback).strip(".-")
     return (SESSION_PREFIX + safe)[:128], ""
 
@@ -622,16 +662,18 @@ def build_session(
     ))
     author = next((link.author_email for _, _, link in parts if link and link.author_email), "")
     files_touched: list[str] = []
+    seen_touched: set[str] = set()
     for part in sessions:
         for path in _list(part.metadata.get("files_touched")):
-            if isinstance(path, str) and path not in files_touched:
+            if isinstance(path, str) and path not in seen_touched:
+                seen_touched.add(path)
                 files_touched.append(path)
     lines = _merge_lines(sessions)
     scrub = _Scrubber(infer_root(lines, files_touched), redact)
 
     entire_session_id = sessions[0].session_id
     session_id, conversation_id = session_id_for(
-        entire_session_id, f"{checkpoint_ids[0]}-{sessions[0].index}",
+        entire_session_id, f"{checkpoint_ids[0]}-{sessions[0].index}", scrub.meta,
     )
     if scrub.meta(conversation_id) != conversation_id:
         # The agent's own ID is kept as it is or not at all: it must hold no path or secret.

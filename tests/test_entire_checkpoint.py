@@ -33,7 +33,7 @@ from agent_trace.entire_checkpoint import (
 from agent_trace.event_data import event_paths
 from agent_trace.health import assess_session, load_capture_matrix, redaction_state_for
 from agent_trace.models import EventType, SessionMeta, TraceEvent
-from agent_trace.pr_comment import ENTIRE_LEAD, NO_SESSION_NOTE, cmd_pr_comment
+from agent_trace.pr_comment import ENTIRE_LEAD, cmd_pr_comment
 from agent_trace.reviewability import cmd_review
 from agent_trace.store import TraceStore
 from agent_trace.validation import validate_trace_directory
@@ -509,6 +509,19 @@ class TestReadCheckpoint(_EntireRepo):
         self.assertIn(checkpoint_id, (CLAUDE_ID, COPILOT_ID))
         self.assertIn("bytes in total", reason)
 
+    def test_checkpoint_with_too_many_sessions_is_skipped_by_name(self):
+        lines = _claude_lines()
+        self.checkpoint(CLAUDE_ID, [_session(lines), _session(lines, "other-session")])
+        self.checkpoint(COPILOT_ID, [_session(lines, "third-session")])
+        self.linked_commit(CLAUDE_ID, COPILOT_ID)
+        with patch.object(entire_checkpoint, "MAX_SESSIONS_PER_CHECKPOINT", 1):
+            read = self.read()
+        self.assertEqual([s.meta.session_id for s in read.sessions], ["third-session"])
+        self.assertEqual(read.unreadable, [
+            (CLAUDE_ID, f"checkpoint {CLAUDE_ID}: 2 session directories, more than the 1 read"),
+        ])
+        self.assertIn(CLAUDE_ID, " ".join(read.notes()))
+
     def test_session_metadata_is_scrubbed(self):
         for native, redact in ((f"{NATIVE}/Users/alice/x", False), (f"{NATIVE}-{TOKEN}", True)):
             with self.subTest(native=native):
@@ -525,6 +538,19 @@ class TestReadCheckpoint(_EntireRepo):
                 stored = json.dumps([meta.agent_name, meta.attribution, meta.conversation_id])
                 self.assertNotIn("alice", stored)
                 self.assertEqual(TOKEN in stored, not redact)
+
+    def test_session_id_holding_a_path_or_secret_is_not_a_name(self):
+        for native in (TOKEN, f"/{TOKEN}", "/Users/alice/x", f"2025-08-01-{TOKEN}"):
+            with self.subTest(native=native):
+                self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), native)])
+                self.linked_commit(CLAUDE_ID)
+                [session] = self.read(redact=True).sessions
+                meta = session.meta
+                self.assertEqual((meta.session_id, meta.conversation_id),
+                                 (f"entire-{CLAUDE_ID}-0", ""))
+                stored = meta.to_json() + "\n".join(e.to_json() for e in session.events)
+                self.assertNotIn(TOKEN[4:12], stored)
+                self.assertNotIn("alice", stored)
 
     def test_sessions_without_an_agent_session_id_keep_apart(self):
         lines = [_user("2026-01-02T10:00:00Z", "Do it")]
@@ -552,6 +578,58 @@ class TestSessionIds(unittest.TestCase):
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(session_id_for(raw, fallback), (expected, ""))
+
+    def test_name_is_kept_only_where_scrubbing_leaves_the_id(self):
+        def scrub(value: str) -> str:
+            return value.replace("SECRET", "[REDACTED]")
+
+        for raw, expected in (
+            (NATIVE, (LOCAL, NATIVE)),
+            (f"{NATIVE}SECRET", (LOCAL, f"{NATIVE}SECRET")),
+            ("abcSECRET0123456789", ("entire-01JABC-0", "")),
+            ("a/b SECRET", ("entire-01JABC-0", "")),
+            ("a/b c", ("entire-a-b-c", "")),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(session_id_for(raw, "01JABC-0", scrub), expected)
+
+
+class TestTouchedFiles(unittest.TestCase):
+    @staticmethod
+    def lines(*paths: str) -> list[dict]:
+        return [_assistant("2026-01-02T10:00:01Z", [
+            _tool(f"t{i}", "Read", {"file_path": path}) for i, path in enumerate(paths)
+        ])]
+
+    def test_root_is_where_tool_paths_end_in_touched_files(self):
+        lines = self.lines(f"{ROOT}/src/calc.py", f"{ROOT}/calc.py", "C:\\Users\\alice\\x\\calc.py")
+        self.assertEqual(entire_checkpoint.infer_root(lines, ["src/calc.py", "calc.py"]), ROOT)
+        lines = self.lines("C:\\Users\\alice\\proj\\src\\calc.py")
+        self.assertEqual(entire_checkpoint.infer_root(lines, ["/src/calc.py"]), "C:/Users/alice/proj")
+        self.assertEqual(entire_checkpoint.infer_root(self.lines(f"{ROOT}/xcalc.py"), ["calc.py"]), "")
+
+    def test_many_paths_and_touched_files_take_linear_time(self):
+        count = 30_000
+        lines = self.lines(*(f"{ROOT}/pkg{i}/mod.py" for i in range(count)))
+        touched = [f"other{i}/mod.py" for i in range(count)] + ["pkg7/mod.py"]
+        started = time.monotonic()
+        self.assertEqual(entire_checkpoint.infer_root(lines, touched), ROOT)
+        # Comparing every pair is 900 million suffix checks.
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_touched_files_are_deduplicated_in_linear_time(self):
+        count = 100_000
+        touched = [f"pkg{i}/mod.py" for i in range(count)]
+        metadata = _session([], files_touched=touched + touched[:3])["metadata"]
+        part = entire_checkpoint.CheckpointSession(
+            0, metadata, [_user("2026-01-02T10:00:00Z", "Do it")], None, [],
+        )
+        checkpoint = entire_checkpoint.Checkpoint(CLAUDE_ID, "ref", {}, [part])
+        started = time.monotonic()
+        session = entire_checkpoint.build_session([(checkpoint, part, None)], redact=False)
+        self.assertEqual(session.events[0].data["files_touched"], touched)
+        # Checking each path against a list of those seen is 5 billion comparisons.
+        self.assertLess(time.monotonic() - started, 10)
 
 
 class TestCleanPrompt(unittest.TestCase):
@@ -648,6 +726,24 @@ class TestReviewWithEntire(_EntireRepo):
             ("entire", "on", ["provider_blind_spot"]),
         )
         self.assertFalse(Path(self.trace_dir).exists())
+
+    def test_markdown_lists_the_checkpoint_session_as_a_strong_link(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        code, out, err = self.run_cmd(cmd_review, "review", "--entire", "--format", "markdown",
+                                      "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Check: **pass**.", out)
+        sessions = out.split("**Linked sessions**\n\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(sessions, (
+            f"- `{LOCAL}` (Entire checkpoint), linked by `entire_checkpoint`: "
+            "Entire checkpoint named by an Entire-Checkpoint trailer in --commits"
+        ))
+        self.assertNotIn("Weak link", out)
+        self.assertNotIn("No session evidence", out)
+        [evidence] = [line for line in out.splitlines() if line.startswith("| Evidence ")]
+        self.assertIn("| partial | high |", evidence)
+        self.assertIn("Linked by: entire checkpoint.", evidence)
 
     def test_range_over_the_commit_cap_exits_2(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
@@ -818,8 +914,7 @@ class TestPrCommentWithEntire(_EntireRepo):
         code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
         self.assertEqual((code, err), (0, ""))
         self.assertIn(ENTIRE_LEAD, out)
-        self.assertNotIn(NO_SESSION_NOTE, out)
-        self.assertIn("### Findings", out)
+        self.assertIn(f"`{LOCAL}` (Entire checkpoint), linked by `entire_checkpoint`", out)
         self.assertIn("| Rationale | present | high |", out)
         for text in (PROMPT, SYSTEM_PROMPT, "be brief", ROOT):
             self.assertNotIn(text, out)
@@ -829,7 +924,7 @@ class TestPrCommentWithEntire(_EntireRepo):
         self.linked_commit(CLAUDE_ID)
         code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
         self.assertEqual(code, 0)
-        self.assertIn(NO_SESSION_NOTE, out)
+        self.assertEqual(out, self.comment("--review", "--commits", f"{self.base}..HEAD")[1])
         self.assertNotIn(ENTIRE_LEAD, out)
         self.assertIn("pr-comment: no Entire session was read", err)
 
