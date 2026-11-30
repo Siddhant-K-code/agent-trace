@@ -2691,7 +2691,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="import sessions from Entire checkpoints in this git clone instead: the "
              "checkpoint IDs named and those that --commits names")
     p_import.add_argument(
-        "--commits", default="", metavar="RANGE",
+        "--commits", default=None, metavar="RANGE",
         help="with --entire, also import the checkpoints that Entire-Checkpoint trailers "
              "in this git revision range name, such as origin/main..HEAD")
 

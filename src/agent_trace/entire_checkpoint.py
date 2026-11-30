@@ -1001,7 +1001,7 @@ def entire_store(rev_range: str, cwd: str | None = None) -> Iterator[tuple[Trace
 
 def cmd_import_entire(args: argparse.Namespace) -> int:
     """CLI handler for ``agent-strace import --entire``."""
-    rev_range = getattr(args, "commits", "") or ""
+    rev_range = getattr(args, "commits", None)
     entire = getattr(args, "entire", None)
     if entire is None:
         sys.stderr.write("import: --commits needs --entire\n")
@@ -1016,12 +1016,15 @@ def cmd_import_entire(args: argparse.Namespace) -> int:
         sys.stderr.write(f"import: --entire cannot be combined with {', '.join(other)}\n")
         return 2
     ids = list(entire)
-    if not rev_range and not ids:
+    if rev_range is None and not ids:
         sys.stderr.write("import: --entire needs checkpoint IDs or --commits RANGE\n")
         return 2
     try:
         store = TraceStore(args.trace_dir)
-        read = read_entire_sessions(rev_range or None, ids, redact=store.redact)
+        # An empty --commits value is refused, not taken as no range.
+        read = read_entire_sessions(
+            None if rev_range is None else validate_range(rev_range), ids, redact=store.redact,
+        )
     except (EntireCheckpointError, ExternalEvidenceError, OSError, ValueError) as exc:
         sys.stderr.write(f"import: {inert(exc)}\n")
         return 2

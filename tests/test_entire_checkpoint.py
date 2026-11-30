@@ -1102,6 +1102,9 @@ class TestImportEntire(_EntireRepo):
         for argv, code, message in (
             (["--entire"], 2, "--entire needs checkpoint IDs or --commits RANGE"),
             (["--commits", "HEAD~1..HEAD"], 2, "--commits needs --entire"),
+            (["--commits", ""], 2, "--commits needs --entire"),
+            (["--entire", CLAUDE_ID, "--commits", ""], 2, "--commits needs a git revision range"),
+            (["--entire", CLAUDE_ID, "--commits", " "], 2, "--commits needs a git revision range"),
             (["--discover", "--entire", CLAUDE_ID], 2, "cannot be combined with --discover"),
             (["events.jsonl", "--entire", CLAUDE_ID], 2, "cannot be combined with a path"),
             (["--with-text", "--entire", CLAUDE_ID], 2, "cannot be combined with --with-text"),
