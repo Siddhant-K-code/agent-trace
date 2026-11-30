@@ -100,6 +100,7 @@ from .disclosure_check import add_disclosure_arguments as add_review_disclosure_
 from .reviewability import add_artifact_arguments as add_review_artifact_arguments
 from .reviewability import add_threshold_arguments as add_review_threshold_arguments
 from .reviewability import cmd_review
+from .review_gate import add_gate_arguments as add_review_gate_arguments
 from .postmortem import cmd_postmortem
 from .project_budget import (
     ProjectBudgetConfigError,
@@ -2926,6 +2927,7 @@ def build_parser() -> argparse.ArgumentParser:
              "files, review the Entire checkpoints that the --commits range's "
              "Entire-Checkpoint trailers name",
     )
+    add_review_gate_arguments(p_review)
 
     # postmortem
     p_postmortem = sub.add_parser("postmortem", help="generate a structured postmortem for a failed session")

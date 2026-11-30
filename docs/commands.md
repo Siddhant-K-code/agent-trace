@@ -3397,6 +3397,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--agent-trace-records FILE]
                     [--publish-note | --from-note] [--entire]
                     [--disclosure off|report|check] [--pr-body FILE]
+                    [--junit FILE]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
 validation, stewardship, and evidence health. Each finding has a status
@@ -3425,6 +3426,7 @@ never printed. See [review.md](review.md).
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
 | `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. With `--from-note`, the review note is read when no checkpoint session is. Needs `--commits`; cannot be combined with `--publish-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
+| `--junit FILE` | Also write the review as JUnit XML, for the test report and merge check of GitLab, Azure Pipelines, Bitbucket Pipelines, Jenkins or any CI that reads JUnit. See [gate merges on any forge](review.md#gate-merges-on-any-forge). |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3526,10 +3528,20 @@ changed files no linked session wrote as `facts.pr_files_not_written` (at most
 has a top-level `evidence`: `linked`, `weak` (a weak session link caps every
 confidence at `low`), or `none`. See [the PR's changed files](review.md#the-prs-changed-files).
 
+`--junit` writes one test case per finding, plus one for the cognitive debt
+check and one for the disclosure check when they are on. A finding that fails
+the threshold is a failure, and an inconclusive finding that does not is
+skipped, so the file has a failure exactly when the review exits `1`. Suite
+properties give the result, the evidence state, the branch, the threshold and
+the linked sessions. The file holds no prompt text, command strings or
+timestamps. It is written before the review prints, and only when the review
+exits `0` or `1`: when the review exits `2`, an existing file is left as it was.
+
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,
 unreadable `--pr-body`, a `--commits` value that is not a revision range,
-`--publish-note` with `--from-note`, or a note that could not be published.
+`--publish-note` with `--from-note`, a note that could not be published, or a
+`--junit` file that could not be written.
 
 ### `sample`
 ```
