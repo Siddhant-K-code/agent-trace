@@ -558,7 +558,10 @@ def export_metrics_to_otlp(
     try:
         with no_redirect_opener().open(req, timeout=30) as resp:
             ok = resp.status in (200, 202)
-    except (urllib.error.URLError, urllib.error.HTTPError) as exc:
+    except (urllib.error.URLError, ValueError) as exc:
+        # http.client refuses a header with a newline by a ValueError that
+        # repeats it, and a header can be a secret; post_error_detail gives
+        # only its class name.
         if isinstance(exc, urllib.error.HTTPError):
             exc.close()
         sys.stderr.write(f"OTLP metrics export failed: {post_error_detail(exc)}\n")

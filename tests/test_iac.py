@@ -468,6 +468,25 @@ class TestApplyServerListing(unittest.TestCase):
         for char in ("\x1b", "\x07", "\r"):
             self.assertNotIn(char, out)
 
+    def test_unsendable_auth_key_is_refused_before_any_request(self):
+        # http.client refused the header with a ValueError that repeated the
+        # key, and apply printed it as why the listing failed.
+        server = self._serve({})
+        self._config.write_text(_PROD_AND_RBAC)
+        for dry_run in (False, True):
+            stderr = StringIO()
+            with self.subTest(dry_run=dry_run), mock.patch("sys.stderr", stderr):
+                rc, out = _run(cmd_apply, {"config": str(self._config), "dry_run": dry_run,
+                                           "server": server.url, "auth_key": "top-secret\nX: y",
+                                           "dir": self._tmp})
+                self.assertEqual(rc, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    stderr.getvalue(),
+                    "--auth-key holds a character that is not printable ASCII, such as a newline\n",
+                )
+                self.assertEqual(server.requests(), [])
+
     def test_failed_listing_sends_nothing_and_exits_1(self):
         # Each failure counted as a server with no workspaces. --dry-run
         # showed prod as new and exited 0, and a real run POSTed prod and

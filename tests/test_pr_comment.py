@@ -755,6 +755,16 @@ class TestMergeQueue(unittest.TestCase):
         with self.env(GITHUB_EVENT_NAME="push"):
             self.assertEqual(resolve_merge_queue_branch("feature", prog="review"), "feature")
 
+    def test_unsendable_token_is_not_shown(self):
+        # http.client refused the header with a ValueError that repeated the
+        # token, and review crashed with it in the traceback.
+        stderr = io.StringIO()
+        with self.env(GITHUB_TOKEN="top-secret\nX: y", GITHUB_API_URL="http://127.0.0.1:9"), \
+                patch("sys.stderr", stderr):
+            self.assertEqual(resolve_merge_queue_branch("HEAD", prog="review"), f"refs/heads/{_QUEUE}")
+        self.assertNotIn("top-secret", stderr.getvalue())
+        self.assertIn("the token holds a character that is not printable ASCII", stderr.getvalue())
+
     def test_merge_group_range_reads_the_event(self):
         base, head = "b" * 40, "c" * 40
         with tempfile.TemporaryDirectory() as tmp:
@@ -1072,6 +1082,29 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn(COMMENT_MARKER, stdout.getvalue())
         self.assertIn("dry-run", stdout.getvalue())
+
+    def test_unsendable_token_is_not_printed(self):
+        # http.client refused the header with a ValueError that repeated the
+        # token, and pr-comment printed that message.
+        for platform, env in (("github", {"GITHUB_TOKEN": "top-secret\nX: y"}),
+                              ("gitlab", {"GITLAB_TOKEN": "top-secret\n"})):
+            args = argparse.Namespace(
+                trace_dir=self.temp.name,
+                session_id="dry-run",
+                platform=platform,
+                dry_run=False,
+                share_url="",
+                repo="owner/repo",
+                pr=7,
+                api_url="http://127.0.0.1:9",
+            )
+            stderr = io.StringIO()
+            with self.subTest(platform=platform), patch.dict(os.environ, env, clear=True), \
+                    patch("sys.stderr", stderr):
+                self.assertEqual(cmd_pr_comment(args), 1)
+                self.assertNotIn("top-secret", stderr.getvalue())
+                self.assertIn("the token holds a character that is not printable ASCII",
+                              stderr.getvalue())
 
     def test_api_error_reason_is_one_inert_line(self):
         # The API server writes the reason phrase that pr-comment prints.
