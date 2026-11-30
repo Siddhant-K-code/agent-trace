@@ -648,6 +648,111 @@ class TestTraceStore(unittest.TestCase):
         self.assertTrue(all(event["prev_hash"] for event in streams[1][1:]))
         self.assertNotIn(secret, json.dumps(streams[1]))
 
+    def test_publish_session_matches_create_session_and_append_events(self):
+        secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl"
+        stored = []
+        for publish in (False, True):
+            store_dir = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, store_dir, True)
+            store = TraceStore(store_dir, workspace_id="ws1")
+            meta = SessionMeta(session_id="pub0001", started_at=1.0, command=f"run {secret}")
+            events = [
+                TraceEvent(event_type=EventType.TOOL_CALL, event_id=f"e{i}", timestamp=1.0 + i,
+                           data={"tool_name": "bash", "arguments": {"command": f"echo {secret}"}})
+                for i in range(3)
+            ]
+            with patch.dict(os.environ, {"AGENT_STRACE_TENANT_ID": "acme"}):
+                if publish:
+                    self.assertIsNotNone(store.publish_session(meta, events))
+                else:
+                    store.create_session(meta)
+                    store.append_events(meta.session_id, events)
+            session_dir = store.base_dir / meta.session_id
+            stored.append(tuple(
+                (session_dir / name).read_text(encoding="utf-8") for name in ("meta.json", "events.ndjson")
+            ))
+        self.assertEqual(stored[0], stored[1])
+        self.assertNotIn(secret, "".join(stored[1]))
+        self.assertIn('"tenant_id":"acme"', stored[1][1])
+
+    def test_publish_session_writes_nothing_for_a_stored_session_or_a_refused_event(self):
+        self.store.create_session(SessionMeta(session_id="full-agent-id", started_at=1.0))
+        meta = SessionMeta(session_id="short-id", started_at=1.0)
+        event = TraceEvent(event_type=EventType.USER_PROMPT, data={"prompt": "hi"})
+        self.assertIsNone(self.store.publish_session(meta, [event], aliases=["full-agent-id"]))
+        self.assertFalse((Path(self.tmpdir) / "short-id").exists())
+        self.store.append_event("hook-only", TraceEvent(event_type=EventType.USER_PROMPT, data={"prompt": "x"}))
+        stream = Path(self.tmpdir) / "hook-only" / "events.ndjson"
+        before = stream.read_text(encoding="utf-8")
+        hook_meta = SessionMeta(session_id="hook-only", started_at=1.0)
+        self.assertIsNone(self.store.publish_session(hook_meta, [event]))
+        self.assertEqual(stream.read_text(encoding="utf-8"), before)
+        self.assertFalse((Path(self.tmpdir) / "hook-only" / "meta.json").exists())
+        event.tenant_id = "other"
+        with self.assertRaisesRegex(ValueError, "does not match session tenant"):
+            self.store.publish_session(meta, [event])
+        self.assertFalse((Path(self.tmpdir) / "short-id").exists())
+
+    def publish_killed(self, store_dir: str, *, after_metadata: bool = False) -> None:
+        """Run publish_session in a child killed as it writes meta.json, or just after."""
+        script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from agent_trace import store\n"
+            "from agent_trace.models import EventType, SessionMeta, TraceEvent\n"
+            "write = store._write_atomic\n"
+            "def killed(path, text, **kwargs):\n"
+            "    if Path(path).name == 'meta.json':\n"
+            f"        if {after_metadata!r}:\n"
+            "            write(path, text, **kwargs)\n"
+            "        os._exit(9)\n"
+            "    write(path, text, **kwargs)\n"
+            "store._write_atomic = killed\n"
+            "events = [TraceEvent(event_type=EventType.USER_PROMPT, timestamp=1.0 + i,\n"
+            "                     data={'prompt': f'p{i}'}) for i in range(3)]\n"
+            "store.TraceStore(sys.argv[1], use_workspace_env=False).publish_session(\n"
+            "    SessionMeta(session_id='killed01', started_at=1.0), events)\n"
+        )
+        env = without_telemetry({k: v for k, v in os.environ.items() if not k.startswith("AGENT_STRACE_")})
+        env["PYTHONPATH"] = str(SRC_ROOT)
+        result = subprocess.run([sys.executable, "-c", script, store_dir], env=env,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 9, result.stderr)
+
+    def test_publish_session_killed_before_its_metadata_is_written_on_the_next_call(self):
+        store_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, store_dir, True)
+        session_dir = Path(store_dir) / "killed01"
+        self.publish_killed(store_dir)
+        self.assertFalse((session_dir / "meta.json").exists())
+        self.assertTrue((session_dir / "events.ndjson").stat().st_size)
+        store = TraceStore(store_dir, use_workspace_env=False)
+        events = [TraceEvent(event_type=EventType.USER_PROMPT, timestamp=1.0, data={"prompt": "again"})]
+        self.assertEqual(store.publish_session(SessionMeta(session_id="killed01", started_at=1.0), events),
+                         session_dir)
+        self.assertEqual([e.data["prompt"] for e in store.load_events("killed01")], ["again"])
+        self.assertEqual(sorted(os.listdir(session_dir)), ["events.ndjson", "meta.json"])
+
+    def test_publish_session_killed_keeps_what_others_wrote(self):
+        for after_metadata in (False, True):
+            with self.subTest(after_metadata=after_metadata):
+                store_dir = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, store_dir, True)
+                session_dir = Path(store_dir) / "killed01"
+                self.publish_killed(store_dir, after_metadata=after_metadata)
+                store = TraceStore(store_dir, use_workspace_env=False)
+                # A hook appends to the session after the kill.
+                store.append_event("killed01", TraceEvent(event_type=EventType.TOOL_CALL, data={"tool_name": "Bash"}))
+                before = {name: (session_dir / name).read_bytes() for name in os.listdir(session_dir)
+                          if name != ".publish.json"}
+                event = TraceEvent(event_type=EventType.USER_PROMPT, timestamp=1.0, data={"prompt": "again"})
+                self.assertIsNone(store.publish_session(SessionMeta(session_id="killed01", started_at=1.0),
+                                                        [event]))
+                after = {name: (session_dir / name).read_bytes() for name in os.listdir(session_dir)
+                         if name != ".publish.json"}
+                self.assertEqual(after, before)
+                self.assertEqual(len(after["events.ndjson"].splitlines()), 4)
+
     def test_load_events_keeps_a_raw_line_separator_inside_a_value(self):
         for separator in RAW_SEPARATORS:
             with self.subTest(separator=hex(ord(separator))):

@@ -217,6 +217,11 @@ def cmd_import(args: argparse.Namespace) -> int:
     from .agent_transcript_import import import_summary as transcript_summary
     from .aw_session_import import import_summary
 
+    if getattr(args, "entire", None) is not None or getattr(args, "commits", None) is not None:
+        from .entire_checkpoint import cmd_import_entire
+
+        return cmd_import_entire(args)
+
     store = TraceStore(args.trace_dir)
 
     if args.discover:
@@ -226,6 +231,7 @@ def cmd_import(args: argparse.Namespace) -> int:
         sys.stderr.write("Usage: agent-strace import <session.jsonl>\n")
         sys.stderr.write("       agent-strace import --enrich [--with-text] <events.jsonl>\n")
         sys.stderr.write("       agent-strace import --discover\n")
+        sys.stderr.write("       agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]\n")
         return 1
 
     with_text = getattr(args, "with_text", False)

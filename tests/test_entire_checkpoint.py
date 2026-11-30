@@ -23,7 +23,10 @@ except ImportError:  # pragma: no cover - run as a package module
     from tests._no_telemetry import without_telemetry
 
 from agent_trace import entire_checkpoint
+from agent_trace import store as store_module
+from agent_trace.agent_transcript_import import import_copilot_transcript
 from agent_trace.cli import build_parser
+from agent_trace.cognitive_debt import cmd_cognitive_debt
 from agent_trace.entire_checkpoint import (
     clean_prompt,
     import_sessions,
@@ -31,11 +34,15 @@ from agent_trace.entire_checkpoint import (
     session_id_for,
 )
 from agent_trace.event_data import event_paths
-from agent_trace.health import assess_session, load_capture_matrix, redaction_state_for
+from agent_trace.health import assess_session, cmd_health, load_capture_matrix, redaction_state_for
+from agent_trace.hooks import _PROVIDER_ENV, hook_main
+from agent_trace.jsonl_import import cmd_import, import_jsonl
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.pr_comment import ENTIRE_LEAD, cmd_pr_comment
 from agent_trace.reviewability import cmd_review
+from agent_trace.share import cmd_share
 from agent_trace.store import TraceStore
+from agent_trace.tenancy import delete_tenant_data
 from agent_trace.validation import validate_trace_directory
 
 CLAUDE_ID = "01JABCDEFGHJKMNPQRSTVWXYZA"
@@ -193,6 +200,14 @@ class _EntireRepo(unittest.TestCase):
             cmd_review, "review", "--format", "json", "--commits", f"{self.base}..HEAD", *argv,
         )
         return code, json.loads(out), err
+
+    def unreadable_checkpoint(self, checkpoint_id: str) -> None:
+        """Write a checkpoint ref whose metadata.json is not a JSON object."""
+        blob = self.git("hash-object", "-w", "--stdin", input="[not an object]")
+        index = {"GIT_INDEX_FILE": str(self.tmp / "bad-index")}
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},metadata.json", env=index)
+        sha = self.git("commit-tree", self.git("write-tree", env=index), "-m", "bad")
+        self.git("update-ref", f"refs/entire/checkpoints/{checkpoint_id[-2:]}/{checkpoint_id}", sha)
 
 
 def _findings(report: dict) -> dict[str, tuple[str, str]]:
@@ -825,11 +840,7 @@ class TestReviewWithEntire(_EntireRepo):
     def test_unreadable_checkpoint_is_skipped_with_a_note(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
         bad = "0123456789ab"
-        blob = self.git("hash-object", "-w", "--stdin", input="[not an object]")
-        index = {"GIT_INDEX_FILE": str(self.tmp / "bad-index")}
-        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},metadata.json", env=index)
-        sha = self.git("commit-tree", self.git("write-tree", env=index), "-m", "bad")
-        self.git("update-ref", f"refs/entire/checkpoints/{bad[-2:]}/{bad}", sha)
+        self.unreadable_checkpoint(bad)
         self.linked_commit(bad, CLAUDE_ID)
         code, report, err = self.review("--entire")
         self.assertEqual(code, 0)
@@ -1194,6 +1205,286 @@ class TestActionFetchesAgentRefs(_EntireRepo):
         self.assertNotIn("--entire", review)
         self.assertIn("--from-note", review)
         self.assertEqual(self.review_json()["note"]["state"], "not_found")
+
+
+class TestImportEntire(_EntireRepo):
+    def setUp(self):
+        super().setUp()
+        env = patch.dict(os.environ, {"AGENT_TRACE_DIR": self.trace_dir})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (*_PROVIDER_ENV.values(), "AGENT_STRACE_WORKSPACE", "AGENT_STRACE_TENANT_ID",
+                     "AGENT_STRACE_ENDPOINT", "AGENT_STRACE_ENRICH"):
+            os.environ.pop(name, None)
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+
+    def snapshot(self, session_id: str) -> tuple[str, str]:
+        session_dir = Path(self.trace_dir) / session_id
+        return tuple(
+            (session_dir / name).read_text(encoding="utf-8") for name in ("meta.json", "events.ndjson")
+        )
+
+    def test_import_then_review_by_session_id(self):
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertRegex(
+            err, rf"^Imported session {LOCAL} \(Claude Code, \d+ events\) from checkpoint {CLAUDE_ID}\n$"
+        )
+        store = TraceStore(self.trace_dir)
+        stored = self.snapshot(LOCAL)
+        self.assertNotIn(ROOT, "".join(stored))
+        self.assertNotIn(SYSTEM_PROMPT, "".join(stored))
+        _, report, _ = self.review(LOCAL)
+        self.assertEqual(report["sessions"], [{"session_id": LOCAL, "link": "explicit"}])
+        self.assertEqual(_findings(report)["rationale"], ("present", "high"))
+        self.assertEqual(_findings(report)["evidence"], ("partial", "high"))
+        self.assertEqual(store.load_meta(LOCAL).session_id, LOCAL)
+
+    def test_reimport_is_skipped_with_one_line(self):
+        self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        before = self.snapshot(LOCAL)
+        code, out, err = self.run_cmd(
+            cmd_import, "import", "--entire", "--commits", f"{self.base}..HEAD",
+        )
+        self.assertEqual((code, out), (0, ""))
+        self.assertEqual(
+            err,
+            f"Skipped session {LOCAL} from checkpoint {CLAUDE_ID}: already in the store "
+            "(captured by hooks or imported before); nothing written\n",
+        )
+        self.assertEqual(self.snapshot(LOCAL), before)
+
+    def test_session_captured_by_hooks_is_not_imported_again(self):
+        err = io.StringIO()
+        payload = {"session_id": NATIVE, "cwd": self.repo, "source": "startup"}
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            hook_main(["--provider", "claude", "SessionStart"])
+        self.assertEqual(err.getvalue(), "")
+        before = self.snapshot(LOCAL)
+        code, _, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual(code, 0)
+        self.assertIn(f"Skipped session {LOCAL} from checkpoint {CLAUDE_ID}: already in the store", err)
+        self.assertNotIn("Imported", err)
+        self.assertEqual(self.snapshot(LOCAL), before)
+
+    def test_session_imported_from_its_transcript_is_not_imported_again(self):
+        transcript = self.tmp / "events.jsonl"
+        records = [
+            {"type": "session.start", "timestamp": "2026-01-02T10:00:00.000Z",
+             "data": {"sessionId": NATIVE, "producer": "copilot-agent", "copilotVersion": "1.0.0"}},
+            {"type": "user.message", "timestamp": "2026-01-02T10:00:01.000Z",
+             "data": {"content": "Add slugify to textkit.py"}},
+        ]
+        transcript.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        session_id, written = import_copilot_transcript(transcript, TraceStore(self.trace_dir))
+        self.assertEqual((session_id, written), (LOCAL, True))
+        before = self.snapshot(LOCAL)
+        code, _, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual(code, 0)
+        self.assertIn(f"Skipped session {LOCAL}", err)
+        self.assertEqual(self.snapshot(LOCAL), before)
+
+    def test_session_imported_from_claude_code_jsonl_is_not_imported_again(self):
+        transcript = self.tmp / "claude.jsonl"
+        records = [
+            {"type": "user", "sessionId": NATIVE, "gitBranch": "main", "version": "2.1.50",
+             "timestamp": "2026-01-02T10:00:00Z", "uuid": "u1",
+             "message": {"role": "user", "content": "Add slugify to textkit.py"}},
+        ]
+        transcript.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        session_id = import_jsonl(transcript, store=TraceStore(self.trace_dir))
+        self.assertEqual(session_id, NATIVE)
+        before = self.snapshot(NATIVE)
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertEqual(
+            err,
+            f"Skipped session {LOCAL} from checkpoint {CLAUDE_ID}: already in the store "
+            "(captured by hooks or imported before); nothing written\n",
+        )
+        self.assertEqual(self.snapshot(NATIVE), before)
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+        self.assertEqual([m.session_id for m in TraceStore(self.trace_dir).list_sessions()], [NATIVE])
+
+    def test_session_erased_under_its_full_id_is_not_imported_again(self):
+        transcript = self.tmp / "claude.jsonl"
+        records = [
+            {"type": "user", "sessionId": NATIVE, "gitBranch": "main", "version": "2.1.50",
+             "timestamp": "2026-01-02T10:00:00Z", "uuid": "u1",
+             "message": {"role": "user", "content": "Add slugify to textkit.py"}},
+        ]
+        transcript.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        with patch.dict(os.environ, {"AGENT_STRACE_TENANT_ID": "acme"}):
+            self.assertEqual(import_jsonl(transcript, store=TraceStore(self.trace_dir)), NATIVE)
+        delete_tenant_data(TraceStore(self.trace_dir), "acme")
+        self.assertFalse((Path(self.trace_dir) / NATIVE).exists())
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(
+            f"import: cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
+            f"session {LOCAL} was erased and cannot be recreated\n",
+            err,
+        )
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+
+    def test_session_stored_under_a_full_id_holding_a_secret_is_not_imported_again(self):
+        native = f"{NATIVE}-{TOKEN}"
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), native)])
+        transcript = self.tmp / "claude.jsonl"
+        record = {"type": "user", "sessionId": native, "gitBranch": "main", "version": "2.1.50",
+                  "timestamp": "2026-01-02T10:00:00Z", "uuid": "u1",
+                  "message": {"role": "user", "content": "Add slugify to textkit.py"}}
+        transcript.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"AGENT_STRACE_TENANT_ID": "acme"}):
+            self.assertEqual(import_jsonl(transcript, store=TraceStore(self.trace_dir)), native)
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertTrue(err.startswith(f"Skipped session {LOCAL} from checkpoint {CLAUDE_ID}: "), err)
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+
+        delete_tenant_data(TraceStore(self.trace_dir), "acme")
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(
+            f"import: cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
+            f"session {LOCAL} was erased and cannot be recreated\n",
+            err,
+        )
+        self.assertNotIn(TOKEN[4:12], err)
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+
+    def import_failing_on_metadata(self) -> None:
+        """Import with the metadata write failing."""
+        write = store_module._write_atomic
+
+        def no_space_for_metadata(path, text, **kwargs):
+            if Path(path).name == "meta.json":
+                raise OSError("No space left on device")
+            write(path, text, **kwargs)
+
+        with patch("agent_trace.store._write_atomic", no_space_for_metadata):
+            code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
+                      "No space left on device", err)
+
+    def assert_imported_on_retry(self) -> None:
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertRegex(err, rf"^Imported session {LOCAL} \(Claude Code, \d+ events\)")
+
+    def test_session_whose_write_failed_is_imported_on_retry(self):
+        self.import_failing_on_metadata()
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+        self.assert_imported_on_retry()
+        self.assertTrue(self.snapshot(LOCAL)[1])
+
+    def test_session_a_hook_wrote_events_for_without_metadata_is_skipped(self):
+        # A hook can append events before it writes the session's metadata.
+        TraceStore(self.trace_dir).append_event(
+            LOCAL, TraceEvent(EventType.TOOL_CALL, 1.0, data={"tool_name": "Bash"}),
+        )
+        events_path = Path(self.trace_dir) / LOCAL / "events.ndjson"
+        before = events_path.read_text(encoding="utf-8")
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertEqual(
+            err,
+            f"Skipped session {LOCAL} from checkpoint {CLAUDE_ID}: already in the store "
+            "(captured by hooks or imported before); nothing written\n",
+        )
+        self.assertEqual(events_path.read_text(encoding="utf-8"), before)
+        self.assertEqual(os.listdir(events_path.parent), ["events.ndjson"])
+
+    def test_trace_store_that_cannot_be_listed_is_reported(self):
+        Path(self.trace_dir).write_text("not a directory", encoding="utf-8")
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, r"^import: cannot read the trace store: \S.*\n$")
+        self.assertEqual(Path(self.trace_dir).read_text(encoding="utf-8"), "not a directory")
+
+    def test_session_whose_event_stream_cannot_be_created_leaves_no_metadata(self):
+        events_path = Path(self.trace_dir) / LOCAL / "events.ndjson"
+        events_path.mkdir(parents=True)
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
+                      "event stream is not a regular file", err)
+        self.assertEqual(os.listdir(events_path.parent), ["events.ndjson"])
+        events_path.rmdir()
+        self.assert_imported_on_retry()
+
+    def test_stored_session_with_a_non_text_conversation_id_does_not_stop_the_import(self):
+        store = TraceStore(self.trace_dir)
+        store.create_session(SessionMeta(session_id="other1", agent_name="x", started_at=1.0))
+        meta_path = Path(self.trace_dir) / "other1" / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["conversation_id"] = ["not", "text"]
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn(f"Imported session {LOCAL}", err)
+
+    def test_health_share_and_cognitive_debt_read_the_imported_session(self):
+        self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        code, out, _ = self.run_cmd(cmd_health, "health", LOCAL, "--format", "json")
+        health = json.loads(out)
+        self.assertEqual((health["status"], health["provider"]), ("partial", "entire"))
+        code, out, _ = self.run_cmd(cmd_share, "share", LOCAL, "--stdout")
+        self.assertEqual(code, 0)
+        self.assertIn("<html", out.lower())
+        self.assertNotIn(ROOT, out)
+        code, out, _ = self.run_cmd(
+            cmd_cognitive_debt, "cognitive-debt", "--session", LOCAL, "--since", "2020-01-01",
+            "--format", "json",
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(LOCAL, out)
+
+    def test_import_usage_and_bad_id(self):
+        for argv, code, message in (
+            (["--entire"], 2, "--entire needs checkpoint IDs or --commits RANGE"),
+            (["--commits", "HEAD~1..HEAD"], 2, "--commits needs --entire"),
+            (["--commits", ""], 2, "--commits needs --entire"),
+            (["--entire", CLAUDE_ID, "--commits", ""], 2, "--commits needs a git revision range"),
+            (["--entire", CLAUDE_ID, "--commits", " "], 2, "--commits needs a git revision range"),
+            (["--discover", "--entire", CLAUDE_ID], 2, "cannot be combined with --discover"),
+            (["events.jsonl", "--entire", CLAUDE_ID], 2, "cannot be combined with a path"),
+            (["--with-text", "--entire", CLAUDE_ID], 2, "cannot be combined with --with-text"),
+            (["--entire", "nope"], 2, "not an Entire checkpoint ID"),
+            (["--entire", COPILOT_ID], 1, "not in this clone"),
+        ):
+            with self.subTest(argv=argv):
+                got, out, err = self.run_cmd(cmd_import, "import", *argv)
+                self.assertEqual((got, out), (code, ""))
+                self.assertIn(message, err)
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+
+    def test_unreadable_checkpoint_is_skipped_with_a_note(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        bad = "0123456789ab"
+        self.unreadable_checkpoint(bad)
+        got, _, err = self.run_cmd(cmd_import, "import", "--entire", bad, CLAUDE_ID)
+        self.assertEqual(got, 0)
+        self.assertIn(f"could not be read: {bad} (", err)
+        self.assertTrue((Path(self.trace_dir) / LOCAL).is_dir())
+        got, _, err = self.run_cmd(cmd_import, "import", "--entire", bad)
+        self.assertEqual(got, 1)
+        self.assertIn("no Entire session was read", err)
+
+    def test_import_range_over_the_commit_cap_exits_2(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.commit("chore: two")
+        self.commit("chore: three")
+        with patch.object(entire_checkpoint, "MAX_COMMITS", 2):
+            got, out, err = self.run_cmd(cmd_import, "import", "--entire",
+                                         "--commits", f"{self.base}..HEAD")
+        self.assertEqual((got, out), (2, ""))
+        self.assertIn("has more than 2 commits", err)
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
 
 
 if __name__ == "__main__":
