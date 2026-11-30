@@ -1072,6 +1072,18 @@ class TestActionFetchesAgentRefs(_EntireRepo):
         self.assertIn("already in this clone; not fetching them", again.stdout)
         self.assertIn("--entire", self.calls("review")[-1])
 
+    def test_range_with_surrounding_whitespace_reads_checkpoints(self):
+        # A YAML literal block leaves a trailing newline; review strips it too.
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*")
+        checked = self.run_script("check", REVIEW_COMMITS=f" {self.base}..HEAD\n")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertIn("Fetched 1 of 1 Entire checkpoint refs", checked.stdout)
+        self.assertIn("--entire", self.calls("review")[-1])
+        self.assertEqual(self.review_json()["sessions"],
+                         [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+
     def test_legacy_branch_is_fetched_when_no_ref_matches(self):
         self.checkpoint(LEGACY_A, [_session(_claude_lines())], v1=True)
         self.linked_commit(LEGACY_A)

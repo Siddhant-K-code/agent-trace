@@ -53,6 +53,8 @@ entire_max=50
 # review --entire refuses a range longer than this.
 entire_max_commits=500
 entire_list=""
+# review-commits without surrounding whitespace, as review reads it.
+entire_range=""
 fetch_from=""
 
 packet="$dir/evidence-packet.html"
@@ -280,10 +282,10 @@ entire_ids() {
   local legacy_re='^[0123456789abcdef]{12}$'
   local ulid_re='^[01234567][0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25}$'
   # A range git log reads as a revision, never as an option.
-  case "$REVIEW_COMMITS" in
+  case "$entire_range" in
     "" | -* | *[!A-Za-z0-9._/~^@{}+-]*) return 0 ;;
   esac
-  [ "${#REVIEW_COMMITS}" -le 256 ] || return 0
+  [ "${#entire_range}" -le 256 ] || return 0
   while IFS= read -r id; do
     if ! [[ "$id" =~ $legacy_re || "$id" =~ $ulid_re ]]; then
       continue
@@ -298,13 +300,13 @@ entire_ids() {
       break
     fi
   done < <(git log --max-count=500 --format='%(trailers:key=Entire-Checkpoint,valueonly)' \
-    "$REVIEW_COMMITS" -- 2>/dev/null)
+    "$entire_range" -- 2>/dev/null)
 }
 
 # Succeed when review-commits has at most entire_max_commits commits.
 entire_range_fits() {
   local count
-  count="$(git rev-list --count --max-count=$((entire_max_commits + 1)) "$REVIEW_COMMITS" -- 2>/dev/null)" \
+  count="$(git rev-list --count --max-count=$((entire_max_commits + 1)) "$entire_range" -- 2>/dev/null)" \
     || return 1
   [ "$count" -le "$entire_max_commits" ]
 }
@@ -418,7 +420,10 @@ fetch_note() {
 # the ones this clone lacks unless review-fetch-agent-refs is false.
 entire_setup() {
   entire_list=""
-  [ -n "${REVIEW_COMMITS:-}" ] || return 0
+  entire_range="${REVIEW_COMMITS:-}"
+  entire_range="${entire_range#"${entire_range%%[![:space:]]*}"}"
+  entire_range="${entire_range%"${entire_range##*[![:space:]]}"}"
+  [ -n "$entire_range" ] || return 0
   entire_list="$(entire_ids)"
   if [ -n "$entire_list" ] && ! entire_range_fits; then
     echo "::notice::review-commits has more than $entire_max_commits commits, so Entire checkpoints are not fetched or read."
