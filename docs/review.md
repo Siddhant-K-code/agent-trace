@@ -37,7 +37,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 |---|---|---|
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
 | Scope | Files written vs files a prompt named or the session read | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
-| Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary | Shell tool calls and their linked results. CI is not read. |
+| Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci). |
 | Stewardship | Human turns, interventions after the agent started, approval decisions | `user_prompt` events, approval requests, recorded permission modes |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
 
@@ -180,6 +180,137 @@ can fail a run after its summary is printed. `high` is kept for an exit code
 the check owns.
 
 Stewardship counts turns and decisions. It does not rank or score people.
+
+### Check test claims against CI
+
+An agent often ends a session by saying the tests pass. Validation compares
+that claim with the test runs the session recorded, always and offline. With
+`--ci-checks` it also reads CI on the pull request's head commit.
+
+A claim is read from the agent's replies: `assistant_response` events, which
+the hooks record from the agent's last message and the JSONL and Entire
+imports record from the transcript. A sentence is a claim when it says that
+tests passed, such as "all tests pass", "the test suite is green", "pytest
+passed" or a runner summary like "42 passed". A sentence is not a claim when
+it is a question, mentions a failure or error, counts no tests or only some
+(`0 passed`, `3/42 tests passed`, `only`, `most`, `none`), holds a negation or
+hedge such as `not`, `no`, `n't`, `should`, `will`, `once`, `until`, `if`,
+`before` or `make sure`, says what a test passes (`the test passes an empty
+list to parse()`), or is longer than 500 characters. The latest claim across
+the linked sessions is used. Only the matched phrase is kept, at most 80
+characters, never the sentence around it. A claim is compared with test runs
+only, not with lint, type or build checks.
+
+| Outcome | When | Confidence |
+|---|---|---|
+| `ci_contradicts` | With `--ci-checks`: CI failed, and the agent said the tests passed, every last test run in the session passed, or a review note reports validation `present`. `present` becomes `partial`, and the detail names up to three failing checks. | `high` |
+| `claimed_after_failure` | The agent said the tests passed after a test run failed, and no later run of that test passed. | `high` with an exit code, else `medium` |
+| `claimed_not_run` | The agent said the tests passed, and the session ran no test command. | `medium` |
+| `failed_then_opened` | The session's last run of a test failed, and the agent claimed nothing after it. | `high` with an exit code, else `medium` |
+| `ci_confirms` | With `--ci-checks`: CI passed, and every last test run in the session passed or a review note reports validation `present`. | `high` |
+
+When several apply, the first in the table wins. Only `ci_contradicts`
+changes the status. The others add a sentence to the detail, such as
+`The agent said "all tests pass", but the session ran no test command.`, and
+keep the status; `failed_then_opened` adds none, since the detail already
+names the failed run. `claimed_not_run` needs captured tool calls: with none,
+validation stays `inconclusive`. A weak session link caps the outcome's
+confidence at `low`, as it does every finding's.
+
+JSON records the outcome in the validation finding's `facts.crosscheck`. It is
+there only when a claim was found, an outcome applies, or `--ci-checks` was
+given, so other reports are unchanged:
+
+```json
+"crosscheck": {
+  "outcome": "ci_contradicts",
+  "confidence": "high",
+  "claim": {"phrase": "all tests pass", "session_id": "3f9c2a71b0d4"},
+  "ci": {
+    "state": "failed",
+    "sha": "9b2e41c07d5a3f6e8c1b0a9d2e4f6a8b0c1d3e5f",
+    "repo": "OWNER/REPO",
+    "counts": {"ok": 4, "failed": 1, "pending": 0, "ignored": 1},
+    "failed": ["unit (3.12)"],
+    "pending": [],
+    "truncated": false,
+    "reason": ""
+  }
+}
+```
+
+Text output adds `Cross-check:` and `CI:` lines under validation.
+
+`--ci-checks` reads GitHub only. GitLab pipelines are not read yet. It reads
+the head commit's check runs, latest per check, up to 10 pages of 100, and
+its commit statuses, with `GITHUB_TOKEN` or `GH_TOKEN`, from `GITHUB_API_URL`
+(default `https://api.github.com`). The repository is `GITHUB_REPOSITORY`,
+else the `origin` remote when it is on GitHub. The commit is the pull
+request's head in a pull request job, not the merge commit it checks out,
+else the end of `--commits`, the queued commit in a `merge_group` job, or
+`HEAD`. Without `--ci-checks`, nothing is fetched. The Action reads CI once
+per step and reuses it, so the check, its report and the pull request comment
+agree.
+
+- A completed check run passes on `success`, `neutral` or `skipped`, and fails
+  on any other conclusion. A check run that has not completed is pending. The
+  review job's own check run is the exception: when exactly one check run of
+  the current workflow run (`GITHUB_RUN_ID`) is in progress, it is the review
+  job and is ignored. Other jobs of that run that are queued or running, such
+  as a test job beside the review, are pending. A commit status passes on
+  `success`, is pending on `pending`, and fails on `failure` or `error`.
+- CI is `failed` when any check failed, else `pending` when any is still
+  running, else `passed`, else `none`. More check runs than were read set
+  `truncated`.
+- `pending`, `none` and a CI that cannot be read set no outcome. The detail
+  says `CI on 9b2e41c is still running.`, that no check was found, or why CI
+  could not be read. When it cannot be read (no token, no GitHub repository,
+  an API error), stderr has one warning, the `ci` state is `unreadable`, and
+  the result and exit code do not change.
+- Check and status names come from the API. They are printed inert, like any
+  trace text.
+- `--publish-note` cannot be combined with `--ci-checks`: a note records the
+  sessions, and CI is read when the check runs.
+- A [review note](#review-notes) holds findings, not runs. Its validation is
+  `present` only when every last run in its sessions passed, so CI is checked
+  against that: a red CI makes it `partial`, a green one confirms it.
+
+In the Action, set `review-ci-checks: "true"`. Give the job `checks: read`
+and `statuses: read`, and run it after the test jobs with `needs:`;
+otherwise CI reads as pending. With `needs:` alone, a failed test job skips the
+check, which is when it matters most, so also run it unless the workflow was
+cancelled. Checks from other workflows can still be running; they read as
+pending.
+
+```yaml
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: read
+  statuses: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+  reviewability:
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: Siddhant-K-code/agent-trace@v0.130.0
+        with:
+          review-commits: origin/${{ github.base_ref }}..HEAD
+          review-ci-checks: "true"
+```
 
 ## How sessions are linked
 
@@ -872,7 +1003,7 @@ the agent part of that trail. Keep it as a pipeline artifact.
 |---|---|
 | `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. Its source branch is the pull request's head branch that review read to link sessions (see [merge queues](#merge-queues)). When review did not read it, because the API call failed or `--branch` was given, it is the queue's branch, and `limits` says so. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
 | `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
-| `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate |
+| `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. |
 | `gate` | result, exit code, threshold and failing findings, plus the cognitive debt and disclosure results when those checks are on |
 | `maps_to` | the criteria the record is evidence toward. It is not an attestation that they are met. |
@@ -960,6 +1091,9 @@ terminal text, the Markdown, the PR comment and the JSON all say so.
 
 - A note can turn a check that fails with no session into a pass, for example
   under `--fail-on inconclusive --min-confidence low`.
+- With `--ci-checks`, a note's `present` validation is checked against CI on
+  the head commit: a red CI makes it `partial`. See
+  [check test claims against CI](#check-test-claims-against-ci).
 - The sessions in a note on the head commit count as observed in the
   [disclosure check](#disclosure). They can make that check fail, never pass.
 - Anyone who can push the notes ref can write a note by hand. On a fork pull
@@ -1118,10 +1252,11 @@ Check: **pass**. No finding fails the threshold. Threshold fails on `missing` at
 - The disclosure check matches fixed phrases. It cannot tell whether a
   declaration is accurate, and a human-only change with no declaration and no
   evidence reads as `consistent`.
-- Validation is in-session only. It does not read CI results. Many hooks do
-  not record exit codes. A run without one is read from the test runner's
-  summary when one of the supported runners printed it, and is reported as
-  unknown otherwise.
+- Validation is in-session only unless `--ci-checks` reads GitHub CI. Claims
+  are found by fixed English phrases, so a claim worded another way is missed.
+  Many hooks do not record exit codes. A run without one is read from the test
+  runner's summary when one of the supported runners printed it, and is
+  reported as unknown otherwise.
 - Scope uses path matching against prompts and reads. A file can be in scope
   without being named, and the check will still report it as not named.
 - File overlap matches path suffixes. A session whose working directory is

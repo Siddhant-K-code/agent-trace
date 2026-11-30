@@ -30,6 +30,7 @@ from typing import Any, Callable, Iterable, Sequence, TextIO
 
 from . import __version__
 from .audit import verify_chain_lines
+from .ci_crosscheck import CIResult, apply_crosscheck
 from .disclosure_check import DisclosureConfig, assess_disclosure
 from .external_evidence import ExternalEvidence
 from .inert import inert
@@ -949,8 +950,15 @@ def report_from_note(
     external: ExternalEvidence | None = None,
     disclosure: DisclosureConfig | None = None,
     cwd: str | None = None,
+    ci: CIResult | None = None,
 ) -> ReviewReport:
-    """Build a report from the findings in a used note."""
+    """Build a report from the findings in a used note.
+
+    The note holds no test runs or claims. Its ``present`` validation was
+    graded on the author's machine, where it means every last run passed, so
+    with *ci* a failed CI makes it ``partial`` (``ci_contradicts``) and a
+    passed CI confirms it (``ci_confirms``).
+    """
     note = evidence.note
     if evidence.state != "used" or note is None:
         raise ValueError("the note was not used")
@@ -976,6 +984,10 @@ def report_from_note(
         )
         if item["name"] == "evidence":
             finding = _with_external(finding, external)
+        if item["name"] == "validation" and ci is not None:
+            finding = apply_crosscheck(
+                finding, [], None, tool_calls=0, ci=ci, reported_passed=status == "present",
+            )
         findings.append(finding)
     result = (
         assess_disclosure(disclosure, linked, external, cwd=cwd)
@@ -997,25 +1009,26 @@ def report_with_note(
     disclosure: DisclosureConfig | None = None,
     cwd: str | None = None,
     changed_files: Sequence[str] | None = None,
+    ci: CIResult | None = None,
 ) -> ReviewReport:
     """Build the report from sessions, or from a review note when none is linked."""
     if linked:
         report = build_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure,
-            changed_files=changed_files,
+            changed_files=changed_files, ci=ci,
         )
         return replace(report, note=NoteEvidence("skipped"))
     evidence = find_note(commits_range=external.commits if external else "", cwd=cwd)
     if evidence.state == "used":
         return report_from_note(
             evidence, threshold, branch=branch, artifacts=artifacts, external=external,
-            disclosure=disclosure, cwd=cwd,
+            disclosure=disclosure, cwd=cwd, ci=ci,
         )
     report = build_report(
         store, [], threshold, branch=branch, artifacts=artifacts, external=external,
         disclosure=disclosure,
-        changed_files=changed_files,
+        changed_files=changed_files, ci=ci,
     )
     return replace(report, note=evidence)
 

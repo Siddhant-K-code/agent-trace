@@ -13,6 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from unittest.mock import patch
 
+from agent_trace.ci_crosscheck import CIResult
 from agent_trace.cli import build_parser
 from agent_trace.disclosure_check import DisclosureResult
 from agent_trace.evidence_packet import build_evidence_packet, canonical_digest
@@ -662,6 +663,21 @@ class TestChangeRecord(_Case):
             record["limits"],
         )
         self.assertFalse(any("No CI system" in line for line in record["limits"]))
+
+    def test_limits_say_when_ci_was_read(self):
+        sid = _good_session(self.store)
+        ci = CIResult("passed", "a" * 40, "octo/demo", ok=1)
+        report = build_report(self.store, [LinkedSession(sid, "branch")], Threshold(),
+                              branch=BRANCH, ci=ci)
+        record = self.record(report)
+        self.assertEqual(record["evidence"]["testing"]["facts"]["crosscheck"]["ci"]["state"],
+                         "passed")
+        self.assertIn("CI check runs and statuses on the head commit were read once, into "
+                      "evidence.testing.facts.crosscheck.ci. The pipeline record holds them "
+                      "in full.", record["limits"])
+        self.assertFalse(any("CI results are not read" in line for line in record["limits"]))
+        self.assertIn("CI results are not read. The pipeline record holds them.",
+                      self.record(self.report(sid))["limits"])
 
     def test_review_note_session_is_described_from_the_note(self):
         sid = _good_session(self.store)

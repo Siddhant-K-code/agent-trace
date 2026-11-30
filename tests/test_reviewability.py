@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import ntpath
@@ -1419,6 +1420,119 @@ class TestCommands(_StoreCase):
         self.assertIn("reviewability check failed", err)
         self.assertIn("## agent-trace review\n\nCheck: **fail**.", posted["body"])
 
+    def _ci_run(self, argv: list[str], check_runs=(), read_error=None, **env):
+        """Run *argv* in a GitHub pull request job whose API answers *check_runs*.
+
+        With *read_error*, reading each response raises it.
+        """
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"pull_request": {"head": {"sha": "a1b2c3d" + "0" * 33}}}))
+        urls: list[str] = []
+
+        def opener(request, timeout=None):
+            urls.append(request.full_url)
+            if read_error is not None:
+                return _FailingRead(read_error)
+            if "/check-runs" in request.full_url:
+                body = {"total_count": len(check_runs), "check_runs": list(check_runs)}
+            else:
+                body = {"total_count": 0, "statuses": []}
+            return io.BytesIO(json.dumps(body).encode())
+
+        values = {key: "" for key in _CI_ENV}
+        values.update(GITHUB_REPOSITORY="octo/demo", GITHUB_TOKEN="t", GH_TOKEN="",
+                      GITHUB_EVENT_PATH=str(event), GITHUB_RUN_ID="", GITHUB_API_URL="")
+        values.update(env)
+        with patch.dict(os.environ, values), \
+                patch("agent_trace.pr_comment.same_origin_opener",
+                      return_value=SimpleNamespace(open=opener)):
+            code, out, err = self._run(argv)
+        return code, out, err, urls
+
+    def test_review_ci_checks(self):
+        _good_session(self.store)
+        red = [{"name": "unit\x1b[2J", "status": "completed", "conclusion": "failure"}]
+        code, out, err, urls = self._ci_run(["review", "--ci-checks", "--format", "json"], red)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(urls), 2)
+        self.assertTrue(urls[0].startswith(
+            "https://api.github.com/repos/octo/demo/commits/a1b2c3d" + "0" * 33 + "/check-runs?"))
+        validation = next(f for f in json.loads(out)["findings"] if f["name"] == "validation")
+        self.assertEqual(validation["status"], "partial")
+        self.assertEqual(validation["facts"]["crosscheck"]["outcome"], "ci_contradicts")
+        self.assertEqual(validation["facts"]["crosscheck"]["ci"]["state"], "failed")
+        self.assertIn("CI check runs and statuses on the head commit", validation["source"])
+
+        code, out, _, _ = self._ci_run(["review", "--ci-checks"], red)
+        self.assertEqual(code, 0)
+        self.assertIn("Cross-check: ci_contradicts (high)", out)
+        self.assertIn("unit\\x1b[2J", out)
+        self.assertNotIn("\x1b", out)
+
+        green = [{"name": "unit", "status": "completed", "conclusion": "success"}]
+        _, out, _, _ = self._ci_run(["review", "--ci-checks", "--format", "json"], green)
+        validation = next(f for f in json.loads(out)["findings"] if f["name"] == "validation")
+        self.assertEqual(validation["status"], "present")
+        self.assertEqual(validation["facts"]["crosscheck"]["outcome"], "ci_confirms")
+
+        _, out, _, urls = self._ci_run(["review", "--format", "json"], red)
+        self.assertEqual(urls, [])
+        validation = next(f for f in json.loads(out)["findings"] if f["name"] == "validation")
+        self.assertNotIn("crosscheck", validation["facts"])
+
+    def test_unreadable_ci_keeps_the_result(self):
+        _good_session(self.store)
+        _, plain, _, _ = self._ci_run(["review", "--format", "json"], GITHUB_TOKEN="")
+        code, out, err, urls = self._ci_run(["review", "--ci-checks", "--format", "json"],
+                                            GITHUB_TOKEN="")
+        self.assertEqual(code, 0)
+        self.assertEqual(urls, [])
+        self.assertTrue(err.startswith("review: --ci-checks cannot read CI: "), err)
+        self.assertEqual(err.count("\n"), 1)
+        before, after = json.loads(plain), json.loads(out)
+        self.assertEqual(before["result"], after["result"])
+        validation = next(f for f in after["findings"] if f["name"] == "validation")
+        self.assertEqual(validation["status"], "present")
+        self.assertEqual(validation["facts"]["crosscheck"]["ci"]["state"], "unreadable")
+
+    def test_cut_short_ci_response_is_unreadable(self):
+        _good_session(self.store)
+        _, plain, _, _ = self._ci_run(["review", "--format", "json"])
+        cut = http.client.IncompleteRead(b'{"total_count": 1, "check_runs"', 466)
+        code, out, err, urls = self._ci_run(["review", "--ci-checks", "--format", "json"],
+                                            read_error=cut)
+        self.assertEqual((code, len(urls)), (0, 1))
+        self.assertEqual(err, "review: --ci-checks cannot read CI: Github API request failed: "
+                              "IncompleteRead(31 bytes read, 466 more expected)\n")
+        self.assertEqual(json.loads(plain)["result"], json.loads(out)["result"])
+        validation = next(f for f in json.loads(out)["findings"] if f["name"] == "validation")
+        self.assertEqual(validation["facts"]["crosscheck"]["ci"]["state"], "unreadable")
+
+    def test_ci_checks_flag_errors(self):
+        _good_session(self.store)
+        code, _, err, _ = self._ci_run(["review", "--ci-checks", "--publish-note"])
+        self.assertEqual(code, 2)
+        self.assertIn("--publish-note and --ci-checks cannot be combined", err)
+        code, _, err, urls = self._ci_run(["pr-comment", "--dry-run", "--ci-checks"])
+        self.assertEqual(code, 2)
+        self.assertIn("--ci-checks", err)
+        self.assertEqual(urls, [])
+        code, out, _, urls = self._ci_run(["pr-comment", "--dry-run", "--review", "--ci-checks"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(urls), 2)
+        self.assertIn("Validation is also checked against CI on the head commit.", out)
+
+
+class _FailingRead(io.BytesIO):
+    """A response whose body cannot be read, such as one cut short."""
+
+    def __init__(self, error: BaseException):
+        super().__init__()
+        self.error = error
+
+    def read(self, *args):
+        raise self.error
+
 
 _CI_ENV = ("GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GITHUB_EVENT_PATH",
            "GITHUB_HEAD_REF", "CI_MERGE_REQUEST_IID", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA",
@@ -2211,6 +2325,14 @@ class TestAction(unittest.TestCase):
         prepare = action.split('scripts/pr-evidence.sh" prepare')[0].rsplit("\n    - name:", 1)[1]
         self.assertIn("GITHUB_TOKEN: ${{ inputs.github-token }}", prepare)
 
+    def test_ci_checks_reach_the_check_step(self):
+        action = (ROOT / "action.yml").read_text()
+        self.assertIn('  review-ci-checks:\n', action)
+        self.assertEqual(action.count("REVIEW_CI_CHECKS: ${{ inputs.review-ci-checks }}"), 1)
+        check = action.split('scripts/pr-evidence.sh" check')[0].rsplit("\n    - name:", 1)[1]
+        self.assertIn("REVIEW_CI_CHECKS: ${{ inputs.review-ci-checks }}", check)
+        self.assertIn("GITHUB_TOKEN: ${{ inputs.github-token }}", check)
+
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
 class TestActionScript(unittest.TestCase):
@@ -2549,6 +2671,51 @@ class TestActionScript(unittest.TestCase):
             bad = self.run_script(mode, REVIEW_STRICT_LINKS="yes")
             self.assertEqual(bad.returncode, 2)
             self.assertIn("::error::review-strict-links must be true or false.", bad.stdout)
+
+    def test_ci_checks_reach_the_check_reviews(self):
+        _good_session(self.store)
+        prepared = self.run_script("prepare", REVIEW_CI_CHECKS="true")
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertNotIn("--ci-checks", json.dumps(self.calls("review")))
+        self.log.unlink(missing_ok=True)
+        checked = self.run_script("check", REVIEW_CI_CHECKS="true")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertTrue(self.check_calls())
+        for row in self.check_calls():
+            self.assertIn("--ci-checks", row)
+        probes = [row for row in self.calls("review") if row not in self.check_calls()]
+        for row in probes:
+            self.assertNotIn("--ci-checks", row)
+        # No repository here: the review warns, still passes, and records why.
+        self.assertIn("--ci-checks cannot read CI", checked.stderr)
+        self.assertEqual(self.outputs()["review-result"], "pass")
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        validation = next(f for f in report["findings"] if f["name"] == "validation")
+        self.assertEqual(validation["facts"]["crosscheck"]["ci"]["state"], "unreadable")
+        self.log.unlink(missing_ok=True)
+        self.check_comment(REVIEW_CI_CHECKS="true", SHIM_COMMENT_POSTED="1")
+        self.assertIn("--ci-checks", self.calls("pr-comment")[0])
+        # With a repository and head commit, the step reads CI once: every
+        # review run reuses that read, so it warns once, and the file goes.
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"pull_request": {"head": {"sha": "a1b2c3d" + "0" * 33}}}))
+        self.log.unlink(missing_ok=True)
+        shared = self.run_script("check", REVIEW_CI_CHECKS="true", GITHUB_REPOSITORY="octo/demo",
+                                 GITHUB_EVENT_PATH=str(event))
+        self.assertEqual(shared.returncode, 0, shared.stderr + shared.stdout)
+        self.assertGreaterEqual(len(self.check_calls()), 2)
+        self.assertEqual(shared.stderr.count("--ci-checks cannot read CI: set GITHUB_TOKEN"), 1,
+                         shared.stderr)
+        self.assertEqual(list(Path(self.tmp.name).glob("agent-trace-ci-checks-*")), [])
+        self.log.unlink(missing_ok=True)
+        loose = self.run_script("check")
+        self.assertEqual(loose.returncode, 0, loose.stderr)
+        self.assertTrue(self.check_calls())
+        self.assertNotIn("--ci-checks", json.dumps(self.calls("review")))
+        self.assertNotIn("--ci-checks", loose.stderr)
+        bad = self.run_script("check", REVIEW_CI_CHECKS="yes")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("::error::review-ci-checks must be true or false.", bad.stdout)
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_merge_group_reads_the_queued_commits(self):

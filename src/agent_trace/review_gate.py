@@ -65,6 +65,7 @@ from .reviewability import (
     _headline,
     _not_written,
     _scope_paths,
+    report_reads_ci,
     session_source,
 )
 from .store import TraceStore
@@ -95,10 +96,9 @@ _CHANGE_KEYS = (
     "forge", "ci", "repository", "id", "url", "source_branch", "target_branch",
     "head_sha", "event", "pipeline_url",
 )
-_FOOTER = (
-    "Captured session evidence only. CI results are not read. "
-    "See https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/review.md"
-)
+_DOCS = "See https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/review.md"
+_FOOTER = f"Captured session evidence only. CI results are not read. {_DOCS}"
+_CI_FOOTER = f"Captured session evidence and CI on the head commit. {_DOCS}"
 
 
 def _text(value: object) -> str:
@@ -252,7 +252,8 @@ def render_junit(report: ReviewReport) -> str:
         lines.append("    </testcase>")
     headline, detail = _headline(report)
     summary = " ".join(part for part in (f"{headline}." if headline else "", detail) if part)
-    footer = [line for line in (summary, _FOOTER) if line]
+    closing = _CI_FOOTER if report_reads_ci(report) else _FOOTER
+    footer = [line for line in (summary, closing) if line]
     lines.append(f"    <system-out>{chr(10).join(_text(line) for line in footer)}</system-out>")
     lines.extend(["  </testsuite>", "</testsuites>", ""])
     return "\n".join(lines)
@@ -640,10 +641,13 @@ def session_entries(
 
 def _limits(
     change: dict[str, Any], sessions: list[dict[str, Any]], refused: Sequence[LinkedSession],
+    *, reads_ci: bool = False,
 ) -> list[str]:
     limits = [
         "Approval is not recorded here. The forge holds it: join on approval.join_on.",
-        "CI results are not read. The pipeline record holds them.",
+        "CI check runs and statuses on the head commit were read once, into "
+        "evidence.testing.facts.crosscheck.ci. The pipeline record holds them in full."
+        if reads_ci else "CI results are not read. The pipeline record holds them.",
         "Findings come from captured session evidence. Prompt text and command strings "
         "are not written.",
     ]
@@ -778,7 +782,7 @@ def build_change_record(
             "note": "Evidence toward these change-management criteria. "
                     "Not an attestation that they are met.",
         },
-        "limits": _limits(change, sessions, report.refused),
+        "limits": _limits(change, sessions, report.refused, reads_ci=report_reads_ci(report)),
         "integrity": {
             "algorithm": "sha256",
             "source_trace_digest_scope": (
