@@ -3111,8 +3111,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="output format (default: text)")
     p_debt.add_argument("--output", "-o", default="", metavar="FILE",
                         help="atomically write output to a file")
+    p_debt.add_argument("--json-output", dest="json_output", default="", metavar="FILE",
+                        help="also write the JSON report, from the same run, to this file")
+    p_debt.add_argument("--badge-output", dest="badge_output", default="", metavar="FILE",
+                        help="also write the badge JSON, from the same run, to this file")
     p_debt.add_argument("--github-token", default="",
-                        help="GitHub token for optional PR review/comment enrichment")
+                        help="GitHub token for optional PR review/comment enrichment; "
+                             "defaults to AGENT_STRACE_GITHUB_TOKEN")
     p_debt.add_argument("--commits", default="", metavar="RANGE",
                         help="also count the agent lines git-ai notes (refs/notes/ai) "
                              "attribute in this revision range, such as origin/main..HEAD")

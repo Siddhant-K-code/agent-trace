@@ -34,7 +34,7 @@ inputs:
     description: Post or update an agent session summary on the pull request. auto posts on pull_request and pull_request_target events when github-token is set, and a failed post is a warning that leaves the result unchanged. true posts on any event and a failed post fails the step. false never posts. With review, a pull request with no session gets a comment only when a review note or Entire checkpoints were read, review-commits or review-otel-logs evidence shows agent involvement, or the review-disclosure check fails.
     default: "auto"
   github-token:
-    description: GitHub token used to post the PR comment and, in a merge queue, to read the pull request a gh-readonly-queue branch tests. The default workflow token needs pull-requests write permission to post.
+    description: GitHub token used to post the PR comment, in a merge queue to read the pull request a gh-readonly-queue branch tests, and with cognitive-debt-team to read the reviews of merged pull requests. The default workflow token needs pull-requests write permission to post, and pull-requests read to read reviews.
     default: ${{ github.token }}
   run-eval:
     description: Run agent-strace eval. auto runs it only when the config file exists. true always runs it, false never does.
@@ -73,8 +73,14 @@ inputs:
     description: true refuses a session linked only by commit time, the latest session, or files written on another branch or in a repository not known to be this one, so the check reviews only sessions named, matched by branch, or that wrote the pull request's files in this repository. A refused session is listed, not reviewed, and Entire checkpoints or the review note are read in its place. With no session left every finding is inconclusive, which the default threshold passes; to fail such a pull request, add a step that fails when the review-evidence output is not linked. true or false.
     default: "false"
   cognitive-debt:
-    description: Cognitive debt report for the review session. false skips it, report adds it to the review, check also fails the check unless the result is a pass. Status unknown is never a pass. auto (the default) is false on pull_request, pull_request_target and merge_group and report on any other event; cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge or on a schedule.
+    description: Cognitive debt report for the review session. false skips it, report adds it to the review, check also fails the check unless the result is a pass. Status unknown is never a pass. auto (the default) is false on pull_request, pull_request_target and merge_group and report on any other event; cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge, or use cognitive-debt-team on a schedule.
     default: "auto"
+  cognitive-debt-team:
+    description: Run the team cognitive debt report instead of the eval, the review and the PR comment. true or false. It reads the commits on the checked-out branch in cognitive-debt-window, imports the Entire checkpoints their trailers name, counts the git-ai notes in refs/notes/ai and review-agent-trace-records, and reads the reviews of merged pull requests with github-token. It writes the report grouped by repository as JSON, a Shields badge and the job summary, and never fails on debt. Needs fetch-depth 0 and contents read and pull-requests read permissions. Meant for schedule and workflow_dispatch; on a pull request it cannot see the review.
+    default: "false"
+  cognitive-debt-window:
+    description: Reporting window for cognitive-debt-team, passed to cognitive-debt --since. A duration such as 30d or 12h, or an ISO date. The commits on the checked-out branch since then are read.
+    default: "30d"
 
 outputs:
   passed:
@@ -102,20 +108,20 @@ outputs:
     description: Path to the metadata-only evidence packet HTML. Empty if it was not generated.
     value: ${{ steps.evidence.outputs.evidence-packet-path }}
   cognitive-debt-json-path:
-    description: Path to the schema v1 cognitive debt JSON. Empty if it was not generated.
-    value: ${{ steps.evidence.outputs.cognitive-debt-json-path }}
+    description: Path to the schema v1 cognitive debt JSON, for the review session or, with cognitive-debt-team, the team report. Empty if it was not generated.
+    value: ${{ steps.evidence.outputs.cognitive-debt-json-path || steps.team.outputs.cognitive-debt-json-path }}
   cognitive-debt-badge-path:
-    description: Path to the Shields endpoint JSON. Empty if it was not generated.
-    value: ${{ steps.evidence.outputs.cognitive-debt-badge-path }}
+    description: Path to the Shields endpoint JSON, for the review session or, with cognitive-debt-team, the team report. Empty if it was not generated.
+    value: ${{ steps.evidence.outputs.cognitive-debt-badge-path || steps.team.outputs.cognitive-debt-badge-path }}
   cognitive-debt-status:
-    description: "Cognitive debt status from the schema v1 report: clean, partial, above_threshold, unknown, or empty"
-    value: ${{ steps.review.outputs.cognitive-debt-status }}
+    description: "Cognitive debt status from the schema v1 report, for the review session or the team report: clean, partial, above_threshold, unknown, or empty"
+    value: ${{ steps.review.outputs.cognitive-debt-status || steps.team.outputs.cognitive-debt-status }}
   cognitive-debt-result:
-    description: "pass, fail, or unavailable. unknown status and missing reports are unavailable."
+    description: "pass, fail, or unavailable. unknown status and missing reports are unavailable. Empty with cognitive-debt-team, which never fails on debt."
     value: ${{ steps.review.outputs.cognitive-debt-result }}
   artifacts-dir:
-    description: Directory holding the PR evidence files
-    value: ${{ steps.review.outputs.artifacts-dir || steps.evidence.outputs.artifacts-dir }}
+    description: Directory holding the PR evidence files, or the team cognitive debt files with cognitive-debt-team
+    value: ${{ steps.review.outputs.artifacts-dir || steps.evidence.outputs.artifacts-dir || steps.team.outputs.artifacts-dir }}
   evidence-artifact-url:
     description: URL of the agent-trace-pr-evidence artifact. Empty if the upload did not happen.
     value: ${{ steps.upload-evidence.outputs.artifact-url }}
@@ -133,6 +139,7 @@ runs:
         POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
         TOKEN_SET: ${{ inputs.github-token != '' }}
         UPLOAD_TRACES: ${{ inputs.upload-traces }}
+        COGNITIVE_DEBT_TEAM: ${{ inputs.cognitive-debt-team }}
       run: bash "$GITHUB_ACTION_PATH/scripts/resolve-inputs.sh"
 
     - name: Set up Python
@@ -276,4 +283,27 @@ runs:
         path: |
           ${{ steps.review.outputs.review-json-path }}
           ${{ steps.review.outputs.review-markdown-path }}
+        if-no-files-found: ignore
+
+    - name: Team cognitive debt
+      id: team
+      if: ${{ steps.resolve.outputs.team == 'true' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        AGENT_TRACE_DIR: ${{ inputs.trace-dir }}
+        COGNITIVE_DEBT_WINDOW: ${{ inputs.cognitive-debt-window }}
+        REVIEW_FETCH_AGENT_REFS: ${{ inputs.review-fetch-agent-refs }}
+        REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/team-debt.sh"
+
+    - name: Upload team cognitive debt
+      if: ${{ always() && steps.resolve.outputs.team == 'true' && steps.team.outputs.artifacts-dir != '' }}
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: agent-trace-cognitive-debt-team
+        path: |
+          ${{ steps.team.outputs.cognitive-debt-json-path }}
+          ${{ steps.team.outputs.cognitive-debt-badge-path }}
         if-no-files-found: ignore

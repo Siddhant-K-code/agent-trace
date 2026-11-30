@@ -2193,7 +2193,7 @@ class TestAction(unittest.TestCase):
         self.assertIn("name: agent-trace-pr-evidence", action)
         self.assertIn("name: agent-trace-pr-review", action)
         self.assertIn("ARTIFACT_URL: ${{ steps.upload-evidence.outputs.artifact-url }}", action)
-        self.assertEqual(action.count("continue-on-error: true"), 2)
+        self.assertEqual(action.count("continue-on-error: true"), 3)
         self.assertNotIn("--include-content", action)
         self.assertNotIn("\u2014", action)
         # Inputs reach the shell only through env, never inline in run blocks.

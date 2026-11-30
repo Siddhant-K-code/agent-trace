@@ -2621,6 +2621,7 @@ security boundary and interpretation details.
 agent-strace cognitive-debt [--session ID] [--since DATE] [--until DATE]
                             [--by repository|branch] [--threshold N]
                             [--format text|json|badge] [--output FILE]
+                            [--json-output FILE] [--badge-output FILE]
                             [--github-token TOKEN]
                             [--commits RANGE] [--agent-trace-records FILE]
 ```
@@ -2637,9 +2638,13 @@ Each write counts the lines it adds, read from the argument shapes of Claude Cod
 | `--threshold N` | Label known unreviewed coverage above this ratio; default is `0.7` |
 | `--format text|json|badge` | Terminal text, versioned machine JSON, or Shields static JSON |
 | `--output FILE`, `-o FILE` | Atomically write the complete output to a file |
-| `--github-token TOKEN` | Optional GitHub token for merged PR review and comment evidence; local git works without it |
+| `--json-output FILE` | Also write the JSON report to this file, from the same run as the main output |
+| `--badge-output FILE` | Also write the badge JSON to this file, from the same run as the main output |
+| `--github-token TOKEN` | Optional GitHub token for merged PR review and comment evidence; local git works without it. Defaults to `AGENT_STRACE_GITHUB_TOKEN`, which keeps the token off the command line. |
 | `--commits RANGE` | Also count agent lines from the [git-ai notes](git-ai-and-agent-trace.md) (`refs/notes/ai`) on the commits in this range |
 | `--agent-trace-records FILE` | Also count agent lines from [Agent Trace](git-ai-and-agent-trace.md) records |
+
+`--json-output` and `--badge-output` let one run write every format, so the reports agree and GitHub is asked once. They are written before the main output; if any file cannot be written, `cognitive-debt` exits 1 with "report output could not be written safely". In one run, each GitHub API request is made at most once and shared by every file that needs it. When a request fails, those files count no GitHub review, and one warning on stderr gives the number of failed requests.
 
 `--commits` and `--agent-trace-records` add one workflow per source, `git-ai notes` or `Agent Trace`, and an "External attribution" block that shows AI and mixed lines on separate lines. Both count as agent-written. Lines a reported session already captured count once, under that session. The reporting window does not apply to them. A source that cannot be read, or whose every note or record is malformed, exits 1 with `Error:`; a clone without `refs/notes/ai` also prints the command that fetches it. See [git-ai notes and Agent Trace records](git-ai-and-agent-trace.md#cognitive-debt).
 
@@ -4433,7 +4438,7 @@ workflow.
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
 | `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
-| `github-token` | `${{ github.token }}` | Token for PR comments, and in a [merge queue](review.md#merge-queues) to read the pull request a `gh-readonly-queue/*` branch tests. The workflow token needs `pull-requests: write` to post. |
+| `github-token` | `${{ github.token }}` | Token for PR comments, in a [merge queue](review.md#merge-queues) to read the pull request a `gh-readonly-queue/*` branch tests, and with `cognitive-debt-team` to read the reviews of merged pull requests. The workflow token needs `pull-requests: write` to comment and `pull-requests: read` to read reviews. |
 | `run-eval` | `auto` | Run `agent-strace eval`. `auto` runs it only when the `config` file exists, `true` always runs it, `false` never does. Any other value fails the step. |
 | `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when the eval runs, so a job without the eval uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
 | `review` | `true` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. `false` skips it. |
@@ -4448,7 +4453,9 @@ workflow.
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export in the workspace, for external evidence |
 | `review-disclosure` | none | With `review`: `off`, `report`, or `check`, the [disclosure check](review.md#disclosure). `check` also fails on `evidence_not_declared` or `agent_signoff`. Empty uses the config file, then `off`. |
 | `review-strict-links` | `false` | With `review`: `true` passes `--strict-links`, so a session linked only by time, on another branch, or in a repository not known to be this one is refused, not reviewed. See [strict links](review.md#strict-links). Any other value than `true` or `false` fails the step. |
-| `cognitive-debt` | `auto` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. `auto` is `false` on `pull_request`, `pull_request_target` and `merge_group` and `report` on other events: cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge or on a schedule. |
+| `cognitive-debt` | `auto` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. `auto` is `false` on `pull_request`, `pull_request_target` and `merge_group` and `report` on other events: cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge, or use `cognitive-debt-team` on a schedule. |
+| `cognitive-debt-team` | `false` | `true` runs the [team cognitive debt report](cognitive-debt.md#team-view-in-ci) instead of the eval, the review and the PR comment: the commits on the checked-out branch in `cognitive-debt-window`, the Entire checkpoints their trailers name (imported into `trace-dir`), the git-ai notes in `refs/notes/ai` and `review-agent-trace-records`, grouped by repository. Writes the JSON, the badge and the job summary, and never fails on debt. Needs `fetch-depth: 0`, `contents: read` and `pull-requests: read`. For `schedule` and `workflow_dispatch`; on a pull request it warns that it cannot see the review. `review-fetch-agent-refs: false` skips the fetch. Any other value fails the step. |
+| `cognitive-debt-window` | `30d` | With `cognitive-debt-team`: the reporting window, passed as `--since`. A duration such as `30d` or an ISO date before now; any other value fails the step. |
 
 | Output | Description |
 |---|---|
@@ -4460,11 +4467,11 @@ workflow.
 | `review-json-path` | Path to `review.json` on the runner |
 | `review-evidence` | `linked`, `weak`, or `none`: how the reviewed sessions were linked. Empty if `review` did not run. See [evidence](review.md#evidence). |
 | `evidence-packet-path` | Path to the metadata-only evidence packet; empty if not generated |
-| `cognitive-debt-json-path` | Path to the schema v1 cognitive debt JSON; empty if not generated |
-| `cognitive-debt-badge-path` | Path to the Shields endpoint JSON; empty if not generated |
+| `cognitive-debt-json-path` | Path to the schema v1 cognitive debt JSON, for the review session or the `cognitive-debt-team` report; empty if not generated |
+| `cognitive-debt-badge-path` | Path to the Shields endpoint JSON, for the review session or the `cognitive-debt-team` report; empty if not generated |
 | `cognitive-debt-status` | `clean`, `partial`, `above_threshold`, `unknown`, or empty |
-| `cognitive-debt-result` | `pass`, `fail`, or `unavailable` |
-| `artifacts-dir` | Directory with the PR evidence files |
+| `cognitive-debt-result` | `pass`, `fail`, or `unavailable`; empty with `cognitive-debt-team` |
+| `artifacts-dir` | Directory with the PR evidence files, or the `cognitive-debt-team` files |
 | `evidence-artifact-url` | URL of the `agent-trace-pr-evidence` artifact; empty if not uploaded |
 
 The Action ref you pin decides the CLI version:

@@ -110,7 +110,7 @@ agent-strace cognitive-debt --since 30d --by repository
 
 The packet leaves out prompts, responses, commands, paths, and tool values unless you pass `--include-content`. Do not commit it. See the [disclosure preview](docs/share-disclosure-preview.md).
 
-`cognitive-debt` keeps reviewed, unreviewed, and unknown lines apart; unknown never counts as reviewed. It is a workflow metric, not a code quality score. See [cognitive debt](docs/cognitive-debt.md).
+`cognitive-debt` keeps reviewed, unreviewed, and unknown lines apart; unknown never counts as reviewed. It is a workflow metric, not a code quality score. See [cognitive debt](docs/cognitive-debt.md), and the Action's [weekly team view](docs/cognitive-debt.md#team-view-in-ci).
 
 ## Agents
 

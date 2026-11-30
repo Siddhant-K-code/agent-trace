@@ -268,7 +268,7 @@ class ActionSteps:
 
 
 class TestResolveInputs(ActionSteps, unittest.TestCase):
-    MODE_INPUTS = ("run-eval", "review", "post-pr-comment", "upload-traces")
+    MODE_INPUTS = ("run-eval", "review", "post-pr-comment", "upload-traces", "cognitive-debt-team")
 
     def resolve(self, config: bool = False, **env: str) -> tuple[subprocess.CompletedProcess, dict]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -311,7 +311,8 @@ class TestResolveInputs(ActionSteps, unittest.TestCase):
         self.assertIn("      id: resolve\n", step)
         self.assertIn('run: bash "$GITHUB_ACTION_PATH/scripts/resolve-inputs.sh"', step)
         for env, name in (("RUN_EVAL", "run-eval"), ("EVAL_CONFIG", "config"), ("REVIEW", "review"),
-                          ("POST_PR_COMMENT", "post-pr-comment"), ("UPLOAD_TRACES", "upload-traces")):
+                          ("POST_PR_COMMENT", "post-pr-comment"), ("UPLOAD_TRACES", "upload-traces"),
+                          ("COGNITIVE_DEBT_TEAM", "cognitive-debt-team")):
             self.assertIn(f"{env}: ${{{{ inputs.{name} }}}}", step)
         # Only whether a token is set reaches this step, not the token.
         self.assertIn("TOKEN_SET: ${{ inputs.github-token != '' }}", step)
@@ -341,6 +342,8 @@ class TestResolveInputs(ActionSteps, unittest.TestCase):
         self.assertEqual(self.default("review"), "true")
         self.assertEqual(self.default("post-pr-comment"), "auto")
         self.assertEqual(self.default("upload-traces"), "auto")
+        self.assertEqual(self.default("cognitive-debt-team"), "false")
+        self.assertEqual(self.default("cognitive-debt-window"), "30d")
         self.assertEqual(self.default("github-token"), "${{ github.token }}")
         self.assertTrue(self.action.startswith("name: agent-trace review\n"))
 
@@ -351,13 +354,58 @@ class TestResolveInputs(ActionSteps, unittest.TestCase):
             "REVIEW": self.default("review"),
             "POST_PR_COMMENT": self.default("post-pr-comment"),
             "UPLOAD_TRACES": self.default("upload-traces"),
+            "COGNITIVE_DEBT_TEAM": self.default("cognitive-debt-team"),
         }
         push = self.resolved(GITHUB_EVENT_NAME="push", **defaults)
         self.assertEqual(push, {"run-eval": "false", "review": "true", "post-pr-comment": "false",
-                                "comment-failure": "warning", "upload-traces": "false"})
+                                "comment-failure": "warning", "upload-traces": "false",
+                                "team": "false"})
         pull = self.resolved(config=True, **defaults)
         self.assertEqual(pull, {"run-eval": "true", "review": "true", "post-pr-comment": "true",
-                                "comment-failure": "warning", "upload-traces": "true"})
+                                "comment-failure": "warning", "upload-traces": "true",
+                                "team": "false"})
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_team_turns_off_the_eval_review_and_comment(self):
+        for value in ("true", "TRUE", "True"):
+            with self.subTest(value=value):
+                result, out = self.resolve(True, COGNITIVE_DEBT_TEAM=value, RUN_EVAL="true",
+                                           POST_PR_COMMENT="true")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(out, {"run-eval": "false", "review": "false",
+                                       "post-pr-comment": "false", "comment-failure": "error",
+                                       "upload-traces": "false", "team": "true"})
+                self.assertIn("cognitive-debt-team is true, so the eval, the review and the PR "
+                              "comment do not run.", result.stdout)
+        # An explicit upload still uploads trace-dir.
+        out = self.resolved(COGNITIVE_DEBT_TEAM="true", UPLOAD_TRACES="true")
+        self.assertEqual((out["upload-traces"], out["team"]), ("true", "true"))
+        for value in ("", "false", "FALSE"):
+            with self.subTest(value=value):
+                out = self.resolved(True, COGNITIVE_DEBT_TEAM=value)
+                self.assertEqual((out["review"], out["team"]), ("true", "false"))
+
+    def test_team_steps_run_only_in_team_mode(self):
+        team = self.step("Team cognitive debt")
+        self.assertIn("      id: team\n", team)
+        self.assertIn("if: ${{ steps.resolve.outputs.team == 'true' }}", team)
+        self.assertIn('run: bash "$GITHUB_ACTION_PATH/scripts/team-debt.sh"', team)
+        for env, name in (("GITHUB_TOKEN", "github-token"), ("AGENT_TRACE_DIR", "trace-dir"),
+                          ("COGNITIVE_DEBT_WINDOW", "cognitive-debt-window"),
+                          ("REVIEW_FETCH_AGENT_REFS", "review-fetch-agent-refs"),
+                          ("REVIEW_AGENT_TRACE_RECORDS", "review-agent-trace-records")):
+            self.assertIn(f"{env}: ${{{{ inputs.{name} }}}}", team)
+        self.assertEqual(self.action.count("inputs.cognitive-debt-window "), 1)
+        upload = self.step("Upload team cognitive debt")
+        self.assertIn("if: ${{ always() && steps.resolve.outputs.team == 'true' && "
+                      "steps.team.outputs.artifacts-dir != '' }}", upload)
+        self.assertIn("continue-on-error: true", upload)
+        for name in ("cognitive-debt-json-path", "cognitive-debt-badge-path",
+                     "cognitive-debt-status", "artifacts-dir"):
+            with self.subTest(output=name):
+                value = re.search(rf"\n  {name}:\n    description: [^\n]+\n    value: ([^\n]+)\n",
+                                  self.action).group(1)
+                self.assertTrue(value.endswith(f" || steps.team.outputs.{name} }}}}"), value)
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_run_eval(self):
@@ -432,6 +480,7 @@ class TestResolveInputs(ActionSteps, unittest.TestCase):
             ({"REVIEW": "auto"}, "review must be true or false."),
             ({"POST_PR_COMMENT": "on"}, "post-pr-comment must be auto, true, or false."),
             ({"UPLOAD_TRACES": "yes"}, "upload-traces must be auto, true, or false."),
+            ({"COGNITIVE_DEBT_TEAM": "auto"}, "cognitive-debt-team must be true or false."),
         ):
             with self.subTest(env=env):
                 result, outputs = self.resolve(True, **env)

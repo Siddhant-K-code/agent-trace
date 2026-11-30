@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -389,6 +390,21 @@ class TestCognitiveDebtScoring(unittest.TestCase):
         self.assertEqual(session.debt_score, 0.0)
         self.assertIn("github_line_comments", session.files[0].review_signals)
 
+    def test_github_token_falls_back_to_the_environment(self):
+        args = argparse.Namespace(trace_dir="unused", since="30d", until="", threshold=0.7,
+                                  by="repository", session="", format="json", output="")
+        for flag, env, expected in (("", "env-token", "env-token"),
+                                    ("flag-token", "env-token", "flag-token"),
+                                    ("", "", "")):
+            with self.subTest(flag=flag, env=env), \
+                    patch.dict(os.environ, {"AGENT_STRACE_GITHUB_TOKEN": env}), \
+                    patch("agent_trace.cognitive_debt.build_cognitive_debt_report",
+                          side_effect=cognitive_debt.CognitiveDebtSessionNotFoundError("x")) as build, \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                args.github_token = flag
+                self.assertEqual(cmd_cognitive_debt(args), 1)
+                self.assertEqual(build.call_args.kwargs["github_token"], expected)
+
     def test_badge_output_file_is_shields_compatible(self):
         with tempfile.TemporaryDirectory() as tmp:
             trace_dir = Path(tmp) / "traces"
@@ -413,6 +429,50 @@ class TestCognitiveDebtScoring(unittest.TestCase):
 
         self.assertEqual(set(payload), {"schemaVersion", "label", "message", "color"})
         self.assertEqual(payload["label"], "cognitive debt")
+
+    def test_one_run_writes_text_json_and_badge_from_the_same_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_dir = Path(tmp) / "traces"
+            store = TraceStore(trace_dir)
+            meta = _make_store_session(store, tmp)
+            _append_write(store, meta, "src/app.py", 2)
+            text, report, badge = (Path(tmp) / name for name in ("r.txt", "r.json", "b.json"))
+            args = build_parser().parse_args([
+                "--trace-dir", str(trace_dir), "cognitive-debt", "--output", str(text),
+                "--json-output", str(report), "--badge-output", str(badge),
+            ])
+            build = cognitive_debt.build_cognitive_debt_report
+
+            with patch(
+                "agent_trace.cognitive_debt.build_cognitive_debt_report", wraps=build
+            ) as spy, patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                self.assertEqual(cmd_cognitive_debt(args), 0)
+
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("src/app.py", text.read_text(encoding="utf-8"))
+            self.assertEqual(
+                json.loads(report.read_text(encoding="utf-8"))["total_agent_written_lines"], 2
+            )
+            self.assertEqual(json.loads(badge.read_text(encoding="utf-8"))["label"],
+                             "cognitive debt")
+
+    def test_unwritable_extra_output_fails_before_the_main_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_dir = Path(tmp) / "traces"
+            store = TraceStore(trace_dir)
+            meta = _make_store_session(store, tmp)
+            _append_write(store, meta, "src/app.py", 2)
+            text = Path(tmp) / "r.txt"
+            args = build_parser().parse_args([
+                "--trace-dir", str(trace_dir), "cognitive-debt", "--output", str(text),
+                "--json-output", tmp,
+            ])
+
+            with self.assertRaisesRegex(cognitive_debt.CognitiveDebtInputError,
+                                        "report output could not be written safely"):
+                cmd_cognitive_debt(args)
+            self.assertFalse(text.exists())
 
     def test_parser_registers_machine_output_options_and_legacy_alias(self):
         parser = build_parser()
@@ -1150,6 +1210,64 @@ class TestGitHubReviewSignals(unittest.TestCase):
             ),
             (15, ["github_merged_pr", "github_reviews"]),
         )
+
+    def test_one_report_fetches_each_github_path_once(self):
+        responses = {
+            "/search/issues": self.search(5),
+            "/repos/acme/widgets/pulls/5": self.pr(5, changed_files=2),
+            "/repos/acme/widgets/pulls/5/files": [{"filename": "app.py"}, {"filename": "lib.py"}],
+            "/repos/acme/widgets/pulls/5/reviews": [
+                {"user": {"login": "jane"}, "state": "APPROVED", "submitted_at": self.AFTER_WRITE}
+            ],
+            "/repos/acme/widgets/pulls/5/comments": [],
+        }
+        fetched = []
+
+        def fetch(path, _token):
+            fetched.append(path)
+            return responses[path.split("?", 1)[0]]
+
+        with patch("agent_trace.cognitive_debt._github_repo", return_value=("acme", "widgets")), \
+                patch("agent_trace.cognitive_debt._github_json", side_effect=fetch), \
+                cognitive_debt._github_responses_cached():
+            results = [
+                cognitive_debt._github_review_for_file(
+                    ".", "feature", path, "token", 20, self.WRITE_AT
+                )
+                for path in ("app.py", "lib.py")
+            ]
+
+        self.assertEqual(results, [(15, ["github_merged_pr", "github_reviews"])] * 2)
+        self.assertEqual(len(fetched), 5)
+        self.assertEqual(len(set(fetched)), 5)
+        self.assertIsNone(cognitive_debt._github_responses)
+
+    def test_failed_github_request_is_reused_and_warned(self):
+        calls = []
+
+        def fail(path, _token):
+            calls.append(path)
+            raise urllib.error.HTTPError(path, 403, "rate limited", {}, None)
+
+        with patch("agent_trace.cognitive_debt._github_repo", return_value=("acme", "widgets")), \
+                patch("agent_trace.cognitive_debt._github_json", side_effect=fail), \
+                cognitive_debt._github_responses_cached() as cache:
+            results = [
+                cognitive_debt._github_review_for_file(
+                    ".", "feature", path, "token", 20, self.WRITE_AT
+                )
+                for path in ("app.py", "lib.py")
+            ]
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            cognitive_debt._warn_github_failures(cache)
+
+        self.assertEqual(results, [(0, [])] * 2)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("1 GitHub request(s) for review evidence failed", stderr.getvalue())
+        self.assertNotIn("token", stderr.getvalue())
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            cognitive_debt._warn_github_failures({"/x": {"ok": True}})
+        self.assertEqual(stderr.getvalue(), "")
 
     def test_ambiguous_and_paginated_searches_fail_closed(self):
         ambiguous = [

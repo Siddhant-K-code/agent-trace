@@ -944,16 +944,18 @@ class TestActionPassthrough(unittest.TestCase):
         # The check and cognitive debt in the prepare step both read these two.
         self.assertEqual(action.count("REVIEW_COMMITS: ${{ inputs.review-commits }}"), 2)
         self.assertIn("  review-agent-trace-records:\n", action)
+        # Team mode reads the records too.
         self.assertEqual(
-            action.count("REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}"), 2)
+            action.count("REVIEW_AGENT_TRACE_RECORDS: ${{ inputs.review-agent-trace-records }}"), 3)
         self.assertIn('args+=(--agent-trace-records "$REVIEW_AGENT_TRACE_RECORDS")', script)
         self.assertIn('debt_commits="${REVIEW_COMMITS:-}"', script)
         self.assertIn('debt_records="${REVIEW_AGENT_TRACE_RECORDS:-}"', script)
         self.assertIn('args+=(--disclosure "$REVIEW_DISCLOSURE")', script)
-        # Both steps fetch agent evidence refs for review-commits.
+        # Both review steps fetch agent evidence refs for review-commits, and
+        # team mode fetches them for its window.
         self.assertIn("  review-fetch-agent-refs:\n", action)
         self.assertEqual(
-            action.count("REVIEW_FETCH_AGENT_REFS: ${{ inputs.review-fetch-agent-refs }}"), 2)
+            action.count("REVIEW_FETCH_AGENT_REFS: ${{ inputs.review-fetch-agent-refs }}"), 3)
         self.assertIn('fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"', script)
 
 

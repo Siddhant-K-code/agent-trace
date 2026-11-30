@@ -13,11 +13,15 @@
 #                      true; false
 #   TOKEN_SET          true when the github-token input is not empty
 #   UPLOAD_TRACES      auto (default) uploads when the eval runs; true; false
+#   COGNITIVE_DEBT_TEAM
+#                      false (default) or true. true runs the team cognitive
+#                      debt report instead of the eval, the review and the
+#                      PR comment, so it turns those off.
 #   GITHUB_EVENT_NAME  event that started the workflow
 #
-# Outputs run-eval, review, post-pr-comment and upload-traces are true or
-# false. comment-failure is warning when post-pr-comment is auto, so a failed
-# post leaves the result unchanged, else error.
+# Outputs run-eval, review, post-pr-comment, upload-traces and team are true
+# or false. comment-failure is warning when post-pr-comment is auto, so a
+# failed post leaves the result unchanged, else error.
 
 set -uo pipefail
 
@@ -31,6 +35,7 @@ run_eval="$(lower "${RUN_EVAL:-auto}")"
 review="$(lower "${REVIEW:-true}")"
 post="$(lower "${POST_PR_COMMENT:-auto}")"
 upload="$(lower "${UPLOAD_TRACES:-auto}")"
+team="$(lower "${COGNITIVE_DEBT_TEAM:-false}")"
 
 invalid=0
 case "$run_eval" in
@@ -61,8 +66,24 @@ case "$upload" in
     invalid=1
     ;;
 esac
+case "$team" in
+  true | false) ;;
+  *)
+    echo "::error::cognitive-debt-team must be true or false."
+    invalid=1
+    ;;
+esac
 if [ "$invalid" -ne 0 ]; then
   exit 2
+fi
+
+if [ "$team" = true ]; then
+  if [ "$run_eval" = true ] || [ "$review" = true ] || [ "$post" = true ]; then
+    echo "cognitive-debt-team is true, so the eval, the review and the PR comment do not run."
+  fi
+  run_eval=false
+  review=false
+  post=false
 fi
 
 if [ "$run_eval" = auto ]; then
@@ -91,11 +112,12 @@ if [ "$upload" = auto ]; then
   upload="$run_eval"
 fi
 
-echo "Resolved: run-eval=$run_eval review=$review post-pr-comment=$post upload-traces=$upload"
+echo "Resolved: run-eval=$run_eval review=$review post-pr-comment=$post upload-traces=$upload cognitive-debt-team=$team"
 {
   echo "run-eval=$run_eval"
   echo "review=$review"
   echo "post-pr-comment=$post"
   echo "comment-failure=$comment_failure"
   echo "upload-traces=$upload"
+  echo "team=$team"
 } >> "$output_file"

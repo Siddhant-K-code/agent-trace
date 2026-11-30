@@ -1,0 +1,54 @@
+# Weekly team cognitive debt workflow
+#
+# Shows how much agent-written code merged into the default branch without a
+# human review in the last 30 days, grouped by repository. Runs every Monday
+# and on demand. It reports; debt never fails the job.
+#
+# A CI runner has none of the sessions recorded on developer machines, so the
+# Action reads what the repository carries for the window's commits:
+#   - Entire checkpoints that Entire-Checkpoint trailers name, imported as
+#     sessions
+#   - git-ai notes in refs/notes/ai
+#   - an Agent Trace records file, when review-agent-trace-records is set
+# Work that was never pushed as one of these is not counted.
+#
+# Results: the job summary, and the agent-trace-cognitive-debt-team artifact
+# with cognitive-debt-team.json and the Shields endpoint JSON
+# cognitive-debt-team-badge.json.
+#
+# See https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/cognitive-debt.md#team-view-in-ci
+
+name: Cognitive debt
+
+permissions:
+  contents: read
+  pull-requests: read
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  cognitive-debt:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The window's commits and their trailers need the full history.
+          fetch-depth: 0
+
+      # github-token defaults to the workflow token, which reads the reviews
+      # of merged pull requests with pull-requests: read.
+      - name: Team cognitive debt
+        id: debt
+        uses: Siddhant-K-code/agent-trace@v0.130.0
+        with:
+          cognitive-debt-team: "true"
+          cognitive-debt-window: "30d"
+
+      - name: Show the status
+        env:
+          STATUS: ${{ steps.debt.outputs.cognitive-debt-status }}
+        run: echo "Cognitive debt status: $STATUS"
