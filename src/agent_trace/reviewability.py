@@ -2477,6 +2477,16 @@ def cmd_review(args: argparse.Namespace) -> int:
         sys.stderr.write(f"review: {exc}\n")
         return 2
 
+    junit = getattr(args, "junit", "") or ""
+    if junit:
+        from .review_gate import write_gate_outputs
+
+        try:
+            write_gate_outputs(report, junit=junit)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"review: cannot write --junit: {exc}\n")
+            return 2
+
     output = getattr(args, "format", "text")
     if output == "json":
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")

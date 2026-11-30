@@ -646,6 +646,84 @@ review of the pull request it runs on, and the result is unreviewed or
 unknown. Run it on the default branch after merge or on a schedule. An explicit
 `report` or `check` still runs it on a pull request.
 
+## Gate merges on any forge
+
+Every forge already gates merges on a CI job's result. `review` exits `1` when
+a finding fails the threshold, so a job that runs it on each pull or merge
+request is a merge gate wherever a passing pipeline is required. Run the job
+on every pull request, without path filters, so the required result is never
+missing.
+
+`--junit FILE` writes the same review as JUnit XML, which GitLab, Azure
+Pipelines, Bitbucket Pipelines and Jenkins show next to the test results:
+
+| JUnit | Review |
+|---|---|
+| test case | One per finding, named by its label, plus `Cognitive debt` and `Disclosure` when those checks are on |
+| failure | The finding or check fails the threshold. The message gives the status, confidence and detail. |
+| skipped | An `inconclusive` finding the threshold does not fail, or a check in `report` mode that is not a pass |
+| passed | Everything else. The evidence is in `system-out`. |
+| suite properties | `result`, `review_result`, `evidence`, `branch`, `threshold`, and each linked session with its source and link |
+
+The report has a failure exactly when `review` exits `1`. It holds no
+timestamps, prompt text or command strings, so the same review gives the same
+file. When `review` exits `2`, no file is written.
+
+| Forge | Make it required | Show the report |
+|---|---|---|
+| GitHub | A required status check in a ruleset or branch protection | The Action posts the PR comment and step summary |
+| GitLab | **Pipelines must succeed** on the project | `artifacts:reports:junit` |
+| Azure DevOps | A build validation branch policy | `PublishTestResults@2` with `testResultsFormat: JUnit` and `condition: succeededOrFailed()` |
+| Bitbucket Cloud | The minimum successful builds merge check. It blocks the merge on Premium and warns on other plans. | Write the file under `test-results/`, which Pipelines reads automatically |
+| Gerrit with Jenkins | A submit requirement on the `Verified` label, voted from the build result (for example by the Gerrit Trigger plugin) | The `junit` step |
+
+GitLab:
+
+```yaml
+agent-review:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - pip install agent-strace
+    - agent-strace review --junit agent-review.junit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: agent-review.junit.xml
+```
+
+Azure Pipelines:
+
+```yaml
+- bash: |
+    pip install agent-strace
+    agent-strace review --branch "${SYSTEM_PULLREQUEST_SOURCEBRANCH#refs/heads/}" \
+      --junit "$(Build.ArtifactStagingDirectory)/agent-review.junit.xml"
+  displayName: Agent review
+- task: PublishTestResults@2
+  condition: succeededOrFailed()
+  inputs:
+    testResultsFormat: JUnit
+    testResultsFiles: $(Build.ArtifactStagingDirectory)/agent-review.junit.xml
+    testRunTitle: agent-trace review
+```
+
+Bitbucket Pipelines:
+
+```yaml
+pipelines:
+  pull-requests:
+    '**':
+      - step:
+          name: Agent review
+          script:
+            - pip install agent-strace
+            - agent-strace review --branch "$BITBUCKET_BRANCH" --junit test-results/agent-review.xml
+```
+
+The job must see the sessions: commit `.agent-traces`, restore it before the
+step, or fetch a [review note](#review-notes) and add `--from-note`.
+
 ## Review notes
 
 The trace directory stays on your machine. A review note carries the review
