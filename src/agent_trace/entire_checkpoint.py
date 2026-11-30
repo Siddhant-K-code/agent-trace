@@ -25,7 +25,6 @@ import bisect
 import contextlib
 import json
 import re
-import shutil
 import sys
 import tempfile
 import time
@@ -948,13 +947,6 @@ def _stored_names(store: TraceStore) -> set[str]:
     return names
 
 
-def _was_erased(store: TraceStore, session_id: str) -> bool:
-    """Return True when a tenant deletion erased ``session_id`` from the store."""
-    # Read under the lock a deletion holds while it writes its tombstone.
-    with store.write_lock():
-        return store._session_was_erased(session_id)
-
-
 def import_session(
     store: TraceStore, session: ImportedSession, stored: set[str] | None = None,
 ) -> bool:
@@ -966,24 +958,16 @@ def import_session(
     agent's full session ID, as a Claude Code JSONL import names it, or
     recording that ID as its conversation ID, is left as it is too.
     ``stored`` gains the names of a session that is written.
+
+    The session is written whole or not at all, and a session erased under
+    the agent's full ID, as a Claude Code JSONL import names it, raises
+    ValueError rather than coming back under the shortened ID.
     """
     native = session.meta.conversation_id
     if stored is not None and native and native in stored:
         return False
-    if native and _was_erased(store, native):
-        # A session erased under the agent's full ID, as a Claude Code JSONL
-        # import names it, must not come back under the shortened ID.
-        raise ValueError(f"session {native} was erased and cannot be recreated")
-    if store.create_session(session.meta, if_missing=True) is None:
+    if store.publish_session(session.meta, session.events, aliases=(native,)) is None:
         return False
-    try:
-        store.append_events(session.meta.session_id, session.events)
-    except BaseException:
-        # A session left with metadata and no events would be skipped as
-        # already imported on every retry, so the one created here is removed.
-        with contextlib.suppress(OSError, ValueError), store.write_lock():
-            shutil.rmtree(store._session_dir(session.meta.session_id), ignore_errors=True)
-        raise
     if stored is not None:
         stored.add(session.meta.session_id)
         if native:

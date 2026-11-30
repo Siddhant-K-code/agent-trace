@@ -648,6 +648,44 @@ class TestTraceStore(unittest.TestCase):
         self.assertTrue(all(event["prev_hash"] for event in streams[1][1:]))
         self.assertNotIn(secret, json.dumps(streams[1]))
 
+    def test_publish_session_matches_create_session_and_append_events(self):
+        secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl"
+        stored = []
+        for publish in (False, True):
+            store_dir = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, store_dir, True)
+            store = TraceStore(store_dir, workspace_id="ws1")
+            meta = SessionMeta(session_id="pub0001", started_at=1.0, command=f"run {secret}")
+            events = [
+                TraceEvent(event_type=EventType.TOOL_CALL, event_id=f"e{i}", timestamp=1.0 + i,
+                           data={"tool_name": "bash", "arguments": {"command": f"echo {secret}"}})
+                for i in range(3)
+            ]
+            with patch.dict(os.environ, {"AGENT_STRACE_TENANT_ID": "acme"}):
+                if publish:
+                    self.assertIsNotNone(store.publish_session(meta, events))
+                else:
+                    store.create_session(meta)
+                    store.append_events(meta.session_id, events)
+            session_dir = store.base_dir / meta.session_id
+            stored.append(tuple(
+                (session_dir / name).read_text(encoding="utf-8") for name in ("meta.json", "events.ndjson")
+            ))
+        self.assertEqual(stored[0], stored[1])
+        self.assertNotIn(secret, "".join(stored[1]))
+        self.assertIn('"tenant_id":"acme"', stored[1][1])
+
+    def test_publish_session_writes_nothing_for_a_stored_alias_or_a_refused_event(self):
+        self.store.create_session(SessionMeta(session_id="full-agent-id", started_at=1.0))
+        meta = SessionMeta(session_id="short-id", started_at=1.0)
+        event = TraceEvent(event_type=EventType.USER_PROMPT, data={"prompt": "hi"})
+        self.assertIsNone(self.store.publish_session(meta, [event], aliases=["full-agent-id"]))
+        self.assertFalse((Path(self.tmpdir) / "short-id").exists())
+        event.tenant_id = "other"
+        with self.assertRaisesRegex(ValueError, "does not match session tenant"):
+            self.store.publish_session(meta, [event])
+        self.assertFalse((Path(self.tmpdir) / "short-id").exists())
+
     def test_load_events_keeps_a_raw_line_separator_inside_a_value(self):
         for separator in RAW_SEPARATORS:
             with self.subTest(separator=hex(ord(separator))):

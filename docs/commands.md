@@ -494,9 +494,11 @@ session prints `Imported session <id> (<agent>, <n> events) from checkpoint
 A session that `tenant delete` erased, under its 16-character ID or the
 agent's full session ID, is not written again; stderr names it with
 `import: cannot import session <id> from checkpoint <checkpoint ID>: session
-<erased ID> was erased and cannot be recreated`. A session whose events cannot
-be written, such as on a full disk, is removed again, so the next import
-writes it.
+<erased ID> was erased and cannot be recreated`. Each session is written whole
+or not at all: its events first, then its `meta.json`, under one store lock. If
+a write fails, such as on a full disk, the import removes only what it wrote,
+so the next import writes the session. Events a hook wrote to the session
+directory before the import are kept, and the imported events follow them.
 
 [`share`](#share), [`cognitive-debt`](#cognitive-debt) and [`health`](#health)
 then work on the imported sessions, as [`review`](#review) does by session ID.

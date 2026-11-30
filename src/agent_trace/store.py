@@ -29,6 +29,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 import unicodedata
@@ -1211,6 +1212,21 @@ class TraceStore:
                     "tagging session would create a cross-tenant child link"
                 )
 
+    def _stamp_new_meta(self, meta: SessionMeta) -> None:
+        """Give new metadata its workspace and tenant, then redact it.
+
+        The caller holds the write lock.
+        """
+        # Stamp workspace_id onto meta so it's visible in exports/reports
+        if self.workspace_id and not getattr(meta, "workspace_id", ""):
+            meta.workspace_id = self.workspace_id
+        meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+        if meta.tenant_id == "":
+            meta.tenant_id = os.environ.get(_TENANT_ENV, "").strip()
+            meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+        self._enforce_parent_tenant(meta, inherit=True)
+        self._redact_meta(meta)
+
     def create_session(
         self,
         meta: SessionMeta,
@@ -1225,19 +1241,11 @@ class TraceStore:
         With ``preserve_parent_link=True`` a parent link already stored for the
         session is kept when ``meta`` carries none.
         """
-        # Stamp workspace_id onto meta so it's visible in exports/reports
         with self.write_lock():
             _validate_meta_ids(meta, strict_session=True)
             if self._session_was_erased(meta.session_id):
                 raise ValueError(f"session {meta.session_id} was erased and cannot be recreated")
-            if self.workspace_id and not getattr(meta, "workspace_id", ""):
-                meta.workspace_id = self.workspace_id
-            meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
-            if meta.tenant_id == "":
-                meta.tenant_id = os.environ.get(_TENANT_ENV, "").strip()
-                meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
-            self._enforce_parent_tenant(meta, inherit=True)
-            self._redact_meta(meta)
+            self._stamp_new_meta(meta)
             d = self._session_dir(meta.session_id)
             existing_meta_path = self._session_file(
                 meta.session_id, "meta.json", "session metadata"
@@ -1382,18 +1390,105 @@ class TraceStore:
                 text = fh.read()
                 refuse_lines_not_utf8(session_id, text)
                 last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1] if text.strip() else ""
-                lines = []
-                for event in events:
-                    event.session_id = session_id
-                    if tenant_id:
-                        event.tenant_id = tenant_id
-                    self._redact_event(event)
-                    if not event.prev_hash:
-                        event.prev_hash = hashlib.sha256(last_line.encode()).hexdigest() if last_line else ""
-                    last_line = event.to_json()
-                    lines.append(last_line + "\n")
-                fh.write("".join(lines))
+                fh.write("".join(self._chained_lines(session_id, events, tenant_id, last_line)))
                 fh.flush()
+
+    def _chained_lines(
+        self, session_id: str, events: list[TraceEvent], tenant_id: str, last_line: str,
+    ) -> list[str]:
+        """Redact events and chain their hashes on from ``last_line``; return their lines."""
+        lines = []
+        for event in events:
+            event.session_id = session_id
+            if tenant_id:
+                event.tenant_id = tenant_id
+            self._redact_event(event)
+            if not event.prev_hash:
+                event.prev_hash = hashlib.sha256(last_line.encode()).hexdigest() if last_line else ""
+            last_line = event.to_json()
+            lines.append(last_line + "\n")
+        return lines
+
+    def publish_session(
+        self,
+        meta: SessionMeta,
+        events: Iterable[TraceEvent],
+        *,
+        aliases: Iterable[str] = (),
+    ) -> Path | None:
+        """Write a new session's metadata and events as one transaction.
+
+        The existence check, both writes and any cleanup hold one store lock,
+        and ``meta.json`` is written last, atomically, so no reader or retry
+        sees the session before its events are in place. When the session's
+        ``meta.json`` exists, or a session is stored under one of ``aliases``
+        (other IDs of the same session, such as the agent's full session ID),
+        nothing is written and None is returned. A session erased under its ID
+        or an alias raises ValueError. A failed write removes only what this
+        call wrote: events already in the session directory are kept.
+        """
+        events = list(events)
+        for event in events:
+            _refuse_unwritable_event(event)
+            event.tenant_id = validate_optional_tenant_id(event.tenant_id)
+        aliases = [alias for alias in aliases if alias]
+        with self.write_lock():
+            _validate_meta_ids(meta, strict_session=True)
+            session_id = meta.session_id
+            for name in (session_id, *aliases):
+                if self._session_was_erased(name):
+                    raise ValueError(f"session {name} was erased and cannot be recreated")
+            meta_path = self._session_file(session_id, "meta.json", "session metadata")
+            if meta_path.exists():
+                return None
+            for alias in aliases:
+                # An alias the store refuses as a directory name names no session.
+                with contextlib.suppress(ValueError):
+                    if self._meta_exists(alias):
+                        return None
+            self._stamp_new_meta(meta)
+            for event in events:
+                if event.session_id and event.session_id != session_id:
+                    raise ValueError("event session ID does not match target session")
+                if event.tenant_id and event.tenant_id != meta.tenant_id:
+                    raise ValueError(
+                        f"event tenant {event.tenant_id!r} does not match "
+                        f"session tenant {meta.tenant_id!r}"
+                    )
+            text = meta.to_json()
+            directory = self._session_dir(session_id)
+            events_path = self._session_file(session_id, "events.ndjson", "event stream")
+            new_directory = not directory.exists()
+            # Events a hook appended before the session's metadata existed.
+            kept = events_path.stat().st_size if events_path.exists() else None
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                with open(
+                    events_path, "a+", encoding="utf-8", errors="surrogateescape", newline="\n"
+                ) as fh:
+                    fh.seek(0)
+                    existing = fh.read()
+                    refuse_lines_not_utf8(session_id, existing)
+                    last_line = (
+                        existing.rstrip("\r\n").rsplit("\n", 1)[-1] if existing.strip() else ""
+                    )
+                    fh.write("".join(self._chained_lines(session_id, events, meta.tenant_id, last_line)))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _write_atomic(meta_path, text, mode=stat.S_IMODE(events_path.stat().st_mode))
+            except BaseException:
+                # Every store writer holds the lock, so the file holds nothing
+                # past ``kept`` that this call did not write.
+                with contextlib.suppress(OSError):
+                    if kept is None:
+                        events_path.unlink(missing_ok=True)
+                    else:
+                        os.truncate(events_path, kept)
+                if new_directory:
+                    with contextlib.suppress(OSError):
+                        directory.rmdir()
+                raise
+        return directory
 
     def update_meta(
         self, meta: SessionMeta, *, preserve_parent_link: bool = False

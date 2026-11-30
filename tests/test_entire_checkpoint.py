@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -1017,17 +1018,51 @@ class TestImportEntire(_EntireRepo):
         )
         self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
 
-    def test_session_whose_events_were_not_written_is_imported_on_retry(self):
-        with patch.object(TraceStore, "append_events", side_effect=OSError("No space left on device")):
+    def import_failing_on_metadata(self) -> None:
+        """Import with the metadata write failing."""
+        with patch("agent_trace.store._write_atomic", side_effect=OSError("No space left on device")):
             code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
         self.assertEqual((code, out), (1, ""))
         self.assertIn(f"cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
                       "No space left on device", err)
-        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+
+    def assert_imported_on_retry(self) -> None:
         code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
         self.assertEqual((code, out), (0, ""))
         self.assertRegex(err, rf"^Imported session {LOCAL} \(Claude Code, \d+ events\)")
+
+    def test_session_whose_write_failed_is_imported_on_retry(self):
+        self.import_failing_on_metadata()
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+        self.assert_imported_on_retry()
         self.assertTrue(self.snapshot(LOCAL)[1])
+
+    def test_failed_write_keeps_events_already_in_the_session_directory(self):
+        # A hook can append events before the session's metadata exists.
+        TraceStore(self.trace_dir).append_event(
+            LOCAL, TraceEvent(EventType.USER_PROMPT, 1.0, data={"prompt": "from a hook"}),
+        )
+        events_path = Path(self.trace_dir) / LOCAL / "events.ndjson"
+        before = events_path.read_text(encoding="utf-8")
+        self.import_failing_on_metadata()
+        self.assertEqual(events_path.read_text(encoding="utf-8"), before)
+        self.assertFalse((Path(self.trace_dir) / LOCAL / "meta.json").exists())
+        self.assert_imported_on_retry()
+        lines = events_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertEqual(lines[0], before)
+        self.assertEqual(json.loads(lines[1])["prev_hash"],
+                         hashlib.sha256(before.rstrip("\n").encode()).hexdigest())
+
+    def test_session_whose_event_stream_cannot_be_created_leaves_no_metadata(self):
+        events_path = Path(self.trace_dir) / LOCAL / "events.ndjson"
+        events_path.mkdir(parents=True)
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
+                      "event stream is not a regular file", err)
+        self.assertEqual(os.listdir(events_path.parent), ["events.ndjson"])
+        events_path.rmdir()
+        self.assert_imported_on_retry()
 
     def test_stored_session_with_a_non_text_conversation_id_does_not_stop_the_import(self):
         store = TraceStore(self.trace_dir)
