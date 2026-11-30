@@ -2483,6 +2483,19 @@ without reading `--baseline`.
 The direct command's `--baseline` prints `Baseline error: <why>` and exits `1`
 for JSON nested too deeply. Earlier versions stopped with a traceback.
 
+The direct command's `--baseline` also refuses a score of NaN, Infinity
+or -Infinity, or a number such as `1e400` that reads as infinity, under any
+name. For a criterion whose `fail_on` is `above`, `at_or_above`, `below` or
+`at_or_below`, it refuses a baseline score that is not a finite number:
+`true`, `false`, text such as `"abc"` or `"NaN"`, or an int too large for a
+float. Text that is a number, such as `"100"`, reads as that number. An
+`equal` or `not_equal` criterion compares any other score as it is. Each
+refusal prints `Baseline error: <why>` and exits `1` before the table, so it
+saves no `--save-baseline` file and writes no step summary. Earlier versions
+showed such a criterion with no score and failed it. An `equal` or `not_equal`
+criterion with a NaN or infinite baseline failed on every run, and
+`--format json` wrote a bare `NaN` or `Infinity`, which is not JSON.
+
 `eval dataset auto` adds sessions from the last `--since` days (default: `7d`)
 that match `--filter` (default: `has-errors`) to
 `<trace-dir>/datasets/NAME.jsonl`, or to

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -195,6 +196,8 @@ def _numeric(value: object, label: str) -> float:
         number = float(value)
     except (TypeError, ValueError) as exc:
         raise MetricError(f"{label} must be numeric") from exc
+    except OverflowError as exc:  # an int too large for a float
+        raise MetricError(f"{label} is too large") from exc
     if number != number or number in (float("inf"), float("-inf")):
         raise MetricError(f"{label} must be finite")
     return number
@@ -419,8 +422,26 @@ def load_gate_baseline(path: str | Path) -> dict[str, MetricValue]:
         value = raw_value.get("score") if isinstance(raw_value, dict) else raw_value
         if not isinstance(value, (int, float, str, bool)) or value is None:
             raise ValueError(f"baseline score for {name!r} has an unsupported value")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"baseline score for {name!r} must be finite")
         scores[str(name)] = value
     return scores
+
+
+def _check_gate_baseline(config: EvalConfig, baseline: dict[str, MetricValue]) -> None:
+    """Raise ValueError for a baseline score an ordered criterion cannot compare.
+
+    run_eval_gate would fail that criterion and drop its measured score.
+    """
+
+    for criterion in config.evals:
+        if criterion.name in baseline and criterion.fail_on in {
+            "above",
+            "at_or_above",
+            "below",
+            "at_or_below",
+        }:
+            _numeric(baseline[criterion.name], f"baseline score for {criterion.name!r}")
 
 
 def _markdown_cell(value: object) -> str:
@@ -727,6 +748,7 @@ def cmd_eval_gate(args: argparse.Namespace) -> int:
     if baseline_path:
         try:
             baseline = load_gate_baseline(baseline_path)
+            _check_gate_baseline(config, baseline)
         except ValueError as exc:
             sys.stderr.write(f"Baseline error: {exc}\n")
             return 1
