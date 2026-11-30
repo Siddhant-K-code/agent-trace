@@ -22,7 +22,8 @@ upload them with the minimized Evidence Packet, and treat `unknown` as
 unavailable rather than passing. Its `cognitive-debt` input defaults to
 `auto`, which is off on pull request events: open pull requests are not read,
 so before merge the report cannot see the review. Run it on the default branch
-after merge or on a schedule. See [PR reviewability](review.md#cognitive-debt).
+after merge, or use the [team view](cognitive-debt.md#team-view-in-ci) on a
+schedule. See [PR reviewability](review.md#cognitive-debt).
 
 ## Reviewed, unreviewed, and unknown
 

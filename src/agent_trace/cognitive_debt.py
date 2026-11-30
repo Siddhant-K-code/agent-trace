@@ -8,6 +8,7 @@ much of that code has review evidence.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import difflib
 import json
@@ -22,7 +23,7 @@ import time as _time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
@@ -999,6 +1000,55 @@ def _github_json(path: str, token: str) -> dict | list:
         return json.loads(response.read().decode("utf-8"))
 
 
+# While one report is built, each GitHub API path is fetched once: every file
+# on a branch needs the same pull request lookups, and the search API allows
+# few requests a minute. A failed fetch is kept too, so every file sees the
+# same answer.
+_github_responses: dict[str, Any] | None = None
+
+
+def _github_get(path: str, token: str) -> dict | list:
+    cache = _github_responses
+    if cache is None:
+        return _github_json(path, token)
+    if path in cache:
+        hit = cache[path]
+        if isinstance(hit, Exception):
+            raise hit.with_traceback(None)
+        return hit
+    try:
+        value = _github_json(path, token)
+    except Exception as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        cache[path] = exc
+        raise
+    cache[path] = value
+    return value
+
+
+@contextlib.contextmanager
+def _github_responses_cached() -> Iterator[dict[str, Any]]:
+    global _github_responses
+    previous = _github_responses
+    _github_responses = cache = {}
+    try:
+        yield cache
+    finally:
+        _github_responses = previous
+
+
+def _warn_github_failures(cache: Mapping[str, Any]) -> None:
+    failed = sum(
+        isinstance(value, (OSError, ValueError)) for value in cache.values()
+    )
+    if failed:
+        sys.stderr.write(
+            f"agent-strace: warning: {failed} GitHub request(s) for review evidence "
+            "failed, so files that needed them count no GitHub review\n"
+        )
+
+
 # Share of a file's agent-written lines that GitHub evidence counts as reviewed.
 GITHUB_REVIEW_WEIGHTS = {
     "github_merged_pr": 0.0,
@@ -1076,7 +1126,7 @@ def _github_review_for_file(
         "per_page": "100",
     })
     try:
-        search = _github_json(f"/search/issues?{query}", token)
+        search = _github_get(f"/search/issues?{query}", token)
         if (
             not isinstance(search, dict)
             or search.get("incomplete_results") is not False
@@ -1105,7 +1155,7 @@ def _github_review_for_file(
             ):
                 raise CognitiveDebtInputError("GitHub review search response was malformed")
             seen_numbers.add(number)
-            detail = _github_json(f"/repos/{owner}/{name}/pulls/{number}", token)
+            detail = _github_get(f"/repos/{owner}/{name}/pulls/{number}", token)
             if not isinstance(detail, dict) or detail.get("number") != number:
                 raise CognitiveDebtInputError("GitHub pull request response was malformed")
             base = detail.get("base")
@@ -1137,7 +1187,7 @@ def _github_review_for_file(
                 continue
             if merged_at <= latest_write_at:
                 continue
-            pr_files = _github_json(
+            pr_files = _github_get(
                 f"/repos/{owner}/{name}/pulls/{number}/files?per_page=100",
                 token,
             )
@@ -1156,7 +1206,7 @@ def _github_review_for_file(
             return 0, []
 
         number, pr_author = candidates[0]
-        reviews = _github_json(f"/repos/{owner}/{name}/pulls/{number}/reviews?per_page=100", token)
+        reviews = _github_get(f"/repos/{owner}/{name}/pulls/{number}/reviews?per_page=100", token)
         if (
             not isinstance(reviews, list)
             or len(reviews) >= 100
@@ -1179,7 +1229,7 @@ def _github_review_for_file(
         signals = {"github_merged_pr"}
         if _by_other_person(submitted, pr_author):
             signals.add("github_reviews")
-        comments = _github_json(f"/repos/{owner}/{name}/pulls/{number}/comments?per_page=100", token)
+        comments = _github_get(f"/repos/{owner}/{name}/pulls/{number}/comments?per_page=100", token)
         if (
             not isinstance(comments, list)
             or len(comments) >= 100
@@ -1492,12 +1542,6 @@ def build_cognitive_debt_report(
         raise CognitiveDebtSessionNotFoundError(session_id)
 
     external_sets = _external_inputs(commits, agent_trace_records)
-    sessions = [
-        analyze_session_debt(
-            store, meta, github_token=github_token, name_session=not session_id
-        )
-        for meta in metas
-    ]
     captured = [
         value
         for meta in metas
@@ -1505,13 +1549,21 @@ def build_cognitive_debt_report(
         if value
     ]
     external_attribution: list[dict[str, Any]] = []
-    for attr, read in external_sets:
-        workflow, entry = analyze_external_debt(
-            attr, captured, os.getcwd(), github_token, notes_ref=read
-        )
-        external_attribution.append(entry)
-        if workflow is not None:
-            sessions.append(workflow)
+    with _github_responses_cached() as github_responses:
+        sessions = [
+            analyze_session_debt(
+                store, meta, github_token=github_token, name_session=not session_id
+            )
+            for meta in metas
+        ]
+        for attr, read in external_sets:
+            workflow, entry = analyze_external_debt(
+                attr, captured, os.getcwd(), github_token, notes_ref=read
+            )
+            external_attribution.append(entry)
+            if workflow is not None:
+                sessions.append(workflow)
+    _warn_github_failures(github_responses)
     rows: dict[str, dict] = {}
     for session in sessions:
         key = _row_key(group_by, session)
@@ -1904,7 +1956,8 @@ def cmd_cognitive_debt(args: argparse.Namespace) -> int:
             session_id=getattr(args, "session", "") or "",
             group_by=group_by,
             threshold=threshold,
-            github_token=getattr(args, "github_token", "") or "",
+            github_token=(getattr(args, "github_token", "")
+                          or os.environ.get("AGENT_STRACE_GITHUB_TOKEN", "")),
             commits=getattr(args, "commits", "") or "",
             agent_trace_records=getattr(args, "agent_trace_records", "") or "",
         )
@@ -1924,11 +1977,21 @@ def cmd_cognitive_debt(args: argparse.Namespace) -> int:
         rendered = buffer.getvalue().rstrip("\n")
 
     output_path = getattr(args, "output", "") or ""
-    if output_path:
-        try:
+    extra_outputs = [
+        (path, render)
+        for path, render in (
+            (getattr(args, "json_output", "") or "", format_cognitive_debt_json),
+            (getattr(args, "badge_output", "") or "", format_cognitive_debt_badge),
+        )
+        if path
+    ]
+    try:
+        for path, render in extra_outputs:
+            _write_atomic(Path(path), render(report) + "\n")
+        if output_path:
             _write_atomic(Path(output_path), rendered + "\n")
-        except (OSError, ValueError) as exc:
-            raise CognitiveDebtInputError("report output could not be written safely") from exc
-    else:
+    except (OSError, ValueError) as exc:
+        raise CognitiveDebtInputError("report output could not be written safely") from exc
+    if not output_path:
         sys.stdout.write(rendered + "\n")
     return 0

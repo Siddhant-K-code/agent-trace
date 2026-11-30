@@ -769,7 +769,8 @@ The `cognitive-debt` input defaults to `auto`: `false` on `pull_request`,
 `pull_request_target` and `merge_group`, `report` on any other event. Cognitive debt reads
 GitHub reviews of merged pull requests only, so before merge it cannot see the
 review of the pull request it runs on, and the result is unreviewed or
-unknown. Run it on the default branch after merge or on a schedule. An explicit
+unknown. Run it on the default branch after merge, or use the
+[team view](cognitive-debt.md#team-view-in-ci) on a schedule. An explicit
 `report` or `check` still runs it on a pull request.
 
 ## Gate merges on any forge
