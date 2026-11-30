@@ -12,6 +12,7 @@ from agent_trace.cli import (
     LABS_GROUPS,
     PLUMBING_COMMANDS,
     _command_index,
+    _help_groups,
     _normalise_eval_argv,
     _normalise_policy_argv,
     _normalise_skills_argv,
@@ -352,6 +353,21 @@ class LabsDocTest(unittest.TestCase):
         ]
         missing = [name for name in hidden if f"| [`{name}`](" not in text]
         self.assertEqual(missing, [])
+
+
+class CommandsDocOrderTest(unittest.TestCase):
+    def test_command_sections_follow_help_all(self):
+        listed = [
+            name for _, members in _help_groups(True) for name in members
+            if name != "labs"
+        ]
+        documented, in_code = [], False
+        for line in COMMANDS_MD.read_text(encoding="utf-8").splitlines():
+            if line.startswith("```"):
+                in_code = not in_code
+            elif not in_code and (match := _HEADING.match(line)) and match.group(1) in listed:
+                documented.append(match.group(1))
+        self.assertEqual(documented, [name for name in listed if name in documented])
 
 
 if __name__ == "__main__":
