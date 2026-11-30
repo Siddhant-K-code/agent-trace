@@ -498,15 +498,29 @@ def pull_request_base_branch() -> str:
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 
-# (variable set only in a pull request job, variable holding its head SHA)
+# Bitbucket pull request pipelines give a 12-character BITBUCKET_COMMIT.
+_SHORT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+# (variable set only in a pull request job, variable holding its head SHA,
+#  whether the SHA may be abbreviated)
 _PULL_REQUEST_HEAD_VARS = (
-    ("BITBUCKET_PR_ID", "BITBUCKET_COMMIT"),
-    ("SYSTEM_PULLREQUEST_PULLREQUESTID", "SYSTEM_PULLREQUEST_SOURCECOMMITID"),
-    ("GERRIT_CHANGE_NUMBER", "GERRIT_PATCHSET_REVISION"),
+    ("BITBUCKET_PR_ID", "BITBUCKET_COMMIT", True),
+    ("SYSTEM_PULLREQUEST_PULLREQUESTID", "SYSTEM_PULLREQUEST_SOURCECOMMITID", False),
+    ("GERRIT_CHANGE_NUMBER", "GERRIT_PATCHSET_REVISION", False),
 )
 
 
-def pull_request_head_sha() -> tuple[bool, str]:
+def _full_sha(cwd: str | Path, sha: str) -> str:
+    """Return the full SHA of the commit *sha* abbreviates, or "" if git cannot."""
+    if _SHA_RE.match(sha):
+        return sha
+    if not _SHORT_SHA_RE.match(sha):
+        return ""
+    full = _git(cwd, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+    return full if _SHA_RE.match(full) and full.lower().startswith(sha.lower()) else ""
+
+
+def pull_request_head_sha(cwd: str | Path = ".") -> tuple[bool, str]:
     """Return ``(in_pull_request, head_sha)`` from CI event data.
 
     In a GitHub pull request job the checkout is usually a synthetic merge
@@ -514,9 +528,10 @@ def pull_request_head_sha() -> tuple[bool, str]:
     payload. GitLab merged results pipelines expose it in
     ``CI_MERGE_REQUEST_SOURCE_BRANCH_SHA``. Azure Pipelines also builds a
     merge commit and names the head in ``SYSTEM_PULLREQUEST_SOURCECOMMITID``.
-    Bitbucket Pipelines names it in ``BITBUCKET_COMMIT`` and the Jenkins
-    Gerrit Trigger in ``GERRIT_PATCHSET_REVISION``. The SHA is empty when the
-    job is a pull request but the head cannot be read.
+    Bitbucket Pipelines names it in ``BITBUCKET_COMMIT``, abbreviated in a
+    pull request pipeline, so git expands it in *cwd*. The Jenkins Gerrit
+    Trigger names it in ``GERRIT_PATCHSET_REVISION``. The SHA is empty when
+    the job is a pull request but the head cannot be read.
     """
 
     event_path = os.environ.get("GITHUB_EVENT_PATH", "")
@@ -538,9 +553,11 @@ def pull_request_head_sha() -> tuple[bool, str]:
             or os.environ.get("CI_COMMIT_SHA", "")
         )
         return True, sha if _SHA_RE.match(sha) else ""
-    for marker, key in _PULL_REQUEST_HEAD_VARS:
+    for marker, key, abbreviated in _PULL_REQUEST_HEAD_VARS:
         if os.environ.get(marker):
             sha = os.environ.get(key, "").strip()
+            if abbreviated:
+                return True, _full_sha(cwd, sha)
             return True, sha if _SHA_RE.match(sha) else ""
     return False, ""
 
@@ -552,7 +569,7 @@ def head_commit_timestamp(cwd: str | Path = ".") -> float | None:
     commit, which must be present in the clone.
     """
 
-    in_pull_request, sha = pull_request_head_sha()
+    in_pull_request, sha = pull_request_head_sha(cwd)
     if in_pull_request:
         if not sha:
             return None

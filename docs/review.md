@@ -221,7 +221,9 @@ head commit is `HEAD`.
 | Anywhere else | the checked-out branch | `HEAD` | none: pass `--commits BASE..HEAD` |
 
 Azure branch values may be `refs/heads/NAME` (Azure Repos) or a bare name
-(GitHub repositories); both work.
+(GitHub repositories); both work. Bitbucket pull request pipelines give an
+abbreviated `BITBUCKET_COMMIT`, which git expands, so that commit must be in
+the clone.
 
 `commit_time`, `latest`, `file_overlap_other_branch` and
 `file_overlap_unverified` are weak session links. Every finding's confidence is capped at `low`, and a `present` evidence

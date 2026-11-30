@@ -1516,7 +1516,7 @@ _BASE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 _WINDOWS_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:/")
 
 
-def _changed_files_spec(commits: str) -> str:
+def _changed_files_spec(commits: str, cwd: str | Path = ".") -> str:
     """Return the ``base...head`` revision spec for the PR's changed files, or ""."""
     if commits:
         # A..B and A...B both name the PR's own changes as git diff A...B,
@@ -1529,7 +1529,7 @@ def _changed_files_spec(commits: str) -> str:
     base = pull_request_base_branch()
     if not _BASE_REF_RE.match(base) or ".." in base or base.endswith(("/", ".lock")):
         return ""
-    in_pull_request, head = pull_request_head_sha()
+    in_pull_request, head = pull_request_head_sha(cwd)
     if in_pull_request and not head:
         return ""
     return f"refs/remotes/origin/{base}...{head or 'HEAD'}"
@@ -1554,7 +1554,7 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, 
     or base, another range form, a git failure, an empty diff, or more than
     10,000 files.
     """
-    spec = _changed_files_spec(commits)
+    spec = _changed_files_spec(commits, cwd)
     if not spec:
         return None
     out = _git_output(

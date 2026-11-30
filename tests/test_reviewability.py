@@ -1247,11 +1247,34 @@ class TestPullRequestHead(_StoreCase):
                 with self._env(**{marker: "7", key: self.SHA}):
                     self.assertEqual(pull_request_head_sha(), (True, self.SHA))
                 for bad in ("", "--bad", "a" * 39):
-                    with self._env(**{marker: "7", key: bad}):
+                    # git knows no commit that a Bitbucket short hash names.
+                    with self._env(**{marker: "7", key: bad}), \
+                            patch("agent_trace.pr_comment._git", return_value=""):
                         self.assertEqual(pull_request_head_sha(), (True, ""))
                 # The head alone is set on a branch build too: not a pull request.
                 with self._env(**{key: self.SHA}):
                     self.assertEqual(pull_request_head_sha(), (False, ""))
+
+    def test_bitbucket_short_head_is_expanded_by_git(self):
+        short = self.SHA[:12]
+        calls = []
+
+        def fake_git(cwd, *args):
+            calls.append((cwd, args))
+            return {"repo": self.SHA, "other": "b" * 40}.get(cwd, "")
+
+        with self._env(BITBUCKET_PR_ID="7", BITBUCKET_COMMIT=short), \
+                patch("agent_trace.pr_comment._git", side_effect=fake_git):
+            self.assertEqual(pull_request_head_sha("repo"), (True, self.SHA))
+            # git must name a commit that the short hash abbreviates.
+            self.assertEqual(pull_request_head_sha("other"), (True, ""))
+            self.assertEqual(pull_request_head_sha("missing"), (True, ""))
+        self.assertEqual(calls[0], ("repo", ("rev-parse", "--verify", "--quiet", f"{short}^{{commit}}")))
+        for bad in ("abc12", "--verify", "g" * 12):
+            with self.subTest(bad=bad), self._env(BITBUCKET_PR_ID="7", BITBUCKET_COMMIT=bad), \
+                    patch("agent_trace.pr_comment._git") as git:
+                self.assertEqual(pull_request_head_sha("repo"), (True, ""))
+                git.assert_not_called()
 
     def test_other_forges_name_the_source_and_target_branch(self):
         cases = (
