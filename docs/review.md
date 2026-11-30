@@ -1195,8 +1195,8 @@ When the approvals cannot be read, the block holds `recorded: false`,
 `reason` and `join_on`, `limits` says why, and one warning line goes to
 stderr. The reasons are `not_github`, `no_pull_request`, `invalid_change` (the
 repository or pull request number is not valid), `no_token`, `invalid_token`
-(the token holds a character that is not printable, such as a newline, so it is
-not sent) and `unreadable` (an HTTP, network or response error). The warning
+(the token holds a character that is not printable ASCII, such as a newline, so
+it is not sent) and `unreadable` (an HTTP, network or response error). The warning
 gives an HTTP error's status and reason or a network error's reason. Any other
 error is named only by its type, so the warning never holds the token.
 Approvals never change the printed review, its exit code, `gate` or the JUnit

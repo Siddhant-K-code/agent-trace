@@ -51,7 +51,7 @@ from . import __version__
 from .entire_checkpoint import ImportedSession
 from .evidence_packet import canonical_digest, source_trace_digest
 from .fileutil import commit_atomic, discard_staged, stage_atomic
-from .http_post import post_error_detail
+from .http_post import post_error_detail, printable_ascii
 from .inert import escape_surrogates, inert
 from .models import usable_time
 from .pr_comment import (
@@ -135,7 +135,9 @@ APPROVAL_REASONS = {
     "no_pull_request": "the change names no pull request",
     "invalid_change": "the repository or pull request number is not valid",
     "no_token": "no GITHUB_TOKEN or GH_TOKEN is set",
-    "invalid_token": "the GitHub token holds a character that is not printable, such as a newline",
+    "invalid_token": (
+        "the GitHub token holds a character that is not printable ASCII, such as a newline"
+    ),
     "unreadable": "the GitHub API could not be read",
 }
 
@@ -752,7 +754,7 @@ def read_github_approvals(
     token = _platform_token("github")[0]
     if not token:
         return _unread("no_token")
-    if not token.isprintable():
+    if not printable_ascii(token):
         return _unread("invalid_token")
     try:
         api = _validate_api_url(os.environ.get("GITHUB_API_URL", "") or DEFAULT_GITHUB_API_URL)

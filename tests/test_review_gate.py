@@ -1399,21 +1399,18 @@ class TestApprovals(_Case):
         self.assertEqual(github.urls[0], "https://ghe.example/api/v3/repos/octo/app/pulls/12")
 
     def test_a_token_a_header_cannot_carry_never_reaches_the_warning(self):
-        for token in (f"{TOKEN}\n", f"{TOKEN}\r\n", f"ghs\t{TOKEN}", f"{TOKEN}\u2028"):
+        # Only printable ASCII can go in a header, so the request is never
+        # built for any other token.
+        for token in (f"{TOKEN}\n", f"{TOKEN}\r\n", f"ghs\t{TOKEN}", f"{TOKEN}\u2028",
+                      f"{TOKEN}\u2603"):
             with self.subTest(token=token), \
                     _ci_env(GITHUB_TOKEN=token, GITHUB_API_URL=UNREACHABLE_API):
                 read = read_github_approvals(GITHUB_CHANGE)
                 self.assertEqual(read, {
                     "reason": "invalid_token",
-                    "detail": "the GitHub token holds a character that is not printable, "
+                    "detail": "the GitHub token holds a character that is not printable ASCII, "
                               "such as a newline",
                 })
-        # A printable token that HTTP headers cannot encode fails as the
-        # request is built, and only the error's type is reported.
-        with _ci_env(GITHUB_TOKEN=f"{TOKEN}\u2603", GITHUB_API_URL=UNREACHABLE_API):
-            read = read_github_approvals(GITHUB_CHANGE)
-        self.assertEqual(read, {"reason": "unreadable",
-                                "detail": "GitHub API request failed: UnicodeEncodeError"})
 
     def test_the_same_answers_give_the_same_record(self):
         sid = self.session("driven0001aa", "octocat")
@@ -1534,9 +1531,10 @@ class TestReviewApprovalsFlag(_Case):
         cases = {
             "a token with a newline": (
                 f"{TOKEN}\n", "invalid_token",
-                "the GitHub token holds a character that is not printable, such as a newline"),
+                "the GitHub token holds a character that is not printable ASCII, such as a newline"),
             "a token a header cannot encode": (
-                f"{TOKEN}\u2603", "unreadable", "GitHub API request failed: UnicodeEncodeError"),
+                f"{TOKEN}\u2603", "invalid_token",
+                "the GitHub token holds a character that is not printable ASCII, such as a newline"),
         }
         for name, (token, reason, detail) in cases.items():
             with self.subTest(name):
