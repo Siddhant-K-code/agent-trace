@@ -494,7 +494,9 @@ session prints `Imported session <id> (<agent>, <n> events) from checkpoint
 A session that `tenant delete` erased, under its 16-character ID or the
 agent's full session ID, is not written again; stderr names it with
 `import: cannot import session <id> from checkpoint <checkpoint ID>: session
-<erased ID> was erased and cannot be recreated`. Each session is written whole
+<id> was erased and cannot be recreated`. The agent's full session ID counts
+for this check and the one above even when it holds a path or a secret, which
+keeps it out of the imported session's metadata. Each session is written whole
 or not at all: its events first, then its `meta.json`, under one store lock. If
 a write fails, such as on a full disk, the import removes only what it wrote,
 so the next import writes the session. A session directory that holds events

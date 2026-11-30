@@ -1425,8 +1425,9 @@ class TraceStore:
         wrote them before the metadata), or a session is stored under one of
         ``aliases`` (other IDs of the same session, such as the agent's full
         session ID), nothing is written and None is returned. A session erased
-        under its ID or an alias raises ValueError. A failed write removes
-        only what this call wrote.
+        under its ID or an alias raises ValueError naming the session ID: an
+        alias, which can hold text kept out of the metadata, is never printed.
+        A failed write removes only what this call wrote.
         """
         events = list(events)
         for event in events:
@@ -1436,9 +1437,8 @@ class TraceStore:
         with self.write_lock():
             _validate_meta_ids(meta, strict_session=True)
             session_id = meta.session_id
-            for name in (session_id, *aliases):
-                if self._session_was_erased(name):
-                    raise ValueError(f"session {name} was erased and cannot be recreated")
+            if any(self._session_was_erased(name) for name in (session_id, *aliases)):
+                raise ValueError(f"session {session_id} was erased and cannot be recreated")
             meta_path = self._session_file(session_id, "meta.json", "session metadata")
             events_path = self._session_file(session_id, "events.ndjson", "event stream")
             # A hook can append events before it writes the session's

@@ -1012,9 +1012,35 @@ class TestImportEntire(_EntireRepo):
         self.assertEqual((code, out), (1, ""))
         self.assertIn(
             f"import: cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
-            f"session {NATIVE} was erased and cannot be recreated\n",
+            f"session {LOCAL} was erased and cannot be recreated\n",
             err,
         )
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+
+    def test_session_stored_under_a_full_id_holding_a_secret_is_not_imported_again(self):
+        native = f"{NATIVE}-{TOKEN}"
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), native)])
+        transcript = self.tmp / "claude.jsonl"
+        record = {"type": "user", "sessionId": native, "gitBranch": "main", "version": "2.1.50",
+                  "timestamp": "2026-01-02T10:00:00Z", "uuid": "u1",
+                  "message": {"role": "user", "content": "Add slugify to textkit.py"}}
+        transcript.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"AGENT_STRACE_TENANT_ID": "acme"}):
+            self.assertEqual(import_jsonl(transcript, store=TraceStore(self.trace_dir)), native)
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (0, ""))
+        self.assertTrue(err.startswith(f"Skipped session {LOCAL} from checkpoint {CLAUDE_ID}: "), err)
+        self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
+
+        delete_tenant_data(TraceStore(self.trace_dir), "acme")
+        code, out, err = self.run_cmd(cmd_import, "import", "--entire", CLAUDE_ID)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(
+            f"import: cannot import session {LOCAL} from checkpoint {CLAUDE_ID}: "
+            f"session {LOCAL} was erased and cannot be recreated\n",
+            err,
+        )
+        self.assertNotIn(TOKEN[4:12], err)
         self.assertFalse((Path(self.trace_dir) / LOCAL).exists())
 
     def import_failing_on_metadata(self) -> None:

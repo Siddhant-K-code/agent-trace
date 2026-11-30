@@ -961,9 +961,11 @@ def import_session(
 
     The session is written whole or not at all, and a session erased under
     the agent's full ID, as a Claude Code JSONL import names it, raises
-    ValueError rather than coming back under the shortened ID.
+    ValueError rather than coming back under the shortened ID. The full ID
+    counts for both checks even when it holds a path or a secret and is kept
+    out of the metadata; it is never printed.
     """
-    native = session.meta.conversation_id
+    native = _undated(session.entire_session_id)
     if stored is not None and native and native in stored:
         return False
     if store.publish_session(session.meta, session.events, aliases=(native,)) is None:
