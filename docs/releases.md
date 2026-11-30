@@ -46,6 +46,10 @@ Set the same `X.Y.Z` value in:
   `docs/`, and `examples/` (today `README.md`, `docs/commands.md`,
   `docs/review.md`, and `examples/ci/agent-eval.yml`). The pinned tag decides
   the CLI version the Action installs.
+- the `version` input default in `templates/agent-review.yml`, the GitLab
+  CI/CD component, and every `Siddhant-K-code/agent-trace/vX.Y.Z/` include URL
+  for it in `README.md`, `docs/`, and `examples/` (today `docs/review.md`).
+  The component installs the version its default names.
 
 The core tag and GitHub release use `vX.Y.Z`. PyPI reports `X.Y.Z`.
 The generated Gemini extension reads the same Python `__version__` value and is

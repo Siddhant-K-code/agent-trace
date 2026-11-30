@@ -1,6 +1,6 @@
 # ADR-0017: Review Evidence in a Git Note
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-11
 **Deciders:** Siddhant Khare
 
@@ -204,3 +204,21 @@ accept the author's statement, set `review-note: "false"`.
 - Two machines publishing to the same ref conflict on push. The docs give
   the fetch and `git notes merge` recipe.
 - The storage format of `.agent-traces/` does not change.
+
+## Accepted (2026-11)
+
+What shipped:
+
+- v0.129.0: `review --publish-note`, `review --from-note`,
+  `pr-comment --review --from-note`, `verify --note`, and the Action's
+  `review-note` input.
+- v0.130.0: the Action's `review-fetch-agent-refs` input. It fetches
+  `refs/notes/ai` and the Entire checkpoints that commit trailers name, from
+  the same repository as the note.
+- The GitLab CI/CD component `templates/agent-review.yml`. On merge request
+  pipelines it fetches the note, `refs/notes/ai` and the named Entire
+  checkpoints, then runs `review --from-note`. The Azure Pipelines and
+  Bitbucket Pipelines snippets in `docs/review.md` fetch the note and the
+  checkpoints from `origin`.
+
+Signing is still deferred.

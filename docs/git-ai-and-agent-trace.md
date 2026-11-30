@@ -208,6 +208,8 @@ Without the Action, `actions/checkout` does not fetch git notes. Fetch
 
 `|| true` keeps the job going when the remote has no notes. Notes exist only
 where they were pushed: for a pull request from a fork, they are in the fork.
+On GitLab, the [`agent-review` component](review.md#gitlab-component) fetches
+them for the merge request.
 
 ## Untrusted input
 
