@@ -950,6 +950,16 @@ class TestPrCommentWithEntire(_EntireRepo):
         self.assertNotIn(ENTIRE_LEAD, out)
         self.assertIn("pr-comment: no Entire session was read", err)
 
+    def test_range_over_the_commit_cap_exits_2(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.commit("chore: two")
+        self.commit("chore: three")
+        with patch.object(entire_checkpoint, "MAX_COMMITS", 2):
+            code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("Narrow --commits", err)
+
     def test_entire_flag_errors(self):
         rev_range = f"{self.base}..HEAD"
         for argv, message in (

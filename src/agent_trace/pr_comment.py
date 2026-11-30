@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from .correlation import correlate_tool_events
 from .cost import cost_inputs_captured, estimate_cost
+from .entire_checkpoint import EntireCheckpointError
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
@@ -1376,6 +1377,10 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         )
     except (NonObjectEventDataError, UnusableTimestampError):
         raise
+    except EntireCheckpointError as exc:
+        # An unreadable or too long --commits range is a usage error, as in review.
+        sys.stderr.write(f"pr-comment: {exc}\n")
+        return 2
     except (PRCommentError, OSError, ValueError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"pr-comment: {exc}\n")
         return 1
