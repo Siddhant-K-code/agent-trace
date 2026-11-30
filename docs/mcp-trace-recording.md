@@ -66,7 +66,7 @@ review.
 ## Related documentation
 
 - [MCP recording setup](setup.md#option-2-mcp-proxy)
-- [Command reference](commands.md#session-capture)
+- [`record` command reference](commands.md#record)
 - [Trace-reader command](commands.md#mcp)
 - [MCP client setup and tool reference](mcp.md)
 - [Registry metadata](../server.json)
