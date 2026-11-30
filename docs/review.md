@@ -203,11 +203,11 @@ only, not with lint, type or build checks.
 
 | Outcome | When | Confidence |
 |---|---|---|
-| `ci_contradicts` | With `--ci-checks`: CI failed, and the agent said the tests passed or every last test run in the session passed. `present` becomes `partial`, and the detail names up to three failing checks. | `high` |
+| `ci_contradicts` | With `--ci-checks`: CI failed, and the agent said the tests passed, every last test run in the session passed, or a review note reports validation `present`. `present` becomes `partial`, and the detail names up to three failing checks. | `high` |
 | `claimed_after_failure` | The agent said the tests passed after a test run failed, and no later run of that test passed. | `high` with an exit code, else `medium` |
 | `claimed_not_run` | The agent said the tests passed, and the session ran no test command. | `medium` |
 | `failed_then_opened` | The session's last run of a test failed, and the agent claimed nothing after it. | `high` with an exit code, else `medium` |
-| `ci_confirms` | With `--ci-checks`: CI passed, and every last test run in the session passed. | `high` |
+| `ci_confirms` | With `--ci-checks`: CI passed, and every last test run in the session passed or a review note reports validation `present`. | `high` |
 
 When several apply, the first in the table wins. Only `ci_contradicts`
 changes the status. The others add a sentence to the detail, such as
@@ -271,6 +271,9 @@ agree.
   trace text.
 - `--publish-note` cannot be combined with `--ci-checks`: a note records the
   sessions, and CI is read when the check runs.
+- A [review note](#review-notes) holds findings, not runs. Its validation is
+  `present` only when every last run in its sessions passed, so CI is checked
+  against that: a red CI makes it `partial`, a green one confirms it.
 
 In the Action, set `review-ci-checks: "true"`. Give the job `checks: read`
 and `statuses: read`, and run it after the test jobs with `needs:`;
@@ -1000,7 +1003,7 @@ the agent part of that trail. Keep it as a pipeline artifact.
 |---|---|
 | `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. Its source branch is the pull request's head branch that review read to link sessions (see [merge queues](#merge-queues)). When review did not read it, because the API call failed or `--branch` was given, it is the queue's branch, and `limits` says so. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
 | `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
-| `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate |
+| `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. |
 | `gate` | result, exit code, threshold and failing findings, plus the cognitive debt and disclosure results when those checks are on |
 | `maps_to` | the criteria the record is evidence toward. It is not an attestation that they are met. |
@@ -1088,6 +1091,9 @@ terminal text, the Markdown, the PR comment and the JSON all say so.
 
 - A note can turn a check that fails with no session into a pass, for example
   under `--fail-on inconclusive --min-confidence low`.
+- With `--ci-checks`, a note's `present` validation is checked against CI on
+  the head commit: a red CI makes it `partial`. See
+  [check test claims against CI](#check-test-claims-against-ci).
 - The sessions in a note on the head commit count as observed in the
   [disclosure check](#disclosure). They can make that check fail, never pass.
 - Anyone who can push the notes ref can write a note by hand. On a fork pull

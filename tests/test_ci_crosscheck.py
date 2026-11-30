@@ -151,6 +151,8 @@ class TestClaimPhrase(unittest.TestCase):
             "The e2e tests pass.": "The e2e tests pass",
             "42/42 tests passed": "tests passed",
             "All tests pass thanks to the fix.": "All tests pass",
+            "Tests passed after I switched to Python 3.12.": "Tests passed",
+            "All tests pass and I pushed to main.": "All tests pass",
         }
         for text, phrase in cases.items():
             with self.subTest(text=text):
@@ -185,6 +187,11 @@ class TestClaimPhrase(unittest.TestCase):
             "The new test passes an empty list to parse() and asserts it returns None.",
             "The new test passes an empty list to parse().",
             "The fixture test passes config to the loader.",
+            "The test passes invalid input to the parser.",
+            "The new test passes malformed JSON to load().",
+            "The test passes mock objects into the constructor.",
+            "The test passes 42 to parse().",
+            "The test passes [] to parse().",
             "The tests are greenish",
             "",
         ):

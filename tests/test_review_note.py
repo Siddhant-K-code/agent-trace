@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - run as a package module
     from tests.test_reviewability import BRANCH, _Builder, _good_session
 
 from agent_trace import review_note
+from agent_trace.ci_crosscheck import CIResult
 from agent_trace.cli import build_parser, cmd_verify
 from agent_trace.models import EventType, TraceEvent
 from agent_trace.pr_comment import COMMENT_MARKER, cmd_pr_comment
@@ -283,6 +284,32 @@ class TestReportFromNote(unittest.TestCase):
         )
         self.assertFalse(report.passed)
         self.assertEqual(report.exit_code, 1)
+
+    def test_ci_checks_a_present_note_validation(self):
+        def validation(evidence, ci):
+            report = report_from_note(evidence, Threshold(), ci=ci)
+            return next(f for f in report.findings if f.name == "validation")
+
+        red = CIResult("failed", HEAD, "octo/demo", failed_count=1, failed=("unit",))
+        finding = validation(_evidence(), red)
+        self.assertEqual(finding.status, "partial")
+        self.assertEqual(finding.facts["crosscheck"]["outcome"], "ci_contradicts")
+        self.assertTrue(finding.detail.endswith(
+            "CI on aaaaaaa failed (unit), but the review note reports that the session's "
+            "last runs passed."), finding.detail)
+        green = CIResult("passed", HEAD, "octo/demo", ok=1)
+        finding = validation(_evidence(), green)
+        self.assertEqual((finding.status, finding.facts["crosscheck"]["outcome"]),
+                         ("present", "ci_confirms"))
+        self.assertIn("matching the last runs in the review note.", finding.detail)
+        # A note whose validation was not present reports no passing runs.
+        note = _valid()
+        _finding(note, "validation").update(status="partial", confidence="medium")
+        partial = NoteEvidence("used", note=parse_note(encode_note(note)), match="head",
+                               commit=HEAD, head=HEAD)
+        finding = validation(partial, red)
+        self.assertEqual(finding.status, "partial")
+        self.assertIsNone(finding.facts["crosscheck"]["outcome"])
 
     def test_a_note_can_pass_a_check_that_fails_with_no_session(self):
         strict = Threshold(fail_on=("missing", "inconclusive"), min_confidence="low")

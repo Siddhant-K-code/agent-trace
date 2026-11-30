@@ -641,10 +641,13 @@ def session_entries(
 
 def _limits(
     change: dict[str, Any], sessions: list[dict[str, Any]], refused: Sequence[LinkedSession],
+    *, reads_ci: bool = False,
 ) -> list[str]:
     limits = [
         "Approval is not recorded here. The forge holds it: join on approval.join_on.",
-        "CI results are not read. The pipeline record holds them.",
+        "CI check runs and statuses on the head commit were read once, into "
+        "evidence.testing.facts.crosscheck.ci. The pipeline record holds them in full."
+        if reads_ci else "CI results are not read. The pipeline record holds them.",
         "Findings come from captured session evidence. Prompt text and command strings "
         "are not written.",
     ]
@@ -779,7 +782,7 @@ def build_change_record(
             "note": "Evidence toward these change-management criteria. "
                     "Not an attestation that they are met.",
         },
-        "limits": _limits(change, sessions, report.refused),
+        "limits": _limits(change, sessions, report.refused, reads_ci=report_reads_ci(report)),
         "integrity": {
             "algorithm": "sha256",
             "source_trace_digest_scope": (

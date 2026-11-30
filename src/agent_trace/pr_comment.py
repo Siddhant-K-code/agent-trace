@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import json
 import os
 import re
@@ -1148,8 +1149,9 @@ def _request_json(
             f"{platform.title()} API request failed with HTTP {exc.code}: "
             f"{inert(exc.reason)}{hint}"
         ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        # A proxy that refuses CONNECT puts its own reason phrase in exc.
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        # A proxy that refuses CONNECT puts its own reason phrase in exc. A
+        # response cut short raises IncompleteRead, an HTTPException.
         raise PRCommentError(f"{platform.title()} API request failed: {inert(exc)}") from exc
 
     if not raw:

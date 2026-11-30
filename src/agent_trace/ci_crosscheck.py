@@ -62,11 +62,23 @@ _MAX_CACHE_BYTES = 1 << 20
 
 _RUNNERS = r"(?:pytest|jest|vitest|mocha|rspec|go\s+test|cargo\s+test|npm\s+test|unittest)"
 # "The test passes an empty list to parse()" says what a test does, not that
-# it passed: a pass verb followed by an object is no claim.
+# it passed: a pass verb followed by an object is no claim. The object is a
+# determiner, a quoted value, or up to three short words before "to", "into"
+# or "through", such as "invalid input to the parser" or "[] to parse()". The
+# first word is not one that starts a clause instead: "pass thanks to the
+# fix", "passed after I switched to 3.12". Fixed counts and lengths keep the
+# lookahead linear.
+_OBJECT_WORD = r"[\w\[\]{}.()-]{1,40}"
+_CLAUSE_WORD = (
+    r"(?:due|thanks|according|prior|up|next|close|and|but|so|or|now|again|already|still"
+    r"|locally|successfully|cleanly|fine|here|there|too|on|in|at|with|after|when|since"
+    r"|while|under|for|from|across|as|against)\b"
+)
 _NO_OBJECT = (
     r"(?!\s+(?:a|an|the|this|that|these|those|its|their|it|them|each|every|any|both)\b"
     r"|\s+[`'\"]"
-    r"|\s+(?!(?:due|thanks|according|prior|up|next|close)\b)[a-z_][\w.()]{0,40}\s+(?:to|into)\b)"
+    r"|\s+(?!" + _CLAUSE_WORD + r")" + _OBJECT_WORD + r"(?:\s+" + _OBJECT_WORD + r"){0,2}"
+    r"\s+(?:to|into|through)\b)"
 )
 _PASS_VERB = (
     r"(?:now\s+|still\s+|all\s+)?"
@@ -515,11 +527,14 @@ def apply_crosscheck(
     *,
     tool_calls: int,
     ci: CIResult | None = None,
+    reported_passed: bool = False,
 ) -> Any:
     """Return the validation *finding* with the claim and CI cross-check.
 
     *runs* are the session's runs in finish order, as assess_validation
-    builds them. Only a ``ci_contradicts`` outcome changes the status:
+    builds them. *reported_passed* says the finding reports that every last
+    run passed without holding the runs, as a review note's ``present``
+    validation does. Only a ``ci_contradicts`` outcome changes the status:
     ``present`` becomes ``partial``. With no claim, no session outcome and
     no CI read, the finding comes back unchanged.
     """
@@ -528,15 +543,19 @@ def apply_crosscheck(
     for run in tests:
         latest[run["label"]] = run
     final = [latest[label] for label in sorted(latest)]
-    all_passed = bool(final) and all(run["outcome"] == "passed" for run in final)
+    from_runs = bool(final) and all(run["outcome"] == "passed" for run in final)
+    noted = reported_passed and not final
+    all_passed = from_runs or noted
 
     session = _session_outcome(tests, final, claim, tool_calls)
     outcome: tuple[str, str, str] | None = None
     if ci is not None and ci.state == "failed" and (claim is not None or all_passed):
-        against = (
-            f'the agent said "{claim.phrase}"' if claim is not None
-            else "the session's last test runs passed"
-        )
+        if claim is not None:
+            against = f'the agent said "{claim.phrase}"'
+        elif noted:
+            against = "the review note reports that the session's last runs passed"
+        else:
+            against = "the session's last test runs passed"
         outcome = (
             "ci_contradicts", "high",
             f"CI on {ci.sha[:7]} failed ({ci.names(ci.failed)}), but {against}.",
@@ -544,9 +563,8 @@ def apply_crosscheck(
     elif session is not None:
         outcome = session
     elif ci is not None and ci.state == "passed" and all_passed:
-        outcome = (
-            "ci_confirms", "high", f"CI on {ci.sha[:7]} passed, matching the session's last test runs.",
-        )
+        runs_named = "the last runs in the review note" if noted else "the session's last test runs"
+        outcome = ("ci_confirms", "high", f"CI on {ci.sha[:7]} passed, matching {runs_named}.")
     if claim is None and outcome is None and ci is None:
         return finding
 

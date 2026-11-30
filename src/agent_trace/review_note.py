@@ -954,8 +954,10 @@ def report_from_note(
 ) -> ReviewReport:
     """Build a report from the findings in a used note.
 
-    The note holds no test runs or claims, so *ci* only adds the CI state of
-    the head commit to the validation finding.
+    The note holds no test runs or claims. Its ``present`` validation was
+    graded on the author's machine, where it means every last run passed, so
+    with *ci* a failed CI makes it ``partial`` (``ci_contradicts``) and a
+    passed CI confirms it (``ci_confirms``).
     """
     note = evidence.note
     if evidence.state != "used" or note is None:
@@ -983,7 +985,9 @@ def report_from_note(
         if item["name"] == "evidence":
             finding = _with_external(finding, external)
         if item["name"] == "validation" and ci is not None:
-            finding = apply_crosscheck(finding, [], None, tool_calls=0, ci=ci)
+            finding = apply_crosscheck(
+                finding, [], None, tool_calls=0, ci=ci, reported_passed=status == "present",
+            )
         findings.append(finding)
     result = (
         assess_disclosure(disclosure, linked, external, cwd=cwd)

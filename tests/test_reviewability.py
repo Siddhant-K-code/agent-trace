@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import ntpath
@@ -1419,14 +1420,19 @@ class TestCommands(_StoreCase):
         self.assertIn("reviewability check failed", err)
         self.assertIn("## agent-trace review\n\nCheck: **fail**.", posted["body"])
 
-    def _ci_run(self, argv: list[str], check_runs=(), **env):
-        """Run *argv* in a GitHub pull request job whose API answers *check_runs*."""
+    def _ci_run(self, argv: list[str], check_runs=(), read_error=None, **env):
+        """Run *argv* in a GitHub pull request job whose API answers *check_runs*.
+
+        With *read_error*, reading each response raises it.
+        """
         event = Path(self.tmp.name) / "event.json"
         event.write_text(json.dumps({"pull_request": {"head": {"sha": "a1b2c3d" + "0" * 33}}}))
         urls: list[str] = []
 
         def opener(request, timeout=None):
             urls.append(request.full_url)
+            if read_error is not None:
+                return _FailingRead(read_error)
             if "/check-runs" in request.full_url:
                 body = {"total_count": len(check_runs), "check_runs": list(check_runs)}
             else:
@@ -1489,6 +1495,19 @@ class TestCommands(_StoreCase):
         self.assertEqual(validation["status"], "present")
         self.assertEqual(validation["facts"]["crosscheck"]["ci"]["state"], "unreadable")
 
+    def test_cut_short_ci_response_is_unreadable(self):
+        _good_session(self.store)
+        _, plain, _, _ = self._ci_run(["review", "--format", "json"])
+        cut = http.client.IncompleteRead(b'{"total_count": 1, "check_runs"', 466)
+        code, out, err, urls = self._ci_run(["review", "--ci-checks", "--format", "json"],
+                                            read_error=cut)
+        self.assertEqual((code, len(urls)), (0, 1))
+        self.assertEqual(err, "review: --ci-checks cannot read CI: Github API request failed: "
+                              "IncompleteRead(31 bytes read, 466 more expected)\n")
+        self.assertEqual(json.loads(plain)["result"], json.loads(out)["result"])
+        validation = next(f for f in json.loads(out)["findings"] if f["name"] == "validation")
+        self.assertEqual(validation["facts"]["crosscheck"]["ci"]["state"], "unreadable")
+
     def test_ci_checks_flag_errors(self):
         _good_session(self.store)
         code, _, err, _ = self._ci_run(["review", "--ci-checks", "--publish-note"])
@@ -1502,6 +1521,17 @@ class TestCommands(_StoreCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(urls), 2)
         self.assertIn("Validation is also checked against CI on the head commit.", out)
+
+
+class _FailingRead(io.BytesIO):
+    """A response whose body cannot be read, such as one cut short."""
+
+    def __init__(self, error: BaseException):
+        super().__init__()
+        self.error = error
+
+    def read(self, *args):
+        raise self.error
 
 
 _CI_ENV = ("GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GITHUB_EVENT_PATH",
