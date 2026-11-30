@@ -2,8 +2,9 @@
 # PR evidence steps for action.yml.
 #
 #   pr-evidence.sh prepare  writes the evidence packet and cognitive debt files
-#   pr-evidence.sh check    writes review.json and review.md, posts one PR
-#                           comment, and exits with the check result
+#   pr-evidence.sh check    writes review.json, review.md, a JUnit report and a
+#                           change record, posts one PR comment, and exits with
+#                           the check result
 #
 # Inputs come from environment variables only. Values are passed to
 # agent-strace as single arguments and are never evaluated by the shell.
@@ -74,6 +75,8 @@ debt_json="$dir/cognitive-debt.json"
 debt_badge="$dir/cognitive-debt-badge.json"
 review_json="$dir/review.json"
 review_md="$dir/review.md"
+review_junit="$dir/review.junit.xml"
+change_record="$dir/change-record.json"
 
 emit() {
   case "$2" in
@@ -570,7 +573,8 @@ prepare() {
   check_fetch_mode
   merge_group_commits
   mkdir -p "$dir" || exit 2
-  rm -f "$packet" "$debt_json" "$debt_badge" "$review_json" "$review_md"
+  rm -f "$packet" "$debt_json" "$debt_badge" "$review_json" "$review_md" \
+    "$review_junit" "$change_record"
   emit artifacts-dir "$dir"
   if fetch_agent_refs; then
     fetch_notes "$git_ai_ref" "git-ai notes"
@@ -695,8 +699,12 @@ check() {
     *) echo "::warning::Ignoring an artifact URL that is not https." ;;
   esac
 
+  # The JSON run alone writes the gate files, so they hold the same review.
+  # A run that exits 2 writes neither, so nothing is left from an earlier run.
+  rm -f "$review_junit" "$change_record"
   status=0
-  agent-strace --trace-dir "$trace_dir" review --format json "${args[@]}" > "$review_json" || status=$?
+  agent-strace --trace-dir "$trace_dir" review --format json "${args[@]}" \
+    --junit "$review_junit" --change-record "$change_record" > "$review_json" || status=$?
   agent-strace --trace-dir "$trace_dir" review --format markdown "${args[@]}" > "$review_md" || true
 
   case "$status" in
@@ -709,6 +717,12 @@ check() {
   emit artifacts-dir "$dir"
   if [ -s "$review_json" ]; then
     emit review-json-path "$review_json"
+  fi
+  if [ -s "$review_junit" ]; then
+    emit review-junit-path "$review_junit"
+  fi
+  if [ -s "$change_record" ]; then
+    emit change-record-path "$change_record"
   fi
   if [ -s "$review_md" ]; then
     emit review-markdown-path "$review_md"

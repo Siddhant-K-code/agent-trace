@@ -775,8 +775,10 @@ The ref in `uses:` decides the CLI version. A release tag `vX.Y.Z` installs
 release, the step retries for about 45 seconds and then installs the Action
 checkout of that tag. A branch, commit SHA, or `uses: ./` installs the Action
 checkout. Set `agent-strace-version` to install a different version from
-PyPI; the step fails if that version is not installable. The step log names
-the source and version installed.
+PyPI; the step fails if that version is not installable. Use a version no
+older than the Action ref: the Action passes review flags, such as `--junit`
+and `--change-record`, that older versions reject, and the check then ends in
+error. The step log names the source and version installed.
 
 To list external evidence, set `review-commits` to a range such as
 `origin/${{ github.base_ref }}..HEAD`, with `fetch-depth: 0` on the checkout,
@@ -868,6 +870,7 @@ linked sessions the review names the session the packet covers.
 | `cognitive-debt.json` | `agent-trace-pr-evidence` | `cognitive-debt --session SESSION --format json` |
 | `cognitive-debt-badge.json` | `agent-trace-pr-evidence` | `cognitive-debt --session SESSION --format badge` |
 | `review.json`, `review.md` | `agent-trace-pr-review` | `review --format json` and `--format markdown` |
+| `review.junit.xml`, `change-record.json` | `agent-trace-pr-review` | The `--format json` run, with `--junit FILE --change-record FILE`. Both are written when the review exits `0` or `1`, and neither when it exits `2`. See [gate merges on any forge](#gate-merges-on-any-forge) and [change record](#change-record). |
 
 The review table links the evidence packet only when the upload returned a URL.
 Otherwise it says the file is local and not uploaded, or not generated. A
@@ -929,7 +932,7 @@ file. When `review` exits `2`, no file is written.
 
 | Forge | Make it required | Show the report |
 |---|---|---|
-| GitHub | A required status check in a ruleset or branch protection | The Action posts the PR comment and step summary |
+| GitHub | A required status check in a ruleset or branch protection | The Action posts the PR comment and step summary, and gives the JUnit file as the `review-junit-path` output |
 | GitLab | **Pipelines must succeed** on the project | `artifacts:reports:junit` |
 | Azure DevOps | A build validation branch policy | `PublishTestResults@2` with `testResultsFormat: JUnit` and `condition: succeededOrFailed()` |
 | Bitbucket Cloud | The minimum successful builds merge check. It blocks the merge on Premium and warns on other plans. | Write the file under `test-results/`, which Pipelines reads automatically |
@@ -1091,7 +1094,9 @@ for the pull or merge request. Change-management controls such as SOC 2 CC8.1
 and ISO/IEC 27001:2022 Annex A 8.32 ask who requested a change, what it
 touched, how it was tested and who approved it. An auditor samples a change
 and follows it from the request to its approval and pipeline. The record is
-the agent part of that trail. Keep it as a pipeline artifact.
+the agent part of that trail. Keep it as a pipeline artifact. The GitHub
+Action writes it on every review run, uploads it in the `agent-trace-pr-review`
+artifact and gives its path as the `change-record-path` output.
 
 | Field | Holds |
 |---|---|
@@ -1115,7 +1120,9 @@ checkpoint that carries no timestamps (its start and end are left out too) or
 for a trace that holds text that is not valid Unicode or a number that is not
 valid JSON.
 `driven_by` is written only from explicit attribution (actor, engineer, user
-or git author), never from an OS user or host name. The record holds no prompt
+or git author), never from an OS user or host name. A git author can be a name
+or an email address, as in the commits, and anyone who can download the
+artifact can read it: on a public repository, any signed-in GitHub user. The record holds no prompt
 text, command strings or generation time, so the same review gives the same
 record.
 

@@ -4441,7 +4441,7 @@ workflow.
 | `trace-dir` | `.agent-traces` | Session storage directory |
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
-| `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
+| `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. Use a version no older than the Action ref: the Action's scripts pass review flags that older versions reject, and the check then ends in error. |
 | `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
 | `github-token` | `${{ github.token }}` | Token for PR comments, in a [merge queue](review.md#merge-queues) to read the pull request a `gh-readonly-queue/*` branch tests, and with `cognitive-debt-team` to read the reviews of merged pull requests. The workflow token needs `pull-requests: write` to comment and `pull-requests: read` to read reviews. |
 | `run-eval` | `auto` | Run `agent-strace eval`. `auto` runs it only when the `config` file exists, `true` always runs it, `false` never does. Any other value fails the step. |
@@ -4471,6 +4471,8 @@ workflow.
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
 | `review-markdown-path` | Path to `review.md` on the runner |
 | `review-json-path` | Path to `review.json` on the runner |
+| `review-junit-path` | Path to `review.junit.xml` on the runner: the review as JUnit XML, with a failure exactly when `review-result` is `fail`. Empty if `review` did not run or ended in error. See [gate merges on any forge](review.md#gate-merges-on-any-forge). |
+| `change-record-path` | Path to `change-record.json` on the runner: the `agent-strace-change-record/v1` record of the pull request. Empty if `review` did not run or ended in error. See [change record](review.md#change-record). |
 | `review-evidence` | `linked`, `weak`, or `none`: how the reviewed sessions were linked. Empty if `review` did not run. See [evidence](review.md#evidence). |
 | `evidence-packet-path` | Path to the metadata-only evidence packet; empty if not generated |
 | `cognitive-debt-json-path` | Path to the schema v1 cognitive debt JSON, for the review session or the `cognitive-debt-team` report; empty if not generated |
@@ -4486,7 +4488,7 @@ The Action ref you pin decides the CLI version:
 |---|---|
 | Release tag `vX.Y.Z` | `agent-strace==X.Y.Z` from PyPI. Right after a release PyPI can lag, so the step retries for about 45 seconds, then installs the Action checkout of that tag. |
 | Branch, commit SHA, other tag, or `uses: ./` | The Action checkout, so the code matches the ref |
-| Any ref, with `agent-strace-version` set | That version from PyPI. The step fails if it is not installable. |
+| Any ref, with `agent-strace-version` set | That version from PyPI. The step fails if it is not installable. It must be no older than the Action ref. |
 
 The step logs the source and version it installed. It never installs an
 unpinned `agent-strace`.
@@ -4497,7 +4499,7 @@ job without the eval (no eval config, or `run-eval: "false"`) does not upload
 it. Set `upload-traces` to `true` to upload it on every run, or `false` to
 never upload it.
 With `review`, the evidence packet and cognitive debt files are uploaded as
-`agent-trace-pr-evidence`, and `review.json` and `review.md` as
-`agent-trace-pr-review`. See [review.md](review.md#github-action).
+`agent-trace-pr-evidence`, and `review.json`, `review.md`, `review.junit.xml`
+and `change-record.json` as `agent-trace-pr-review`. See [review.md](review.md#github-action).
 
 [Marketplace listing](https://github.com/marketplace/actions/agent-trace-eval)

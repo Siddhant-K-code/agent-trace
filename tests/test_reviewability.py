@@ -16,6 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 try:
     from _no_telemetry import without_telemetry
@@ -2292,7 +2293,8 @@ class TestAction(unittest.TestCase):
             self.assertIn(f"  {name}:\n", action)
         self.assertIn("REVIEW_NOTE: ${{ inputs.review-note }}", action)
         for name in ("passed", "summary-path", "review-passed", "review-result",
-                     "review-markdown-path", "review-json-path", "evidence-packet-path",
+                     "review-markdown-path", "review-json-path", "review-junit-path",
+                     "change-record-path", "evidence-packet-path",
                      "cognitive-debt-json-path", "cognitive-debt-badge-path",
                      "cognitive-debt-status", "cognitive-debt-result", "artifacts-dir",
                      "evidence-artifact-url"):
@@ -2420,6 +2422,26 @@ class TestActionScript(unittest.TestCase):
         self.assertNotIn("zebra-quartz-77", markdown)
         self.assertEqual(self.summary.read_text(), markdown)
         self.assertEqual(self.calls("pr-comment"), [])
+        junit = ElementTree.parse(out["review-junit-path"]).getroot()
+        self.assertEqual(Path(out["review-junit-path"]), self.out_dir / "review.junit.xml")
+        self.assertEqual(junit.get("failures"), "0")
+        record = json.loads(Path(out["change-record-path"]).read_text())
+        self.assertEqual(Path(out["change-record-path"]), self.out_dir / "change-record.json")
+        self.assertEqual(record["schema"], "agent-strace-change-record/v1")
+        json_run, markdown_run = self.check_calls()
+        self.assertIn("--junit", json_run)
+        self.assertIn("--change-record", json_run)
+        self.assertNotIn("--junit", markdown_run)
+        self.assertNotIn("--change-record", markdown_run)
+
+        errored = self.run_script("check", REVIEW_FAIL_ON="nonsense")
+        self.assertEqual(errored.returncode, 2, errored.stderr + errored.stdout)
+        out = self.outputs()
+        self.assertEqual(out["review-result"], "error")
+        self.assertNotIn("review-junit-path", out)
+        self.assertNotIn("change-record-path", out)
+        self.assertFalse((self.out_dir / "review.junit.xml").exists())
+        self.assertFalse((self.out_dir / "change-record.json").exists())
 
         url = "https://github.com/o/r/actions/runs/1/artifacts/2"
         self.run_script("check", ARTIFACT_URL=url)
@@ -2444,6 +2466,8 @@ class TestActionScript(unittest.TestCase):
                 report = json.loads(Path(out["review-json-path"]).read_text())
                 self.assertEqual(report["review_result"], "pass")
                 self.assertEqual(report["artifacts"]["cognitive_debt"]["fails_check"], code == 1)
+                junit = ElementTree.parse(out["review-junit-path"]).getroot()
+                self.assertEqual(junit.get("failures") != "0", code == 1)
 
     def test_badge_color_is_not_read(self):
         _good_session(self.store)
