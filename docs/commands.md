@@ -3408,7 +3408,8 @@ the checkpoints are not read, and stderr says so. When no Entire session is
 read, stderr names any checkpoint not in the clone with the fetch command, and
 the review falls back to the review note with `--from-note`, else to agent-trace
 sessions. `pr-comment --review --entire` builds its findings the same way, and
-also opens the trace store read-only. In
+also opens the trace store read-only. When it reads the checkpoints, it
+neither reads nor summarizes the weakly linked agent-trace sessions. In
 the GitHub Action, `review-fetch-agent-refs` fetches the checkpoints a pull
 request names; see [evidence order](review.md#evidence-order). A checkpoint
 that cannot be read, such as one whose `metadata.json` is not a JSON object,

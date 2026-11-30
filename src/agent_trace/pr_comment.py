@@ -1298,14 +1298,37 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
             return 2
 
     try:
+        review_section = ""
         if review:
-            from .reviewability import link_sessions, pr_changed_files
+            from .review_note import comment_lead
+            from .reviewability import (
+                link_sessions,
+                pr_changed_files,
+                render_markdown,
+                report_by_evidence_order,
+            )
 
             changed = pr_changed_files(external.commits if external else "")
             linked = link_sessions(
                 store, [requested] if requested else [], branch=branch, changed_files=changed
             )
-            session_ids = [item.session_id for item in linked]
+            report, source = report_by_evidence_order(
+                store, linked, threshold, branch=branch, artifacts=artifacts,
+                external=external, disclosure=disclosure, use_entire=use_entire,
+                from_note=from_note, rev_range=rev_range, prog="pr-comment",
+                changed_files=changed,
+            )
+            if source == "entire":
+                # The findings did not read the sessions linked here, so the
+                # comment neither checks nor summarizes them.
+                session_ids = []
+                lead = ENTIRE_LEAD
+            else:
+                session_ids = [item.session_id for item in linked]
+                if source == "note":
+                    lead = comment_lead(report)
+            review_section = render_markdown(report, heading="")
+            review_exit = report.exit_code
         else:
             session_ids, _ = select_sessions_with_link(store, requested, branch=branch)
         # summarize_session reads the data and the timestamp of every event.
@@ -1318,26 +1341,6 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
             getattr(args, "share_url", "")
             or os.environ.get("AGENT_STRACE_REPLAY_URL", "")
         )
-        review_section = ""
-        if review:
-            from .review_note import comment_lead
-            from .reviewability import render_markdown, report_by_evidence_order
-
-            report, source = report_by_evidence_order(
-                store, linked, threshold, branch=branch, artifacts=artifacts,
-                external=external, disclosure=disclosure, use_entire=use_entire,
-                from_note=from_note, rev_range=rev_range, prog="pr-comment",
-                changed_files=changed,
-            )
-            if source == "entire":
-                # The findings did not read the sessions picked here, so the
-                # comment does not summarize them.
-                summaries = []
-                lead = ENTIRE_LEAD
-            elif source == "note":
-                lead = comment_lead(report)
-            review_section = render_markdown(report, heading="")
-            review_exit = report.exit_code
         if summaries:
             body = render_comment(
                 summaries, share_url=share_url, review_section=review_section

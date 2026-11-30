@@ -929,6 +929,19 @@ class TestPrCommentWithEntire(_EntireRepo):
         self.assertIn(ENTIRE_LEAD, out)
         self.assertEqual(list(Path(self.trace_dir).iterdir()), [])
 
+    def test_comment_does_not_read_a_weak_session_the_checkpoints_replace(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        store = TraceStore(self.trace_dir)
+        store.create_session(SessionMeta(session_id="weak-local", started_at=1.0,
+                                         attribution={"git_branch": "other"}))
+        store.append_event("weak-local", TraceEvent(EventType.SESSION_START, -5.0,
+                                                    session_id="weak-local"))
+        code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(ENTIRE_LEAD, out)
+        self.assertNotIn("weak-local", out)
+
     def test_comment_without_a_readable_checkpoint_is_unchanged(self):
         self.linked_commit(CLAUDE_ID)
         code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
