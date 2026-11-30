@@ -22,6 +22,8 @@
 
 `agent-strace` is not the [Agent Trace](https://agent-trace.dev/) spec from Cursor and Cognition, but `review` and `cognitive-debt` [read its records and git-ai notes](docs/git-ai-and-agent-trace.md).
 
+[Entire](https://github.com/entireio/cli) records agent sessions and can review them with LLM agents. agent-strace grades what a session proved, with no model, and can [read Entire checkpoints](docs/review.md#review-prs-from-entire-users).
+
 > [!WARNING]
 > Experimental. Do not treat it as a production security boundary without your own threat model, controls, and testing.
 

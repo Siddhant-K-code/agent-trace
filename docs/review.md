@@ -741,6 +741,70 @@ git push origin refs/notes/agent-strace
 
 Where both machines noted the same commit, `-s ours` keeps your note.
 
+## Review PRs from Entire users
+
+[Entire](https://github.com/entireio/cli) records agent sessions as git
+checkpoints and links each commit to one with an `Entire-Checkpoint` trailer.
+`review --entire` grades those sessions with the same five findings, with no
+Entire account, no model and nothing for the contributor to install. It
+reads the checkpoints from the clone with git.
+
+In a local clone, fetch the pushed checkpoints, then review the pull request's
+commits:
+
+```bash
+git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'
+agent-strace review --entire --commits origin/main..HEAD
+```
+
+A repository that keeps checkpoints on the `entire/checkpoints/v1` branch
+needs no extra fetch after `git clone`: the remote-tracking
+`origin/entire/checkpoints/v1` branch is read too. For a pull request from a
+fork, fetch from the fork instead of `origin`.
+
+In the [GitHub Action](#github-action), set `review-commits` and check out
+with `fetch-depth: 0`. With
+`review-fetch-agent-refs` at its default, `auto`, the Action fetches the
+checkpoints that the trailers name from the pull request head repository,
+including a fork. When a named checkpoint is in the clone, the check runs
+with `--entire`. See [Evidence order](#evidence-order).
+
+A session linked by name, by branch or by the pull request's changed files
+takes precedence, so a branch with agent-strace sessions is reviewed from
+them. The details are in
+[`review --entire`](commands.md#entire-checkpoints-in-review).
+
+To use `share`, `cognitive-debt` or `health` on these sessions, copy them into
+the trace store first:
+
+```bash
+agent-strace import --entire --commits origin/main..HEAD
+```
+
+A session already in the store, captured by hooks or imported from the agent's
+transcript, is not imported twice. See
+[`import --entire`](commands.md#entire-checkpoints).
+
+What to expect:
+
+- The reader reads each session's `metadata.json`, `prompt.txt` and compact
+  `transcript.jsonl`. It never reads `full.jsonl`, the agent's native
+  transcript. It scrubs the project root and home directories from every
+  string and, unless redaction is turned off, runs agent-strace's secret
+  redaction on it.
+- Evidence health is `partial`, never `present`: a checkpoint is the session
+  author's own record, read after the session, and unsigned. See
+  [Sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint).
+- `review --entire` keeps the sessions in a temporary store that is removed
+  after the run. The PR comment never quotes transcript text, and the Action
+  never uploads the sessions.
+- On a public repository, pushed checkpoints can be fetched by anyone. Entire
+  says so when it is enabled.
+- `review --entire` cannot be combined with `--publish-note`. With
+  `--from-note`, the review note is read when no checkpoint session is.
+- `review` does not run Entire's own review, which uses LLM reviewer agents.
+  The two answer different questions and can run on the same pull request.
+
 ## Sample comment section
 
 Two linked sessions. The second edits a file after the first ran its checks.
