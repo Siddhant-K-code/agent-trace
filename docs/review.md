@@ -907,6 +907,9 @@ What to expect:
   `--from-note`, the review note is read when no checkpoint session is.
 - `review` does not run Entire's own review, which uses LLM reviewer agents.
   The two answer different questions and can run on the same pull request.
+- A weekly [format drift check](capture-matrix.md#format-drift-check) reads
+  the checkpoints that a pinned Entire release and the newest one write, so a
+  change in Entire's checkpoint layout shows up before a reviewer meets it.
 
 ## Sample comment section
 

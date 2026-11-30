@@ -161,7 +161,7 @@ Coverage is **partial**, and the entry is **unverified**: no live cloud agent jo
 
 ## Entire checkpoints
 
-Entire records agent sessions as git checkpoints. `agent-strace review --entire --commits RANGE` reads the checkpoints that `Entire-Checkpoint` trailers in the range name as sessions, and [`agent-strace import --entire`](commands.md#entire-checkpoints) stores them in the trace store; nothing is installed. Every session read this way is graded `partial`: see [sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint). The entry is **unverified**: the reader is tested against checkpoints built from Entire's format in temporary repositories, not against a pinned Entire release. For the reviewer workflow, in CI and in a local clone, see [Review PRs from Entire users](review.md#review-prs-from-entire-users).
+Entire records agent sessions as git checkpoints. `agent-strace review --entire --commits RANGE` reads the checkpoints that `Entire-Checkpoint` trailers in the range name as sessions, and [`agent-strace import --entire`](commands.md#entire-checkpoints) stores them in the trace store; nothing is installed. Every session read this way is graded `partial`: see [sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint). The entry is **unverified**: the unit tests build checkpoints from Entire's format in temporary repositories, and a weekly [format drift check](#format-drift-check) reads checkpoints that real Entire releases write from a synthetic session, but no agent session has been recorded with Entire for a [verification run](#verification-policy). For the reviewer workflow, in CI and in a local clone, see [Review PRs from Entire users](review.md#review-prs-from-entire-users).
 
 - Config: refs/entire/checkpoints/ or the entire/checkpoints/v1 branch, in the clone. A normal clone or fetch does not bring the refs; fetch them with `git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'`.
 - Rollback: nothing to roll back. agent-strace reads checkpoints with git and changes nothing in the repository, in Entire's settings or in any agent's hooks. `import --entire` writes only to the trace store; delete a session's directory there to remove it.
@@ -177,6 +177,29 @@ Entire records agent sessions as git checkpoints. `agent-strace review --entire 
   - Turn timestamps can be missing or shared by several events; an event without one takes the time of the event before it.
   - Exit codes are recorded only when the agent's compact transcript carries them. Failed tool calls are tool results marked as errors, not `error` events.
   - The checkpoint records no session start, end or stop.
+
+### Format drift check
+
+Entire publishes nightly pre-releases and its checkpoint layout can change between releases. The [`Entire format drift`](../.github/workflows/entire-drift.yml) workflow checks that agent-strace still reads what Entire writes. It runs every Tuesday and can be started manually from the Actions tab. It does not run on pushes or pull requests, so a new Entire release never fails an unrelated change.
+
+The workflow runs twice on `ubuntu-latest`: once with a pinned Entire release, `v0.13.5`, whose `entire_linux_amd64.tar.gz` SHA-256 is written in the workflow, and once with the newest release, pre-releases included, checked against that release's `checksums.txt`. A tarball whose checksum does not match fails the run before it is unpacked. For each release, [`scripts/entire_drift_check.py`](../scripts/entire_drift_check.py):
+
+1. creates a temporary git repository with its own `HOME`, XDG directories and git config, and enables Entire for Claude Code with telemetry, the update check and session pushes off;
+2. replays a synthetic Claude Code transcript, [`tests/fixtures/entire_drift/claude-code-transcript.jsonl`](../tests/fixtures/entire_drift/claude-code-transcript.jsonl), through Entire's Claude Code hooks (`entire hooks claude-code session-start`, `user-prompt-submit` and `stop`), applies the session's edits and commits them, so Entire's git hooks add the `Entire-Checkpoint` trailer and write the checkpoint. No model, account or network is used;
+3. runs `agent-strace review --entire --format json` and `agent-strace import --entire` on the commit, and fails unless the session is read from the checkpoint with its prompt and its `Read`, `Edit` and `Bash` tool calls, review finds rationale, scope or validation evidence, and neither command reports a checkpoint or session it skipped.
+
+It does this once with the `refs/entire/checkpoints/` refs and once with the `entire/checkpoints/v1` branch. The report, with the Entire version, its SHA-256 and what drifted, is written to the run summary. The check passed with Entire 0.11.6, 0.12.0, 0.13.1, 0.13.5 and 0.13.6-nightly.202611280615 on 2026-11-30. A passing run does not make the entry verified: the session is synthetic and no agent ran.
+
+Run it locally on macOS or Linux with Python 3.10 or newer, from the repository root:
+
+```bash
+ENTIRE_BIN=/path/to/entire python3 scripts/entire_drift_check.py
+python3 scripts/entire_drift_check.py --entire /path/to/entire --backend refs --keep
+```
+
+The script never uses your home directory, your git config or an existing repository. `--backend` checks one backend (`refs` or `branch`) instead of both, and `--keep` keeps the temporary repositories for inspection. Exit status 0 means every backend passed, 1 means agent-strace did not read what that Entire release wrote, and 2 means invalid arguments, a missing tool or a work directory that cannot be created.
+
+When the newest release fails, compare the kept repository's checkpoint with the reader in `src/agent_trace/entire_checkpoint.py`. To move the pin, set `PINNED_TAG` and `PINNED_SHA256` in the workflow to a release tag and the SHA-256 on the `entire_linux_amd64.tar.gz` line of that release's `checksums.txt`.
 
 ## Evidence from other tools
 
