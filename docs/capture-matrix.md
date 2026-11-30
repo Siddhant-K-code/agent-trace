@@ -1,6 +1,6 @@
 # CLI capture matrix
 
-AgentTrace can only report events exposed by a provider's hook surface. This matrix keeps those boundaries explicit instead of treating every adapter as equivalent.
+AgentTrace can only report events exposed by a provider's hook surface, or recorded in the checkpoint it reads. This matrix keeps those boundaries explicit instead of treating every adapter as equivalent.
 
 The machine-readable source is [`src/agent_trace/capture_matrix.json`](../src/agent_trace/capture_matrix.json). It ships inside the package so [`agent-strace health`](commands.md#health) can read the same entries this page describes. An entry marked **unverified** is documentation of the current adapter contract, not proof that a specific provider release was exercised in a clean environment. An entry marked **verified** names the provider release that was exercised; other releases may behave differently.
 
@@ -31,6 +31,7 @@ versioned, reproducible provider fixture for the adapter contract.
 | OpenAI Codex | `agent-strace setup --cli codex` | start + end | captured | captured | provider-defined | verified, 0.167.0-alpha.3.2 |
 | GitHub Copilot CLI | `agent-strace setup --cli copilot` | start + end, first prompt can arrive before start | prompt only | captured | provider-defined; errors captured | verified, 1.0.107 |
 | GitHub Copilot cloud agent | `agent-strace setup --cli copilot-cloud` | **partial**: start + end per job, only when streamed to a collector | prompt only | captured | provider-defined; errors captured | unverified |
+| Entire checkpoints | none: read by `agent-strace review --entire` | written by agent-strace, not recorded | captured, from the compact transcript | captured | provider-defined | unverified |
 
 ## Claude Code
 
@@ -158,12 +159,32 @@ Coverage is **partial**, and the entry is **unverified**: no live cloud agent jo
   - Workflow artifact or pull request attachment upload
 - Known gaps: the Copilot CLI gaps for `agentStop` text, model and token usage, tool call IDs, and file and command activity also apply. Recorded sessions name the `github-copilot` agent, so `health` and evidence reports apply the GitHub Copilot CLI entry rather than this one.
 
+## Entire checkpoints
+
+Entire records agent sessions as git checkpoints. `agent-strace review --entire --commits RANGE` reads the checkpoints that `Entire-Checkpoint` trailers in the range name as sessions; nothing is installed. Every session read this way is graded `partial`: see [sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint). The entry is **unverified**: the reader is tested against checkpoints built from Entire's format in temporary repositories, not against a pinned Entire release.
+
+- Config: refs/entire/checkpoints/ or the entire/checkpoints/v1 branch, in the clone. A normal clone or fetch does not bring the refs; fetch them with `git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'`.
+- Rollback: nothing to roll back. agent-strace reads checkpoints with git and changes nothing in the repository, in Entire's settings or in any agent's hooks.
+- Read: each checkpoint's `metadata.json` and, for each session, its `metadata.json`, its compact transcript `transcript.jsonl` and its `prompt.txt`. When a session has no compact transcript, its prompts come from `prompt.txt` and its file writes from the files its metadata lists.
+- Never read: `full.jsonl`, the agent's native transcript.
+- Privacy: Entire redacts secrets before it writes a checkpoint. agent-strace removes the project root and home directories from every string and runs its own secret redaction before any text is cut.
+- Coverage: prompts, assistant text, tool calls and tool results from the compact transcript, with the model and token counts the checkpoint carries. The token total adds fresh input, output, cache reads and cache writes. The session start and end are written by agent-strace from the checkpoint metadata. File and command activity is visible in tool arguments and results; a Codex `FileChange` whose result is a success is also recorded as file writes.
+- Known gaps:
+  - Read from a checkpoint after the session, not captured by agent-strace hooks while it ran. A checkpoint is the session author's own record and carries no signature.
+  - Reasoning, system prompts and anything else the compact transcript leaves out are absent.
+  - Long tool results keep only their start and end, and long prompts and assistant text only their start. Text is cut after secret redaction.
+  - Approval decisions, permission modes and subagent transcripts are not read.
+  - Turn timestamps can be missing or shared by several events; an event without one takes the time of the event before it.
+  - Exit codes are recorded only when the agent's compact transcript carries them. Failed tool calls are tool results marked as errors, not `error` events.
+  - The checkpoint records no session start, end or stop.
+
 ## Evidence from other tools
 
-The matrix covers what agent-strace hooks capture. Evidence other tools
-recorded is read separately and reported as
+The matrix covers what agent-strace hooks capture and the Entire checkpoints
+that `review --entire` reads as sessions. Other evidence that tools recorded
+is read separately and reported as
 [external evidence](evidence-health.md#external-evidence), never as capture
-coverage: Entire checkpoints and their push state, Copilot cloud agent
+coverage: Entire checkpoint trailers and their push state, Copilot cloud agent
 commits (`Agent-Logs-Url` trailers, or the agent as author or co-author when
 no trailer is present, the format observed on 2026-11-16), Claude Code
 `Claude-Session` links, declared assistance (`Assisted-by` and
@@ -183,6 +204,7 @@ published matrix.
 | codex | captured | captured | captured | captured | captured | provider_defined | provider_defined | provider_defined | captured | verified |
 | copilot | captured | captured | captured | unavailable | captured | provider_defined | provider_defined | captured | captured | verified |
 | copilot-cloud | captured | captured | captured | unavailable | captured | provider_defined | provider_defined | captured | captured | unverified |
+| entire | provider_defined | provider_defined | captured | captured | captured | provider_defined | provider_defined | provider_defined | unavailable | unverified |
 
 An entry with incomplete coverage may also set `coverage_status` to `partial` and list `captured_signals` and `not_captured_signals`: plain-language lists of what the template records and what it cannot. They are documentation for readers and are not read by `health` or `validate`. `copilot-cloud` is the only partial entry.
 

@@ -196,6 +196,7 @@ Stewardship counts turns and decisions. It does not rank or score people.
 | `note_rewritten` | No session. A review note copied to the head by `notes.rewriteRef` was used. |
 | `note_commit` | No session. A review note on an older commit of `--commits` was used. |
 | `note_patch_id` | No session. A review note on a commit with the same patch ID was used. |
+| `entire_checkpoint` | `--entire`: the session was read from an Entire checkpoint that an `Entire-Checkpoint` trailer in `--commits` names. See [`review --entire`](commands.md#entire-checkpoints-in-review). |
 
 `commit_time` matches only a session whose start time is usable. When no
 session has a usable start time, `latest` is used.
@@ -282,7 +283,7 @@ JSON has a top-level `evidence` field, and text has an `Evidence:` line:
 
 | Value | Meaning |
 |---|---|
-| `linked` | Every session was named, matched by branch, found by `file_overlap`, or read from the review note on the head commit |
+| `linked` | Every session was named, matched by branch, found by `file_overlap`, read from an Entire checkpoint (`--entire`), or read from the review note on the head commit |
 | `weak` | A weak link was used. For a session link, every confidence is capped at `low`; for a review note, evidence confidence is `low`. |
 | `none` | No session and no review note |
 
@@ -383,9 +384,11 @@ line, and put template instructions in an HTML comment so they never match.
 
 ### Observed
 
-- A session linked `explicit`, `branch` or `file_overlap`. Sessions found by
-  a weak link (`commit_time`, `latest`, `file_overlap_other_branch` or
-  `file_overlap_unverified`) are listed and not counted.
+- A session linked `explicit`, `branch` or `file_overlap`, or read from an
+  Entire checkpoint with [`--entire`](commands.md#entire-checkpoints-in-review)
+  (`entire_checkpoint`). Sessions found by a weak link (`commit_time`,
+  `latest`, `file_overlap_other_branch` or `file_overlap_unverified`) are
+  listed and not counted.
 - With `--from-note`, a session in the [review note](#review-notes) on the
   head commit. Sessions in a note found by a weak link are listed and not
   counted.
