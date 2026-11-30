@@ -237,7 +237,9 @@ check knows the files the PR changes, it reads them before it trusts a
 The newest 200 sessions in the trace directory are read. Paths each one
 wrote (edit tools, Codex `apply_patch` changes and shell redirection,
 relative to the session's working directory) are compared with the
-repository paths. `.` and `..` are resolved first, and a path that leaves
+repository paths. An `apply_patch` call whose result says it failed or was
+declined wrote nothing, and does not count as a write after the last test
+run either. `.` and `..` are resolved first, and a path that leaves
 the working directory, such as `../README.md`, is made absolute against it.
 An absolute path counts only when it is inside this checkout, so a file with
 the same name in another repository never matches.

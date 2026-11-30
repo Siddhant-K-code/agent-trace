@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .correlation import correlate_tool_events
 from .cost import cost_inputs_captured, estimate_cost
 from .event_data import (
     NonObjectEventDataError,
@@ -154,6 +155,36 @@ def _patch_targets(event: TraceEvent) -> list[str]:
     return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
 
 
+def _patch_refused(result: TraceEvent) -> bool:
+    """True when a patch result says it failed or was declined, and nothing
+    in it says it applied."""
+    data = result.data
+    code = data.get("exit_code")
+    code = code if isinstance(code, int) and not isinstance(code, bool) else None
+    passed = data.get("success") is True or data.get("ok") is True or code == 0
+    refused = (
+        result.event_type == EventType.ERROR
+        or data.get("is_error") is True
+        or data.get("declined") is True
+        or data.get("success") is False
+        or data.get("ok") is False
+        or (code is not None and code != 0)
+    )
+    return refused and not passed
+
+
+def _unapplied_patches(events: list[TraceEvent]) -> set[int]:
+    """Indexes of ``apply_patch`` calls whose one correlated result says the
+    patch failed or was declined, so it changed no file."""
+    if not any(map(_is_apply_patch, events)):
+        return set()
+    correlation = correlate_tool_events(events)
+    return {
+        call for result, call in correlation.outcome_calls.items()
+        if _is_apply_patch(events[call]) and _patch_refused(events[result])
+    }
+
+
 def _file_activity(
     events: list[TraceEvent], cwd: str | None = None
 ) -> tuple[list[str], list[str], dict[str, int]]:
@@ -161,13 +192,17 @@ def _file_activity(
 
     With ``cwd``, paths are made relative to it first, so ``/tmp/x/a.py``,
     ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. An
-    ``apply_patch`` call writes every file it names.
+    ``apply_patch`` call writes every file it names, unless its result says
+    it failed or was declined.
     """
     read_counts: Counter[str] = Counter()
     modified: set[str] = set()
+    unapplied = _unapplied_patches(events)
 
-    for event in events:
+    for index, event in enumerate(events):
         if _is_apply_patch(event):
+            if index in unapplied:
+                continue
             for patched in _patch_targets(event):
                 modified.add(normalise_path(patched, cwd) if cwd is not None else patched)
             continue

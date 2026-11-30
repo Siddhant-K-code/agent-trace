@@ -76,6 +76,7 @@ from .pr_comment import (
     _path_from_event,
     _safe_code_text,
     _table_text,
+    _unapplied_patches,
     current_branch,
     head_commit_timestamp,
     pull_request_head_sha,
@@ -1202,6 +1203,7 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
     for rank, session in enumerate(_ordered(sessions)):
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
+        unapplied = _unapplied_patches(session.events)
         for index, event in enumerate(session.events):
             # Order writes and runs by when each finished: the linked result,
             # else the event itself. Copilot CLI starts tool calls in parallel
@@ -1211,8 +1213,12 @@ def assess_validation(sessions: Sequence[_Session]) -> Finding:
             if event.event_type == EventType.TOOL_CALL:
                 tool_calls += 1
             if _is_apply_patch(event):
-                # A hooked Codex patch keeps its text in ``command``; it is not a shell run.
-                writes.extend((key, _normalise_path(path, cwd)) for path in _patch_targets(event))
+                # A hooked Codex patch keeps its text in ``command``; it is not a
+                # shell run. A failed or declined patch changed nothing.
+                if index not in unapplied:
+                    writes.extend(
+                        (key, _normalise_path(path, cwd)) for path in _patch_targets(event)
+                    )
                 continue
             if _is_write(event):
                 writes.append((key, _normalise_path(_path_from_event(event), cwd)))
