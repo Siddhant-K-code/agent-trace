@@ -3240,7 +3240,7 @@ agent-strace pr-comment [SESSION_ID] [--dry-run] [--platform github|gitlab]
                            [--artifact-url URL]
                            [--commits RANGE] [--otel-logs FILE]
                            [--agent-trace-records FILE]
-                           [--from-note]
+                           [--from-note] [--entire]
                            [--disclosure off|report|check] [--pr-body FILE]
 ```
 Post a structured session summary to the current branch's open pull request or
@@ -3298,6 +3298,7 @@ on macOS); paths outside it keep only their last three components.
 | `--otel-logs FILE` | With `--review`: add external evidence from a Claude Code OpenTelemetry export. Ignored without `--review`. |
 | `--agent-trace-records FILE` | With `--review`: add external evidence from [Agent Trace](git-ai-and-agent-trace.md) records. Ignored without `--review`. |
 | `--from-note` | With `--review` and no session linked: read the findings from the [review note](review.md#review-notes) on the head commit. The comment says they were reported by the author's machine. Exits 2 without `--review`. |
+| `--entire` | With `--review`, when no session is linked by name, by branch or by the pull request's changed files: read the findings from the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, as [`review --entire`](#entire-checkpoints-in-review) does. The comment says the findings read the Entire checkpoints named in the pull request's commits, which the author reports, and quotes no transcript text. When no checkpoint can be read, the comment is the one without `--entire`, which with `--from-note` reads the review note. Needs `--review` and `--commits`. Exits 2 otherwise, and for an invalid or unreadable `--commits` range or one of more than 500 commits, as `review --entire` does. |
 | `--disclosure off\|report\|check` | With `--review`: the [disclosure check](review.md#disclosure). See [`review`](#review). |
 | `--pr-body FILE` | With `--review` and the disclosure check: the PR description to match. See [`review`](#review). |
 
@@ -3325,7 +3326,7 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--artifact-url URL]
                     [--commits RANGE] [--otel-logs FILE]
                     [--agent-trace-records FILE]
-                    [--publish-note | --from-note | --entire]
+                    [--publish-note | --from-note] [--entire]
                     [--disclosure off|report|check] [--pr-body FILE]
 ```
 Report what the linked sessions can show a PR reviewer: rationale, scope,
@@ -3354,7 +3355,7 @@ never printed. See [review.md](review.md).
 | `--from-note` | When no session is linked, read the findings from the review note for the head commit |
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
-| `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. Needs `--commits`; cannot be combined with `--publish-note` or `--from-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
+| `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. With `--from-note`, the review note is read when no checkpoint session is. Needs `--commits`; cannot be combined with `--publish-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
 
 `--publish-note` prints the push command to stderr. The note holds the
 findings, the session IDs and links, and each session's event count, event
@@ -3405,17 +3406,22 @@ A session named on the command line, matched by branch, or that wrote the
 pull request's changed files (`file_overlap`) takes precedence:
 the checkpoints are not read, and stderr says so. When no Entire session is
 read, stderr names any checkpoint not in the clone with the fetch command, and
-the review falls back to agent-trace sessions. A checkpoint that cannot be
-read, such as one whose `metadata.json` is not a JSON object, that holds a file
-over 64 MiB or more than 64 session directories, is skipped and named on stderr
-with the reason; the other checkpoints are still read. So is a session within a
-checkpoint that cannot be turned into an agent-trace session. A field of the
-wrong type, such as a `files_touched` that is not a list, reads as absent. One
-review reads at most 512 MiB from checkpoints in total; checkpoints past that
-are skipped the same way. An invalid or unreadable `--commits` range exits `2`,
-even when a linked session means the checkpoints are not read. So does a range
-of more than 500 commits, since checkpoints are read from at most 500; narrow
-`--commits`.
+the review falls back to the review note with `--from-note`, else to agent-trace
+sessions. `pr-comment --review --entire` builds its findings the same way, and
+also opens the trace store read-only. When it reads the checkpoints, it
+neither reads nor summarizes the weakly linked agent-trace sessions. In
+the GitHub Action, `review-fetch-agent-refs` fetches the checkpoints a pull
+request names; see [evidence order](review.md#evidence-order). A checkpoint
+that cannot be read, such as one whose `metadata.json` is not a JSON object,
+that holds a file over 64 MiB or more than 64 session directories, is skipped
+and named on stderr with the reason; the other checkpoints are still read. So
+is a session within a checkpoint that cannot be turned into an agent-trace
+session. A field of the wrong type, such as a `files_touched` that is not a
+list, reads as absent. One review reads at most 512 MiB from checkpoints in
+total; checkpoints past that are skipped the same way. An invalid or
+unreadable `--commits` range exits `2`, even when a linked session means the
+checkpoints are not read. So does a range of more than 500 commits, since
+checkpoints are read from at most 500; narrow `--commits`.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals to the evidence health finding: in text and markdown after the
@@ -4301,14 +4307,15 @@ workflow.
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. |
-| `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. With `review`, also posts when no session exists but a review note was used, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
+| `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
 | `github-token` | `${{ github.token }}` | Token for PR comments. The workflow token needs `pull-requests: write`. |
 | `run-eval` | `auto` | Run `agent-strace eval`. `auto` runs it only when the `config` file exists, `true` always runs it, `false` never does. Any other value fails the step. |
 | `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when the eval runs, so a job without the eval uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
 | `review` | `true` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. `false` skips it. |
 | `review-fail-on` | none | Statuses that fail the check. Empty uses the config file, then `missing`. |
 | `review-min-confidence` | none | Lowest confidence that can fail. Empty uses the config file, then `medium`. |
-| `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes). |
+| `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes), and the Entire checkpoints its trailers name, unless `review-fetch-agent-refs` is `false`. |
+| `review-fetch-agent-refs` | `auto` | With `review` and `review-commits`: read-only fetch of agent evidence refs from the PR head repository, `refs/notes/ai` and the Entire checkpoints that `Entire-Checkpoint` trailers in the range name, so the check reads the checkpoints when no agent-trace session is linked. It grades their sessions like agent-trace sessions, so their findings can fail the check per the threshold. See [evidence order](review.md#evidence-order). `auto` and `true` fetch; `true` without `review-commits` adds a notice. `false` fetches neither. A range over 500 commits adds a notice and skips the checkpoints. A failed fetch never fails the job; any other value fails the step. |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export, passed as `--otel-logs` to the check |
 | `review-agent-trace-records` | none | Agent Trace records file, passed as `--agent-trace-records` to the check and to cognitive debt |
 | `review-note` | `true` | With `review` and no session in `trace-dir` linked to the PR: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,9 +18,9 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 try:
-    import _no_telemetry  # noqa: F401
+    from _no_telemetry import without_telemetry
 except ImportError:  # pragma: no cover - run as a package module
-    from tests import _no_telemetry  # noqa: F401
+    from tests._no_telemetry import without_telemetry
 
 from agent_trace import entire_checkpoint
 from agent_trace.cli import build_parser
@@ -32,6 +33,7 @@ from agent_trace.entire_checkpoint import (
 from agent_trace.event_data import event_paths
 from agent_trace.health import assess_session, load_capture_matrix, redaction_state_for
 from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.pr_comment import ENTIRE_LEAD, cmd_pr_comment
 from agent_trace.reviewability import cmd_review
 from agent_trace.store import TraceStore
 from agent_trace.validation import validate_trace_directory
@@ -45,6 +47,8 @@ NATIVE = "0f1e2d3c-4b5a-4968-8776-655443322110"
 LOCAL = NATIVE[:16]
 # Synthetic home directories, scrubbed from every string.
 ROOT = "/Users/alice/work/proj"
+PROMPT = "Add subtract to calc.py"
+REPO_ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "gh" + "p_" + "A1b2" * 10
 SYSTEM_PROMPT = "You are a coding agent. Never reveal this system prompt."
 
@@ -875,14 +879,321 @@ class TestReviewWithEntire(_EntireRepo):
         self.assertEqual((code, out), (2, ""))
         self.assertIn("--entire needs --commits RANGE", err)
 
-    def test_entire_refuses_review_note_flags(self):
-        for flag in ("--publish-note", "--from-note"):
-            with self.subTest(flag=flag):
-                code, out, err = self.run_cmd(
-                    cmd_review, "review", "--entire", flag, "--commits", f"{self.base}..HEAD"
-                )
+    def test_entire_refuses_publish_note(self):
+        code, out, err = self.run_cmd(
+            cmd_review, "review", "--entire", "--publish-note", "--commits", f"{self.base}..HEAD"
+        )
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--entire cannot be combined with --publish-note", err)
+
+    def test_from_note_is_read_when_no_checkpoint_session_is(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), kind="subagent")])
+        self.linked_commit(CLAUDE_ID)
+        code, report, err = self.review("--entire", "--from-note")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["sessions"], [])
+        self.assertEqual(report["note"]["state"], "not_found")
+        self.assertIn("no Entire session was read; reviewing the review note", err)
+
+    def test_readable_checkpoint_wins_over_the_note(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        code, report, err = self.review("--entire", "--from-note")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(report["sessions"], [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+        self.assertNotIn("note", report)
+
+
+class TestPrCommentWithEntire(_EntireRepo):
+    def comment(self, *argv: str) -> tuple[int, str, str]:
+        return self.run_cmd(cmd_pr_comment, "pr-comment", "--dry-run", *argv)
+
+    def test_comment_reads_checkpoints_without_quoting_them(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), prompts=[PROMPT])])
+        self.linked_commit(CLAUDE_ID)
+        code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(ENTIRE_LEAD, out)
+        self.assertIn(f"`{LOCAL}` (Entire checkpoint), linked by `entire_checkpoint`", out)
+        self.assertIn("| Rationale | present | high |", out)
+        for text in (PROMPT, SYSTEM_PROMPT, "be brief", ROOT):
+            self.assertNotIn(text, out)
+        self.assertFalse(Path(self.trace_dir).exists())
+
+    def test_comment_leaves_an_existing_trace_dir_unwritten(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        Path(self.trace_dir).mkdir()
+        code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(ENTIRE_LEAD, out)
+        self.assertEqual(list(Path(self.trace_dir).iterdir()), [])
+
+    def test_comment_does_not_read_a_weak_session_the_checkpoints_replace(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        store = TraceStore(self.trace_dir)
+        store.create_session(SessionMeta(session_id="weak-local", started_at=1.0,
+                                         attribution={"git_branch": "other"}))
+        store.append_event("weak-local", TraceEvent(EventType.SESSION_START, -5.0,
+                                                    session_id="weak-local"))
+        code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(ENTIRE_LEAD, out)
+        self.assertNotIn("weak-local", out)
+
+    def test_comment_without_a_readable_checkpoint_is_unchanged(self):
+        self.linked_commit(CLAUDE_ID)
+        code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, self.comment("--review", "--commits", f"{self.base}..HEAD")[1])
+        self.assertNotIn(ENTIRE_LEAD, out)
+        self.assertIn("pr-comment: no Entire session was read", err)
+
+    def test_range_over_the_commit_cap_exits_2(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.commit("chore: two")
+        self.commit("chore: three")
+        with patch.object(entire_checkpoint, "MAX_COMMITS", 2):
+            code, out, err = self.comment("--review", "--entire", "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("Narrow --commits", err)
+
+    def test_entire_flag_errors(self):
+        rev_range = f"{self.base}..HEAD"
+        for argv, message in (
+            (("--entire", "--commits", rev_range), "--entire needs --review"),
+            (("--review", "--entire"), "--entire needs --commits RANGE"),
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = self.comment(*argv)
                 self.assertEqual((code, out), (2, ""))
-                self.assertIn("--entire cannot be combined", err)
+                self.assertIn(f"pr-comment: {message}", err)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "bash and git are required")
+@unittest.skipIf(os.name == "nt", "the shim runs as a POSIX executable")
+class TestActionFetchesAgentRefs(_EntireRepo):
+    """pr-evidence.sh fetches the checkpoints a pull request names from origin."""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            from test_reviewability import _SHIM
+        except ImportError:  # pragma: no cover - run as a package module
+            from tests.test_reviewability import _SHIM
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        shim = bin_dir / "agent-strace"
+        shim.write_text(_SHIM.format(python=sys.executable, src=str(REPO_ROOT / "src")))
+        shim.chmod(0o755)
+        self.log = self.tmp / "calls.log"
+        self.output = self.tmp / "github_output"
+        self.origin = self.tmp / "origin.git"
+        self.ci = self.tmp / "ci"
+        self.scratch = self.tmp / "scratch"
+        self.scratch.mkdir()
+        self.git("init", "-q", "--bare", "-b", "main", str(self.origin))
+        keep = ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+        self.env = without_telemetry({
+            **{key: os.environ[key] for key in keep},
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "HOME": str(self.tmp),
+            "TMPDIR": str(self.scratch),
+            "SHIM_LOG": str(self.log),
+            "GITHUB_OUTPUT": str(self.output),
+            "GITHUB_STEP_SUMMARY": str(self.tmp / "summary.md"),
+            "AGENT_TRACE_DIR": self.trace_dir,
+            "PR_EVIDENCE_DIR": str(self.tmp / "evidence"),
+            "PR_BASE_REPOSITORY": "o/r",
+            "PR_HEAD_REPOSITORY": "o/r",
+            "REVIEW_COMMITS": f"{self.base}..HEAD",
+        })
+
+    def publish(self, *refspecs: str, single_branch: bool = False) -> None:
+        """Push the branch and *refspecs* to origin, then clone it as CI does."""
+        self.git("push", "-q", str(self.origin), "HEAD:refs/heads/main", *refspecs)
+        clone = ["clone", "-q", *(["--single-branch"] if single_branch else []),
+                 str(self.origin), str(self.ci)]
+        self.git(*clone)
+
+    def ci_git(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=self.ci, capture_output=True, text=True,
+                              env=self.env)
+
+    def run_script(self, mode: str, **env: str) -> subprocess.CompletedProcess:
+        self.output.write_text("")
+        return subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-evidence.sh"), mode], cwd=self.ci,
+            env={**self.env, **env}, capture_output=True, text=True, timeout=120,
+        )
+
+    def calls(self, command: str) -> list[list[str]]:
+        if not self.log.exists():
+            return []
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [row for row in rows if command in row]
+
+    def review_json(self) -> dict:
+        pairs = dict(line.split("=", 1) for line in self.output.read_text().splitlines() if line)
+        return json.loads(Path(pairs["review-json-path"]).read_text())
+
+    def test_named_checkpoints_are_fetched_and_reviewed(self):
+        # Entire may write the shard in either case; the fetch matches both.
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), prompts=[PROMPT])],
+                        shard=CLAUDE_ID[-2:].lower())
+        self.checkpoint(LEGACY_B, [_session(_claude_lines(), "other-session")])
+        self.linked_commit(CLAUDE_ID)
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*")
+        self.assertEqual(self.ci_git("for-each-ref", "refs/entire/").stdout, "")
+
+        checked = self.run_script("check", REVIEW_POST_COMMENT="true", SHIM_COMMENT_DRY_RUN="1")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertIn("Fetched 1 of 1 Entire checkpoint refs named in review-commits from origin.",
+                      checked.stdout)
+        fetched = self.ci_git("for-each-ref", "--format=%(refname)", "refs/entire/").stdout.split()
+        self.assertEqual(fetched, [f"refs/entire/checkpoints/{CLAUDE_ID[-2:].lower()}/{CLAUDE_ID}"])
+        for command in ("review", "pr-comment"):
+            self.assertIn("--entire", self.calls(command)[-1])
+            self.assertIn("--from-note", self.calls(command)[-1])
+        self.assertEqual(self.review_json()["sessions"],
+                         [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+        self.assertIn("posting the PR comment from the Entire checkpoints", checked.stdout)
+        self.assertIn(ENTIRE_LEAD, checked.stdout)
+        for text in (PROMPT, SYSTEM_PROMPT):
+            self.assertNotIn(text, checked.stdout)
+        # Checkpoints are read into a temporary store, never into trace-dir.
+        self.assertFalse(Path(self.trace_dir).exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+        again = self.run_script("check")
+        self.assertIn("already in this clone; not fetching them", again.stdout)
+        self.assertIn("--entire", self.calls("review")[-1])
+
+    def test_range_with_surrounding_whitespace_reads_checkpoints(self):
+        # A YAML literal block leaves a trailing newline; review strips it too.
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*")
+        checked = self.run_script("check", REVIEW_COMMITS=f" {self.base}..HEAD\n")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertIn("Fetched 1 of 1 Entire checkpoint refs", checked.stdout)
+        self.assertIn("--entire", self.calls("review")[-1])
+        self.assertEqual(self.review_json()["sessions"],
+                         [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+
+    def test_legacy_branch_is_fetched_when_no_ref_matches(self):
+        self.checkpoint(LEGACY_A, [_session(_claude_lines())], v1=True)
+        self.linked_commit(LEGACY_A)
+        self.publish("refs/heads/entire/checkpoints/v1", single_branch=True)
+        checked = self.run_script("check")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertIn("Fetched the legacy Entire branch refs/heads/entire/checkpoints/v1 from "
+                      "origin into refs/remotes/agent-strace-pr/entire/checkpoints/v1.",
+                      checked.stdout)
+        self.assertEqual(self.ci_git("rev-parse", "--verify", "-q",
+                                     "refs/remotes/agent-strace-pr/entire/checkpoints/v1").returncode, 0)
+        self.assertIn("--entire", self.calls("review")[-1])
+        self.assertEqual(self.review_json()["sessions"][0]["link"], "entire_checkpoint")
+
+    def test_false_fetches_nothing(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.git("notes", "--ref=ai", "add", "-m", "note", "HEAD")
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*", "refs/notes/ai")
+        for mode in ("prepare", "check"):
+            with self.subTest(mode=mode):
+                run = self.run_script(mode, REVIEW_FETCH_AGENT_REFS="false")
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+                # The review note fetch is review-note's, so it is unchanged.
+                for text in ("Fetched", "refs/notes/ai", "git-ai", "Entire"):
+                    self.assertNotIn(text, run.stdout)
+        self.assertEqual(self.ci_git("for-each-ref", "refs/entire/", "refs/notes/").stdout, "")
+        review = self.calls("review")[-1]
+        self.assertNotIn("--entire", review)
+        self.assertIn("--from-note", review)
+
+    def test_invalid_value_fails(self):
+        self.publish()
+        for mode in ("prepare", "check"):
+            with self.subTest(mode=mode):
+                run = self.run_script(mode, REVIEW_FETCH_AGENT_REFS="yes")
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("::error::review-fetch-agent-refs must be auto, true, or false.",
+                              run.stdout)
+
+    def test_true_without_commits_has_nothing_to_look_up(self):
+        self.publish()
+        run = self.run_script("check", REVIEW_FETCH_AGENT_REFS="true", REVIEW_COMMITS="")
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        self.assertIn("::notice::review-fetch-agent-refs is true but review-commits is empty",
+                      run.stdout)
+
+    def test_range_over_the_commit_cap_skips_checkpoints(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        branch = self.git("symbolic-ref", "HEAD")
+        stream = "".join(
+            f"commit {branch}\ncommitter A <a@example.com> {n} +0000\ndata 2\nc\n"
+            + (f"from {self.base}\n" if n == 0 else "") + "\n"
+            for n in range(500)
+        )
+        self.git("fast-import", "--quiet", input=stream)
+        self.git("reset", "-q", "--hard", branch)
+        self.linked_commit(CLAUDE_ID)
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*")
+        checked = self.run_script("check")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertIn("review-commits has more than 500 commits", checked.stdout)
+        self.assertNotIn("--entire", self.calls("review")[-1])
+        self.assertEqual(self.ci_git("for-each-ref", "refs/entire/").stdout, "")
+
+    def test_prepare_covers_no_local_session_when_checkpoints_are_reviewed(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
+        self.linked_commit(CLAUDE_ID)
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*")
+        store = TraceStore(self.trace_dir)
+        store.create_session(SessionMeta(session_id="weak-local", started_at=1.0,
+                                         attribution={"git_branch": "other"}))
+        store.append_event("weak-local", TraceEvent(EventType.SESSION_START, 1.0,
+                                                    session_id="weak-local"))
+        env = {"COGNITIVE_DEBT_MODE": "check", "SHIM_COGNITIVE_STATUS": "clean"}
+        prepared = self.run_script("prepare", **env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr + prepared.stdout)
+        self.assertIn("reviews the Entire checkpoints named in review-commits, not session "
+                      "weak-local", prepared.stdout)
+        self.assertEqual((self.calls("share"), self.calls("cognitive-debt")), ([], []))
+        self.assertNotIn("evidence-packet-path", self.output.read_text())
+        checked = self.run_script("check", **env)
+        self.assertEqual(self.review_json()["sessions"],
+                         [{"session_id": LOCAL, "link": "entire_checkpoint"}])
+        self.assertEqual(self.review_json()["artifacts"]["cognitive_debt"]["result"],
+                         "unavailable", checked.stdout)
+
+    def test_checkpoint_with_no_readable_session_keeps_the_review_note(self):
+        self.checkpoint(CLAUDE_ID, [_session(_claude_lines(), kind="subagent")])
+        self.linked_commit(CLAUDE_ID)
+        self.publish("refs/entire/checkpoints/*:refs/entire/checkpoints/*")
+        checked = self.run_script("check")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        review = self.calls("review")[-1]
+        self.assertIn("--entire", review)
+        self.assertIn("--from-note", review)
+        self.assertEqual(self.review_json()["sessions"], [])
+        self.assertEqual(self.review_json()["note"]["state"], "not_found")
+
+    def test_checkpoints_missing_on_origin_keep_the_review_note(self):
+        self.linked_commit(CLAUDE_ID)
+        self.publish()
+        checked = self.run_script("check")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertIn("No Entire checkpoints fetched: origin has none of the 1 named in "
+                      "review-commits.", checked.stdout)
+        review = self.calls("review")[-1]
+        self.assertNotIn("--entire", review)
+        self.assertIn("--from-note", review)
+        self.assertEqual(self.review_json()["note"]["state"], "not_found")
 
 
 if __name__ == "__main__":

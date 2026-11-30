@@ -1630,6 +1630,35 @@ class TestFileOverlapLinking(_StoreCase):
         facts = self.finding(report, "validation").facts
         self.assertEqual((facts["shell_commands"], facts["writes_after_last_run"]), (1, 1))
 
+    def test_failed_or_declined_patches_are_not_writes(self):
+        patch_text = "*** Begin Patch\n*** Update File: src/auth.py\n@@\n-a\n+b\n*** End Patch\n"
+        changes = {"src/auth.py": {"update": {"unified_diff": "@@"}}}
+        refusals = {
+            "error": lambda b, call: b.add(EventType.ERROR, parent=call.event_id,
+                                           tool_name="apply_patch", error="no match"),
+            "declined": lambda b, call: b.add(EventType.TOOL_RESULT, parent=call.event_id,
+                                              tool_name="apply_patch", result="",
+                                              declined=True),
+        }
+        for start, (name, refuse) in enumerate(refusals.items()):
+            with self.subTest(result=name):
+                session_id = f"nopatch{start:05d}"
+                b = _Builder(self.store, session_id, branch="", start=HEAD_TIME - 10 + start,
+                             attribution={"git_repo": "https://github.com/owner/repo"})
+                b.prompt()
+                b.tool("Bash", result="{'stdout': 'ok', 'exit_code': 0}",
+                       command="python -m pytest -q")
+                refuse(b, b.tool("apply_patch", result=None, changes=changes))
+                refuse(b, b.tool("apply_patch", result=None, command=patch_text))
+                b.save()
+                # No write is known, so only the commit time links it, weakly.
+                linked = self.link(changed=pr_changed_files(self.range))
+                self.assertEqual([item.link for item in linked], ["commit_time"])
+                report = build_report(self.store, [LinkedSession(session_id, "explicit")],
+                                      Threshold(), branch=BRANCH)
+                facts = self.finding(report, "validation").facts
+                self.assertEqual(facts["writes_after_last_run"], 0)
+
     def test_windows_paths_in_the_checkout_keep_their_case(self):
         windows_os = SimpleNamespace(path=ntpath, sep=ntpath.sep)
         written = ["C:/Repo/README.md", "c:/repo/src/Auth.py", "C:/Other/README.md"]

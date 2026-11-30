@@ -237,7 +237,9 @@ check knows the files the PR changes, it reads them before it trusts a
 The newest 200 sessions in the trace directory are read. Paths each one
 wrote (edit tools, Codex `apply_patch` changes and shell redirection,
 relative to the session's working directory) are compared with the
-repository paths. `.` and `..` are resolved first, and a path that leaves
+repository paths. An `apply_patch` call whose result says it failed or was
+declined wrote nothing, and does not count as a write after the last test
+run either. `.` and `..` are resolved first, and a path that leaves
 the working directory, such as `../README.md`, is made absolute against it.
 An absolute path counts only when it is inside this checkout, so a file with
 the same name in another repository never matches.
@@ -492,7 +494,8 @@ cannot post, for example without `pull-requests: write`, is a warning and
 leaves the result unchanged. Set `post-pr-comment: "true"` to post on any
 event and fail the step when the comment is not posted, or `"false"` to never
 post. When `trace-dir` has no
-session, it posts only if a [review note](#review-notes) was used, or if the
+session, it posts only if a [review note](#review-notes) or
+[Entire checkpoints](#evidence-order) were read, or if the
 external evidence from `review-commits`, `review-otel-logs` or
 `review-agent-trace-records` shows agent
 involvement: `shows_agent` is `true` in `review.json` (see
@@ -527,6 +530,50 @@ reaches cognitive debt, and the Action fetches `refs/notes/ai` from the pull
 request head repository for its [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes).
 Set `review-agent-trace-records` to an Agent Trace records file in the
 workspace to pass `--agent-trace-records` to the check and to cognitive debt.
+
+### Evidence order
+
+The check reads the first of these that it finds:
+
+1. Agent-trace sessions in `trace-dir` linked to the pull request by branch
+   or by [the files it changes](#the-prs-changed-files).
+2. The [Entire checkpoints](evidence-health.md#entire-checkpoints) that
+   `Entire-Checkpoint` trailers in `review-commits` name, read as with
+   [`review --entire`](commands.md#entire-checkpoints-in-review).
+3. The [review note](#review-notes) on the head commit, when `review-note` is
+   `true`.
+
+A plain checkout fetches no `refs/entire/` refs, so with `review-commits` set
+the Action fetches them, and `refs/notes/ai` for the git-ai notes, from the
+pull request head repository. `review-fetch-agent-refs` controls this: `auto`
+(the default) and `true` fetch, `false` fetches neither. The fetch is
+read-only, and a failed fetch never fails the job. It fetches only the
+`refs/entire/checkpoints/<shard>/<id>` refs for the IDs the trailers name, at
+most 50, and skips the network when the clone already has them. When the head
+repository has none of those refs but has the `entire/checkpoints/v1` branch,
+it fetches that branch into
+`refs/remotes/agent-strace-pr/entire/checkpoints/v1`. It never makes the
+clone shallow. Checkpoints already in the clone are read even with `false`.
+When `review-commits` has more than 500 commits, the most `review --entire`
+reads, the Action adds a notice and neither fetches nor reads checkpoints.
+The `review-note` fetch of `refs/notes/agent-strace` is separate and
+unchanged.
+
+When at least one named checkpoint is in the clone, the check runs with
+`--entire`. With `review-note` on and no session in `trace-dir` linked to the
+pull request, it also fetches the review note and passes `--from-note`: the
+note is read only when no checkpoint session is, for example when every
+checkpoint is skipped as unreadable. The check grades checkpoint sessions
+like agent-trace sessions, so their findings can fail it per the
+[threshold](#threshold). When the check reads the checkpoints
+instead of a session in `trace-dir` that is linked only weakly, the Action
+makes no evidence packet or cognitive debt report for that session, so
+neither covers a session the check did not review.
+Checkpoint transcripts are read into a temporary store that is removed after
+the run, never into `trace-dir`, so `upload-traces` never
+uploads them. A checkpoint is reported by the author and unsigned. The PR
+comment says its findings read the Entire checkpoints named in the pull
+request's commits, and never quotes transcript text.
 
 To run the [disclosure check](#disclosure), set `review-disclosure` to
 `report` or `check`. It reads the PR description from the `pull_request`

@@ -191,7 +191,9 @@ to the reviewability check and to cognitive debt, and
 
 If the range or the records file cannot be read, the check reports it, and
 cognitive debt leaves out only the source it cannot read and names it in a
-notice.
+notice. Set `review-fetch-agent-refs: "false"` to skip the fetch of
+`refs/notes/ai` and of Entire checkpoints; see
+[evidence order](review.md#evidence-order).
 
 Without the Action, `actions/checkout` does not fetch git notes. Fetch
 `refs/notes/ai` after the checkout and before agent-strace runs:
