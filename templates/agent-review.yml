@@ -93,14 +93,21 @@ $[[ inputs.job-name ]]:
 
       # Fetch the refs/entire/checkpoints/<shard>/<id> refs for the IDs in
       # checkpoint_ids, where <shard> is the ID's last two characters in
-      # either case. When a source has none, fetch its legacy
-      # entire/checkpoints/v1 branch instead.
+      # either case. Each ID comes from the first source that has it, so a
+      # fork's checkpoints and origin's are both fetched. When a source has
+      # none of the IDs still missing, fetch its legacy entire/checkpoints/v1
+      # branch instead, from the first source that has one.
       fetch_checkpoints() {
         wanted=" $(printf '%s ' $checkpoint_ids)"
+        remaining=$checkpoint_count
+        fetched=0
+        legacy_fetched=""
         for source in $fetch_sources; do
+          [ "$remaining" -gt 0 ] || break
           listing="$(remote_git ls-remote "$source" 'refs/entire/checkpoints/*' \
             refs/heads/entire/checkpoints/v1 2> /dev/null)" || continue
           refs=""
+          ids=" "
           found=0
           legacy=""
           for ref in $(printf '%s\n' "$listing" | cut -f2); do
@@ -115,26 +122,37 @@ $[[ inputs.job-name ]]:
               *" $id "*) ;;
               *) continue ;;
             esac
+            # One ref per ID, even when a source has both shard cases.
+            case "$ids" in
+              *" $id "*) continue ;;
+            esac
             if [ "$ref" = "refs/entire/checkpoints/$shard/$id" ] && [ "${#shard}" -eq 2 ] \
               && [ "$(printf '%s' "$shard" | tr 'A-Z' 'a-z')" = "$(printf '%s' "${id#"${id%??}"}" | tr 'A-Z' 'a-z')" ]; then
               refs="$refs +$ref:$ref"
+              ids="$ids$id "
               found=$((found + 1))
             fi
           done
           if [ -n "$refs" ]; then
             if remote_git fetch --quiet --no-tags "$source" $refs > /dev/null 2>&1; then
               echo "Fetched $found of $checkpoint_count Entire checkpoint refs from $source."
-              return 0
+              fetched=$((fetched + found))
+              remaining=$((remaining - found))
+              for id in $ids; do
+                wanted="${wanted%%" $id "*} ${wanted#*" $id "}"
+              done
             fi
-          elif [ -n "$legacy" ]; then
+          elif [ -n "$legacy" ] && [ -z "$legacy_fetched" ]; then
             if remote_git fetch --quiet --no-tags "$source" \
               +refs/heads/entire/checkpoints/v1:refs/remotes/agent-review/entire/checkpoints/v1 > /dev/null 2>&1; then
               echo "Fetched the legacy Entire branch entire/checkpoints/v1 from $source."
-              return 0
+              legacy_fetched=1
             fi
           fi
         done
-        echo "No Entire checkpoints fetched: the merge request's project has none of the $checkpoint_count named, or it could not be read."
+        if [ "$fetched" -eq 0 ] && [ -z "$legacy_fetched" ]; then
+          echo "No Entire checkpoints fetched: the merge request's project has none of the $checkpoint_count named, or it could not be read."
+        fi
       }
 
       fetch_sources=origin

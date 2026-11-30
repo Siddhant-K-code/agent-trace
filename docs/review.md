@@ -804,9 +804,17 @@ file. When `review` exits `2`, no file is written.
 | Gerrit with Jenkins | A submit requirement on the `Verified` label, voted from the build result (for example by the Gerrit Trigger plugin) | The `junit` step |
 
 GitLab: include the [`agent-review` component](#gitlab-component) from a
-release tag.
+release tag, with `workflow: rules` in `.gitlab-ci.yml` so that GitLab creates
+merge request pipelines (see [the component](#gitlab-component)).
 
 ```yaml
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
 include:
   - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.130.0/templates/agent-review.yml'
 ```
@@ -882,9 +890,23 @@ that runs on merge request pipelines with `GIT_DEPTH: "0"`. The job:
    and `--entire` when a trailer names a checkpoint;
 4. uploads the report with `artifacts:reports:junit`, even when the job fails.
 
-`review`'s exit code is the job's result. Set inputs under the `include`:
+`review`'s exit code is the job's result.
+
+GitLab creates a merge request pipeline only when rules in `.gitlab-ci.yml`
+itself match `merge_request_event`. Rules in an included file, such as the
+job's own, do not count, so without them the job never runs. Add
+`workflow: rules` next to the `include`. The ones below run merge request
+pipelines, and branch pipelines only for branches with no open merge request.
+Set inputs under the `include`:
 
 ```yaml
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
 include:
   - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.130.0/templates/agent-review.yml'
     inputs:
@@ -910,12 +932,21 @@ The head is `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` in a merged results
 pipeline, else `CI_COMMIT_SHA`. Like the [GitHub Action](#evidence-order),
 the job fetches exact refs only, from the merge request's source project and
 then `origin`, with no credential prompt and at most 120 seconds per fetch.
-A failed fetch prints a notice and never fails the job. At most 50
-checkpoints are fetched. When the source project has none of them but has the
-`entire/checkpoints/v1` branch, that branch is fetched into
+A failed fetch prints a notice and never fails the job. Each named checkpoint
+is fetched from the first of those projects that has it, so checkpoints split
+between a fork and the parent project are all fetched. At most 50 checkpoints
+are fetched. When a project has none of the checkpoints still missing but has
+the `entire/checkpoints/v1` branch, the first such branch is fetched into
 `refs/remotes/agent-review/entire/checkpoints/v1`. Over 500 commits, the job
 prints a notice and neither fetches nor reads checkpoints. Without a diff
 base, `review` runs without `--commits`, so only the review note is fetched.
+
+A merge request from a fork runs its pipeline in the fork project, with the
+fork's CI/CD settings and variables, unless a member of the parent project
+runs it in the parent from the merge request's **Pipelines** tab. Either way
+the job comes from the `.gitlab-ci.yml` on the fork's branch, which the
+merge request can change, so check changes to it before you rely on the
+result.
 
 The repository is on GitHub, so `include:remote` reads the file from the
 release tag. It uses the CI/CD component layout, `spec:inputs` in

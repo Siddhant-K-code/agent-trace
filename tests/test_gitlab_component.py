@@ -409,6 +409,48 @@ class TestJobScript(unittest.TestCase):
                               "is not valid.", job.stdout)
                 self.assertEqual(self.ci_refs(), [GIT_AI_REF])
 
+    def test_checkpoints_split_between_fork_and_origin_are_all_fetched(self):
+        other = "0123456789ab"
+        other_ref = f"refs/entire/checkpoints/{other[-2:]}/{other}"
+        self.git(self.author, "commit", "-q", "--allow-empty", "-m",
+                 f"second agent change\n\nEntire-Checkpoint: {other}")
+        self.head = self.git(self.author, "rev-parse", "HEAD")
+        tree = self.git(self.author, "mktree")
+        for ref in (CHECKPOINT_REF, other_ref):
+            self.git(self.author, "update-ref", ref,
+                     self.git(self.author, "commit-tree", tree, "-m", "checkpoint"))
+        self.publish(other_ref)
+        fork = self.tmp / "fork.git"
+        self.publish(CHECKPOINT_REF, remote=fork)
+        fork_mr = {"CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "2",
+                   "CI_MERGE_REQUEST_SOURCE_PROJECT_URL": FORK_URL,
+                   "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{fork}.insteadOf",
+                   "GIT_CONFIG_VALUE_0": f"{FORK_URL}.git"}
+        shells = ["bash"] + (["dash"] if shutil.which("dash") else [])
+        for shell in shells:
+            with self.subTest(shell=shell):
+                self.clear_refs()
+                job = self.run_job(shell=shell, **fork_mr)
+                self.assertEqual(job.returncode, 0, job.stderr + job.stdout)
+                for line in (f"Fetched 1 of 2 Entire checkpoint refs from {FORK_URL}.git.",
+                             "Fetched 1 of 2 Entire checkpoint refs from origin."):
+                    self.assertIn(line, job.stdout)
+                self.assertNotIn("No Entire checkpoints fetched", job.stdout)
+                self.assertEqual(sorted(r for r in self.ci_refs() if r.startswith("refs/entire/")),
+                                 sorted([CHECKPOINT_REF, other_ref]))
+                self.assertIn("--entire", self.review_args())
+
+        # Once the fork has both, origin is not asked for checkpoints.
+        self.git(self.author, "push", "-q", str(fork), other_ref)
+        for shell in shells:
+            with self.subTest(shell=shell, fork_has="both"):
+                self.clear_refs()
+                job = self.run_job(shell=shell, **fork_mr)
+                self.assertEqual(job.returncode, 0, job.stderr + job.stdout)
+                self.assertIn(f"Fetched 2 of 2 Entire checkpoint refs from {FORK_URL}.git.",
+                              job.stdout)
+                self.assertNotIn("Entire checkpoint refs from origin", job.stdout)
+
     def test_legacy_branch_is_fetched_when_no_checkpoint_ref_matches(self):
         tree = self.git(self.author, "mktree")
         legacy = self.git(self.author, "commit-tree", tree, "-m", "checkpoints")
