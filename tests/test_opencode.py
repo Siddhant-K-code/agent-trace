@@ -29,6 +29,7 @@ from agent_trace.store import TraceStore
 ROOT = Path(__file__).resolve().parents[1]
 PARENT = "ses_dc3de8b97ffeWoDV3JwEIu2igw"
 CHILD = "ses_dc3de8a10002Qm9xYk3TjGv8Lp"
+CHILD2 = "ses_dc3de8b00004Zr7wQe2PlMn5Xc"
 
 
 def local(session_id):
@@ -213,11 +214,13 @@ _HARNESS = textwrap.dedent(
     const PARENT = "ses_dc3de8b97ffeWoDV3JwEIu2igw"
     const CHILD = "ses_dc3de8a10002Qm9xYk3TjGv8Lp"
     const OUTSIDE = "ses_dc3de8000003AbCdEfGhIjKlMn"
+    const CHILD2 = "ses_dc3de8b00004Zr7wQe2PlMn5Xc"
     const location = { directory: repo }
     const infos = {
       [PARENT]: { id: PARENT, location },
       [CHILD]: { id: CHILD, location, parentID: PARENT, agent: "explore" },
       [OUTSIDE]: { id: OUTSIDE, location: { directory: outside } },
+      [CHILD2]: { id: CHILD2, location, parentID: PARENT, agent: "general" },
     }
     const replies = { [PARENT]: "parent reply", [CHILD]: "child reply" }
     const hooks = {}
@@ -289,6 +292,17 @@ _HARNESS = textwrap.dedent(
     await settle(18)
     emit("session.execution.interrupted", { sessionID: PARENT, reason: "user" })
     await settle(20)
+    // The parent is interrupted while a subagent runs: the child's late subagent-stop must not reopen it.
+    // The child's run began long before the queue reached it; its own end, created after that start, counts.
+    prompt(PARENT, "third")
+    before(PARENT, "subagent", "call_3", { agent: "general", prompt: "dig" })
+    await settle(23)
+    emit("session.execution.started", { sessionID: CHILD2 }, location, Date.now() - 5000)
+    await settle(25)
+    emit("session.execution.interrupted", { sessionID: PARENT, reason: "user" })
+    await settle(27)
+    emit("session.execution.interrupted", { sessionID: CHILD2, reason: "user" }, location, Date.now() - 4000)
+    await settle(30)
     stop()
     """
 )
@@ -343,29 +357,34 @@ class TestOpenCodePlugin(unittest.TestCase):
             store = TraceStore(repo / ".agent-traces")
             parent = store.load_events(local(PARENT))
             kinds = [e.event_type for e in parent]
-            self.assertEqual(kinds.count(EventType.SESSION_START), 2)
-            self.assertEqual(kinds.count(EventType.SESSION_END), 2)
+            self.assertEqual(kinds.count(EventType.SESSION_START), 3)
+            self.assertEqual(kinds.count(EventType.SESSION_END), 3)
             starts = [e.data.get("source") for e in parent if e.event_type == EventType.SESSION_START]
-            self.assertEqual(starts, ["startup", "resume"])
+            self.assertEqual(starts, ["startup", "resume", "resume"])
             ends = [e.data.get("reason") for e in parent if e.event_type == EventType.SESSION_END]
-            self.assertEqual(ends, ["completed", "interrupted"])
+            self.assertEqual(ends, ["completed", "interrupted", "interrupted"])
             replies = [e.data for e in parent if e.event_type == EventType.ASSISTANT_RESPONSE]
             self.assertIn("parent reply", json.dumps(replies))
             self.assertEqual(kinds.count(EventType.ERROR), 1)
-            [link] = [e for e in parent if e.event_type == EventType.SUBAGENT_START]
-            self.assertEqual(link.data["child_link"], "linked")
-            self.assertEqual(kinds.count(EventType.SUBAGENT_STOP), 1)
+            links = [e for e in parent if e.event_type == EventType.SUBAGENT_START]
+            self.assertEqual([e.data["child_link"] for e in links], ["linked", "linked"])
+            self.assertEqual(kinds.count(EventType.SUBAGENT_STOP), 2)
 
             meta = store.load_meta(local(PARENT))
             self.assertEqual(meta.agent_name, "opencode")
             self.assertIsNotNone(meta.ended_at)
             child = store.load_meta(local(CHILD))
             self.assertEqual(child.parent_session_id, local(PARENT))
-            [call] = [e for e in parent if e.event_type == EventType.TOOL_CALL and "subagent" in json.dumps(e.data)]
-            self.assertEqual(child.parent_event_id, call.event_id)
+            calls = [e for e in parent if e.event_type == EventType.TOOL_CALL and "subagent" in json.dumps(e.data)]
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(child.parent_event_id, calls[0].event_id)
             child_events = store.load_events(local(CHILD))
             self.assertIn("child reply", json.dumps([e.data for e in child_events]))
             self.assertIsNotNone(child.ended_at)
+            child2 = store.load_meta(local(CHILD2))
+            self.assertEqual(child2.parent_session_id, local(PARENT))
+            self.assertEqual(child2.parent_event_id, calls[1].event_id)
+            self.assertIsNotNone(child2.ended_at)
 
 
 if __name__ == "__main__":

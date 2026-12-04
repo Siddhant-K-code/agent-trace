@@ -179,11 +179,11 @@ export default {
 
     // OpenCode has no session-start hook, so a run starts at its first event. A session seen before (stored
     // across restarts) continues as a resume instead of replacing its trace. Runs inside the session's queue.
-    const ensureOpen = async (sessionID) => {
+    // arrivedAt is when the opening event reached the plugin, not when the queue got to it.
+    const ensureOpen = async (sessionID, arrivedAt) => {
       const state = session(sessionID)
       if (state.open) return true
       if (state.recorded === false) return false
-      const openedAt = Date.now()
       const info = await state.info
       if (!recordAll && !insideGitRepo(info.directory)) {
         state.recorded = false
@@ -195,7 +195,7 @@ export default {
       if (!seen) await ctx.storage.set(key, true).catch(() => {})
       state.recorded = true
       state.open = true
-      state.openedAt = openedAt
+      state.openedAt = arrivedAt
       // A subagent's session: link it to the parent's trace once the child exists.
       if (info.parentID) {
         record(info.parentID, "subagent-start", { agent_id: sessionID, agent_type: info.agent ?? "" })
@@ -206,8 +206,9 @@ export default {
     // payload is an object, or a function that returns one when the event is sent.
     const record = (sessionID, event, payload) => {
       if (!sessionID) return
+      const arrivedAt = Date.now()
       enqueue(sessionID, event, async () => {
-        if (!(await ensureOpen(sessionID))) return
+        if (!(await ensureOpen(sessionID, arrivedAt))) return
         const { directory } = await session(sessionID).info
         const data = typeof payload === "function" ? await payload() : payload
         await hook(event, { ...data, session_id: sessionID, cwd: directory })
@@ -241,11 +242,19 @@ export default {
           await hook("stop", { session_id: sessionID, cwd, last_assistant_message: text, stop_reason: end.stop_reason })
         }
         await hook("session-end", { session_id: sessionID, cwd, reason: end.reason, stop_reason: end.stop_reason })
+        // Not record(): the parent may have ended first (interrupted or deleted), and must not reopen.
         if (info.parentID) {
-          record(info.parentID, "subagent-stop", {
-            agent_id: sessionID,
-            agent_type: info.agent ?? "",
-            stop_reason: end.stop_reason,
+          const parentID = info.parentID
+          enqueue(parentID, "subagent-stop", async () => {
+            if (sessions.get(parentID)?.recorded !== true) return
+            const { directory } = await sessions.get(parentID).info
+            await hook("subagent-stop", {
+              agent_id: sessionID,
+              agent_type: info.agent ?? "",
+              stop_reason: end.stop_reason,
+              session_id: parentID,
+              cwd: directory,
+            })
           })
         }
       })
@@ -261,7 +270,10 @@ export default {
       if (!sessionID) return
       if (event.type === "session.execution.started") {
         // The event stream carries every location's events; open only this location's sessions.
-        if (sameLocation(event.location)) enqueue(sessionID, "session-start", () => ensureOpen(sessionID))
+        if (sameLocation(event.location)) {
+          const arrivedAt = typeof event.created === "number" ? event.created : Date.now()
+          enqueue(sessionID, "session-start", () => ensureOpen(sessionID, arrivedAt))
+        }
         return
       }
       const end = RUN_ENDS[event.type]
