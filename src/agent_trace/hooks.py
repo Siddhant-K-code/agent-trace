@@ -799,6 +799,11 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
     session_id = _resolve_session_id(input_data, provider=provider)
     if not session_id:
         return
+    # The OpenCode plugin ends a run with one hook call that carries the run's
+    # reply: OpenCode may exit as soon as the run ends, so a second process
+    # could be killed. The reply is written first, as a Stop hook would.
+    if provider == "opencode" and input_data.get("last_assistant_message"):
+        handle_stop(input_data, provider=provider)
 
     claimed = False
     duration_ms: float | None = None

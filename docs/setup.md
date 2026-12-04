@@ -394,7 +394,7 @@ agent-strace setup --cli opencode
 The plugin:
 
 - Sends each session's prompts, tool calls, tool results, failed tools and final reply to `agent-strace hook --provider opencode`. Traces go to `.agent-traces/` in the session's directory and are labelled `opencode`.
-- Records each run (one prompt and the agent's work on it) as a session start and end pair. An OpenCode session never ends, so this is what lets `health` tell a finished session from a running one. The next prompt resumes the same trace.
+- Records each run (the agent's work on one prompt, or on a background subagent's result) as a session start and end pair. An OpenCode session never ends, so this is what lets `health` tell a finished session from a running one. The next run resumes the same trace.
 - Records a subagent's child session on its own and links it to the parent session, so `tree` and `replay --expand-subagents` show it under the parent.
 - Adds the `/trace-review` command and an `agent_trace_review` tool, which run `agent-strace review` on the current branch before a pull request.
 - Records only sessions in a git repository, because `review` matches sessions to branches. Set `AGENT_STRACE_OPENCODE_SCOPE=all` in OpenCode's environment to record every session.

@@ -203,8 +203,8 @@
       ],
       "privacy": "Events stay on the machine in .agent-traces/ of the session's repository. Secret redaction follows the setup flags: --redact or --no-redact are written into the plugin; otherwise the hook's default applies.",
       "known_gaps": [
-        "Not verified with a recorded OpenCode session. The plugin follows the OpenCode 2.4 plugin and event API, and tests replay the hook payloads it sends.",
-        "OpenCode sessions have no end. Each run (one prompt and the agent's work on it) is recorded as a start and end pair, so a session that is still running shows as active and a later prompt resumes it.",
+        "Checked by hand with OpenCode 2.4.3 (opencode run: prompts, tools, a resumed session and a background subagent), but no recording has been added as a fixture. Tests replay the hook payloads the plugin sends.",
+        "OpenCode sessions have no end. Each run (the agent's work on one prompt or one background subagent result) is recorded as a start and end pair, so a session that is still running shows as active and a later run resumes it.",
         "A subagent session is linked to its parent only when the parent session is recorded too."
       ]
     },

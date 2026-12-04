@@ -162,7 +162,7 @@ Coverage is **partial**, and the entry is **unverified**: no live cloud agent jo
 
 ## OpenCode
 
-Coverage is **partial**, and the entry is **unverified**: no OpenCode session has been recorded for a [verification run](#verification-policy). OpenCode has no command hooks. `agent-strace setup --cli opencode` installs a plugin that OpenCode loads on its own; see [OpenCode setup](setup.md#opencode).
+Coverage is **partial**, and the entry is **unverified**: runs with OpenCode 2.4.3 were checked by hand, but no recording has been added as a fixture for a [verification run](#verification-policy). OpenCode has no command hooks. `agent-strace setup --cli opencode` installs a plugin that OpenCode loads on its own; see [OpenCode setup](setup.md#opencode).
 
 - Config: `~/.config/opencode/plugins/agent-trace.js`, under `$OPENCODE_CONFIG_DIR` or `$XDG_CONFIG_HOME/opencode` when set. Setup backs up a different `agent-trace.js` it did not write to `agent-trace.js.agent-strace.bak`, and never overwrites that backup.
 - Rollback: delete the file, or add `"-agent-trace"` to `"plugins"` in `opencode.json` to turn it off without deleting it.
@@ -176,16 +176,16 @@ Coverage is **partial**, and the entry is **unverified**: no OpenCode session ha
   - The last assistant reply and the run outcome when a run ends (session.execution.succeeded, failed or interrupted)
   - Session end when a run ends, or when the session is deleted or archived
   - Subagent start and stop in the parent's trace, with the child session linked to its parent
-- Runs: an OpenCode session never ends; it waits for the next prompt. The plugin records each run (one prompt and the agent's work on it) as a `session_start` and `session_end` pair in the same trace. The first run starts the session, later runs resume it, and the end reason is `completed`, `error`, `interrupted`, `deleted` or `archived`. While a run is in progress, `health` reports the session as still active. The reply recorded at the end of a run is the assistant text after the run's prompt, so a run interrupted before it replies records no reply.
-- Subagents: OpenCode runs a subagent in a child session with its own ID. The plugin records the child as its own session, adds `subagent_start` and `subagent_stop` events to the parent's trace, and links the child's `meta.json` to the parent, as for [GitHub Copilot CLI](#github-copilot-cli). [`tree`](commands.md#tree) and `replay --expand-subagents` then show the child under its parent. When the parent run ends first, for example when you interrupt it while a subagent works, the subagent's later start or stop is not added to the parent, so nothing follows the parent's `session_end`.
+- Runs: an OpenCode session never ends; it waits for the next prompt. The plugin records each run (the agent's work on one prompt) as a `session_start` and `session_end` pair in the same trace. A subagent can run in the background: the parent's run may end first, and when the subagent's result arrives OpenCode starts a new run with it, which the plugin records the same way. The first run starts the session, later runs resume it, and the end reason is `completed`, `error`, `interrupted`, `deleted` or `archived`. While a run is in progress, `health` reports the session as still active. The reply recorded at the end of a run is the assistant text after the run's prompt or subagent result, so a run that ends before it replies records no reply.
+- Subagents: OpenCode runs a subagent in a child session with its own ID. The plugin records the child as its own session, adds `subagent_start` and `subagent_stop` events to the parent's trace, and links the child's `meta.json` to the parent, as for [GitHub Copilot CLI](#github-copilot-cli). [`tree`](commands.md#tree) and `replay --expand-subagents` then show the child under its parent. When the parent run ends first, for example when you interrupt it while a subagent works, the subagent's later start or stop is added to the parent only if a new parent run has begun, as when a background subagent's result arrives, so nothing follows a `session_end` outside a run.
 - Not captured (`not_captured_signals`):
   - Model name, token usage and reasoning
   - Sessions outside a git repository, unless AGENT_STRACE_OPENCODE_SCOPE=all
   - Tool calls that a provider runs itself, such as the subagent tool under the claude-agent provider, which do not pass through OpenCode's tool hooks
   - Events from an OpenCode version whose plugin API differs from 2.4
 - Known gaps:
-  - Not verified with a recorded OpenCode session. The plugin follows the OpenCode 2.4 plugin and event API, and tests replay the hook payloads it sends.
-  - OpenCode sessions have no end. Each run (one prompt and the agent's work on it) is recorded as a start and end pair, so a session that is still running shows as active and a later prompt resumes it.
+  - Checked by hand with OpenCode 2.4.3 (opencode run: prompts, tools, a resumed session and a background subagent), but no recording has been added as a fixture. Tests replay the hook payloads the plugin sends.
+  - OpenCode sessions have no end. Each run (the agent's work on one prompt or one background subagent result) is recorded as a start and end pair, so a session that is still running shows as active and a later run resumes it.
   - A subagent session is linked to its parent only when the parent session is recorded too.
 
 ## Entire checkpoints

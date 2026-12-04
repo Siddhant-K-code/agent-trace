@@ -84,12 +84,16 @@ class TestOpenCodeHooks(_HookTest):
         self.dispatch("pre-tool", PARENT, tool_name="bash", tool_input={"command": "ls"}, tool_use_id="call_1")
         self.dispatch("post-tool-failure", PARENT, tool_name="bash", tool_input={"command": "ls"},
                       tool_use_id="call_1", error="permission denied")
-        self.dispatch("stop", PARENT, last_assistant_message="Could not list.", stop_reason="completed")
-        self.dispatch("session-end", PARENT, reason="completed", stop_reason="completed")
+        # The plugin ends a run with one call that carries the reply; the reply is written first.
+        self.dispatch("session-end", PARENT, reason="completed", stop_reason="completed",
+                      last_assistant_message="Could not list.")
 
         meta = self.store().load_meta(local(PARENT))
         self.assertEqual(meta.agent_name, "opencode")
         self.assertIsNotNone(meta.ended_at)
+        kinds = [e.event_type for e in self.events(PARENT)]
+        self.assertEqual(kinds[-2:], [EventType.ASSISTANT_RESPONSE, EventType.SESSION_END])
+        self.assertEqual(self.events(PARENT, EventType.ASSISTANT_RESPONSE)[0].data["text"], "Could not list.")
         [error] = self.events(PARENT, EventType.ERROR)
         self.assertIn("permission denied", json.dumps(error.data))
         report = self.health(PARENT)
@@ -102,9 +106,10 @@ class TestOpenCodeHooks(_HookTest):
         self.dispatch("user-prompt", PARENT, prompt="again")
         self.assertIsNone(self.store().load_meta(local(PARENT)).ended_at)
         self.assertIs(self.health(PARENT).session_finalized, False)
-        self.dispatch("session-end", PARENT, reason="interrupted", stop_reason="user")
+        self.dispatch("session-end", PARENT, reason="interrupted", stop_reason="user", last_assistant_message="")
 
         self.assertIs(self.health(PARENT).session_finalized, True)
+        self.assertEqual(len(self.events(PARENT, EventType.ASSISTANT_RESPONSE)), 1)
         self.assertEqual(len(self.events(PARENT, EventType.SESSION_START)), 2)
         self.assertEqual(len(self.events(PARENT, EventType.SESSION_END)), 2)
         self.assertEqual(len(self.events(PARENT, EventType.USER_PROMPT)), 2)
@@ -201,7 +206,7 @@ class TestOpenCodeSetup(unittest.TestCase):
 _HARNESS = textwrap.dedent(
     r"""
     import { existsSync, readFileSync } from "node:fs"
-    const [pluginPath, repo, outside, log] = process.argv.slice(2)
+    const [pluginPath, repo, outside, other, log] = process.argv.slice(2)
     const plugin = (await import(pluginPath)).default
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     const completed = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).length : 0)
@@ -216,12 +221,15 @@ _HARNESS = textwrap.dedent(
     const CHILD = "ses_dc3de8a10002Qm9xYk3TjGv8Lp"
     const OUTSIDE = "ses_dc3de8000003AbCdEfGhIjKlMn"
     const CHILD2 = "ses_dc3de8b00004Zr7wQe2PlMn5Xc"
+    const ELSEWHERE = "ses_dc3de8000005ElsEwhErEOtHeRr"
     const location = { directory: repo }
     const infos = {
       [PARENT]: { id: PARENT, location },
       [CHILD]: { id: CHILD, location, parentID: PARENT, agent: "explore" },
       [OUTSIDE]: { id: OUTSIDE, location: { directory: outside } },
       [CHILD2]: { id: CHILD2, location, parentID: PARENT, agent: "general" },
+      // A git repository open in another location of the same OpenCode server.
+      [ELSEWHERE]: { id: ELSEWHERE, location: { directory: other } },
     }
     const reply = (text) => [
       { type: "user", text: "q" },
@@ -261,8 +269,9 @@ _HARNESS = textwrap.dedent(
         }),
       },
     }
-    const emit = (type, data, at = location, created = Date.now()) => {
-      events.push({ type, data, location: at, created })
+    // Native OpenCode events carry no location.
+    const emit = (type, data, created = Date.now()) => {
+      events.push({ type, data, created })
       wake()
     }
     const prompt = (sessionID, text) => hooks.prompt({ sessionID, prompt: { text } })
@@ -280,33 +289,48 @@ _HARNESS = textwrap.dedent(
     after(CHILD, "read", "call_c", { path: "a.txt" }, { status: "completed", result: { content: [{ type: "text", text: "A" }] } })
     await settle(8)
     emit("session.execution.succeeded", { sessionID: CHILD })
-    await settle(11)
+    await settle(10)
     after(PARENT, "subagent", "call_1", { agent: "explore", prompt: "look" }, { status: "completed", result: { content: "done" } })
     before(PARENT, "bash", "call_2", { command: "false" })
     after(PARENT, "bash", "call_2", { command: "false" }, { status: "error", error: { message: "exit 1" } })
     emit("session.execution.succeeded", { sessionID: PARENT })
-    await settle(16)
+    await settle(14)
     // A late duplicate of the first run's end must not close the next run.
-    emit("session.execution.succeeded", { sessionID: PARENT }, location, Date.now() - 1000)
-    emit("session.execution.started", { sessionID: "ses_elsewhere0000000000000" }, { directory: "/elsewhere" })
+    emit("session.execution.succeeded", { sessionID: PARENT }, Date.now() - 1000)
+    emit("session.execution.started", { sessionID: ELSEWHERE })
+    emit("session.execution.succeeded", { sessionID: ELSEWHERE })
     prompt(OUTSIDE, "not in git")
     prompt(PARENT, "again")
-    await settle(18)
+    await settle(16)
     emit("session.execution.interrupted", { sessionID: PARENT, reason: "user" })
-    await settle(20)
+    await settle(17)
     // The parent is interrupted while a subagent runs, before replying: no earlier reply is reported, and
     // the child's late subagent-stop neither reopens the parent nor lands after its session-end.
     // The child's run began long before the queue reached it; its own end, created after that start, counts.
     contexts[PARENT].push({ type: "user", text: "third" })
     prompt(PARENT, "third")
     before(PARENT, "subagent", "call_3", { agent: "general", prompt: "dig" })
-    await settle(23)
-    emit("session.execution.started", { sessionID: CHILD2 }, location, Date.now() - 5000)
-    await settle(25)
+    await settle(20)
+    emit("session.execution.started", { sessionID: CHILD2 }, Date.now() - 5000)
+    await settle(22)
     emit("session.execution.interrupted", { sessionID: PARENT, reason: "user" })
+    await settle(23)
+    emit("session.execution.interrupted", { sessionID: CHILD2, reason: "user" }, Date.now() - 4000)
+    await settle(24)
+    // A run with no prompt: OpenCode delivers a background subagent's result and the parent replies.
+    contexts[PARENT].push({ type: "synthetic", text: "<background-result>" })
+    contexts[PARENT].push({ type: "assistant", content: [{ type: "text", text: "background reply" }] })
+    emit("session.execution.started", { sessionID: PARENT })
+    await settle(25)
+    emit("session.execution.succeeded", { sessionID: PARENT })
+    await settle(26)
+    // Another background result, and the parent ends without replying: no earlier reply is reported.
+    contexts[PARENT].push({ type: "idle" }, { type: "synthetic", text: "<background-result>" })
+    contexts[PARENT].push({ type: "assistant", content: [{ type: "tool", name: "read" }] }, { type: "idle" })
+    emit("session.execution.started", { sessionID: PARENT })
     await settle(27)
-    emit("session.execution.interrupted", { sessionID: CHILD2, reason: "user" }, location, Date.now() - 4000)
-    await settle(29)
+    emit("session.execution.succeeded", { sessionID: PARENT })
+    await settle(28)
     stop()
     """
 )
@@ -324,6 +348,8 @@ class TestOpenCodePlugin(unittest.TestCase):
             (repo / ".git").mkdir(parents=True)
             outside = tmp / "outside"
             outside.mkdir()
+            other = tmp / "other"
+            (other / ".git").mkdir(parents=True)
             log = tmp / "hooks.log"
             bin_path = tmp / "agent-strace"
             bin_path.write_text(
@@ -349,7 +375,7 @@ class TestOpenCodePlugin(unittest.TestCase):
                 HOME=str(tmp),
             )
             proc = subprocess.run(
-                ["node", str(harness), plugin.as_uri(), str(repo), str(outside), str(log)],
+                ["node", str(harness), plugin.as_uri(), str(repo), str(outside), str(other), str(log)],
                 env=env, capture_output=True, text=True, timeout=120,
             )
             lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
@@ -357,24 +383,32 @@ class TestOpenCodePlugin(unittest.TestCase):
             self.assertEqual([line.split()[1] for line in lines], ["0"] * len(lines), lines)
             self.assertNotIn("agent-trace:", proc.stderr)
             self.assertFalse((outside / ".agent-traces").exists())
+            self.assertFalse((other / ".agent-traces").exists())
 
             store = TraceStore(repo / ".agent-traces")
             parent = store.load_events(local(PARENT))
             kinds = [e.event_type for e in parent]
-            self.assertEqual(kinds.count(EventType.SESSION_START), 3)
-            self.assertEqual(kinds.count(EventType.SESSION_END), 3)
             starts = [e.data.get("source") for e in parent if e.event_type == EventType.SESSION_START]
-            self.assertEqual(starts, ["startup", "resume", "resume"])
+            self.assertEqual(starts, ["startup", "resume", "resume", "resume", "resume"])
             ends = [e.data.get("reason") for e in parent if e.event_type == EventType.SESSION_END]
-            self.assertEqual(ends, ["completed", "interrupted", "interrupted"])
+            self.assertEqual(ends, ["completed", "interrupted", "interrupted", "completed", "completed"])
             replies = [e.data for e in parent if e.event_type == EventType.ASSISTANT_RESPONSE]
             self.assertIn("parent reply", json.dumps(replies))
             self.assertEqual(kinds.count(EventType.ERROR), 1)
             links = [e for e in parent if e.event_type == EventType.SUBAGENT_START]
             self.assertEqual([e.data["child_link"] for e in links], ["linked", "linked"])
             self.assertEqual(kinds.count(EventType.SUBAGENT_STOP), 1)
-            third_run = parent[[i for i, kind in enumerate(kinds) if kind == EventType.SESSION_START][2]:]
+            run_starts = [i for i, kind in enumerate(kinds) if kind == EventType.SESSION_START]
+            third_run = parent[run_starts[2]:run_starts[3]]
             self.assertNotIn("parent reply", json.dumps([e.data for e in third_run]))
+            fourth_run = parent[run_starts[3]:run_starts[4]]
+            self.assertEqual(
+                [e.event_type for e in fourth_run],
+                [EventType.SESSION_START, EventType.ASSISTANT_RESPONSE, EventType.SESSION_END],
+            )
+            self.assertEqual(fourth_run[1].data["text"], "background reply")
+            fifth_run = [e.event_type for e in parent[run_starts[4]:]]
+            self.assertEqual(fifth_run, [EventType.SESSION_START, EventType.SESSION_END])
             health = assess_evidence_health(parent, provider="opencode")
             self.assertNotIn("events_after_session_end", [r.code for r in health.reasons])
 

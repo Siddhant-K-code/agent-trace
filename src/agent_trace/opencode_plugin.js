@@ -54,6 +54,10 @@ function run(args, { cwd, input = "", timeout = HOOK_TIMEOUT_MS, signal } = {}) 
       child = spawn(BIN, args, {
         cwd,
         stdio: ["pipe", "pipe", "pipe"],
+        // Its own process group: a hook already started still finishes when OpenCode exits (opencode run
+        // stops its server as soon as the run ends).
+        detached: true,
+        windowsHide: true,
         env: { ...process.env, ...SETUP_ENV, NO_COLOR: "1" },
       })
     } catch (error) {
@@ -132,10 +136,17 @@ export default {
   id: "agent-trace",
   async setup(ctx) {
     const recordAll = (process.env.AGENT_STRACE_OPENCODE_SCOPE || ctx.options?.scope) === "all"
-    // sessionID -> { info: Promise<{directory, parentID, agent}>, recorded: boolean | undefined, open: boolean,
-    //               openedAt: ms timestamp of the open run }
+    // sessionID -> { info: Promise<{directory, parentID, agent, here}>, recorded: boolean | undefined,
+    //               open: boolean, openedAt: ms timestamp of the open run }
     const sessions = new Map()
     const queues = new Map() // sessionID -> Promise, so each session's events reach agent-strace in order
+
+    // Whether a session belongs to the location this plugin instance loaded in. Native events carry no
+    // location, and the event stream may include other locations' sessions.
+    const isHere = (location) =>
+      !!location &&
+      location.directory === ctx.location?.directory &&
+      (location.workspaceID ?? null) === (ctx.location?.workspaceID ?? null)
 
     const session = (sessionID) => {
       if (!sessions.has(sessionID)) {
@@ -147,9 +158,10 @@ export default {
                 directory: info?.location?.directory ?? info?.directory ?? ctx.location.directory,
                 parentID: info?.parentID,
                 agent: info?.agent,
+                here: isHere(info?.location),
               }
             })
-            .catch(() => ({ directory: ctx.location.directory })),
+            .catch(() => ({ directory: ctx.location.directory, here: false })),
           recorded: undefined,
           open: false,
           openedAt: 0,
@@ -226,20 +238,21 @@ export default {
       })
     }
 
-    // The run's final reply: assistant text after the latest user message, so a run that ends before
-    // replying never reports an earlier run's reply. Tool results live inside assistant messages.
+    // The run's final reply: assistant text after the latest user or synthetic message (a background
+    // subagent's result starts a run with one), so a run that ends before replying never reports an earlier
+    // run's reply. Tool results live inside assistant messages.
     const lastReply = async (sessionID) => {
       const messages = await Promise.resolve(ctx.session.context({ sessionID })).catch(() => [])
       const list = Array.isArray(messages) ? messages : Array.isArray(messages?.data) ? messages.data : []
       for (let i = list.length - 1; i >= 0; i--) {
-        if (list[i]?.type === "user") break
+        if (list[i]?.type === "user" || list[i]?.type === "synthetic") break
         const text = assistantText(list[i])
         if (text) return text
       }
       return ""
     }
 
-    // End the open run: the final reply, then session-end, then subagent-stop in the parent.
+    // End the open run: session-end with the final reply in one hook call, then subagent-stop in the parent.
     // The open check runs in the queue: a short run can end before its session-start hook has finished.
     // An end event created before the open run began belongs to an earlier run, and is ignored.
     const endRun = (sessionID, end, created) => {
@@ -251,11 +264,9 @@ export default {
         state.open = false
         const info = await state.info
         const cwd = info.directory
-        if (end.reply) {
-          const text = await lastReply(sessionID)
-          await hook("stop", { session_id: sessionID, cwd, last_assistant_message: text, stop_reason: end.stop_reason })
-        }
-        await hook("session-end", { session_id: sessionID, cwd, reason: end.reason, stop_reason: end.stop_reason })
+        const payload = { session_id: sessionID, cwd, reason: end.reason, stop_reason: end.stop_reason }
+        if (end.reply) payload.last_assistant_message = await lastReply(sessionID)
+        await hook("session-end", payload)
         if (info.parentID) {
           recordIfOpen(info.parentID, "subagent-stop", {
             agent_id: sessionID,
@@ -266,20 +277,16 @@ export default {
       })
     }
 
-    const sameLocation = (location) =>
-      !!location &&
-      location.directory === ctx.location?.directory &&
-      (location.workspaceID ?? null) === (ctx.location?.workspaceID ?? null)
-
     const onEvent = (event) => {
       const sessionID = event?.data?.sessionID
       if (!sessionID) return
       if (event.type === "session.execution.started") {
-        // The event stream carries every location's events; open only this location's sessions.
-        if (sameLocation(event.location)) {
-          const arrivedAt = typeof event.created === "number" ? event.created : Date.now()
-          enqueue(sessionID, "session-start", () => ensureOpen(sessionID, arrivedAt))
-        }
+        // Opens runs with no prompt, such as one that delivers a background subagent's result. Only this
+        // location's sessions: another location's plugin instance records its own.
+        const arrivedAt = typeof event.created === "number" ? event.created : Date.now()
+        enqueue(sessionID, "session-start", async () => {
+          if ((await session(sessionID).info).here) await ensureOpen(sessionID, arrivedAt)
+        })
         return
       }
       const end = RUN_ENDS[event.type]
