@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover - run as a package module
 
 from agent_trace import __version__, opencode_setup
 from agent_trace.cli import main as cli_main
+from agent_trace.evidence_health import assess_evidence_health
 from agent_trace.health import assess_session, load_capture_matrix
 from agent_trace.hooks import _PROVIDER_ENV, hook_main
 from agent_trace.models import EventType
@@ -222,7 +223,12 @@ _HARNESS = textwrap.dedent(
       [OUTSIDE]: { id: OUTSIDE, location: { directory: outside } },
       [CHILD2]: { id: CHILD2, location, parentID: PARENT, agent: "general" },
     }
-    const replies = { [PARENT]: "parent reply", [CHILD]: "child reply" }
+    const reply = (text) => [
+      { type: "user", text: "q" },
+      { type: "assistant", content: [{ type: "text", text }] },
+      { type: "assistant", content: [{ type: "tool", name: "read" }] },
+    ]
+    const contexts = { [PARENT]: reply("parent reply"), [CHILD]: reply("child reply") }
     const hooks = {}
     const events = []
     let wake = () => {}
@@ -231,11 +237,7 @@ _HARNESS = textwrap.dedent(
       location,
       session: {
         get: async ({ sessionID }) => infos[sessionID],
-        context: async ({ sessionID }) => [
-          { type: "user", content: [{ type: "text", text: "q" }] },
-          { type: "assistant", content: [{ type: "text", text: replies[sessionID] }] },
-          { type: "assistant", content: [{ type: "tool", name: "read" }] },
-        ],
+        context: async ({ sessionID }) => contexts[sessionID] ?? [],
         hook: async (name, fn) => { hooks[name] = fn },
         prompt: async () => {},
       },
@@ -292,8 +294,10 @@ _HARNESS = textwrap.dedent(
     await settle(18)
     emit("session.execution.interrupted", { sessionID: PARENT, reason: "user" })
     await settle(20)
-    // The parent is interrupted while a subagent runs: the child's late subagent-stop must not reopen it.
+    // The parent is interrupted while a subagent runs, before replying: no earlier reply is reported, and
+    // the child's late subagent-stop neither reopens the parent nor lands after its session-end.
     // The child's run began long before the queue reached it; its own end, created after that start, counts.
+    contexts[PARENT].push({ type: "user", text: "third" })
     prompt(PARENT, "third")
     before(PARENT, "subagent", "call_3", { agent: "general", prompt: "dig" })
     await settle(23)
@@ -302,7 +306,7 @@ _HARNESS = textwrap.dedent(
     emit("session.execution.interrupted", { sessionID: PARENT, reason: "user" })
     await settle(27)
     emit("session.execution.interrupted", { sessionID: CHILD2, reason: "user" }, location, Date.now() - 4000)
-    await settle(30)
+    await settle(29)
     stop()
     """
 )
@@ -368,7 +372,11 @@ class TestOpenCodePlugin(unittest.TestCase):
             self.assertEqual(kinds.count(EventType.ERROR), 1)
             links = [e for e in parent if e.event_type == EventType.SUBAGENT_START]
             self.assertEqual([e.data["child_link"] for e in links], ["linked", "linked"])
-            self.assertEqual(kinds.count(EventType.SUBAGENT_STOP), 2)
+            self.assertEqual(kinds.count(EventType.SUBAGENT_STOP), 1)
+            third_run = parent[[i for i, kind in enumerate(kinds) if kind == EventType.SESSION_START][2]:]
+            self.assertNotIn("parent reply", json.dumps([e.data for e in third_run]))
+            health = assess_evidence_health(parent, provider="opencode")
+            self.assertNotIn("events_after_session_end", [r.code for r in health.reasons])
 
             meta = store.load_meta(local(PARENT))
             self.assertEqual(meta.agent_name, "opencode")

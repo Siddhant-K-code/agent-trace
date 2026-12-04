@@ -198,7 +198,7 @@ export default {
       state.openedAt = arrivedAt
       // A subagent's session: link it to the parent's trace once the child exists.
       if (info.parentID) {
-        record(info.parentID, "subagent-start", { agent_id: sessionID, agent_type: info.agent ?? "" })
+        recordIfOpen(info.parentID, "subagent-start", { agent_id: sessionID, agent_type: info.agent ?? "" })
       }
       return true
     }
@@ -215,10 +215,24 @@ export default {
       })
     }
 
+    // For a parent's subagent events. Unlike record(), never reopens a parent whose run has ended (interrupted
+    // or deleted while the subagent ran): an event after its session-end would make the trace invalid.
+    const recordIfOpen = (sessionID, event, payload) => {
+      enqueue(sessionID, event, async () => {
+        const state = sessions.get(sessionID)
+        if (!state?.open) return
+        const { directory } = await state.info
+        await hook(event, { ...payload, session_id: sessionID, cwd: directory })
+      })
+    }
+
+    // The run's final reply: assistant text after the latest user message, so a run that ends before
+    // replying never reports an earlier run's reply. Tool results live inside assistant messages.
     const lastReply = async (sessionID) => {
       const messages = await Promise.resolve(ctx.session.context({ sessionID })).catch(() => [])
       const list = Array.isArray(messages) ? messages : Array.isArray(messages?.data) ? messages.data : []
       for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i]?.type === "user") break
         const text = assistantText(list[i])
         if (text) return text
       }
@@ -242,19 +256,11 @@ export default {
           await hook("stop", { session_id: sessionID, cwd, last_assistant_message: text, stop_reason: end.stop_reason })
         }
         await hook("session-end", { session_id: sessionID, cwd, reason: end.reason, stop_reason: end.stop_reason })
-        // Not record(): the parent may have ended first (interrupted or deleted), and must not reopen.
         if (info.parentID) {
-          const parentID = info.parentID
-          enqueue(parentID, "subagent-stop", async () => {
-            if (sessions.get(parentID)?.recorded !== true) return
-            const { directory } = await sessions.get(parentID).info
-            await hook("subagent-stop", {
-              agent_id: sessionID,
-              agent_type: info.agent ?? "",
-              stop_reason: end.stop_reason,
-              session_id: parentID,
-              cwd: directory,
-            })
+          recordIfOpen(info.parentID, "subagent-stop", {
+            agent_id: sessionID,
+            agent_type: info.agent ?? "",
+            stop_reason: end.stop_reason,
           })
         }
       })
