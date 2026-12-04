@@ -461,7 +461,16 @@ def _redact_data(data: Any, parent_key: str, sensitive: bool) -> Any:
                 and isinstance(v, str)
                 and re.fullmatch(r"sha256:[0-9a-f]{64}", v) is not None
             )
-            if is_authorization_policy_digest:
+            # Read context metadata carries a SHA-256 digest of non-secret tool
+            # output (already omitted for sensitive paths and redacted outputs).
+            # Preserve only that exact 64-char lowercase hex digest inside ``read``.
+            is_read_content_digest = (
+                parent_key == "read"
+                and k == "sha256"
+                and isinstance(v, str)
+                and re.fullmatch(r"[0-9a-f]{64}", v) is not None
+            )
+            if is_authorization_policy_digest or is_read_content_digest:
                 result[k] = v
             else:
                 result[k] = _redact_data(v, k, sensitive or _is_sensitive_key(k))
