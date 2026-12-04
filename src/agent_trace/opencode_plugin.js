@@ -14,8 +14,9 @@
 // To turn it off without deleting it, add "-agent-trace" to "plugins" in opencode.json.
 
 import { spawn } from "node:child_process"
-import { existsSync } from "node:fs"
-import { homedir } from "node:os"
+import { randomBytes } from "node:crypto"
+import { closeSync, existsSync, openSync, unlinkSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
 const PROVIDER = "opencode"
@@ -45,15 +46,39 @@ const RUN_ENDS = {
   "session.archived": () => ({ reason: "archived", stop_reason: "archived", reply: false }),
 }
 
+function removeQuietly(path) {
+  try {
+    unlinkSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// Open the input as a file for the child's stdin. A pipe holds only 64 KB, and opencode run exits as soon as the
+// run ends, so input still waiting in a pipe would be lost; a file is complete before the child starts.
+function inputFile(input) {
+  const path = join(tmpdir(), `agent-strace-opencode-${process.pid}-${randomBytes(8).toString("hex")}.json`)
+  writeFileSync(path, input, { mode: 0o600, flag: "wx" })
+  try {
+    return { path, fd: openSync(path, "r") }
+  } catch (error) {
+    removeQuietly(path)
+    throw error
+  }
+}
+
 function run(args, { cwd, input = "", timeout = HOOK_TIMEOUT_MS, signal } = {}) {
   return new Promise((resolve) => {
     let stdout = ""
     let stderr = ""
     let child
+    let stdin = null
     try {
+      if (input) stdin = inputFile(input)
       child = spawn(BIN, args, {
         cwd,
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: [stdin ? stdin.fd : "ignore", "pipe", "pipe"],
         // Its own process group: a hook already started still finishes when OpenCode exits (opencode run
         // stops its server as soon as the run ends).
         detached: true,
@@ -63,12 +88,19 @@ function run(args, { cwd, input = "", timeout = HOOK_TIMEOUT_MS, signal } = {}) 
     } catch (error) {
       resolve({ code: -1, stdout, stderr: String(error) })
       return
+    } finally {
+      // The child has its own handle on the file by now, so it can still read it once the name is gone.
+      if (stdin) {
+        closeSync(stdin.fd)
+        if (removeQuietly(stdin.path)) stdin = null
+      }
     }
     const kill = () => child.kill("SIGKILL")
     const timer = setTimeout(kill, timeout)
     signal?.addEventListener("abort", kill, { once: true })
     const done = (code) => {
       clearTimeout(timer)
+      if (stdin) removeQuietly(stdin.path)
       signal?.removeEventListener("abort", kill)
       resolve({ code, stdout, stderr })
     }
@@ -83,8 +115,6 @@ function run(args, { cwd, input = "", timeout = HOOK_TIMEOUT_MS, signal } = {}) 
       done(-1)
     })
     child.on("close", (code) => done(code ?? -1))
-    child.stdin.on("error", () => {})
-    child.stdin.end(input)
   })
 }
 

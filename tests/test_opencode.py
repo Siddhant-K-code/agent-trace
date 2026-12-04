@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -132,6 +133,15 @@ class TestOpenCodeHooks(_HookTest):
         self.assertEqual(child.parent_event_id, call.event_id)
         self.assertEqual(child.agent_name, "opencode")
         self.assertEqual(len(self.events(PARENT, EventType.SUBAGENT_STOP)), 1)
+
+    def test_unreadable_payload_does_not_end_the_active_session(self):
+        self.dispatch("session-start", PARENT, source="startup")
+        # A truncated payload has no session_id; it must not fall back to the active session.
+        with patch.object(sys, "stdin", io.StringIO('{"session_id": "ses_')), redirect_stderr(io.StringIO()):
+            hook_main(["--provider", "opencode", "session-end"])
+
+        self.assertIsNone(self.store().load_meta(local(PARENT)).ended_at)
+        self.assertEqual(self.events(PARENT, EventType.SESSION_END), [])
 
 
 class TestOpenCodeSetup(unittest.TestCase):
@@ -336,10 +346,116 @@ _HARNESS = textwrap.dedent(
 )
 
 
+# opencode run exits as soon as the run ends. The hook for the run's end starts slowly (the fake agent-strace
+# sleeps first), so it reads its input only after OpenCode has gone.
+_EXIT_HARNESS = textwrap.dedent(
+    r"""
+    import { existsSync, readFileSync } from "node:fs"
+    const [pluginPath, repo, log] = process.argv.slice(2)
+    const plugin = (await import(pluginPath)).default
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const completed = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).length : 0)
+    const PARENT = "ses_dc3de8b97ffeWoDV3JwEIu2igw"
+    const location = { directory: repo }
+    const big = "x".repeat(200_000) + " END"
+    const hooks = {}
+    const events = []
+    let wake = () => {}
+    const ctx = {
+      location,
+      session: {
+        get: async () => ({ id: PARENT, location }),
+        context: async () => [{ type: "user", text: "q" }, { type: "assistant", content: [{ type: "text", text: big }] }],
+        hook: async (name, fn) => { hooks[name] = fn },
+        prompt: async () => {},
+      },
+      tool: { hook: async () => {}, transform: async () => {} },
+      command: { transform: async () => {} },
+      storage: { get: async () => undefined, set: async () => {} },
+      event: {
+        subscribe: ({ signal }) => ({
+          async *[Symbol.asyncIterator]() {
+            while (!signal.aborted) {
+              if (events.length) yield events.shift()
+              else await new Promise((resolve) => { wake = resolve; signal.addEventListener("abort", resolve) })
+            }
+          },
+        }),
+      },
+    }
+    const emit = (type, data) => {
+      events.push({ type, data, created: Date.now() })
+      wake()
+    }
+    await plugin.setup(ctx)
+    hooks.prompt({ sessionID: PARENT, prompt: { text: "hello" } })
+    for (let i = 0; i < 1200 && completed() < 2; i++) await sleep(25)
+    emit("session.execution.succeeded", { sessionID: PARENT })
+    await sleep(200)
+    process.exit(0)
+    """
+)
+
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 @unittest.skipIf(os.name == "nt", "the fake agent-strace is a shell script")
 class TestOpenCodePlugin(unittest.TestCase):
     """Run the shipped plugin in Node against a fake OpenCode and the real hook."""
+
+    def _setup(self, tmp, harness_source, *, slow_end=False):
+        log = tmp / "hooks.log"
+        bin_path = tmp / "agent-strace"
+        bin_path.write_text(
+            "#!/bin/sh\n"
+            + ('[ "$4" = session-end ] && sleep 1\n' if slow_end else "")
+            + f'"{sys.executable}" -m agent_trace.entry "$@"\n'
+            "code=$?\n"
+            f'echo "$4 $code" >> "{log}"\n'
+            "exit $code\n",
+            encoding="utf-8",
+        )
+        bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR)
+        plugin = tmp / "agent-trace.mjs"
+        plugin.write_text(opencode_setup.render_plugin(None), encoding="utf-8")
+        harness = tmp / "harness.mjs"
+        harness.write_text(harness_source, encoding="utf-8")
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("AGENT_TRACE", "AGENT_STRACE"))
+        }
+        env.update(
+            AGENT_STRACE_BIN=str(bin_path),
+            PYTHONPATH=os.pathsep.join([str(ROOT / "src"), env.get("PYTHONPATH", "")]),
+            HOME=str(tmp),
+        )
+        return log, plugin, harness, env
+
+    def test_run_end_survives_opencode_exiting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            repo = tmp / "repo"
+            (repo / ".git").mkdir(parents=True)
+            scratch = tmp / "scratch"
+            scratch.mkdir()
+            log, plugin, harness, env = self._setup(tmp, _EXIT_HARNESS, slow_end=True)
+            env["TMPDIR"] = str(scratch)
+            proc = subprocess.run(
+                ["node", str(harness), plugin.as_uri(), str(repo), str(log)],
+                env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for _ in range(600):
+                if log.exists() and len(log.read_text(encoding="utf-8").splitlines()) >= 3:
+                    break
+                time.sleep(0.05)
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, ["session-start 0", "user-prompt 0", "session-end 0"])
+
+            store = TraceStore(repo / ".agent-traces")
+            [reply] = [e for e in store.load_events(local(PARENT)) if e.event_type == EventType.ASSISTANT_RESPONSE]
+            self.assertTrue(reply.data["text"].endswith(" END"))
+            self.assertIsNotNone(store.load_meta(local(PARENT)).ended_at)
+            self.assertEqual(list(scratch.iterdir()), [])
 
     def test_records_runs_subagents_and_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -350,30 +466,7 @@ class TestOpenCodePlugin(unittest.TestCase):
             outside.mkdir()
             other = tmp / "other"
             (other / ".git").mkdir(parents=True)
-            log = tmp / "hooks.log"
-            bin_path = tmp / "agent-strace"
-            bin_path.write_text(
-                "#!/bin/sh\n"
-                f'"{sys.executable}" -m agent_trace.entry "$@"\n'
-                "code=$?\n"
-                f'echo "$4 $code" >> "{log}"\n'
-                "exit $code\n",
-                encoding="utf-8",
-            )
-            bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR)
-            plugin = tmp / "agent-trace.mjs"
-            plugin.write_text(opencode_setup.render_plugin(None), encoding="utf-8")
-            harness = tmp / "harness.mjs"
-            harness.write_text(_HARNESS, encoding="utf-8")
-            env = {
-                key: value for key, value in os.environ.items()
-                if not key.startswith(("AGENT_TRACE", "AGENT_STRACE"))
-            }
-            env.update(
-                AGENT_STRACE_BIN=str(bin_path),
-                PYTHONPATH=os.pathsep.join([str(ROOT / "src"), env.get("PYTHONPATH", "")]),
-                HOME=str(tmp),
-            )
+            log, plugin, harness, env = self._setup(tmp, _HARNESS)
             proc = subprocess.run(
                 ["node", str(harness), plugin.as_uri(), str(repo), str(outside), str(other), str(log)],
                 env=env, capture_output=True, text=True, timeout=120,

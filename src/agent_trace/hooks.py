@@ -464,6 +464,11 @@ def _resolve_session_id(input_data: dict, provider: str = "claude") -> str | Non
         # process-local environment mutation.
         os.environ[_provider_env(provider)] = raw
         return raw[:16]
+    if provider == "opencode":
+        # The OpenCode plugin sends session_id with every hook, and several
+        # OpenCode sessions can run at once, so a payload without one (for
+        # example, unreadable JSON) must not land in whichever session is active.
+        return None
     return _read_active_session(provider)
 
 
