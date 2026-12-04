@@ -164,6 +164,51 @@
       ]
     },
     {
+      "id": "opencode",
+      "name": "OpenCode",
+      "capture_method": "plugin",
+      "setup_command": "agent-strace setup --cli opencode",
+      "config_location": "~/.config/opencode/plugins/agent-trace.js",
+      "rollback": "Delete ~/.config/opencode/plugins/agent-trace.js (under $OPENCODE_CONFIG_DIR or $XDG_CONFIG_HOME/opencode when set), or add \"-agent-trace\" to \"plugins\" in opencode.json to turn it off without deleting it. Setup backs up a plugin it did not write to agent-trace.js.agent-strace.bak.",
+      "verification_status": "unverified",
+      "tested_version": null,
+      "last_verified": null,
+      "fixture_test_reference": null,
+      "coverage_status": "partial",
+      "coverage": {
+        "session_start": "captured",
+        "session_end": "captured",
+        "prompt": "captured",
+        "response": "captured",
+        "tool": "captured",
+        "file": "provider_defined",
+        "command": "provider_defined",
+        "error": "captured",
+        "stop": "captured"
+      },
+      "captured_signals": [
+        "Session start when a run begins, with source resume for a session recorded before (session.execution.started)",
+        "User prompts (prompt hook)",
+        "Tool calls with tool name and arguments (tool.execute.before)",
+        "Tool results and failed tool calls (tool.execute.after)",
+        "The last assistant reply and the run outcome when a run ends (session.execution.succeeded, failed or interrupted)",
+        "Session end when a run ends, or when the session is deleted or archived",
+        "Subagent start and stop in the parent's trace, with the child session linked to its parent"
+      ],
+      "not_captured_signals": [
+        "Model name, token usage and reasoning",
+        "Sessions outside a git repository, unless AGENT_STRACE_OPENCODE_SCOPE=all",
+        "Tool calls that a provider runs itself, such as the subagent tool under the claude-agent provider, which do not pass through OpenCode's tool hooks",
+        "Events from an OpenCode version whose plugin API differs from 2.4"
+      ],
+      "privacy": "Events stay on the machine in .agent-traces/ of the session's repository. Secret redaction follows the setup flags: --redact or --no-redact are written into the plugin; otherwise the hook's default applies.",
+      "known_gaps": [
+        "Checked by hand with OpenCode 2.4.3 (opencode run: prompts, tools, a resumed session and a background subagent), but no recording has been added as a fixture. Tests replay the hook payloads the plugin sends.",
+        "OpenCode sessions have no end. Each run (the agent's work on one prompt or one background subagent result) is recorded as a start and end pair, so a session that is still running shows as active and a later run resumes it.",
+        "A subagent session is linked to its parent only when the parent session is recorded too."
+      ]
+    },
+    {
       "id": "entire",
       "name": "Entire checkpoints",
       "capture_method": "checkpoint_import",

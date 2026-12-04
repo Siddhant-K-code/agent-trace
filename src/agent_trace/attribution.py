@@ -169,6 +169,7 @@ HOOK_PROVIDERS = {
     "gemini": "gemini",
     "cursor": "cursor",
     "copilot": "copilot",
+    "opencode": "opencode",
 }
 
 

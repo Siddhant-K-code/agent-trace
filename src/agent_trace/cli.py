@@ -1724,6 +1724,43 @@ def _write_copilot_hooks_config(args: argparse.Namespace) -> Path:
     return hooks_path
 
 
+def _setup_opencode(args: argparse.Namespace) -> int:
+    """Install the OpenCode plugin that sends OpenCode events to agent-strace."""
+    from . import opencode_setup
+
+    executable = opencode_setup.find_executable()
+    try:
+        result = opencode_setup.install_plugin(_redact_setting(args), executable)
+    except OSError as exc:
+        sys.stderr.write(f"Setup failed: could not write the OpenCode plugin: {exc}\n")
+        return 1
+    if result.backup_created:
+        sys.stderr.write(f"Backed up the existing OpenCode plugin: {result.backup}\n")
+    elif result.backup is not None:
+        sys.stderr.write(
+            f"Preserved existing OpenCode plugin backup (not overwritten): {result.backup}\n"
+        )
+    if result.unchanged:
+        sys.stderr.write(f"OpenCode plugin is up to date: {result.path}\n")
+    else:
+        sys.stderr.write(f"Wrote OpenCode plugin: {result.path}\n")
+    if not executable:
+        sys.stderr.write(
+            "agent-strace is not on PATH. The plugin runs AGENT_STRACE_BIN, else "
+            "~/.local/bin/agent-strace, else agent-strace from OpenCode's PATH.\n"
+        )
+    config_path = result.path.parent.parent / "opencode.json"
+    sys.stderr.write(
+        "\nOpenCode loads the plugin from its plugins folder on the next start. It records "
+        "sessions in git repositories; set AGENT_STRACE_OPENCODE_SCOPE=all to record every session.\n"
+        "To turn it off, add \"-agent-trace\" to \"plugins\" in opencode.json, or delete the file.\n"
+        f"To query traces from OpenCode chat, add this MCP server to {config_path}:\n\n"
+    )
+    sys.stdout.write(json.dumps(opencode_setup.mcp_config(executable), indent=2) + "\n")
+    sys.stderr.write("\nReplay with: agent-strace replay\n")
+    return 0
+
+
 def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tuple[str, str]:
     """Return the redaction flag note and the re-run command for a plugin report.
 
@@ -2108,6 +2145,8 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
 
     if cli == "copilot-cloud":
         return _setup_copilot_cloud(args)
+    if cli == "opencode":
+        return _setup_opencode(args)
 
     configs: list[tuple[str, str, dict]] = []
     codex_needing_trust: list[str] | None = None
@@ -2620,10 +2659,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="compatibility flag; Claude setup already targets ~/.claude/settings.json, "
              "or $CLAUDE_CONFIG_DIR/settings.json when that is set",
     )
-    p_setup.add_argument("--cli", choices=["claude", "codex", "gemini", "cursor", "copilot", "copilot-cloud", "all"],
+    p_setup.add_argument("--cli", choices=["claude", "codex", "gemini", "cursor", "copilot", "copilot-cloud",
+                                           "opencode", "all"],
                          default="claude",
                          help="agent CLI to configure (default: claude); copilot-cloud writes "
-                              "repository hooks for Copilot cloud agent and is not part of all")
+                              "repository hooks for Copilot cloud agent, and opencode installs "
+                              "an OpenCode plugin; neither is part of all")
     p_setup.add_argument("--verify", action="store_true",
                          help="verify installed hooks without changing files: Codex user-level "
                               "hooks and the config.toml hooks feature flag, or Claude Code "

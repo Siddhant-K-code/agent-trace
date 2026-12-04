@@ -126,11 +126,11 @@ _MISTRAL_MARKERS = (
     "pixtral",
 )
 # Agent products that can run models from more than one provider: the hook
-# ``--provider`` keys and agent names of Codex, Copilot and Cursor. They name
-# no gen_ai.provider.name, so the model decides instead.
+# ``--provider`` keys and agent names of Codex, Copilot, Cursor and OpenCode.
+# They name no gen_ai.provider.name, so the model decides instead.
 _AGENT_PRODUCTS = frozenset({
     "codex", "openai-codex", "copilot", "github-copilot", "cursor",
-    "cursor-agent",
+    "cursor-agent", "opencode",
 })
 _SEMCONV_CACHE_READ_TOKENS = "gen_ai.usage.cache_read.input_tokens"
 _SEMCONV_CACHE_WRITE_TOKENS = "gen_ai.usage.cache_write.input_tokens"
