@@ -15,7 +15,7 @@ from __future__ import annotations
 import sys
 
 # Choices of ``agent-strace hook --provider``; cli.py uses the same tuple.
-HOOK_PROVIDERS = ("claude", "codex", "gemini", "cursor", "copilot")
+HOOK_PROVIDERS = ("claude", "codex", "gemini", "cursor", "copilot", "opencode")
 _PROVIDER_OPTION = "--provider"
 # hooks.METADATA_ONLY_FLAG; not imported so that parsing loads nothing.
 _METADATA_ONLY_FLAG = "--metadata-only"

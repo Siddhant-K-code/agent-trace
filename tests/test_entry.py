@@ -481,6 +481,8 @@ def _lifecycle(provider, session):
                   "SubagentStart", "SubagentStop", "Stop", "SessionEnd"],
         "gemini": ["session-start", "before-agent", "before-tool", "after-tool", "post-tool-failure",
                    "subagent-start", "subagent-stop", "after-agent", "session-end"],
+        "opencode": ["session-start", "user-prompt", "pre-tool", "post-tool", "post-tool-failure",
+                     "subagent-start", "subagent-stop", "stop", "session-end"],
     }[provider]
     steps = [
         (names[0], {**base, "source": "startup", "model": "m-1"}),

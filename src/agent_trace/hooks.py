@@ -2,7 +2,7 @@
 
 Captures hook-visible tool calls from supported agent CLIs, not just MCP
 calls. Uses provider hook systems such as Claude Code, OpenAI Codex, Gemini,
-Cursor, and GitHub Copilot.
+Cursor, and GitHub Copilot, and the agent-strace OpenCode plugin.
 
 Usage:
     # In .claude/settings.json or ~/.claude/settings.json:
@@ -85,6 +85,7 @@ _CODEX_SESSION_ID_ENV = "AGENT_TRACE_CODEX_SESSION_ID"
 _GEMINI_SESSION_ID_ENV = "AGENT_TRACE_GEMINI_SESSION_ID"
 _CURSOR_SESSION_ID_ENV = "AGENT_TRACE_CURSOR_SESSION_ID"
 _COPILOT_SESSION_ID_ENV = "AGENT_TRACE_COPILOT_SESSION_ID"
+_OPENCODE_SESSION_ID_ENV = "AGENT_TRACE_OPENCODE_SESSION_ID"
 _HOOK_STORE_DIR: ContextVar[str | None] = ContextVar(
     "agent_trace_hook_store_dir",
     default=None,
@@ -164,6 +165,7 @@ _PROVIDER_ENV = {
     "gemini": _GEMINI_SESSION_ID_ENV,
     "cursor": _CURSOR_SESSION_ID_ENV,
     "copilot": _COPILOT_SESSION_ID_ENV,
+    "opencode": _OPENCODE_SESSION_ID_ENV,
 }
 
 _PROVIDER_AGENT = {
@@ -172,6 +174,7 @@ _PROVIDER_AGENT = {
     "gemini": "gemini-cli",
     "cursor": "cursor-agent",
     "copilot": "github-copilot",
+    "opencode": "opencode",
 }
 
 
@@ -620,9 +623,10 @@ def _normalise_payload(input_data: dict, provider: str, event: str) -> dict:
     """Map provider-specific hook payloads to the Claude-shaped fields."""
     data = dict(input_data)
     if provider not in ("codex", "gemini", "cursor", "copilot"):
-        # Claude Code's PostToolUseFailure sends its text in error, with no tool_response.
+        # Claude Code's PostToolUseFailure sends its text in error, with no
+        # tool_response. The OpenCode plugin sends the same shape.
         if (
-            provider == "claude"
+            provider in ("claude", "opencode")
             and event == "post-tool-failure"
             and data.get("error")
             and "tool_output" not in data
@@ -1064,9 +1068,11 @@ def handle_post_model_request(input_data: dict, provider: str = "claude") -> Non
 
 # Providers whose subagent hooks name the child by the child's own hook
 # session ID. Verified for GitHub Copilot CLI (``subagentStop.agentId`` and,
-# since 1.0.103-0, ``subagentStart.agentId``).
-_SUBAGENT_SESSION_PROVIDERS = frozenset({"copilot"})
-_SUBAGENT_TOOL_NAMES = frozenset({"task"})
+# since 1.0.103-0, ``subagentStart.agentId``). The OpenCode plugin sends the
+# child session's ID, read from the child's ``parentID``.
+_SUBAGENT_SESSION_PROVIDERS = frozenset({"copilot", "opencode"})
+# Copilot's subagent tool is ``task``; OpenCode's is ``task`` or ``subagent``.
+_SUBAGENT_TOOL_NAMES = frozenset({"task", "subagent"})
 _MAX_LINK_ANCESTRY = 64
 _SUBAGENT_PHASES = {
     "start": EventType.SUBAGENT_START,
@@ -1608,7 +1614,7 @@ def hook_main(args: list[str]) -> None:
         sys.exit(1)
 
     if not rest:
-        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot] [--metadata-only] <event>\n")
+        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] <event>\n")
         sys.exit(1)
 
     aliases = {

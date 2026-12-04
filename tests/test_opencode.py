@@ -1,0 +1,372 @@
+"""OpenCode support: the opencode hook provider, the plugin and its setup."""
+
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+try:  # keeps product telemetry off in this process and its children
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _no_telemetry  # noqa: F401
+
+from agent_trace import __version__, opencode_setup
+from agent_trace.cli import main as cli_main
+from agent_trace.health import assess_session, load_capture_matrix
+from agent_trace.hooks import _PROVIDER_ENV, hook_main
+from agent_trace.models import EventType
+from agent_trace.store import TraceStore
+
+ROOT = Path(__file__).resolve().parents[1]
+PARENT = "ses_dc3de8b97ffeWoDV3JwEIu2igw"
+CHILD = "ses_dc3de8a10002Qm9xYk3TjGv8Lp"
+
+
+def local(session_id):
+    return session_id[:16]
+
+
+class _HookTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.root = self.tmp / ".agent-traces"
+        env = patch.dict(os.environ, {"AGENT_TRACE_DIR": str(self.root)}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (
+            *_PROVIDER_ENV.values(),
+            "AGENT_TRACE_REDACT",
+            "AGENT_TRACE_NO_REDACT",
+            "AGENT_STRACE_TENANT_ID",
+            "AGENT_STRACE_WORKSPACE",
+            "AGENT_STRACE_ENDPOINT",
+            "AGENT_STRACE_PARENT_SESSION",
+        ):
+            os.environ.pop(name, None)
+
+    def dispatch(self, event, session_id, **payload):
+        body = {"session_id": session_id, "cwd": str(self.tmp), **payload}
+        err = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(body))), redirect_stderr(err):
+            hook_main(["--provider", "opencode", event])
+        self.assertEqual(err.getvalue(), "", event)
+
+    def store(self):
+        return TraceStore(self.root)
+
+    def events(self, session_id, event_type=None):
+        events = self.store().load_events(local(session_id))
+        return [e for e in events if event_type is None or e.event_type == event_type]
+
+    def health(self, session_id):
+        store = self.store()
+        sid = local(session_id)
+        return assess_session(store, sid, store.load_meta(sid), store.load_events(sid), load_capture_matrix())
+
+
+class TestOpenCodeHooks(_HookTest):
+    def test_runs_end_and_resume_one_session(self):
+        self.dispatch("session-start", PARENT, source="startup")
+        self.dispatch("user-prompt", PARENT, prompt="list files")
+        self.dispatch("pre-tool", PARENT, tool_name="bash", tool_input={"command": "ls"}, tool_use_id="call_1")
+        self.dispatch("post-tool-failure", PARENT, tool_name="bash", tool_input={"command": "ls"},
+                      tool_use_id="call_1", error="permission denied")
+        self.dispatch("stop", PARENT, last_assistant_message="Could not list.", stop_reason="completed")
+        self.dispatch("session-end", PARENT, reason="completed", stop_reason="completed")
+
+        meta = self.store().load_meta(local(PARENT))
+        self.assertEqual(meta.agent_name, "opencode")
+        self.assertIsNotNone(meta.ended_at)
+        [error] = self.events(PARENT, EventType.ERROR)
+        self.assertIn("permission denied", json.dumps(error.data))
+        report = self.health(PARENT)
+        self.assertEqual(report.provider.provider, "opencode")
+        self.assertIs(report.session_finalized, True)
+        self.assertEqual(report.entry["id"], "opencode")
+
+        # The next run resumes the same trace; while it runs the session is active.
+        self.dispatch("session-start", PARENT, source="resume")
+        self.dispatch("user-prompt", PARENT, prompt="again")
+        self.assertIsNone(self.store().load_meta(local(PARENT)).ended_at)
+        self.assertIs(self.health(PARENT).session_finalized, False)
+        self.dispatch("session-end", PARENT, reason="interrupted", stop_reason="user")
+
+        self.assertIs(self.health(PARENT).session_finalized, True)
+        self.assertEqual(len(self.events(PARENT, EventType.SESSION_START)), 2)
+        self.assertEqual(len(self.events(PARENT, EventType.SESSION_END)), 2)
+        self.assertEqual(len(self.events(PARENT, EventType.USER_PROMPT)), 2)
+
+    def test_subagent_child_is_linked_to_parent(self):
+        self.dispatch("session-start", PARENT, source="startup")
+        self.dispatch("pre-tool", PARENT, tool_name="subagent", tool_use_id="call_1",
+                      tool_input={"agent": "explore", "prompt": "look around"})
+        self.dispatch("session-start", CHILD, source="startup")
+        self.dispatch("subagent-start", PARENT, agent_id=CHILD, agent_type="explore")
+        self.dispatch("user-prompt", CHILD, prompt="look around")
+        self.dispatch("session-end", CHILD, reason="completed", stop_reason="completed")
+        self.dispatch("subagent-stop", PARENT, agent_id=CHILD, agent_type="explore", stop_reason="completed")
+
+        [call] = self.events(PARENT, EventType.TOOL_CALL)
+        [start] = self.events(PARENT, EventType.SUBAGENT_START)
+        self.assertEqual(start.data["child_link"], "linked")
+        child = self.store().load_meta(local(CHILD))
+        self.assertEqual(child.parent_session_id, local(PARENT))
+        self.assertEqual(child.parent_event_id, call.event_id)
+        self.assertEqual(child.agent_name, "opencode")
+        self.assertEqual(len(self.events(PARENT, EventType.SUBAGENT_STOP)), 1)
+
+
+class TestOpenCodeSetup(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.config = Path(self._tmp.name) / "opencode"
+        env = patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": str(self.config)}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        self.plugin = self.config / "plugins" / "agent-trace.js"
+        self.backup = self.config / "plugins" / "agent-trace.js.agent-strace.bak"
+
+    def setup(self, *flags):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["agent-strace", "setup", "--cli", "opencode", *flags]
+        with redirect_stdout(out), redirect_stderr(err), patch.object(sys, "argv", argv), \
+                patch("shutil.which", return_value=None):
+            try:
+                code = cli_main()
+            except SystemExit as exc:
+                code = exc.code
+        return code or 0, out.getvalue(), err.getvalue()
+
+    def test_template_has_each_placeholder_once(self):
+        text = (ROOT / "src" / "agent_trace" / "opencode_plugin.js").read_text(encoding="utf-8")
+        for token in ("__AGENT_STRACE_VERSION__", '/* agent-strace:bin */ ""', "/* agent-strace:env */ {}"):
+            self.assertEqual(text.count(token), 1, token)
+        self.assertIn(opencode_setup.GENERATED_MARKER, text)
+
+    def test_config_dir_follows_opencode(self):
+        with patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": "", "XDG_CONFIG_HOME": "/xdg"}):
+            self.assertEqual(opencode_setup.opencode_config_dir(), Path("/xdg/opencode"))
+        with patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": "", "XDG_CONFIG_HOME": ""}):
+            self.assertEqual(opencode_setup.opencode_config_dir(), Path("~/.config/opencode").expanduser())
+
+    def test_writes_plugin_and_prints_mcp_config(self):
+        code, out, err = self.setup("--redact")
+        self.assertEqual(code, 0, err)
+        text = self.plugin.read_text(encoding="utf-8")
+        self.assertIn(f"agent-strace {__version__}", text)
+        self.assertIn('const SETUP_ENV = /* agent-strace:env */ {"AGENT_TRACE_REDACT": "1"}', text)
+        self.assertIn('const SETUP_BIN = /* agent-strace:bin */ ""', text)
+        self.assertEqual(
+            json.loads(out),
+            {"mcp": {"servers": {"agent-trace": {"type": "local", "command": ["agent-strace", "mcp"]}}}},
+        )
+        self.assertFalse(self.backup.exists())
+
+        code, _, err = self.setup("--no-redact")
+        self.assertEqual(code, 0, err)
+        self.assertIn('{"AGENT_TRACE_NO_REDACT": "1"}', self.plugin.read_text(encoding="utf-8"))
+        self.assertFalse(self.backup.exists(), "a plugin setup wrote is replaced without a backup")
+        self.assertEqual(self.setup("--no-redact")[0], 0)
+        self.assertIn("up to date", self.setup("--no-redact")[2])
+
+    def test_backs_up_a_plugin_it_did_not_write_once(self):
+        self.plugin.parent.mkdir(parents=True)
+        self.plugin.write_text("// hand-written\n", encoding="utf-8")
+        code, _, err = self.setup()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.backup.read_text(encoding="utf-8"), "// hand-written\n")
+        self.assertIn("Backed up", err)
+
+        self.plugin.write_text("// edited again\n", encoding="utf-8")
+        code, _, err = self.setup()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.backup.read_text(encoding="utf-8"), "// hand-written\n")
+        self.assertIn("not overwritten", err)
+
+
+_HARNESS = textwrap.dedent(
+    r"""
+    import { existsSync, readFileSync } from "node:fs"
+    const [pluginPath, repo, outside, log] = process.argv.slice(2)
+    const plugin = (await import(pluginPath)).default
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const completed = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).length : 0)
+    async function settle(count) {
+      for (let i = 0; i < 1200 && completed() < count; i++) await sleep(25)
+      if (completed() !== count) throw new Error(`expected ${count} hooks, saw ${completed()}`)
+      await sleep(100)
+      if (completed() !== count) throw new Error(`expected ${count} hooks, saw ${completed()}`)
+    }
+
+    const PARENT = "ses_dc3de8b97ffeWoDV3JwEIu2igw"
+    const CHILD = "ses_dc3de8a10002Qm9xYk3TjGv8Lp"
+    const OUTSIDE = "ses_dc3de8000003AbCdEfGhIjKlMn"
+    const location = { directory: repo }
+    const infos = {
+      [PARENT]: { id: PARENT, location },
+      [CHILD]: { id: CHILD, location, parentID: PARENT, agent: "explore" },
+      [OUTSIDE]: { id: OUTSIDE, location: { directory: outside } },
+    }
+    const replies = { [PARENT]: "parent reply", [CHILD]: "child reply" }
+    const hooks = {}
+    const events = []
+    let wake = () => {}
+    const storage = new Map()
+    const ctx = {
+      location,
+      session: {
+        get: async ({ sessionID }) => infos[sessionID],
+        context: async ({ sessionID }) => [
+          { type: "user", content: [{ type: "text", text: "q" }] },
+          { type: "assistant", content: [{ type: "text", text: replies[sessionID] }] },
+          { type: "assistant", content: [{ type: "tool", name: "read" }] },
+        ],
+        hook: async (name, fn) => { hooks[name] = fn },
+        prompt: async () => {},
+      },
+      tool: {
+        hook: async (name, fn) => { hooks[name] = fn },
+        transform: async () => {},
+      },
+      command: { transform: async () => {} },
+      storage: {
+        get: async (key) => storage.get(key),
+        set: async (key, value) => { storage.set(key, value) },
+      },
+      event: {
+        subscribe: ({ signal }) => ({
+          async *[Symbol.asyncIterator]() {
+            while (!signal.aborted) {
+              if (events.length) yield events.shift()
+              else await new Promise((resolve) => { wake = resolve; signal.addEventListener("abort", resolve) })
+            }
+          },
+        }),
+      },
+    }
+    const emit = (type, data, at = location, created = Date.now()) => {
+      events.push({ type, data, location: at, created })
+      wake()
+    }
+    const prompt = (sessionID, text) => hooks.prompt({ sessionID, prompt: { text } })
+    const before = (sessionID, tool, id, input) => hooks["execute.before"]({ sessionID, tool, id, input })
+    const after = (sessionID, tool, id, input, extra) => hooks["execute.after"]({ sessionID, tool, id, input, ...extra })
+
+    const stop = await plugin.setup(ctx)
+    prompt(PARENT, "hello")
+    emit("session.execution.started", { sessionID: PARENT })
+    before(PARENT, "subagent", "call_1", { agent: "explore", prompt: "look" })
+    await settle(3)
+    emit("session.execution.started", { sessionID: CHILD })
+    prompt(CHILD, "look")
+    before(CHILD, "read", "call_c", { path: "a.txt" })
+    after(CHILD, "read", "call_c", { path: "a.txt" }, { status: "completed", result: { content: [{ type: "text", text: "A" }] } })
+    await settle(8)
+    emit("session.execution.succeeded", { sessionID: CHILD })
+    await settle(11)
+    after(PARENT, "subagent", "call_1", { agent: "explore", prompt: "look" }, { status: "completed", result: { content: "done" } })
+    before(PARENT, "bash", "call_2", { command: "false" })
+    after(PARENT, "bash", "call_2", { command: "false" }, { status: "error", error: { message: "exit 1" } })
+    emit("session.execution.succeeded", { sessionID: PARENT })
+    await settle(16)
+    // A late duplicate of the first run's end must not close the next run.
+    emit("session.execution.succeeded", { sessionID: PARENT }, location, Date.now() - 1000)
+    emit("session.execution.started", { sessionID: "ses_elsewhere0000000000000" }, { directory: "/elsewhere" })
+    prompt(OUTSIDE, "not in git")
+    prompt(PARENT, "again")
+    await settle(18)
+    emit("session.execution.interrupted", { sessionID: PARENT, reason: "user" })
+    await settle(20)
+    stop()
+    """
+)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+@unittest.skipIf(os.name == "nt", "the fake agent-strace is a shell script")
+class TestOpenCodePlugin(unittest.TestCase):
+    """Run the shipped plugin in Node against a fake OpenCode and the real hook."""
+
+    def test_records_runs_subagents_and_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            repo = tmp / "repo"
+            (repo / ".git").mkdir(parents=True)
+            outside = tmp / "outside"
+            outside.mkdir()
+            log = tmp / "hooks.log"
+            bin_path = tmp / "agent-strace"
+            bin_path.write_text(
+                "#!/bin/sh\n"
+                f'"{sys.executable}" -m agent_trace.entry "$@"\n'
+                "code=$?\n"
+                f'echo "$4 $code" >> "{log}"\n'
+                "exit $code\n",
+                encoding="utf-8",
+            )
+            bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR)
+            plugin = tmp / "agent-trace.mjs"
+            plugin.write_text(opencode_setup.render_plugin(None), encoding="utf-8")
+            harness = tmp / "harness.mjs"
+            harness.write_text(_HARNESS, encoding="utf-8")
+            env = {
+                key: value for key, value in os.environ.items()
+                if not key.startswith(("AGENT_TRACE", "AGENT_STRACE"))
+            }
+            env.update(
+                AGENT_STRACE_BIN=str(bin_path),
+                PYTHONPATH=os.pathsep.join([str(ROOT / "src"), env.get("PYTHONPATH", "")]),
+                HOME=str(tmp),
+            )
+            proc = subprocess.run(
+                ["node", str(harness), plugin.as_uri(), str(repo), str(outside), str(log)],
+                env=env, capture_output=True, text=True, timeout=120,
+            )
+            lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            self.assertEqual(proc.returncode, 0, proc.stderr + "\n" + "\n".join(lines))
+            self.assertEqual([line.split()[1] for line in lines], ["0"] * len(lines), lines)
+            self.assertNotIn("agent-trace:", proc.stderr)
+            self.assertFalse((outside / ".agent-traces").exists())
+
+            store = TraceStore(repo / ".agent-traces")
+            parent = store.load_events(local(PARENT))
+            kinds = [e.event_type for e in parent]
+            self.assertEqual(kinds.count(EventType.SESSION_START), 2)
+            self.assertEqual(kinds.count(EventType.SESSION_END), 2)
+            starts = [e.data.get("source") for e in parent if e.event_type == EventType.SESSION_START]
+            self.assertEqual(starts, ["startup", "resume"])
+            ends = [e.data.get("reason") for e in parent if e.event_type == EventType.SESSION_END]
+            self.assertEqual(ends, ["completed", "interrupted"])
+            replies = [e.data for e in parent if e.event_type == EventType.ASSISTANT_RESPONSE]
+            self.assertIn("parent reply", json.dumps(replies))
+            self.assertEqual(kinds.count(EventType.ERROR), 1)
+            [link] = [e for e in parent if e.event_type == EventType.SUBAGENT_START]
+            self.assertEqual(link.data["child_link"], "linked")
+            self.assertEqual(kinds.count(EventType.SUBAGENT_STOP), 1)
+
+            meta = store.load_meta(local(PARENT))
+            self.assertEqual(meta.agent_name, "opencode")
+            self.assertIsNotNone(meta.ended_at)
+            child = store.load_meta(local(CHILD))
+            self.assertEqual(child.parent_session_id, local(PARENT))
+            [call] = [e for e in parent if e.event_type == EventType.TOOL_CALL and "subagent" in json.dumps(e.data)]
+            self.assertEqual(child.parent_event_id, call.event_id)
+            child_events = store.load_events(local(CHILD))
+            self.assertIn("child reply", json.dumps([e.data for e in child_events]))
+            self.assertIsNotNone(child.ended_at)
+
+
+if __name__ == "__main__":
+    unittest.main()

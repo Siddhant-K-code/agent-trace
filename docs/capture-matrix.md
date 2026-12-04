@@ -31,6 +31,7 @@ versioned, reproducible provider fixture for the adapter contract.
 | OpenAI Codex | `agent-strace setup --cli codex` | start + end | captured | captured | provider-defined | verified, 0.167.0-alpha.3.2 |
 | GitHub Copilot CLI | `agent-strace setup --cli copilot` | start + end, first prompt can arrive before start | prompt only | captured | provider-defined; errors captured | verified, 1.0.107 |
 | GitHub Copilot cloud agent | `agent-strace setup --cli copilot-cloud` | **partial**: start + end per job, only when streamed to a collector | prompt only | captured | provider-defined; errors captured | unverified |
+| OpenCode | `agent-strace setup --cli opencode` | **partial**: start + end per run | captured | captured | provider-defined; errors captured | unverified |
 | Entire checkpoints | none: read by `agent-strace review --entire` and `import --entire` | written by agent-strace, not recorded | captured, from the compact transcript | captured | provider-defined | unverified |
 
 ## Claude Code
@@ -159,6 +160,34 @@ Coverage is **partial**, and the entry is **unverified**: no live cloud agent jo
   - Workflow artifact or pull request attachment upload
 - Known gaps: the Copilot CLI gaps for `agentStop` text, model and token usage, tool call IDs, and file and command activity also apply. Recorded sessions name the `github-copilot` agent, so `health` and evidence reports apply the GitHub Copilot CLI entry rather than this one.
 
+## OpenCode
+
+Coverage is **partial**, and the entry is **unverified**: no OpenCode session has been recorded for a [verification run](#verification-policy). OpenCode has no command hooks. `agent-strace setup --cli opencode` installs a plugin that OpenCode loads on its own; see [OpenCode setup](setup.md#opencode).
+
+- Config: `~/.config/opencode/plugins/agent-trace.js`, under `$OPENCODE_CONFIG_DIR` or `$XDG_CONFIG_HOME/opencode` when set. Setup backs up a different `agent-trace.js` it did not write to `agent-trace.js.agent-strace.bak`, and never overwrites that backup.
+- Rollback: delete the file, or add `"-agent-trace"` to `"plugins"` in `opencode.json` to turn it off without deleting it.
+- Transport: the plugin runs `agent-strace hook --provider opencode` with each event on stdin. Sessions are labelled `opencode`, and `health` applies this entry.
+- Scope: only sessions whose directory is in a git repository are recorded, because [`review`](review.md) matches sessions to branches. Set `AGENT_STRACE_OPENCODE_SCOPE=all` in OpenCode's environment to record every session.
+- Captured (`captured_signals`):
+  - Session start when a run begins, with source resume for a session recorded before (session.execution.started)
+  - User prompts (prompt hook)
+  - Tool calls with tool name and arguments (tool.execute.before)
+  - Tool results and failed tool calls (tool.execute.after)
+  - The last assistant reply and the run outcome when a run ends (session.execution.succeeded, failed or interrupted)
+  - Session end when a run ends, or when the session is deleted or archived
+  - Subagent start and stop in the parent's trace, with the child session linked to its parent
+- Runs: an OpenCode session never ends; it waits for the next prompt. The plugin records each run (one prompt and the agent's work on it) as a `session_start` and `session_end` pair in the same trace. The first run starts the session, later runs resume it, and the end reason is `completed`, `error`, `interrupted`, `deleted` or `archived`. While a run is in progress, `health` reports the session as still active.
+- Subagents: OpenCode runs a subagent in a child session with its own ID. The plugin records the child as its own session, adds `subagent_start` and `subagent_stop` events to the parent's trace, and links the child's `meta.json` to the parent, as for [GitHub Copilot CLI](#github-copilot-cli). [`tree`](commands.md#tree) and `replay --expand-subagents` then show the child under its parent.
+- Not captured (`not_captured_signals`):
+  - Model name, token usage and reasoning
+  - Sessions outside a git repository, unless AGENT_STRACE_OPENCODE_SCOPE=all
+  - Tool calls that a provider runs itself, such as the subagent tool under the claude-agent provider, which do not pass through OpenCode's tool hooks
+  - Events from an OpenCode version whose plugin API differs from 2.4
+- Known gaps:
+  - Not verified with a recorded OpenCode session. The plugin follows the OpenCode 2.4 plugin and event API, and tests replay the hook payloads it sends.
+  - OpenCode sessions have no end. Each run (one prompt and the agent's work on it) is recorded as a start and end pair, so a session that is still running shows as active and a later prompt resumes it.
+  - A subagent session is linked to its parent only when the parent session is recorded too.
+
 ## Entire checkpoints
 
 Entire records agent sessions as git checkpoints. `agent-strace review --entire --commits RANGE` reads the checkpoints that `Entire-Checkpoint` trailers in the range name as sessions, and [`agent-strace import --entire`](commands.md#entire-checkpoints) stores them in the trace store; nothing is installed. Every session read this way is graded `partial`: see [sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint). The entry is **unverified**: the unit tests build checkpoints from Entire's format in temporary repositories, and a weekly [format drift check](#format-drift-check) reads checkpoints that real Entire releases write from a synthetic session, but no agent session has been recorded with Entire for a [verification run](#verification-policy). For the reviewer workflow, in CI and in a local clone, see [Review PRs from Entire users](review.md#review-prs-from-entire-users).
@@ -227,6 +256,7 @@ published matrix.
 | codex | captured | captured | captured | captured | captured | provider_defined | provider_defined | provider_defined | captured | verified |
 | copilot | captured | captured | captured | unavailable | captured | provider_defined | provider_defined | captured | captured | verified |
 | copilot-cloud | captured | captured | captured | unavailable | captured | provider_defined | provider_defined | captured | captured | unverified |
+| opencode | captured | captured | captured | captured | captured | provider_defined | provider_defined | captured | captured | unverified |
 | entire | provider_defined | provider_defined | captured | captured | captured | provider_defined | provider_defined | provider_defined | unavailable | unverified |
 
 An entry with incomplete coverage may also set `coverage_status` to `partial` and list `captured_signals` and `not_captured_signals`: plain-language lists of what the template records and what it cannot. They are documentation for readers and are not read by `health` or `validate`. `copilot-cloud` is the only partial entry.

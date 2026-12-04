@@ -120,6 +120,7 @@ The packet leaves out prompts, responses, commands, paths, and tool values unles
 | OpenAI Codex | Prompts, responses, tool calls; tokens from 0.164.0. A failed shell command is a result. |
 | GitHub Copilot CLI | Prompts and tool calls. No response text, model, or tokens. |
 | Copilot cloud agent | Partial and unverified, only through a [collector](docs/copilot-cloud-agent.md). |
+| OpenCode | A [plugin](docs/setup.md#opencode): prompts, tool calls, final replies, subagents. Unverified. |
 | Gemini CLI, Cursor | Hooks via [setup](docs/setup.md); not in the capture matrix yet. |
 
 Details: [capture matrix](docs/capture-matrix.md). Plugins install the hooks plus a skill that runs `review` before a pull request opens:

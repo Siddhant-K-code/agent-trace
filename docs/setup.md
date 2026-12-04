@@ -9,7 +9,7 @@ Three ways to capture agent sessions. Pick the one that matches your agent.
 To install capture once per machine for every developer, with metadata-only
 defaults, see [Platform-team install](platform-install.md).
 
-Captures only the lifecycle events each CLI exposes through its hooks, so coverage differs by provider. For example, GitHub Copilot CLI hooks carry no response text, and Claude Code hooks report no token usage. The [capture matrix](capture-matrix.md) lists what Claude Code, Codex and Copilot CLI hooks capture, their known gaps and the provider version each entry was verified with. Gemini CLI and Cursor are not in the matrix; Cursor coverage depends on the native events Cursor emits.
+Captures only the lifecycle events each CLI exposes through its hooks, so coverage differs by provider. For example, GitHub Copilot CLI hooks carry no response text, and Claude Code hooks report no token usage. The [capture matrix](capture-matrix.md) lists what Claude Code, Codex, Copilot CLI and the OpenCode plugin capture, their known gaps and the provider version each entry was verified with. Gemini CLI and Cursor are not in the matrix; Cursor coverage depends on the native events Cursor emits.
 
 Claude Code users can install the
 [native AgentTrace plugin](claude-code-plugin.md) instead of copying hook
@@ -382,6 +382,28 @@ For a machine-wide install through Copilot CLI policy hooks, see [Platform-team 
 #### Copilot cloud agent
 
 Copilot cloud agent does not run user-level hooks or plugins. `agent-strace setup --cli copilot-cloud` writes `.github/hooks/agent-strace.json` and `.github/hooks/agent-strace-cloud.sh` at the repository root. Merge them to the default branch, then set the `AGENT_STRACE_ENDPOINT` and `AGENT_STRACE_AUTH_KEY` Agents secrets for an [`agent-strace server`](server.md) collector that the cloud agent firewall allows. Without a collector, events are lost when the sandbox ends. Coverage is partial and not verified in a live job; see [Copilot cloud agent capture](copilot-cloud-agent.md).
+
+### OpenCode
+
+OpenCode has no command hooks; it loads plugins from its config folder. `agent-strace setup --cli opencode` writes a plugin to `~/.config/opencode/plugins/agent-trace.js` (under `$OPENCODE_CONFIG_DIR` or `$XDG_CONFIG_HOME/opencode` when set). Restart OpenCode to load it.
+
+```bash
+agent-strace setup --cli opencode
+```
+
+The plugin:
+
+- Sends each session's prompts, tool calls, tool results, failed tools and final reply to `agent-strace hook --provider opencode`. Traces go to `.agent-traces/` in the session's directory and are labelled `opencode`.
+- Records each run (one prompt and the agent's work on it) as a session start and end pair. An OpenCode session never ends, so this is what lets `health` tell a finished session from a running one. The next prompt resumes the same trace.
+- Records a subagent's child session on its own and links it to the parent session, so `tree` and `replay --expand-subagents` show it under the parent.
+- Adds the `/trace-review` command and an `agent_trace_review` tool, which run `agent-strace review` on the current branch before a pull request.
+- Records only sessions in a git repository, because `review` matches sessions to branches. Set `AGENT_STRACE_OPENCODE_SCOPE=all` in OpenCode's environment to record every session.
+
+The plugin runs `AGENT_STRACE_BIN` when set, else the `agent-strace` setup found on `PATH`, else `~/.local/bin/agent-strace`, else `agent-strace`. Re-run setup after upgrading agent-strace, or to change `--redact`/`--no-redact`. Setup replaces a plugin it wrote, and backs up a different `agent-trace.js` once as `agent-trace.js.agent-strace.bak`.
+
+Setup also prints an `opencode.json` entry that adds [`agent-strace mcp`](mcp.md), so you can ask about traces from OpenCode chat. It does not edit `opencode.json`.
+
+To turn the plugin off without deleting it, add `"-agent-trace"` to `"plugins"` in `opencode.json`. To remove it, delete the file. Coverage is unverified; see the [capture matrix](capture-matrix.md#opencode).
 
 Stop and session-end coverage is provider-defined. agent-strace records these hooks when the agent CLI emits them, including empty stop payloads, but it cannot force an agent to emit a stop hook for every UI action such as deleting a conversation or interrupting a run.
 
