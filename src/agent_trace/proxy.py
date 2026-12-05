@@ -24,6 +24,7 @@ proxy cannot trace is still forwarded, and the next one is traced as usual.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import select
@@ -36,10 +37,12 @@ import time
 from collections.abc import Mapping
 from typing import IO, Any, Callable
 
+from .audit import _is_sensitive
 from .event_data import list_field, number_field, object_field, str_field
 from .models import EventType, SessionMeta, TraceEvent
 from .masking import MaskingConfig, mask_event_data
 from .pairing import TOOL_RESPONSE_TYPES, KeyedPairer, link_response
+from .redact import redact_data_with_status, redaction_enabled
 from .store import TraceStore
 
 
@@ -208,6 +211,36 @@ def _classify_message(msg: Any, direction: str) -> TraceEvent | None:
                 if failed:
                     data["is_error"] = True
                 return TraceEvent(event_type=EventType.TOOL_RESULT, data=data)
+            # MCP resources/read responses contain a contents array
+            contents = list_field(result, "contents", [])
+            if contents:
+                texts = [str_field(c, "text", "") for c in contents if isinstance(c, Mapping)]
+                uris = [
+                    str_field(c, "uri", "")
+                    for c in contents
+                    if isinstance(c, Mapping) and str_field(c, "uri", "")
+                ]
+                uri = uris[0] if uris else ""
+                full_text = "\n".join(t for t in texts if t)
+                raw_bytes = full_text.encode("utf-8")
+                read_meta: dict[str, Any] = {}
+                if uri:
+                    read_meta["url"] = uri
+                read_meta["bytes"] = len(raw_bytes)
+                is_secret = any(_is_sensitive(u) for u in uris)
+                content_redacted = False
+                if redaction_enabled() and full_text:
+                    _, content_redacted = redact_data_with_status(full_text)
+                if not is_secret and not content_redacted:
+                    read_meta["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+                return TraceEvent(
+                    event_type=EventType.TOOL_RESULT,
+                    data={
+                        "request_id": msg_id,
+                        "content_preview": _truncate(full_text, 200),
+                        "read": read_meta,
+                    },
+                )
 
     # Notifications (no id)
     if direction == "server_to_agent" and method:
@@ -298,7 +331,7 @@ def _trace_message(
                 link_response(event, call_event.event_id, call_event.timestamp)
         emit(event)
         # Kept only once emitted, so no response links to a call the trace lacks.
-        if event.event_type == EventType.TOOL_CALL:
+        if event.event_type in (EventType.TOOL_CALL, EventType.FILE_READ):
             calls.add(key, event)
     except Exception as exc:
         _note_untraced(type(exc).__name__, note)
