@@ -1,6 +1,6 @@
 # Platform-team install
 
-This guide is for a platform or IT team that wants AgentTrace capture on every
+This guide is for a platform or IT team that wants agent-trace capture on every
 developer machine, installed once by an administrator, without per-developer
 setup. It covers GitHub Copilot CLI policy hooks and Claude Code managed
 settings. The default is metadata-only capture with secret redaction on.
@@ -33,7 +33,7 @@ Source: [GitHub Copilot hooks reference, Policy hooks](https://docs.github.com/e
   "Policy hooks are not affected".
 - Policy hooks always run on the host, even when the session sandbox is on.
 - Hooks from all sources (policy, user, project, plugins) are combined, and
-  every entry runs. Policy hooks do not stop user-level AgentTrace hooks from
+  every entry runs. Policy hooks do not stop user-level agent-trace hooks from
   also running.
 - Failure behavior: a `preToolUse` command hook that crashes or exits non-zero
   denies the tool call. A hook that times out is skipped (fail-open), and this
@@ -92,7 +92,7 @@ Sources: [Managed settings](https://code.claude.com/docs/en/managed-settings),
   managed settings bind Claude Code only. See
   [What a developer can change](https://code.claude.com/docs/en/managed-settings#what-a-developer-can-change).
 
-## What AgentTrace installs
+## What agent-trace installs
 
 `agent-strace setup --managed` prints a hooks file and the path to install it
 at. It writes nothing. The printed hooks:
@@ -128,7 +128,7 @@ Secret redaction is always on in this mode. `AGENT_TRACE_NO_REDACT` and
 `AGENT_STRACE_NO_REDACT` in the user's environment are ignored, and
 `session_start` records `"redaction": "on"`.
 
-The session's `meta.json` still holds the attribution AgentTrace records for
+The session's `meta.json` still holds the attribution agent-trace records for
 every session: OS user, hostname, process ancestry, git remote URL, branch,
 commit, and working directory. Treat traces as identifying data.
 
@@ -194,18 +194,18 @@ To send events to a central [collector](server.md) instead of each project's
 `"env": {"AGENT_STRACE_ENDPOINT": "https://collector.example.com"}`. Remote
 events get the same metadata-only transform and redaction.
 
-### 4. Remove per-user AgentTrace hooks
+### 4. Remove per-user agent-trace hooks
 
-Managed hooks run in addition to user hooks. A developer's own AgentTrace hooks
+Managed hooks run in addition to user hooks. A developer's own agent-trace hooks
 would record the same session again, with full content. Remove:
 
 - `~/.copilot/hooks/agent-strace.json` (or under `$COPILOT_HOME`);
 - the `agent-strace@agent-trace` Copilot CLI plugin, which bundles hooks;
-- AgentTrace hooks in `~/.claude/settings.json` and project settings.
+- agent-trace hooks in `~/.claude/settings.json` and project settings.
 
 For Claude Code, `allowManagedHooksOnly: true` in managed settings stops
 user, project, and plugin hooks from running. It applies to all hooks, not only
-AgentTrace, so treat it as a policy decision. Copilot CLI has no equivalent.
+agent-trace, so treat it as a policy decision. Copilot CLI has no equivalent.
 
 ## Verify
 
@@ -223,13 +223,13 @@ It fails (exit 1) when:
   JSON;
 - a hooks file or its directory is not owned by root or is group- or
   world-writable (POSIX);
-- an event is missing its AgentTrace hook, has more than one, or the hook is not
+- an event is missing its agent-trace hook, has more than one, or the hook is not
   the metadata-only exec-form handler that `setup --managed` prints;
 - the executable is missing or reports a different version;
 - Claude Code managed settings set `disableAllHooks: true`.
 
-It warns, without failing, when user-level AgentTrace hooks also exist, when
-an enabled AgentTrace Copilot CLI plugin is installed (`--cli copilot`), or when
+It warns, without failing, when user-level agent-trace hooks also exist, when
+an enabled agent-trace Copilot CLI plugin is installed (`--cli copilot`), or when
 the executable itself is not root-owned. It does not check the Windows
 Registry, server-managed settings, MDM profiles, Claude Code plugins, or
 repository hooks.
@@ -288,5 +288,5 @@ in the current project. See [live capture verification](setup.md#live-capture-ve
 - **Content outside hooks.** Hooks only see what the vendor sends, so events the
   vendor does not emit are not recorded. Content the vendor does send, such as a
   subagent's final response, is replaced by `[OMITTED]` in metadata-only mode.
-- **Not a security boundary.** AgentTrace records what agents did. It does not
+- **Not a security boundary.** agent-trace records what agents did. It does not
   block or approve actions.

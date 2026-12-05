@@ -655,7 +655,7 @@ _PLUGIN_OFF = f'[plugins."{_PLUGIN_KEY}"]\nenabled = false\n'
 
 
 class CodexPluginTests(unittest.TestCase):
-    """An enabled AgentTrace Codex plugin stands in for $CODEX_HOME/hooks.json. Codex never runs."""
+    """An enabled agent-trace Codex plugin stands in for $CODEX_HOME/hooks.json. Codex never runs."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -738,7 +738,7 @@ class CodexPluginTests(unittest.TestCase):
         status, out, err = self._run()
         self.assertEqual((status, out), (1, ""))
         self.assertIn(
-            f"Checked the hooks of the AgentTrace Codex plugin {_PLUGIN_KEY}: {self.plugin_hooks}\n", err
+            f"Checked the hooks of the agent-trace Codex plugin {_PLUGIN_KEY}: {self.plugin_hooks}\n", err
         )
         self.assertIn("Codex hooks are disabled in", err)
 
@@ -750,7 +750,7 @@ class CodexPluginTests(unittest.TestCase):
         status, out, err = self._run()
         self.assertEqual((status, out), (1, ""))
         self.assertIn(
-            f"Checked the hooks of the AgentTrace Codex plugin {_PLUGIN_KEY}: {self.plugin_hooks}\n"
+            f"Checked the hooks of the agent-trace Codex plugin {_PLUGIN_KEY}: {self.plugin_hooks}\n"
             "Setup verification failed: SessionEnd: missing ",
             err,
         )
@@ -781,7 +781,7 @@ class CodexPluginTests(unittest.TestCase):
                     status, _, err = self._run(parser)
                     self.assertEqual(status, 1)
                     self.assertIn(f"Missing Codex hooks config: {self.hooks_path}.", err)
-                    self.assertNotIn("AgentTrace Codex plugin", err)
+                    self.assertNotIn("agent-trace Codex plugin", err)
 
         self._config(_PLUGIN_ON)
         self._write_json(self.plugin_hooks, {"hooks": {"Stop": [{"hooks": [
@@ -793,7 +793,7 @@ class CodexPluginTests(unittest.TestCase):
         enabled = (
             _PLUGIN_ON,
             f"[plugins.'{_PLUGIN_KEY}']\nenabled = true\n",
-            f'[ plugins . "{_PLUGIN_KEY}" ] # AgentTrace\nenabled=true # on\n',
+            f'[ plugins . "{_PLUGIN_KEY}" ] # agent-trace\nenabled=true # on\n',
             f'[plugins]\n"{_PLUGIN_KEY}" = {{ enabled = true }}\n',
             f'[plugins]\n"{_PLUGIN_KEY}".enabled = true\n',
             f'plugins."{_PLUGIN_KEY}".enabled = true\n',
@@ -903,8 +903,8 @@ class CodexPluginTests(unittest.TestCase):
         cases = (
             ({"note": "x"}, 1),
             ({"description": 5}, 1),
-            ({"description": ["AgentTrace"]}, 1),
-            ({"description": "AgentTrace"}, 0),
+            ({"description": ["agent-trace"]}, 1),
+            ({"description": "agent-trace"}, 0),
             ({"description": None}, 0),
         )
         for extra, expected in cases:
@@ -950,7 +950,7 @@ class CodexPluginTests(unittest.TestCase):
                 "restore the hooks.json you had before agent-strace setup: "
                 f"cp {shlex.quote(str(self.backup))} {hooks}",
             ),
-            (agenttrace, agenttrace, f"run: rm {hooks}"),  # This backup has AgentTrace hooks too.
+            (agenttrace, agenttrace, f"run: rm {hooks}"),  # This backup has agent-trace hooks too.
             (mixed, user_hooks, delete),
             (described, None, delete),  # rm would delete the description too.
             (user_hooks, None, None),
@@ -966,7 +966,7 @@ class CodexPluginTests(unittest.TestCase):
                 self.assertEqual(status, 0)
                 self.assertIn(f"plugin:     {_PLUGIN_KEY} ({self.root})\n", out)
                 expected = "" if cleanup is None else (
-                    f"Warning: {self.hooks_path} also has AgentTrace hooks, so Codex records every "
+                    f"Warning: {self.hooks_path} also has agent-trace hooks, so Codex records every "
                     f"event twice. To keep only {self.hooks_path}, run "
                     f"`codex plugin remove {_PLUGIN_KEY}`. To keep only the plugin, {cleanup}\n"
                 )
@@ -998,7 +998,7 @@ class CodexPluginTests(unittest.TestCase):
         self.assertIn(f"plugin:     {_PLUGIN_KEY} ({self.root})\n", out)
         self.assertEqual(
             err,
-            f"Warning: The AgentTrace Codex plugins {_PLUGIN_KEY} and agent-strace@mirror are both "
+            f"Warning: The agent-trace Codex plugins {_PLUGIN_KEY} and agent-strace@mirror are both "
             f"enabled, so Codex records every event twice. To keep only {_PLUGIN_KEY}, run "
             "`codex plugin remove agent-strace@mirror`.\n",
         )
@@ -1029,7 +1029,7 @@ class CodexPluginTests(unittest.TestCase):
                     self.assertIsNone(status)
                     self.assertEqual(sorted(p.name for p in self.codex.iterdir()), ["config.toml", "plugins"])
                     self.assertIn(
-                        f"Found the AgentTrace Codex plugin {_PLUGIN_KEY} at {self.root}. "
+                        f"Found the agent-trace Codex plugin {_PLUGIN_KEY} at {self.root}. "
                         "It already registers the agent-strace hooks.\n"
                         f"Did not write {self.hooks_path}: Codex would run both and record every "
                         f"event twice.\nTo use {self.hooks_path} instead, run "
@@ -1070,7 +1070,7 @@ class CodexPluginTests(unittest.TestCase):
         self.assertEqual(self.hooks_path.read_bytes(), before)
         self.assertFalse(self.backup.exists())
         self.assertIn(
-            f"{self.hooks_path} already has AgentTrace hooks, which duplicate the plugin hooks. "
+            f"{self.hooks_path} already has agent-trace hooks, which duplicate the plugin hooks. "
             f"To keep only the plugin, run: rm {shlex.quote(str(self.hooks_path))}\n",
             err,
         )
@@ -1087,7 +1087,7 @@ class CodexPluginTests(unittest.TestCase):
                 self.assertTrue(self.hooks_path.is_file())
                 self.assertIn("--provider codex", out)
                 self.assertIn("Codex hook checklist", err)
-                self.assertNotIn("AgentTrace Codex plugin", err)
+                self.assertNotIn("agent-trace Codex plugin", err)
 
 
 class ClaudeSetupVerifyTests(unittest.TestCase):
@@ -1206,9 +1206,9 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
             ("{", "Cannot read valid Claude Code user settings JSON at"),
             ("[]", "the top level must be a JSON object"),
             ({"hooks": []}, "hooks must be an object"),
-            ("", "No AgentTrace hooks in Claude Code user settings"),
-            ({"model": "opus"}, "No AgentTrace hooks in Claude Code user settings"),
-            (unrelated, "No AgentTrace hooks in Claude Code user settings"),
+            ("", "No agent-trace hooks in Claude Code user settings"),
+            ({"model": "opus"}, "No agent-trace hooks in Claude Code user settings"),
+            (unrelated, "No agent-trace hooks in Claude Code user settings"),
         ):
             with self.subTest(settings=settings):
                 self.assertIn(expected, self._problems(settings))
@@ -1224,7 +1224,7 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
             (lambda h: h.pop("SessionEnd"), "SessionEnd: missing"),
             (lambda h: h.setdefault("Notification", []).append(stale), "stale or unexpected"),
             (lambda h: h["PostToolUse"].append(h["PreToolUse"][0]), "assigned to the wrong event"),
-            (lambda h: h["Stop"].append(h["Stop"][0]), "duplicate AgentTrace hook command"),
+            (lambda h: h["Stop"].append(h["Stop"][0]), "duplicate agent-trace hook command"),
             (lambda h: h["Stop"][0]["hooks"][0].update(type="http"), "has handler type 'http'"),
             (lambda h: h.update(Stop={}), "Stop: hooks must be a list."),
         ):
@@ -1278,7 +1278,7 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
         settings = self._hooks()
         settings["hooks"]["Stop"] = self._hooks(redact=True)["hooks"]["Stop"]
         self.assertIn(
-            "Claude Code AgentTrace hooks use inconsistent redaction modes: default, redact.",
+            "Claude Code agent-trace hooks use inconsistent redaction modes: default, redact.",
             self._problems(settings),
         )
 
@@ -1354,7 +1354,7 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
                 problems = self._problems(self._hooks())
                 if expected:
                     self.assertIn(f"Claude Code managed settings {self.managed_path} {expected}", problems)
-                    self.assertIn(f"the AgentTrace hooks in {self.settings_path} are blocked", problems)
+                    self.assertIn(f"the agent-trace hooks in {self.settings_path} are blocked", problems)
                 else:
                     self.assertEqual(problems, "")
 
@@ -1415,12 +1415,12 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
         self._write(self.project_path, self._hooks())
         status, out, _ = self._verify()
         self.assertEqual(status, 0)
-        self.assertIn(f"project:    {self.project_path} (found; 7 AgentTrace hooks identical to user settings)", out)
+        self.assertIn(f"project:    {self.project_path} (found; 7 agent-trace hooks identical to user settings)", out)
 
         self._write(self.local_path, self._hooks(redact=True))
         problems = self._problems()
         self.assertIn(
-            f"Claude Code local settings {self.local_path} have AgentTrace hooks for PostToolUse, "
+            f"Claude Code local settings {self.local_path} have agent-trace hooks for PostToolUse, "
             "PostToolUseFailure, PreToolUse, SessionEnd, SessionStart, Stop, UserPromptSubmit "
             "that are not exact copies of the user settings hooks.",
             problems,
@@ -1431,7 +1431,7 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
         changed = self._hooks()
         changed["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = 5
         self._write(self.project_path, changed)
-        self.assertIn("have AgentTrace hooks for PreToolUse that are not exact copies", self._problems())
+        self.assertIn("have agent-trace hooks for PreToolUse that are not exact copies", self._problems())
         self._write(self.project_path, "{")
         self.assertIn(f"Cannot read valid Claude Code project settings JSON at {self.project_path}", self._problems())
         self.project_path.unlink()
@@ -1441,14 +1441,14 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
         self._write(self.managed_path, self._hooks())
         status, out, _ = self._verify()
         self.assertEqual(status, 0)
-        self.assertIn("(1 file read; 7 AgentTrace hooks identical to user settings)", out)
+        self.assertIn("(1 file read; 7 agent-trace hooks identical to user settings)", out)
 
     def test_project_only_hooks_fail_and_point_to_user_settings(self):
         self._write(self.settings_path, {})
         self._write(self.project_path, self._hooks())
         problems = self._problems()
-        self.assertIn(f"No AgentTrace hooks in Claude Code user settings {self.settings_path}", problems)
-        self.assertIn(f"Claude Code project settings {self.project_path} have AgentTrace hooks", problems)
+        self.assertIn(f"No agent-trace hooks in Claude Code user settings {self.settings_path}", problems)
+        self.assertIn(f"Claude Code project settings {self.project_path} have agent-trace hooks", problems)
 
     def test_project_settings_that_are_the_user_settings_are_not_read_twice(self):
         user_dir = self.project / ".claude"
@@ -1538,7 +1538,7 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
         self._install()
         with patch("agent_trace.setup_verify.shutil.which", return_value=None):
             self.assertIn(
-                "The agent-strace executable is not on PATH. Install this AgentTrace release "
+                "The agent-strace executable is not on PATH. Install this agent-trace release "
                 "into the same environment used by Claude Code.",
                 self._problems(),
             )
@@ -1546,7 +1546,7 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
             "agent_trace.setup_verify.subprocess.run",
             return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="agent-strace 0.1.0\n", stderr=""),
         ):
-            self.assertIn("AgentTrace CLI version mismatch", self._problems())
+            self.assertIn("agent-trace CLI version mismatch", self._problems())
 
     def test_entry_point_records_claude_verify_in_telemetry(self):
         with patch.object(
@@ -1716,7 +1716,7 @@ class ManagedSetupTests(unittest.TestCase):
     def test_copilot_verify_fails_without_policy(self):
         status, out, err = self._cmd(verify=True)
         self.assertEqual((status, out), (1, ""))
-        self.assertIn("No AgentTrace policy hooks", err)
+        self.assertIn("No agent-trace policy hooks", err)
 
     def test_copilot_verify_fails_on_ownership(self):
         path, _ = self._install("copilot")
@@ -1732,7 +1732,7 @@ class ManagedSetupTests(unittest.TestCase):
         path.write_text(json.dumps(config), encoding="utf-8")
         status, _, err = self._cmd(verify=True)
         self.assertEqual(status, 1)
-        self.assertIn("missing AgentTrace hook for sessionEnd", err)
+        self.assertIn("missing agent-trace hook for sessionEnd", err)
         self.assertIn("preToolUse is not the metadata-only handler", err)
 
     def test_copilot_verify_fails_on_duplicate_hooks(self):
@@ -1763,7 +1763,7 @@ class ManagedSetupTests(unittest.TestCase):
         ]}}), encoding="utf-8")
         status, _, err = self._cmd(verify=True)
         self.assertEqual(status, 0)
-        self.assertIn(f"Warning: User-level AgentTrace hooks in {user}", err)
+        self.assertIn(f"Warning: User-level agent-trace hooks in {user}", err)
 
     def test_copilot_verify_warns_on_installed_plugin(self):
         self._install("copilot")
@@ -1775,7 +1775,7 @@ class ManagedSetupTests(unittest.TestCase):
         ]}}), encoding="utf-8")
         status, _, err = self._cmd(verify=True)
         self.assertEqual(status, 0)
-        self.assertIn(f"Warning: The AgentTrace Copilot CLI plugin at {plugin}", err)
+        self.assertIn(f"Warning: The agent-trace Copilot CLI plugin at {plugin}", err)
 
     def test_claude_verify_passes_and_reports_lock(self):
         self._install("claude")
@@ -1822,7 +1822,7 @@ class ManagedSetupTests(unittest.TestCase):
     def test_claude_verify_fails_when_nothing_installed(self):
         status, _, err = self._cmd(cli="claude", verify=True)
         self.assertEqual(status, 1)
-        self.assertIn("No AgentTrace exec-form hooks", err)
+        self.assertIn("No agent-trace exec-form hooks", err)
 
 
 class PosixOwnerProblemTests(unittest.TestCase):

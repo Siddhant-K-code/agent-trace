@@ -237,7 +237,7 @@ class LiveSetupVerifyTests(unittest.TestCase):
         self.assertIn("Live capture verification failed:", err)
         self.assertIn("No recorded OpenAI Codex session", err)
         self.assertIn("configuration is installed", err)
-        self.assertIn("trust the AgentTrace commands in /hooks", err)
+        self.assertIn("trust the agent-trace commands in /hooks", err)
         self.assertIn("--session SESSION_ID", err)
 
     def test_stale_setup_fails_before_recorded_evidence_is_accepted(self):
@@ -253,7 +253,7 @@ class LiveSetupVerifyTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(out, "")
         self.assertIn("Setup verification failed:", err)
-        self.assertIn("stale or unexpected AgentTrace hook command", err)
+        self.assertIn("stale or unexpected agent-trace hook command", err)
         self.assertNotIn("Capture evidence: observed", err)
 
     def test_empty_evidence_is_an_actionable_failure(self):

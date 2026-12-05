@@ -16,7 +16,7 @@ agent-strace cognitive-debt \
   --badge-output artifacts/cognitive-debt-badge.json
 ```
 
-One run writes both, so they describe the same report. Both files are complete static JSON. CI can upload them without an AgentTrace service.
+One run writes both, so they describe the same report. Both files are complete static JSON. CI can upload them without an agent-trace service.
 
 ## Status and coverage
 
@@ -123,7 +123,7 @@ jobs:
           cognitive-debt-window: "30d"
 ```
 
-[examples/ci/cognitive-debt-weekly.yml](../examples/ci/cognitive-debt-weekly.yml)
+[examples/ci/cognitive-debt-weekly.yml](https://github.com/Siddhant-K-code/agent-trace/blob/main/examples/ci/cognitive-debt-weekly.yml)
 is the full workflow. Team mode runs instead of the eval, the review and the
 PR comment.
 

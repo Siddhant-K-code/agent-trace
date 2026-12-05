@@ -93,7 +93,7 @@ class TestCodexPluginManifest(unittest.TestCase):
     def test_interface_listing_is_valid_and_has_no_images(self):
         listing = _manifest()["interface"]
 
-        self.assertEqual(listing["displayName"], "AgentTrace")
+        self.assertEqual(listing["displayName"], "agent-trace")
         self.assertLessEqual(len(listing["shortDescription"]), 125)
         self.assertTrue(listing["longDescription"])
         self.assertIn(listing["category"], MARKETPLACE_CATEGORIES)

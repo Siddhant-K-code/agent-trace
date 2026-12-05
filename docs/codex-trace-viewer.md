@@ -1,6 +1,6 @@
 # OpenAI Codex trace viewer and verified capture
 
-AgentTrace records Codex command-hook events into a local trace store, then
+agent-trace records Codex command-hook events into a local trace store, then
 replays them in the terminal or a self-contained HTML viewer.
 
 ## Verification is version-specific
@@ -12,8 +12,8 @@ release. The current matrix verifies `codex-cli 0.167.0-alpha.3.2`.
 
 `agent-strace setup --cli codex --verify` performs a static installation check.
 It validates the hooks file, the Codex hooks feature setting, and the local
-AgentTrace executable. The hooks file is the user-level one, or the plugin's
-when the [AgentTrace Codex plugin](codex-plugin.md) is enabled. After one
+agent-trace executable. The hooks file is the user-level one, or the plugin's
+when the [agent-trace Codex plugin](codex-plugin.md) is enabled. After one
 harmless local run, `--verify --live` adds a check of the newest matching
 recorded session. It does not start Codex or make a model request.
 
@@ -27,7 +27,7 @@ agent-strace setup --cli codex --verify --live
 
 Codex must trust each generated command hook in its Hooks UI. Headless
 `codex exec` can skip untrusted hooks without a warning. Re-run setup after
-upgrading from an older AgentTrace configuration so newer session-end,
+upgrading from an older agent-trace configuration so newer session-end,
 subagent and model-request hooks are present, then trust the hooks setup names
 as new or changed. With the Codex plugin,
 [update the plugin](codex-plugin.md#update) instead, then trust its hooks

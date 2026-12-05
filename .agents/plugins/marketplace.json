@@ -1,7 +1,7 @@
 {
   "name": "agent-trace",
   "interface": {
-    "displayName": "AgentTrace"
+    "displayName": "agent-trace"
   },
   "plugins": [
     {

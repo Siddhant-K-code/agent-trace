@@ -1,13 +1,13 @@
 # Replay Claude Code sessions
 
-AgentTrace can replay Claude Code sessions captured by hooks or imported from
+agent-trace can replay Claude Code sessions captured by hooks or imported from
 Claude Code JSONL logs. Replay shows recorded prompts, responses, tools, files,
 errors, timing, and subagent relationships when those fields exist in the
 source data.
 
 ## Capture limits
 
-AgentTrace does not capture hidden reasoning. It records only fields exposed by
+agent-trace does not capture hidden reasoning. It records only fields exposed by
 Claude Code hooks or present in an imported JSONL file. A clean replay does not
 prove that every action was captured.
 
@@ -19,7 +19,7 @@ can inspect the newest matching trace. Neither mode starts Claude Code or makes
 a model request.
 
 The shipped [Claude Code plugin](claude-code-plugin.md) packages the capture
-hooks, shared AgentTrace skill, and trace analyst agent. The Python CLI remains
+hooks, shared agent-trace skill, and trace analyst agent. The Python CLI remains
 a separate prerequisite. Static `setup --verify` checks settings-file hooks,
 not plugin hooks.
 

@@ -60,7 +60,7 @@ Install all integrations at once:
 pip install agent-strace[all-integrations]
 ```
 
-Each integration is an optional extra. The core package stays dependency-free. See [ADR-0003](../ADRs/0003-zero-runtime-dependencies.md).
+Each integration is an optional extra. The core package stays dependency-free. See [ADR-0003](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0003-zero-runtime-dependencies.md).
 
 When a model call raises, the OpenAI, Anthropic, LiteLLM, LangChain chat model and CrewAI `Agent.execute_task` integrations record an `error` event whose `parent_id` names the call's `llm_request`, so the exports report that call as failed. A call ended by cancellation, `KeyboardInterrupt` or `SystemExit` records an `llm_response` with `"status": "cancelled"` instead, and the exception is raised unchanged. See [Failed and cancelled model requests](production.md#failed-and-cancelled-model-requests).
 
@@ -396,7 +396,7 @@ What was checked, without an Azure account: otelcol-contrib 0.165.0's
 exporter, with its `IngestionEndpoint` on a local server, received
 `--protocol http/protobuf` exports and a `watch --stream-otlp` stream. The
 local server recorded what the exporter would send to Application Insights.
-[experiments/azure-monitor](../experiments/azure-monitor/RESULTS.md) has the
+[experiments/azure-monitor](https://github.com/Siddhant-K-code/agent-trace/blob/main/experiments/azure-monitor/RESULTS.md) has the
 details:
 
 - `gen_ai.agent.id` was a property of every span's envelope, subagents

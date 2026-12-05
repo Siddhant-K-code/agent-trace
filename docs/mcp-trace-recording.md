@@ -1,6 +1,6 @@
 # MCP trace recording and trace-reader server
 
-AgentTrace can proxy an MCP server to record observed JSON-RPC traffic. It can
+agent-trace can proxy an MCP server to record observed JSON-RPC traffic. It can
 also expose the resulting local trace store as a read-only MCP tool server for
 an analysis client.
 
@@ -41,7 +41,7 @@ diffing two sessions. It also exposes evidence health and skill adoption
 reports. The server opens the trace store read-only and makes no network calls.
 Configure an MCP client to launch `agent-strace mcp` as a local command.
 
-The published MCP server metadata is [`server.json`](../server.json), with
+The published MCP server metadata is [`server.json`](https://github.com/Siddhant-K-code/agent-trace/blob/main/server.json), with
 registry name `io.github.Siddhant-K-code/agent-trace` and the PyPI package
 `agent-strace`. The release workflow checks its version against the core
 package. See [MCP server setup](mcp.md) for Claude Code, Copilot CLI, Codex, and
@@ -65,10 +65,10 @@ review.
 
 ## Related documentation
 
-- [MCP recording setup](setup.md#option-2-mcp-proxy)
+- [MCP recording setup](setup.md#option-2-mcp-proxy-any-mcp-client)
 - [`record` command reference](commands.md#record)
 - [Trace-reader command](commands.md#mcp)
 - [MCP client setup and tool reference](mcp.md)
-- [Registry metadata](../server.json)
+- [Registry metadata](https://github.com/Siddhant-K-code/agent-trace/blob/main/server.json)
 - [Evidence health](evidence-health.md)
 - [Collector server](server.md)

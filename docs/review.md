@@ -1277,7 +1277,7 @@ terminal text, the Markdown, the PR comment and the JSON all say so.
 
 If a required check should not accept the author's statement, set
 `review-note: "false"`. See
-[ADR-0017](../ADRs/0017-review-evidence-git-notes.md).
+[ADR-0017](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0017-review-evidence-git-notes.md).
 
 To check a note against the sessions on your machine:
 

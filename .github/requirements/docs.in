@@ -1,0 +1,3 @@
+# Zensical for the Docs workflow, which builds docs/ into the site.
+# Not a dependency of agent-strace.
+zensical==0.1.5

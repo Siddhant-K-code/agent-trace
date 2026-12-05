@@ -1,14 +1,14 @@
 # GitHub Copilot CLI observability
 
-AgentTrace records the lifecycle events that GitHub Copilot CLI exposes through
-hooks. You can install the Copilot plugin or install only the AgentTrace hooks.
+agent-trace records the lifecycle events that GitHub Copilot CLI exposes through
+hooks. You can install the Copilot plugin or install only the agent-trace hooks.
 Do not use both at the same time because duplicate hooks can duplicate events.
 
 ## Capture limits
 
 Copilot CLI does not expose assistant response text in the recorded stop hook.
 It also does not expose model or token usage in the observed hook payloads.
-AgentTrace cannot reconstruct those fields or hidden reasoning.
+agent-trace cannot reconstruct those fields or hidden reasoning.
 
 The [capture matrix](capture-matrix.md#github-copilot-cli) names the Copilot CLI
 release last exercised and lists the current provider gaps. Other releases can
