@@ -167,7 +167,10 @@ class TestCaptureMatrix(unittest.TestCase):
         self.assertEqual(list(loaded.providers), self.matrix["providers"])
         self.assertEqual(loaded.version, "sha256:" + hashlib.sha256(raw).hexdigest())
         self.assertFalse((ROOT / "docs" / "capture-matrix.json").exists())
-        self.assertIn("../src/agent_trace/capture_matrix.json", self.docs)
+        self.assertIn(
+            "https://github.com/Siddhant-K-code/agent-trace/blob/main/src/agent_trace/capture_matrix.json",
+            self.docs,
+        )
 
 
 if __name__ == "__main__":

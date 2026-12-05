@@ -1,4 +1,4 @@
-"""Versioned, dependency-free validation for public AgentTrace records."""
+"""Versioned, dependency-free validation for public agent-trace records."""
 
 from __future__ import annotations
 

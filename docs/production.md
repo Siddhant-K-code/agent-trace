@@ -51,7 +51,7 @@ agent-strace export <session-id> --format otlp-genai \
 
 `--format otlp` keeps its span and attribute names for backwards compatibility.
 Two of its values change in this release, as in `otlp-genai`: see
-[Changed values](#changed-values). See [ADR-0011](../ADRs/0011-otlp-genai-semantic-conventions.md) for design rationale.
+[Changed values](#changed-values). See [ADR-0011](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0011-otlp-genai-semantic-conventions.md) for design rationale.
 
 ### Spans and attributes
 
@@ -487,7 +487,7 @@ The mapping is not fully lossless:
 - Complete hash-chain verification still requires the source NDJSON.
 
 The machine-readable contract is
-[`examples/otlp/openinference-mapping.json`](../examples/otlp/openinference-mapping.json).
+[`examples/otlp/openinference-mapping.json`](https://github.com/Siddhant-K-code/agent-trace/blob/main/examples/otlp/openinference-mapping.json).
 
 ### Token usage and prompt caching
 
@@ -553,17 +553,17 @@ input.
 
 ### Conformance check
 
-[`experiments/semconv-conformance/`](../experiments/semconv-conformance/README.md)
+[`experiments/semconv-conformance/`](https://github.com/Siddhant-K-code/agent-trace/blob/main/experiments/semconv-conformance/README.md)
 runs OpenTelemetry's
 [GenAI conformance runner](https://github.com/open-telemetry/semantic-conventions-conformance),
 which checks a payload with Weaver live-check against the GenAI registry. Its
 README has the commands to run it again. It exports three scenarios: the
 synthetic parent and subagent sessions of
-[`experiments/telemetry-dev`](../experiments/telemetry-dev/), once as two
+[`experiments/telemetry-dev`](https://github.com/Siddhant-K-code/agent-trace/tree/main/experiments/telemetry-dev), once as two
 traces and once as one trace with `--include-subagents`, and a session
 recorded by the OpenAI and Anthropic SDK integrations against the runner's
 mock model server. The runs against `v0.1.0` and `e6658f1` report the same
-findings. [RESULTS.md](../experiments/semconv-conformance/RESULTS.md) lists
+findings. [RESULTS.md](https://github.com/Siddhant-K-code/agent-trace/blob/main/experiments/semconv-conformance/RESULTS.md) lists
 them. No ERROR span lacks `error.type`: every ERROR root has one (see
 [Session root status](#session-root-status)). What remains:
 
@@ -620,7 +620,7 @@ The exporter appends `/v1/traces`. Phoenix serves OTLP/HTTP on its UI port
 the payload.
 
 Tested locally with Phoenix 22.0.1 and synthetic sessions; see
-[experiments/phoenix/RESULTS.md](../experiments/phoenix/RESULTS.md). Phoenix
+[experiments/phoenix/RESULTS.md](https://github.com/Siddhant-K-code/agent-trace/blob/main/experiments/phoenix/RESULTS.md). Phoenix
 stored every span with its parent, name, status and times. It took each span's
 kind from `openinference.span.kind`, and kept the token counts and the
 `agent.strace.*` redaction, provenance and evidence attributes. In that test:
@@ -737,7 +737,7 @@ PYTHONPATH=src python3 -m unittest tests.test_otlp_conformance -v
 ```
 
 Backend metadata and limitations are in
-[`examples/otlp/backend-recipes.json`](../examples/otlp/backend-recipes.json).
+[`examples/otlp/backend-recipes.json`](https://github.com/Siddhant-K-code/agent-trace/blob/main/examples/otlp/backend-recipes.json).
 
 ---
 

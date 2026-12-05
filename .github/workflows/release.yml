@@ -197,7 +197,7 @@ jobs:
             --title "$TAG" \
             --notes-file /tmp/changelog.txt \
             --target "${{ github.sha }}" \
-            "dist/agent-strace-interoperability-v1.zip#AgentTrace interoperability schemas and Agent Evidence Corpus"
+            "dist/agent-strace-interoperability-v1.zip#agent-trace interoperability schemas and Agent Evidence Corpus"
 
       # Releases created with GITHUB_TOKEN don't fire `release: published`,
       # but GITHUB_TOKEN can trigger workflow_dispatch.

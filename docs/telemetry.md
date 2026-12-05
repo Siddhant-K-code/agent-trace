@@ -285,7 +285,7 @@ or later.
 
 PostHog cohorts are built from person profiles, and every agent-strace event
 is sent with person processing disabled
-([ADR-0014](../ADRs/0014-default-on-product-telemetry.md)), so the project has
+([ADR-0014](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0014-default-on-product-telemetry.md)), so the project has
 no persons to put in a cohort. Each insight applies this HogQL property filter
 instead. Paste it as a **HogQL expression** filter to limit any insight to
 real installs:

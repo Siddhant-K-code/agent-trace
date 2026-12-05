@@ -31,7 +31,7 @@ class TestClaudePlugin(unittest.TestCase):
         manifest = json.loads((CLAUDE_PLUGIN_DIR / "plugin.json").read_text())
 
         self.assertEqual(manifest["name"], "agent-strace")
-        self.assertEqual(manifest["displayName"], "AgentTrace")
+        self.assertEqual(manifest["displayName"], "agent-trace")
         self.assertEqual(manifest["version"], __version__)
         self.assertEqual(manifest["license"], "MIT")
         self.assertTrue(manifest["homepage"].startswith("https://"))

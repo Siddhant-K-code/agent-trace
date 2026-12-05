@@ -47,7 +47,7 @@ The run record above is filled in. Service is `agent-trace` and Framework is `ot
 | --- | --- | --- |
 | Open a GenAI `chat` span, **Attributes** | Every key in MAPPING.md's `chat` table is listed with the value from `sent/<run id>/payload-otlp-genai.json` | Every key arrived, with the count equal to the payload's: 24 on the failed `chat`, 36 on the successful one. One rename: `gen_ai.response.finish_reasons` is listed as `gen_ai.output.messages`. |
 | Any key missing from **Attributes** | none (`validate.py` predicts no secret-key drops) | None on any span checked. The UI counts equal the payload's on the genai root (21), failed `execute_tool bash` (19), orphan bash (15), `Task` (23), child root (23), child `read_file` (23), classic failed `bash` (3) and classic child root (9). |
-| Any value shown as redacted by Telemetry.dev | none. AgentTrace's own `[REDACTED…]` markers show as sent. | **Differs.** AgentTrace's markers show as sent, but Telemetry.dev's `sk-` match fired inside `task-`. `td241-genai-task-1` and `td241-genai-task-1-result` became `td241-genai-ta[REDACTED]` in `gen_ai.tool.call.id` on `Task`, in Task's `agent.strace.request.event_id`, `agent.strace.response.event_id` and `agent.strace.response.parent_event_id`, and in the child root's `agent.strace.parent_event_id`. IDs without `sk-` are unchanged. The `metadata` strings and the classic `tool/Task` call ID: not checked. |
+| Any value shown as redacted by Telemetry.dev | none. agent-trace's own `[REDACTED…]` markers show as sent. | **Differs.** agent-trace's markers show as sent, but Telemetry.dev's `sk-` match fired inside `task-`. `td241-genai-task-1` and `td241-genai-task-1-result` became `td241-genai-ta[REDACTED]` in `gen_ai.tool.call.id` on `Task`, in Task's `agent.strace.request.event_id`, `agent.strace.response.event_id` and `agent.strace.response.parent_event_id`, and in the child root's `agent.strace.parent_event_id`. IDs without `sk-` are unchanged. The `metadata` strings and the classic `tool/Task` call ID: not checked. |
 
 ### 4. Dropped, renamed or flattened attributes
 
@@ -87,7 +87,7 @@ Check these against MAPPING.md and note every difference.
 | Failed `execute_tool bash`, **Error** section | Error type `_OTHER` (from `error.type`). The details add exception type `Error` and the message `example test failed`. | As predicted: `_OTHER`, `{"type":"Error","message":"example test failed","status_message":"example test failed"}` |
 | Failed `chat`, **Error** section | Error type `overloaded_error`, status message `synthetic overload, retrying` | As predicted: `overloaded_error`, `{"message":"synthetic overload, retrying","type":"overloaded_error"}` |
 | **Logs** (level filter starts at `error`) | 1 error record for each parent and tree trace, from the `exception` event, linked to its trace | **Differs.** As predicted, there is 1 `error` record, `example test failed`, per trace with a failed tool. But every other span event is also an `info` record linked to its span, under the event name, for 3, 2, 5, 8 and 4 logs in total. |
-| Status filter `error` | The parent roots are listed even though both retries passed (an AgentTrace design choice) | Trace status `error` on the genai parent, the tree and the otlp parent (CLI). The filter itself was not used. |
+| Status filter `error` | The parent roots are listed even though both retries passed (an agent-trace design choice) | Trace status `error` on the genai parent, the tree and the otlp parent (CLI). The filter itself was not used. |
 | Retry link | None. The retry is only a second span with the same name. | None. Telemetry.dev groups spans with the same name as "Repeated" (`execute_tool bash` ×3, `chat` ×2), counting the gap span too. |
 
 **Tokens and cost**
@@ -98,7 +98,7 @@ Check these against MAPPING.md and note every difference.
 | genai child **Tokens** | 2,400 in / 300 out | As predicted |
 | genai-tree **Tokens** | 14,400 in / 1,800 out | As predicted |
 | genai parent **Cost** | $0.03765 | $0.03765 = input $0.009 + cache read $0.0024 + cache write $0.00375 + output $0.0225 |
-| **genai child Cost (the key test)** | **$0.0117**, computed by Telemetry.dev. If it shows $0.01234, Telemetry.dev reads AgentTrace's cost after all. | **$0.0117** = input $0.0072 + output $0.0045. AgentTrace's 0.01234 is not used. |
+| **genai child Cost (the key test)** | **$0.0117**, computed by Telemetry.dev. If it shows $0.01234, Telemetry.dev reads agent-trace's cost after all. | **$0.0117** = input $0.0072 + output $0.0045. agent-trace's 0.01234 is not used. |
 | genai-tree **Cost** | $0.04935 | As predicted |
 | Failed `chat` span **Cost** | none | As predicted |
 | otlp traces **Tokens** and **Cost** | none. Model calls exist only as events on the root. | As predicted |
@@ -113,7 +113,7 @@ Check these against MAPPING.md and note every difference.
 | `execute_tool` **Arguments** and **Result** | Empty | As predicted |
 | Root **Events**: `gen_ai.user.message` | `gen_ai.prompt` starts with `[REDACTED synthetic request]` | As predicted: `gen_ai.prompt` = "[REDACTED synthetic request] fix the failing example test". The **Events** list shows every event's attributes, including `gen_ai.completion`. Each event is also an `info` log. |
 | Child `execute_tool read_file` **Attributes** | `gen_ai.tool.input.auth_header` = `[REDACTED:bearer]`, kept | As predicted |
-| A field or badge showing AgentTrace redaction | None. `agent.strace.redacted` and the `*.redacted` keys are plain attributes. | As predicted: `agent.strace.redacted` = true is a plain attribute, with no badge. |
+| A field or badge showing agent-trace redaction | None. `agent.strace.redacted` and the `*.redacted` keys are plain attributes. | As predicted: `agent.strace.redacted` = true is a plain attribute, with no badge. |
 
 **Provenance and evidence health**
 
@@ -138,7 +138,7 @@ Check these against MAPPING.md and note every difference.
 | Predicted | **PARTIAL**: accepted, with model, provider, tools, tokens, errors and status mapped; cost, content, cross-session hierarchy, retry and evidence lost or opaque |
 | Observed | **PARTIAL, bounded.** It does not rest on the "Not checked" rows. |
 | Rows where Observed differs from Predicted | Logs (every span event becomes a log record). The genai-tree Session (the root's). "Repeated" grouping. The trace error type. JSON-string attributes are parsed. `gen_ai.response.finish_reasons` is renamed. Telemetry.dev rewrites values containing `sk-`. Tool spans show a "Called by" model call. `service.version` is not visible. See [RESULTS.md](RESULTS.md#differences-from-the-predictions). |
-| Bounded limits to document if PARTIAL | Cost is recomputed from tokens, and AgentTrace's cost is kept only as attributes. Content is in the span attributes and events, not in the Input, Output, Arguments or Result panels. Telemetry.dev's redaction rewrites ordinary IDs containing `sk-` (inside `task-`), so AgentTrace's local session stays the record. The CLI export splits subagents into separate traces. Retries are not linked. Evidence, provenance, redaction and gaps are plain attributes, not first-class. A recovered session's root is an error. Classic `otlp`'s failed tool span has no operation or tool. Content, trees and retries: [#552](https://github.com/Siddhant-K-code/agent-trace/issues/552). |
+| Bounded limits to document if PARTIAL | Cost is recomputed from tokens, and agent-trace's cost is kept only as attributes. Content is in the span attributes and events, not in the Input, Output, Arguments or Result panels. Telemetry.dev's redaction rewrites ordinary IDs containing `sk-` (inside `task-`), so agent-trace's local session stays the record. The CLI export splits subagents into separate traces. Retries are not linked. Evidence, provenance, redaction and gaps are plain attributes, not first-class. A recovered session's root is an error. Classic `otlp`'s failed tool span has no operation or tool. Content, trees and retries: [#552](https://github.com/Siddhant-K-code/agent-trace/issues/552). |
 
 ### 7. Documentation and outreach
 

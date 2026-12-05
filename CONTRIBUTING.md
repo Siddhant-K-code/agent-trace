@@ -32,6 +32,21 @@ npm ci
 npm test
 ```
 
+## Docs site
+
+The `Docs` workflow builds `docs/` into the
+[docs site](https://siddhant-k-code.github.io/agent-trace/) with
+[Zensical](https://zensical.org/) and deploys it from `main`. The build is
+strict, so a link to a missing page or anchor fails the pull request. Add a new
+page to `nav` in `zensical.toml`, and link files outside `docs/` by their
+GitHub URL; `tests/test_docs_site.py` checks both. Zensical is not a
+dependency of agent-strace. To preview the site locally:
+
+```bash
+python -m pip install --require-hashes -r .github/requirements/docs.txt
+zensical serve
+```
+
 ## Fuzzing
 
 `fuzz/` holds [atheris](https://github.com/google/atheris) harnesses for code

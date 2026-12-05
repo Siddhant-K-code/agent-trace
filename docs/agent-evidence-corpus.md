@@ -1,6 +1,6 @@
 # Agent Evidence Corpus
 
-The Agent Evidence Corpus is a versioned set of synthetic AgentTrace sessions under [`src/agent_trace/corpus/v1/`](../src/agent_trace/corpus/v1/). The corpus ships in Python wheels and in the interoperability archive attached to GitHub releases.
+The Agent Evidence Corpus is a versioned set of synthetic agent-trace sessions under [`src/agent_trace/corpus/v1/`](https://github.com/Siddhant-K-code/agent-trace/tree/main/src/agent_trace/corpus/v1). The corpus ships in Python wheels and in the interoperability archive attached to GitHub releases.
 
 Run every case with:
 
@@ -29,7 +29,7 @@ The manifest records the exact expected status and labels for each case. Validat
 | `invalid-schema` | Event `data` is not an object |
 | `replay-drift` | Tool-call behavior differs from the existing regression baseline |
 
-The [local reliability example](../examples/reliability/README.md) reads a small
+The [local reliability example](https://github.com/Siddhant-K-code/agent-trace/blob/main/examples/reliability/README.md) reads a small
 selection through the validator, read-only store, and review projection. It
 shows why cumulative session lifetime is not active work time and why missing
 boundaries remain incomplete.

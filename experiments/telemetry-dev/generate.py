@@ -75,7 +75,7 @@ CHILD_USAGE = {"input_tokens": 2400, "output_tokens": 300}
 # This is a recorded, provider-billed cost on the child's model call. It is
 # deliberately different from the token price, (2400*3 + 300*15)/1e6 =
 # $0.0117. The UI then shows whether Telemetry.dev keeps the client cost that
-# AgentTrace sends or calculates its own.
+# agent-trace sends or calculates its own.
 CHILD_SENTINEL_COST_USD = 0.01234
 
 BASE = 1789300800.0  # fixture start time, 2026-09-13T12:00:00Z

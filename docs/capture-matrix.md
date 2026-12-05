@@ -1,8 +1,8 @@
 # CLI capture matrix
 
-AgentTrace can only report events exposed by a provider's hook surface, or recorded in the checkpoint it reads. This matrix keeps those boundaries explicit instead of treating every adapter as equivalent.
+agent-trace can only report events exposed by a provider's hook surface, or recorded in the checkpoint it reads. This matrix keeps those boundaries explicit instead of treating every adapter as equivalent.
 
-The machine-readable source is [`src/agent_trace/capture_matrix.json`](../src/agent_trace/capture_matrix.json). It ships inside the package so [`agent-strace health`](commands.md#health) can read the same entries this page describes. An entry marked **unverified** is documentation of the current adapter contract, not proof that a specific provider release was exercised in a clean environment. An entry marked **verified** names the provider release that was exercised; other releases may behave differently.
+The machine-readable source is [`src/agent_trace/capture_matrix.json`](https://github.com/Siddhant-K-code/agent-trace/blob/main/src/agent_trace/capture_matrix.json). It ships inside the package so [`agent-strace health`](commands.md#health) can read the same entries this page describes. An entry marked **unverified** is documentation of the current adapter contract, not proof that a specific provider release was exercised in a clean environment. An entry marked **verified** names the provider release that was exercised; other releases may behave differently.
 
 ## Verify one local capture
 
@@ -13,7 +13,7 @@ agent-strace setup --cli claude --verify --live
 agent-strace setup --cli codex --verify --live
 ```
 
-The command first verifies the provider config and AgentTrace executable. It
+The command first verifies the provider config and agent-trace executable. It
 then selects the newest matching recorded session, or the session passed with
 `--session SESSION_ID`, and applies this packaged matrix through the same
 evidence-health assessment used by `agent-strace health`. Its known-gap list
@@ -38,8 +38,8 @@ versioned, reproducible provider fixture for the adapter contract.
 
 - Config: `~/.claude/settings.json`
 - Setup only **prints** Claude hook JSON: manually copy or merge the generated `hooks` into `~/.claude/settings.json`; it does not write the file.
-- Rollback: remove only the AgentTrace command hooks you manually merged into that file, retaining unrelated hooks.
-- Privacy: captured fields still pass through AgentTrace redaction, but AgentTrace cannot expose fields Claude Code never emits.
+- Rollback: remove only the agent-trace command hooks you manually merged into that file, retaining unrelated hooks.
+- Privacy: captured fields still pass through agent-trace redaction, but agent-trace cannot expose fields Claude Code never emits.
 - Coverage: session start and end, user prompts, the final response (`Stop`, recorded as an `assistant_response` with `last_assistant_message` as its text), tool calls and results paired by `tool_use_id`, and failed tools (`PostToolUseFailure`, recorded as `error` events). Setup registers 7 hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`.
 - Verified with Claude Code `2.1.325` on 2026-11-19 through `agent-strace setup --cli claude`: five `claude -p` runs (a plain prompt; a read, a shell command and an edit; a read of a missing file and a shell command that exits 1; a write denied at the permission prompt; a `general-purpose` subagent that ran a shell command). Each run used a throwaway workspace, a temporary `AGENT_TRACE_DIR`, `--setting-sources project,local` with the generated hooks passed through `--settings`, so no user-level hooks ran, and one `--allowedTools` grant per needed call (`Bash(wc -l notes.txt)`, `Edit(./notes.txt)`, `Bash(ls missing.txt)`) with no permission-bypass flags. A recorder-only hook logged the raw payloads of the other hook events. A run against `2.1.222` on 2026-11-09 was not performed because no credentials were available; `2.1.325` is the first verified release.
 - Event order: `SessionStart` (source `startup`), `UserPromptSubmit`, the tool hooks, `Stop`, then `SessionEnd` (reason `other` in every `claude -p` run). `PreToolUse` and `PostToolUse` carry `tool_use_id`, and each result pairs with its call by that ID. Every hook that agent-strace needs fired in `-p` mode.
@@ -64,7 +64,7 @@ versioned, reproducible provider fixture for the adapter contract.
 ## OpenAI Codex
 
 - Config: `$CODEX_HOME/hooks.json (default ~/.codex/hooks.json)`
-- Backup: before overwriting an existing config, setup preserves its original bytes once at `hooks.json.agent-strace.bak` in the same directory. Repeated setup runs do not overwrite that pre-AgentTrace snapshot.
+- Backup: before overwriting an existing config, setup preserves its original bytes once at `hooks.json.agent-strace.bak` in the same directory. Repeated setup runs do not overwrite that pre-agent-trace snapshot.
 - Rollback: run `cp ~/.codex/hooks.json.agent-strace.bak ~/.codex/hooks.json`, replacing `~/.codex` with `"$CODEX_HOME"` when it is set. If no config existed before setup, no backup is created; remove the generated `hooks.json` instead.
 - Coverage: session start and end, user prompts, assistant responses, `PreToolUse`/`PostToolUse` tool activity, `Stop` (recorded as a stop event), `SubagentStart`/`SubagentStop` (recorded as `subagent_start`/`subagent_stop` events in the parent trace) and `PostModelRequest` (one `llm_response` event with token usage per model request).
 - Verified with `codex-cli 0.167.0-alpha.3.2` on 2026-11-09: a tool call, a failing shell command and a spawned subagent, each through `SessionEnd`. `codex-cli 0.163.0-alpha.11` was verified on 2026-10-22 and 2026-10-24; that recording is kept as a legacy fixture. Each run used `codex exec` in a throwaway workspace, an isolated `CODEX_HOME`, a read-only sandbox and no approval-bypass flags, with the hooks trusted beforehand. The standalone `codex-cli 0.143.0` available on the same machine could not complete a turn, so it was not verified.
@@ -97,7 +97,7 @@ versioned, reproducible provider fixture for the adapter contract.
   - Token usage is recorded only on Codex `0.164.0` and later, and only once `PostModelRequest` is trusted. `llm_response` events have no request event, `parent_id` or duration.
   - Shell calls arrive as tool `Bash` with `tool_input.command`; file and command detail depends on those payloads.
 - Transcript: for a run without hooks, [`agent-strace import`](commands.md#copilot-and-codex-transcripts) builds a session from its rollout in `$CODEX_HOME/sessions`. Codex hooks already record response text and token usage, so enrichment is Copilot-only.
-- Local verification: trust every AgentTrace command in `/hooks`, record one
+- Local verification: trust every agent-trace command in `/hooks`, record one
   small session, exit it cleanly, then run
   `agent-strace setup --cli codex --verify --live`.
 
@@ -209,12 +209,12 @@ Entire records agent sessions as git checkpoints. `agent-strace review --entire 
 
 ### Format drift check
 
-Entire publishes nightly pre-releases and its checkpoint layout can change between releases. The [`Entire format drift`](../.github/workflows/entire-drift.yml) workflow checks that agent-strace still reads what Entire writes. It runs every Tuesday and can be started manually from the Actions tab. It does not run on pushes or pull requests, so a new Entire release never fails an unrelated change.
+Entire publishes nightly pre-releases and its checkpoint layout can change between releases. The [`Entire format drift`](https://github.com/Siddhant-K-code/agent-trace/blob/main/.github/workflows/entire-drift.yml) workflow checks that agent-strace still reads what Entire writes. It runs every Tuesday and can be started manually from the Actions tab. It does not run on pushes or pull requests, so a new Entire release never fails an unrelated change.
 
-The workflow runs twice on `ubuntu-latest`: once with a pinned Entire release, `v0.13.5`, whose `entire_linux_amd64.tar.gz` SHA-256 is written in the workflow, and once with the newest release, pre-releases included, checked against that release's `checksums.txt`. A tarball whose checksum does not match fails the run before it is unpacked. For each release, [`scripts/entire_drift_check.py`](../scripts/entire_drift_check.py):
+The workflow runs twice on `ubuntu-latest`: once with a pinned Entire release, `v0.13.5`, whose `entire_linux_amd64.tar.gz` SHA-256 is written in the workflow, and once with the newest release, pre-releases included, checked against that release's `checksums.txt`. A tarball whose checksum does not match fails the run before it is unpacked. For each release, [`scripts/entire_drift_check.py`](https://github.com/Siddhant-K-code/agent-trace/blob/main/scripts/entire_drift_check.py):
 
 1. creates a temporary git repository with its own `HOME`, XDG directories and git config, and enables Entire for Claude Code with telemetry, the update check and session pushes off;
-2. replays a synthetic Claude Code transcript, [`tests/fixtures/entire_drift/claude-code-transcript.jsonl`](../tests/fixtures/entire_drift/claude-code-transcript.jsonl), through Entire's Claude Code hooks (`entire hooks claude-code session-start`, `user-prompt-submit` and `stop`), applies the session's edits and commits them, so Entire's git hooks add the `Entire-Checkpoint` trailer and write the checkpoint. No model, account or network is used;
+2. replays a synthetic Claude Code transcript, [`tests/fixtures/entire_drift/claude-code-transcript.jsonl`](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/entire_drift/claude-code-transcript.jsonl), through Entire's Claude Code hooks (`entire hooks claude-code session-start`, `user-prompt-submit` and `stop`), applies the session's edits and commits them, so Entire's git hooks add the `Entire-Checkpoint` trailer and write the checkpoint. No model, account or network is used;
 3. runs `agent-strace review --entire --format json` and `agent-strace import --entire` on the commit, and fails unless the session is read from the checkpoint with its prompt and its `Read`, `Edit` and `Bash` tool calls, review finds rationale, scope or validation evidence, and neither command reports a checkpoint or session it skipped.
 
 It does this once with the `refs/entire/checkpoints/` refs and once with the `entire/checkpoints/v1` branch. The report, with the Entire version, its SHA-256 and what drifted, is written to the run summary. The check passed with Entire 0.11.6, 0.12.0, 0.13.1, 0.13.5 and 0.13.6-nightly.202611280615 on 2026-11-30. A passing run does not make the entry verified: the session is synthetic and no agent ran.
@@ -271,13 +271,13 @@ An entry may also list `results_without_requests`: result event types the provid
 
 A provider entry may move to `verified` only when `tested_version`, `last_verified`, and `fixture_test_reference` are all populated from a reproducible verification run. Keeping unknown values explicit prevents stale compatibility claims from looking current.
 
-A verification run uses the provider's real CLI with agent-strace hooks, a throwaway workspace, a temporary trace directory, a harmless prompt and no flags that approve every tool. `tested_version` is the provider's `--version` output and `last_verified` is the date of the run. The hook payloads it records are sanitized into [`tests/fixtures/capture_matrix/`](../tests/fixtures/capture_matrix/): every value that could identify a person, machine, repository or prompt is replaced with a synthetic one, keeping the payload shape and event order. The `fixture_test_reference`, [`tests/test_capture_matrix_fixtures.py`](../tests/test_capture_matrix_fixtures.py), replays each fixture through the hook handlers and checks the resulting trace against the entry's coverage and known gaps. To re-verify a provider, repeat the run, refresh its fixture and update `tested_version` and `last_verified`.
+A verification run uses the provider's real CLI with agent-strace hooks, a throwaway workspace, a temporary trace directory, a harmless prompt and no flags that approve every tool. `tested_version` is the provider's `--version` output and `last_verified` is the date of the run. The hook payloads it records are sanitized into [`tests/fixtures/capture_matrix/`](https://github.com/Siddhant-K-code/agent-trace/tree/main/tests/fixtures/capture_matrix): every value that could identify a person, machine, repository or prompt is replaced with a synthetic one, keeping the payload shape and event order. The `fixture_test_reference`, [`tests/test_capture_matrix_fixtures.py`](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/test_capture_matrix_fixtures.py), replays each fixture through the hook handlers and checks the resulting trace against the entry's coverage and known gaps. To re-verify a provider, repeat the run, refresh its fixture and update `tested_version` and `last_verified`.
 
 ## Freshness
 
 A verified entry is **stale** when its `last_verified` date is more than 30 days before the check date. The threshold is a date, not a release count, because both providers ship faster than verification runs can follow: GitHub Copilot CLI publishes a stable release every one to three days and Codex a stable minor about once a week, with prereleases in between, so any release-count rule would flag every entry within days. Hook payloads still changed within a month in both providers (`subagentStart` fields and event order between Copilot CLI `1.0.94-3` and `1.0.103-0`, `toolCallId` on tool hooks by `1.0.107`, the `fork_turns` input between Codex `0.163.0-alpha.11` and `0.167.0-alpha.3.2`), so a verification older than a month should not keep looking current. The same threshold applies to every provider. Unverified entries have no date to age; they are listed for information and never fail the check.
 
-The [`Capture matrix freshness`](../.github/workflows/capture-matrix-freshness.yml) workflow runs the check every Monday and can be started manually from the Actions tab. It fails when a verified entry is stale or its `last_verified` is not a valid `YYYY-MM-DD` date, and writes the report to the run summary. It does not run on pushes or pull requests, so an aging entry never fails an unrelated change. The [release runbook](releases.md#release-order) includes the same check.
+The [`Capture matrix freshness`](https://github.com/Siddhant-K-code/agent-trace/blob/main/.github/workflows/capture-matrix-freshness.yml) workflow runs the check every Monday and can be started manually from the Actions tab. It fails when a verified entry is stale or its `last_verified` is not a valid `YYYY-MM-DD` date, and writes the report to the run summary. It does not run on pushes or pull requests, so an aging entry never fails an unrelated change. The [release runbook](releases.md#release-order) includes the same check.
 
 Run it locally from the repository root:
 

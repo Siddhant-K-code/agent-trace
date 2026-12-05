@@ -2,7 +2,7 @@
 
 Run a central collector so agents in containers, CI, and serverless functions can send traces over the network — no local disk required.
 
-See [ADR-0012](../ADRs/0012-server-side-event-collector.md) for design rationale.
+See [ADR-0012](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0012-server-side-event-collector.md) for design rationale.
 
 ---
 

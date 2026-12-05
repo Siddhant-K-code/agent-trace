@@ -342,7 +342,7 @@ class TestCodexSetup(unittest.TestCase):
 
         text = self._setup_stderr()
         self.assertNotIn("untrusted until reviewed", text)
-        self.assertIn("AgentTrace hooks are unchanged since the previous hooks.json", text)
+        self.assertIn("agent-trace hooks are unchanged since the previous hooks.json", text)
 
     def test_setup_names_every_hook_whose_command_changed(self):
         hooks_path = Path(self.tmpdir) / "hooks.json"

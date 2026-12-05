@@ -1,0 +1,72 @@
+# Builds the docs site from docs/ and zensical.toml, and deploys it to GitHub
+# Pages from main.
+#
+# The build is strict: a link to a missing page or anchor fails it, so a
+# broken docs link fails the pull request that introduces it.
+# tests/test_docs_site.py in the Tests workflow checks that every page is in
+# the nav and that no link leaves docs/ by a relative path.
+#
+# Zensical is hash-pinned in .github/requirements/docs.txt. It is not a
+# dependency of agent-strace (ADR-0003).
+
+name: Docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A pull request only needs its latest build. A deploy from main is left to
+  # finish, so the site never stops halfway between two commits.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Zensical
+        run: python -m pip install --require-hashes -r .github/requirements/docs.txt
+
+      - name: Build site (strict)
+        run: zensical build --strict --clean
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

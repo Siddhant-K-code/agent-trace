@@ -79,6 +79,8 @@ The `docs/` directory contains user-facing documentation. Keep these files curre
 | `docs/vscode.md` | VS Code extension docs (setup, commands, settings) |
 | `docs/security.md` | Secret redaction, PII anonymization, policy files |
 
+`docs/` is also built into the docs site (`zensical.toml`, `.github/workflows/docs.yml`). A new page needs a `nav` entry in `zensical.toml`. Link files outside `docs/` by their GitHub URL, not `../`, since the site does not publish them. `tests/test_docs_site.py` checks both; the strict build fails on a broken page link or anchor.
+
 ## README policy
 
 `README.md` is a landing page, not documentation. It must stay under 300 lines. Detailed content goes in `docs/`. Do not add detailed flag descriptions, long examples, or configuration dumps to `README.md`.

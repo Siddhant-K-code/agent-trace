@@ -1,0 +1,112 @@
+# Docs site for https://siddhant-k-code.github.io/agent-trace/, built from
+# docs/ by .github/workflows/docs.yml. Its build is strict: a link to a
+# missing page or anchor fails it. Preview locally:
+#
+#   python -m pip install --require-hashes -r .github/requirements/docs.txt
+#   zensical serve
+#
+# tests/test_docs_site.py fails when a page under docs/ is missing from nav.
+
+[project]
+site_name = "agent-trace"
+site_description = "See what an AI coding agent's session did and did not prove before you merge its pull request."
+site_author = "Siddhant Khare"
+site_url = "https://siddhant-k-code.github.io/agent-trace/"
+repo_url = "https://github.com/Siddhant-K-code/agent-trace"
+repo_name = "Siddhant-K-code/agent-trace"
+edit_uri = "edit/main/docs/"
+copyright = "Copyright Siddhant Khare. Licensed under the MIT License."
+docs_dir = "docs"
+site_dir = "site"
+extra_css = ["stylesheets/extra.css"]
+
+nav = [
+  { "Home" = "index.md" },
+  { "Get started" = "get-started.md" },
+  { "Review" = [
+    "ai-agent-pr-evidence.md",
+    "review.md",
+    "share-disclosure-preview.md",
+    "cognitive-debt-review-coverage.md",
+    "cognitive-debt.md",
+  ] },
+  { "Capture" = [
+    "setup.md",
+    "capture-matrix.md",
+    "evidence-health.md",
+    "git-ai-and-agent-trace.md",
+    "platform-install.md",
+    "claude-code-session-replay.md",
+    "claude-code-plugin.md",
+    "codex-trace-viewer.md",
+    "codex-plugin.md",
+    "github-copilot-cli-observability.md",
+    "copilot-plugin.md",
+    "copilot-cloud-agent.md",
+    "gh-aw.md",
+  ] },
+  { "Reference" = [
+    "commands.md",
+    "mcp.md",
+    "vscode.md",
+    "session-review-projection.md",
+    "v1-workflow.md",
+    "trace-schema.md",
+    "representative-fixture.md",
+    "releases.md",
+  ] },
+  { "Privacy and telemetry" = [
+    "security.md",
+    "telemetry.md",
+  ] },
+  { "Labs" = [
+    "labs.md",
+    "production.md",
+    "telemetry-dev.md",
+    "server.md",
+    "integrations.md",
+    "mcp-trace-recording.md",
+    "agent-evidence-corpus.md",
+    "agent-instruction-compliance.md",
+    "agents-md-integration.md",
+    "instruction-compliance.md",
+    "skills.md",
+    "skills-eval.md",
+    "compaction.md",
+    "org-report.md",
+    "tenancy.md",
+    "compliance-report.md",
+    "hiring.md",
+  ] },
+]
+
+[project.theme]
+# A session traced step by step, in the README art palette.
+logo = "assets/agent-trace-mark.svg"
+favicon = "assets/agent-trace-mark.svg"
+# System fonts: the site loads no third-party fonts.
+font = false
+features = [
+  "content.action.edit",
+  "content.code.copy",
+  "navigation.sections",
+  "navigation.top",
+  "search.highlight",
+]
+
+# Brand colors live in docs/stylesheets/extra.css.
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "custom"
+accent = "custom"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "custom"
+accent = "custom"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"

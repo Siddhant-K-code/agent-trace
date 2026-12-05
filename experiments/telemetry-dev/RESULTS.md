@@ -37,23 +37,23 @@ This is the predicted decision. All three payloads were accepted. With `--format
 - tokens, errors and status
 - session and environment
 
-On every span checked, every attribute key AgentTrace sent is kept, except one that is renamed. This includes:
-- evidence health, provenance and AgentTrace's redaction markers, as plain attributes
+On every span checked, every attribute key agent-trace sent is kept, except one that is renamed. This includes:
+- evidence health, provenance and agent-trace's redaction markers, as plain attributes
 - prompts and completions, as span event attributes
 - tool input and output, as span attributes
 
 These are lost or bounded:
 
-1. **Cost is Telemetry.dev's own.** Telemetry.dev prices the tokens itself. On the child, AgentTrace sent the sentinel 0.01234 and Telemetry.dev shows $0.0117. AgentTrace's `llm.cost.total` and `agent.strace.cost.total_usd` are kept as plain attributes.
+1. **Cost is Telemetry.dev's own.** Telemetry.dev prices the tokens itself. On the child, agent-trace sent the sentinel 0.01234 and Telemetry.dev shows $0.0117. agent-trace's `llm.cost.total` and `agent.strace.cost.total_usd` are kept as plain attributes.
 2. **Content is not in the content panels.** Telemetry.dev's Input, Output, Arguments and Result panels and the trace list's Input column stay empty. The one exception: a `chat` span's Output shows only `[{"role":"assistant","finish_reasons":["tool_use"]}]`. The content is still visible:
    - prompts and completions in a span's **Events** list
    - tool input and output in the span **Attributes**
 
    [#552](https://github.com/Siddhant-K-code/agent-trace/issues/552)
-3. **Telemetry.dev's redaction rewrites ordinary IDs.** Telemetry.dev redacts "common secrets" before storage, and its `sk-` match fires inside a word. In all five values checked, everything from `sk-` on was replaced, so `td241-genai-task-1` and `td241-genai-task-1-result` both became `td241-genai-ta[REDACTED]`. The stored copy then differs from AgentTrace's record, and the event-ID links through the `Task` call break. AgentTrace's local session stays the record to verify against. See [difference 7](#differences-from-the-predictions).
+3. **Telemetry.dev's redaction rewrites ordinary IDs.** Telemetry.dev redacts "common secrets" before storage, and its `sk-` match fires inside a word. In all five values checked, everything from `sk-` on was replaced, so `td241-genai-task-1` and `td241-genai-task-1-result` both became `td241-genai-ta[REDACTED]`. The stored copy then differs from agent-trace's record, and the event-ID links through the `Task` call break. agent-trace's local session stays the record to verify against. See [difference 7](#differences-from-the-predictions).
 4. **The CLI export splits a subagent into its own trace.** Only the library call with a parent span gives one tree. [#552](https://github.com/Siddhant-K-code/agent-trace/issues/552)
 5. **Retries are not linked.** Telemetry.dev groups spans with the same name as "Repeated", which is not a retry link. [#552](https://github.com/Siddhant-K-code/agent-trace/issues/552)
-6. **AgentTrace's evidence is not first-class.** Evidence health, provenance, redaction flags and gaps are plain attributes, not Telemetry.dev fields, and get no badge.
+6. **agent-trace's evidence is not first-class.** Evidence health, provenance, redaction flags and gaps are plain attributes, not Telemetry.dev fields, and get no badge.
    - Nothing marks the capture gap. Telemetry.dev even shows "Called by: chat claude-sonnet-4-5" on the orphan tool span.
    - Whether these attributes can be searched or filtered was not checked.
 7. **A recovered session still shows as an error.** The root is ERROR even when the retry succeeded.
@@ -140,7 +140,7 @@ On each span checked, every key sent arrived, and the count in the UI equals the
 
 - The cache components price 8,000 cache-read tokens at $0.30/M and 1,000 cache-write tokens at $3.75/M, so Telemetry.dev read both cache counts. The token hover itself was not checked.
 - The trace totals are the sums of their model calls.
-- AgentTrace's own cost is kept as plain attributes (`agent.strace.cost.total_usd` and `llm.cost.total` = 0.03765 on the parent's successful `chat`). The cost shown is Telemetry.dev's.
+- agent-trace's own cost is kept as plain attributes (`agent.strace.cost.total_usd` and `llm.cost.total` = 0.03765 on the parent's successful `chat`). The cost shown is Telemetry.dev's.
 - Classic traces have no tokens and no cost. Their span events keep the token counts as attributes (for example on `gen_ai.assistant.message`), but nothing counts them.
 
 ### Errors and status
@@ -165,7 +165,7 @@ There are 3 error spans each in the genai parent and the tree, 2 in the otlp par
 
 ### Redaction
 
-- **AgentTrace's markers arrive as sent:**
+- **agent-trace's markers arrive as sent:**
   - the prompt's `[REDACTED synthetic request]`
   - the child `read_file`'s `gen_ai.tool.input.auth_header` = `[REDACTED:bearer]`
   - provenance `git_commit` = `[REDACTED:hex-token]`

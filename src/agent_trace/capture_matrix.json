@@ -7,7 +7,7 @@
       "capture_method": "cli_hooks",
       "setup_command": "agent-strace setup --cli claude",
       "config_location": "~/.claude/settings.json",
-      "rollback": "The setup command only prints Claude hook JSON; it does not change ~/.claude/settings.json. If you manually merged the generated hook entries there, remove only AgentTrace's commands while retaining other hooks.",
+      "rollback": "The setup command only prints Claude hook JSON; it does not change ~/.claude/settings.json. If you manually merged the generated hook entries there, remove only agent-trace's commands while retaining other hooks.",
       "verification_status": "verified",
       "tested_version": "2.1.325",
       "last_verified": "2026-11-19",
@@ -23,7 +23,7 @@
         "error": "captured",
         "stop": "captured"
       },
-      "privacy": "Events pass through AgentTrace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
+      "privacy": "Events pass through agent-trace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
       "known_gaps": [
         "PostToolUseFailure sends no tool_response and no separate exit code: the failure text is in a top-level error field, and for a Bash command it starts with the exit code (\"Exit code 1\") followed by the command's error output. agent-strace records that text, cut to 500 characters, as the error event's text. is_interrupt is not recorded, so an error event does not say whether the user interrupted the call; no call was interrupted in the recording.",
         "SessionStart carries no model name and no hook reports the session's token usage, so session_start has an empty model and sessions record no tokens.",
@@ -57,7 +57,7 @@
         "error": "provider_defined",
         "stop": "captured"
       },
-      "privacy": "Events pass through AgentTrace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
+      "privacy": "Events pass through agent-trace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
       "known_gaps": [
         "The setup command replaces hooks.json rather than merging; repeated runs retain the first hooks.json.agent-strace.bak snapshot.",
         "Codex runs command hooks only after they are reviewed and trusted in /hooks; codex exec skips untrusted hooks without a warning. Hooks added by a later setup run must be trusted again.",
@@ -93,7 +93,7 @@
         "error": "captured",
         "stop": "captured"
       },
-      "privacy": "Events pass through AgentTrace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
+      "privacy": "Events pass through agent-trace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
       "known_gaps": [
         "A main session's trace may begin with its first user_prompt event. 1.0.94-3 fired userPromptSubmitted before sessionStart and 1.0.103-0 did so in some runs. 1.0.107 fired sessionStart first, but userPromptSubmitted followed within milliseconds without waiting for the sessionStart hook to finish, so in 4 of 5 recorded non-interactive runs the user_prompt event was written first.",
         "Subagents started with the task tool record prompt, tool and stop events under their own session id with no session_start and no session_end. The parent's subagentStop hook (and subagentStart in 1.0.107 and some 1.0.103-0 runs) names the child, so the parent records subagent_start and subagent_stop events and the child's meta.json is linked to the parent. Subagent hooks carry no tool call id, so the link to the parent's task tool_call is set only when exactly one task call is pending. Sessions captured before these hooks were registered stay unlinked; re-run agent-strace setup --cli copilot or update the plugin to register them.",

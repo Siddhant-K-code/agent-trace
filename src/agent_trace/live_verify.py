@@ -29,7 +29,7 @@ _CAPTURE_GUIDANCE = {
         "prompt, exit the session cleanly, then rerun this command."
     ),
     "codex": (
-        "Open Codex, review and trust the AgentTrace commands in /hooks, run a harmless "
+        "Open Codex, review and trust the agent-trace commands in /hooks, run a harmless "
         "local prompt, exit the session cleanly, then rerun this command."
     ),
 }

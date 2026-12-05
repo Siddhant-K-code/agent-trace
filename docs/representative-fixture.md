@@ -111,7 +111,7 @@ The human correction is an annotation on `ev-decision`, not an event.
 
 ### Derived facts
 
-AgentTrace computes these facts. They are not recorded:
+agent-trace computes these facts. They are not recorded:
 
 - `tests` comes from the command text. `commands` comes from the command text and the tool name.
 - `retry` comes from `retry_of` on `tool-test-2`.
@@ -138,4 +138,4 @@ AgentTrace computes these facts. They are not recorded:
 
 ## Trust boundary
 
-The fixture is evidence of AgentTrace's data model and review semantics, not evidence that any real provider exposes every event shown here. Provider-specific coverage belongs in the capture matrix, and the orphan event exists specifically so UIs and health checks must preserve uncertainty instead of inventing a missing parent.
+The fixture is evidence of agent-trace's data model and review semantics, not evidence that any real provider exposes every event shown here. Provider-specific coverage belongs in the capture matrix, and the orphan event exists specifically so UIs and health checks must preserve uncertainty instead of inventing a missing parent.

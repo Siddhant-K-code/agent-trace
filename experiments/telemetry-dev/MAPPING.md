@@ -10,30 +10,30 @@
 
 ## Predicted decision: PARTIAL
 
-The payloads should be accepted. They pass every structural rule the OTLP reference lists (see [Will Telemetry.dev accept them?](#will-telemetrydev-accept-them)). Telemetry.dev should read the model, provider, tool name, tokens, errors and status from `--format otlp-genai`. It does not keep what a review needs: hierarchy across sessions, content, AgentTrace's cost, the retry link, or the evidence fields.
+The payloads should be accepted. They pass every structural rule the OTLP reference lists (see [Will Telemetry.dev accept them?](#will-telemetrydev-accept-them)). Telemetry.dev should read the model, provider, tool name, tokens, errors and status from `--format otlp-genai`. It does not keep what a review needs: hierarchy across sessions, content, agent-trace's cost, the retry link, or the evidence fields.
 
 Top 5 risks:
 
-1. **AgentTrace's cost is ignored.** AgentTrace sends cost in `llm.cost.total` and `agent.strace.cost.total_usd`. Telemetry.dev reads a client cost only from `gen_ai.usage.cost`, `ai.usage.cost`, `td.cost_usd` and `telemetry.dev.cost_usd`, so it computes its own cost from the tokens.
+1. **agent-trace's cost is ignored.** agent-trace sends cost in `llm.cost.total` and `agent.strace.cost.total_usd`. Telemetry.dev reads a client cost only from `gen_ai.usage.cost`, `ai.usage.cost`, `td.cost_usd` and `telemetry.dev.cost_usd`, so it computes its own cost from the tokens.
    - The child chat carries a sentinel cost of 0.01234. Telemetry.dev should show $0.0117 for it.
-   - A model missing from Telemetry.dev's snapshot gets a null cost, even when AgentTrace has an estimate.
+   - A model missing from Telemetry.dev's snapshot gets a null cost, even when agent-trace has an estimate.
    - Classic `--format otlp` sends no cost.
 2. **The CLI loses the subagent hierarchy.** `agent-strace export` writes one trace per session, so the parent and the child become two unrelated traces in both formats. One tree needs the library call that `payload-otlp-genai-tree.json` uses (`parent_span_id`). That trace then carries two session IDs.
 3. **Input, Output, Arguments and Result are empty.** Telemetry.dev reads content only from span attributes with content keys.
-   - AgentTrace puts `gen_ai.prompt` and `gen_ai.completion` on span events.
+   - agent-trace puts `gen_ai.prompt` and `gen_ai.completion` on span events.
    - It puts tool arguments and results in `gen_ai.tool.input.*`, `gen_ai.tool.output`, `input.value` and `output.value`. None of these is a content key.
    - Chat spans get only a synthetic output built from the finish reason.
 4. **Classic `--format otlp` maps poorly.**
    - The operations are `agent.session` and `tool.call`. Neither is a known operation, so no content is read.
    - Model calls exist only as events on the root span, so there are no model-call spans, tokens, cost or Models value.
    - The failed tool span has no operation, no tool name field and no `error.type`.
-5. **AgentTrace's evidence is opaque or missing.**
+5. **agent-trace's evidence is opaque or missing.**
    - Evidence health, gaps, provenance, redaction flags and the hash chain arrive as plain attributes. Gaps and provenance are JSON strings. None becomes a field or metadata.
    - `retry_of` is not exported by either format.
    - The root span is ERROR even though both retries passed.
    - With no `deployment.environment.name`, the data lands in the key's environment, or in `default`.
 
-**What would move this to PASS:** the trace arrives, the hierarchy, tokens, errors and status match the predictions below, and the limits above are documented prominently. #241 allows a "clearly bounded partial". The AgentTrace changes that would close the gaps are listed under [Follow-ups for agent-strace](#follow-ups-for-agent-strace). They are not made here.
+**What would move this to PASS:** the trace arrives, the hierarchy, tokens, errors and status match the predictions below, and the limits above are documented prominently. #241 allows a "clearly bounded partial". The agent-trace changes that would close the gaps are listed under [Follow-ups for agent-strace](#follow-ups-for-agent-strace). They are not made here.
 
 ## Payloads
 
@@ -263,10 +263,10 @@ In the tree trace, the parent spans report the session `synthetic-conversation-t
 
 Telemetry.dev's cost reference uses exactly the parent call as its worked example: `claude-sonnet-4-5` with 3,000 uncached, 8,000 cache-read and 1,000 cache-write input tokens and 1,500 output gives $0.03765.
 
-| Span | AgentTrace sent | Predicted Telemetry.dev cost |
+| Span | agent-trace sent | Predicted Telemetry.dev cost |
 | --- | --- | --- |
 | Parent `chat` (failed) | nothing, no tokens | null |
-| Parent `chat` (retry) | 0.03765 | $0.03765, server-computed; it happens to equal AgentTrace's value |
+| Parent `chat` (retry) | 0.03765 | $0.03765, server-computed; it happens to equal agent-trace's value |
 | Child `chat` | **0.01234 (sentinel)** | **$0.0117** = 2,400 × $3/M + 300 × $15/M, server-computed |
 | `invoke_agent` roots | nothing | The span has no cost of its own. Metrics shows the sum of the model calls under it. |
 | Classic spans | nothing | null; the trace shows no cost, not `$0` |
@@ -283,17 +283,17 @@ If the child shows 0.01234 instead, Telemetry.dev reads a key the docs do not li
 | Classic parent | 2: the root and `bash` | 1, from the `exception` event |
 | Both children | 0 | 0 |
 
-- AgentTrace marks a root ERROR whenever the session recorded an error (`otlp.py`, root status). So a session that recovered through retries shows as failed in the Status filter.
+- agent-trace marks a root ERROR whenever the session recorded an error (`otlp.py`, root status). So a session that recovered through retries shows as failed in the Status filter.
 - `retry_of` is not exported. The retry shows only as a second span with the same name after the failed one. Telemetry.dev has no retry field either.
 
 ### Redaction
 
-AgentTrace already redacted the synthetic content before export: the prompt marker, `[REDACTED:bearer]` and `[REDACTED:hex-token]`.
+agent-trace already redacted the synthetic content before export: the prompt marker, `[REDACTED:bearer]` and `[REDACTED:hex-token]`.
 
 - **Keys:** Telemetry.dev drops a key containing one of these words: `authorization`, `cookie`, `credential(s)`, `password`, `secret` or `token`. It also drops a key with `api` followed by `key`, or a key that is exactly `apikey`. Usage keys are exempt.
   - `tool.input.auth_header` and `gen_ai.tool.input.auth_header` split into the words `auth` and `header`, so they are **kept**.
   - `validate.py` predicts that no key is dropped.
-- **Values:** The Bearer, JWT, `sk-`, email, phone and Luhn-card patterns match none of the strings, so no value is redacted. AgentTrace's markers stay as sent.
+- **Values:** The Bearer, JWT, `sk-`, email, phone and Luhn-card patterns match none of the strings, so no value is redacted. agent-trace's markers stay as sent.
 - **Flags:** `agent.strace.redacted`, `agent.strace.redacted_event_count`, `agent.strace.event.redacted`, `agent.strace.request.redacted` and `agent.strace.response.redacted` stay **attr** or **event**. No field shows that content was redacted.
 - **Capture off:** This is not the default. With capture off for the environment, Telemetry.dev would also do the following:
   - drop the classic `prompt` event attribute, because it is a whole-key word
@@ -302,7 +302,7 @@ AgentTrace already redacted the synthetic content before export: the prompt mark
 
 ### Evidence health, provenance and gaps
 
-- **GenAI:** Every AgentTrace evidence key is **attr**, with no field, no metadata entry and no badge.
+- **GenAI:** Every agent-trace evidence key is **attr**, with no field, no metadata entry and no badge.
   - The scalars `agent.strace.evidence.status`, `agent.strace.evidence.gap_count` and `agent.strace.evidence.schema_version` keep their values.
   - `agent.strace.evidence.gap_codes`, `agent.strace.evidence.gaps`, `agent.strace.provenance` and the `*.provenance` keys are JSON strings, kept opaque.
   - The hash chain (`*.previous_hash`, `*.event_id`) is kept but not checked.
