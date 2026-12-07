@@ -13,7 +13,7 @@ spec:
       default: python:3.12
       description: Image with Python, pip and git.
     version:
-      default: "0.132.0"
+      default: "0.133.0"
       description: agent-strace version to install from PyPI. Empty installs the latest. Use a version no older than the tag, since older versions reject review flags the job passes.
     trace-dir:
       default: .agent-traces
