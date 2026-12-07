@@ -8,10 +8,10 @@ the result to the validation finding: a ``present`` validation with a
 zero-coverage file becomes ``partial``.
 
 A missing, unreadable or stale report, a file the report does not name, and
-a file more than one report entry could name are all ``unknown``, which
-never changes the status. Formats are read with the standard library only:
-coverage.py JSON, Istanbul ``coverage-final.json``, LCOV, Cobertura XML and
-Go cover profiles.
+a file a report path could name when the report does not say which file
+that path is, are all ``unknown``, which never changes the status. Formats
+are read with the standard library only: coverage.py JSON, Istanbul
+``coverage-final.json``, LCOV, Cobertura XML and Go cover profiles.
 
 Paths come from the report and from git. Render them through
 :func:`agent_trace.inert.inert`.
@@ -35,6 +35,11 @@ from .inert import inert
 MAX_BYTES = 64 * 1024 * 1024
 # Facts list at most this many paths of each kind.
 MAX_LISTED = 50
+# A report path that more repository files than this end with casts no vote
+# for where the report's paths are rooted.
+_MAX_CANDIDATES = 50
+# Longer digit runs are not counts any coverage tool writes.
+_MAX_DIGITS = 18
 
 FORMATS = ("coverage.py", "istanbul", "lcov", "cobertura", "go")
 # How the comparison went. Only ``compared`` lists zero-coverage files.
@@ -43,7 +48,7 @@ UNKNOWN_REASONS = ("not_in_report", "ambiguous", "stale", "missing", "unreadable
 
 _REASON_TEXT = {
     "not_in_report": "not in report",
-    "ambiguous": "more than one report entry",
+    "ambiguous": "report path could name more than one file",
 }
 
 # Extensions of files a coverage tool measures. Type stubs and declaration
@@ -59,7 +64,9 @@ _TEST_NAME_RE = re.compile(
     r"(?:^test_.*\.py$|^conftest\.py$|_test\.(?:py|go|exs?|dart|rb)$|_spec\.rb$"
     r"|\.(?:test|spec)\.[^.]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|groovy|cs|swift)$)"
 )
-_GO_LINE_RE = re.compile(r"^(.+):(\d+)\.(\d+),(\d+)\.(\d+) (\d+) (\d+)$")
+_GO_LINE_RE = re.compile(
+    r"^(.+):([0-9]{1,18})\.([0-9]{1,18}),([0-9]{1,18})\.([0-9]{1,18}) ([0-9]{1,18}) ([0-9]{1,18})$"
+)
 _WINDOWS_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:/")
 
 
@@ -69,10 +76,16 @@ class CoverageFormatError(ValueError):
 
 @dataclass(frozen=True)
 class FileCoverage:
-    """The lines (or Go statements) a report can measure in a file, and how many ran."""
+    """The lines (or Go statements) a report can measure in a file, and how many ran.
+
+    *alternatives* are set when the report does not say which of several
+    paths the file is at: a Cobertura filename relative to one of several
+    ``<source>`` roots.
+    """
 
     measurable: int
     executed: int
+    alternatives: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +130,8 @@ def read_coverage(path: str) -> CoverageReport:
         kind, files = parse_coverage(raw)
     except CoverageFormatError as exc:
         return CoverageReport(name, "unreadable", str(exc))
+    except (ValueError, LookupError, RecursionError):
+        return CoverageReport(name, "unreadable", "not a coverage report this module reads")
     return CoverageReport(name, "read", "", kind, stat.st_mtime, files)
 
 
@@ -266,7 +281,7 @@ def _parse_lcov(text: str) -> dict[str, FileCoverage]:
 
 def _int_text(value: str) -> int | None:
     value = value.strip()
-    if not value.isdigit():
+    if not (value.isascii() and value.isdigit()) or len(value) > _MAX_DIGITS:
         return None
     return int(value)
 
@@ -275,6 +290,7 @@ def _parse_cobertura(raw: bytes) -> dict[str, FileCoverage]:
     if re.search(rb"<!ENTITY", raw, re.IGNORECASE):
         raise CoverageFormatError("XML entity declarations are not read")
     hits: dict[str, dict[int, int]] = {}
+    sources: list[str] = []
     root_seen = False
     try:
         for event, element in ElementTree.iterparse(io.BytesIO(raw), events=("start", "end")):
@@ -284,6 +300,11 @@ def _parse_cobertura(raw: bytes) -> dict[str, FileCoverage]:
                     root_seen = True
                     if tag != "coverage":
                         raise CoverageFormatError("not a Cobertura XML report")
+                continue
+            if tag == "source":
+                source = _clean(element.text or "")
+                if source and source not in sources:
+                    sources.append(source)
                 continue
             if tag != "class":
                 continue
@@ -301,14 +322,27 @@ def _parse_cobertura(raw: bytes) -> dict[str, FileCoverage]:
                     raise CoverageFormatError("a Cobertura line has no whole number and hits")
                 seen[line_no] = max(seen.get(line_no, 0), count)
             element.clear()
-    except ElementTree.ParseError:
+    except CoverageFormatError:
+        raise
+    except (ElementTree.ParseError, LookupError, ValueError):
+        # LookupError and ValueError: an encoding Python cannot decode,
+        # named in the XML declaration.
         raise CoverageFormatError("not well-formed XML") from None
     if not root_seen:
         raise CoverageFormatError("not a Cobertura XML report")
-    return {
-        path: FileCoverage(len(seen), sum(1 for count in seen.values() if count))
-        for path, seen in hits.items()
-    }
+    files: dict[str, FileCoverage] = {}
+    for path, seen in hits.items():
+        measured = FileCoverage(len(seen), sum(1 for count in seen.values() if count))
+        if _is_absolute(path) or not sources:
+            files[path] = measured
+        elif len(sources) == 1:
+            # Filenames are relative to the <source> directory.
+            files[_clean(posixpath.join(sources[0], path))] = measured
+        else:
+            files[path] = replace(measured, alternatives=tuple(
+                _clean(posixpath.join(source, path)) for source in sources
+            ))
+    return files
 
 
 def _local(tag: Any) -> str:
@@ -378,80 +412,192 @@ def is_source_path(path: str) -> bool:
 
 
 class _Trie:
-    """Report entries by their last path components, so ``a/b.py`` finds ``x/a/b.py``."""
+    """Paths by their last components, so ``a/b.py`` finds ``x/a/b.py`` and the reverse."""
 
-    __slots__ = ("children", "keys")
+    __slots__ = ("children", "paths", "terminal")
 
     def __init__(self) -> None:
         self.children: dict[str, _Trie] = {}
-        self.keys: list[str] = []
+        self.paths: list[str] = []
+        self.terminal: str | None = None
 
-    def add(self, key: str) -> None:
+    def add(self, path: str) -> None:
         node = self
-        for part in reversed(key.split("/")):
+        for part in reversed(path.split("/")):
             node = node.children.setdefault(part, _Trie())
-            node.keys.append(key)
+            node.paths.append(path)
+        node.terminal = path
 
     def ending_with(self, path: str) -> list[str]:
+        """Paths that end with all of *path*'s components, *path* included."""
         node: _Trie | None = self
         for part in reversed(path.split("/")):
             node = node.children.get(part) if node is not None else None
             if node is None:
                 return []
-        return node.keys
+        return node.paths
+
+    def suffixes_of(self, path: str) -> list[str]:
+        """Paths that *path* ends with all the components of, *path* included."""
+        found: list[str] = []
+        node: _Trie | None = self
+        for part in reversed(path.split("/")):
+            node = node.children.get(part) if node is not None else None
+            if node is None:
+                break
+            if node.terminal is not None:
+                found.append(node.terminal)
+        return found
+
+
+# How report paths become repository paths: strip a prefix, or add one.
+_Rooting = tuple[str, str]
+_SAME: _Rooting = ("", "")
+
+
+def _rootings(key: str, files: set[str], trie: _Trie) -> set[_Rooting]:
+    """Every rooting that turns report path *key* into a repository file."""
+    found: set[_Rooting] = set()
+    if key in files:
+        found.add(_SAME)
+    for path in trie.suffixes_of(key):
+        if path != key:
+            found.add((key[: len(key) - len(path)], ""))
+    if not _is_absolute(key):
+        longer = trie.ending_with(key)
+        if len(longer) <= _MAX_CANDIDATES:
+            for path in longer:
+                if path != key:
+                    found.add(("", path[: len(path) - len(key)]))
+    return found
+
+
+def _rooting(
+    entries: Iterable[Sequence[str]], files: set[str], trie: _Trie,
+) -> _Rooting | None:
+    """The one rooting that explains the most report entries, or None on a tie.
+
+    Each entry is the paths a report file could be at, usually one.
+
+    A report's paths share one root: the directory the tests ran in, a
+    ``<source>`` directory, or a Go module path. Paths outside it, such as
+    installed packages, explain only themselves, so they cannot outvote it.
+    """
+    votes: dict[_Rooting, int] = {}
+    for keys in entries:
+        for rooting in set().union(set(), *(_rootings(key, files, trie) for key in keys)):
+            votes[rooting] = votes.get(rooting, 0) + 1
+    if not votes:
+        return None
+    most = max(votes.values())
+    if votes.get(_SAME) == most:
+        return _SAME
+    best = [rooting for rooting, count in votes.items() if count == most]
+    return best[0] if len(best) == 1 else None
+
+
+def _fits(key: str, rooting: _Rooting) -> bool:
+    strip, _prefix = rooting
+    return key.startswith(strip) if strip else not _is_absolute(key)
+
+
+def _rooted(key: str, rooting: _Rooting | None, files: set[str]) -> str:
+    if rooting is None or not _fits(key, rooting):
+        return ""
+    strip, prefix = rooting
+    path = prefix + key[len(strip):]
+    return path if path in files else ""
 
 
 def _match(
     changed: Sequence[str],
-    files: Mapping[str, FileCoverage],
+    report_files: Mapping[str, FileCoverage],
     relative: Callable[[str], str] | None,
+    repo_files: Iterable[str] | None,
 ) -> dict[str, tuple[str, FileCoverage | None]]:
-    """Return each changed path's report entry, or ``not_in_report`` or ``ambiguous``.
+    """Return each changed path's coverage, or ``not_in_report`` or ``ambiguous``.
 
     An absolute report path inside this checkout is made relative to its
-    root and must equal the changed path. Any other report path matches a
-    changed path when one ends with the other's whole components, as a Go
-    import path ends with the file's repository path. Such a match counts
-    only when it is the changed path's only candidate and no other changed
-    path names that entry.
+    root. Any other report path is rooted the one way that turns the most
+    report paths into files of this repository, *repo_files*: as it is,
+    with a prefix stripped (another machine's checkout, a Go module path),
+    or with a prefix added (a report written in a subdirectory). Without
+    *repo_files*, only an equal path matches. A changed path that a report
+    path could name, where the rooting does not say which file that report
+    path is, is ``ambiguous``.
     """
-    entries: dict[str, list[FileCoverage]] = {}
-    for path, measured in files.items():
-        key = path
-        if _is_absolute(path) and relative is not None:
-            key = relative(path) or path
-        entries.setdefault(key, []).append(measured)
+    files = set(changed)
+    if repo_files is not None:
+        files.update(repo_files)
     trie = _Trie()
-    for key in entries:
-        trie.add(key)
-    candidates: dict[str, set[str]] = {}
-    for path in changed:
-        if path in entries:
-            candidates[path] = {path}
-            continue
-        found = {key for key in trie.ending_with(path) if key != path}
-        parts = path.split("/")
-        for index in range(1, len(parts)):
-            suffix = "/".join(parts[index:])
-            if suffix in entries:
-                found.add(suffix)
-        candidates[path] = found
-    claims: dict[str, int] = {}
-    for found in candidates.values():
-        for key in found:
-            claims[key] = claims.get(key, 0) + 1
+    for path in files:
+        trie.add(path)
+
+    known: dict[str, str] = {}
+
+    def inside(path: str) -> str:
+        if path not in known:
+            known[path] = (
+                (relative(path) or "") if relative is not None and _is_absolute(path) else ""
+            )
+        return known[path]
+
+    entries: dict[str, list[FileCoverage]] = {}
+    pending: dict[str, FileCoverage] = {}
+    groups: list[FileCoverage] = []
+    for key, measured in report_files.items():
+        if measured.alternatives:
+            groups.append(measured)
+        elif inside(key):
+            entries.setdefault(inside(key), []).append(measured)
+        else:
+            pending[key] = measured
+    if repo_files is None:
+        rooting: _Rooting | None = _SAME
+    else:
+        rooting = _rooting(
+            [*((key,) for key in pending),
+             *(tuple(key for key in measured.alternatives if not inside(key))
+               for measured in groups)],
+            files, trie,
+        )
+
+    def unclear(key: str) -> bool:
+        # The chosen rooting puts a report path it fits outside the repository.
+        return repo_files is None or rooting is None or not _fits(key, rooting)
+
+    unrooted: set[str] = set()
+    for key, measured in pending.items():
+        path = _rooted(key, rooting, files)
+        if path:
+            entries.setdefault(path, []).append(measured)
+        elif unclear(key):
+            unrooted.add(key)
+    for measured in groups:
+        paths = {inside(key) or _rooted(key, rooting, files) for key in measured.alternatives}
+        paths.discard("")
+        paths &= files
+        if len(paths) == 1 and repo_files is not None:
+            entries.setdefault(paths.pop(), []).append(measured)
+        elif paths:
+            unrooted.update(paths)
+        else:
+            unrooted.update(
+                key for key in measured.alternatives if not inside(key) and unclear(key)
+            )
+    unknown = _Trie()
+    for key in unrooted:
+        unknown.add(key)
     result: dict[str, tuple[str, FileCoverage | None]] = {}
     for path in changed:
-        found = candidates[path]
-        if not found:
-            result[path] = ("not_in_report", None)
-            continue
-        key = next(iter(found))
-        exact = key == path
-        if len(found) == 1 and len(entries[key]) == 1 and (exact or claims[key] == 1):
-            result[path] = ("matched", entries[key][0])
-        else:
+        found = entries.get(path)
+        if found:
+            # The same file more than once: it ran if any copy ran.
+            result[path] = ("matched", max(found, key=lambda item: (item.executed, item.measurable)))
+        elif unknown.ending_with(path) or unknown.suffixes_of(path):
             result[path] = ("ambiguous", None)
+        else:
+            result[path] = ("not_in_report", None)
     return result
 
 
@@ -462,6 +608,7 @@ def compare_coverage(
     changed_from: str | None,
     relative: Callable[[str], str] | None = None,
     newer: Iterable[str] = (),
+    repo_files: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Return the ``coverage`` facts for the validation finding.
 
@@ -470,7 +617,8 @@ def compare_coverage(
     which (``pr`` or ``sessions``). *relative* maps an absolute report path
     to a path relative to this checkout's root, or "" when it is outside.
     *newer* are changed paths written after the report was, which make it
-    stale.
+    stale. *repo_files* are this checkout's files, which report paths are
+    rooted against; see :func:`_match`.
     """
     sources = sorted({path for path in changed or () if is_source_path(path)})
     stale = sorted(set(newer))
@@ -501,7 +649,7 @@ def compare_coverage(
         unknown = [{"path": path, "reason": "stale"} for path in sources]
     else:
         zero: list[str] = []
-        for path, (outcome, measured) in _match(sources, report.files, relative).items():
+        for path, (outcome, measured) in _match(sources, report.files, relative, repo_files).items():
             if measured is None:
                 unknown.append({"path": path, "reason": outcome})
             elif measured.measurable == 0:

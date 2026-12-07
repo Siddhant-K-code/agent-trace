@@ -349,12 +349,19 @@ The format is read from the file:
   `__tests__`, `spec`, `specs` or `testdata`, or named like `test_*.py`,
   `*_test.go`, `*.test.ts`, `*.spec.js` or `FooTest.java`. Type stubs,
   `.d.ts` files and non-code files are not compared.
-- A report path matches a changed path when they are equal, when it is
-  absolute inside this checkout and equal once made relative to its root,
-  or when one ends with the other's whole path components, as a Go import
-  path ends with the file's repository path. A suffix match counts only when
-  it is the changed file's only candidate and no other changed file names
-  that entry. Otherwise the file is `ambiguous`.
+- An absolute report path inside this checkout is made relative to its root
+  and matches only that file. Other report paths are rooted one way for the
+  whole report: as written, with a leading part removed (another machine's
+  checkout, a Go module path), or with a directory added (a report written
+  in a subdirectory). The rooting chosen is the one that turns the most
+  report paths into files of this checkout, from `git ls-files`. A tie
+  keeps the paths as written when that is one of the tied rootings, and
+  otherwise chooses none. Outside a git checkout, only equal paths match. A Cobertura filename is joined to the report's
+  `<source>` directory; with several sources it matches only when exactly
+  one of them names a file of this checkout.
+- A changed file a report path could name, when the report does not say
+  which file that path is, is `ambiguous`: the rooting is a tie, or several
+  Cobertura sources name a file.
 - A file with lines the report can measure, none of which ran, is zero. A
   file with no measurable lines, such as an empty `__init__.py`, is
   `no_statements` and not flagged. A file the report does not name

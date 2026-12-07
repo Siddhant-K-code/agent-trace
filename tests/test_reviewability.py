@@ -1729,6 +1729,24 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual((coverage["changed_from"], coverage["zero"], coverage["covered"]),
                          ("pr", ["src/auth.py"], 1))
         self.assertEqual(validation.status, "partial")
+        # Another machine's paths are rooted by this checkout's files, and a
+        # path inside this checkout names only the file it is.
+        root_auth = self.repo / "auth.py"
+        root_auth.write_text("root\n")
+        os.utime(root_auth, (HEAD_TIME, HEAD_TIME))
+        for lines, files, zero in (
+            ("SF:/ci/build/src/auth.py\nDA:1,0\nSF:/ci/build/src/api.py\nDA:1,2\n", changed,
+             ["src/auth.py"]),
+            (f"SF:{self.repo}/src/auth.py\nDA:1,0\n", ["auth.py"], []),
+        ):
+            report.write_text(lines.replace("\nSF:", "\nend_of_record\nSF:") + "end_of_record\n")
+            coverage = self.finding(with_coverage(built, read_coverage(str(report)), files),
+                                    "validation").facts["coverage"]
+            self.assertEqual((coverage["state"], coverage["zero"]), ("compared", zero))
+        self.assertEqual(coverage["unknown"], [{"path": "auth.py", "reason": "not_in_report"}])
+        root_auth.unlink()
+        report.write_text(f"SF:{self.repo}/src/auth.py\nDA:1,0\nend_of_record\n"
+                          "SF:src/api.py\nDA:1,2\nend_of_record\n")
         # An uncommitted change made after the report makes it stale; a
         # committed file's time is never read.
         os.utime(report, (HEAD_TIME, HEAD_TIME))

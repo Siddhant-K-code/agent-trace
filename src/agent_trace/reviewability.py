@@ -2535,6 +2535,16 @@ def _dirty_paths(root: str) -> set[str]:
     return paths
 
 
+def _repo_files(root: str) -> list[str] | None:
+    """The tracked and unignored files of the checkout at *root*, or None outside one."""
+    if not root:
+        return None
+    out = _git_output(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], root)
+    if out is None:
+        return None
+    return [path for path in out.split("\0") if path]
+
+
 def _written_after(
     report: ReviewReport, coverage: CoverageReport, changed: Sequence[str], root: str,
 ) -> list[str]:
@@ -2575,7 +2585,8 @@ def with_coverage(
     """Return *report* with the *coverage* report compared in its validation finding.
 
     The changed paths are the pull request's, *changed_files*, when known,
-    else the files the linked sessions wrote. See
+    else the files the linked sessions wrote. Report paths are matched
+    against the checkout's files. See
     :func:`agent_trace.coverage_report.compare_coverage`.
     """
     if coverage is None:
@@ -2589,6 +2600,7 @@ def with_coverage(
     facts = compare_coverage(
         coverage, changed, changed_from=changed_from,
         relative=lambda path: _repo_path(path, root) if root else "", newer=newer,
+        repo_files=_repo_files(root) if coverage.state == "read" else None,
     )
     findings = tuple(
         apply_coverage(finding, facts) if finding.name == "validation" else finding

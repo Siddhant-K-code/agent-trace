@@ -72,6 +72,19 @@ class TestParseCoverage(unittest.TestCase):
             "src/a.py": FileCoverage(2, 1), "src/b.py": FileCoverage(3, 0),
         }))
 
+    def test_cobertura_filenames_are_relative_to_the_source(self):
+        one = b"""<coverage><sources><source>/ci/repo/mypkg</source></sources><packages>
+  <package><classes><class filename="cli.py"><lines><line number="1" hits="0"/></lines></class>
+  <class filename="/abs/x.py"><lines><line number="1" hits="1"/></lines></class>
+</classes></package></packages></coverage>"""
+        self.assertEqual(parse_coverage(one)[1], {
+            "/ci/repo/mypkg/cli.py": FileCoverage(1, 0), "/abs/x.py": FileCoverage(1, 1),
+        })
+        two = one.replace(b"<source>/ci/repo/mypkg</source>",
+                          b"<source>/ci/repo/a</source><source>/ci/repo/b</source>")
+        self.assertEqual(parse_coverage(two)[1]["cli.py"], FileCoverage(
+            1, 0, ("/ci/repo/a/cli.py", "/ci/repo/b/cli.py")))
+
     def test_cobertura_reads_class_lines_only(self):
         raw = b"""<?xml version="1.0"?>
 <coverage line-rate="0"><packages><package><classes>
@@ -107,12 +120,15 @@ class TestParseCoverage(unittest.TestCase):
             "malformed cover profile line 2": b"mode: set\na.go:1.1 1\n",
             "a coverage.py file entry has no line counts": b'{"meta": {}, "files": {"a.py": {}}}',
             "LCOV, Cobertura XML or Go": b"hello",
+            "malformed DA record at line 2 ": b"SF:a.py\nDA:1,\xc2\xb2\nend_of_record\n",
+            "malformed cover profile line 2 ": b"mode: set\na.go:1.1,2.2 1 " + b"9" * 5000 + b"\n",
+            "not well-formed XML ": b'<?xml version="1.0" encoding="bogus"?><coverage/>',
         }
         for reason, raw in cases.items():
             with self.subTest(reason=reason):
                 with self.assertRaises(CoverageFormatError) as caught:
                     parse_coverage(raw)
-                self.assertIn(reason, str(caught.exception))
+                self.assertIn(reason.strip(), str(caught.exception))
 
 
 class TestReadCoverage(unittest.TestCase):
@@ -139,6 +155,10 @@ class TestReadCoverage(unittest.TestCase):
                          ("unreadable", "not well-formed XML"))
         with patch.object(coverage_report, "MAX_BYTES", 4):
             self.assertEqual(read_coverage(str(good)).state, "unreadable")
+        for raw in (b'<?xml version="1.0" encoding="utf-7"?><coverage/>',
+                    b'{"meta": {}, "files": {"a.py": {"executed_lines": [' + b"1" * 5000 + b"]}}}"):
+            bad.write_bytes(raw)
+            self.assertEqual(read_coverage(str(bad)).state, "unreadable")
 
 
 class TestSourcePaths(unittest.TestCase):
@@ -157,44 +177,107 @@ class TestCompareCoverage(unittest.TestCase):
             "src/zero.py": FileCoverage(3, 0),
             "src/ran.py": FileCoverage(3, 1),
             "src/empty.py": FileCoverage(0, 0),
-            "/ci/build/src/abs.py": FileCoverage(2, 0),
+            "src/twice.py": FileCoverage(2, 0),
+            "/repo/src/twice.py": FileCoverage(2, 1),
         })
-        changed = ["src/zero.py", "src/ran.py", "src/empty.py", "src/abs.py", "src/gone.py",
+        changed = ["src/zero.py", "src/ran.py", "src/empty.py", "src/twice.py", "src/gone.py",
                    "tests/test_zero.py", "README.md"]
-        facts = compare_coverage(report, changed, changed_from="pr")
+        facts = compare_coverage(report, changed, changed_from="pr",
+                                 relative=lambda path: path.removeprefix("/repo/"))
         self.assertEqual(facts["state"], "compared")
         self.assertEqual(facts["changed_from"], "pr")
         self.assertEqual(facts["source_files"], 5)
-        self.assertEqual(facts["zero"], ["src/abs.py", "src/zero.py"])
-        self.assertEqual((facts["zero_count"], facts["covered"], facts["no_statements"]), (2, 1, 1))
+        self.assertEqual(facts["zero"], ["src/zero.py"])
+        self.assertEqual((facts["zero_count"], facts["covered"], facts["no_statements"]), (1, 2, 1))
         self.assertEqual(facts["unknown"], [{"path": "src/gone.py", "reason": "not_in_report"}])
 
-    def test_absolute_paths_inside_the_checkout(self):
-        report = _report({"/repo/src/a.py": FileCoverage(2, 0), "/repo/b/a.py": FileCoverage(2, 2)})
-        relative = {"/repo/src/a.py": "src/a.py", "/repo/b/a.py": "b/a.py"}.get
-        facts = compare_coverage(report, ["src/a.py", "b/a.py"], changed_from="pr",
-                                 relative=lambda path: relative(path, ""))
-        self.assertEqual((facts["zero"], facts["covered"]), (["src/a.py"], 1))
+    def test_absolute_paths_inside_the_checkout_match_exactly(self):
+        report = _report({"/repo/src/index.js": FileCoverage(2, 0),
+                          "/repo/b/a.py": FileCoverage(2, 2)})
+        relative = {"/repo/src/index.js": "src/index.js", "/repo/b/a.py": "b/a.py"}.get
+        repo = ["index.js", "src/index.js", "vendor/src/index.js", "b/a.py"]
+        for changed in (["src/index.js", "b/a.py"], ["index.js", "vendor/src/index.js"]):
+            with self.subTest(changed=changed):
+                facts = compare_coverage(report, changed, changed_from="pr", repo_files=repo,
+                                         relative=lambda path: relative(path, ""))
+                if "b/a.py" in changed:
+                    self.assertEqual((facts["zero"], facts["covered"]), (["src/index.js"], 1))
+                else:
+                    self.assertEqual(facts["zero_count"] + facts["covered"], 0)
+                    self.assertEqual({item["reason"] for item in facts["unknown"]},
+                                     {"not_in_report"})
 
-    def test_go_import_paths_match_by_suffix(self):
-        report = _report({"example.com/m/pkg/a.go": FileCoverage(2, 0)}, "go")
-        facts = compare_coverage(report, ["pkg/a.go"], changed_from="pr")
-        self.assertEqual(facts["zero"], ["pkg/a.go"])
+    def test_report_paths_are_rooted_the_way_most_agree(self):
+        repo = ["index.js", "src/index.js", "src/api.js", "src/db.js", "pkg/a.go", "pkg/b.go",
+                "mypkg/cli.py", "mypkg/core.py", "scripts/cli.py"]
+        cases = {
+            # Another machine's checkout; an installed package cannot claim index.js.
+            "strip": ({"/ci/r/src/index.js": FileCoverage(1, 0),
+                       "/ci/r/src/api.js": FileCoverage(1, 1),
+                       "/ci/r/src/db.js": FileCoverage(1, 1),
+                       "/ci/r/node_modules/x/index.js": FileCoverage(1, 0)},
+                      ["index.js", "src/index.js"], ["src/index.js"]),
+            # Go module paths.
+            "go": ({"example.com/m/pkg/a.go": FileCoverage(2, 0),
+                    "example.com/m/pkg/b.go": FileCoverage(2, 2)}, ["pkg/a.go"], ["pkg/a.go"]),
+            # A report written in a subdirectory.
+            "prefix": ({"cli.py": FileCoverage(1, 0), "core.py": FileCoverage(1, 1)},
+                       ["mypkg/cli.py", "scripts/cli.py"], ["mypkg/cli.py"]),
+        }
+        for name, (files, changed, zero) in cases.items():
+            with self.subTest(name):
+                facts = compare_coverage(_report(files), changed, changed_from="pr",
+                                         repo_files=repo)
+                self.assertEqual(facts["zero"], zero)
+        facts = compare_coverage(_report(cases["strip"][0]), ["index.js"], changed_from="pr",
+                                 repo_files=repo)
+        self.assertEqual(facts["unknown"], [{"path": "index.js", "reason": "not_in_report"}])
 
-    def test_ambiguous_matches_are_unknown(self):
-        # Two report entries end with the changed path.
-        report = _report({"a/pkg/x.go": FileCoverage(1, 0), "b/pkg/x.go": FileCoverage(1, 0)})
-        facts = compare_coverage(report, ["pkg/x.go"], changed_from="pr")
-        self.assertEqual(facts["unknown"], [{"path": "pkg/x.go", "reason": "ambiguous"}])
-        # Two changed paths end with one report entry.
-        report = _report({"util.py": FileCoverage(1, 0)})
-        facts = compare_coverage(report, ["a/util.py", "b/util.py"], changed_from="pr")
-        self.assertEqual(facts["zero_count"], 0)
-        self.assertEqual([item["reason"] for item in facts["unknown"]], ["ambiguous", "ambiguous"])
-        # An exact entry wins over a suffix one.
-        facts = compare_coverage(report, ["util.py", "b/util.py"], changed_from="pr")
-        self.assertEqual(facts["zero"], ["util.py"])
-        self.assertEqual(facts["unknown"], [{"path": "b/util.py", "reason": "ambiguous"}])
+    def test_unclear_rooting_is_unknown(self):
+        ambiguous, absent = "ambiguous", "not_in_report"
+        cases = [
+            # Two repository files end with the one report path.
+            (["a/util.py", "b/util.py"], {"util.py": FileCoverage(1, 0)},
+             [], {"a/util.py": ambiguous, "b/util.py": ambiguous}),
+            # The path as written wins a tie.
+            (["util.py", "b/util.py"], {"util.py": FileCoverage(1, 0)},
+             ["util.py"], {"b/util.py": absent}),
+            # Two module roots for one Go import path.
+            (["pkg/m.go", "m/pkg/m.go"], {"example.com/m/pkg/m.go": FileCoverage(1, 0)},
+             [], {"pkg/m.go": ambiguous, "m/pkg/m.go": ambiguous}),
+        ]
+        for repo, files, zero, unknown in cases:
+            with self.subTest(repo=repo):
+                facts = compare_coverage(_report(files), repo, changed_from="pr",
+                                         repo_files=repo)
+                self.assertEqual(facts["zero"], zero)
+                self.assertEqual({item["path"]: item["reason"] for item in facts["unknown"]},
+                                 unknown)
+        # Without the repository's files only an equal path matches.
+        facts = compare_coverage(_report({"example.com/m/pkg/a.go": FileCoverage(1, 0)}),
+                                 ["pkg/a.go"], changed_from="pr")
+        self.assertEqual(facts["unknown"], [{"path": "pkg/a.go", "reason": "ambiguous"}])
+
+    def test_cobertura_sources_resolve_to_one_file(self):
+        both = FileCoverage(1, 0, ("/repo/a/cli.py", "/repo/b/cli.py"))
+        relative = lambda path: path[len("/repo/"):] if path.startswith("/repo/") else ""
+        for repo, zero in ((["a/cli.py"], ["a/cli.py"]), (["a/cli.py", "b/cli.py"], [])):
+            with self.subTest(repo=repo):
+                facts = compare_coverage(_report({"cli.py": both}, "cobertura"), repo,
+                                         changed_from="pr", repo_files=repo, relative=relative)
+                self.assertEqual(facts["zero"], zero)
+                self.assertEqual(facts["unknown_count"], len(repo) - len(zero))
+        # Sources from another machine, rooted by the report's other paths.
+        files = {"cli.py": FileCoverage(1, 0, ("/ci/r/a/cli.py", "/ci/r/b/cli.py")),
+                 "/ci/r/a/x.py": FileCoverage(1, 1)}
+        for repo, zero in ((["a/cli.py", "a/x.py"], ["a/cli.py"]),
+                           (["a/cli.py", "b/cli.py", "a/x.py"], [])):
+            with self.subTest(repo=repo):
+                facts = compare_coverage(_report(files, "cobertura"), repo[:-1],
+                                         changed_from="pr", repo_files=repo)
+                self.assertEqual(facts["zero"], zero)
+                self.assertEqual({item["reason"] for item in facts["unknown"]},
+                                 {"ambiguous"} if not zero else set())
 
     def test_unknown_states(self):
         report = _report({"src/a.py": FileCoverage(1, 0)})
