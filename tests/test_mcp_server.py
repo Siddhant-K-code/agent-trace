@@ -886,6 +886,22 @@ class TestReviewTool(unittest.TestCase):
         self.assertEqual(external["signals"][0]["status"], "present")
         self.assertNotIn(str(self.tmp), json.dumps(external))
 
+    def test_coverage_report(self):
+        (self.tmp / "coverage.json").write_text(json.dumps({"meta": {}, "files": {
+            "src/auth.py": {"executed_lines": [], "missing_lines": [1, 2]}}}))
+        result = json.loads(_tool_review(self.store, {"coverage": "coverage.json"}))
+        validation = next(f for f in result["findings"] if f["name"] == "validation")
+        self.assertEqual(validation["status"], "partial")
+        self.assertEqual(validation["facts"]["coverage"]["zero"], ["src/auth.py"])
+        self.assertNotIn(str(self.tmp), json.dumps(validation))
+        result = json.loads(_tool_review(self.store, {"coverage": "nope.json"}))
+        validation = next(f for f in result["findings"] if f["name"] == "validation")
+        self.assertEqual(validation["status"], "present")
+        self.assertEqual(validation["facts"]["coverage"]["state"], "missing")
+        plain = json.loads(_tool_review(self.store, {}))
+        validation = next(f for f in plain["findings"] if f["name"] == "validation")
+        self.assertNotIn("coverage", validation["facts"])
+
     def test_read_only(self):
         before = self._snapshot()
         with patch("agent_trace.pr_comment.post_or_update_comment") as post:
@@ -1089,8 +1105,8 @@ class TestReadOnlyStore(unittest.TestCase):
 class TestUnknownArguments(unittest.TestCase):
     """A tool refuses an argument its inputSchema does not list, and does not run."""
 
-    REVIEW_TAKES = ("agent_trace_records, branch, commits, config, disclosure, fail_on, findings, "
-                    "format, min_confidence, otel_logs, pr_body, session_ids")
+    REVIEW_TAKES = ("agent_trace_records, branch, commits, config, coverage, disclosure, fail_on, "
+                    "findings, format, min_confidence, otel_logs, pr_body, session_ids")
 
     def setUp(self):
         self.store = _make_store()

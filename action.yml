@@ -75,6 +75,9 @@ inputs:
   review-ci-checks:
     description: true also reads the GitHub check runs and commit statuses on the pull request's head commit and checks the session's test runs and "tests passed" claims against them. A red CI after the session's tests passed, after a review note reported a present validation, or after the agent said they passed, makes a present validation finding partial. Give the job checks read and statuses read permissions, and run it after the test jobs with needs; otherwise CI reads as pending. When CI cannot be read the review says so and its result does not change. true or false.
     default: "false"
+  review-coverage:
+    description: Path to a coverage report from the test run, read by the check (coverage.py JSON, Istanbul JSON, LCOV, Cobertura XML or Go cover profile). The validation finding lists the pull request's changed source files with zero executed lines, and a present validation with any becomes partial. A missing, unreadable or stale report, or a changed file the report does not name, leaves coverage unknown and the result unchanged. Run the tests in this job, or download the report as an artifact, before this step. Empty skips it.
+    default: ""
   review-approvals:
     description: true also reads the GitHub pull request's reviews and commits into the change record's approval block, with whether someone other than the author, the commit authors and the session operators approved its head. Give the job pull-requests read permission. Approvals usually come after the pull request opens, so a pull_request run usually records none; run it on merge_group, or on pull_request_review with types submitted. It never changes the check result. true or false.
     default: "false"
@@ -279,6 +282,7 @@ runs:
         REVIEW_DISCLOSURE: ${{ inputs.review-disclosure }}
         REVIEW_STRICT_LINKS: ${{ inputs.review-strict-links }}
         REVIEW_CI_CHECKS: ${{ inputs.review-ci-checks }}
+        REVIEW_COVERAGE: ${{ inputs.review-coverage }}
         REVIEW_APPROVALS: ${{ inputs.review-approvals }}
         REVIEW_POST_COMMENT: ${{ steps.resolve.outputs.post-pr-comment }}
         PR_COMMENT_FAILURE: ${{ steps.resolve.outputs.comment-failure }}

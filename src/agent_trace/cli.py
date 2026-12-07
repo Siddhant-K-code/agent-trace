@@ -99,6 +99,7 @@ from .pr_comment import cmd_pr_comment
 from .disclosure_check import add_disclosure_arguments as add_review_disclosure_arguments
 from .reviewability import add_artifact_arguments as add_review_artifact_arguments
 from .reviewability import add_ci_arguments as add_review_ci_arguments
+from .reviewability import add_coverage_arguments as add_review_coverage_arguments
 from .reviewability import add_link_arguments as add_review_link_arguments
 from .reviewability import add_threshold_arguments as add_review_threshold_arguments
 from .reviewability import cmd_review
@@ -2935,6 +2936,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_review_artifact_arguments(p_pr_comment)
     add_review_link_arguments(p_pr_comment)
     add_review_ci_arguments(p_pr_comment)
+    add_review_coverage_arguments(p_pr_comment)
     add_external_arguments(p_pr_comment)
     add_note_arguments(p_pr_comment, publish=False)
     p_pr_comment.add_argument(
@@ -2966,6 +2968,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_review_artifact_arguments(p_review)
     add_review_link_arguments(p_review)
     add_review_ci_arguments(p_review)
+    add_review_coverage_arguments(p_review)
     add_external_arguments(p_review)
     add_note_arguments(p_review, publish=True)
     p_review.add_argument(

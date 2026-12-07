@@ -57,7 +57,9 @@ from agent_trace.reviewability import (
     report_by_evidence_order,
     runner_summaries,
     strict_link_split,
+    with_coverage,
 )
+from agent_trace.coverage_report import read_coverage
 from agent_trace.review_note import NOTE_LEAD, NOTES_REF, TRUST_TEXT, report_with_note
 from agent_trace.line_attribution import NOTES_REF as GIT_AI_REF
 from agent_trace.store import TraceStore
@@ -1523,6 +1525,93 @@ class TestCommands(_StoreCase):
         self.assertEqual(len(urls), 2)
         self.assertIn("Validation is also checked against CI on the head commit.", out)
 
+    def _coverage(self, name: str = "coverage.json", files=None, mtime=None) -> str:
+        """Write a coverage.py JSON report, by default with src/auth.py never run."""
+        path = Path(self.tmp.name) / name
+        files = {"src/auth.py": ([], [1, 2, 3])} if files is None else files
+        path.write_text(json.dumps({"meta": {"version": "7.6.1"}, "files": {
+            name: {"executed_lines": ran, "missing_lines": missed}
+            for name, (ran, missed) in files.items()
+        }}))
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return str(path)
+
+    def _validation(self, out: str) -> dict:
+        return next(f for f in json.loads(out)["findings"] if f["name"] == "validation")
+
+    def test_review_coverage(self):
+        _good_session(self.store)
+        report = self._coverage()
+        _, plain, _ = self._run(["review", "--format", "json"])
+        self.assertNotIn("coverage", self._validation(plain)["facts"])
+        code, out, err = self._run(["review", "--format", "json", "--coverage", report])
+        self.assertEqual((code, err), (0, ""))
+        validation = self._validation(out)
+        self.assertEqual(validation["status"], "partial")
+        self.assertTrue(validation["source"].endswith("; coverage report"))
+        coverage = validation["facts"]["coverage"]
+        self.assertEqual(
+            (coverage["state"], coverage["report"], coverage["format"], coverage["changed_from"]),
+            ("compared", "coverage.json", "coverage.py", "sessions"),
+        )
+        self.assertEqual((coverage["zero"], coverage["source_files"]), (["src/auth.py"], 1))
+        # Only the validation finding changes.
+        before = {f["name"]: f for f in json.loads(plain)["findings"]}
+        for finding in json.loads(out)["findings"]:
+            if finding["name"] != "validation":
+                self.assertEqual(finding, before[finding["name"]])
+
+        code, out, _ = self._run(["review", "--coverage", report])
+        self.assertEqual(code, 0)
+        self.assertIn("Validation       partial", out)
+        self.assertIn("  Coverage: coverage.py report, 1 changed source file: 1 zero, 0 covered, "
+                      "0 no statements, 0 unknown\n  Zero executed lines: src/auth.py\n", out)
+        _, out, _ = self._run(["review", "--format", "markdown", "--coverage", report])
+        self.assertIn("shows zero executed lines in 1 of 1 changed source file. "
+                      "Zero executed lines (1 of 1): `src/auth.py` |", out)
+        code, _, _ = self._run(["review", "--coverage", report, "--findings", "validation",
+                                "--fail-on", "partial"])
+        self.assertEqual(code, 1)
+        code, _, _ = self._run(["review", "--findings", "validation", "--fail-on", "partial"])
+        self.assertEqual(code, 0)
+
+    def test_unknown_coverage_keeps_the_result(self):
+        _good_session(self.store)
+        cases = {
+            # The session wrote src/auth.py after this report.
+            "stale": (self._coverage("old.json", mtime=500), ""),
+            "missing": ("nope.json",
+                        "review: coverage report nope.json: file not found; coverage is unknown\n"),
+            "compared": (self._coverage("other.json", {"src/other.py": ([], [1])}), ""),
+        }
+        for state, (report, warning) in cases.items():
+            with self.subTest(state=state):
+                code, out, err = self._run(["review", "--format", "json", "--coverage", report])
+                self.assertEqual((code, err), (0, warning))
+                validation = self._validation(out)
+                self.assertEqual(validation["status"], "present")
+                coverage = validation["facts"]["coverage"]
+                self.assertEqual((coverage["state"], coverage["zero_count"]), (state, 0))
+        self.assertEqual(coverage["unknown"], [{"path": "src/auth.py", "reason": "not_in_report"}])
+        _, out, _ = self._run(["review", "--format", "json", "--coverage", cases["stale"][0]])
+        self.assertEqual(self._validation(out)["facts"]["coverage"]["newer"], ["src/auth.py"])
+
+    def test_coverage_flag_errors(self):
+        _good_session(self.store)
+        report = self._coverage()
+        code, _, err = self._run(["review", "--coverage", report, "--publish-note"])
+        self.assertEqual((code, err), (2, "review: --publish-note and --coverage cannot be combined\n"))
+        code, _, err = self._run(["pr-comment", "--dry-run", "--coverage", report])
+        self.assertEqual((code, err), (2, "pr-comment: --coverage needs --review\n"))
+        code, out, _ = self._run(["pr-comment", "--dry-run", "--review", "--coverage", report])
+        self.assertEqual(code, 0)
+        self.assertIn("Zero executed lines (1 of 1): `src/auth.py`", out)
+        code, _, err = self._run(["pr-comment", "--dry-run", "--review", "--coverage", "nope.json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "pr-comment: coverage report nope.json: file not found; "
+                              "coverage is unknown\n")
+
 
 class _FailingRead(io.BytesIO):
     """A response whose body cannot be read, such as one cut short."""
@@ -1625,6 +1714,54 @@ class TestFileOverlapLinking(_StoreCase):
             link_sessions(self.store, (), branch="feature/x", changed_files=changed),
             [LinkedSession("othr00000001", "file_overlap_other_branch")],
         )
+
+    def test_coverage_compares_the_pull_request_files(self):
+        self.session("cov000000001", "src/auth.py", start=HEAD_TIME - 10, branch=BRANCH)
+        report = Path(self.tmp.name) / "lcov.info"
+        report.write_text(f"SF:{self.repo}/src/auth.py\nDA:1,0\nend_of_record\n"
+                          "SF:src/api.py\nDA:1,2\nend_of_record\n")
+        changed = pr_changed_files(self.range)
+        built = build_report(self.store, self.link(changed=changed), Threshold(), branch=BRANCH,
+                             changed_files=changed)
+        validation = self.finding(with_coverage(built, read_coverage(str(report)), changed),
+                                  "validation")
+        coverage = validation.facts["coverage"]
+        self.assertEqual((coverage["changed_from"], coverage["zero"], coverage["covered"]),
+                         ("pr", ["src/auth.py"], 1))
+        self.assertEqual(validation.status, "partial")
+        # Another machine's paths are rooted by this checkout's files, and a
+        # path inside this checkout names only the file it is.
+        root_auth = self.repo / "auth.py"
+        root_auth.write_text("root\n")
+        os.utime(root_auth, (HEAD_TIME, HEAD_TIME))
+        for lines, files, zero in (
+            ("SF:/ci/build/src/auth.py\nDA:1,0\nSF:/ci/build/src/api.py\nDA:1,2\n", changed,
+             ["src/auth.py"]),
+            (f"SF:{self.repo}/src/auth.py\nDA:1,0\n", ["auth.py"], []),
+        ):
+            report.write_text(lines.replace("\nSF:", "\nend_of_record\nSF:") + "end_of_record\n")
+            coverage = self.finding(with_coverage(built, read_coverage(str(report)), files),
+                                    "validation").facts["coverage"]
+            self.assertEqual((coverage["state"], coverage["zero"]), ("compared", zero))
+        self.assertEqual(coverage["unknown"], [{"path": "auth.py", "reason": "not_in_report"}])
+        root_auth.unlink()
+        report.write_text(f"SF:{self.repo}/src/auth.py\nDA:1,0\nend_of_record\n"
+                          "SF:src/api.py\nDA:1,2\nend_of_record\n")
+        # An uncommitted change made after the report makes it stale; a
+        # committed file's time is never read.
+        os.utime(report, (HEAD_TIME, HEAD_TIME))
+        self.assertEqual(
+            self.finding(with_coverage(built, read_coverage(str(report)), changed),
+                         "validation").facts["coverage"]["state"],
+            "compared",
+        )
+        (self.repo / "src" / "api.py").write_text("y\n")
+        validation = self.finding(with_coverage(built, read_coverage(str(report)), changed),
+                                  "validation")
+        coverage = validation.facts["coverage"]
+        self.assertEqual((coverage["state"], coverage["newer"]), ("stale", ["src/api.py"]))
+        self.assertEqual(validation.status, "present")
+        self.assertIs(with_coverage(built, None, changed), built)
 
     def test_strict_links_keep_only_strong_links(self):
         links = ("explicit", "branch", "file_overlap", "entire_checkpoint", "commit_time",
@@ -2335,6 +2472,13 @@ class TestAction(unittest.TestCase):
         self.assertIn("REVIEW_CI_CHECKS: ${{ inputs.review-ci-checks }}", check)
         self.assertIn("GITHUB_TOKEN: ${{ inputs.github-token }}", check)
 
+    def test_coverage_reaches_the_check_step(self):
+        action = (ROOT / "action.yml").read_text()
+        self.assertIn('  review-coverage:\n', action)
+        self.assertEqual(action.count("REVIEW_COVERAGE: ${{ inputs.review-coverage }}"), 1)
+        check = action.split('scripts/pr-evidence.sh" check')[0].rsplit("\n    - name:", 1)[1]
+        self.assertIn("REVIEW_COVERAGE: ${{ inputs.review-coverage }}", check)
+
     def test_approvals_reach_the_check_step(self):
         action = (ROOT / "action.yml").read_text()
         self.assertIn('  review-approvals:\n', action)
@@ -2747,6 +2891,32 @@ class TestActionScript(unittest.TestCase):
         bad = self.run_script("check", REVIEW_CI_CHECKS="yes")
         self.assertEqual(bad.returncode, 2)
         self.assertIn("::error::review-ci-checks must be true or false.", bad.stdout)
+
+    def test_coverage_reaches_the_check_reviews(self):
+        _good_session(self.store)
+        (self.work / "coverage.json").write_text(json.dumps({"meta": {}, "files": {
+            "src/auth.py": {"executed_lines": [], "missing_lines": [1]}}}))
+        prepared = self.run_script("prepare", REVIEW_COVERAGE="coverage.json")
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertNotIn("--coverage", json.dumps(self.calls("review")))
+        self.log.unlink(missing_ok=True)
+        checked = self.run_script("check", REVIEW_COVERAGE="coverage.json")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertTrue(self.check_calls())
+        for row in self.check_calls():
+            self.assertEqual(row[row.index("--coverage") + 1], "coverage.json")
+        self.assertEqual(self.outputs()["review-result"], "pass")
+        report = json.loads(Path(self.outputs()["review-json-path"]).read_text())
+        validation = next(f for f in report["findings"] if f["name"] == "validation")
+        self.assertEqual(validation["facts"]["coverage"]["zero"], ["src/auth.py"])
+        self.assertIn("Zero executed lines (1 of 1)", self.summary.read_text())
+        self.log.unlink(missing_ok=True)
+        self.check_comment(REVIEW_COVERAGE="coverage.json", SHIM_COMMENT_POSTED="1")
+        self.assertIn("--coverage", self.calls("pr-comment")[0])
+        self.log.unlink(missing_ok=True)
+        self.run_script("check")
+        self.assertTrue(self.check_calls())
+        self.assertNotIn("--coverage", json.dumps(self.calls("review")))
 
     def test_approvals_reach_only_the_change_record_run(self):
         _good_session(self.store)

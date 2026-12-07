@@ -45,7 +45,9 @@ from .reviewability import (
     load_threshold,
     pr_changed_files,
     render_markdown,
+    with_coverage,
 )
+from .coverage_report import read_coverage
 from .skills import build_aggregate_report, build_session_report
 from .models import EventType, TraceEvent, usable_number, usable_time
 from .store import AmbiguousSessionPrefixError, CorruptSessionMetaError, TraceStore
@@ -314,6 +316,16 @@ _TOOLS: list[dict] = [
                         "Path to a Claude Code OpenTelemetry logs export (OTLP JSON or "
                         "JSON Lines) to read safety_event from. Relative paths resolve "
                         "against the server's working directory. Reported, not graded."
+                    ),
+                    "default": "",
+                },
+                "coverage": {
+                    "type": "string",
+                    "description": (
+                        "Path to a coverage report from the test run (coverage.py JSON, "
+                        "Istanbul JSON, LCOV, Cobertura XML or Go cover profile). Lists "
+                        "changed source files with zero executed lines. Relative paths "
+                        "resolve against the server's working directory."
                     ),
                     "default": "",
                 },
@@ -719,6 +731,9 @@ def _tool_review(store: TraceStore, args: dict) -> str:
             store, linked, threshold, branch=branch, external=external, disclosure=disclosure,
             changed_files=changed,
         )
+        coverage_path = _text_arg(args, "coverage")
+        if coverage_path:
+            report = with_coverage(report, read_coverage(coverage_path), changed)
     except (ReviewConfigError, ExternalEvidenceError, PRCommentError, OSError, ValueError) as exc:
         return json.dumps({"error": str(exc)})
     if output == "markdown":

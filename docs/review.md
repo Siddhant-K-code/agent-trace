@@ -37,7 +37,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 |---|---|---|
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
 | Scope | Files written vs files a prompt named or the session read | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
-| Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci). |
+| Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
 | Stewardship | Human turns, interventions after the agent started, approval decisions | `user_prompt` events, approval requests, recorded permission modes |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
 
@@ -311,6 +311,146 @@ jobs:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
 ```
+
+### Find changed files no test ran
+
+Tests can pass while the code a pull request changes never runs. With
+`--coverage FILE`, review reads the coverage report the test run wrote and
+lists the changed source files it shows with zero executed lines. Each one
+makes a `present` validation finding `partial`.
+
+```bash
+python -m pytest --cov --cov-report=json
+agent-strace review --coverage coverage.json
+```
+
+```
+Validation       partial       high
+  Last run: pytest passed, exit 0. The coverage report coverage.json shows zero executed lines in 1 of 3 changed source files.
+  Coverage: coverage.py report, 3 changed source files: 1 zero, 2 covered, 0 no statements, 0 unknown
+  Zero executed lines: src/auth/session.py
+  Source: shell tool calls and linked results inside the session (not CI); coverage report
+```
+
+The format is read from the file:
+
+| Format | Written by |
+|---|---|
+| coverage.py JSON | `coverage json`, `pytest --cov-report=json` |
+| Istanbul JSON | `coverage-final.json` from nyc, c8, Jest or Vitest |
+| LCOV | `lcov.info` from most JavaScript, Rust, C and C++ tools, and `coverage lcov` |
+| Cobertura XML | `coverage xml`, JaCoCo converters, .NET coverlet, `gcovr --xml` |
+| Go cover profile | `go test -coverprofile` |
+
+- The changed files are the pull request's, from `--commits` or the
+  pull request event, as for [file overlap](#the-prs-changed-files). Without
+  them, they are the files the linked sessions wrote. A source file is a code
+  file by its extension that is not a test: a file under `test`, `tests`,
+  `__tests__`, `spec`, `specs` or `testdata`, or named like `test_*.py`,
+  `*_test.go`, `*.test.ts`, `*.spec.js` or `FooTest.java`. Type stubs,
+  `.d.ts` files and non-code files are not compared.
+- An absolute report path inside this checkout is made relative to its root
+  and matches only that file. Other report paths are rooted one way for the
+  whole report: as written, with a leading part removed (another machine's
+  checkout, a Go module path), or with a directory added (a report written
+  in a subdirectory). The rooting chosen must turn more than half of those
+  report paths into files of this checkout, from `git ls-files`, and more
+  than any other rooting does; otherwise none is chosen. Paths outside the
+  project count too, so a report from another machine that lists more
+  system headers or generated files than project files matches nothing:
+  leave them out of the report (`lcov --remove`) or review it in the
+  checkout the tests ran in. Outside a git
+  checkout, only equal paths match. A Cobertura filename is joined to the report's
+  `<source>` directory; with several sources it matches only when exactly
+  one of them names a file of this checkout.
+- A changed file a report path could name, when the report does not say
+  which file that path is, is `ambiguous`: no rooting is chosen, or several
+  Cobertura sources name a file.
+- A file with lines the report can measure, none of which ran, is zero. A
+  file with no measurable lines, such as an empty `__init__.py`, is
+  `no_statements` and not flagged. A file the report does not name
+  is `not_in_report`. `not_in_report` and `ambiguous` are unknown, and unknown
+  never changes the status.
+- The report is `stale` when a changed code file, tests included, was written
+  after it: a linked session wrote it later, or it has uncommitted changes in
+  this checkout with a newer modification time. A committed file's time is
+  never read, since a checkout or an artifact download sets it. A stale
+  report is not compared, and every changed source file is unknown.
+- A report that is missing, larger than 64 MiB, or not one of the formats is
+  not an error: stderr has one warning, the `coverage` state is `missing` or
+  `unreadable`, and the result and exit code do not change. To fail when the
+  report is missing, check for it in the test step.
+- Only the report's file name is printed, never its directory. Report paths
+  are printed inert, like any trace text.
+- `--publish-note` cannot be combined with `--coverage`: a note records the
+  sessions, and the report is read when the check runs.
+
+JSON output adds `facts.coverage` to the validation finding. The lists hold at
+most 50 paths; the counts are exact.
+
+```json
+{
+  "state": "compared",
+  "reason": "",
+  "report": "coverage.json",
+  "format": "coverage.py",
+  "changed_from": "pr",
+  "source_files": 3,
+  "zero": ["src/auth/session.py"],
+  "zero_count": 1,
+  "covered": 2,
+  "no_statements": 0,
+  "unknown": [],
+  "unknown_count": 0,
+  "newer": [],
+  "newer_count": 0
+}
+```
+
+| `state` | Meaning |
+|---|---|
+| `compared` | The report was compared with the changed source files |
+| `stale` | A changed code file was written after the report, listed in `newer` |
+| `missing` | No file at the path |
+| `unreadable` | The file could not be read or parsed; `reason` says why |
+| `changed_files_unknown` | No pull request range and no session writes, so nothing was compared |
+
+`changed_from` is `pr` or `sessions`. Each `unknown` entry has a `path` and a
+`reason`: `not_in_report`, `ambiguous`, `stale`, `missing` or `unreadable`.
+
+In the Action, set `review-coverage` to the report's path in the workspace.
+Write it in the same job, or download it from the test job as an artifact:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pytest --cov --cov-report=json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.json
+  reviewability:
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage
+      - uses: Siddhant-K-code/agent-trace@v0.132.0
+        with:
+          review-commits: origin/${{ github.base_ref }}..HEAD
+          review-coverage: coverage.json
+```
+
+The MCP `review` tool takes the same report as its `coverage` argument.
 
 ## How sessions are linked
 
@@ -1429,6 +1569,9 @@ Check: **pass**. No finding fails the threshold. Threshold fails on `missing` at
 - The disclosure check matches fixed phrases. It cannot tell whether a
   declaration is accurate, and a human-only change with no declaration and no
   evidence reads as `consistent`.
+- A coverage report shows whether a changed file ran, not whether the
+  changed lines did or whether any test checked them. A file with one
+  executed line is covered.
 - Validation is in-session only unless `--ci-checks` reads GitHub CI. Claims
   are found by fixed English phrases, so a claim worded another way is missed.
   Many hooks do not record exit codes. A run without one is read from the test

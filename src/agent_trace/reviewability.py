@@ -34,6 +34,15 @@ from .ci_crosscheck import (
     reads_ci,
 )
 from .correlation import correlate_tool_events
+from .coverage_report import (
+    CoverageReport,
+    apply_coverage,
+    compare_coverage,
+    coverage_cell,
+    coverage_lines,
+    is_code_path,
+    read_coverage,
+)
 from .cognitive_debt import _remote_identity
 from .disclosure_check import (
     CONFIG_KEYS as DISCLOSURE_KEYS,
@@ -2183,6 +2192,8 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
         for line in (crosscheck_line(finding.facts), ci_line(finding.facts)):
             if line:
                 w(f"  {line}\n")
+        for line in coverage_lines(finding.facts, _PATH_PREVIEW):
+            w(f"  {line}\n")
         w(f"  Source: {inert(finding.source)}\n")
     if report.external is not None:
         w(f"\nExternal evidence ({report.external.inputs()}):\n")
@@ -2330,6 +2341,7 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{count - _PATH_PREVIEW} more" if count > _PATH_PREVIEW else ""
             detail += f" {_NOT_WRITTEN} ({count} of {total}): {shown}{more}"
+        detail += coverage_cell(finding.facts, lambda path: f"`{_code_cell(path)}`", _PATH_PREVIEW)
         lines.append(
             f"| {finding.label} | {status} | {finding.confidence} | {detail} | "
             f"{_table_text(finding.source)} |"
@@ -2421,6 +2433,180 @@ def add_ci_arguments(parser: argparse.ArgumentParser) -> None:
              "check the session's test runs and claims against them (needs GITHUB_TOKEN "
              "or GH_TOKEN with checks: read and statuses: read)",
     )
+
+
+def add_coverage_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the coverage report flag shared by ``review`` and ``pr-comment --review``."""
+    parser.add_argument(
+        "--coverage", dest="coverage", default="", metavar="FILE",
+        help="coverage report from the test run (coverage.py JSON, Istanbul JSON, LCOV, "
+             "Cobertura XML or Go cover profile); list changed source files with zero "
+             "executed lines",
+    )
+
+
+def coverage_from_args(args: argparse.Namespace, *, prog: str) -> CoverageReport | None:
+    """Read the ``--coverage`` report, or None without the flag.
+
+    A report that is missing or cannot be read is not an error: stderr says
+    why, and coverage is unknown.
+    """
+    path = getattr(args, "coverage", "") or ""
+    if not path:
+        return None
+    coverage = read_coverage(path)
+    if coverage.state != "read":
+        sys.stderr.write(
+            f"{prog}: coverage report {inert(coverage.name)}: {coverage.reason}; "
+            "coverage is unknown\n"
+        )
+    return coverage
+
+
+def _write_times(events: Sequence[TraceEvent]) -> Iterable[tuple[float, str]]:
+    """Yield when each write in a session finished and the path it wrote.
+
+    Paths are relative to the session's working directory when inside it,
+    as :func:`_validation` records them.
+    """
+    cwd = _session_cwd(list(events))
+    _, results = _call_outcomes(events)
+    unapplied = _unapplied_patches(list(events))
+    for index, event in enumerate(events):
+        when = usable_time(events[results.get(index, index)].timestamp)
+        if when is None:
+            continue
+        if _is_apply_patch(event):
+            if index not in unapplied:
+                for path in _patch_targets(event):
+                    yield when, _normalise_path(path, cwd)
+            continue
+        if _is_write(event):
+            yield when, _normalise_path(_path_from_event(event), cwd)
+        if _is_shell_call(event):
+            for path in _shell_writes(event, cwd):
+                yield when, path
+
+
+def _session_repo_path(path: str, cwd: str, root: str) -> str:
+    """Return a path a session wrote relative to this checkout's root, or ""."""
+    if _is_absolute(path):
+        return _repo_path(path, root) if root else ""
+    if root and _is_absolute(cwd):
+        inside = _repo_path(posixpath.join(cwd, path), root)
+        if inside:
+            return inside
+    return path
+
+
+def _coverage_changes(
+    report: ReviewReport, changed_files: Sequence[str] | None, root: str,
+) -> tuple[list[str] | None, str | None]:
+    """The changed paths to compare coverage for, and where they came from."""
+    if changed_files is not None:
+        return list(changed_files), "pr"
+    written: set[str] = set()
+    for _, events in report.assessed.values():
+        cwd = _session_cwd(events)
+        for path in _written_paths(events):
+            relative = _session_repo_path(path, cwd, root)
+            if relative:
+                written.add(relative)
+    if not written:
+        return None, None
+    return sorted(written), "sessions"
+
+
+def _dirty_paths(root: str) -> set[str]:
+    """Paths with changes in the working tree or index of the checkout at *root*."""
+    out = _git_output(["status", "--porcelain=v1", "-z", "--untracked-files=all"], root)
+    fields = (out or "").split("\0")
+    paths: set[str] = set()
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        paths.add(entry[3:])
+        if "R" in entry[:2] or "C" in entry[:2]:
+            # A rename or copy is followed by the path it came from.
+            index += 1
+    return paths
+
+
+def _repo_files(root: str) -> list[str] | None:
+    """The tracked and unignored files of the checkout at *root*, or None outside one."""
+    if not root:
+        return None
+    out = _git_output(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], root)
+    if out is None:
+        return None
+    return [path for path in out.split("\0") if path]
+
+
+def _written_after(
+    report: ReviewReport, coverage: CoverageReport, changed: Sequence[str], root: str,
+) -> list[str]:
+    """Changed code paths written after the coverage report was.
+
+    A path counts when a linked session wrote it later, or when it has
+    uncommitted changes in this checkout and a newer modification time. A
+    committed file's time is not read: a checkout or an artifact download
+    sets it.
+    """
+    code = [path for path in changed if is_code_path(path)]
+    if not code or coverage.mtime is None:
+        return []
+    newer: set[str] = set()
+    if root:
+        for path in _dirty_paths(root).intersection(code):
+            try:
+                modified = os.stat(os.path.join(root, path)).st_mtime
+            except (OSError, ValueError):
+                continue
+            if modified > coverage.mtime:
+                newer.add(path)
+    index = _SuffixIndex(code)
+    for _, events in report.assessed.values():
+        for when, path in _write_times(events):
+            if when > coverage.mtime:
+                newer.update(_pr_files_written([path], code, root, index))
+    return sorted(newer)
+
+
+def with_coverage(
+    report: ReviewReport,
+    coverage: CoverageReport | None,
+    changed_files: Sequence[str] | None,
+    *,
+    cwd: str | Path = ".",
+) -> ReviewReport:
+    """Return *report* with the *coverage* report compared in its validation finding.
+
+    The changed paths are the pull request's, *changed_files*, when known,
+    else the files the linked sessions wrote. Report paths are matched
+    against the checkout's files. See
+    :func:`agent_trace.coverage_report.compare_coverage`.
+    """
+    if coverage is None:
+        return report
+    root = _checkout(cwd).root
+    changed, changed_from = _coverage_changes(report, changed_files, root)
+    newer = (
+        _written_after(report, coverage, changed, root)
+        if coverage.state == "read" and changed else []
+    )
+    facts = compare_coverage(
+        coverage, changed, changed_from=changed_from,
+        relative=lambda path: _repo_path(path, root) if root else "", newer=newer,
+        repo_files=_repo_files(root) if coverage.state == "read" else None,
+    )
+    findings = tuple(
+        apply_coverage(finding, facts) if finding.name == "validation" else finding
+        for finding in report.findings
+    )
+    return replace(report, findings=findings)
 
 
 def report_reads_ci(report: ReviewReport) -> bool:
@@ -2523,17 +2709,20 @@ def _entire_report(
 
 def evidence_args_error(
     *, use_entire: bool, rev_range: str, publish: bool = False, from_note: bool = False,
-    ci_checks: bool = False,
+    ci_checks: bool = False, coverage: bool = False,
 ) -> str | None:
     """Return why the evidence flags of ``review`` or ``pr-comment --review`` conflict.
 
     ``--entire`` and ``--from-note`` combine: the note is read only when no
-    Entire session is. A published note records the sessions, not CI.
+    Entire session is. A published note records the sessions, not CI or
+    coverage.
     """
     if publish and from_note:
         return "--publish-note and --from-note cannot be combined"
     if publish and ci_checks:
         return "--publish-note and --ci-checks cannot be combined"
+    if publish and coverage:
+        return "--publish-note and --coverage cannot be combined"
     if use_entire and publish:
         return "--entire cannot be combined with --publish-note"
     if use_entire and not rev_range:
@@ -2637,7 +2826,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     ci_checks = bool(getattr(args, "ci_checks", False))
     error = evidence_args_error(
         use_entire=use_entire, rev_range=rev_range, publish=publish, from_note=from_note,
-        ci_checks=ci_checks,
+        ci_checks=ci_checks, coverage=bool(getattr(args, "coverage", "")),
     )
     approvals = bool(getattr(args, "approvals", False))
     if not error and approvals and not getattr(args, "change_record", ""):
@@ -2680,6 +2869,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             strict_links=bool(getattr(args, "strict_links", False)),
             ci=read_ci(rev_range=rev_range, prog="review") if ci_checks else None,
         )
+        report = with_coverage(report, coverage_from_args(args, prog="review"), changed)
         if publish:
             from .review_note import PUSH_HINT, publish_note
 
@@ -2734,12 +2924,14 @@ __all__ = [
     "Threshold",
     "add_artifact_arguments",
     "add_ci_arguments",
+    "add_coverage_arguments",
     "add_link_arguments",
     "add_threshold_arguments",
     "artifacts_from_args",
     "build_report",
     "classify_validation",
     "cmd_review",
+    "coverage_from_args",
     "disclosure_from_args",
     "evidence_args_error",
     "external_agents",
@@ -2755,4 +2947,5 @@ __all__ = [
     "runner_summaries",
     "strict_link_split",
     "threshold_from_args",
+    "with_coverage",
 ]
