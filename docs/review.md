@@ -355,7 +355,11 @@ The format is read from the file:
   checkout, a Go module path), or with a directory added (a report written
   in a subdirectory). The rooting chosen must turn more than half of those
   report paths into files of this checkout, from `git ls-files`, and more
-  than any other rooting does; otherwise none is chosen. Outside a git
+  than any other rooting does; otherwise none is chosen. Paths outside the
+  project count too, so a report from another machine that lists more
+  system headers or generated files than project files matches nothing:
+  leave them out of the report (`lcov --remove`) or review it in the
+  checkout the tests ran in. Outside a git
   checkout, only equal paths match. A Cobertura filename is joined to the report's
   `<source>` directory; with several sources it matches only when exactly
   one of them names a file of this checkout.
