@@ -35,6 +35,7 @@
 #                            check runs and statuses on the head commit; false
 #                            (default) (check). The step reads CI once: its
 #                            runs share it through AGENT_STRACE_CI_CHECKS_CACHE
+#   REVIEW_COVERAGE          --coverage report from the test run (check)
 #   REVIEW_APPROVALS         true to pass --approvals with --change-record, so
 #                            the record holds the pull request's GitHub
 #                            approvals; false (default) (check)
@@ -673,6 +674,9 @@ check() {
   fi
   if [ -n "${REVIEW_AGENT_TRACE_RECORDS:-}" ]; then
     args+=(--agent-trace-records "$REVIEW_AGENT_TRACE_RECORDS")
+  fi
+  if [ -n "${REVIEW_COVERAGE:-}" ]; then
+    args+=(--coverage "$REVIEW_COVERAGE")
   fi
   # Evidence order: linked agent-trace sessions, then Entire checkpoints
   # (review --entire skips them when a session is linked), then the review

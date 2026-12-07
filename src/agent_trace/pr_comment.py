@@ -1457,6 +1457,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
     from_note = bool(getattr(args, "from_note", False))
     rev_range = getattr(args, "commits", "") or ""
     ci_checks = bool(getattr(args, "ci_checks", False))
+    coverage_path = getattr(args, "coverage", "") or ""
     review_exit = 0
     lead = None
 
@@ -1465,6 +1466,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         ("--entire", use_entire),
         ("--strict-links", bool(getattr(args, "strict_links", False))),
         ("--ci-checks", ci_checks),
+        ("--coverage", bool(coverage_path)),
     ):
         if given and not review:
             sys.stderr.write(f"pr-comment: {flag} needs --review\n")
@@ -1503,11 +1505,13 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
             from .ci_crosscheck import read_ci
             from .review_note import comment_lead
             from .reviewability import (
+                coverage_from_args,
                 link_sessions,
                 pr_changed_files,
                 render_markdown,
                 report_by_evidence_order,
                 strict_link_split,
+                with_coverage,
             )
 
             changed = pr_changed_files(external.commits if external else "")
@@ -1521,6 +1525,9 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                 from_note=from_note, rev_range=rev_range, prog="pr-comment",
                 changed_files=changed, strict_links=strict,
                 ci=read_ci(rev_range=rev_range, prog="pr-comment") if ci_checks else None,
+            )
+            report = with_coverage(
+                report, coverage_from_args(args, prog="pr-comment"), changed
             )
             if strict:
                 # The comment summarizes only the sessions the review kept.
