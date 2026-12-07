@@ -52,7 +52,7 @@ jobs:
       # Uses the reusable action bundled with agent-trace.
       # Results appear in the GitHub Actions step summary automatically.
       - name: Run agent-trace review and evals
-        uses: Siddhant-K-code/agent-trace@v0.132.0
+        uses: Siddhant-K-code/agent-trace@v0.133.0
         with:
           baseline: .agent-evals-baseline.json
           tolerance: "0.05"
