@@ -353,14 +353,14 @@ The format is read from the file:
   and matches only that file. Other report paths are rooted one way for the
   whole report: as written, with a leading part removed (another machine's
   checkout, a Go module path), or with a directory added (a report written
-  in a subdirectory). The rooting chosen is the one that turns the most
-  report paths into files of this checkout, from `git ls-files`. A tie
-  keeps the paths as written when that is one of the tied rootings, and
-  otherwise chooses none. Outside a git checkout, only equal paths match. A Cobertura filename is joined to the report's
+  in a subdirectory). The rooting chosen must turn more than half of those
+  report paths into files of this checkout, from `git ls-files`, and more
+  than any other rooting does; otherwise none is chosen. Outside a git
+  checkout, only equal paths match. A Cobertura filename is joined to the report's
   `<source>` directory; with several sources it matches only when exactly
   one of them names a file of this checkout.
 - A changed file a report path could name, when the report does not say
-  which file that path is, is `ambiguous`: the rooting is a tie, or several
+  which file that path is, is `ambiguous`: no rooting is chosen, or several
   Cobertura sources name a file.
 - A file with lines the report can measure, none of which ran, is zero. A
   file with no measurable lines, such as an empty `__init__.py`, is

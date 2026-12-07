@@ -475,14 +475,17 @@ def _rootings(key: str, files: set[str], trie: _Trie) -> set[_Rooting]:
 def _rooting(
     entries: Iterable[Sequence[str]], files: set[str], trie: _Trie,
 ) -> _Rooting | None:
-    """The one rooting that explains the most report entries, or None on a tie.
+    """The rooting that explains most report entries and more than any other, or None.
 
     Each entry is the paths a report file could be at, usually one.
 
     A report's paths share one root: the directory the tests ran in, a
-    ``<source>`` directory, or a Go module path. Paths outside it, such as
-    installed packages, explain only themselves, so they cannot outvote it.
+    ``<source>`` directory, or a Go module path. A rooting that explains
+    only a few of them, such as one that turns a module's ``main.go`` into
+    the repository's, is a coincidence, and a tie does not say which file a
+    path names.
     """
+    entries = [keys for keys in entries if keys]
     votes: dict[_Rooting, int] = {}
     for keys in entries:
         for rooting in set().union(set(), *(_rootings(key, files, trie) for key in keys)):
@@ -490,10 +493,10 @@ def _rooting(
     if not votes:
         return None
     most = max(votes.values())
-    if votes.get(_SAME) == most:
-        return _SAME
     best = [rooting for rooting, count in votes.items() if count == most]
-    return best[0] if len(best) == 1 else None
+    if len(best) != 1 or most * 2 <= len(entries):
+        return None
+    return best[0]
 
 
 def _fits(key: str, rooting: _Rooting) -> bool:
@@ -518,7 +521,7 @@ def _match(
     """Return each changed path's coverage, or ``not_in_report`` or ``ambiguous``.
 
     An absolute report path inside this checkout is made relative to its
-    root. Any other report path is rooted the one way that turns the most
+    root. Any other report path is rooted the one way that turns most
     report paths into files of this repository, *repo_files*: as it is,
     with a prefix stripped (another machine's checkout, a Go module path),
     or with a prefix added (a report written in a subdirectory). Without
@@ -536,9 +539,13 @@ def _match(
     known: dict[str, str] = {}
 
     def inside(path: str) -> str:
+        # A path absolute only on another system, such as C:/ on POSIX,
+        # is not in this checkout.
         if path not in known:
             known[path] = (
-                (relative(path) or "") if relative is not None and _is_absolute(path) else ""
+                (relative(path) or "")
+                if relative is not None and _is_absolute(path) and os.path.isabs(path)
+                else ""
             )
         return known[path]
 

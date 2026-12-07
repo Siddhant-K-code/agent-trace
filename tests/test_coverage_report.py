@@ -239,9 +239,16 @@ class TestCompareCoverage(unittest.TestCase):
             # Two repository files end with the one report path.
             (["a/util.py", "b/util.py"], {"util.py": FileCoverage(1, 0)},
              [], {"a/util.py": ambiguous, "b/util.py": ambiguous}),
-            # The path as written wins a tie.
+            # A tie with the path as written.
             (["util.py", "b/util.py"], {"util.py": FileCoverage(1, 0)},
-             ["util.py"], {"b/util.py": absent}),
+             [], {"util.py": ambiguous, "b/util.py": ambiguous}),
+            # One module path explains the root main.go; the rest are elsewhere.
+            (["main.go", "svc/billing/main.go", "svc/billing/inv/inv.go", "svc/billing/inv/tax.go"],
+             {"example.com/billing/main.go": FileCoverage(1, 0),
+              "example.com/billing/inv/inv.go": FileCoverage(1, 1),
+              "example.com/billing/inv/tax.go": FileCoverage(1, 1)},
+             [], {"main.go": ambiguous, "svc/billing/main.go": absent,
+                  "svc/billing/inv/inv.go": absent, "svc/billing/inv/tax.go": absent}),
             # Two module roots for one Go import path.
             (["pkg/m.go", "m/pkg/m.go"], {"example.com/m/pkg/m.go": FileCoverage(1, 0)},
              [], {"pkg/m.go": ambiguous, "m/pkg/m.go": ambiguous}),
@@ -257,6 +264,15 @@ class TestCompareCoverage(unittest.TestCase):
         facts = compare_coverage(_report({"example.com/m/pkg/a.go": FileCoverage(1, 0)}),
                                  ["pkg/a.go"], changed_from="pr")
         self.assertEqual(facts["unknown"], [{"path": "pkg/a.go", "reason": "ambiguous"}])
+
+    @unittest.skipIf(os.name == "nt", "C:/ paths are absolute on Windows")
+    def test_windows_paths_are_not_in_a_posix_checkout(self):
+        report = _report({"C:/ci/r/src/a.py": FileCoverage(1, 0),
+                          "C:/ci/r/src/b.py": FileCoverage(1, 1)})
+        facts = compare_coverage(report, ["src/a.py", "src/b.py"], changed_from="pr",
+                                 repo_files=["src/a.py", "src/b.py"],
+                                 relative=lambda path: path)
+        self.assertEqual((facts["zero"], facts["covered"]), (["src/a.py"], 1))
 
     def test_cobertura_sources_resolve_to_one_file(self):
         both = FileCoverage(1, 0, ("/repo/a/cli.py", "/repo/b/cli.py"))
