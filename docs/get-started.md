@@ -1,0 +1,144 @@
+# Get started
+
+Record one coding agent session, then see what it did. This takes about five minutes.
+
+You need Python 3.10 or later. agent-trace has no runtime dependencies, and traces stay on your machine in `.agent-traces/`.
+
+## 1. Install the CLI
+
+=== "uv (recommended)"
+
+    ```bash
+    uv tool install agent-strace
+    ```
+
+    No uv yet? See the [uv install guide](https://docs.astral.sh/uv/getting-started/installation/).
+
+=== "pipx"
+
+    ```bash
+    pipx install agent-strace
+    ```
+
+=== "pip"
+
+    ```bash
+    python -m pip install --user agent-strace
+    ```
+
+Check that it is on your `PATH`:
+
+```bash
+agent-strace --version
+```
+
+!!! tip "Command not found?"
+    Run `uv tool update-shell` (or `pipx ensurepath`), then open a new terminal. The agent's hooks call `agent-strace` from `PATH`, so this step matters.
+
+!!! note "The package and command are `agent-strace`"
+    The project is agent-trace. The package on PyPI and the command you run are both `agent-strace`.
+
+## 2. Connect your agent
+
+Pick your agent. Each one gets hooks that record its session events.
+
+=== "GitHub Copilot CLI"
+
+    ```bash
+    agent-strace setup --cli copilot
+    ```
+
+    This writes `~/.copilot/hooks/agent-strace.json`. To use the [Copilot CLI plugin](copilot-plugin.md) instead:
+
+    ```bash
+    copilot plugin marketplace add Siddhant-K-code/agent-trace
+    copilot plugin install agent-strace@agent-trace
+    ```
+
+=== "Claude Code"
+
+    Install the [plugin](claude-code-plugin.md):
+
+    ```bash
+    claude plugin marketplace add Siddhant-K-code/agent-trace
+    claude plugin install agent-strace@agent-trace
+    ```
+
+    Or run `agent-strace setup` and merge the hooks it prints into `~/.claude/settings.json`. Use the plugin or the hooks, not both.
+
+=== "OpenAI Codex"
+
+    Install the [plugin](codex-plugin.md):
+
+    ```bash
+    codex plugin marketplace add Siddhant-K-code/agent-trace
+    codex plugin add agent-strace@agent-trace
+    ```
+
+    Or run `agent-strace setup --cli codex`. Use the plugin or the hooks, not both. Codex asks you to trust the new hooks in `/hooks`.
+
+=== "Gemini CLI"
+
+    ```bash
+    agent-strace setup --cli gemini
+    ```
+
+=== "Cursor"
+
+    Run this in your project:
+
+    ```bash
+    agent-strace setup --cli cursor
+    ```
+
+Other agents, MCP clients and Python code: see [Setup](setup.md).
+
+## 3. Record a session
+
+1. Restart the agent from a new terminal so it loads the hooks.
+2. Create a branch and ask the agent for one small change.
+
+## 4. See what happened
+
+```bash
+agent-strace replay   # the latest session, in order
+agent-strace health   # what the capture recorded and what it missed
+agent-strace review   # findings for this branch
+```
+
+For Claude Code and Codex, you can also check that the hooks recorded matching events:
+
+```bash
+agent-strace setup --cli claude --verify --live   # or --cli codex
+```
+
+## Upgrade or remove
+
+=== "uv"
+
+    ```bash
+    uv tool upgrade agent-strace
+    uv tool uninstall agent-strace
+    ```
+
+=== "pipx"
+
+    ```bash
+    pipx upgrade agent-strace
+    pipx uninstall agent-strace
+    ```
+
+Uninstalling leaves the agent's hooks in place. Remove the plugin, or the hooks file that `setup` wrote, as well.
+
+## Privacy
+
+- Secret redaction is on by default.
+- Traces are written only to `.agent-traces/` in the session's working directory.
+- Anonymous product telemetry is on by default and never includes prompts, paths or trace contents. Turn it off with `agent-strace telemetry disable`. See [Telemetry](telemetry.md).
+
+## Next steps
+
+- [Review an agent pull request](ai-agent-pr-evidence.md) in CI with the GitHub Action.
+- [Read the five findings](review.md#findings) that `review` reports.
+- [See what each agent captures](capture-matrix.md) and its known gaps.
+- [Browse every command](commands.md).

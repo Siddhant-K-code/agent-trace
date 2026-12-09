@@ -1,6 +1,6 @@
 # AI agent pull request evidence
 
-AgentTrace can generate a privacy-minimized Evidence Packet, check pull request
+agent-trace can generate a privacy-minimized Evidence Packet, check pull request
 reviewability, attach schema v1 cognitive debt coverage, and publish the files
 as GitHub Action artifacts. The local dashboard and VS Code extension provide
 the same conservative per-session evidence review surface.

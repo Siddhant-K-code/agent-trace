@@ -496,7 +496,7 @@ class TestCopilotSetupWithPlugin(unittest.TestCase):
         self.assertIn(status, (0, None))
         self.assertFalse(self.user_hooks.exists())
         self.assertEqual(out, "")
-        self.assertIn(f"AgentTrace Copilot CLI plugin at {plugin}", err)
+        self.assertIn(f"agent-trace Copilot CLI plugin at {plugin}", err)
         self.assertIn(f"Did not write {self.user_hooks}", err)
         self.assertIn("copilot plugin uninstall agent-strace", err)
         self.assertNotIn("Wrote GitHub Copilot hooks config", err)

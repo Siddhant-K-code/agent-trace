@@ -8,6 +8,7 @@
 [![VS Marketplace](https://img.shields.io/badge/VS%20Marketplace-v0.3.0-blue?logo=visual-studio-code)](https://marketplace.visualstudio.com/items?itemName=Siddhant-K-code.agent-strace)
 [![License](https://img.shields.io/github/license/Siddhant-K-code/agent-trace)](LICENSE)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/agent-strace?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/agent-strace)
+[![Docs](https://img.shields.io/badge/docs-agent--trace-f2633f)](https://siddhant-k-code.github.io/agent-trace/)
 
 **Before you merge an agent's pull request, see what its session did and did not prove.**
 <p>Used by Meta, ByteDance, Zama.ai &amp; more<br><br><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/meta-dark.svg"><img src="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/meta.svg" alt="Meta" height="26"></picture>&emsp;&emsp;&emsp;<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/bytedance-dark.svg"><img src="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/bytedance.svg" alt="ByteDance" height="24"></picture>&emsp;&emsp;&emsp;<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/zama-dark.svg"><img src="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/zama.svg" alt="Zama" height="18"></picture></p>
@@ -43,6 +44,8 @@ agent-strace review   # findings for this branch
 ```
 
 For Claude Code, `setup` prints the hooks to merge into `~/.claude/settings.json`. A [plugin](#agents) installs the hooks instead: use one or the other, not both.
+
+New here? [Get started](https://siddhant-k-code.github.io/agent-trace/get-started/) covers uv, pipx and pip installs and each agent's setup.
 
 <details>
 <summary><a id="install-with-your-coding-agent"></a>Or let your coding agent install it</summary>
@@ -83,7 +86,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.132.0
+      - uses: Siddhant-K-code/agent-trace@v0.133.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
 ```
@@ -147,7 +150,9 @@ Traces stay local in `.agent-traces/`, with secret redaction on by default ([sec
 
 ## Docs
 
-[Docs index](docs/index.md) · [Review](docs/review.md) · [Command reference](docs/commands.md) · [Setup](docs/setup.md) · [Capture matrix](docs/capture-matrix.md) · [Action inputs](action.yml)
+Read the docs at **[siddhant-k-code.github.io/agent-trace](https://siddhant-k-code.github.io/agent-trace/)**, or browse them in [`docs/`](docs/index.md).
+
+[Get started](docs/get-started.md) · [Review](docs/review.md) · [Command reference](docs/commands.md) · [Setup](docs/setup.md) · [Capture matrix](docs/capture-matrix.md) · [Action inputs](action.yml)
 
 Run the tests with `python -m unittest discover -s tests -v`.
 

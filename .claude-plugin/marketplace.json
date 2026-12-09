@@ -1,6 +1,6 @@
 {
   "name": "agent-trace",
-  "description": "AgentTrace plugins for agent observability.",
+  "description": "agent-trace plugins for agent observability.",
   "owner": {
     "name": "Siddhant Khare",
     "email": "siddhantkhare2694@gmail.com"
@@ -9,8 +9,8 @@
     {
       "name": "agent-strace",
       "source": "./",
-      "description": "Capture and investigate Claude Code agent sessions with local AgentTrace hooks.",
-      "version": "0.132.0"
+      "description": "Capture and investigate Claude Code agent sessions with local agent-trace hooks.",
+      "version": "0.133.0"
     }
   ]
 }

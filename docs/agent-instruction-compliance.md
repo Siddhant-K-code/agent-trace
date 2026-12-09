@@ -1,6 +1,6 @@
 # AGENTS.md and CLAUDE.md instruction compliance
 
-AgentTrace can track instruction-file versions and compare recorded session
+agent-trace can track instruction-file versions and compare recorded session
 proxies across versions. It also ships an offline instruction compliance
 benchmark built on `skills eval`. These surfaces do not prove that an agent
 understood every instruction or that an instruction caused an outcome.
@@ -53,7 +53,7 @@ for the case schema and report shape.
 ## Interpretation limits
 
 - A file hash proves only which bytes were snapshotted.
-- Unless a read or load event was recorded, AgentTrace does not know whether
+- Unless a read or load event was recorded, agent-trace does not know whether
   the provider loaded or read the file.
 - Natural-language instructions are not converted into a complete executable
   policy.

@@ -15,3 +15,6 @@ build/
 htmlcov/
 *.traces/
 .agent-traces/
+
+# Docs site build output (zensical build)
+site/

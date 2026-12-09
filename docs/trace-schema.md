@@ -1,9 +1,9 @@
 # Public trace schema
 
-AgentTrace publishes JSON Schema draft 2020-12 contracts for the two canonical session records:
+agent-trace publishes JSON Schema draft 2020-12 contracts for the two canonical session records:
 
-- [`meta.json`](../src/agent_trace/schemas/trace/v1/meta.schema.json)
-- One [`events.ndjson`](../src/agent_trace/schemas/trace/v1/event.schema.json) record
+- [`meta.json`](https://github.com/Siddhant-K-code/agent-trace/blob/main/src/agent_trace/schemas/trace/v1/meta.schema.json)
+- One [`events.ndjson`](https://github.com/Siddhant-K-code/agent-trace/blob/main/src/agent_trace/schemas/trace/v1/event.schema.json) record
 
 The schemas are language-neutral release assets. They also ship inside the Python wheel under `agent_trace/schemas/trace/v1/`.
 

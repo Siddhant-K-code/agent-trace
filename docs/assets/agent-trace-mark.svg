@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="agent-trace">
+  <!-- A session traced step by step: ink sheet, paper path, signal-red last step.
+       Colors are the README art tokens in scripts/readme-art/generate.mjs. -->
+  <rect x="0.5" y="0.5" width="31" height="31" rx="7.5" fill="#161713" stroke="#f5f4ee" stroke-opacity="0.2"/>
+  <path d="M8 23 13.5 11.5 18.5 19.5 24 9" fill="none" stroke="#f5f4ee" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="8" cy="23" r="2.6" fill="#f5f4ee"/>
+  <circle cx="13.5" cy="11.5" r="2.6" fill="#f5f4ee"/>
+  <circle cx="18.5" cy="19.5" r="2.6" fill="#f5f4ee"/>
+  <circle cx="24" cy="9" r="3.1" fill="#f2633f"/>
+</svg>

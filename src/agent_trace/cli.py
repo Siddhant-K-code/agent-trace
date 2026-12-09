@@ -99,6 +99,7 @@ from .pr_comment import cmd_pr_comment
 from .disclosure_check import add_disclosure_arguments as add_review_disclosure_arguments
 from .reviewability import add_artifact_arguments as add_review_artifact_arguments
 from .reviewability import add_ci_arguments as add_review_ci_arguments
+from .reviewability import add_coverage_arguments as add_review_coverage_arguments
 from .reviewability import add_link_arguments as add_review_link_arguments
 from .reviewability import add_threshold_arguments as add_review_threshold_arguments
 from .reviewability import cmd_review
@@ -1617,7 +1618,7 @@ def _codex_dir_problem(config_dir: Path) -> str | None:
 
 
 def _codex_hooks_needing_trust(previous: object, config: dict) -> list[str]:
-    """Return events whose AgentTrace hook is new or changed since *previous*.
+    """Return events whose agent-trace hook is new or changed since *previous*.
 
     Codex keys a hook's trust to its event, position, matcher and handler, so
     each of these starts untrusted. ``codex exec`` skips untrusted hooks
@@ -1784,7 +1785,7 @@ def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) ->
     redact_note, rerun = _skipped_redact_flag(args, "copilot", "Copilot CLI")
     for plugin_dir in plugin_dirs:
         sys.stderr.write(
-            f"Found the AgentTrace Copilot CLI plugin at {plugin_dir}; it already registers "
+            f"Found the agent-trace Copilot CLI plugin at {plugin_dir}; it already registers "
             "the agent-strace hooks.\n"
         )
     sys.stderr.write(
@@ -1801,12 +1802,12 @@ def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) ->
 
 
 def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -> None:
-    """Explain why setup leaves Codex hooks to an enabled AgentTrace plugin."""
+    """Explain why setup leaves Codex hooks to an enabled agent-trace plugin."""
     hooks_path = _codex_config_dir() / "hooks.json"
     redact_note, rerun = _skipped_redact_flag(args, "codex", "Codex")
     for plugin in plugins:
         sys.stderr.write(
-            f"Found the AgentTrace Codex plugin {plugin.key} at {plugin.root}. "
+            f"Found the agent-trace Codex plugin {plugin.key} at {plugin.root}. "
             "It already registers the agent-strace hooks.\n"
         )
     sys.stderr.write(
@@ -1824,7 +1825,7 @@ def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -
         )
     if codex_has_agenttrace_hooks(hooks_path):
         sys.stderr.write(
-            f"{hooks_path} already has AgentTrace hooks, which duplicate the plugin hooks. "
+            f"{hooks_path} already has agent-trace hooks, which duplicate the plugin hooks. "
             f"To keep only the plugin, {codex_hooks_cleanup(hooks_path)}\n"
         )
     sys.stderr.write("Check the plugin hooks with: agent-strace setup --cli codex --verify\n")
@@ -2121,7 +2122,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             return 0
         if plugins:
             sys.stderr.write(
-                f"Checked the hooks of the AgentTrace Codex plugin {plugins[0].key}: {plugin_files}\n"
+                f"Checked the hooks of the agent-trace Codex plugin {plugins[0].key}: {plugin_files}\n"
             )
         for message in messages:
             sys.stderr.write(f"Setup verification failed: {message}\n")
@@ -2222,7 +2223,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         sys.stderr.write(
             "\nCodex hook checklist:\n"
             f"- Put the JSON at {codex_hooks_path} or <repo>/.codex/hooks.json, not {codex_hooks_path.parent / 'hooks' / 'hooks.json'}.\n"
-            f"- Restore the pre-AgentTrace config, when backed up, with: {restore_command}\n"
+            f"- Restore the pre-agent-trace config, when backed up, with: {restore_command}\n"
             f"- In {codex_hooks_path.with_name('config.toml')}, remove [features].hooks = false if present.\n"
             "- Reload Codex, then review and trust command hooks in the Hooks UI or /hooks. "
             "Hooks added by a newer agent-strace need trusting again; codex exec skips untrusted hooks.\n"
@@ -2235,7 +2236,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             )
         elif codex_needing_trust is not None:
             sys.stderr.write(
-                "- AgentTrace hooks are unchanged since the previous hooks.json; "
+                "- agent-trace hooks are unchanged since the previous hooks.json; "
                 "hooks you already trusted stay trusted.\n"
             )
 
@@ -2935,6 +2936,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_review_artifact_arguments(p_pr_comment)
     add_review_link_arguments(p_pr_comment)
     add_review_ci_arguments(p_pr_comment)
+    add_review_coverage_arguments(p_pr_comment)
     add_external_arguments(p_pr_comment)
     add_note_arguments(p_pr_comment, publish=False)
     p_pr_comment.add_argument(
@@ -2966,6 +2968,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_review_artifact_arguments(p_review)
     add_review_link_arguments(p_review)
     add_review_ci_arguments(p_review)
+    add_review_coverage_arguments(p_review)
     add_external_arguments(p_review)
     add_note_arguments(p_review, publish=True)
     p_review.add_argument(

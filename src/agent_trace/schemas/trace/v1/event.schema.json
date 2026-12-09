@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-strace.dev/schema/trace/v1/event.schema.json",
-  "title": "AgentTrace event record v1",
+  "title": "agent-trace event record v1",
   "description": "Canonical JSON object for one line of events.ndjson.",
   "type": "object",
   "required": [

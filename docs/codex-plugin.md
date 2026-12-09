@@ -1,7 +1,7 @@
 # OpenAI Codex plugin
 
 The `agent-strace` Codex plugin records OpenAI Codex sessions through lifecycle
-hooks and adds the shared AgentTrace skill. It lives in
+hooks and adds the shared agent-trace skill. It lives in
 `plugins/agent-strace-codex/`, apart from the Claude Code and Copilot CLI
 packages, so each agent loads only hooks written for it. The Python CLI remains
 a separate prerequisite because the hooks run `agent-strace` from `PATH`.
@@ -45,11 +45,11 @@ installs register the same hooks twice.
 ### Trust the hooks
 
 Codex runs plugin hooks only after you review and trust them. Start `codex`,
-open `/hooks`, and trust the nine AgentTrace commands. In the Codex app, use
+open `/hooks`, and trust the nine agent-trace commands. In the Codex app, use
 Settings > Hooks. Until then the plugin records nothing, and `codex exec` skips
 untrusted hooks without a warning. Codex 0.164.0 and later tie this trust to
 every file in the plugin. Each agent-strace release changes the plugin's
-version, so trust all AgentTrace hooks again after every update.
+version, so trust all agent-trace hooks again after every update.
 
 For vetted automation, `codex exec --dangerously-bypass-hook-trust` runs the
 hooks without the review.
@@ -77,7 +77,7 @@ refresh the installed copy.
 |---|---|
 | `.codex-plugin/plugin.json` | Manifest and marketplace listing |
 | `hooks/hooks.json` | The hooks that `agent-strace setup --cli codex` writes by default |
-| `skills/agent-strace/SKILL.md` | The shared AgentTrace skill |
+| `skills/agent-strace/SKILL.md` | The shared agent-trace skill |
 
 The hooks are:
 
@@ -97,7 +97,7 @@ Codex ignores events it does not know. `PostModelRequest` needs Codex 0.164.0
 or later, and Codex 0.143.0 also ignores `SessionEnd`. See the
 [capture matrix](capture-matrix.md#openai-codex) for what each event records.
 
-The plugin does not register the AgentTrace MCP server. Plugin MCP servers
+The plugin does not register the agent-trace MCP server. Plugin MCP servers
 start in the plugin directory, not your project, so they would read the wrong
 `.agent-traces/`. To add the server yourself, see [MCP server](mcp.md).
 
@@ -111,7 +111,7 @@ agent-strace --version
 `codex plugin list` should show `agent-strace@agent-trace` as installed and
 enabled, with a source ending in `plugins/agent-strace-codex`. It does not list
 a project install made with `npx codex-marketplace`. In `/hooks`, the
-AgentTrace commands show the plugin as their source. Submit a prompt that
+agent-trace commands show the plugin as their source. Submit a prompt that
 uses a tool, then inspect the trace:
 
 ```bash
@@ -120,14 +120,14 @@ agent-strace inspect <session-id>
 ```
 
 `agent-strace setup --cli codex --verify` also checks the plugin. It finds the
-enabled AgentTrace plugin in `$CODEX_HOME/config.toml`, then checks the hooks
+enabled agent-trace plugin in `$CODEX_HOME/config.toml`, then checks the hooks
 file of the copy Codex loads from `$CODEX_HOME/plugins/cache/`. When several
 versions are cached, that is `local` if present, else the newest. The output
 names the plugin and the file it checked. The `[features]` hooks flag and the
 `agent-strace` executable are checked as for manual hooks.
 
 If the plugin is missing hooks, the check fails and says how to update the
-plugin. If `$CODEX_HOME/hooks.json` also has AgentTrace hooks, the check warns
+plugin. If `$CODEX_HOME/hooks.json` also has agent-trace hooks, the check warns
 that every event is recorded twice. The warning alone does not fail the check.
 See [Duplicate hook avoidance](#duplicate-hook-avoidance).
 
@@ -143,7 +143,7 @@ codex plugin marketplace upgrade agent-trace
 
 The marketplace upgrade also refreshes the installed plugin. For a project
 install, run the same `npx codex-marketplace add` command again. Then trust
-the AgentTrace hooks again in `/hooks` and start a new Codex session. Until you
+the agent-trace hooks again in `/hooks` and start a new Codex session. Until you
 do, the plugin records nothing.
 
 ### Moving from the repository-root install
@@ -186,25 +186,25 @@ Codex runs every hook it finds, so a command that both this plugin and
 `agent-strace setup --cli codex` register runs twice and records every event
 twice. Use one installation path.
 
-`agent-strace setup --cli codex` and `--cli all` look for an enabled AgentTrace
+`agent-strace setup --cli codex` and `--cli all` look for an enabled agent-trace
 plugin in `$CODEX_HOME/config.toml`. When they find one, they do not write
 `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), and they print why.
 A project install made with `npx codex-marketplace` counts too, because it
 enables the plugin in `$CODEX_HOME/config.toml`.
 
 If you ran setup before you installed the plugin, `$CODEX_HOME/hooks.json`
-still has AgentTrace hooks. Setup and `--verify` then print what to run to
+still has agent-trace hooks. Setup and `--verify` then print what to run to
 keep only the plugin:
 
-- When the file has only AgentTrace hooks, and setup saved a
+- When the file has only agent-trace hooks, and setup saved a
   `hooks.json.agent-strace.bak` without them, they print the `cp` command that
   restores that backup.
-- When the file has only AgentTrace hooks and there is no such backup, they
+- When the file has only agent-trace hooks and there is no such backup, they
   print an `rm` command.
 - When the file has other hooks or a `description` too, they tell you to delete
   the entries that run `agent-strace hook`.
 
-Setup does not check project `.codex/hooks.json` files. Remove the AgentTrace
+Setup does not check project `.codex/hooks.json` files. Remove the agent-trace
 entries from them yourself. Their commands start with
 `agent-strace hook --provider codex`.
 
@@ -216,7 +216,7 @@ command. Manual setup is also the way to use `--redact` or `--no-redact`.
 
 The hooks receive the prompts, tool inputs, tool outputs, model request
 metadata, and session metadata that Codex exposes for the configured events.
-AgentTrace writes them to `.agent-traces/` in the session's working directory
+agent-trace writes them to `.agent-traces/` in the session's working directory
 by default, or to `AGENT_TRACE_DIR` when set. Secret redaction is enabled by
 default. Do not set `AGENT_TRACE_NO_REDACT=1` for untrusted or shared
 workspaces.

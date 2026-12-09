@@ -60,7 +60,7 @@ list of cases, or `{"cases": [...]}`.
 | `instructions` | no | Expected repository instruction files |
 | `expected_actions` | no | Observable file, tool, or test events expected after a load |
 
-[examples/skills-eval/](../examples/skills-eval/) has a complete example: a
+[examples/skills-eval/](https://github.com/Siddhant-K-code/agent-trace/tree/main/examples/skills-eval) has a complete example: a
 `release-notes` skill in `fixture/.claude/skills/`, a small `CHANGELOG.md`, and
 three cases of each kind.
 

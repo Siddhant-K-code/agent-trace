@@ -12,9 +12,9 @@ defaults, see [Platform-team install](platform-install.md).
 Captures only the lifecycle events each CLI exposes through its hooks, so coverage differs by provider. For example, GitHub Copilot CLI hooks carry no response text, and Claude Code hooks report no token usage. The [capture matrix](capture-matrix.md) lists what Claude Code, Codex, Copilot CLI and the OpenCode plugin capture, their known gaps and the provider version each entry was verified with. Gemini CLI and Cursor are not in the matrix; Cursor coverage depends on the native events Cursor emits.
 
 Claude Code users can install the
-[native AgentTrace plugin](claude-code-plugin.md) instead of copying hook
+[native agent-trace plugin](claude-code-plugin.md) instead of copying hook
 configuration into settings files. The plugin also loads the trace analyst
-agent and AgentTrace skill. OpenAI Codex users can likewise install the
+agent and agent-trace skill. OpenAI Codex users can likewise install the
 [Codex plugin](codex-plugin.md), which loads the same hooks and the skill. Use
 the plugin or `agent-strace setup --cli codex`, not both.
 
@@ -89,7 +89,7 @@ agent-strace explain  # plain-English summary
 `agent-strace setup --cli PROVIDER --verify --live` is the supported path from
 installed configuration to observed local evidence for Claude Code and Codex.
 It runs the provider's static setup check first, including the resolved config
-and AgentTrace executable. It then selects the newest recorded session whose
+and agent-trace executable. It then selects the newest recorded session whose
 hook evidence matches the requested provider. Pass `--session SESSION_ID` to
 select a specific session or prefix.
 
@@ -116,7 +116,7 @@ agent-strace setup --cli codex --verify --live --session SESSION_ID
 ```
 
 For Claude Code, accept the workspace trust prompt before the representative
-session. For Codex, review and trust every AgentTrace command in `/hooks`;
+session. For Codex, review and trust every agent-trace command in `/hooks`;
 `codex exec` skips untrusted hooks without a warning. `--verify` does not read
 trust state, so it passes while hooks are untrusted. `--verify --live` notes a
 Codex session that recorded no model requests, the usual sign that
@@ -134,8 +134,8 @@ contain each of the 7 generated hooks exactly once, as a `command` handler. The
 `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart` and
 `SessionEnd` hooks need a match-all matcher (`""`, `"*"` or omitted).
 Unrelated hooks and extra fields such as `timeout` are allowed. Stale
-AgentTrace hooks, hooks under the wrong event, an `if` or `args` field on an
-AgentTrace hook, and mixed redaction modes fail. Any consistent redaction mode
+agent-trace hooks, hooks under the wrong event, an `if` or `args` field on an
+agent-trace hook, and mixed redaction modes fail. Any consistent redaction mode
 passes, whatever flags you pass to `--verify`. The check also runs
 `agent-strace --version` from `PATH` and fails if it is missing or reports
 another version.
@@ -161,7 +161,7 @@ The check fails when:
 - A settings file it reads is not valid JSON or cannot be read. A missing
   project, local or managed file is fine. Claude Code skips a managed file that
   the OS will not let it read, so the check skips it too.
-- A project, local or managed file has AgentTrace hooks that are not exact
+- A project, local or managed file has agent-trace hooks that are not exact
   copies of the user settings hooks. Claude Code merges hooks from all layers
   and runs an identical handler once, so exact copies pass. Other copies can
   record events twice or with another redaction mode.
@@ -181,11 +181,11 @@ root when you start Claude Code in a subdirectory or worktree. A
 
 `agent-strace setup --cli codex` writes user-level hooks to `$CODEX_HOME/hooks.json`, or to `~/.codex/hooks.json` when `CODEX_HOME` is unset or empty, and also prints the JSON shown below. This is the directory Codex reads.
 
-If `$CODEX_HOME/config.toml` enables the [AgentTrace Codex plugin](codex-plugin.md), setup does not write `hooks.json`. The plugin already registers these hooks, and Codex would record every event twice. Setup names the plugin and prints the `codex plugin remove` command to run if you want manual hooks instead. While the plugin is enabled, setup does not apply `--redact` or `--no-redact` to Codex and says so. To use either flag, remove the plugin first. `--cli all` does the same. See [Duplicate hook avoidance](codex-plugin.md#duplicate-hook-avoidance).
+If `$CODEX_HOME/config.toml` enables the [agent-trace Codex plugin](codex-plugin.md), setup does not write `hooks.json`. The plugin already registers these hooks, and Codex would record every event twice. Setup names the plugin and prints the `codex plugin remove` command to run if you want manual hooks instead. While the plugin is enabled, setup does not apply `--redact` or `--no-redact` to Codex and says so. To use either flag, remove the plugin first. `--cli all` does the same. See [Duplicate hook avoidance](codex-plugin.md#duplicate-hook-avoidance).
 
 As in Codex, a set `CODEX_HOME` must name an existing directory, and `~` in its value is not expanded. Otherwise setup fails and writes nothing. Setup creates `~/.codex` when it is missing. Codex does not read `CODEX_CONFIG_DIR`, so setup ignores it and prints a note when it names another directory. Older agent-strace versions wrote `hooks.json` there, where Codex never loads it. You can delete that stale file.
 
-Before replacing an existing file, setup copies its original bytes once to `hooks.json.agent-strace.bak` in the same directory. Repeated setup runs preserve that first backup. To restore the pre-AgentTrace config:
+Before replacing an existing file, setup copies its original bytes once to `hooks.json.agent-strace.bak` in the same directory. Repeated setup runs preserve that first backup. To restore the pre-agent-trace config:
 
 ```bash
 cp ~/.codex/hooks.json.agent-strace.bak ~/.codex/hooks.json
@@ -225,7 +225,7 @@ To diagnose the installed **Codex user-level** configuration without changing
 files, run `agent-strace setup --cli codex --verify`. It checks that
 `hooks.json` in the directory Codex reads (`$CODEX_HOME`, or `~/.codex` when
 `CODEX_HOME` is unset or empty) is valid and
-contains the generated commands expected by this AgentTrace version. Unrelated
+contains the generated commands expected by this agent-trace version. Unrelated
 user hooks are allowed. It also verifies that `agent-strace` is on `PATH`
 and that its `--version` output matches this installation, and returns non-zero
 for missing/stale config, hooks disabled in `config.toml`, a set `CODEX_HOME`
@@ -234,9 +234,9 @@ Like setup, it ignores `CODEX_CONFIG_DIR` and prints a note when it names
 another directory. A Codex project-specific hooks file is **not** checked by
 this command.
 
-When `config.toml` enables the AgentTrace Codex plugin, the check reads the
+When `config.toml` enables the agent-trace Codex plugin, the check reads the
 plugin's hooks file instead of `hooks.json`, and its output names the plugin
-and that file. If `hooks.json` also has AgentTrace hooks, the check warns that
+and that file. If `hooks.json` also has agent-trace hooks, the check warns that
 Codex records every event twice and prints how to remove one copy. The warning
 alone does not fail the check. See [Verify](codex-plugin.md#verify) in the
 plugin guide.
@@ -261,7 +261,7 @@ treats a hook added to `hooks.json` as new. For the plugin, it says how to
 update the plugin instead. Reload
 Codex, review the command hooks in its Hooks UI, run a local test session, then
 use `agent-strace setup --cli codex --verify --live`. Verification invokes only
-the local AgentTrace executable with `--version`; it does not execute hooks,
+the local agent-trace executable with `--version`; it does not execute hooks,
 write config, or start Codex.
 
 A successful verification prints the installed hooks path (and, for the
@@ -270,7 +270,7 @@ actual redaction mode, the `config.toml` path and hooks feature state, and
 resolved executable path and version. It accepts
 consistent default, `--redact` and `--no-redact` installations regardless
 of flags passed to `--verify`. On mismatches, inspect and edit the reported
-hook entry; re-running setup can overwrite non-AgentTrace user hooks.
+hook entry; re-running setup can overwrite non-agent-trace user hooks.
 
 ### Gemini CLI hooks
 

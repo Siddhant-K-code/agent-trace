@@ -94,7 +94,7 @@ limitation `declared_results_without_requests`, instead of one
 still an orphan. `agent-strace health`, `agent-strace validate` and the
 `agent.strace.evidence.*` attributes of `--format otlp-genai` take the declared
 types from the capture matrix's `results_without_requests`; Codex declares
-`llm_response`, because AgentTrace records its model requests from
+`llm_response`, because agent-trace records its model requests from
 `PostModelRequest` alone.
 
 ## Provider limitations

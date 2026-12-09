@@ -1,7 +1,7 @@
 # Claude Code plugin
 
 The native `agent-strace` plugin records Claude Code lifecycle events and adds
-the shared AgentTrace skill and trace analyst agent. The Python CLI remains a
+the shared agent-trace skill and trace analyst agent. The Python CLI remains a
 separate prerequisite because plugin hooks invoke `agent-strace` from `PATH`.
 
 ## Install
@@ -96,7 +96,7 @@ once, so an existing default manual setup does not record the same event twice.
 
 Use one installation path when possible. Manual hooks created with
 `--redact` or `--no-redact` have different command strings and can run beside
-the plugin hooks. Before enabling the plugin, remove those AgentTrace hook
+the plugin hooks. Before enabling the plugin, remove those agent-trace hook
 entries from `~/.claude/settings.json`, `$CLAUDE_CONFIG_DIR/settings.json`, and
 project or local settings. The alternative is to uninstall the plugin and keep
 the manual hooks.
@@ -104,7 +104,7 @@ the manual hooks.
 ## Privacy boundary
 
 The hooks receive the prompts, tool inputs, tool outputs, and session metadata
-that Claude Code exposes for the configured events. AgentTrace writes them to
+that Claude Code exposes for the configured events. agent-trace writes them to
 `.agent-traces/` in the workspace by default, or to `AGENT_TRACE_DIR` when set.
 Secret redaction is enabled by default. Do not set `AGENT_TRACE_NO_REDACT=1` for
 untrusted or shared workspaces.

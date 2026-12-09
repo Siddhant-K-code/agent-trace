@@ -1,6 +1,6 @@
-# AgentTrace v1 local review workflow
+# agent-trace v1 local review workflow
 
-AgentTrace has a broad command surface. This page defines the **focused local-review
+agent-trace has a broad command surface. This page defines the **focused local-review
 workflow** that the project is stabilizing for v1 so users can tell the core path
 from optional or experimental surfaces.
 
@@ -36,7 +36,7 @@ from optional or experimental surfaces.
    setup because the command overwrites that file.
 
 3. **Check the installed capture adapter.**
-   Before recording, verify the provider config and AgentTrace executable:
+   Before recording, verify the provider config and agent-trace executable:
    ```bash
    agent-strace setup --cli codex --verify
    agent-strace setup --cli claude --verify
@@ -45,7 +45,7 @@ from optional or experimental surfaces.
 
 4. **Record a local session.**
    For Claude Code, accept workspace trust. For Codex, review and trust every
-   AgentTrace command in `/hooks`. Run one small local session and exit it
+   agent-trace command in `/hooks`. Run one small local session and exit it
    cleanly. Hook-based adapters record normal agent activity after setup. For
    an MCP server, use:
    ```bash
@@ -58,7 +58,7 @@ from optional or experimental surfaces.
    agent-strace setup --cli codex --verify --live
    agent-strace setup --cli claude --verify --live
    ```
-   The command resolves the provider config and AgentTrace executable, selects
+   The command resolves the provider config and agent-trace executable, selects
    the newest matching recorded session, and reports the session ID, provider,
    capture method, observed event types, start and end markers, redaction,
    evidence health, and packaged capture-matrix gaps. Use
@@ -158,7 +158,7 @@ v1 contract.
 - **Capture adapters:** support means the adapter is named in the setup guide and
   its observable limitations are documented. It does not mean access to hidden
   model reasoning or events a provider never emits.
-- **Local-first:** the canonical workflow requires no hosted AgentTrace service.
+- **Local-first:** the canonical workflow requires no hosted agent-trace service.
 - **Data contract:** recorded evidence may contain prompts, tool inputs/results,
   commands, paths, and other sensitive content. Redaction and anonymization are
   risk-reduction mechanisms, not a security boundary.

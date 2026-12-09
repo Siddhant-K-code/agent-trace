@@ -2,7 +2,7 @@
   "schema": "agent-strace-agent-evidence-corpus/v1",
   "version": "1.0.0",
   "title": "Agent Evidence Corpus",
-  "description": "Synthetic AgentTrace sessions for interoperability and conformance testing.",
+  "description": "Synthetic agent-trace sessions for interoperability and conformance testing.",
   "license": "MIT",
   "synthetic": true,
   "contains_private_traces": false,

@@ -1,8 +1,23 @@
-# AgentTrace documentation
+# agent-trace
 
-AgentTrace does one job: before you merge an agent's pull request, see what its
-session did and did not prove. Start with the first section. The
-[command reference](commands.md) remains the canonical flag reference.
+**Before you merge an agent's pull request, see what its session did and did
+not prove.**
+
+agent-trace records Claude Code, Copilot CLI, Codex, Gemini CLI and Cursor
+sessions as local traces. `review` then checks a branch against them for
+rationale, scope, validation, stewardship and evidence health. It runs no
+model and has no runtime dependencies.
+
+## Install
+
+```bash
+uv tool install agent-strace
+# Or --cli claude, codex, gemini or cursor
+agent-strace setup --cli copilot
+```
+
+[Get started](get-started.md) covers pipx and pip, each agent's setup, and
+your first session. The [command reference](commands.md) lists every flag.
 
 ## Start: review an agent pull request
 
@@ -76,7 +91,7 @@ Provider guides:
 
 - [Command reference](commands.md): every command and flag. Run
   `agent-strace --help` for the core commands.
-- [Action inputs](../action.yml) and the
+- [Action inputs](https://github.com/Siddhant-K-code/agent-trace/blob/main/action.yml) and the
   [Action section of the review guide](review.md#github-action).
 - [MCP client setup and published server metadata](mcp.md)
 - [VS Code evidence review](vscode.md#evidence-review) and the
