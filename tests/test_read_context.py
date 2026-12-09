@@ -20,15 +20,19 @@ except ImportError:  # pragma: no cover - run as a package module
 
 from agent_trace.hooks import (
     OMITTED,
-    format_read_summary,
     handle_post_tool,
     handle_session_start,
     hook_main,
 )
-from agent_trace.models import EventType, TraceEvent
+from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.pairing import KeyedPairer
-from agent_trace.proxy import _classify_message, _trace_message
+from agent_trace.proxy import MCPProxy, _classify_message, _trace_message
+from agent_trace.read_context import format_read_summary
+from agent_trace.redact import redact_data
 from agent_trace.replay import format_event
+from agent_trace.review_surface import build_session_review
+from agent_trace.reviewability import _Session, assess_scope, format_text, render_markdown
+from agent_trace.reviewability import ReviewReport, Threshold
 from agent_trace.store import TraceStore
 from agent_trace.why import _event_summary
 
@@ -288,11 +292,99 @@ class TestReadContextHooks(_HookTestBase):
         events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
         self.assertEqual(len(events), 2)
         self.assertEqual(events[0].data["result"], OMITTED)
-        self.assertEqual(events[0].data["read"]["path"], "src/app.py")
+        self.assertEqual(events[0].data["read"]["path"], OMITTED)
         self.assertEqual(events[0].data["read"]["start_line"], 10)
         self.assertEqual(events[0].data["read"]["end_line"], 12)
         self.assertEqual(events[0].data["read"]["sha256"], hashlib.sha256(content.encode("utf-8")).hexdigest())
         self.assertEqual(events[1].data["result"], OMITTED)
+        self.assertEqual(events[1].data["read"]["path"], OMITTED)
+        self.assertNotIn("sha256", events[1].data["read"])
+
+    def test_metadata_only_omits_webfetch_url_with_query_token(self) -> None:
+        sid = self._start_session("sess-meta-web")
+        summary_text = "Public summary text."
+        payload = {
+            "session_id": "sess-meta-web",
+            "tool_name": "WebFetch",
+            "tool_input": {"url": "https://example.com/doc?token=secret-query"},
+            "tool_output": summary_text,
+        }
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            hook_main(["--metadata-only", "post-tool"])
+
+        events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
+        self.assertEqual(len(events), 1)
+        read = events[0].data["read"]
+        self.assertEqual(read["url"], OMITTED)
+        self.assertTrue(read["summary"])
+        self.assertEqual(read["bytes"], len(summary_text.encode("utf-8")))
+        self.assertEqual(read["sha256"], hashlib.sha256(summary_text.encode("utf-8")).hexdigest())
+
+    def test_secret_past_1000_chars_omits_sha256_on_large_read(self) -> None:
+        sid = self._start_session("sess-late-secret")
+        prefix = "x" * 1200 + "\n"
+        secret_tail = "TOKEN = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz'\n"
+        full_content = prefix + secret_tail
+        with redirect_stderr(io.StringIO()):
+            handle_post_tool(
+                {
+                    "session_id": "sess-late-secret",
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": "src/big.py"},
+                    "tool_output": full_content,
+                }
+            )
+        events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
+        self.assertEqual(len(events), 1)
+        read = events[0].data["read"]
+        self.assertEqual(read["bytes"], len(full_content.encode("utf-8")))
+        self.assertNotIn("sha256", read)
+
+    def test_redact_data_still_redacts_tool_input_read_sha256(self) -> None:
+        redacted = redact_data({"tool_input": {"read": {"sha256": "deadbeef" * 8}}})
+        self.assertNotEqual(redacted["tool_input"]["read"]["sha256"], "deadbeef" * 8)
+        self.assertIn("REDACTED", redacted["tool_input"]["read"]["sha256"])
+
+    def test_image_read_omits_bytes_and_sha256(self) -> None:
+        sid = self._start_session("sess-image")
+        handle_post_tool(
+            {
+                "session_id": "sess-image",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "diagram.png"},
+                "tool_response": {"type": "image", "file": {"base64": "AAAA"}},
+            }
+        )
+        events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
+        self.assertEqual(len(events), 1)
+        read = events[0].data["read"]
+        self.assertEqual(read["path"], "diagram.png")
+        self.assertNotIn("bytes", read)
+        self.assertNotIn("sha256", read)
+
+    def test_mcp_prefixed_read_and_view_directory_handling(self) -> None:
+        sid = self._start_session("sess-mcp-dir")
+        handle_post_tool(
+            {
+                "session_id": "sess-mcp-dir",
+                "tool_name": "mcp__github__get_file_contents",
+                "tool_input": {"path": "README.md"},
+                "tool_output": "# Title\n",
+            }
+        )
+        handle_post_tool(
+            {
+                "session_id": "sess-mcp-dir",
+                "tool_name": "view",
+                "tool_input": {"path": "src/agent_trace"},
+                "tool_output": "Directory contents: hooks.py proxy.py\n",
+            }
+        )
+        events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0].data["read"]["path"], "README.md")
+        self.assertEqual(events[0].data["read"]["sha256"], hashlib.sha256(b"# Title\n").hexdigest())
+        self.assertEqual(events[1].data["read"]["path"], "src/agent_trace")
         self.assertNotIn("sha256", events[1].data["read"])
 
     def test_failed_read_and_non_read_tools_omit_read_metadata(self) -> None:
@@ -320,7 +412,7 @@ class TestReadContextHooks(_HookTestBase):
 
 
 class TestMcpResourcesReadProxy(unittest.TestCase):
-    def test_resources_read_response_records_url_bytes_sha256_and_links_call(self) -> None:
+    def test_resources_read_response_omits_content_preview_and_links_call(self) -> None:
         emitted: list[TraceEvent] = []
         calls: KeyedPairer[TraceEvent] = KeyedPairer()
         req = {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "file:///repo/README.md"}}
@@ -340,12 +432,13 @@ class TestMcpResourcesReadProxy(unittest.TestCase):
         self.assertEqual(emitted[0].event_type, EventType.FILE_READ)
         self.assertEqual(emitted[1].event_type, EventType.TOOL_RESULT)
         self.assertEqual(emitted[1].parent_id, emitted[0].event_id)
+        self.assertNotIn("content_preview", emitted[1].data)
         read = emitted[1].data["read"]
         self.assertEqual(read["url"], "file:///repo/README.md")
         self.assertEqual(read["bytes"], len(b"# Hello\nWorld\n"))
         self.assertEqual(read["sha256"], hashlib.sha256(b"# Hello\nWorld\n").hexdigest())
 
-    def test_resources_read_sensitive_uri_omits_sha256(self) -> None:
+    def test_resources_read_sensitive_uri_omits_sha256_and_preview(self) -> None:
         resp = {
             "jsonrpc": "2.0",
             "id": 9,
@@ -355,8 +448,54 @@ class TestMcpResourcesReadProxy(unittest.TestCase):
         }
         ev = _classify_message(resp, "server_to_agent")
         self.assertIsNotNone(ev)
+        self.assertNotIn("content_preview", ev.data)
         self.assertEqual(ev.data["read"]["url"], "file:///repo/.env")
         self.assertNotIn("sha256", ev.data["read"])
+
+    def test_resources_read_binary_blob_omits_bytes_and_sha256(self) -> None:
+        resp = {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "result": {
+                "contents": [{"uri": "file:///repo/logo.png", "mimeType": "image/png", "blob": "AAAA"}]
+            },
+        }
+        ev = _classify_message(resp, "server_to_agent")
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.data["read"]["url"], "file:///repo/logo.png")
+        self.assertNotIn("bytes", ev.data["read"])
+        self.assertNotIn("sha256", ev.data["read"])
+        self.assertNotIn("content_preview", ev.data)
+
+    def test_proxy_redact_flag_controls_sha256_independently_of_env(self) -> None:
+        secret_text = "TOKEN = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz'\n"
+        resp = {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "result": {
+                "contents": [{"uri": "file:///repo/cfg.py", "text": secret_text}]
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"AGENT_TRACE_NO_REDACT": "1"}, clear=False):
+                store = TraceStore(tmp, redact=True)
+                meta_red = SessionMeta(session_id="proxy-red")
+                store.create_session(meta_red)
+                proxy = MCPProxy(["cat"], store, meta_red, redact=True)
+                proxy._trace_copy(json.dumps(resp).encode("utf-8"), "server_to_agent")
+                ev = store.load_events("proxy-red")[-1]
+                self.assertNotIn("sha256", ev.data["read"])
+            with patch.dict(os.environ, {"AGENT_TRACE_NO_REDACT": "0"}, clear=False):
+                store2 = TraceStore(tmp, redact=False)
+                meta_raw = SessionMeta(session_id="proxy-raw")
+                store2.create_session(meta_raw)
+                proxy2 = MCPProxy(["cat"], store2, meta_raw, redact=False)
+                proxy2._trace_copy(json.dumps(resp).encode("utf-8"), "server_to_agent")
+                ev2 = store2.load_events("proxy-raw")[-1]
+                self.assertEqual(
+                    ev2.data["read"]["sha256"],
+                    hashlib.sha256(secret_text.encode("utf-8")).hexdigest(),
+                )
 
     def test_resources_read_multi_item_sensitive_uri_omits_sha256(self) -> None:
         resp = {
@@ -399,7 +538,7 @@ class TestReadSummaryDisplay(unittest.TestCase):
             "read https://example.com (summary) sha256:fedcba98",
         )
 
-    def test_replay_and_why_display_read_summary(self) -> None:
+    def test_replay_why_and_review_display_read_summary(self) -> None:
         ev = TraceEvent(
             event_type=EventType.TOOL_RESULT,
             session_id="s1",
@@ -420,6 +559,58 @@ class TestReadSummaryDisplay(unittest.TestCase):
 
         why_line = _event_summary(ev, index=1)
         self.assertEqual(why_line, "#  2  tool_result: read src/app.py L120-180 sha256:ab12cd34")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TraceStore(tmp)
+            meta = SessionMeta(session_id="rev-1", agent_name="claude-code")
+            store.create_session(meta)
+            events = [
+                TraceEvent(event_type=EventType.SESSION_START, session_id="rev-1", data={"cwd": "/repo"}),
+                TraceEvent(event_type=EventType.TOOL_CALL, session_id="rev-1", data={"tool_name": "Read", "tool_input": {"file_path": "/repo/src/app.py"}}),
+                TraceEvent(
+                    event_type=EventType.TOOL_RESULT,
+                    session_id="rev-1",
+                    parent_id="",
+                    data={
+                        "tool_name": "Read",
+                        "result": "file text",
+                        "read": {
+                            "path": "/repo/src/app.py",
+                            "start_line": 120,
+                            "end_line": 180,
+                            "bytes": 512,
+                            "sha256": "ab12cd34" + "0" * 56,
+                        },
+                    },
+                ),
+            ]
+            events[2].parent_id = events[1].event_id
+            for item in events:
+                store.append_event("rev-1", item)
+            review = build_session_review(store, "rev-1")
+            tool_item = next(it for it in review["items"] if it["event_type"] == "tool_result")
+            self.assertEqual(tool_item["summary"], "read /repo/src/app.py L120-180 sha256:ab12cd34")
+
+            sess = _Session("rev-1", "branch", meta, events, "claude", None)
+            finding = assess_scope([sess])
+            self.assertEqual(
+                finding.facts["reads"],
+                ["read src/app.py L120-180 sha256:ab12cd34"],
+            )
+            report = ReviewReport(
+                branch="feat",
+                sessions=[],
+                refused=[],
+                findings=(finding,),
+                threshold=Threshold(),
+            )
+            buf = io.StringIO()
+            format_text(report, buf)
+            self.assertIn("Read context: read src/app.py L120-180 sha256:ab12cd34", buf.getvalue())
+            self.assertIn(
+                "Read context: `read src/app.py L120-180 sha256:ab12cd34`",
+                render_markdown(report),
+            )
 
 
 if __name__ == "__main__":

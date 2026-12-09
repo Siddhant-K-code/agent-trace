@@ -183,8 +183,12 @@ def _match_parts(path_parts: list[str], pat_parts: list[str]) -> bool:
     return False
 
 
-def _is_sensitive(path: str) -> bool:
+def is_sensitive_path(path: str) -> bool:
+    """Return True when ``path`` matches a sensitive-file glob pattern."""
     return _glob_match(path, SENSITIVE_PATTERNS)
+
+
+_is_sensitive = is_sensitive_path
 
 
 def _cmd_matches(cmd: str, patterns: list[str]) -> bool:

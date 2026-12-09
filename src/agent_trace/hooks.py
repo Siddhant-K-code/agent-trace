@@ -51,7 +51,6 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from .audit import _is_sensitive
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
 from .models import (
@@ -63,6 +62,11 @@ from .models import (
     usable_time,
 )
 from .pairing import hook_call_timestamp, link_response, match_hook_tool_call
+from .read_context import (
+    extract_read_metadata,
+    pop_tool_result_read_sha256,
+    restore_tool_result_read_sha256,
+)
 from .redact import redact_data, redact_data_with_status, redaction_enabled
 from .store import (
     DEFAULT_TRACE_DIR,
@@ -132,8 +136,37 @@ _METADATA_KEYS = frozenset({
     "input_tokens",
     "output_tokens",
     "total_tokens",
-    "read",
 })
+
+_READ_METADATA_SAFE_KEYS = frozenset({
+    "start_line",
+    "end_line",
+    "total_lines",
+    "bytes",
+    "summary",
+    "sha256",
+})
+
+
+def _metadata_only_read(read: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    result: dict[str, Any] = {}
+    changed = False
+    for key, value in read.items():
+        if key in _READ_METADATA_SAFE_KEYS or value is None or isinstance(value, (bool, int, float)):
+            result[key] = value
+        elif isinstance(value, str):
+            result[key] = OMITTED if value else value
+            changed = changed or bool(value)
+        elif isinstance(value, dict):
+            result[key] = {str(name): OMITTED for name in value}
+            changed = changed or bool(value)
+        elif isinstance(value, list):
+            result[key] = []
+            changed = changed or bool(value)
+        else:
+            result[key] = OMITTED
+            changed = True
+    return result, changed
 
 
 def metadata_only_data(data: dict) -> tuple[dict, bool]:
@@ -141,12 +174,18 @@ def metadata_only_data(data: dict) -> tuple[dict, bool]:
 
     Keys in ``_METADATA_KEYS`` keep their values. A string value becomes
     ``OMITTED``, an object keeps only its key names, and a list becomes
-    empty. Numbers, Booleans and nulls are kept.
+    empty. Numbers, Booleans and nulls are kept. Within ``read``, paths and
+    URLs become ``OMITTED`` while line ranges, byte counts, summaries and
+    content hashes are preserved.
     """
     result: dict = {}
     changed = False
     for key, value in data.items():
-        if key in _METADATA_KEYS or value is None or isinstance(value, (bool, int, float)):
+        if key == "read" and isinstance(value, Mapping):
+            sanitized_read, read_changed = _metadata_only_read(value)
+            result[key] = sanitized_read
+            changed = changed or read_changed
+        elif key in _METADATA_KEYS or value is None or isinstance(value, (bool, int, float)):
             result[key] = value
         elif isinstance(value, str):
             result[key] = OMITTED if value else value
@@ -242,8 +281,10 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
     endpoint = _get_remote_endpoint()
     if endpoint:
         if redaction_enabled() or metadata_only:
-            event.data, changed = redact_data_with_status(event.data)
+            clean_data, saved_sha256 = pop_tool_result_read_sha256(event.event_type, event.data)
+            redacted_data, changed = redact_data_with_status(clean_data)
             if changed:
+                event.data = restore_tool_result_read_sha256(redacted_data, saved_sha256)
                 if not event.redacted:
                     sys.stderr.write("agent-strace: redacted secrets from trace event\n")
                 event.redacted = True
@@ -1427,12 +1468,12 @@ def _cut_tool_output(tool_output: object, failed: bool) -> str:
     return output_str
 
 
-def _redact_tool_output(tool_output: object) -> object:
-    """Redact raw tool output, or its text if it nests too deep to walk."""
+def _redact_tool_output_with_status(tool_output: object) -> tuple[object, bool]:
+    """Redact raw tool output, returning (redacted_value, whether_changed)."""
     try:
-        return redact_data(tool_output)
+        return redact_data_with_status(tool_output)
     except RecursionError:
-        return redact_data(_tool_output_text(tool_output))
+        return redact_data_with_status(_tool_output_text(tool_output))
 
 
 _FILE_READ_TOOLS = frozenset({
@@ -1449,183 +1490,7 @@ _WEB_FETCH_TOOLS = frozenset({
     "web_fetch",
 })
 
-
-def _positive_int(value: Any) -> int | None:
-    """Return value if it is a positive int (excluding bool), else None."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int) and value > 0:
-        return value
-    return None
-
-
-def _extract_read_content(tool_output: Any, keys: tuple[str, ...]) -> str:
-    """Extract the full text returned by a read or fetch tool before truncation."""
-    if isinstance(tool_output, str):
-        return tool_output
-    if isinstance(tool_output, Mapping):
-        for key in keys:
-            val = tool_output.get(key)
-            if isinstance(val, str):
-                return val
-    return _tool_output_text(tool_output)
-
-
-def _extract_read_metadata(
-    tool_name: Any,
-    tool_input: Any,
-    tool_output: Any,
-    *,
-    check_redaction: bool,
-) -> dict[str, Any] | None:
-    """Extract structured read context metadata before tool output truncation.
-
-    Records line range, byte size, and SHA-256 content hash for file reads, and
-    URL, summary marker, byte size, and hash for web fetches. Omits ``sha256``
-    when redaction changed the output or when the file path matches a sensitive
-    file pattern.
-    """
-    if not isinstance(tool_name, str) or not tool_name:
-        return None
-    normalized = tool_name.strip().lower()
-    inp = tool_input if isinstance(tool_input, Mapping) else {}
-
-    if normalized in _FILE_READ_TOOLS:
-        file_obj = (
-            tool_output.get("file")
-            if isinstance(tool_output, Mapping) and isinstance(tool_output.get("file"), Mapping)
-            else None
-        )
-
-        path = ""
-        if file_obj is not None:
-            raw_path = file_obj.get("filePath") or file_obj.get("path")
-            if isinstance(raw_path, str) and raw_path:
-                path = raw_path
-        if not path:
-            raw_path = inp.get("file_path") or inp.get("path")
-            if isinstance(raw_path, str) and raw_path:
-                path = raw_path
-
-        if file_obj is not None and isinstance(file_obj.get("content"), str):
-            content = file_obj["content"]
-        else:
-            content = _extract_read_content(
-                tool_output, ("content", "text", "textResultForLlm", "output", "result"),
-            )
-
-        start_line: int | None = None
-        end_line: int | None = None
-        total_lines: int | None = None
-
-        if file_obj is not None:
-            start_line = _positive_int(file_obj.get("startLine"))
-            num_lines = _positive_int(file_obj.get("numLines"))
-            total_lines = _positive_int(file_obj.get("totalLines"))
-            if start_line is not None and num_lines is not None:
-                end_line = start_line + num_lines - 1
-
-        if start_line is None:
-            view_range = inp.get("view_range")
-            if isinstance(view_range, (list, tuple)) and len(view_range) >= 2:
-                vr_start = _positive_int(view_range[0])
-                vr_end = _positive_int(view_range[1])
-                if vr_start is not None:
-                    start_line = vr_start
-                    if vr_end is not None and vr_end >= vr_start:
-                        end_line = vr_end
-            else:
-                offset = _positive_int(inp.get("offset"))
-                limit = _positive_int(inp.get("limit"))
-                if offset is not None:
-                    start_line = offset
-                    if limit is not None:
-                        end_line = offset + limit - 1
-                elif limit is not None:
-                    start_line = 1
-                    end_line = limit
-                else:
-                    sl = _positive_int(inp.get("start_line"))
-                    el = _positive_int(inp.get("end_line"))
-                    if sl is not None:
-                        start_line = sl
-                        if el is not None and el >= sl:
-                            end_line = el
-
-        raw_bytes = content.encode("utf-8")
-        meta: dict[str, Any] = {}
-        if path:
-            meta["path"] = path
-        if start_line is not None:
-            meta["start_line"] = start_line
-        if end_line is not None:
-            meta["end_line"] = end_line
-        if total_lines is not None:
-            meta["total_lines"] = total_lines
-        meta["bytes"] = len(raw_bytes)
-
-        is_secret_path = bool(path) and _is_sensitive(path)
-        content_redacted = False
-        if check_redaction and content:
-            _, content_redacted = redact_data_with_status(content)
-        if not is_secret_path and not content_redacted:
-            meta["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
-        return meta
-
-    if normalized in _WEB_FETCH_TOOLS:
-        url = ""
-        raw_url = inp.get("url")
-        if isinstance(raw_url, str) and raw_url:
-            url = raw_url
-        elif isinstance(tool_output, Mapping):
-            raw_url = tool_output.get("url")
-            if isinstance(raw_url, str) and raw_url:
-                url = raw_url
-
-        content = _extract_read_content(
-            tool_output, ("result", "text", "content", "textResultForLlm", "output"),
-        )
-        raw_bytes = content.encode("utf-8")
-        meta = {}
-        if url:
-            meta["url"] = url
-        meta["summary"] = True
-        meta["bytes"] = len(raw_bytes)
-
-        content_redacted = False
-        if check_redaction and content:
-            _, content_redacted = redact_data_with_status(content)
-        if not content_redacted:
-            meta["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
-        return meta
-
-    return None
-
-
-def format_read_summary(read: Mapping[str, Any]) -> str:
-    """Format a ``read`` metadata dict into a compact one-line summary.
-
-    Examples:
-        ``read src/app.py L120-180 sha256:ab12cd34``
-        ``read https://example.com (summary) sha256:ab12cd34``
-    """
-    parts = ["read"]
-    target = read.get("path") or read.get("url") or ""
-    if target:
-        parts.append(str(target))
-    start_line = read.get("start_line")
-    end_line = read.get("end_line")
-    if isinstance(start_line, int) and not isinstance(start_line, bool):
-        if isinstance(end_line, int) and not isinstance(end_line, bool) and end_line != start_line:
-            parts.append(f"L{start_line}-{end_line}")
-        else:
-            parts.append(f"L{start_line}")
-    if read.get("summary") is True:
-        parts.append("(summary)")
-    digest = read.get("sha256")
-    if isinstance(digest, str) and digest:
-        parts.append(f"sha256:{digest[:8]}")
-    return " ".join(parts)
+_extract_read_metadata = extract_read_metadata
 
 
 def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "claude") -> None:
@@ -1648,31 +1513,35 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
                 or (isinstance(exit_code, int) and exit_code != 0)
             )
 
-    check_redaction = _redaction_mode(store) == REDACTION_ON or _HOOK_METADATA_ONLY.get()
-    read_meta = (
-        None
-        if failed
-        else _extract_read_metadata(
-            tool_name,
-            input_data.get("tool_input"),
-            tool_output,
-            check_redaction=check_redaction,
-        )
-    )
-
     output_text = _cut_tool_output(tool_output, failed)
     # Redact the whole output before the cut: a key cut in half loses its END
     # line, and once an object is text its key names no longer mark the values
     # to redact. Metadata-only mode drops the content anyway.
     redacted_before_cut = False
-    if _redaction_mode(store) == REDACTION_ON and not _HOOK_METADATA_ONLY.get():
-        redacted_text = _cut_tool_output(_redact_tool_output(tool_output), failed)
+    store_redacts = _redaction_mode(store) == REDACTION_ON
+    metadata_only = _HOOK_METADATA_ONLY.get()
+    output_was_redacted: bool | None = None
+    if store_redacts and not metadata_only:
+        redacted_obj, output_was_redacted = _redact_tool_output_with_status(tool_output)
+        redacted_text = _cut_tool_output(redacted_obj, failed)
         if redacted_text != output_text:
             output_text = redacted_text
             redacted_before_cut = True
 
-    if redacted_before_cut and read_meta is not None:
-        read_meta.pop("sha256", None)
+    check_redaction = store_redacts or metadata_only
+    # Pass output_was_redacted so secrets anywhere in large outputs (even past
+    # the 1000-char cut) omit sha256 without scanning the content a second time.
+    read_meta = (
+        None
+        if failed
+        else extract_read_metadata(
+            tool_name,
+            input_data.get("tool_input"),
+            tool_output,
+            check_redaction=check_redaction,
+            content_redacted=output_was_redacted,
+        )
+    )
 
     if failed:
         event_type = EventType.ERROR
@@ -1695,7 +1564,8 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     event_data.update(attribution)
 
     if redact:
-        event_data = redact_data(event_data)
+        clean_data, saved_sha256 = pop_tool_result_read_sha256(event_type, event_data)
+        event_data = restore_tool_result_read_sha256(redact_data(clean_data), saved_sha256)
 
     event = TraceEvent(
         event_type=event_type,

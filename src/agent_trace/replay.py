@@ -249,7 +249,7 @@ def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
         parts.append(f"{duration}")
         read_meta = event.data.get("read")
         if isinstance(read_meta, dict):
-            from .hooks import format_read_summary
+            from .read_context import format_read_summary
 
             parts.append(f"\n{C.GRAY}{'':>14}  {inert(format_read_summary(read_meta))}{C.RESET}")
         # Show a preview of the result

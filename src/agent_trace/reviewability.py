@@ -1159,13 +1159,30 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         return _inconclusive("scope", "No session is linked, so no file activity was found.")
     written: dict[str, bool] = {}
     explicit: set[str] = set()
+    read_summaries: list[str] = []
+    seen_reads: set[str] = set()
     for session in sessions:
+        cwd = _session_cwd(session.events)
         activity = session_file_activity(session.events)
         reads = activity.read
         prompts = [
             _prompt_text(e) for e in session.events if e.event_type == EventType.USER_PROMPT
         ]
         explicit.update(activity.explicit_written)
+        for event in session.events:
+            if event.event_type == EventType.TOOL_RESULT:
+                read_meta = event.data.get("read")
+                if isinstance(read_meta, Mapping) and read_meta:
+                    from .read_context import format_read_summary
+
+                    display_read = dict(read_meta)
+                    raw_path = display_read.get("path")
+                    if isinstance(raw_path, str) and raw_path and raw_path != "[OMITTED]":
+                        display_read["path"] = _normalise_path(raw_path, cwd)
+                    summary = format_read_summary(display_read)
+                    if summary not in seen_reads:
+                        seen_reads.add(summary)
+                        read_summaries.append(summary)
         for path in activity.written:
             grounded = _named_in(path, prompts) or any(_same_file(path, read) for read in reads)
             written[path] = written.get(path, False) or grounded
@@ -1175,7 +1192,14 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
     )
     shell_only = len(set(written) - explicit)
     if not written:
-        facts = {"files_written": 0, "grounded": 0, "ungrounded": [], "shell_writes": 0}
+        facts: dict[str, Any] = {
+            "files_written": 0,
+            "grounded": 0,
+            "ungrounded": [],
+            "shell_writes": 0,
+        }
+        if read_summaries:
+            facts["reads"] = read_summaries
         detail = "No file writes captured. The session may not have edited files."
         return Finding("scope", "inconclusive", "low", source, detail, facts)
     ungrounded = sorted(path for path, grounded in written.items() if not grounded)
@@ -1186,6 +1210,8 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         "ungrounded": [_display_path(path) for path in ungrounded],
         "shell_writes": shell_only,
     }
+    if read_summaries:
+        facts["reads"] = read_summaries
     # Redirect targets are read from command text, not observed as writes, so
     # they never raise confidence above what explicit write events give.
     confidence = "medium" if explicit else "low"
@@ -2006,6 +2032,11 @@ def _scope_paths(finding: Finding) -> list[str]:
     return [str(path) for path in paths]
 
 
+def _scope_reads(finding: Finding) -> list[str]:
+    reads = finding.facts.get("reads") or []
+    return [str(entry) for entry in reads]
+
+
 _NOT_CAPTURED = "Agent lines from external attribution, not written in a linked session"
 
 
@@ -2168,6 +2199,11 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  Not named or read: {', '.join(inert(path) for path in shown)}{more}\n")
+        reads = _scope_reads(finding)
+        if reads:
+            shown = reads[:_PATH_PREVIEW]
+            more = f" (+{len(reads) - len(shown)} more)" if len(reads) > len(shown) else ""
+            w(f"  Read context: {', '.join(inert(entry) for entry in shown)}{more}\n")
         paths = _not_captured_paths(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -2319,6 +2355,11 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" Not named or read: {shown}{more}"
+        reads = _scope_reads(finding)
+        if reads:
+            shown = ", ".join(f"`{_code_cell(entry)}`" for entry in reads[:_PATH_PREVIEW])
+            more = f" +{len(reads) - _PATH_PREVIEW} more" if len(reads) > _PATH_PREVIEW else ""
+            detail += f" Read context: {shown}{more}"
         paths = _not_captured_paths(finding)
         if paths:
             # These paths come from files a fork can write; keep them in one table cell.

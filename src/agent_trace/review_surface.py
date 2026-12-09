@@ -12,6 +12,7 @@ import hashlib
 import html
 import json
 from collections import Counter
+from collections.abc import Mapping
 
 from .annotate import Annotation, load_annotations
 from .disclosure import build_disclosure_preview
@@ -237,6 +238,11 @@ def _summary(event: TraceEvent) -> str:
         )
         return f"{tool}: {detail}" if detail else str(tool)
     if event.event_type == EventType.TOOL_RESULT:
+        read_meta = data.get("read")
+        if isinstance(read_meta, Mapping) and read_meta:
+            from .read_context import format_read_summary
+
+            return format_read_summary(read_meta)
         return str(
             data.get("output") or data.get("result") or data.get("content_preview")
             or "tool result"
