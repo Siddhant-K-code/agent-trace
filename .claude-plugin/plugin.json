@@ -1,7 +1,7 @@
 {
   "name": "agent-strace",
   "displayName": "agent-trace",
-  "version": "0.133.0",
+  "version": "0.134.0",
   "description": "Capture and investigate Claude Code agent sessions with local agent-trace hooks, a trace analyst, and reusable skills.",
   "author": {
     "name": "Siddhant Khare",
