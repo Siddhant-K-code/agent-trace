@@ -680,6 +680,17 @@ class TestAuthorizationPrivacyAndDetectors(unittest.TestCase):
             self.assertIn("Identity-001", rendered)
 
 
+    def test_read_content_hash_is_not_a_secret_signal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = _store(directory, redact=True)
+            _append_call(store, 10, "call", tool_name="Read", arguments={"file_path": "a.py"})
+            store.append_event("session", _event(
+                EventType.TOOL_RESULT, 11, "result", parent_id="call",
+                data={"tool_name": "Read", "read": {"path": "a.py", "sha256": "ab" * 32}},
+            ))
+            privacy = _report(store)["coverage"]["privacy"]
+            self.assertEqual(privacy["secret_or_redaction_signals"], 0)
+
 class TestFormatsOutputAndCLI(unittest.TestCase):
     def test_sarif_has_source_notices_and_stable_location_free_fingerprint(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -362,12 +362,50 @@ class TestReadContextHooks(_HookTestBase):
         self.assertNotIn("bytes", read)
         self.assertNotIn("sha256", read)
 
+    def test_store_redaction_keeps_non_object_event_data(self) -> None:
+        store = TraceStore(self.trace_dir, redact=True)
+        store.create_session(SessionMeta(session_id="s-raw"))
+        for data in ("not an object", ["a", "b"]):
+            store.append_event("s-raw", TraceEvent(event_type=EventType.TOOL_RESULT, data=data))
+        self.assertEqual(
+            [e.data for e in store.load_events("s-raw")],
+            ["not an object", ["a", "b"]],
+        )
+
+    def test_github_get_file_contents_is_not_a_local_read(self) -> None:
+        sid = self._start_session("sess-gh")
+        handle_post_tool(
+            {
+                "session_id": "sess-gh",
+                "tool_name": "mcp__github__get_file_contents",
+                "tool_input": {"owner": "o", "repo": "r", "path": "README.md"},
+                "tool_output": "# Title\n",
+            }
+        )
+        events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
+        self.assertEqual(len(events), 1)
+        self.assertNotIn("read", events[0].data)
+
+    def test_contents_of_heading_keeps_its_hash(self) -> None:
+        sid = self._start_session("sess-toc")
+        body = "Contents of this guide\n1. Setup\n"
+        handle_post_tool(
+            {
+                "session_id": "sess-toc",
+                "tool_name": "view",
+                "tool_input": {"path": "GUIDE.md"},
+                "tool_output": body,
+            }
+        )
+        events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
+        self.assertEqual(events[0].data["read"]["sha256"], hashlib.sha256(body.encode()).hexdigest())
+
     def test_mcp_prefixed_read_and_view_directory_handling(self) -> None:
         sid = self._start_session("sess-mcp-dir")
         handle_post_tool(
             {
                 "session_id": "sess-mcp-dir",
-                "tool_name": "mcp__github__get_file_contents",
+                "tool_name": "mcp__filesystem__read_file",
                 "tool_input": {"path": "README.md"},
                 "tool_output": "# Title\n",
             }

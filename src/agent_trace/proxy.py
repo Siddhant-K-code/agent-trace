@@ -37,7 +37,7 @@ import time
 from collections.abc import Mapping
 from typing import IO, Any, Callable
 
-from .audit import is_sensitive_path
+from .sensitive_paths import is_sensitive_path
 from .event_data import list_field, number_field, object_field, str_field
 from .models import EventType, SessionMeta, TraceEvent
 from .masking import MaskingConfig, mask_event_data

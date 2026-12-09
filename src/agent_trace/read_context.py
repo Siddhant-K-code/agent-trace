@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from .audit import is_sensitive_path
+from .sensitive_paths import is_sensitive_path
 from .models import EventType
 from .redact import redact_data_with_status
 
@@ -16,7 +16,6 @@ FILE_READ_TOOLS = frozenset({
     "read_file",
     "file_read",
     "view",
-    "get_file_contents",
     "open_file",
 })
 
@@ -30,32 +29,32 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DIR_LISTING_PREFIXES = (
     "here are the files and directories",
     "directory contents:",
-    "contents of ",
 )
 
 
 def pop_tool_result_read_sha256(
     event_type: EventType,
-    data: Mapping[str, Any],
-) -> tuple[dict[str, Any], str | None]:
+    data: Any,
+) -> tuple[Any, str | None]:
     """Temporarily detach ``data['read']['sha256']`` on ``TOOL_RESULT`` events.
 
     Prevents the hex-token redactor from stripping a validated content digest
     on a ``tool_result`` event without exempting arbitrary keys named ``read``.
+    Returns ``data`` itself, uncopied, when there is no digest to detach.
     """
-    copied = dict(data)
-    if event_type != EventType.TOOL_RESULT:
-        return copied, None
-    read_meta = copied.get("read")
+    if event_type != EventType.TOOL_RESULT or not isinstance(data, Mapping):
+        return data, None
+    read_meta = data.get("read")
     if not isinstance(read_meta, Mapping):
-        return copied, None
+        return data, None
     sha256 = read_meta.get("sha256")
     if not isinstance(sha256, str) or _SHA256_RE.fullmatch(sha256) is None:
-        return copied, None
+        return data, None
+    copied = dict(data)
     new_read = dict(read_meta)
-    saved = new_read.pop("sha256")
+    del new_read["sha256"]
     copied["read"] = new_read
-    return copied, saved
+    return copied, sha256
 
 
 def restore_tool_result_read_sha256(data: Any, sha256: str | None) -> Any:

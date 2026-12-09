@@ -1249,7 +1249,7 @@ line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
 | `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with |
 | `user-prompt` | User prompt text and available provider metadata |
 | `pre-tool` | Tool name and input before execution, plus `agent_id` and `agent_type` when a Codex subagent made the call |
-| `post-tool` | Successful tool result and duration when it can be linked to the call, `read` metadata (`path`/`url`, `start_line`, `end_line`, `total_lines`, `bytes`, `summary`, and `sha256` — omitted for sensitive paths or redacted content) on file reads and web fetches, plus `agent_id` and `agent_type` when a Codex subagent made the call |
+| `post-tool` | Successful tool result and duration when it can be linked to the call, `read` metadata (`path`/`url`, `start_line`, `end_line`, `total_lines`, `bytes`, `summary`, and `sha256`, which is omitted for sensitive paths or redacted content) on file reads (`Read`, `read_file`, `file_read`, `view`, `open_file`, and their `mcp__<server>__` forms) and web fetches, plus `agent_id` and `agent_type` when a Codex subagent made the call |
 | `post-tool-failure` | Failed tool result as an error event |
 | `file-write` | Provider-reported file edit |
 | `stop` | Assistant response or provider stop metadata |

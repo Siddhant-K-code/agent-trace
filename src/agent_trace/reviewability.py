@@ -86,6 +86,7 @@ from .models import (
     usable_object,
     usable_time,
 )
+from .read_context import format_read_summary
 from .pr_comment import (
     PRCommentError,
     _display_path,
@@ -1182,7 +1183,6 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
             if event.event_type == EventType.TOOL_RESULT:
                 read_meta = event.data.get("read")
                 if isinstance(read_meta, Mapping) and read_meta:
-                    from .read_context import format_read_summary
 
                     display_read = dict(read_meta)
                     raw_path = display_read.get("path")

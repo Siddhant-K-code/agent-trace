@@ -1476,23 +1476,6 @@ def _redact_tool_output_with_status(tool_output: object) -> tuple[object, bool]:
         return redact_data_with_status(_tool_output_text(tool_output))
 
 
-_FILE_READ_TOOLS = frozenset({
-    "read",
-    "read_file",
-    "file_read",
-    "view",
-    "get_file_contents",
-    "open_file",
-})
-
-_WEB_FETCH_TOOLS = frozenset({
-    "webfetch",
-    "web_fetch",
-})
-
-_extract_read_metadata = extract_read_metadata
-
-
 def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "claude") -> None:
     """Handle PostToolUse / PostToolUseFailure hook event."""
     store = _get_store()
