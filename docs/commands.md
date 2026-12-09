@@ -1237,16 +1237,19 @@ normalized event to the active session. `--provider` defaults to `claude`.
 `--metadata-only` keeps event types, timing, IDs, tool names, model, reasons,
 token counts, and the key names of tool input, and replaces every other string
 value (prompts, responses, tool input and output, errors, paths, diffs) with
-`[OMITTED]`. Secret redaction is always on, whatever `AGENT_TRACE_NO_REDACT`
-says, and each event records `"capture": "metadata-only"`. `setup --managed`
-uses it. See [Platform-team install](platform-install.md#metadata-only-capture).
+`[OMITTED]`. On read/fetch `tool_result` events, `--metadata-only` preserves the
+line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
+`summary` flag, and `sha256` hash inside `read` while replacing `read.path` and
+`read.url` with `[OMITTED]`. Secret redaction is always on, whatever
+`AGENT_TRACE_NO_REDACT` says, and each event records `"capture": "metadata-only"`.
+`setup --managed` uses it. See [Platform-team install](platform-install.md#metadata-only-capture).
 
 | Event | Recorded data |
 |---|---|
 | `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with |
 | `user-prompt` | User prompt text and available provider metadata |
 | `pre-tool` | Tool name and input before execution, plus `agent_id` and `agent_type` when a Codex subagent made the call |
-| `post-tool` | Successful tool result and duration when it can be linked to the call, plus `agent_id` and `agent_type` when a Codex subagent made the call |
+| `post-tool` | Successful tool result and duration when it can be linked to the call, `read` metadata (`path`/`url`, `start_line`, `end_line`, `total_lines`, `bytes`, `summary`, and `sha256`, which is omitted for sensitive paths or redacted content) on file reads (`Read`, `read_file`, `file_read`, `view`, `open_file`, and their `mcp__<server>__` forms) and web fetches, plus `agent_id` and `agent_type` when a Codex subagent made the call |
 | `post-tool-failure` | Failed tool result as an error event |
 | `file-write` | Provider-reported file edit |
 | `stop` | Assistant response or provider stop metadata |
@@ -1866,7 +1869,7 @@ agent-strace record [--name NAME] [--parent SESSION] [--no-redact] -- <command>
 ```
 Capture an MCP stdio server session. Wraps `<command>` as a transparent proxy.
 
-Tracing never stops the relay. A field with an unexpected JSON type is traced as if it were missing. A response with any `error` but null, even `0`, `""` or `{}`, is traced as an `error` event. If that `error` is not an object, the event has no code. A tool result is traced as a `tool_result` event. Its `content_types` lists the `type` of each content item. Its `content_preview` joins the non-empty `text` values of the content items with a newline, and is cut at 200 characters. A result with `isError: true` is stored with `is_error: true`, also when it has no content. A result that did not fail and has no content is not traced. A JSON-RPC batch is traced one message at a time, on one line or in a `Content-Length` frame. If the proxy cannot trace a message, for example JSON nested more than 128 levels deep or a full disk, it forwards the message anyway, records no event for it and prints a note to stderr. The note names only the exception type:
+Tracing never stops the relay. A field with an unexpected JSON type is traced as if it were missing. A response with any `error` but null, even `0`, `""` or `{}`, is traced as an `error` event. If that `error` is not an object, the event has no code. A tool result is traced as a `tool_result` event. Its `content_types` lists the `type` of each content item. Its `content_preview` joins the non-empty `text` values of the content items with a newline, and is cut at 200 characters. A result with `isError: true` is stored with `is_error: true`, also when it has no content. An MCP `resources/read` response (`contents` array) is traced as a `tool_result` event with a `read` metadata object (`url`, plus `bytes` and `sha256` for text items; `sha256` is omitted for sensitive URIs or redacted text, `bytes` and `sha256` are omitted for `blob`-only items, and no `content_preview` is recorded). A result that did not fail and has neither `content` nor `contents` is not traced. A JSON-RPC batch is traced one message at a time, on one line or in a `Content-Length` frame. If the proxy cannot trace a message, for example JSON nested more than 128 levels deep or a full disk, it forwards the message anyway, records no event for it and prints a note to stderr. The note names only the exception type:
 
 ```
 agent-strace: could not trace a message (ValueError). It was still forwarded.

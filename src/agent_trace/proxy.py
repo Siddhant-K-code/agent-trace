@@ -24,6 +24,7 @@ proxy cannot trace is still forwarded, and the next one is traced as usual.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import select
@@ -36,10 +37,13 @@ import time
 from collections.abc import Mapping
 from typing import IO, Any, Callable
 
+from .sensitive_paths import is_sensitive_path
 from .event_data import list_field, number_field, object_field, str_field
 from .models import EventType, SessionMeta, TraceEvent
 from .masking import MaskingConfig, mask_event_data
 from .pairing import TOOL_RESPONSE_TYPES, KeyedPairer, link_response
+from .read_context import pop_tool_result_read_sha256, restore_tool_result_read_sha256
+from .redact import redact_data_with_status, redaction_enabled
 from .store import TraceStore
 
 
@@ -121,7 +125,12 @@ def _rpc_id(data: dict[str, Any]) -> str | int | float | None:
     return str_field(data, "request_id", number_field(data, "request_id", None))
 
 
-def _classify_message(msg: Any, direction: str) -> TraceEvent | None:
+def _classify_message(
+    msg: Any,
+    direction: str,
+    *,
+    redact: bool | None = None,
+) -> TraceEvent | None:
     """Turn a JSON-RPC message into a trace event.
 
     Never raises. A value that is not a JSON object gives no event, and a
@@ -208,6 +217,41 @@ def _classify_message(msg: Any, direction: str) -> TraceEvent | None:
                 if failed:
                     data["is_error"] = True
                 return TraceEvent(event_type=EventType.TOOL_RESULT, data=data)
+            # MCP resources/read responses contain a contents array.
+            # Record only read metadata (url, bytes, sha256) without raw text preview.
+            contents = list_field(result, "contents", [])
+            if contents:
+                text_items = [
+                    c["text"]
+                    for c in contents
+                    if isinstance(c, Mapping) and isinstance(c.get("text"), str)
+                ]
+                uris = [
+                    str_field(c, "uri", "")
+                    for c in contents
+                    if isinstance(c, Mapping) and str_field(c, "uri", "")
+                ]
+                read_meta: dict[str, Any] = {}
+                if uris:
+                    read_meta["url"] = uris[0]
+                if text_items:
+                    full_text = "\n".join(text_items)
+                    raw_bytes = full_text.encode("utf-8")
+                    read_meta["bytes"] = len(raw_bytes)
+                    effective_redact = redaction_enabled() if redact is None else redact
+                    is_secret = any(is_sensitive_path(u) for u in uris)
+                    content_redacted = False
+                    if effective_redact and full_text:
+                        _, content_redacted = redact_data_with_status(full_text)
+                    if not is_secret and not content_redacted:
+                        read_meta["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+                return TraceEvent(
+                    event_type=EventType.TOOL_RESULT,
+                    data={
+                        "request_id": msg_id,
+                        "read": read_meta,
+                    },
+                )
 
     # Notifications (no id)
     if direction == "server_to_agent" and method:
@@ -279,6 +323,8 @@ def _trace_message(
     calls: KeyedPairer[TraceEvent],
     emit: Callable[[TraceEvent], None],
     note: Callable[[str], None] = _write_stderr,
+    *,
+    redact: bool | None = None,
 ) -> None:
     """Trace one JSON-RPC message and link a response to its call.
 
@@ -287,7 +333,7 @@ def _trace_message(
     a note goes to stderr. The caller forwards the message either way.
     """
     try:
-        event = _classify_message(msg, direction)
+        event = _classify_message(msg, direction, redact=redact)
         if event is None:
             return
         # Read before emit, which can redact the id.
@@ -298,7 +344,7 @@ def _trace_message(
                 link_response(event, call_event.event_id, call_event.timestamp)
         emit(event)
         # Kept only once emitted, so no response links to a call the trace lacks.
-        if event.event_type == EventType.TOOL_CALL:
+        if event.event_type in (EventType.TOOL_CALL, EventType.FILE_READ):
             calls.add(key, event)
     except Exception as exc:
         _note_untraced(type(exc).__name__, note)
@@ -379,11 +425,16 @@ class MCPProxy:
                 return
             event.session_id = self.meta.session_id
             if self.redact or self.masking_config:
-                event.data = mask_event_data(
+                clean_data, saved_sha256 = pop_tool_result_read_sha256(
+                    event.event_type,
                     event.data,
+                )
+                masked = mask_event_data(
+                    clean_data,
                     config=self.masking_config,
                     redact_secrets=self.redact,
                 )
+                event.data = restore_tool_result_read_sha256(masked, saved_sha256)
             if final:
                 self._sealed = True
             self.store.append_event(self.meta.session_id, event)
@@ -458,7 +509,14 @@ class MCPProxy:
             _note_untraced(type(exc).__name__, self.notice)
             return
         for msg in _rpc_messages(value):
-            _trace_message(msg, direction, self._calls, self._emit, self.notice)
+            _trace_message(
+                msg,
+                direction,
+                self._calls,
+                self._emit,
+                self.notice,
+                redact=self.redact,
+            )
 
     def _end_session(self, returncode: int, output_truncated: bool = False) -> int:
         """Record the session end, seal the trace and save the final metadata."""

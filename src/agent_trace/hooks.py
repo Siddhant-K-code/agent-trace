@@ -46,8 +46,10 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
@@ -60,6 +62,11 @@ from .models import (
     usable_time,
 )
 from .pairing import hook_call_timestamp, link_response, match_hook_tool_call
+from .read_context import (
+    extract_read_metadata,
+    pop_tool_result_read_sha256,
+    restore_tool_result_read_sha256,
+)
 from .redact import redact_data, redact_data_with_status, redaction_enabled
 from .store import (
     DEFAULT_TRACE_DIR,
@@ -131,18 +138,54 @@ _METADATA_KEYS = frozenset({
     "total_tokens",
 })
 
+_READ_METADATA_SAFE_KEYS = frozenset({
+    "start_line",
+    "end_line",
+    "total_lines",
+    "bytes",
+    "summary",
+    "sha256",
+})
+
+
+def _metadata_only_read(read: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    result: dict[str, Any] = {}
+    changed = False
+    for key, value in read.items():
+        if key in _READ_METADATA_SAFE_KEYS or value is None or isinstance(value, (bool, int, float)):
+            result[key] = value
+        elif isinstance(value, str):
+            result[key] = OMITTED if value else value
+            changed = changed or bool(value)
+        elif isinstance(value, dict):
+            result[key] = {str(name): OMITTED for name in value}
+            changed = changed or bool(value)
+        elif isinstance(value, list):
+            result[key] = []
+            changed = changed or bool(value)
+        else:
+            result[key] = OMITTED
+            changed = True
+    return result, changed
+
 
 def metadata_only_data(data: dict) -> tuple[dict, bool]:
     """Return (data without content values, whether anything was omitted).
 
     Keys in ``_METADATA_KEYS`` keep their values. A string value becomes
     ``OMITTED``, an object keeps only its key names, and a list becomes
-    empty. Numbers, Booleans and nulls are kept.
+    empty. Numbers, Booleans and nulls are kept. Within ``read``, paths and
+    URLs become ``OMITTED`` while line ranges, byte counts, summaries and
+    content hashes are preserved.
     """
     result: dict = {}
     changed = False
     for key, value in data.items():
-        if key in _METADATA_KEYS or value is None or isinstance(value, (bool, int, float)):
+        if key == "read" and isinstance(value, Mapping):
+            sanitized_read, read_changed = _metadata_only_read(value)
+            result[key] = sanitized_read
+            changed = changed or read_changed
+        elif key in _METADATA_KEYS or value is None or isinstance(value, (bool, int, float)):
             result[key] = value
         elif isinstance(value, str):
             result[key] = OMITTED if value else value
@@ -238,8 +281,10 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
     endpoint = _get_remote_endpoint()
     if endpoint:
         if redaction_enabled() or metadata_only:
-            event.data, changed = redact_data_with_status(event.data)
+            clean_data, saved_sha256 = pop_tool_result_read_sha256(event.event_type, event.data)
+            redacted_data, changed = redact_data_with_status(clean_data)
             if changed:
+                event.data = restore_tool_result_read_sha256(redacted_data, saved_sha256)
                 if not event.redacted:
                     sys.stderr.write("agent-strace: redacted secrets from trace event\n")
                 event.redacted = True
@@ -1423,12 +1468,12 @@ def _cut_tool_output(tool_output: object, failed: bool) -> str:
     return output_str
 
 
-def _redact_tool_output(tool_output: object) -> object:
-    """Redact raw tool output, or its text if it nests too deep to walk."""
+def _redact_tool_output_with_status(tool_output: object) -> tuple[object, bool]:
+    """Redact raw tool output, returning (redacted_value, whether_changed)."""
     try:
-        return redact_data(tool_output)
+        return redact_data_with_status(tool_output)
     except RecursionError:
-        return redact_data(_tool_output_text(tool_output))
+        return redact_data_with_status(_tool_output_text(tool_output))
 
 
 def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "claude") -> None:
@@ -1456,11 +1501,30 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     # line, and once an object is text its key names no longer mark the values
     # to redact. Metadata-only mode drops the content anyway.
     redacted_before_cut = False
-    if _redaction_mode(store) == REDACTION_ON and not _HOOK_METADATA_ONLY.get():
-        redacted_text = _cut_tool_output(_redact_tool_output(tool_output), failed)
+    store_redacts = _redaction_mode(store) == REDACTION_ON
+    metadata_only = _HOOK_METADATA_ONLY.get()
+    output_was_redacted: bool | None = None
+    if store_redacts and not metadata_only:
+        redacted_obj, output_was_redacted = _redact_tool_output_with_status(tool_output)
+        redacted_text = _cut_tool_output(redacted_obj, failed)
         if redacted_text != output_text:
             output_text = redacted_text
             redacted_before_cut = True
+
+    check_redaction = store_redacts or metadata_only
+    # Pass output_was_redacted so secrets anywhere in large outputs (even past
+    # the 1000-char cut) omit sha256 without scanning the content a second time.
+    read_meta = (
+        None
+        if failed
+        else extract_read_metadata(
+            tool_name,
+            input_data.get("tool_input"),
+            tool_output,
+            check_redaction=check_redaction,
+            content_redacted=output_was_redacted,
+        )
+    )
 
     if failed:
         event_type = EventType.ERROR
@@ -1474,6 +1538,8 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
             "tool_name": tool_name,
             "result": output_text,
         }
+        if read_meta is not None:
+            event_data["read"] = read_meta
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
@@ -1481,7 +1547,8 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     event_data.update(attribution)
 
     if redact:
-        event_data = redact_data(event_data)
+        clean_data, saved_sha256 = pop_tool_result_read_sha256(event_type, event_data)
+        event_data = restore_tool_result_read_sha256(redact_data(clean_data), saved_sha256)
 
     event = TraceEvent(
         event_type=event_type,

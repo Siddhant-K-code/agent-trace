@@ -232,6 +232,11 @@ def _event_summary(event: TraceEvent, index: int) -> str:
         return f"#{index + 1:>3}  tool_call: {inert(name)}{detail}"
 
     if event.event_type == EventType.TOOL_RESULT:
+        read_meta = data.get("read")
+        if isinstance(read_meta, dict):
+            from .read_context import format_read_summary
+
+            return f"#{index + 1:>3}  tool_result: {inert(format_read_summary(read_meta))}"
         preview = inert(" ".join(_result_text(data).split())[:60])
         return f"#{index + 1:>3}  tool_result: {preview}"
 

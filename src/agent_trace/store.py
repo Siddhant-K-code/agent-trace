@@ -607,9 +607,12 @@ class TraceStore:
     def _redact_event(self, event: TraceEvent) -> None:
         if not self.redact:
             return
-        redacted_data, changed = redact_data_with_status(event.data)
+        from .read_context import pop_tool_result_read_sha256, restore_tool_result_read_sha256
+
+        clean_data, saved_sha256 = pop_tool_result_read_sha256(event.event_type, event.data)
+        redacted_data, changed = redact_data_with_status(clean_data)
         if changed:
-            event.data = redacted_data
+            event.data = restore_tool_result_read_sha256(redacted_data, saved_sha256)
             if not event.redacted:
                 self._warn_redacted("trace event")
             event.redacted = True

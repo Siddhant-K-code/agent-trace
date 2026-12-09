@@ -18,24 +18,15 @@ from typing import Literal, TextIO
 from .event_data import object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType, TraceEvent
+from .sensitive_paths import (  # noqa: F401  re-exported for callers and tests
+    SENSITIVE_PATTERNS,
+    _glob_match,
+    _glob_match_recursive,
+    _match_parts,
+    is_sensitive_path,
+)
 from .store import TraceStore
 
-
-# ---------------------------------------------------------------------------
-# Sensitive file patterns (auto-flagged regardless of policy)
-# ---------------------------------------------------------------------------
-
-SENSITIVE_PATTERNS: list[str] = [
-    ".env", ".env.*", "*.env",
-    "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
-    "config/secrets*",
-    "*.pem", "*.key", "*.p12", "*.pfx",
-    ".ssh/*", "id_rsa", "id_ed25519",
-    ".aws/credentials", ".aws/config",
-    ".netrc", ".npmrc", ".pypirc",
-    ".github/workflows/*",
-    "*.token", "*.password",
-]
 
 Verdict = Literal["allowed", "denied", "no_policy"]
 
@@ -127,64 +118,7 @@ class AuditReport:
         return [e for e in self.entries if e.sensitive]
 
 
-# ---------------------------------------------------------------------------
-# Matching helpers
-# ---------------------------------------------------------------------------
-
-def _glob_match(path: str, patterns: list[str]) -> bool:
-    """Match *path* against any of *patterns*.
-
-    Supports ``**`` as a recursive wildcard (matches zero or more path
-    components) in addition to the standard fnmatch ``*`` and ``?``.
-    Also matches against the bare filename so ``.env`` catches
-    ``config/.env``.
-    """
-    name = Path(path).name
-    norm_path = path.replace("\\", "/")
-    for pat in patterns:
-        norm_pat = pat.replace("\\", "/")
-        if fnmatch.fnmatch(norm_path, norm_pat):
-            return True
-        if fnmatch.fnmatch(name, norm_pat):
-            return True
-        if "**" in norm_pat and _glob_match_recursive(norm_path, norm_pat):
-            return True
-    return False
-
-
-def _glob_match_recursive(path: str, pattern: str) -> bool:
-    """Match path against a pattern that may contain ``**`` wildcards.
-
-    ``**`` matches zero or more path components (including none).
-    """
-    path_parts = path.split("/")
-    pat_parts = pattern.split("/")
-    return _match_parts(path_parts, pat_parts)
-
-
-def _match_parts(path_parts: list[str], pat_parts: list[str]) -> bool:
-    """Recursively match path_parts against pat_parts."""
-    if not pat_parts:
-        return not path_parts
-    if not path_parts:
-        # Only match if remaining pattern is all **
-        return all(p == "**" for p in pat_parts)
-
-    if pat_parts[0] == "**":
-        # ** can match zero components (skip it) or one+ components (consume one path part)
-        return (
-            _match_parts(path_parts, pat_parts[1:])          # match zero
-            or _match_parts(path_parts[1:], pat_parts)        # match one, keep **
-        )
-
-    if fnmatch.fnmatch(path_parts[0], pat_parts[0]):
-        return _match_parts(path_parts[1:], pat_parts[1:])
-
-    return False
-
-
-def _is_sensitive(path: str) -> bool:
-    return _glob_match(path, SENSITIVE_PATTERNS)
+_is_sensitive = is_sensitive_path
 
 
 def _cmd_matches(cmd: str, patterns: list[str]) -> bool:

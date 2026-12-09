@@ -247,6 +247,11 @@ def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
         if type_str:
             parts.append(f"{C.DIM}[{inert(type_str)}]{C.RESET}")
         parts.append(f"{duration}")
+        read_meta = event.data.get("read")
+        if isinstance(read_meta, dict):
+            from .read_context import format_read_summary
+
+            parts.append(f"\n{C.GRAY}{'':>14}  {inert(format_read_summary(read_meta))}{C.RESET}")
         # Show a preview of the result
         output = result or preview
         if output:
