@@ -239,7 +239,12 @@ given, so other reports are unchanged:
 }
 ```
 
-Text output adds `Cross-check:` and `CI:` lines under validation.
+Text output adds `Cross-check:` and `CI:` lines under validation. The CI line
+shows descriptions from the latest commit statuses. For a status that now
+passes, it also reports an earlier failure or error for the same context and
+commit if it finds one in the newest 10 pages of status history. It does not
+infer what caused the change. An incomplete or unavailable history is noted
+separately and does not change the current CI verdict.
 
 `--ci-checks` reads GitHub only. GitLab pipelines are not read yet. It reads
 the head commit's check runs, latest per check, up to 10 pages of 100, and

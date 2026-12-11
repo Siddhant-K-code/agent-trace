@@ -52,6 +52,7 @@ _MAX_SENTENCE = 500
 _MAX_NAME = 100
 _MAX_NAMES = 10
 _MAX_REASON = 200
+_MAX_CACHE_NOTE = 10 * (_MAX_NAME + _MAX_REASON) + 32
 _MAX_CHECK_PAGES = 10
 _PER_PAGE = 100
 _NAMED_IN_DETAIL = 3
@@ -182,6 +183,8 @@ class CIResult:
     pending: tuple[str, ...] = field(default_factory=tuple)
     truncated: bool = False
     reason: str = ""
+    status_notes: tuple[str, ...] = ()
+    status_history_incomplete: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -198,6 +201,8 @@ class CIResult:
             "pending": list(self.pending[:_MAX_NAMES]),
             "truncated": self.truncated,
             "reason": self.reason,
+            **({"status_notes": list(self.status_notes)} if self.status_notes else {}),
+            **({"status_history_incomplete": True} if self.status_history_incomplete else {}),
         }
 
     @property
@@ -386,6 +391,65 @@ def _fetch(
     return runs, statuses, truncated
 
 
+def _fetch_status_history(
+    api_url: str, repo: str, sha: str, token: str, opener: Callable[..., Any] | None,
+) -> tuple[list[object], bool]:
+    """Read bounded newest-first history without making it required for CI."""
+    history: list[object] = []
+    for page in range(1, _MAX_CHECK_PAGES + 1):
+        try:
+            batch = _request_json(
+                "GET", f"{api_url}/repos/{repo}/commits/{sha}/statuses?per_page={_PER_PAGE}&page={page}",
+                token, platform="github", opener=opener,
+            )
+        except (PRCommentError, RecursionError):
+            return history, True
+        if not isinstance(batch, list):
+            return history, True
+        history.extend(batch)
+        if len(batch) < _PER_PAGE:
+            return history, False
+    return history, True
+
+
+def _status_notes(latest: Sequence[object], history: Sequence[object]) -> tuple[str, ...]:
+    current = {
+        _str(status.get("context")): status
+        for status in latest
+        if isinstance(status, dict) and _str(status.get("context"))
+    }
+    successful = {name for name, status in current.items() if status.get("state") == "success"}
+    found_latest: set[str] = set()
+    reversals: dict[str, str] = {}
+    for status in history:
+        if not isinstance(status, dict):
+            continue
+        name = _str(status.get("context"))
+        if name not in successful or name in reversals:
+            continue
+        state = _str(status.get("state"))
+        if name not in found_latest:
+            snapshot_id = current[name].get("id")
+            # Anchor to the combined response: a newer update can arrive while
+            # the history is being read, but must not change that snapshot.
+            if state == "success" and (snapshot_id is None or snapshot_id == status.get("id")):
+                found_latest.add(name)
+        elif state in {"failure", "error"}:
+            reversals[name] = state
+
+    notes: list[str] = []
+    for name in sorted(current, key=lambda name: (name not in reversals, name)):
+        description = inert(_str(current[name].get("description"))[:_MAX_REASON])
+        if name in reversals:
+            transition = f"{reversals[name]} -> success"
+            description = f"{transition}; {description}" if description else transition
+        if description:
+            notes.append(f"{inert(_name(name))}: {description}")
+        if len(notes) == _MAX_NAMES:
+            break
+    return tuple(notes)
+
+
 def _names(value: object) -> tuple[str, ...] | None:
     if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
         return None
@@ -411,15 +475,22 @@ def _load_cache(path: str, repo: str, sha: str) -> CIResult | None:
     counts = [data.get(key) for key in ("ok", "failed_count", "pending_count", "ignored")]
     failed, pending = _names(data.get("failed")), _names(data.get("pending"))
     truncated, reason = data.get("truncated"), data.get("reason")
+    notes = data.get("status_notes", [])
+    history_incomplete = data.get("status_history_incomplete", False)
     if (
         not all(type(count) is int and count >= 0 for count in counts)
         or failed is None or pending is None
         or not isinstance(truncated, bool) or not isinstance(reason, str)
+        or not isinstance(notes, list)
+        or not all(isinstance(note, str) for note in notes)
+        or not isinstance(history_incomplete, bool)
     ):
         return None
     return CIResult(
         data["state"], sha, repo, *counts, failed, pending, truncated,
         inert(reason)[:_MAX_REASON],
+        tuple(inert(note[:_MAX_CACHE_NOTE]) for note in notes[:_MAX_NAMES]),
+        history_incomplete,
     )
 
 
@@ -464,6 +535,15 @@ def read_ci(
             result = classify_ci(
                 sha, repo, runs, statuses,
                 run_id=os.environ.get("GITHUB_RUN_ID", "").strip(), truncated=truncated,
+            )
+            history: list[object] = []
+            history_incomplete = False
+            if any(isinstance(status, dict) and status.get("state") == "success" for status in statuses):
+                history, history_incomplete = _fetch_status_history(api_url, repo, sha, token, opener)
+            result = replace(
+                result,
+                status_notes=_status_notes(statuses, history),
+                status_history_incomplete=history_incomplete,
             )
         except (TypeError, ValueError, KeyError, RecursionError) as exc:
             raise _CIReadError("GitHub API returned an unexpected response") from exc
@@ -605,6 +685,10 @@ def ci_line(facts: dict[str, Any]) -> str:
             line += f"; {key}: " + ", ".join(inert(name) for name in names)
     if ci.get("truncated"):
         line += " (more checks than were read)"
+    for note in ci.get("status_notes") or []:
+        line += f"; {inert(note)}"
+    if ci.get("status_history_incomplete"):
+        line += " (status history incomplete)"
     return line
 
 
