@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -482,6 +483,64 @@ class TestFormatCompare(unittest.TestCase):
         self.assertIn("cmp1", output)
         self.assertIn("cmp2", output)
         self.assertIn("no_errors", output)
+
+    def test_compare_shows_unmatched_scorer_occurrence_as_unavailable(self):
+        source = EvalConfig(scorers=[ScorerConfig(type="no_errors")])
+        target = EvalConfig(scorers=[ScorerConfig(type="no_errors")] * 2)
+        report_a = run_eval(self.store_a, "cmp1", source)
+        report_b = run_eval(self.store_b, "cmp2", target)
+        output = io.StringIO()
+        format_compare(report_a, report_b, out=output)
+        rows = [line.split() for line in output.getvalue().splitlines()
+                if line.strip().startswith("no_errors")]
+        self.assertEqual(rows, [
+            ["no_errors", "[1]", "1.00", "0.00", "-1.00"],
+            ["no_errors", "[2]", "n/a", "0.00", "n/a"],
+        ])
+
+    def test_cli_compare_preserves_repeated_scorers(self):
+        store, tmp = _make_store([
+            _make_event(EventType.ASSISTANT_RESPONSE, 1.0, "baseline", text="alpha"),
+        ], "baseline")
+        self.addCleanup(tmp.cleanup)
+        store.create_session(SessionMeta(session_id="candidate", started_at=1.0))
+        store.append_event("candidate", _make_event(
+            EventType.ASSISTANT_RESPONSE, 1.0, "candidate", text="beta",
+        ))
+        config = Path(tmp.name) / "evals.yaml"
+        config.write_text(
+            "scorers:\n"
+            "  - type: regex\n"
+            "    pattern: alpha\n"
+            "  - type: no_errors\n"
+            "  - type: regex\n"
+            "    pattern: beta\n",
+            encoding="utf-8",
+        )
+
+        def cli(*args):
+            return subprocess.run([
+                sys.executable, "-m", "agent_trace.cli", "--trace-dir", tmp.name, "eval", *args,
+                "--config", str(config),
+            ], capture_output=True, encoding="utf-8", env=_no_telemetry.without_telemetry(os.environ))
+
+        for session, scores in (("baseline", [1, 1, 0]), ("candidate", [0, 1, 1])):
+            result = cli("run", session, "--format", "json")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            results = json.loads(result.stdout)["results"]
+            self.assertEqual([row["scorer"] for row in results], ["regex", "no_errors", "regex"])
+            self.assertEqual([row["score"] for row in results], scores)
+
+        result = cli("compare", "baseline", "candidate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line.split() for line in result.stdout.splitlines()
+                if line.strip().startswith(("no_errors", "regex", "Weighted score"))]
+        self.assertEqual(rows, [
+            ["no_errors", "1.00", "1.00", "+0.00"],
+            ["regex", "[1]", "1.00", "0.00", "-1.00"],
+            ["regex", "[2]", "0.00", "1.00", "+1.00"],
+            ["Weighted", "score", "0.67", "0.67", "+0.00"],
+        ])
 
 
 # ---------------------------------------------------------------------------
