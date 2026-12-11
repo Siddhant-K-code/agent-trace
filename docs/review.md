@@ -234,17 +234,23 @@ given, so other reports are unchanged:
     "failed": ["unit (3.12)"],
     "pending": [],
     "truncated": false,
-    "reason": ""
+    "reason": "",
+    "status_notes": ["enterprise: error -> success; Passed after retest"],
+    "status_history_incomplete": true
   }
 }
 ```
 
-Text output adds `Cross-check:` and `CI:` lines under validation. The CI line
-shows descriptions from the latest commit statuses. For a status that now
-passes, it also reports an earlier failure or error for the same context and
-commit if it finds one in the newest 10 pages of status history. It does not
-infer what caused the change. An incomplete or unavailable history is noted
-separately and does not change the current CI verdict.
+The optional fields in `ci` are `status_notes` (up to 10 notes, omitted if
+empty), `status_notes_omitted` (the number beyond the limit, omitted if zero),
+and `status_history_incomplete` (omitted when false).
+
+Text output adds `Cross-check:` and `CI:` lines under validation, followed by
+one indented line per commit-status note. Markdown PR comments and step
+summaries show those notes in a separate list. For a status that now passes,
+a note can report an earlier failure or error for the same context and commit
+from the newest 10 pages. It does not infer what caused the change. An
+incomplete or unavailable history does not change the current CI verdict.
 
 `--ci-checks` reads GitHub only. GitLab pipelines are not read yet. It reads
 the head commit's check runs, latest per check, up to 10 pages of 100, and

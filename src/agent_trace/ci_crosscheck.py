@@ -185,6 +185,7 @@ class CIResult:
     reason: str = ""
     status_notes: tuple[str, ...] = ()
     status_history_incomplete: bool = False
+    status_notes_omitted: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -203,6 +204,7 @@ class CIResult:
             "reason": self.reason,
             **({"status_notes": list(self.status_notes)} if self.status_notes else {}),
             **({"status_history_incomplete": True} if self.status_history_incomplete else {}),
+            **({"status_notes_omitted": self.status_notes_omitted} if self.status_notes_omitted else {}),
         }
 
     @property
@@ -412,7 +414,7 @@ def _fetch_status_history(
     return history, True
 
 
-def _status_notes(latest: Sequence[object], history: Sequence[object]) -> tuple[str, ...]:
+def _status_notes(latest: Sequence[object], history: Sequence[object]) -> tuple[tuple[str, ...], int]:
     current = {
         _str(status.get("context")): status
         for status in latest
@@ -438,16 +440,18 @@ def _status_notes(latest: Sequence[object], history: Sequence[object]) -> tuple[
             reversals[name] = state
 
     notes: list[str] = []
+    omitted = 0
     for name in sorted(current, key=lambda name: (name not in reversals, name)):
         description = inert(_str(current[name].get("description"))[:_MAX_REASON])
         if name in reversals:
             transition = f"{reversals[name]} -> success"
             description = f"{transition}; {description}" if description else transition
         if description:
-            notes.append(f"{inert(_name(name))}: {description}")
-        if len(notes) == _MAX_NAMES:
-            break
-    return tuple(notes)
+            if len(notes) < _MAX_NAMES:
+                notes.append(f"{inert(_name(name))}: {description}")
+            else:
+                omitted += 1
+    return tuple(notes), omitted
 
 
 def _names(value: object) -> tuple[str, ...] | None:
@@ -477,6 +481,7 @@ def _load_cache(path: str, repo: str, sha: str) -> CIResult | None:
     truncated, reason = data.get("truncated"), data.get("reason")
     notes = data.get("status_notes", [])
     history_incomplete = data.get("status_history_incomplete", False)
+    notes_omitted = data.get("status_notes_omitted", 0)
     if (
         not all(type(count) is int and count >= 0 for count in counts)
         or failed is None or pending is None
@@ -484,13 +489,14 @@ def _load_cache(path: str, repo: str, sha: str) -> CIResult | None:
         or not isinstance(notes, list)
         or not all(isinstance(note, str) for note in notes)
         or not isinstance(history_incomplete, bool)
+        or type(notes_omitted) is not int or notes_omitted < 0
     ):
         return None
     return CIResult(
         data["state"], sha, repo, *counts, failed, pending, truncated,
         inert(reason)[:_MAX_REASON],
         tuple(inert(note[:_MAX_CACHE_NOTE]) for note in notes[:_MAX_NAMES]),
-        history_incomplete,
+        history_incomplete, notes_omitted,
     )
 
 
@@ -540,9 +546,11 @@ def read_ci(
             history_incomplete = False
             if any(isinstance(status, dict) and status.get("state") == "success" for status in statuses):
                 history, history_incomplete = _fetch_status_history(api_url, repo, sha, token, opener)
+            notes, omitted = _status_notes(statuses, history)
             result = replace(
                 result,
-                status_notes=_status_notes(statuses, history),
+                status_notes=notes,
+                status_notes_omitted=omitted,
                 status_history_incomplete=history_incomplete,
             )
         except (TypeError, ValueError, KeyError, RecursionError) as exc:
@@ -670,25 +678,42 @@ def apply_crosscheck(
     return replace(finding, status=status, source=source, detail=detail, facts=facts)
 
 
-def ci_line(facts: dict[str, Any]) -> str:
-    """The text output line for the CI block in validation *facts*, or ""."""
+def _ci_facts(facts: dict[str, Any]) -> dict[str, Any]:
     crosscheck = facts.get("crosscheck")
     ci = crosscheck.get("ci") if isinstance(crosscheck, dict) else None
-    if not isinstance(ci, dict):
+    return ci if isinstance(ci, dict) else {}
+
+
+def ci_history_is_incomplete(facts: dict[str, Any]) -> bool:
+    return _ci_facts(facts).get("status_history_incomplete") is True
+
+
+def ci_note_lines(facts: dict[str, Any]) -> list[str]:
+    """Return the commit-status notes and an overflow marker when needed."""
+    ci = _ci_facts(facts)
+    notes = [inert(note) for note in (ci.get("status_notes") or [])]
+    omitted = ci.get("status_notes_omitted", 0)
+    if type(omitted) is int and omitted > 0:
+        notes.append(f"+{omitted} more")
+    return notes
+
+
+def ci_line(facts: dict[str, Any]) -> str:
+    """The text output line for the CI block in validation *facts*, or ""."""
+    ci = _ci_facts(facts)
+    if not ci:
         return ""
     if ci.get("state") == "unreadable":
         return f"CI: unreadable ({inert(ci.get('reason', ''))})"
     line = f"CI: {inert(ci.get('state', ''))} on {inert(str(ci.get('sha', ''))[:7])}"
+    if ci_history_is_incomplete(facts):
+        line += " (status history incomplete)"
     for key in ("failed", "pending"):
         names = ci.get(key) or []
         if names:
             line += f"; {key}: " + ", ".join(inert(name) for name in names)
     if ci.get("truncated"):
         line += " (more checks than were read)"
-    for note in ci.get("status_notes") or []:
-        line += f"; {inert(note)}"
-    if ci.get("status_history_incomplete"):
-        line += " (status history incomplete)"
     return line
 
 

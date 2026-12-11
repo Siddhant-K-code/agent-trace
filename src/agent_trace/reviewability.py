@@ -27,7 +27,9 @@ from .ci_crosscheck import (
     CIResult,
     Claim,
     apply_crosscheck,
+    ci_history_is_incomplete,
     ci_line,
+    ci_note_lines,
     claim_phrase,
     crosscheck_line,
     read_ci,
@@ -2228,6 +2230,8 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
         for line in (crosscheck_line(finding.facts), ci_line(finding.facts)):
             if line:
                 w(f"  {line}\n")
+        for line in ci_note_lines(finding.facts):
+            w(f"    {line}\n")
         for line in coverage_lines(finding.facts, _PATH_PREVIEW):
             w(f"  {line}\n")
         w(f"  Source: {inert(finding.source)}\n")
@@ -2387,6 +2391,15 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             f"| {finding.label} | {status} | {finding.confidence} | {detail} | "
             f"{_table_text(finding.source)} |"
         )
+    for finding in report.findings:
+        notes = ci_note_lines(finding.facts)
+        incomplete = ci_history_is_incomplete(finding.facts)
+        if notes or incomplete:
+            label = "**Commit status notes**"
+            if incomplete:
+                label += " (status history incomplete)"
+            lines.extend(["", label, ""])
+            lines.extend(f"- `{_safe_code_text(note)}`" for note in notes)
     if report.external is not None:
         code = lambda text: f"`{_safe_code_text(text)}`"  # noqa: E731
         inputs = report.external.inputs(code)

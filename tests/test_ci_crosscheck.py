@@ -22,6 +22,7 @@ from agent_trace.ci_crosscheck import (
     _CIReadError,
     apply_crosscheck,
     ci_line,
+    ci_note_lines,
     claim_phrase,
     classify_ci,
     head_sha,
@@ -325,11 +326,9 @@ class TestReadCI(_PREnv):
         fake = FakeGitHub(statuses=latest, status_history=history)
         result, err = self.read(fake)
         self.assertEqual((result.state, result.ok, err), ("passed", 3, ""))
-        line = ci_line({"crosscheck": {"ci": result.to_dict()}})
-        self.assertIn("enterprise: error -> success; Three tests failed", line)
-        self.assertIn("unit: Passed after retest", line)
-        self.assertNotIn("unrelated", line)
-        self.assertNotIn("docs:", line)
+        notes = ci_note_lines({"crosscheck": {"ci": result.to_dict()}})
+        self.assertEqual(notes, ["enterprise: error -> success; Three tests failed",
+                                 "unit: Passed after retest"])
         self.assertTrue(fake.urls()[-1].endswith("/statuses?per_page=100&page=2"))
 
     def test_preserves_combined_result_when_history_is_unavailable(self):
@@ -338,8 +337,23 @@ class TestReadCI(_PREnv):
         result, err = self.read(fake)
         self.assertEqual((result.state, result.ok, err), ("passed", 1, ""))
         line = ci_line({"crosscheck": {"ci": result.to_dict()}})
-        self.assertIn("unit: Retest passed", line)
+        self.assertEqual(ci_note_lines({"crosscheck": {"ci": result.to_dict()}}),
+                         ["unit: Retest passed"])
         self.assertIn("status history incomplete", line)
+
+    def test_reports_count_of_notes_omitted_by_preview(self):
+        statuses = [
+            dict(_status(f"lane-{n:02}", "success"), description="Done")
+            for n in range(12)
+        ]
+        cache = Path(self.tmp.name) / "ci.json"
+        first, _ = self.read(FakeGitHub(statuses=statuses), **{CACHE_ENV: str(cache)})
+        again, _ = self.read(_no_network, **{CACHE_ENV: str(cache)})
+        self.assertEqual(first, again)
+        data = first.to_dict()
+        self.assertEqual(len(data["status_notes"]), 10)
+        self.assertEqual(data.get("status_notes_omitted"), 2)
+        self.assertEqual(ci_note_lines({"crosscheck": {"ci": data}})[-1], "+2 more")
 
     def test_history_does_not_report_updates_newer_than_the_combined_snapshot(self):
         status = dict(_status("unit", "success"), id=50, description="Snapshot")
@@ -448,6 +462,7 @@ class TestReadCI(_PREnv):
             json.dumps({**data, "ok": True}),
             json.dumps({**data, "status_notes": [0]}),
             json.dumps({**data, "status_history_incomplete": "yes"}),
+            json.dumps({**data, "status_notes_omitted": True}),
             json.dumps({**data, "state": {"a": 1}}),
             json.dumps({**data, "version": 2}),
             json.dumps([data]),
@@ -674,6 +689,19 @@ class TestSeededSessions(_PREnv):
         out = io.StringIO()
         format_text(self.build("ranpass00002"), out=out)
         self.assertIn("  CI: passed on a1b2c3d\n", out.getvalue())
+
+    def test_commit_status_notes_are_separate_in_text_and_markdown(self):
+        ci = CIResult("passed", SHA, REPO, ok=2, status_history_incomplete=True,
+                      status_notes=("unit: First; later", "docs: Finished"))
+        report = build_report(self.store, [LinkedSession("ranpass00002", "branch")],
+                              Threshold(), branch=BRANCH, ci=ci)
+        out = io.StringIO()
+        format_text(report, out=out)
+        self.assertIn("CI: passed on a1b2c3d (status history incomplete)\n"
+                      "    unit: First; later\n    docs: Finished\n", out.getvalue())
+        markdown = render_markdown(report)
+        self.assertIn("**Commit status notes** (status history incomplete)", markdown)
+        self.assertIn("- `unit: First; later`\n- `docs: Finished`", markdown)
 
     def test_weak_link_caps_the_cross_check(self):
         report = build_report(self.store, [LinkedSession("claimfail001", "latest")],
