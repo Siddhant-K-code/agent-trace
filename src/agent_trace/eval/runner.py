@@ -497,6 +497,31 @@ def write_gate_github_summary(
 # Compare
 # ---------------------------------------------------------------------------
 
+def _align_scorer_results(
+    scores_a: list[ScoreResult],
+    scores_b: list[ScoreResult],
+) -> list[tuple[str, ScoreResult | None, ScoreResult | None]]:
+    """Pair scorer occurrences in configuration order within each scorer type."""
+
+    def group_by_scorer(scores: list[ScoreResult]) -> dict[str, list[ScoreResult]]:
+        groups: dict[str, list[ScoreResult]] = {}
+        for result in scores:
+            groups.setdefault(result.scorer, []).append(result)
+        return groups
+
+    scorers_a = group_by_scorer(scores_a)
+    scorers_b = group_by_scorer(scores_b)
+    rows = []
+    for scorer in sorted(scorers_a.keys() | scorers_b.keys()):
+        results_a = scorers_a.get(scorer, [])
+        results_b = scorers_b.get(scorer, [])
+        repeated = max(len(results_a), len(results_b)) > 1
+        for occurrence, (ra, rb) in enumerate(zip_longest(results_a, results_b), start=1):
+            label = f"{scorer} [{occurrence}]" if repeated else scorer
+            rows.append((label, ra, rb))
+    return rows
+
+
 def format_compare(
     report_a: EvalReport,
     report_b: EvalReport,
@@ -506,23 +531,7 @@ def format_compare(
     w(f"\nCompare: {report_a.session_id} vs {report_b.session_id}\n")
     w("─" * 80 + "\n")
 
-    def group_by_scorer(report: EvalReport) -> dict[str, list[ScoreResult]]:
-        groups: dict[str, list[ScoreResult]] = {}
-        for result in report.results:
-            groups.setdefault(result.scorer, []).append(result)
-        return groups
-
-    scorers_a = group_by_scorer(report_a)
-    scorers_b = group_by_scorer(report_b)
-    rows = []
-    for scorer in sorted(scorers_a.keys() | scorers_b.keys()):
-        results_a = scorers_a.get(scorer, [])
-        results_b = scorers_b.get(scorer, [])
-        repeated = max(len(results_a), len(results_b)) > 1
-        for occurrence, (ra, rb) in enumerate(zip_longest(results_a, results_b), start=1):
-            label = f"{scorer} [{occurrence}]" if repeated else scorer
-            rows.append((label, ra, rb))
-
+    rows = _align_scorer_results(report_a.results, report_b.results)
     col = max((len(label) for label, _, _ in rows), default=10) + 2
     w(f"  {'Scorer':<{col}} {'Session A':>10}  {'Session B':>10}  {'Delta':>8}\n")
     w("─" * 80 + "\n")
