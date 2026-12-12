@@ -249,8 +249,9 @@ Text output adds `Cross-check:` and `CI:` lines under validation, followed by
 one indented line per commit-status note. Markdown PR comments and step
 summaries show those notes in a separate list. For a status that now passes,
 a note can report an earlier failure or error for the same context and commit
-from the newest 10 pages. It does not infer what caused the change. An
-incomplete or unavailable history does not change the current CI verdict.
+from up to 1,000 of its newest status-history entries (10 pages of 100). It
+does not infer what caused the change. An incomplete or unavailable history
+does not change the current CI verdict.
 
 `--ci-checks` reads GitHub only. GitLab pipelines are not read yet. It reads
 the head commit's check runs, latest per check, up to 10 pages of 100, and
