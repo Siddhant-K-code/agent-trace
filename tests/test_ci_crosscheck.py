@@ -21,6 +21,8 @@ from agent_trace.ci_crosscheck import (
     CIResult,
     _CIReadError,
     apply_crosscheck,
+    ci_line,
+    ci_note_lines,
     claim_phrase,
     classify_ci,
     head_sha,
@@ -84,12 +86,15 @@ class FakeGitHub:
     """An opener that answers the check-runs and status endpoints."""
 
     def __init__(self, check_runs=(), statuses=(), *, error: Exception | None = None,
-                 status_total: int | None = None, check_body: object = None):
+                 status_total: int | None = None, check_body: object = None,
+                 status_history=(), history_error: Exception | None = None):
         self.check_runs = list(check_runs)
         self.statuses = list(statuses)
         self.error = error
         self.status_total = status_total
         self.check_body = check_body
+        self.status_history = list(status_history)
+        self.history_error = history_error
         self.requests: list = []
 
     def __call__(self, request, timeout=None):
@@ -104,6 +109,11 @@ class FakeGitHub:
             page, per = int(query["page"][0]), int(query["per_page"][0])
             body = {"total_count": len(self.check_runs),
                     "check_runs": self.check_runs[(page - 1) * per:page * per]}
+        elif url.path.endswith("/statuses"):
+            if self.history_error is not None:
+                raise self.history_error
+            page, per = int(query["page"][0]), int(query["per_page"][0])
+            body = self.status_history[(page - 1) * per:page * per]
         elif url.path.endswith("/status"):
             total = self.status_total if self.status_total is not None else len(self.statuses)
             body = {"state": "x", "total_count": total, "statuses": self.statuses}
@@ -297,8 +307,75 @@ class TestReadCI(_PREnv):
             f"https://api.github.com/repos/{REPO}/commits/{SHA}/check-runs"
             "?per_page=100&filter=latest&page=1",
             f"https://api.github.com/repos/{REPO}/commits/{SHA}/status?per_page=100",
+            f"https://api.github.com/repos/{REPO}/commits/{SHA}/statuses?per_page=100&page=1",
         ])
         self.assertEqual(fake.requests[0].get_header("Authorization"), "Bearer t0ken")
+
+    def test_reports_earlier_failures_and_latest_descriptions_without_changing_ci(self):
+        latest = [
+            dict(_status("enterprise", "success"), id=300, description="Three tests failed"),
+            dict(_status("unit", "success"), id=299, description="Passed after retest"),
+            dict(_status("docs", "success"), id=298),
+        ]
+        history = [
+            *latest,
+            *[_status("unrelated", "failure")] * 97,
+            dict(_status("enterprise", "error"), id=1),
+            dict(_status("unit", "pending"), id=2),
+        ]
+        fake = FakeGitHub(statuses=latest, status_history=history)
+        result, err = self.read(fake)
+        self.assertEqual((result.state, result.ok, err), ("passed", 3, ""))
+        notes = ci_note_lines({"crosscheck": {"ci": result.to_dict()}})
+        self.assertEqual(notes, ["enterprise: error -> success; Three tests failed",
+                                 "unit: Passed after retest"])
+        self.assertTrue(fake.urls()[-1].endswith("/statuses?per_page=100&page=2"))
+
+    def test_preserves_combined_result_when_history_is_unavailable(self):
+        status = dict(_status("unit", "success"), description="Retest passed")
+        fake = FakeGitHub(statuses=[status], history_error=urllib.error.URLError("down"))
+        result, err = self.read(fake)
+        self.assertEqual((result.state, result.ok, err), ("passed", 1, ""))
+        line = ci_line({"crosscheck": {"ci": result.to_dict()}})
+        self.assertEqual(ci_note_lines({"crosscheck": {"ci": result.to_dict()}}),
+                         ["unit: Retest passed"])
+        self.assertIn("status history incomplete", line)
+
+    def test_reports_count_of_notes_omitted_by_preview(self):
+        statuses = [
+            dict(_status(f"lane-{n:02}", "success"), description="Done")
+            for n in range(12)
+        ]
+        cache = Path(self.tmp.name) / "ci.json"
+        first, _ = self.read(FakeGitHub(statuses=statuses), **{CACHE_ENV: str(cache)})
+        again, _ = self.read(_no_network, **{CACHE_ENV: str(cache)})
+        self.assertEqual(first, again)
+        data = first.to_dict()
+        self.assertEqual(len(data["status_notes"]), 10)
+        self.assertEqual(data.get("status_notes_omitted"), 2)
+        self.assertEqual(ci_note_lines({"crosscheck": {"ci": data}})[-1], "+2 more")
+
+    def test_history_does_not_report_updates_newer_than_the_combined_snapshot(self):
+        status = dict(_status("unit", "success"), id=50, description="Snapshot")
+        fake = FakeGitHub(statuses=[status], status_history=[
+            dict(_status("unit", "failure"), id=51),
+            status,
+            dict(_status("unit", "pending"), id=49),
+        ])
+        result, _ = self.read(fake)
+        self.assertEqual(result.status_notes, ("unit: Snapshot",))
+
+    def test_status_notes_and_history_limit_survive_cache(self):
+        cache = Path(self.tmp.name) / "ci.json"
+        status = dict(_status("unit", "success"), id=50, description="First line\nSecond line")
+        history = [status, _status("unit", "failure"), *[_status("docs", "pending")] * 1000]
+        fake = FakeGitHub(statuses=[status], status_history=history)
+        first, _ = self.read(fake, **{CACHE_ENV: str(cache)})
+        again, _ = self.read(_no_network, **{CACHE_ENV: str(cache)})
+        self.assertEqual(again, first)
+        self.assertTrue(again.status_history_incomplete)
+        self.assertEqual(again.status_notes, (r"unit: failure -> success; First line\nSecond line",))
+        self.assertTrue(fake.urls()[-1].endswith("/statuses?per_page=100&page=10"))
 
     def test_pages_and_truncation(self):
         fake = FakeGitHub([_run(f"r{n}") for n in range(250)])
@@ -383,6 +460,9 @@ class TestReadCI(_PREnv):
             json.dumps({**data, "repo": "octo/other"}),
             json.dumps({**data, "failed": "unit"}),
             json.dumps({**data, "ok": True}),
+            json.dumps({**data, "status_notes": [0]}),
+            json.dumps({**data, "status_history_incomplete": "yes"}),
+            json.dumps({**data, "status_notes_omitted": True}),
             json.dumps({**data, "state": {"a": 1}}),
             json.dumps({**data, "version": 2}),
             json.dumps([data]),
@@ -609,6 +689,19 @@ class TestSeededSessions(_PREnv):
         out = io.StringIO()
         format_text(self.build("ranpass00002"), out=out)
         self.assertIn("  CI: passed on a1b2c3d\n", out.getvalue())
+
+    def test_commit_status_notes_are_separate_in_text_and_markdown(self):
+        ci = CIResult("passed", SHA, REPO, ok=2, status_history_incomplete=True,
+                      status_notes=("unit: First; later", "docs: Finished"))
+        report = build_report(self.store, [LinkedSession("ranpass00002", "branch")],
+                              Threshold(), branch=BRANCH, ci=ci)
+        out = io.StringIO()
+        format_text(report, out=out)
+        self.assertIn("CI: passed on a1b2c3d (status history incomplete)\n"
+                      "    unit: First; later\n    docs: Finished\n", out.getvalue())
+        markdown = render_markdown(report)
+        self.assertIn("**Commit status notes** (status history incomplete)", markdown)
+        self.assertIn("- `unit: First; later`\n- `docs: Finished`", markdown)
 
     def test_weak_link_caps_the_cross_check(self):
         report = build_report(self.store, [LinkedSession("claimfail001", "latest")],
