@@ -666,6 +666,43 @@ class TestEvalCiBaselineCommand(unittest.TestCase):
         self.assertNotIn("Baseline error", stderr)
         self.assertEqual(json.loads(saved.read_text(encoding="utf-8")), {"duration_under": 0.6})
 
+    def test_repeated_scorers_keep_separate_baselines(self):
+        with self.config.open("a", encoding="utf-8") as f:
+            f.write("  - type: duration_under\n    max_seconds: 5\n    threshold: 0.01\n")
+        saved = self.tmp / "saved.json"
+        code, stderr = self._ci("--save-baseline", str(saved))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(saved.read_text(encoding="utf-8")), {
+            "duration_under [1]": 0.6, "duration_under [2]": 0.05,
+        })
+        self.assertEqual(self._ci("--baseline", str(saved))[0], 0)
+
+        summary = self.tmp / "summary.md"
+        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            baseline = self._baseline('{"duration_under [1]": 1, "duration_under [2]": 0.05}')
+            code, stderr = self._ci("--baseline", baseline, "--github-summary")
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("duration_under [1] regressed", stderr)
+        self.assertIn("CI: FAIL — 1 scorer(s) failed", stderr)
+        self.assertNotIn("duration_under [2] regressed", stderr)
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("`duration_under [1]` | 60% | 100% | -40%", text)
+        self.assertIn("`duration_under [2]` | 5% | 5% | +0%", text)
+        self.assertIn("**Result: FAIL**", text)
+
+    def test_ambiguous_legacy_baseline_requires_resaving(self):
+        with self.config.open("a", encoding="utf-8") as f:
+            f.write("  - type: duration_under\n    max_seconds: 5\n    threshold: 0.01\n")
+        summary = self.tmp / "summary.md"
+        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            code, stderr = self._ci(
+                "--baseline", self._baseline('{"duration_under": 0.05}'), "--github-summary"
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("Baseline error:", stderr)
+        self.assertIn("--save-baseline", stderr)
+        self.assertFalse(summary.exists())
+
     def test_valid_baseline_still_gates_on_regression(self):
         cases = (
             ('{"duration_under": 1}', 1),

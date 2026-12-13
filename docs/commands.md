@@ -2400,7 +2400,12 @@ the readers of eval.json take each score as a number from 0 to 1. Its
 
 `ci --baseline FILE` fails when a score is more than `--tolerance` below the
 score that `ci --save-baseline` saved for that scorer. The file must be a
-UTF-8 JSON object that maps scorer names to finite numbers. A scorer the file
+UTF-8 JSON object that maps scorer names to finite numbers. Repeated scorers
+use numbered keys such as `duration_under [1]` and `duration_under [2]`, in
+configuration order within each type. The GitHub summary uses the same labels.
+Keep that order stable across runs. If an older file has one unnumbered score
+for a repeated type, rerun `ci --save-baseline` on the reference session before
+comparing. Single occurrences still use their original names. A scorer the file
 does not name is not compared, and a name that no scorer has is ignored. When
 the file is missing or cannot be read, is not a JSON object, or holds a score
 that is not a finite number, `ci` prints `Baseline error: <why>` on stderr and

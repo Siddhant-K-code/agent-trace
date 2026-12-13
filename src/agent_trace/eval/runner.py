@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+from collections import Counter
 from itertools import zip_longest
 from pathlib import Path
 from dataclasses import dataclass
@@ -628,11 +629,24 @@ def _load_baseline(path: str) -> dict[str, float]:
     return scores
 
 
+def _ci_rows(report: EvalReport) -> list[tuple[str, ScoreResult]]:
+    """Use compare's occurrence labels while preserving config order."""
+    counts = Counter(r.scorer for r in report.results)
+    seen: Counter[str] = Counter()
+    rows = []
+    for result in report.results:
+        name = result.scorer
+        seen[name] += 1
+        label = f"{name} [{seen[name]}]" if counts[name] > 1 else name
+        rows.append((label, result))
+    return rows
+
+
 def _save_baseline(path: str, report: "EvalReport") -> None:
     """Save current scores as a baseline file."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = {r.scorer: r.score for r in report.results}
+    data = {label: r.score for label, r in _ci_rows(report)}
     p.write_text(json.dumps(data, indent=2), newline="\n")
 
 
@@ -641,34 +655,39 @@ def _write_github_summary(report: "EvalReport", baseline: dict[str, float], tole
     lines = ["## agent-strace eval\n"]
     lines.append("| Judge | Pass rate | Baseline | Delta | Status |")
     lines.append("|---|---|---|---|---|")
-    for r in report.results:
-        base_score = baseline.get(r.scorer)
+    rows = _ci_rows(report)
+    regressions = 0
+    for label, r in rows:
+        base_score = baseline.get(label)
         if base_score is not None:
             delta = r.score - base_score
             delta_str = f"{delta:+.0%}"
             regressed = delta < -tolerance
-            status = "❌" if regressed else "✅"
+            regressions += int(regressed)
+            status = "✅" if r.passed and not regressed else "❌"
             base_str = f"{base_score:.0%}"
         else:
             delta_str = "—"
             status = "✅" if r.passed else "❌"
             base_str = "—"
-        lines.append(f"| `{r.scorer}` | {r.score:.0%} | {base_str} | {delta_str} | {status} |")
+        lines.append(f"| `{label}` | {r.score:.0%} | {base_str} | {delta_str} | {status} |")
 
     lines.append("")
-    if report.overall_passed:
-        lines.append("**Result: PASS**")
-    else:
+    if not report.overall_passed:
         lines.append(f"**Result: FAIL** — {report.failed} scorer(s) below threshold.")
+    elif regressions:
+        lines.append(f"**Result: FAIL** — {regressions} scorer(s) regressed.")
+    else:
+        lines.append("**Result: PASS**")
 
-    failing = [r for r in report.results if not r.passed]
+    failing = [(label, r) for label, r in rows if not r.passed]
     if failing:
         lines.append("")
         lines.append("<details>")
         lines.append("<summary>Failing scorers</summary>")
         lines.append("")
-        for r in failing:
-            lines.append(f"- `{r.scorer}` — score {r.score:.2f} (threshold {r.threshold:.2f}): {r.reason}")
+        for label, r in failing:
+            lines.append(f"- `{label}` — score {r.score:.2f} (threshold {r.threshold:.2f}): {r.reason}")
         lines.append("")
         lines.append("</details>")
 
@@ -718,6 +737,12 @@ def cmd_eval_ci(args: argparse.Namespace) -> int:
     if baseline_path:
         try:
             baseline = _load_baseline(baseline_path)
+            for label, result in _ci_rows(report):
+                if label != result.scorer and result.scorer in baseline:
+                    raise ValueError(
+                        f"ambiguous baseline for repeated scorer {result.scorer!r}; "
+                        "use --save-baseline to create a new baseline"
+                    )
         except ValueError as exc:
             sys.stderr.write(f"Baseline error: {exc}\n")
             return 1
@@ -729,21 +754,19 @@ def cmd_eval_ci(args: argparse.Namespace) -> int:
         _write_github_summary(report, baseline, tolerance)
 
     # Determine pass/fail with optional baseline regression check
-    failed = False
-    if not report.overall_passed:
-        failed = True
-    elif baseline:
-        for r in report.results:
-            base_score = baseline.get(r.scorer)
+    failed = report.failed
+    if report.overall_passed and baseline:
+        for label, r in _ci_rows(report):
+            base_score = baseline.get(label)
             if base_score is not None and (r.score - base_score) < -tolerance:
                 sys.stderr.write(
-                    f"CI: {r.scorer} regressed {r.score:.2f} vs baseline {base_score:.2f} "
+                    f"CI: {label} regressed {r.score:.2f} vs baseline {base_score:.2f} "
                     f"(tolerance {tolerance:.2f})\n"
                 )
-                failed = True
+                failed += 1
 
     if failed:
-        sys.stderr.write(f"CI: FAIL — {report.failed} scorer(s) failed\n")
+        sys.stderr.write(f"CI: FAIL — {failed} scorer(s) failed\n")
         return 1
 
     sys.stderr.write("CI: PASS — all scorers passed\n")
