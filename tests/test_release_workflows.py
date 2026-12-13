@@ -21,6 +21,8 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertEqual(workflow.count('-f tag="$TAG"'), 1)
         self.assertNotIn("vscode-extension", workflow)
         self.assertIn('--exclude="vscode-v*"', workflow)
+        self.assertIn("--generate-notes", workflow)
+        self.assertIn('--notes-start-tag "$PREVIOUS_TAG"', workflow)
         self.assertIn("plugins/agent-strace/plugin.json", workflow)
         self.assertIn(".claude-plugin/plugin.json", workflow)
         self.assertIn(".claude-plugin/marketplace.json", workflow)
