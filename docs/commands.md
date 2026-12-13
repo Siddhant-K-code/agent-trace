@@ -2360,6 +2360,9 @@ remain available for legacy normalized scorers. The legacy `llm_judge` scorer
 takes `base_url`, `api_key` and `model` from its entry under `scorers`, and a
 missing or empty one from the same environment variables as [`optimize`](#optimize).
 
+When a scorer type appears more than once in `scorers`, `compare` numbers its
+rows in configuration order, such as `regex [1]` and `regex [2]`.
+
 The direct command, `run`, `compare` and `ci` print `Session not found: <id>`
 and exit `1` when a session ID or prefix matches no session. With no ID and no
 sessions, the direct command, `run` and `ci` print `No sessions found.` and

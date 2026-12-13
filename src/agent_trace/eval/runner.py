@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+from itertools import zip_longest
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, TextIO
@@ -496,6 +497,31 @@ def write_gate_github_summary(
 # Compare
 # ---------------------------------------------------------------------------
 
+def _align_scorer_results(
+    scores_a: list[ScoreResult],
+    scores_b: list[ScoreResult],
+) -> list[tuple[str, ScoreResult | None, ScoreResult | None]]:
+    """Pair scorer occurrences in configuration order within each scorer type."""
+
+    def group_by_scorer(scores: list[ScoreResult]) -> dict[str, list[ScoreResult]]:
+        groups: dict[str, list[ScoreResult]] = {}
+        for result in scores:
+            groups.setdefault(result.scorer, []).append(result)
+        return groups
+
+    scorers_a = group_by_scorer(scores_a)
+    scorers_b = group_by_scorer(scores_b)
+    rows = []
+    for scorer in sorted(scorers_a.keys() | scorers_b.keys()):
+        results_a = scorers_a.get(scorer, [])
+        results_b = scorers_b.get(scorer, [])
+        repeated = max(len(results_a), len(results_b)) > 1
+        for occurrence, (ra, rb) in enumerate(zip_longest(results_a, results_b), start=1):
+            label = f"{scorer} [{occurrence}]" if repeated else scorer
+            rows.append((label, ra, rb))
+    return rows
+
+
 def format_compare(
     report_a: EvalReport,
     report_b: EvalReport,
@@ -505,17 +531,12 @@ def format_compare(
     w(f"\nCompare: {report_a.session_id} vs {report_b.session_id}\n")
     w("─" * 80 + "\n")
 
-    scorers_a = {r.scorer: r for r in report_a.results}
-    scorers_b = {r.scorer: r for r in report_b.results}
-    all_scorers = sorted(set(scorers_a) | set(scorers_b))
-
-    col = max((len(s) for s in all_scorers), default=10) + 2
+    rows = _align_scorer_results(report_a.results, report_b.results)
+    col = max((len(label) for label, _, _ in rows), default=10) + 2
     w(f"  {'Scorer':<{col}} {'Session A':>10}  {'Session B':>10}  {'Delta':>8}\n")
     w("─" * 80 + "\n")
 
-    for scorer in all_scorers:
-        ra = scorers_a.get(scorer)
-        rb = scorers_b.get(scorer)
+    for label, ra, rb in rows:
         score_a = f"{ra.score:.2f}" if ra else "n/a"
         score_b = f"{rb.score:.2f}" if rb else "n/a"
         if ra and rb:
@@ -523,7 +544,7 @@ def format_compare(
             delta_str = f"{delta:+.2f}"
         else:
             delta_str = "n/a"
-        w(f"  {scorer:<{col}} {score_a:>10}  {score_b:>10}  {delta_str:>8}\n")
+        w(f"  {label:<{col}} {score_a:>10}  {score_b:>10}  {delta_str:>8}\n")
 
     w("─" * 80 + "\n")
     ws_a = f"{report_a.weighted_score:.2f}"
