@@ -2400,17 +2400,29 @@ the readers of eval.json take each score as a number from 0 to 1. Its
 
 `ci --baseline FILE` fails when a score is more than `--tolerance` below the
 score that `ci --save-baseline` saved for that scorer. The file must be a
-UTF-8 JSON object that maps scorer names to finite numbers. A scorer the file
-does not name is not compared, and a name that no scorer has is ignored. When
-the file is missing or cannot be read, is not a JSON object, or holds a score
-that is not a finite number, `ci` prints `Baseline error: <why>` on stderr and
-exits `1`. It prints the table and saves eval.json first, and writes no
-`--github-summary`. A file that the direct command's `--save-baseline` wrote
-holds text and an object, so `ci` refuses it. Earlier versions compared none
-of its scores and passed. They also passed when the file was missing or could
-not be read, or held a score of NaN, -Infinity, false or null. Some other
-files stopped `ci` with a traceback. `--save-baseline` saves and exits `0`
-without reading `--baseline`.
+UTF-8 JSON object that maps scorer names to finite numbers. Repeated scorers
+use numbered keys such as `duration_under [1]` and `duration_under [2]`, in
+configuration order within each type. The GitHub summary uses the same labels.
+Keep that order stable across runs. A single occurrence uses the plain name.
+Types absent from either side are ignored for comparison. For each type present
+on both sides, the labels must match exactly, including the numbers. If you add,
+remove or reorder occurrences, rerun `ci --save-baseline` on the reference
+session. Labels alone cannot detect a reorder with the same count. `ci`
+checks every scorer against the baseline, even when another one misses its
+threshold, and counts a scorer that fails both checks once. Earlier versions
+saved one score per type, so a repeated type kept only its last score and
+compared every occurrence with it. They also skipped the baseline check when
+any scorer missed its threshold.
+
+If the labels mismatch, the file is missing or unreadable, the JSON is not an
+object, or a score is not a finite number, `ci` prints `Baseline error: <why>`
+on stderr and exits `1`. It prints the table and saves eval.json first, and
+writes no `--github-summary`. A file that the direct command's
+`--save-baseline` wrote holds text and an object, so `ci` refuses it. Earlier
+versions compared none of its scores and passed. They also passed when the
+file was missing or could not be read, or held a score of NaN, -Infinity,
+false or null. Some other files stopped `ci` with a traceback.
+`--save-baseline` saves and exits `0` without reading `--baseline`.
 
 The direct command's `--baseline` prints `Baseline error: <why>` and exits `1`
 for JSON nested too deeply. Earlier versions stopped with a traceback.
