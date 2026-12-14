@@ -257,6 +257,212 @@ def _payload_store_dir(input_data: dict) -> str | None:
     return str(Path(cwd) / ".agent-traces")
 
 
+# Cursor app hooks, checked against Cursor 3.15.6. Every payload carries
+# cursor_version and the open folders in workspace_roots. The top-level cwd of
+# a shell or tool hook is the command's directory, not the workspace.
+_CURSOR_HOOK_STEPS = frozenset({
+    "beforeShellExecution", "beforeMCPExecution", "afterShellExecution",
+    "afterMCPExecution", "beforeReadFile", "afterFileEdit",
+    "beforeTabFileRead", "afterTabFileEdit", "stop", "beforeSubmitPrompt",
+    "afterAgentResponse", "afterAgentThought", "sessionStart", "sessionEnd",
+    "preCompact", "subagentStart", "subagentStop", "preToolUse",
+    "postToolUse", "postToolUseFailure", "workspaceOpen",
+})
+# Python and JavaScript regexes differ, so only matchers made of these
+# characters are compared; anything else leaves the hooks file unknown.
+_CURSOR_PLAIN_MATCHER = re.compile(r"[A-Za-z0-9_|.*^$:/ -]*")
+_AGENT_STRACE_HOOK = "agent-strace hook "
+
+
+def _is_cursor_app_payload(data: Mapping[str, Any]) -> bool:
+    return (
+        "cursor_version" in data
+        and isinstance(data.get("hook_event_name"), str)
+        and isinstance(data.get("workspace_roots"), list)
+    )
+
+
+def _cursor_root_path(value: str) -> str:
+    """Turn a workspace_roots entry, a URI path such as /c:/repo, into a path."""
+    if re.match(r"/[A-Za-z]:(?:/|$)", value):
+        return value[1:]
+    return value
+
+
+def _resolved(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _resolved_cwd() -> Path | None:
+    try:
+        return Path.cwd().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _cursor_workspace_root(data: Mapping[str, Any]) -> Path | None:
+    """Return the open folder a Cursor hook belongs to.
+
+    That is the folder holding the hook process, since Cursor runs project
+    hooks from the project root, else the first folder, as CURSOR_PROJECT_DIR.
+    """
+    roots = []
+    for value in data.get("workspace_roots") or ():
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            root = Path(_cursor_root_path(value))
+            if root.is_absolute() and root.is_dir():
+                roots.append(root)
+        except (OSError, ValueError):
+            continue
+    if not roots:
+        return None
+    here = _resolved_cwd()
+    if here is not None:
+        for root in roots:
+            resolved = _resolved(root)
+            if resolved is not None and (here == resolved or resolved in here.parents):
+                return root
+    return roots[0]
+
+
+def _cursor_hook_script_valid(script: Any) -> bool:
+    if not isinstance(script, dict):
+        return False
+    kind = script.get("type", "command")
+    if kind == "command":
+        if not isinstance(script.get("command"), str):
+            return False
+    elif kind == "prompt":
+        prompt = script.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return False
+        model = script.get("model", "unset")
+        if not isinstance(model, str) or not model.strip():
+            return False
+    else:
+        return False
+    if "matcher" in script:
+        matcher = script["matcher"]
+        if not isinstance(matcher, str) or not _CURSOR_PLAIN_MATCHER.fullmatch(matcher):
+            return False
+        if matcher not in ("", "*"):
+            try:
+                re.compile(matcher)
+            except re.error:
+                return False
+    if "timeout" in script:
+        timeout = script["timeout"]
+        if not isinstance(timeout, float) or not timeout > 0:
+            return False
+    if "loop_limit" in script:
+        limit = script["loop_limit"]
+        if limit is not None and not (isinstance(limit, float) and limit.is_integer() and limit > 0):
+            return False
+    return "failClosed" not in script or isinstance(script["failClosed"], bool)
+
+
+def _cursor_hooks_valid(config: Any) -> bool:
+    """Mirror Cursor's hooks.json checks; one error makes it skip the file."""
+    if not isinstance(config, dict):
+        return False
+    version = config.get("version")
+    if not (isinstance(version, float) and version.is_integer() and version >= 1):
+        return False
+    hooks = config.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    return all(
+        step in _CURSOR_HOOK_STEPS
+        and isinstance(scripts, list)
+        and all(_cursor_hook_script_valid(script) for script in scripts)
+        for step, scripts in hooks.items()
+    )
+
+
+def _reject_json_constant(name: str) -> None:
+    raise ValueError(f"not JSON: {name}")
+
+
+def _cursor_hook_entries(path: Path) -> dict[str, list[dict]] | None:
+    """Return the agent-strace command entries in a Cursor hooks file, by step.
+
+    {} when the file does not exist. None when Cursor might read it
+    differently: unreadable, not plain JSON (Cursor allows comments), or
+    failing a check that makes Cursor skip the whole file.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    try:
+        # JavaScript numbers are floats: parse them the same way.
+        config = json.loads(text, parse_int=float, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not _cursor_hooks_valid(config):
+        return None
+    entries: dict[str, list[dict]] = {}
+    for step, scripts in config["hooks"].items():
+        ours = [
+            script for script in scripts
+            if script.get("type", "command") == "command"
+            and _AGENT_STRACE_HOOK in script["command"]
+        ]
+        if ours:
+            entries[step] = ours
+    return entries
+
+
+def _cursor_hook_copy(data: Mapping[str, Any], provider: str) -> str | None:
+    """Tell which copy of a doubly installed Cursor hook this process is.
+
+    Cursor runs ~/.cursor/hooks.json from ~/.cursor, and a trusted project's
+    .cursor/hooks.json from the project root, side by side, and does not
+    merge identical entries. Returns "skip" for the project copy when the user
+    file has every agent-strace entry the project file has, "legacy" for the
+    user copy when the project copy will also record, and None otherwise.
+    """
+    if provider != "cursor" or not _is_cursor_app_payload(data):
+        return None
+    root = _cursor_workspace_root(data)
+    here = _resolved_cwd()
+    if root is None or here is None:
+        return None
+    try:
+        user_dir = (Path.home() / ".cursor").resolve()
+    except (OSError, RuntimeError):
+        return None
+    if here == user_dir:
+        copy = "user"
+    elif here == _resolved(root):
+        copy = "project"
+    else:
+        return None
+    project = _cursor_hook_entries(root / ".cursor" / "hooks.json")
+    if project == {}:
+        return None
+    user = _cursor_hook_entries(user_dir / "hooks.json")
+    covered = (
+        user is not None
+        and project is not None
+        and all(
+            entry in user.get(step, ())
+            for step, entries in project.items()
+            for entry in entries
+        )
+    )
+    if copy == "project":
+        return "skip" if covered else None
+    return None if covered else "legacy"
+
+
 def _get_store() -> TraceStore:
     return TraceStore(_get_store_dir(), redact=True if _HOOK_METADATA_ONLY.get() else None)
 
@@ -684,6 +890,11 @@ def _normalise_payload(input_data: dict, provider: str, event: str) -> dict:
         ):
             data["tool_output"] = _failure_text(data["error"])
         return data
+
+    if provider == "cursor" and _is_cursor_app_payload(data):
+        root = _cursor_workspace_root(data)
+        if root is not None:
+            data["cwd"] = str(root)
 
     data.setdefault(
         "session_id",
@@ -1753,7 +1964,15 @@ def hook_main(args: list[str]) -> None:
         sys.stderr.write(f"Valid events: {', '.join(handlers.keys())}\n")
         sys.exit(1)
 
-    store_dir_token = _HOOK_STORE_DIR.set(_payload_store_dir(input_data))
+    store_dir = _payload_store_dir(input_data)
+    cursor_copy = _cursor_hook_copy(input_data, provider)
+    if cursor_copy == "skip":
+        return
+    if cursor_copy == "legacy":
+        # Keep the user copy in ~/.cursor/.agent-traces, as before, so the
+        # two copies never write one session into the same store.
+        store_dir = None
+    store_dir_token = _HOOK_STORE_DIR.set(store_dir)
     metadata_token = _HOOK_METADATA_ONLY.set(metadata_only)
     try:
         handler(input_data)
