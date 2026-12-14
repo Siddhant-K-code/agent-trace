@@ -140,17 +140,16 @@ jobs:
               )
           PY
 
-      - name: Build changelog
+      # The release notes start at this tag, so an extension tag is never the
+      # base and they list only what changed since the last core release.
+      - name: Find previous core tag
+        id: previous
         if: steps.check.outputs.exists == 'false'
         run: |
           LAST_TAG=$(git describe --tags --abbrev=0 \
             --exclude="${{ steps.check.outputs.tag }}" \
             --exclude="vscode-v*" 2>/dev/null || echo "")
-          if [ -z "$LAST_TAG" ]; then
-            git log --pretty=format:"- %s" HEAD | head -20 > /tmp/changelog.txt
-          else
-            git log "${LAST_TAG}..HEAD" --pretty=format:"- %s" > /tmp/changelog.txt
-          fi
+          echo "tag=$LAST_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build interoperability release asset
         if: steps.check.outputs.exists == 'false'
@@ -187,15 +186,23 @@ jobs:
                   archive.writestr(info, path.read_bytes())
           PY
 
+      # GitHub's generated notes list each pull request with its author and
+      # thank first-time contributors in a New Contributors section.
       - name: Create GitHub Release
         if: steps.check.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREVIOUS_TAG: ${{ steps.previous.outputs.tag }}
         run: |
           TAG="${{ steps.check.outputs.tag }}"
+          NOTES_START=()
+          if [ -n "$PREVIOUS_TAG" ]; then
+            NOTES_START=(--notes-start-tag "$PREVIOUS_TAG")
+          fi
           gh release create "$TAG" \
             --title "$TAG" \
-            --notes-file /tmp/changelog.txt \
+            --generate-notes \
+            "${NOTES_START[@]}" \
             --target "${{ github.sha }}" \
             "dist/agent-strace-interoperability-v1.zip#agent-trace interoperability schemas and Agent Evidence Corpus"
 

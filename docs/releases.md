@@ -65,8 +65,11 @@ checked during release validation.
    [capture matrix freshness](capture-matrix.md#freshness).
 4. Merge the release pull request to `main`.
 5. The `Release` workflow checks core parity, creates `vX.Y.Z`, and creates the
-   GitHub release at the triggering commit. Core changelog generation ignores
-   extension tags.
+   GitHub release at the triggering commit. Its notes are GitHub's generated
+   notes from the previous core tag, so extension tags are ignored. They list
+   each pull request with its author and thank first-time contributors in a
+   New Contributors section. Add a short summary above them by editing the
+   release.
 6. The same workflow dispatches `Publish to PyPI` at the exact core tag. This
    explicit dispatch is required because a release created by `GITHUB_TOKEN`
    does not start a `release: published` workflow.
