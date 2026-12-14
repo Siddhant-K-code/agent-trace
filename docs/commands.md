@@ -2361,7 +2361,9 @@ takes `base_url`, `api_key` and `model` from its entry under `scorers`, and a
 missing or empty one from the same environment variables as [`optimize`](#optimize).
 
 When a scorer type appears more than once in `scorers`, `compare` numbers its
-rows in configuration order, such as `regex [1]` and `regex [2]`.
+rows in configuration order, such as `regex [1]` and `regex [2]`. `ci` uses the
+same labels in its baseline file, its regression lines and its
+`--github-summary`.
 
 The direct command, `run`, `compare` and `ci` print `Session not found: <id>`
 and exit `1` when a session ID or prefix matches no session. With no ID and no
@@ -2400,17 +2402,24 @@ the readers of eval.json take each score as a number from 0 to 1. Its
 
 `ci --baseline FILE` fails when a score is more than `--tolerance` below the
 score that `ci --save-baseline` saved for that scorer. The file must be a
-UTF-8 JSON object that maps scorer names to finite numbers. A scorer the file
-does not name is not compared, and a name that no scorer has is ignored. When
-the file is missing or cannot be read, is not a JSON object, or holds a score
-that is not a finite number, `ci` prints `Baseline error: <why>` on stderr and
-exits `1`. It prints the table and saves eval.json first, and writes no
-`--github-summary`. A file that the direct command's `--save-baseline` wrote
-holds text and an object, so `ci` refuses it. Earlier versions compared none
-of its scores and passed. They also passed when the file was missing or could
-not be read, or held a score of NaN, -Infinity, false or null. Some other
-files stopped `ci` with a traceback. `--save-baseline` saves and exits `0`
-without reading `--baseline`.
+UTF-8 JSON object that maps scorer labels to finite numbers. A label is the
+scorer type, or `type [n]` when the type repeats, as `compare` shows it. A
+scorer the file does not name is not compared, and a name that no scorer has is
+ignored. When the file is missing or cannot be read, is not a JSON object, or
+holds a score that is not a finite number, `ci` prints `Baseline error: <why>`
+on stderr and exits `1`. It prints the table and saves eval.json first, and
+writes no `--github-summary`. A file that the direct command's
+`--save-baseline` wrote holds text and an object, so `ci` refuses it. Earlier
+versions compared none of its scores and passed. They also passed when the file
+was missing or could not be read, or held a score of NaN, -Infinity, false or
+null. Some other files stopped `ci` with a traceback. `--save-baseline` saves
+and exits `0` without reading `--baseline`.
+
+Earlier versions saved one score per scorer type, so a repeated type kept only
+its last score, and `ci` compared every occurrence against it. A regression in
+the other occurrences could pass. When the config repeats a type and the file
+holds that bare type, `ci` refuses the file with `Baseline error: <why>` and
+exits `1`. Run `ci --save-baseline` again to save one score per occurrence.
 
 The direct command's `--baseline` prints `Baseline error: <why>` and exits `1`
 for JSON nested too deeply. Earlier versions stopped with a traceback.

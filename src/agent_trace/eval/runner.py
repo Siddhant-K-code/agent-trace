@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+from collections import Counter
 from itertools import zip_longest
 from pathlib import Path
 from dataclasses import dataclass
@@ -497,6 +498,21 @@ def write_gate_github_summary(
 # Compare
 # ---------------------------------------------------------------------------
 
+def _scorer_label(scorer: str, occurrence: int, repeated: bool) -> str:
+    return f"{scorer} [{occurrence}]" if repeated else scorer
+
+
+def _scorer_labels(results: list[ScoreResult]) -> list[str]:
+    """Label each result as compare does: its type, plus [n] when the type repeats."""
+    counts = Counter(result.scorer for result in results)
+    seen: Counter[str] = Counter()
+    labels = []
+    for result in results:
+        seen[result.scorer] += 1
+        labels.append(_scorer_label(result.scorer, seen[result.scorer], counts[result.scorer] > 1))
+    return labels
+
+
 def _align_scorer_results(
     scores_a: list[ScoreResult],
     scores_b: list[ScoreResult],
@@ -517,8 +533,7 @@ def _align_scorer_results(
         results_b = scorers_b.get(scorer, [])
         repeated = max(len(results_a), len(results_b)) > 1
         for occurrence, (ra, rb) in enumerate(zip_longest(results_a, results_b), start=1):
-            label = f"{scorer} [{occurrence}]" if repeated else scorer
-            rows.append((label, ra, rb))
+            rows.append((_scorer_label(scorer, occurrence, repeated), ra, rb))
     return rows
 
 
@@ -615,7 +630,7 @@ def cmd_eval_compare(args: argparse.Namespace) -> int:
 
 
 def _load_baseline(path: str) -> dict[str, float]:
-    """Load a baseline that `eval ci --save-baseline` saved: {scorer: score}.
+    """Load a baseline that `eval ci --save-baseline` saved: {label: score}.
 
     Raises ValueError when the file is missing or cannot be read, is not a
     JSON object, or holds a score that is not a finite number.
@@ -628,21 +643,36 @@ def _load_baseline(path: str) -> dict[str, float]:
     return scores
 
 
+def _check_baseline_labels(report: "EvalReport", baseline: dict[str, float]) -> None:
+    """Refuse a baseline that keeps one score for a scorer type the config repeats.
+
+    Earlier versions saved one score per type, the last occurrence's, so that
+    score cannot be matched to an occurrence.
+    """
+    for scorer, count in Counter(result.scorer for result in report.results).items():
+        if count > 1 and scorer in baseline:
+            raise ValueError(
+                f"baseline has one score for {scorer!r}, but the config has {count} {scorer!r} "
+                "scorers; save a new baseline with --save-baseline"
+            )
+
+
 def _save_baseline(path: str, report: "EvalReport") -> None:
-    """Save current scores as a baseline file."""
+    """Save current scores as a baseline file, keyed by compare's scorer labels."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = {r.scorer: r.score for r in report.results}
+    data = dict(zip(_scorer_labels(report.results), (r.score for r in report.results)))
     p.write_text(json.dumps(data, indent=2), newline="\n")
 
 
 def _write_github_summary(report: "EvalReport", baseline: dict[str, float], tolerance: float) -> None:
     """Write a PR-comment-ready Markdown summary to .agent-traces/eval-summary.md."""
+    labels = _scorer_labels(report.results)
     lines = ["## agent-strace eval\n"]
     lines.append("| Judge | Pass rate | Baseline | Delta | Status |")
     lines.append("|---|---|---|---|---|")
-    for r in report.results:
-        base_score = baseline.get(r.scorer)
+    for label, r in zip(labels, report.results):
+        base_score = baseline.get(label)
         if base_score is not None:
             delta = r.score - base_score
             delta_str = f"{delta:+.0%}"
@@ -653,7 +683,7 @@ def _write_github_summary(report: "EvalReport", baseline: dict[str, float], tole
             delta_str = "—"
             status = "✅" if r.passed else "❌"
             base_str = "—"
-        lines.append(f"| `{r.scorer}` | {r.score:.0%} | {base_str} | {delta_str} | {status} |")
+        lines.append(f"| `{label}` | {r.score:.0%} | {base_str} | {delta_str} | {status} |")
 
     lines.append("")
     if report.overall_passed:
@@ -661,14 +691,14 @@ def _write_github_summary(report: "EvalReport", baseline: dict[str, float], tole
     else:
         lines.append(f"**Result: FAIL** — {report.failed} scorer(s) below threshold.")
 
-    failing = [r for r in report.results if not r.passed]
+    failing = [(label, r) for label, r in zip(labels, report.results) if not r.passed]
     if failing:
         lines.append("")
         lines.append("<details>")
         lines.append("<summary>Failing scorers</summary>")
         lines.append("")
-        for r in failing:
-            lines.append(f"- `{r.scorer}` — score {r.score:.2f} (threshold {r.threshold:.2f}): {r.reason}")
+        for label, r in failing:
+            lines.append(f"- `{label}` — score {r.score:.2f} (threshold {r.threshold:.2f}): {r.reason}")
         lines.append("")
         lines.append("</details>")
 
@@ -718,6 +748,7 @@ def cmd_eval_ci(args: argparse.Namespace) -> int:
     if baseline_path:
         try:
             baseline = _load_baseline(baseline_path)
+            _check_baseline_labels(report, baseline)
         except ValueError as exc:
             sys.stderr.write(f"Baseline error: {exc}\n")
             return 1
@@ -733,11 +764,11 @@ def cmd_eval_ci(args: argparse.Namespace) -> int:
     if not report.overall_passed:
         failed = True
     elif baseline:
-        for r in report.results:
-            base_score = baseline.get(r.scorer)
+        for label, r in zip(_scorer_labels(report.results), report.results):
+            base_score = baseline.get(label)
             if base_score is not None and (r.score - base_score) < -tolerance:
                 sys.stderr.write(
-                    f"CI: {r.scorer} regressed {r.score:.2f} vs baseline {base_score:.2f} "
+                    f"CI: {label} regressed {r.score:.2f} vs baseline {base_score:.2f} "
                     f"(tolerance {tolerance:.2f})\n"
                 )
                 failed = True

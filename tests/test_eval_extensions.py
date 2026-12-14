@@ -679,5 +679,81 @@ class TestEvalCiBaselineCommand(unittest.TestCase):
                 self.assertNotIn("Baseline error", stderr)
 
 
+class TestEvalCiRepeatedScorerBaseline(unittest.TestCase):
+    """`eval ci` keeps and compares one baseline score per scorer occurrence."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.trace_dir = str(self.tmp / "traces")
+        store = TraceStore(self.trace_dir)
+        # 1 second scores [1.0, 0.05] and 2 seconds scores [0.5, 0.025].
+        _add_session(store, "baseline", [_tool("Bash", 1_000.0), _tool("Read", 1_001.0)])
+        _add_session(store, "candidate", [_tool("Bash", 1_000.0), _tool("Read", 1_002.0)])
+        self.config = self.tmp / "evals.yaml"
+        self.config.write_text(
+            "scorers:\n"
+            "  - type: duration_under\n    max_seconds: 1.0\n    threshold: 0.01\n"
+            "  - type: duration_under\n    max_seconds: 0.05\n    threshold: 0.01\n",
+            encoding="utf-8",
+        )
+        self.baseline = self.tmp / "baseline.json"
+        self.summary = self.tmp / "summary.md"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _ci(self, session: str, *extra: str) -> tuple[int, str]:
+        from agent_trace.cli import build_parser
+        from agent_trace.eval import cmd_eval
+
+        args = build_parser().parse_args([
+            "--trace-dir", self.trace_dir, "eval", "ci", session,
+            "--config", str(self.config), *extra,
+        ])
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cmd_eval(args)
+        return code, stderr.getvalue()
+
+    def test_save_baseline_keeps_each_occurrence(self):
+        code, stderr = self._ci("baseline", "--save-baseline", str(self.baseline))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(
+            json.loads(self.baseline.read_text(encoding="utf-8")),
+            {"duration_under [1]": 1.0, "duration_under [2]": 0.05},
+        )
+
+    def test_regression_in_one_occurrence_fails(self):
+        self._ci("baseline", "--save-baseline", str(self.baseline))
+        code, stderr = self._ci(
+            "candidate", "--baseline", str(self.baseline), "--tolerance", "0.05", "--github-summary",
+        )
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("CI: duration_under [1] regressed 0.50 vs baseline 1.00", stderr)
+        self.assertNotIn("duration_under [2] regressed", stderr)
+        summary = self.summary.read_text(encoding="utf-8")
+        self.assertIn("| `duration_under [1]` | 50% | 100% | -50% | ❌ |", summary)
+        self.assertIn("| `duration_under [2]` | 2% | 5% | -2% | ✅ |", summary)
+
+    def test_baseline_with_one_score_for_a_repeated_type_is_refused(self):
+        self.baseline.write_text('{"duration_under": 0.05}', encoding="utf-8")
+        code, stderr = self._ci(
+            "candidate", "--baseline", str(self.baseline), "--tolerance", "0.05", "--github-summary",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "Baseline error: baseline has one score for 'duration_under', but the config has "
+            "2 'duration_under' scorers; save a new baseline with --save-baseline\n",
+            stderr,
+        )
+        self.assertNotIn("CI: PASS", stderr)
+        self.assertFalse(self.summary.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
