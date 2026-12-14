@@ -49,6 +49,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 from . import __version__
 from .entire_checkpoint import ImportedSession
+from .entire_signature import CheckpointSignature
 from .evidence_packet import canonical_digest, source_trace_digest
 from .fileutil import commit_atomic, discard_staged, stage_atomic
 from .http_post import post_error_detail, printable_ascii
@@ -945,7 +946,9 @@ def _limits(
     approval: Mapping[str, Any],
     github_head: str | None = None,
     *, reads_ci: bool = False,
+    signatures: Sequence[CheckpointSignature] = (),
 ) -> list[str]:
+    states = {item.checkpoint_id: item.state for item in signatures}
     limits = [
         *_approval_limits(approval, sessions, github_head),
         "CI check runs and statuses on the head commit were read once, into "
@@ -991,9 +994,18 @@ def _limits(
                 "findings, and the note is author-reported and unsigned."
             )
         elif session["evidence_source"] == "entire_checkpoint":
+            checked = [
+                f"checkpoint {cid} is {states[cid]}"
+                for cid in session["entire_checkpoints"] or () if cid in states
+            ]
             limits.append(
                 f"Session {name} was read from an Entire checkpoint the author pushed. "
-                "The checkpoint is author-reported and unsigned."
+                "The checkpoint is the author's own record. "
+                + (
+                    "Its signature shows who wrote it, not that it is true: "
+                    + ", ".join(checked) + "."
+                    if checked else "agent-trace did not check its signature."
+                )
             )
     for session in sessions:
         if session["evidence_source"] == "review_note" or session["source_trace_sha256"]:
@@ -1089,6 +1101,7 @@ def build_change_record(
             change, sessions, report.refused, approval,
             approvals.get("head_sha") if approvals is not None else None,
             reads_ci=report_reads_ci(report),
+            signatures=report.checkpoint_signatures,
         ),
         "integrity": {
             "algorithm": "sha256",

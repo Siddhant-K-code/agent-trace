@@ -207,9 +207,16 @@ run. Each
 session is linked as `entire_checkpoint`, a strong link. The Evidence health
 finding grades it `partial`, never `present`, with the reason
 `provider_blind_spot`: a checkpoint is the session author's own record, read
-after the session from Entire's compact transcript, and is unsigned. See
+after the session from Entire's compact transcript. See
 [Entire checkpoints](evidence-health.md#entire-checkpoints) for what is read
 and how a session is graded.
+
+The review also checks the signature on each checkpoint's commit and reports
+one state per checkpoint: under `checkpoint_signatures` in JSON, and in a
+"Checkpoint signatures" section in text and Markdown. A `bad_signature` adds a
+warning line. The state is reported and never graded: it does not change a
+finding, the threshold or the exit code. See
+[Checkpoint signatures](review.md#checkpoint-signatures).
 
 A session named on the command line, matched by branch, or that wrote the
 pull request's changed files (`file_overlap`) takes precedence:
@@ -680,6 +687,15 @@ the MCP proxy, exec wrapper or SDK, other imported sessions, providers without
 an entry (Gemini CLI, Cursor) and sessions whose events name more than one
 provider.
 
+For a session read from an Entire checkpoint, `health` also checks the
+signature on each checkpoint the session names, in the current clone, and
+reports one state per checkpoint under `checkpoint_signatures` in JSON and
+"Checkpoint signatures" in text. The head commit it compares keys with is
+picked as in `review`: the pull request head in a pull request job, else the
+end of `--commits`, else `HEAD`. The state never changes the status, the
+reasons or the exit code. See
+[Checkpoint signatures](review.md#checkpoint-signatures).
+
 Whether the session has finished:
 
 - Finished when its metadata records a usable end time.
@@ -730,6 +746,7 @@ the reasons or the exit code.
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
 | `external` | Only with `--commits`, `--otel-logs` or `--agent-trace-records`: `commits`, `otel_logs` (file name), `agent_trace_records` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `assisted_by`, `generated_by`, `made_with`, `agent_coauthor`, `agent_author`, `aider_name`, `claude_code_otel`, `commit_trailers`, `git_ai_notes` or `agent_trace_records`), `subject`, `status`, `confidence`, `detail` and `facts` |
+| `checkpoint_signatures` | Only for a session read from an Entire checkpoint: one entry per checkpoint with `checkpoint_id`, `state` (see [checkpoint signatures](review.md#checkpoint-signatures)), `commit`, `key`, `checked_by` (`git`, `github` or `null`), `head_commit` and `reason` |
 
 `capture_matrix_version` is empty when no entry was applied, while
 `capture_matrix.version` always names the matrix that was consulted. To list

@@ -22,6 +22,13 @@ from .claude_action_import import IMPORT_MODE as CLAUDE_ACTION_MODE
 from .claude_action_import import SOURCE as CLAUDE_ACTION_PROVIDER
 from .disclosure import count_redacted_events
 from .entire_checkpoint import ENTIRE_MODE, ENTIRE_PROVIDER
+from .entire_signature import (
+    NOT_GRADED as SIGNATURE_NOT_GRADED,
+    CheckpointSignature,
+    check_signatures,
+    describe_signature,
+    signature_warnings,
+)
 from .evidence_health import (
     EvidenceHealthReasonKind,
     EvidenceHealthResult,
@@ -33,6 +40,7 @@ from .external_evidence import (
     ExternalEvidence,
     ExternalEvidenceError,
     external_from_args,
+    is_checkpoint_id,
     signal_lines,
 )
 from .hooks import (
@@ -418,6 +426,8 @@ class HealthReport:
     event_types: dict[str, int]
     redaction: RedactionState
     external: ExternalEvidence | None = None
+    # Set for an Entire session: the signature state of each of its checkpoints.
+    checkpoint_signatures: tuple[CheckpointSignature, ...] | None = None
 
     @property
     def exit_code(self) -> int:
@@ -443,6 +453,10 @@ class HealthReport:
         }
         if self.external is not None:
             payload["external"] = self.external.to_dict()
+        if self.checkpoint_signatures is not None:
+            payload["checkpoint_signatures"] = [
+                signature.to_dict() for signature in self.checkpoint_signatures
+            ]
         return payload
 
 
@@ -542,8 +556,34 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
         w("Capture matrix: no entry applied\n")
         w(f"Note: {report.note}\n")
     w(f"Matrix version: {report.matrix.version}\n")
+    if report.checkpoint_signatures is not None:
+        format_signature_text(report.checkpoint_signatures, out)
     if report.external is not None:
         format_external_text(report.external, out)
+
+
+def format_signature_text(signatures: Sequence[CheckpointSignature], out: TextIO) -> None:
+    w = out.write
+    w(f"\nCheckpoint signatures ({len(signatures)}):\n")
+    for signature in signatures:
+        w(f"  - {describe_signature(signature)}\n")
+    if not signatures:
+        w("  none: the session names no checkpoint\n")
+    for warning in signature_warnings(signatures):
+        w(f"  WARNING: {warning}\n")
+    w(f"  {SIGNATURE_NOT_GRADED}\n")
+
+
+def entire_checkpoint_ids(events: Sequence[TraceEvent]) -> list[str]:
+    """Return the checkpoint IDs an imported Entire session names, in order."""
+    ids: list[str] = []
+    for event in events:
+        if not _is_import_start(event, ENTIRE_MODE):
+            continue
+        value = event.data.get("checkpoint_ids")
+        if isinstance(value, list):
+            ids.extend(item for item in value if isinstance(item, str) and is_checkpoint_id(item))
+    return list(dict.fromkeys(ids))
 
 
 def format_external_text(external: ExternalEvidence, out: TextIO) -> None:
@@ -607,6 +647,11 @@ def cmd_health(args: argparse.Namespace) -> int:
         return 2
     if external is not None:
         report = replace(report, external=external)
+    if report.provider.provider == ENTIRE_PROVIDER:
+        signatures = check_signatures(
+            entire_checkpoint_ids(events), getattr(args, "commits", None) or "",
+        )
+        report = replace(report, checkpoint_signatures=signatures)
     if getattr(args, "format", "text") == "json":
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
     else:

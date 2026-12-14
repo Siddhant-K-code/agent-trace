@@ -1058,9 +1058,10 @@ makes no evidence packet or cognitive debt report for that session, so
 neither covers a session the check did not review.
 Checkpoint transcripts are read into a temporary store that is removed after
 the run, never into `trace-dir`, so `upload-traces` never
-uploads them. A checkpoint is reported by the author and unsigned. The PR
+uploads them. A checkpoint is the author's own record. The PR
 comment says its findings read the Entire checkpoints named in the pull
-request's commits, and never quotes transcript text.
+request's commits, lists each checkpoint's
+[signature state](#checkpoint-signatures), and never quotes transcript text.
 
 To run the [disclosure check](#disclosure), set `review-disclosure` to
 `report` or `check`. It reads the PR description from the `pull_request`
@@ -1599,7 +1600,8 @@ What to expect:
   string and, unless redaction is turned off, runs agent-strace's secret
   redaction on it.
 - Evidence health is `partial`, never `present`: a checkpoint is the session
-  author's own record, read after the session, and unsigned. See
+  author's own record, read after the session. A good signature on it does not
+  change that. See
   [Sessions read from a checkpoint](evidence-health.md#sessions-read-from-a-checkpoint).
 - `review --entire` keeps the sessions in a temporary store that is removed
   after the run. The PR comment never quotes transcript text, and the Action
@@ -1613,6 +1615,57 @@ What to expect:
 - A weekly [format drift check](capture-matrix.md#format-drift-check) reads
   the checkpoints that a pinned Entire release and the newest one write, so a
   change in Entire's checkpoint layout shows up before a reviewer meets it.
+
+### Checkpoint signatures
+
+Entire signs a checkpoint's commit when the author's git signs commits
+(`commit.gpgsign`, `user.signingkey`, `gpg.format`). Signing is best-effort:
+when it fails, Entire writes the commit unsigned. `review --entire` checks the
+signature on each checkpoint it reads and reports one state per checkpoint:
+
+| State | When |
+|---|---|
+| `signed_same_key` | A good signature by the key that signed the pull request's head commit |
+| `signed_other_key` | A good signature, but not shown to be the head commit's key. The reason says why: the head is signed by another key, is unsigned, or could not be checked |
+| `signed_unverifiable` | A signature that could not be checked here, for example because this machine lacks the public key, `gpg` or `ssh-keygen` is not installed, or the key has expired or been revoked |
+| `bad_signature` | The signature does not match the commit: the checkpoint changed after it was signed |
+| `unsigned` | The checkpoint's commit has no signature |
+| `not_found` | The checkpoint is not in this clone |
+
+The commit checked is the checkpoint ref's commit for the
+`refs/entire/checkpoints/` refs. On the `entire/checkpoints/v1` branch it is
+the last commit that changed the checkpoint's directory, not the branch head,
+which can be a later commit by someone else. The head commit is picked as for
+[`--ci-checks`](#check-test-claims-against-ci): the pull request head in a
+pull request job, else the end of `--commits`, else `HEAD`.
+
+git checks the signature with `gpg`, `gpgsm` or `ssh-keygen`, by its type,
+using the clone's `gpg.*.program` settings. A good signature counts even when
+the key is not trusted in the keyring or listed in
+`gpg.ssh.allowedSignersFile`: the state says which key signed, not whether to
+trust it. Keys are compared by fingerprint when git reports one for both
+commits, else by key ID.
+
+CI runners rarely hold the author's public key. In GitHub Actions, when git
+cannot check a signature for lack of a key or program, `review` asks GitHub's
+commits API for the commit's `verification` with `GITHUB_TOKEN` or `GH_TOKEN`,
+which the [GitHub Action](#github-action) sets from `github-token`. When GitHub
+says the signature is verified, the keys are compared as above and
+`checked_by` is `github`. When GitHub says it does not match the commit, the
+state is `bad_signature`. GitHub answers for a commit reachable only from
+`refs/entire/` when the checkpoint was pushed to the repository the job runs
+in. For a checkpoint only in a fork it may not, and the state stays
+`signed_unverifiable` with GitHub's reason. Other CI systems have no fallback.
+
+The states appear under `checkpoint_signatures` in `review --format json`,
+with the keys [`health --format json`](commands.md#health) lists, in a
+"Checkpoint signatures" section of the text and Markdown output, and so in the
+PR comment. The change record's limits name each state. Only
+`bad_signature` adds a warning line. No state changes a finding, the
+threshold or the exit code, and Evidence health stays `partial`: a signature
+shows who wrote the record, not that what it says is true.
+[`health`](evidence-health.md#entire-checkpoints) reports the same states for
+a session imported with `import --entire`.
 
 ## Sample comment section
 

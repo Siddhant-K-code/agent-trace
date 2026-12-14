@@ -260,7 +260,9 @@ with the reason `provider_blind_spot`, never `healthy`, even when its event
 stream is clean:
 
 - The checkpoint is read after the session, not captured by hooks while it
-  ran. It is the session author's own record and is unsigned.
+  ran. It is the session author's own record. Entire signs its commit when the
+  author's git signs commits, and a good signature shows who wrote the record,
+  not that it is true.
 - The compact transcript leaves out reasoning, system prompts, approval
   decisions and subagent transcripts, and long tool results keep only their
   start and end.
@@ -269,6 +271,16 @@ stream is clean:
 
 In `review`, the Evidence health finding is then `partial` with high
 confidence, and its facts name the provider `entire` and the reason code.
+
+`health` on a session read from a checkpoint also checks the signature on
+each checkpoint the session names, in the current clone, and reports its
+state under `checkpoint_signatures` in JSON and "Checkpoint signatures" in
+text. A checkpoint no longer in the clone is `not_found`. The state never
+changes the health status. The head commit it compares keys with is the pull
+request head in a pull request job, else the end of `--commits`, else `HEAD`.
+See
+[Checkpoint signatures](review.md#checkpoint-signatures) for the states.
+
 For the reviewer workflow, see
 [Review PRs from Entire users](review.md#review-prs-from-entire-users).
 
