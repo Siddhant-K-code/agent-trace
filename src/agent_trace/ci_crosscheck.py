@@ -357,11 +357,13 @@ def classify_ci(
         state = "passed"
     else:
         state = "none"
+    # Count distinct names: the CI line's "+N more" is the names beyond those shown.
+    after_merge = tuple(sorted(set(post_merge)))
     return CIResult(
         state, sha, repo, ok, len(failed), len(pending), ignored,
         tuple(sorted(set(failed))), tuple(sorted(set(pending))), truncated,
-        post_merge=tuple(sorted(set(post_merge))),
-        post_merge_count=len(post_merge),
+        post_merge=after_merge,
+        post_merge_count=len(after_merge),
     )
 
 
@@ -569,7 +571,6 @@ def read_ci(
     cwd: str | Path = ".",
     opener: Callable[..., Any] | None = None,
     prog: str = "review",
-    merged_at: str = "",
 ) -> CIResult:
     """Read the GitHub check runs and commit statuses on the head commit.
 
@@ -595,12 +596,11 @@ def read_ci(
             raise _CIReadError("set GITHUB_TOKEN or GH_TOKEN")
         try:
             runs, statuses, truncated = _fetch(api_url, repo, sha, token, opener)
-            effective_merged_at = merged_at or pull_request_merged_at()
             result = classify_ci(
                 sha, repo, runs, statuses,
                 run_id=os.environ.get("GITHUB_RUN_ID", "").strip(),
                 truncated=truncated,
-                merged_at=effective_merged_at,
+                merged_at=pull_request_merged_at(),
             )
             history: list[object] = []
             history_incomplete = False

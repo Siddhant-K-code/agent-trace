@@ -331,6 +331,27 @@ class TestClassifyCI(unittest.TestCase):
         self.assertEqual(no_merge.post_merge, ())
         self.assertNotIn("post_merge", no_merge.to_dict())
 
+    def test_post_merge_count_is_distinct_names(self):
+        # Two workflows can each have a completed check run named "docs".
+        merged_at = "2026-12-10T15:00:00Z"
+        runs = [
+            {**_run("docs"), "completed_at": "2026-12-10T15:01:00Z"},
+            {**_run("docs"), "completed_at": "2026-12-10T15:02:00Z"},
+        ]
+        result = classify_ci(SHA, REPO, runs, [], merged_at=merged_at)
+        self.assertEqual((result.post_merge, result.post_merge_count), (("docs",), 1))
+        self.assertEqual(
+            ci_line({"crosscheck": {"ci": result.to_dict()}}),
+            "CI: passed on a1b2c3d; completed after merge: docs",
+        )
+
+        many = classify_ci(SHA, REPO, [
+            {**_run(f"job {n:02}"), "completed_at": "2026-12-10T15:01:00Z"} for n in range(12)
+        ], [], merged_at=merged_at)
+        self.assertEqual(many.post_merge_count, 12)
+        self.assertTrue(ci_line({"crosscheck": {"ci": many.to_dict()}}).endswith(
+            "job 08, job 09, +2 more"))
+
 
 class TestReadCI(_PREnv):
     def test_reads_the_pull_request_head(self):
