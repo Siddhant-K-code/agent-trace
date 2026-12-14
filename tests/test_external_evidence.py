@@ -16,9 +16,11 @@ from unittest.mock import patch
 
 from agent_trace.cli import build_parser
 from agent_trace.external_evidence import (
+    ExternalEvidence,
     ExternalEvidenceError,
     agent_coauthors,
     agent_identity,
+    aider_name,
     assess_commits,
     assess_otel_logs,
     assisted_by_tools,
@@ -30,6 +32,8 @@ from agent_trace.external_evidence import (
     final_trailer_block,
     generated_by_tools,
     is_copilot_agent,
+    is_jules_agent,
+    made_with_tools,
     printable_value,
 )
 from agent_trace.health import cmd_health
@@ -40,6 +44,7 @@ from agent_trace.reviewability import (
     Threshold,
     build_report,
     cmd_review,
+    external_agents,
     render_markdown,
 )
 from agent_trace.store import TraceStore
@@ -159,7 +164,12 @@ class TestTrailerParsing(unittest.TestCase):
             ("Codex", "noreply@openai.com", "codex"),
             ("Cursor Agent", "cursoragent@cursor.com", "cursor"),
             ("Copilot App", "223556219+Copilot@users.noreply.github.com", "copilot"),
+            ("Copilot", "copilot@github.com", "copilot"),
             ("Copilot", "198982749+Copilot@users.noreply.github.com", "copilot_cloud_agent"),
+            ("aider (gpt-4o)", "aider@aider.chat", "aider"),
+            ("google-labs-jules[bot]",
+             "161369871+google-labs-jules[bot]@users.noreply.github.com", "jules"),
+            ("Jules", "161369871+google-labs-jules[bot]@users.noreply.github.com", "jules"),
         ):
             with self.subTest(email=email):
                 self.assertEqual(agent_identity(name, email), label)
@@ -167,9 +177,23 @@ class TestTrailerParsing(unittest.TestCase):
             ("Claude", "claude@example.com"),
             ("Codex", "noreply@openai.com.evil"),
             ("octocat", "octocat@users.noreply.github.com"),
+            ("Jules", "jules@example.com"),
+            ("Jules", "161369872+google-labs-jules[bot]@users.noreply.github.com"),
         ):
             with self.subTest(email=email):
                 self.assertIsNone(agent_identity(name, email))
+
+    def test_made_with_and_aider_name(self):
+        message = "x\n\nMade-with: Cursor\nmade-with:  Grok   Build \nMade-with:\n"
+        self.assertEqual(made_with_tools(message), ["Cursor", "Grok Build"])
+        self.assertEqual(made_with_tools("squash\n\n* a\n\n  Made-with: Cursor\n\n* b\n"), ["Cursor"])
+        self.assertEqual(made_with_tools("x\n\nMade with [Cursor](https://cursor.com)\n"), [])
+        for name, found in (("Ana (aider)", True), ("aider", False), ("Ana(aider)", False),
+                            ("Ana (aider) Jr", False), ("Ana (Aider)", False)):
+            with self.subTest(name=name):
+                self.assertEqual(aider_name(name), found)
+        self.assertTrue(is_jules_agent("google-labs-jules[bot]", "t@example.com"))
+        self.assertFalse(is_jules_agent("google-labs-jules", "t@example.com"))
 
     def test_agent_coauthors_labels(self):
         message = (
@@ -193,6 +217,7 @@ class TestTrailerParsing(unittest.TestCase):
         shapes = {
             "Assisted-by space run": f"Assisted-by: a{run}x\n",
             "Generated-by space run": f"Generated-by: a{run}x\n",
+            "Made-with space run": f"Made-with: a{run}x\n",
             "Claude-Session space run": f"Claude-Session: a{run}x\n",
             "co-author space run": f"Co-authored-by: a{run}x\n",
             "co-author leading space run": f"Co-authored-by:{run}x <noreply@openai.com\n",
@@ -203,14 +228,17 @@ class TestTrailerParsing(unittest.TestCase):
         }
         for name, message in shapes.items():
             with self.subTest(name):
-                for parse in (assisted_by_tools, generated_by_tools, claude_session_urls,
-                              agent_coauthors, copilot_agent_coauthored):
+                for parse in (assisted_by_tools, generated_by_tools, made_with_tools,
+                              claude_session_urls, agent_coauthors, copilot_agent_coauthored,
+                              aider_name, lambda text: is_jules_agent(text, text)):
                     start = time.thread_time()
                     parse(message)
                     self.assertLess(time.thread_time() - start, 1.0, parse.__name__)
         self.assertEqual(assisted_by_tools(shapes["Assisted-by space run"]), ["a x"])
+        self.assertEqual(made_with_tools(shapes["Made-with space run"]), ["a x"])
         self.assertEqual(len(assisted_by_tools(shapes["distinct values"])), 50_000)
         self.assertEqual(agent_coauthors(f"Co-authored-by:{run}Codex  <noreply@openai.com> \n"), ["codex"])
+        self.assertFalse(aider_name(f"a{run}(aider)x"))
 
 
 @unittest.skipUnless(HAS_GIT, "git is required")
@@ -239,8 +267,8 @@ class _RepoCase(unittest.TestCase):
         )
         return proc.stdout.strip()
 
-    def commit(self, message: str) -> str:
-        self.git("commit", "-q", "--allow-empty", "-F", "-", input=message)
+    def commit(self, message: str, env: dict | None = None) -> str:
+        self.git("commit", "-q", "--allow-empty", "-F", "-", input=message, env=env)
         return self.git("rev-parse", "HEAD")
 
     def empty_commit(self) -> str:
@@ -592,6 +620,102 @@ class TestDeclaredAgentSignals(_RepoCase):
             [("entire_checkpoint", "missing", ""), ("copilot_agent_logs", "inconclusive", ""),
              ("agent_coauthor", "inconclusive", "copilot")],
         )
+
+    def test_made_with_names_cursor_and_other_tools(self):
+        first = self.commit("a\n\nMade-with: Cursor\n")
+        second = self.commit("b\n\nMade-with: Cursor\nMade-with: Grok Build\n")
+        signals = _by_source(self.signals(), "made_with")
+        self.assertEqual(
+            [(s.status, s.confidence, s.subject) for s in signals],
+            [("inconclusive", "medium", "Cursor"), ("inconclusive", "medium", "Grok Build")],
+        )
+        self.assertEqual(signals[0].facts,
+                         {"value": "Cursor", "agent": "cursor", "commits": [first, second]})
+        self.assertEqual(signals[1].facts, {"value": "Grok Build", "commits": [second]})
+        self.assertTrue(signals[0].detail.startswith("Made-with in 2 commits declares"))
+        self.assertTrue(all(s.shows_agent for s in signals))
+
+    def test_jules_author_or_committer_is_one_agent_signal(self):
+        bot = ("google-labs-jules[bot]",
+               "161369871+google-labs-jules[bot]@users.noreply.github.com")
+        authored = self.commit("a\n", {"GIT_AUTHOR_NAME": bot[0], "GIT_AUTHOR_EMAIL": bot[1]})
+        committed = self.commit("b\n", {"GIT_COMMITTER_NAME": bot[0],
+                                        "GIT_COMMITTER_EMAIL": bot[1]})
+        coauthored = self.commit(f"c\n\nCo-authored-by: {bot[0]} <{bot[1]}>\n")
+        signals = self.signals()
+        [author] = _by_source(signals, "agent_author")
+        self.assertEqual((author.status, author.confidence, author.subject),
+                         ("inconclusive", "medium", "jules"))
+        self.assertEqual(author.facts, {"agent": "jules", "commits": [authored, committed],
+                                        "authored": 1, "committed": 1})
+        self.assertEqual(
+            author.detail,
+            "Google Jules is the author or committer of 2 commits. The commits link no "
+            "session log, so they do not show what evidence exists.",
+        )
+        self.assertTrue(author.shows_agent)
+        [coauthor] = _by_source(signals, "agent_coauthor")
+        self.assertEqual((coauthor.subject, coauthor.facts["commits"]), ("jules", [coauthored]))
+
+    def test_aider_coauthor_and_author_suffix(self):
+        coauthored = self.commit("a\n\nCo-authored-by: aider (gpt-4o) <aider@aider.chat>\n")
+        both = {"GIT_AUTHOR_NAME": "Ana (aider)", "GIT_COMMITTER_NAME": "Ana (aider)"}
+        authored = self.commit("b\n", both)
+        signals = self.signals()
+        [coauthor] = _by_source(signals, "agent_coauthor")
+        self.assertEqual((coauthor.confidence, coauthor.subject), ("medium", "aider"))
+        self.assertEqual(coauthor.facts, {"agent": "aider", "names": ["aider (gpt-4o)"],
+                                          "commits": [coauthored]})
+        [suffix] = _by_source(signals, "aider_name")
+        self.assertEqual((suffix.status, suffix.confidence, suffix.subject),
+                         ("inconclusive", "low", ""))
+        self.assertEqual(suffix.facts,
+                         {"agent": "aider", "role": "author", "commits": [authored]})
+        self.assertTrue(suffix.shows_agent)
+
+    def test_aider_committer_only_does_not_show_an_agent(self):
+        sha = self.commit("a\n", {"GIT_COMMITTER_NAME": "Ana (aider)"})
+        signals = self.signals()
+        [suffix] = _by_source(signals, "aider_name")
+        self.assertEqual((suffix.status, suffix.confidence), ("inconclusive", "low"))
+        self.assertEqual(suffix.facts, {"agent": "aider", "role": "committer",
+                                        "commits": [sha], "committed_only": True})
+        self.assertIn("did not make", suffix.detail)
+        self.assertFalse(suffix.shows_agent)
+        external = ExternalEvidence("range", "", tuple(signals))
+        self.assertFalse(external.shows_agent)
+        self.assertEqual(external_agents(external), [])
+
+    def test_vscode_copilot_address_is_a_separate_low_signal(self):
+        vscode = self.commit("a\n\nCo-authored-by: Copilot <copilot@github.com>\n")
+        app = self.commit(f"b\n\n{APP_COAUTHOR}\n")
+        signals = _by_source(self.signals(), "agent_coauthor")
+        self.assertEqual(
+            [(s.confidence, s.subject, s.facts["commits"]) for s in signals],
+            [("low", "copilot", [vscode]), ("medium", "copilot", [app])],
+        )
+        self.assertEqual(signals[0].facts["address"], "copilot@github.com")
+        self.assertNotIn("address", signals[1].facts)
+        self.assertIn("git.addAICoAuthor", signals[0].detail)
+        self.assertIn("microsoft/vscode#313064", signals[0].detail)
+        self.assertTrue(all(s.shows_agent for s in signals))
+
+    def test_marker_free_commits_add_no_new_signal(self):
+        self.commit("fix: a\n\nCo-authored-by: Ana <ana@example.com>\nReviewed-by: Bo <b@x.io>\n")
+        self.commit("fix: b\n\nMade with [Cursor](https://cursor.com)\n",
+                    {"GIT_AUTHOR_NAME": "aider", "GIT_COMMITTER_NAME": "Ana(aider)"})
+        self.assertEqual(
+            [(s.source, s.status) for s in self.signals()],
+            [("entire_checkpoint", "missing"), ("copilot_agent_logs", "missing")],
+        )
+
+    def test_external_agents_names_the_new_agents(self):
+        self.commit("a\n\nMade-with: Cursor\nMade-with: Grok Build\n")
+        self.commit("b\n", {"GIT_AUTHOR_NAME": "Ana (aider)",
+                            "GIT_AUTHOR_EMAIL": "161369871+google-labs-jules[bot]@users.noreply.github.com"})
+        external = ExternalEvidence("range", "", tuple(self.signals()))
+        self.assertEqual(external_agents(external),
+                         ["Cursor", "Made-with trailer", "Google Jules", "aider"])
 
 
 class TestClaudeOtel(unittest.TestCase):

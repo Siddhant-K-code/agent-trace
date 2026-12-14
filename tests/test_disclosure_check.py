@@ -114,9 +114,15 @@ class TestPatterns(unittest.TestCase):
         self.assertEqual(match_patterns(hidden[1], DEFAULT_PATTERNS), ["Generated-by:"])
 
     def test_matches_keep_configured_order(self):
-        body = ("Generated with [Claude Code]\nGENERATED-BY: Gemini\nAssisted-by: Claude\n"
-                "Assisted-by: Copilot")
+        body = ("Made-with: Cursor\nGenerated with [Claude Code]\nGENERATED-BY: Gemini\n"
+                "Assisted-by: Claude\nAssisted-by: Copilot\n"
+                "Made with [Cursor](https://cursor.com)")
         self.assertEqual(match_patterns(body, DEFAULT_PATTERNS), list(DEFAULT_PATTERNS))
+
+    def test_grok_build_pr_footer_matches_by_default(self):
+        # The footer Grok Build (formerly Cursor) writes into PR descriptions.
+        body = "## Summary\n\nFixes the parser.\n\nMade with [Cursor](https://cursor.com)\n"
+        self.assertEqual(match_patterns(body, DEFAULT_PATTERNS), ["Made with [Cursor]"])
 
     def test_pattern_is_a_substring_not_a_regex(self):
         self.assertEqual(match_patterns("Generated with C", ["Generated with [Claude Code]"]), [])
@@ -364,8 +370,9 @@ class TestCommits(unittest.TestCase):
         )
         return proc.stdout.strip()
 
-    def commit(self, message: str, *, agent: bool = False) -> str:
-        env = {"GIT_AUTHOR_NAME": "Copilot", "GIT_AUTHOR_EMAIL": AGENT_EMAIL} if agent else None
+    def commit(self, message: str, *, agent: bool = False, env: dict | None = None) -> str:
+        if agent:
+            env = {"GIT_AUTHOR_NAME": "Copilot", "GIT_AUTHOR_EMAIL": AGENT_EMAIL, **(env or {})}
         self.git("commit", "-q", "--allow-empty", "-F", "-", input=message, env=env)
         return self.git("rev-parse", "HEAD")
 
@@ -468,6 +475,60 @@ class TestCommits(unittest.TestCase):
         self.assertEqual(result.state, "consistent")
         self.assertEqual(dict(result.lines())["Declared"], "no declaration in 1 commit")
 
+    def test_made_with_aider_and_vscode_lines_are_declarations(self):
+        self.commit("feat: a\n\nMade-with: Cursor\n")
+        self.commit("feat: b\n\nCo-authored-by: aider (gpt-4o) <aider@aider.chat>\n")
+        self.commit("feat: c\n", env={"GIT_AUTHOR_NAME": "Ana (aider)",
+                                       "GIT_COMMITTER_NAME": "Ana (aider)"})
+        self.commit("feat: d\n\nCo-authored-by: Copilot <copilot@github.com>\n")
+        result = self.assess()
+        self.assertEqual(result.state, "declared_no_evidence")
+        self.assertEqual(result.commits.kinds,
+                         {"agent_coauthor": 2, "made_with": 1, "aider_author": 1})
+        self.assertEqual(result.signals, ())
+        pr_only = self.assess(body="no ai here", sources=("pr_body",))
+        self.assertEqual((pr_only.state, pr_only.fails_check), ("evidence_not_declared", True))
+        self.assertEqual(set(pr_only.signals), {"made_with", "agent_coauthor", "aider_name"})
+        self.assertTrue(pr_only.detail.startswith("The commits declare agent assistance ("),
+                        pr_only.detail)
+        self.assertIn("aider author name", pr_only.detail)
+        self.assertEqual(
+            self.assess(body="Made-with: Cursor", sources=("pr_body",)).state, "consistent",
+        )
+
+    def test_vscode_copilot_line_alone_fails_a_pr_body_check(self):
+        self.commit("fix: a\n\nCo-authored-by: Copilot <copilot@github.com>\n")
+        result = self.assess(body="no ai here", sources=("pr_body",))
+        self.assertEqual((result.state, result.fails_check), ("evidence_not_declared", True))
+        self.assertEqual(dict(result.lines())["Observed"],
+                         "commit declaration lines (agent co-author)")
+        declared = self.assess(body="Assisted-by: GitHub Copilot", sources=("pr_body",))
+        self.assertEqual((declared.state, declared.fails_check), ("consistent", False))
+
+    def test_jules_author_or_committer_is_declared_and_evidence(self):
+        jules = {"GIT_AUTHOR_NAME": "google-labs-jules[bot]",
+                 "GIT_AUTHOR_EMAIL": "161369871+google-labs-jules[bot]@users.noreply.github.com"}
+        self.commit("feat: a\n", env=jules)
+        self.commit("feat: b\n", env={"GIT_COMMITTER_NAME": jules["GIT_AUTHOR_NAME"],
+                                       "GIT_COMMITTER_EMAIL": jules["GIT_AUTHOR_EMAIL"]})
+        result = self.assess()
+        self.assertEqual(result.state, "consistent")
+        self.assertEqual(result.commits.kinds, {"jules": 2})
+        self.assertEqual(result.signals, ("agent_author",))
+        self.assertEqual(dict(result.lines())["Declared"],
+                         "2 of 2 commits (Google Jules author or committer)")
+        pr_only = self.assess(body="no ai here", sources=("pr_body",))
+        self.assertEqual(pr_only.state, "evidence_not_declared")
+        self.assertTrue(pr_only.detail.startswith("Agent evidence was found"), pr_only.detail)
+
+    def test_aider_committer_alone_is_not_a_declaration(self):
+        self.commit("fix: a\n", env={"GIT_COMMITTER_NAME": "Ana (aider)"})
+        result = self.assess()
+        self.assertEqual(result.state, "consistent")
+        self.assertEqual(result.commits.declaring, ())
+        self.assertEqual(result.signals, ())
+        self.assertEqual(self.assess(body="no ai here", sources=("pr_body",)).state, "consistent")
+
     def test_agent_signoff_overrides_and_fails_the_check(self):
         self.commit("fix: a\n\nSigned-off-by: Ana <ana@example.com>\n")
         self.assertEqual(self.assess().commits.signoffs, ())
@@ -498,6 +559,20 @@ class TestCommits(unittest.TestCase):
     def test_signoff_outside_the_trailer_block_is_ignored(self):
         self.commit(f"fix: a\n\nSigned-off-by: Copilot <{AGENT_EMAIL}>\n\nMore text.\n")
         self.assertEqual(self.assess().state, "consistent")
+
+    def test_signoff_by_jules_aider_or_vscode_copilot_is_an_agent_signoff(self):
+        for trailer, label in (
+            ("google-labs-jules[bot] <161369871+google-labs-jules[bot]@users.noreply.github.com>",
+             "jules"),
+            ("aider <aider@aider.chat>", "aider"),
+            ("Copilot <copilot@github.com>", "copilot"),
+        ):
+            with self.subTest(label=label):
+                start = self.git("rev-parse", "HEAD")
+                self.commit(f"fix: a\n\nSigned-off-by: {trailer}\n")
+                result = self.assess(rev_range=f"{start}..HEAD")
+                self.assertEqual(result.state, "agent_signoff")
+                self.assertEqual(result.commits.signoffs[0][1], label)
 
     def test_unreadable_range_is_not_compared(self):
         result = self.assess(rev_range="no-such-ref..HEAD")

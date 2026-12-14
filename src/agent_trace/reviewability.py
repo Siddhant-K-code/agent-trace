@@ -64,14 +64,18 @@ from .event_data import (
     require_usable_timestamps,
 )
 from .external_evidence import (
+    AGENT_AIDER,
     AGENT_CLAUDE_CODE,
     AGENT_COPILOT_CLOUD,
     AGENT_NAMES,
     NOT_GRADED,
+    SOURCE_AGENT_AUTHOR,
     SOURCE_AGENT_COAUTHOR,
+    SOURCE_AIDER_NAME,
     SOURCE_CLAUDE_OTEL,
     SOURCE_CLAUDE_SESSION,
     SOURCE_COPILOT,
+    SOURCE_MADE_WITH,
     ExternalEvidence,
     ExternalEvidenceError,
     _git as _git_output,
@@ -2092,12 +2096,14 @@ def _code_cell(value: str) -> str:
     return _safe_code_text(value).replace("|", "\\|")
 
 
-# Sources whose signals always name one agent. Agent co-author signals name
-# theirs in the subject.
+# Sources whose signals always name one agent. Agent co-author and agent author
+# signals name theirs in the subject, and a Made-with signal in its facts when
+# the value is Cursor.
 _SOURCE_AGENTS = {
     SOURCE_COPILOT: AGENT_COPILOT_CLOUD,
     SOURCE_CLAUDE_SESSION: AGENT_CLAUDE_CODE,
     SOURCE_CLAUDE_OTEL: AGENT_CLAUDE_CODE,
+    SOURCE_AIDER_NAME: AGENT_AIDER,
 }
 
 
@@ -2113,10 +2119,12 @@ def external_agents(external: ExternalEvidence | None) -> list[str]:
     for signal in external.signals:
         if not signal.shows_agent:
             continue
-        agent = (
-            signal.subject if signal.source == SOURCE_AGENT_COAUTHOR
-            else _SOURCE_AGENTS.get(signal.source, "")
-        )
+        if signal.source in (SOURCE_AGENT_COAUTHOR, SOURCE_AGENT_AUTHOR):
+            agent = signal.subject
+        elif signal.source == SOURCE_MADE_WITH:
+            agent = signal.facts.get("agent", "")
+        else:
+            agent = _SOURCE_AGENTS.get(signal.source, "")
         names.setdefault(AGENT_NAMES.get(agent) or signal.label, None)
     return list(names)
 
