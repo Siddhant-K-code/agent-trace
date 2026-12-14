@@ -95,7 +95,10 @@ one space instead. The `optimize` preview splits the proposed addition at LF
 only, as `--apply` writes it, and shows each line on its own `+` line, so a CR
 or U+2028 shows as an escape. The prompt that `compare --rerun` prints keeps
 its lines and indentation, and shows each backslash as `\\`, so its escapes
-read back to the exact prompt. `inspect`, `approval show`,
+read back to the exact prompt. The agent-stated purpose and goal lines in
+`replay`, `explain` and `review` are stricter: text that is not
+[short plain text](review.md#the-agents-stated-goal) is left out, not escaped.
+`inspect`, `approval show`,
 `review --format json`, `cognitive-debt --format json`,
 `regression --format json`, `annotate --list --export-format json`,
 `timeline --format json` and `compare --format json` print JSON with the raw
@@ -130,7 +133,10 @@ Report what the linked sessions can show a PR reviewer: rationale, scope,
 validation, stewardship, and evidence health. Each finding has a status
 (`present`, `partial`, `missing`, `inconclusive`), a confidence (`high`,
 `medium`, `low`), and its evidence source. Prompt text and command strings are
-never printed. See [review.md](review.md).
+never printed. Text output shows the goal the agent stated for a session when
+it is short plain text; see
+[the agent's stated goal](review.md#the-agents-stated-goal). See
+[review.md](review.md).
 
 | Flag | Description |
 |---|---|
@@ -1162,6 +1168,12 @@ agent-strace replay [session-id] [--format terminal|html] [--live] [--speed N]
 
 Both HTML outputs show event text and session ids as plain text.
 
+A shell call the agent gave a `description`, as Claude Code, Copilot CLI and
+Gemini CLI do, shows `Purpose (agent-stated): <description>` under the call.
+A call that only runs Entire's `echo "Entire-Session-Intent: <goal>"` shows
+`Session intent (agent-stated, unverified): <goal>` instead. Both are shown
+only when they are [short plain text](review.md#the-agents-stated-goal).
+
 When stdout and stderr are both terminals and the session recorded a git
 branch or commit, `replay` ends with one line on stderr that names the next
 step: `Review what this session proved before you open a PR: agent-strace review <id>`.
@@ -1184,6 +1196,8 @@ the default model, so it ends at that command's session total. For a session
 agent-strace explain [session-id]
 ```
 Plain-English phase breakdown: what the agent did, files touched, retries, wasted time. Each phase lists the Codex subagents that ran in it with their tool counts. No LLM required. On a terminal, it ends with the same `agent-strace review <id>` line as [`replay`](#replay).
+
+When the agent gave a `bash` call a `description`, as Claude Code and Copilot CLI do, a `Purpose (agent-stated): <description>` line follows its `Ran:` line. When the session states a goal with Entire's `echo "Entire-Session-Intent: <goal>"`, or was read from an Entire checkpoint that holds one, a `Goal (agent-stated, unverified): <goal>` line follows the `Session:` line, and the echo is not listed as a command. Both are the agent's own words and are shown only when they are [short plain text](review.md#the-agents-stated-goal).
 
 ---
 

@@ -180,6 +180,27 @@ class TestFormatEvent(unittest.TestCase):
         self.assertIn("Bash", output)
         self.assertIn("$ ls -la", output)
 
+    def test_tool_call_shows_the_agent_stated_purpose(self):
+        def line(tool: str, **args) -> str:
+            event = TraceEvent(event_type=EventType.TOOL_CALL, session_id="test",
+                               data={"tool_name": tool, "arguments": args})
+            output = format_event(event, base_ts=event.timestamp)
+            return re.sub(r"\x1b\[[0-9;]*m", "", output)
+
+        output = line("Bash", command="just test", description="Run the unit tests")
+        lines = [text.strip() for text in output.splitlines()]
+        self.assertEqual(lines[1:], ["$ just test", "Purpose (agent-stated): Run the unit tests"])
+        output = line("run_shell_command", command="make", description="Build it")
+        self.assertIn("Purpose (agent-stated): Build it", output)
+        output = line("Bash", command='echo "Entire-Session-Intent: Fix the auth check"')
+        self.assertIn("Session intent (agent-stated, unverified): Fix the auth check", output)
+        self.assertNotIn("Purpose", output)
+        for args in ({"command": "ls"}, {"command": "ls", "description": "Run the agent's tests"},
+                     {"command": "ls", "description": "Run\x1b[31m tests"}):
+            with self.subTest(args=args):
+                self.assertNotIn("agent-stated", line("Bash", **args))
+        self.assertNotIn("agent-stated", line("Read", file_path="a.py", description="Read it"))
+
     def test_tool_result_shows_name_and_preview(self):
         event = TraceEvent(
             event_type=EventType.TOOL_RESULT,

@@ -108,6 +108,35 @@ def _session(lines: list, session_id: str = NATIVE, **metadata) -> dict:
     return {"metadata": meta, "lines": lines}
 
 
+INTENT_MARKER = 'echo "Entire-Session-Intent: Add subtract to calc.py"'
+
+
+def _intent_lines() -> list[dict]:
+    """A Claude session that states its goal for Entire, with turn anchors."""
+    def anchor(**block) -> dict:
+        return _line("anchor", "2026-01-02T10:00:04Z", [{"type": "anchor", **block}])
+
+    lines = _claude_lines()
+    lines.insert(1, _assistant("2026-01-02T10:00:00Z", [
+        _tool("t0", "Bash", {"command": INTENT_MARKER, "description": "State the session goal"},
+              "Entire-Session-Intent: Add subtract to calc.py"),
+        {"type": "session_intent", "text": "Add  subtract\tto calc.py"},
+    ]))
+    lines += [
+        anchor(session=f"claude-code:{NATIVE}", turn="turn-1"),
+        anchor(session=f"claude-code:{NATIVE}", turn="turn-1"),
+        anchor(session=f"claude-code:{NATIVE}", turn="turn-2"),
+        anchor(session=NATIVE, turn="turn-3"),
+        anchor(session=f"claude-code:{ROOT}", turn="turn-4"),
+        anchor(session=f"claude-code:{NATIVE}", turn=5),
+        anchor(session=f"claude-code:{NATIVE}", turn="x" * 129),
+        _assistant("2026-01-02T10:00:04Z", [
+            {"type": "anchor", "session": f"claude-code:{NATIVE}", "turn": "turn-6"},
+        ]),
+    ]
+    return lines
+
+
 class _EntireRepo(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -744,6 +773,62 @@ class TestEvidenceHealth(_EntireRepo):
 
 
 class TestReviewWithEntire(_EntireRepo):
+    def test_session_intent_and_turn_anchors_are_kept(self):
+        self.checkpoint(CLAUDE_ID, [_session(_intent_lines())])
+        self.linked_commit(CLAUDE_ID)
+        [session] = self.read().sessions
+        start = session.events[0].data
+        self.assertEqual(start["session_intent"], "Add subtract to calc.py")
+        self.assertEqual(start["entire_turn_anchors"], [
+            {"session": f"claude-code:{NATIVE}", "turn": "turn-1"},
+            {"session": f"claude-code:{NATIVE}", "turn": "turn-2"},
+        ])
+        # The marker echo is imported as the tool call it was.
+        marker = _of(session.events, EventType.TOOL_CALL)[0]
+        self.assertEqual(marker.data["arguments"]["command"], INTENT_MARKER)
+
+    def test_latest_intent_wins_and_no_block_means_no_field(self):
+        lines = _intent_lines()
+        lines.append(_assistant("2026-01-02T10:00:05Z", [
+            {"type": "session_intent", "text": "Also\nadd multiply"},
+            {"type": "session_intent", "text": "   "},
+            {"type": "session_intent", "text": ["not text"]},
+        ]))
+        self.checkpoint(CLAUDE_ID, [_session(lines)])
+        self.checkpoint(COPILOT_ID, [_session(_claude_lines(), "other-session")])
+        self.linked_commit(CLAUDE_ID, COPILOT_ID)
+        starts = {s.meta.conversation_id: s.events[0].data for s in self.read().sessions}
+        self.assertEqual(starts[NATIVE]["session_intent"], "Also add multiply")
+        self.assertNotIn("session_intent", starts["other-session"])
+        self.assertNotIn("entire_turn_anchors", starts["other-session"])
+
+    def test_goal_is_shown_in_review_text_only(self):
+        self.checkpoint(CLAUDE_ID, [_session(_intent_lines())])
+        self.linked_commit(CLAUDE_ID)
+        code, text, err = self.run_cmd(cmd_review, "review", "--entire",
+                                       "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"Session:   {LOCAL} (Entire checkpoint named by an Entire-Checkpoint "
+                      "trailer in --commits)\n"
+                      "  Goal (agent-stated, unverified): Add subtract to calc.py\n", text)
+        # The marker is not counted as a shell command.
+        code, report, _ = self.review("--entire")
+        [validation] = [item for item in report["findings"] if item["name"] == "validation"]
+        self.assertEqual(validation["facts"]["shell_commands"], 1)
+        path = self.tmp / "change.json"
+        code, markdown, err = self.run_cmd(
+            cmd_review, "review", "--entire", "--format", "markdown",
+            "--change-record", str(path), "--commits", f"{self.base}..HEAD",
+        )
+        self.assertEqual((code, err), (0, ""))
+        code, comment, err = self.run_cmd(cmd_pr_comment, "pr-comment", "--dry-run", "--review",
+                                          "--entire", "--commits", f"{self.base}..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        for public in (json.dumps(report), markdown, path.read_text(encoding="utf-8"), comment):
+            self.assertNotIn("Add subtract to calc", public)
+            self.assertNotIn("Entire-Session-Intent", public)
+            self.assertNotIn("turn-1", public)
+
     def test_review_reads_checkpoint_when_no_session_is_linked(self):
         self.checkpoint(CLAUDE_ID, [_session(_claude_lines())])
         self.linked_commit(CLAUDE_ID)

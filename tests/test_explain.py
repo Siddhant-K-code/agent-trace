@@ -308,5 +308,51 @@ class TestTraceTextShowsAsText(unittest.TestCase):
         self.assertNotIn("\x1b", output)
 
 
+class TestStatedPurpose(unittest.TestCase):
+    """The agent's own words about a command or the session are shown as its words."""
+
+    MARKER = 'echo "Entire-Session-Intent: Fix the auth check"'
+
+    def test_purpose_under_its_command_and_marker_is_not_work(self):
+        events = [
+            _make_event(EventType.USER_PROMPT, 0.0, prompt="fix auth"),
+            _bash(self.MARKER),
+            _make_event(EventType.TOOL_CALL, 1.0, tool_name="Bash",
+                        arguments={"command": "ls", "description": "List files"}),
+            _make_event(EventType.TOOL_CALL, 2.0, tool_name="Bash",
+                        arguments={"command": "just test", "description": "Run the agent's tests"}),
+            _make_event(EventType.TOOL_CALL, 3.0, tool_name="Bash",
+                        arguments={"command": "make", "description": "Build\n  everything"}),
+        ]
+        phase = build_phases(events, base_ts=0.0)[0]
+        self.assertEqual(phase.commands, ["ls", "just test", "make"])
+        self.assertEqual(phase.command_purposes, ["List files", "", "Build everything"])
+        output = _render(_explained(*events))
+        self.assertIn("  Ran: ls\n    Purpose (agent-stated): List files\n"
+                      "  Ran: just test\n  Ran: make\n"
+                      "    Purpose (agent-stated): Build everything\n", output)
+        self.assertNotIn("Entire-Session-Intent", output)
+        self.assertNotIn("agent's", output)
+
+    def test_goal_under_the_session_line(self):
+        events = [
+            _make_event(EventType.SESSION_START, 0.0, session_id="sess1"),
+            _make_event(EventType.TOOL_CALL, 1.0, session_id="sess1", tool_name="Bash",
+                        arguments={"command": self.MARKER}),
+            _make_event(EventType.SESSION_END, 2.0, session_id="sess1"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TraceStore(tmp)
+            store.create_session(SessionMeta(session_id="sess1", started_at=0.0))
+            for event in events:
+                store.append_event("sess1", event)
+            result = explain_session(store, "sess1")
+        self.assertEqual(result.goal, "Fix the auth check")
+        output = _render(result)
+        self.assertIn(" events)\nGoal (agent-stated, unverified): Fix the auth check\n\nPhase 1",
+                      output)
+        self.assertNotIn("Goal", _render(_result()))
+
+
 if __name__ == "__main__":
     unittest.main()

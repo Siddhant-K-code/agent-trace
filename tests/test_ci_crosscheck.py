@@ -652,6 +652,12 @@ def _edit(b: _Builder) -> None:
     b.tool("Edit", file_path="/work/repo/src/parser.py")
 
 
+def _described(command: str, description: str):
+    def step(b: _Builder) -> None:
+        b.tool("Bash", result="exit_code: 0", command=command, description=description)
+    return step
+
+
 GREEN = ([_run("unit"), _run("lint")], [_status("ci/docs", "success")])
 RED = ([_run("unit", "failure"), _run("lint")], [])
 RUNNING = ([_run("unit", None, "in_progress")], [])
@@ -693,6 +699,24 @@ SEEDED = {
                      RUNNING, None, None, "present"),
     "hedged000001": ([_edit, lambda b: _say(b, "The tests should pass once CI runs.")],
                      None, None, None, "missing"),
+    # The agent said the command runs tests, but agent-trace does not know it.
+    "described001": ([_edit, _described("just test", "Run the unit tests"),
+                      lambda b: _say(b, "All tests pass.")],
+                     None, "claimed_not_run", "low", "missing"),
+    "described002": ([_edit, _described("npm run test:unit", "Run unit tests"),
+                      lambda b: _say(b, "All tests pass.")],
+                     None, "claimed_not_run", "low", "missing"),
+    "described003": ([_edit, _described("bazel test //...", "Test everything"),
+                      lambda b: _say(b, "All tests pass.")],
+                     None, "claimed_not_run", "low", "missing"),
+    "described004": ([_edit, _described("just build", "Build the project"),
+                      lambda b: _say(b, "All tests pass.")],
+                     None, "claimed_not_run", "medium", "missing"),
+    "described005": ([_edit, lambda b: b.tool("Bash", result="exit_code: 0",
+                                              command="python -m pytest -q",
+                                              description="Run the tests"),
+                      lambda b: _say(b, "All tests pass.")],
+                     GREEN, "ci_confirms", "high", "present"),
 }
 
 
@@ -747,6 +771,17 @@ class TestSeededSessions(_PREnv):
         finding = self.validation(self.build("norun0000001"))
         self.assertTrue(finding.detail.endswith(
             'The agent said "All tests are passing", but the session ran no test command.'))
+        finding = self.validation(self.build("described001"))
+        self.assertTrue(finding.detail.endswith(
+            'The agent said "All tests pass". It described a command as a test run, but '
+            "agent-trace does not recognize it as one, so whether tests ran is unknown."))
+        self.assertTrue(finding.facts["crosscheck"]["described_test"])
+        twin = self.validation(self.build("described004"))
+        self.assertEqual((finding.status, finding.confidence), (twin.status, twin.confidence))
+        self.assertNotIn("just test", finding.detail)
+        self.assertNotIn("Run the unit tests", json.dumps(finding.to_dict()))
+        self.assertNotIn("described_test",
+                         twin.facts["crosscheck"])
         finding = self.validation(self.build("cired0000001"))
         self.assertIn('CI on a1b2c3d failed (unit), but the agent said "All tests pass".',
                       finding.detail)

@@ -112,6 +112,9 @@ as `pytest`, `npm test`, `ruff`, or `tsc`. Each command in a shell call is
 checked: parts joined by `&&`, `;`, or a pipe, and each line of a multi-line
 script. Heredoc bodies (`<<EOF` and its quoted and `<<-` forms) and `#`
 comments are skipped, so text written to a file is never read as a test run.
+A shell call that only runs `echo "Entire-Session-Intent: <goal>"`, which
+[Entire](#review-prs-from-entire-users) has agents run to state the session's
+goal, is not counted as a shell command.
 
 A run counts only when it has exactly one result recorded after the call, with
 an explicit status: an exit code, a success flag, `is_error: true`, or an error
@@ -205,7 +208,7 @@ only, not with lint, type or build checks.
 |---|---|---|
 | `ci_contradicts` | With `--ci-checks`: CI failed, and the agent said the tests passed, every last test run in the session passed, or a review note reports validation `present`. `present` becomes `partial`, and the detail names up to three failing checks. | `high` |
 | `claimed_after_failure` | The agent said the tests passed after a test run failed, and no later run of that test passed. | `high` with an exit code, else `medium` |
-| `claimed_not_run` | The agent said the tests passed, and the session ran no test command. | `medium` |
+| `claimed_not_run` | The agent said the tests passed, and the session ran no test command. | `medium`, or `low` when the agent described a command as a test run |
 | `failed_then_opened` | The session's last run of a test failed, and the agent claimed nothing after it. | `high` with an exit code, else `medium` |
 | `ci_confirms` | With `--ci-checks`: CI passed, and every last test run in the session passed or a review note reports validation `present`. | `high` |
 
@@ -216,6 +219,19 @@ keep the status; `failed_then_opened` adds none, since the detail already
 names the failed run. `claimed_not_run` needs captured tool calls: with none,
 validation stays `inconclusive`. A weak session link caps the outcome's
 confidence at `low`, as it does every finding's.
+
+Claude Code, Copilot CLI and Gemini CLI give each shell call a
+`description`, the agent's own words for what the command is for. When the
+session ran no command agent-trace knows as a test, but the agent described
+one as a test run (the description has the word `test`, `tests`, `spec` or
+`specs`),
+`claimed_not_run` drops to `low` and says why: `The agent said "all tests
+pass". It described a command as a test run, but agent-trace does not
+recognize it as one, so whether tests ran is unknown.` JSON adds
+`"described_test": true` to `facts.crosscheck`. Only the cross-check's
+confidence changes, not the validation status, so a `missing` validation
+still fails `--fail-on missing`, and a description never makes a command
+count as a test run. The command and the description are never quoted.
 
 JSON records the outcome in the validation finding's `facts.crosscheck`. It is
 there only when a claim was found, an outcome applies, or `--ci-checks` was
@@ -336,6 +352,25 @@ jobs:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
 ```
+
+### The agent's stated goal
+
+Entire asks the agent to state the session's goal by running
+`echo "Entire-Session-Intent: <goal>"`. When a linked session holds that goal,
+from the echo or from an [Entire checkpoint](evidence-health.md#sessions-read-from-a-checkpoint),
+text output shows it under the session's `Session:` line:
+
+```
+Session:   3f9c2a71b0d4 (named on the command line)
+  Goal (agent-stated, unverified): Add subtract to calc.py
+```
+
+It is the agent's own claim, and no finding reads it. The latest goal in the
+session is shown. It is left out unless it is short plain text: at most 100
+characters (longer text is cut with `...`), starting with a letter or digit,
+of letters, digits, spaces and `._:+/()[],@-`. An apostrophe, `#`, `&`, `;`
+or an escape code hides it. Markdown, JSON, the PR comment and the change
+record never include it.
 
 ### Find changed files no test ran
 
