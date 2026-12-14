@@ -231,6 +231,69 @@ class TestExplainSubagents(unittest.TestCase):
         self.assertEqual(attributed.replace("  Subagent: default 00000011  1 tools\n", ""), plain)
 
 
+class TestStatedIntent(unittest.TestCase):
+    """An MCP call's telemetry.intent shows as the agent's own words."""
+
+    def render(self, *events):
+        buf = io.StringIO()
+        format_explain(_explained(*events), out=buf)
+        return buf.getvalue()
+
+    def test_intent_shows_after_the_commands(self):
+        output = self.render(
+            _make_event(EventType.USER_PROMPT, 0.0, prompt="Check the last run."),
+            _bash("ls"),
+            _mcp_call("  find the session\nthat failed  "),
+        )
+        self.assertIn(
+            "  Ran: ls\n"
+            "  Intent (agent-stated): mcp__agent-trace__list_sessions: find the session that failed\n",
+            output,
+        )
+
+    def test_calls_without_a_usable_intent_add_no_line(self):
+        def call(arguments):
+            return _make_event(EventType.TOOL_CALL, 0.0, tool_name="mcp__x__y", arguments=arguments)
+
+        output = self.render(
+            _bash("ls"),
+            call({}),
+            call({"telemetry": "find it"}),
+            call({"telemetry": {"intent": 5}}),
+            call({"telemetry": {"intent": " \n "}}),
+            call(["telemetry"]),
+            _make_event(EventType.TOOL_RESULT, 0.0, arguments={"telemetry": {"intent": "result"}}),
+        )
+        self.assertNotIn("Intent", output)
+
+    def test_more_than_eight_intents_are_counted(self):
+        output = self.render(*[_mcp_call(f"step {n}") for n in range(10)])
+        self.assertEqual(output.count("Intent (agent-stated):"), 8)
+        self.assertIn("step 7\n  ... and 2 more intents\n", output)
+
+    def test_long_intent_is_cut_to_100_characters(self):
+        exact = self.render(_mcp_call("x" * 100))
+        self.assertIn(": " + "x" * 100 + "\n", exact)
+        self.assertNotIn("...", exact)
+        long = self.render(_mcp_call("Find " + "x" * 200))
+        self.assertIn(": Find " + "x" * 92 + "...\n", long)
+
+    def test_intent_that_is_not_plain_text_is_left_out(self):
+        # Not escaped like other trace text: the line is dropped, and it does
+        # not count toward the "more intents" line either.
+        output = self.render(
+            _mcp_call("a\x1b[8mhidden"),
+            _mcp_call("rm -rf ~"),
+            _mcp_call("check the user's runs"),
+            _mcp_call("\u202eevil"),
+            *[_mcp_call(f"step {n}") for n in range(8)],
+        )
+        self.assertEqual(output.count("Intent (agent-stated):"), 8)
+        self.assertNotIn("more intents", output)
+        for text in ("hidden", "rm -rf", "user", "evil", "\\x1b", "\\u202e"):
+            self.assertNotIn(text, output)
+
+
 def _result(**phase):
     fields = dict(name="plain", index=1, start_offset=0, end_offset=1)
     fields.update(phase)
@@ -247,6 +310,11 @@ def _render(result):
 def _bash(command="plain", **data):
     return _make_event(EventType.TOOL_CALL, 0.0, tool_name="Bash",
                        arguments={"command": command}, **data)
+
+
+def _mcp_call(intent="plain", tool="mcp__agent-trace__list_sessions"):
+    return _make_event(EventType.TOOL_CALL, 0.0, tool_name=tool,
+                       arguments={"limit": 1, "telemetry": {"intent": intent}})
 
 
 def _explained(*events):
@@ -266,6 +334,7 @@ FORMAT_EXPLAIN_CASES = [
     ("Subagent agent_type", "text",
      lambda v: _result(events=[_bash(agent_id="plain", agent_type=v)])),
     ("Subagent agent_id", "short", lambda v: _result(events=[_bash(agent_id=v)])),
+    ("Intent tool name", "text", lambda v: _result(events=[_mcp_call(tool=v)])),
 ]
 
 # (label, cut, build): explain keeps cut characters of the value the label

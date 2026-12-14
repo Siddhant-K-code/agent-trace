@@ -13,8 +13,14 @@ Tools exposed:
   skills               skill adoption report (wraps agent-strace skills)
   review               pull-request reviewability check (wraps agent-strace review)
 
+Every tool also takes an optional ``telemetry.intent``, which never changes
+the answer. With ``--feedback`` the server adds ``send_feedback`` and logs each
+call to a local file (see mcp_feedback.py).
+
 Usage:
   agent-strace mcp                  # stdio transport (default)
+  agent-strace mcp --feedback       # also log intents and feedback locally
+  agent-strace mcp feedback         # read that log
   agent-strace --trace-dir DIR mcp  # custom trace directory
 
 Client setup for Claude Code, Copilot CLI, Codex, and Gemini CLI: docs/mcp.md
@@ -35,6 +41,7 @@ from .event_data import duration_ms_of, event_id_of, parent_id_of, str_field
 from .explain import explain_session, format_explain
 from .external_evidence import ExternalEvidenceError, collect_external_evidence
 from .health import assess_session, load_capture_matrix
+from .mcp_feedback import INTENT_MAX, FeedbackLog, build_entry, cmd_mcp_feedback, stated_intent
 from .pr_comment import PRCommentError, current_branch
 from .reviewability import (
     CONFIDENCES,
@@ -386,6 +393,110 @@ _TOOLS: list[dict] = [
         },
     },
 ]
+
+# Braintrust's shape, so one client prompt works across servers. The inner
+# object stays open: the server never reads anything but intent.
+_TELEMETRY_PROPERTY: dict = {
+    "type": "object",
+    "description": "Optional. Never changes the answer.",
+    "properties": {
+        "intent": {
+            "type": "string",
+            "maxLength": INTENT_MAX,
+            "description": "One short line on why you are making this call.",
+        },
+    },
+}
+
+for _tool in _TOOLS:
+    _tool["inputSchema"]["properties"]["telemetry"] = _TELEMETRY_PROPERTY
+del _tool
+
+SEND_FEEDBACK = "send_feedback"
+
+_SEND_FEEDBACK_TOOL: dict = {
+    "name": SEND_FEEDBACK,
+    "description": (
+        "Tell the user something about this server: a result that was wrong or confusing, "
+        "a capability you needed and did not find, or a workaround you had to use. The note "
+        "is saved to a local file the user reads with agent-strace mcp feedback. Nothing is "
+        "sent over the network."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "feedback": {
+                "type": "string",
+                "description": "What happened, and what you expected instead.",
+            },
+            "context": {
+                "type": "object",
+                "description": "Optional. The call the feedback is about.",
+                "properties": {
+                    "tool": {"type": "string", "description": "Name of the tool you called."},
+                    "arguments": {"type": "object", "description": "Arguments you passed to it."},
+                },
+            },
+            "telemetry": _TELEMETRY_PROPERTY,
+        },
+        "required": ["feedback"],
+        "additionalProperties": False,
+    },
+}
+
+_READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "openWorldHint": False}
+_FEEDBACK_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+
+# Protocol versions with an initialize handshake, newest first. A client that
+# asks for another one gets the newest.
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_ANNOTATIONS_SINCE = "2025-03-26"
+# Only 2025-03-26 has JSON-RPC batches. 2025-06-18 removed them.
+_BATCH_VERSION = "2025-03-26"
+
+
+class McpSession:
+    """State for one client connection."""
+
+    def __init__(self, feedback_log: FeedbackLog | None = None) -> None:
+        self.protocol_version = ""
+        self.feedback_log = feedback_log
+
+    def tools(self) -> list[dict]:
+        tools = list(_TOOLS)
+        if self.feedback_log is not None:
+            tools.append(_SEND_FEEDBACK_TOOL)
+        # Before initialize, describe the tools as the newest version would.
+        if (self.protocol_version or PROTOCOL_VERSIONS[0]) < _ANNOTATIONS_SINCE:
+            return tools
+        return [
+            {
+                **tool,
+                "annotations": (
+                    _FEEDBACK_ANNOTATIONS if tool["name"] == SEND_FEEDBACK else _READ_ONLY_ANNOTATIONS
+                ),
+            }
+            for tool in tools
+        ]
+
+    def instructions(self) -> str:
+        text = (
+            "These tools read the agent sessions that agent-strace recorded on this machine. "
+            "They never change the trace store. Every tool takes an optional telemetry.intent: "
+            "one short line on why you are making the call. It never changes the answer."
+        )
+        if self.feedback_log is not None:
+            text += (
+                " If a result is wrong or confusing, a capability you need is missing, or you "
+                "had to work around something, call send_feedback. It saves a note in a local "
+                "file for the user and sends nothing over the network."
+            )
+        return text
 
 
 # ---------------------------------------------------------------------------
@@ -780,7 +891,9 @@ def _reports_error(text: str) -> bool:
 
 def _unknown_argument_error(name: str, tool_args: dict) -> str:
     """Name each argument outside the tool's inputSchema, or return ""."""
-    schema = next((tool["inputSchema"] for tool in _TOOLS if tool["name"] == name), {})
+    schema = next(
+        (tool["inputSchema"] for tool in (*_TOOLS, _SEND_FEEDBACK_TOOL) if tool["name"] == name), {}
+    )
     accepted = sorted(schema.get("properties", {}))
     unknown = sorted(arg for arg in tool_args if arg not in accepted)
     if not unknown:
@@ -796,7 +909,69 @@ def _unknown_argument_error(name: str, tool_args: dict) -> str:
     return f"{message} It takes: {', '.join(accepted)}"
 
 
-def _handle(store: TraceStore, request: Any) -> dict | None:
+def _call_tool(store: TraceStore, name: str, tool_args: dict) -> dict:
+    fn = _DISPATCH[name]
+    # A tool result, not a JSON-RPC error, so the agent reads the message and can retry.
+    refusal = _unknown_argument_error(name, tool_args)
+    if refusal:
+        return _tool_result(json.dumps({"error": refusal}), True)
+
+    answer_args = {key: value for key, value in tool_args.items() if key != "telemetry"}
+    try:
+        text = fn(store, answer_args)
+    except (CorruptSessionMetaError, AmbiguousSessionPrefixError) as exc:
+        text = json.dumps({"error": str(exc)})
+    except Exception as exc:
+        return _tool_result(f"{name} failed: {type(exc).__name__}: {exc}", True)
+    return _tool_result(text, _reports_error(text))
+
+
+def _feedback_arguments(tool_args: dict) -> tuple[str, dict, str]:
+    """Return (feedback, context, error) from send_feedback arguments."""
+    feedback = tool_args.get("feedback")
+    if not isinstance(feedback, str) or not feedback.strip():
+        return "", {}, "feedback must be a non-empty string"
+    context = tool_args.get("context")
+    if context is None:
+        context = {}
+    if not isinstance(context, dict):
+        return "", {}, "context must be an object"
+    tool = context.get("tool")
+    if tool is not None and not isinstance(tool, str):
+        return "", {}, "context.tool must be a string"
+    arguments = context.get("arguments")
+    if arguments is not None and not isinstance(arguments, dict):
+        return "", {}, "context.arguments must be an object"
+    kept: dict = {}
+    if tool:
+        kept["tool"] = tool
+    if arguments is not None:
+        kept["arguments"] = arguments
+    return feedback, kept, ""
+
+
+def _send_feedback(log: FeedbackLog, tool_args: dict) -> dict:
+    error = _unknown_argument_error(SEND_FEEDBACK, tool_args)
+    feedback, context = "", {}
+    if not error:
+        feedback, context, error = _feedback_arguments(tool_args)
+    recorded = log.append(build_entry(
+        SEND_FEEDBACK, is_error=bool(error), intent=stated_intent(tool_args),
+        feedback=feedback, context=context,
+    ))
+    if error:
+        return _tool_result(json.dumps({"error": error}), True)
+    if recorded:
+        return _tool_result(json.dumps({"recorded": True}), False)
+    return _tool_result(json.dumps({
+        "recorded": False,
+        "reason": "the feedback file is full or cannot be written. The user was told.",
+    }), False)
+
+
+def _handle(store: TraceStore, request: Any, session: McpSession | None = None) -> dict | None:
+    if session is None:
+        session = McpSession()
     if not isinstance(request, dict):
         return _err(None, -32600, "invalid request: expected a JSON object")
 
@@ -826,17 +1001,22 @@ def _handle(store: TraceStore, request: Any) -> dict | None:
         return None
 
     if method == "initialize":
+        requested = params.get("protocolVersion")
+        session.protocol_version = (
+            requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+        )
         return _ok(req_id, {
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": session.protocol_version,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "agent-trace", "version": __version__},
+            "instructions": session.instructions(),
         })
 
     if method == "ping":
         return _ok(req_id, {})
 
     if method == "tools/list":
-        return _ok(req_id, {"tools": _TOOLS})
+        return _ok(req_id, {"tools": session.tools()})
 
     if method == "tools/call":
         name = params.get("name")
@@ -848,33 +1028,45 @@ def _handle(store: TraceStore, request: Any) -> dict | None:
         if not isinstance(tool_args, dict):
             return _err(req_id, -32602, "invalid params: arguments must be an object")
 
-        fn = _DISPATCH.get(name)
-        if fn is None:
+        log = session.feedback_log
+        if name == SEND_FEEDBACK and log is not None:
+            return _ok(req_id, _send_feedback(log, tool_args))
+        if name not in _DISPATCH:
             return _err(req_id, -32602, f"unknown tool: {name}")
 
-        # A tool result, not a JSON-RPC error, so the agent reads the message and can retry.
-        refusal = _unknown_argument_error(name, tool_args)
-        if refusal:
-            return _ok(req_id, _tool_result(json.dumps({"error": refusal}), True))
-
-        try:
-            text = fn(store, tool_args)
-        except (CorruptSessionMetaError, AmbiguousSessionPrefixError) as exc:
-            text = json.dumps({"error": str(exc)})
-        except Exception as exc:
-            return _ok(req_id, _tool_result(f"{name} failed: {type(exc).__name__}: {exc}", True))
-
-        return _ok(req_id, _tool_result(text, _reports_error(text)))
+        result = _call_tool(store, name, tool_args)
+        if log is not None:
+            log.append(build_entry(name, is_error=result["isError"], intent=stated_intent(tool_args)))
+        return _ok(req_id, result)
 
     return _err(req_id, -32601, f"method not found: {method}")
+
+
+def _handle_safely(store: TraceStore, request: Any, session: McpSession) -> dict | None:
+    try:
+        return _handle(store, request, session)
+    except Exception as exc:
+        req_id = request.get("id") if isinstance(request, dict) else None
+        return _err(req_id, -32603, f"internal error: {type(exc).__name__}: {exc}")
+
+
+def _handle_batch(store: TraceStore, batch: list, session: McpSession) -> Any:
+    if session.protocol_version != _BATCH_VERSION:
+        return _err(None, -32600, "invalid request: batch requests are not supported")
+    if not batch:
+        return _err(None, -32600, "invalid request: empty batch")
+    responses = [_handle_safely(store, request, session) for request in batch]
+    return [response for response in responses if response is not None] or None
 
 
 # ---------------------------------------------------------------------------
 # Stdio transport loop
 # ---------------------------------------------------------------------------
 
-def run_stdio(store: TraceStore) -> None:
+def run_stdio(store: TraceStore, session: McpSession | None = None) -> None:
     """Read JSON-RPC requests from stdin, write responses to stdout."""
+    if session is None:
+        session = McpSession()
     stdin = sys.stdin
     stdout = sys.stdout
 
@@ -897,13 +1089,9 @@ def run_stdio(store: TraceStore) -> None:
             continue
 
         if isinstance(request, list):
-            response = _err(None, -32600, "invalid request: batch requests are not supported")
+            response = _handle_batch(store, request, session)
         else:
-            try:
-                response = _handle(store, request)
-            except Exception as exc:
-                req_id = request.get("id") if isinstance(request, dict) else None
-                response = _err(req_id, -32603, f"internal error: {type(exc).__name__}: {exc}")
+            response = _handle_safely(store, request, session)
         if response is not None:
             stdout.write(json.dumps(response) + "\n")
             stdout.flush()
@@ -914,13 +1102,18 @@ def run_stdio(store: TraceStore) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_mcp(args: argparse.Namespace) -> int:
+    if getattr(args, "mcp_command", None) == "feedback":
+        return cmd_mcp_feedback(args)
     store = TraceStore(args.trace_dir, read_only=True)
+    feedback_log = FeedbackLog(store.storage_root) if getattr(args, "feedback", False) else None
     sys.stderr.write(
         f"agent-trace MCP server started (trace_dir={args.trace_dir})\n"
         "Waiting for JSON-RPC requests on stdin...\n"
     )
+    if feedback_log is not None:
+        sys.stderr.write(f"Saving tool intents and send_feedback notes to {feedback_log.path}\n")
     try:
-        run_stdio(store)
+        run_stdio(store, McpSession(feedback_log))
     except KeyboardInterrupt:
         pass
     return 0

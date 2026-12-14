@@ -81,7 +81,7 @@ Traces keep the raw text, which can hold escape codes and line breaks.
 `team-report`, `regression`, `annotate --list`, `optimize`, `audit`,
 `audit-readiness`, `verify`, `policy generate`, `policy backtest`,
 `policy diff`, `policy coverage`, `mcp-scan`, `a2a-tree`, `why`, `timeline`,
-`diff`, `compare`, `postmortem`, `stats`, `list`, `import --discover` and the record types in the `import` summary show each character that
+`diff`, `compare`, `postmortem`, `stats`, `list`, `mcp feedback`, `import --discover` and the record types in the `import` summary show each character that
 Python's `str.isprintable()` rejects as its escape, such as `\x1b`, `\n` or
 `\u202e`, so recorded text cannot move the cursor, hide a command or write to
 the clipboard. `pr-comment` posts
@@ -89,19 +89,22 @@ the same escapes, so a bidi control cannot make one path look like another on
 the pull request. In the Markdown from `review --format markdown` and
 `pr-comment`, CR and LF show as spaces. In prompts, responses, tool output,
 error messages, reasons, annotation notes, cluster descriptions, `standup`
-uncertainty lines, phase names, hint phrases, test results, A2A tasks and the
+uncertainty lines, phase names, hint phrases, test results, A2A tasks, the
+`mcp feedback` text, intent and arguments, and the
 `postmortem` root cause and recommendations, each run of whitespace shows as
 one space instead. The `optimize` preview splits the proposed addition at LF
 only, as `--apply` writes it, and shows each line on its own `+` line, so a CR
 or U+2028 shows as an escape. The prompt that `compare --rerun` prints keeps
 its lines and indentation, and shows each backslash as `\\`, so its escapes
 read back to the exact prompt. The agent-stated purpose and goal lines in
-`replay`, `explain` and `review` are stricter: text that is not
+`replay`, `explain` and `review`, and the agent-stated intent lines in
+`explain`, are stricter: text that is not
 [short plain text](review.md#the-agents-stated-goal) is left out, not escaped.
 `inspect`, `approval show`,
 `review --format json`, `cognitive-debt --format json`,
 `regression --format json`, `annotate --list --export-format json`,
-`timeline --format json` and `compare --format json` print JSON with the raw
+`timeline --format json`, `compare --format json` and
+`mcp feedback --format json` print JSON with the raw
 text. Every JSON and CSV output keeps the raw text, and so do the fingerprint
 files that `fingerprint --output` and `drift --save-baseline` write, and the
 `postmortem.md` file that `postmortem` writes. `export --format csv`,
@@ -1269,7 +1272,7 @@ the default model, so it ends at that command's session total. For a session
 ```
 agent-strace explain [session-id]
 ```
-Plain-English phase breakdown: what the agent did, files touched, retries, wasted time. Each phase lists the Codex subagents that ran in it with their tool counts. No LLM required. On a terminal, it ends with the same `agent-strace review <id>` line as [`replay`](#replay).
+Plain-English phase breakdown: what the agent did, files touched, retries, wasted time. Each phase lists the Codex subagents that ran in it with their tool counts. When a recorded MCP call carries `arguments.telemetry.intent`, the phase shows it as `Intent (agent-stated): <tool>: <intent>`, up to 8 per phase, when the intent is [short plain text](review.md#the-agents-stated-goal). The agent wrote it, so it is what the agent said it meant to do, not something the trace proves. No LLM required. On a terminal, it ends with the same `agent-strace review <id>` line as [`replay`](#replay).
 
 When the agent gave a `bash` call a `description`, as Claude Code and Copilot CLI do, a `Purpose (agent-stated): <description>` line follows its `Ran:` line. When the session states a goal with Entire's `echo "Entire-Session-Intent: <goal>"`, or was read from an Entire checkpoint that holds one, a `Goal (agent-stated, unverified): <goal>` line follows the `Session:` line, and the echo is not listed as a command. Both are the agent's own words and are shown only when they are [short plain text](review.md#the-agents-stated-goal).
 
@@ -1279,9 +1282,22 @@ When the agent gave a `bash` call a `description`, as Claude Code and Copilot CL
 
 ### `mcp`
 ```
-agent-strace mcp [--transport stdio]
+agent-strace mcp [--transport stdio] [--feedback]
+agent-strace mcp feedback [--format text|json] [--issue-url N]
 ```
-Start an MCP server that exposes your session store as queryable tools for a debugging agent: `list_sessions`, `get_session`, `search_events`, `get_session_summary`, `diff_sessions`, `health`, `skills`, and `review`. Read-only. Use the global `--trace-dir` (`agent-strace --trace-dir DIR mcp`) or `AGENT_TRACE_DIR` to pick the store. Client setup for Claude Code, Copilot CLI, Codex, and Gemini CLI: [mcp.md](mcp.md).
+Start an MCP server that exposes your session store as queryable tools for a debugging agent: `list_sessions`, `get_session`, `search_events`, `get_session_summary`, `diff_sessions`, `health`, `skills`, and `review`. Read-only. Use the global `--trace-dir` (`agent-strace --trace-dir DIR mcp`) or `AGENT_TRACE_DIR` to pick the store. Every tool takes an optional `telemetry.intent` that never changes the answer. Client setup for Claude Code, Copilot CLI, Codex, and Gemini CLI: [mcp.md](mcp.md).
+
+| Flag | Description |
+|---|---|
+| `--transport stdio` | Transport. stdio is the only one |
+| `--feedback` | Add a `send_feedback` tool and append one redacted, capped JSON line per tool call to `<trace-dir>/mcp-feedback.jsonl`. Local only, stops at 1 MiB. See [Feedback](mcp.md#feedback) |
+
+`agent-strace mcp feedback` lists that file, newest first and numbered.
+
+| Flag | Description |
+|---|---|
+| `--format text\|json` | Output format (default: `text`). `json` adds each entry's `number` |
+| `--issue-url N` | Print a prefilled GitHub issue URL for entry N, built locally from the redacted text. It only prints the URL. Exits 1 if there is no entry N |
 
 ### `telemetry`
 ```

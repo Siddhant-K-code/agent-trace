@@ -11,9 +11,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from agent_trace.mcp_feedback import FEEDBACK_FILE, FeedbackLog
 from agent_trace.mcp_server import (
     _DISPATCH,
     _TOOLS,
+    PROTOCOL_VERSIONS,
+    McpSession,
     _handle,
     _tool_diff_sessions,
     _tool_get_session,
@@ -1079,7 +1082,7 @@ class TestReadOnlyStore(unittest.TestCase):
         trace_dir = root / ".agent-traces"
         seen = {}
 
-        def fake_run(store):
+        def fake_run(store, session=None):
             seen["read_only"] = store.read_only
             _handle(store, _rpc("tools/call", {"name": "list_sessions", "arguments": {}}))
             _handle(store, _rpc("tools/call", {"name": "skills", "arguments": {}}))
@@ -1106,7 +1109,7 @@ class TestUnknownArguments(unittest.TestCase):
     """A tool refuses an argument its inputSchema does not list, and does not run."""
 
     REVIEW_TAKES = ("agent_trace_records, branch, commits, config, coverage, disclosure, fail_on, "
-                    "findings, format, min_confidence, otel_logs, pr_body, session_ids")
+                    "findings, format, min_confidence, otel_logs, pr_body, session_ids, telemetry")
 
     def setUp(self):
         self.store = _make_store()
@@ -1135,19 +1138,19 @@ class TestUnknownArguments(unittest.TestCase):
     def test_health_refuses_sesion_id_and_suggests_session_id(self):
         self.assertEqual(
             self._refusal("health", {"sesion_id": "args-0001"}),
-            "health does not take sesion_id. Did you mean session_id? It takes: session_id",
+            "health does not take sesion_id. Did you mean session_id? It takes: session_id, telemetry",
         )
 
     def test_argument_names_match_exactly(self):
         self.assertEqual(
             self._refusal("health", {"Session_ID": "args-0001"}),
-            "health does not take Session_ID. Did you mean session_id? It takes: session_id",
+            "health does not take Session_ID. Did you mean session_id? It takes: session_id, telemetry",
         )
 
     def test_list_sessions_refuses_agent_name_and_suggests_agent(self):
         self.assertEqual(
             self._refusal("list_sessions", {"agent_name": "claude"}),
-            "list_sessions does not take agent_name. Did you mean agent? It takes: agent, limit",
+            "list_sessions does not take agent_name. Did you mean agent? It takes: agent, limit, telemetry",
         )
 
     def test_every_tool_refuses_an_unknown_argument_without_running(self):
@@ -1169,7 +1172,7 @@ class TestUnknownArguments(unittest.TestCase):
             self._refusal("search_events", {"toolName": "Bash", "sessionId": "args-0001"}),
             "search_events does not take sessionId, toolName. Did you mean session_id for "
             "sessionId, tool_name for toolName? It takes: exit_code, file_path, has_error, "
-            "limit, session_id, tool_name",
+            "limit, session_id, telemetry, tool_name",
         )
         self.assertEqual(
             self._refusal("review", {"zz_unknown": 1, "session_id": "args-0001"}),
@@ -1189,4 +1192,304 @@ class TestUnknownArguments(unittest.TestCase):
                 with patch.dict(_DISPATCH, {name: handler}):
                     self.assertIs(self._call(name, nulls)["isError"], False)
                     self._refusal(name, {**nulls, "zz_unknown": None})
-                handler.assert_called_once_with(self.store, nulls)
+                answer_args = {key: None for key in nulls if key != "telemetry"}
+                handler.assert_called_once_with(self.store, answer_args)
+
+
+# ---------------------------------------------------------------------------
+# telemetry.intent, version negotiation, annotations, send_feedback (#740)
+# ---------------------------------------------------------------------------
+
+def _stdio(store: TraceStore, requests: list, session: McpSession | None = None) -> list:
+    from agent_trace.mcp_server import run_stdio
+    lines = "".join(json.dumps(request) + "\n" for request in requests)
+    out = io.StringIO()
+    with patch("sys.stdin", io.StringIO(lines)), patch("sys.stdout", out):
+        run_stdio(store, session)
+    return [json.loads(line) for line in out.getvalue().splitlines()]
+
+
+def _initialize(version: str | None) -> dict:
+    params = {} if version is None else {"protocolVersion": version}
+    return _rpc("initialize", params, req_id=0)
+
+
+class TestTelemetryIntent(unittest.TestCase):
+    """Every tool takes telemetry.intent and answers exactly as it would without it."""
+
+    def setUp(self):
+        self.store = _make_store()
+        self.addCleanup(shutil.rmtree, self.store.base_dir, True)
+        _add_session(self.store, "intent-0001", events=[_tool_call("Bash")], agent_name="claude-code")
+
+    def _answer(self, name: str, arguments: dict) -> dict:
+        return _handle(self.store, _rpc("tools/call", {"name": name, "arguments": arguments}))["result"]
+
+    def test_every_schema_lists_telemetry_and_stays_closed(self):
+        for tool in _TOOLS:
+            with self.subTest(tool=tool["name"]):
+                schema = tool["inputSchema"]
+                self.assertIs(schema["additionalProperties"], False)
+                intent = schema["properties"]["telemetry"]["properties"]["intent"]
+                self.assertEqual(intent, {**intent, "type": "string", "maxLength": 500})
+                self.assertNotIn("telemetry", schema.get("required", []))
+
+    def test_intent_does_not_change_the_answer(self):
+        calls = [
+            ("list_sessions", {}),
+            ("get_session", {"session_id": "intent-0001"}),
+            ("search_events", {"tool_name": "Bash"}),
+            ("health", {"session_id": "intent-0001"}),
+            ("get_session", {"session_id": "missing"}),
+        ]
+        for name, arguments in calls:
+            with self.subTest(tool=name, arguments=arguments):
+                plain = self._answer(name, arguments)
+                stated = self._answer(name, {**arguments, "telemetry": {"intent": "check the last run"}})
+                self.assertEqual(stated, plain)
+
+    def test_a_malformed_telemetry_value_is_not_refused(self):
+        plain = self._answer("list_sessions", {})
+        for telemetry in (None, "why", 5, [], {"intent": 7}, {"intent": "x" * 5000, "other": 1}):
+            with self.subTest(telemetry=telemetry):
+                self.assertEqual(self._answer("list_sessions", {"telemetry": telemetry}), plain)
+
+    def test_other_unknown_arguments_are_still_refused(self):
+        result = self._answer("list_sessions", {"telemetry": {"intent": "x"}, "agent_name": "claude"})
+        self.assertIs(result["isError"], True)
+        self.assertIn("does not take agent_name", result["content"][0]["text"])
+
+
+class TestProtocolNegotiation(unittest.TestCase):
+    def setUp(self):
+        self.store = _make_store()
+        self.addCleanup(shutil.rmtree, self.store.base_dir, True)
+
+    def _negotiate(self, version, session=None):
+        session = session or McpSession()
+        result = _handle(self.store, _initialize(version), session)["result"]
+        return session, result
+
+    def _tools(self, session):
+        return _handle(self.store, _rpc("tools/list", {}), session)["result"]["tools"]
+
+    def test_initialize_answers_a_supported_version_with_itself(self):
+        self.assertEqual(PROTOCOL_VERSIONS, ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"))
+        for version in PROTOCOL_VERSIONS:
+            with self.subTest(version=version):
+                session, result = self._negotiate(version)
+                self.assertEqual(result["protocolVersion"], version)
+                self.assertEqual(session.protocol_version, version)
+
+    def test_unknown_or_missing_version_gets_the_newest(self):
+        for version in (None, "2099-01-01", "", 20250326, "2025-03-26 "):
+            with self.subTest(version=version):
+                _, result = self._negotiate(version)
+                self.assertEqual(result["protocolVersion"], "2025-11-25")
+
+    def test_annotations_follow_the_negotiated_version(self):
+        session, _ = self._negotiate("2024-11-05")
+        self.assertTrue(all("annotations" not in tool for tool in self._tools(session)))
+        for version in ("2025-03-26", "2025-06-18", "2025-11-25", None):
+            with self.subTest(version=version):
+                session, _ = self._negotiate(version)
+                for tool in self._tools(session):
+                    self.assertEqual(tool["annotations"], {"readOnlyHint": True, "openWorldHint": False})
+
+    def test_tools_list_before_initialize_describes_the_newest_version(self):
+        tools = self._tools(McpSession())
+        self.assertEqual(len(tools), 8)
+        self.assertTrue(all(tool["annotations"]["readOnlyHint"] for tool in tools))
+        self.assertTrue(all("annotations" not in tool for tool in _TOOLS))
+
+    def test_instructions_name_telemetry_and_only_mention_send_feedback_with_the_flag(self):
+        _, plain = self._negotiate("2024-11-05")
+        self.assertIn("telemetry.intent", plain["instructions"])
+        self.assertIn("never change the trace store", plain["instructions"])
+        self.assertNotIn("send_feedback", plain["instructions"])
+        log = FeedbackLog(self.store.base_dir)
+        _, with_feedback = self._negotiate("2024-11-05", McpSession(log))
+        self.assertIn("send_feedback", with_feedback["instructions"])
+        self.assertIn("sends nothing over the network", with_feedback["instructions"])
+
+    def test_batch_is_answered_after_2025_03_26(self):
+        responses = _stdio(self.store, [
+            _initialize("2025-03-26"),
+            [
+                _rpc("ping", {}, req_id=1),
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                _rpc("tools/call", {"name": "list_sessions", "arguments": {"telemetry": {"intent": "x"}}}, req_id=2),
+                _rpc("nope", {}, req_id=3),
+            ],
+            [{"jsonrpc": "2.0", "method": "notifications/initialized"}],
+            _rpc("ping", {}, req_id=4),
+        ])
+        self.assertEqual(len(responses), 3)
+        batch = responses[1]
+        self.assertEqual([r["id"] for r in batch], [1, 2, 3])
+        self.assertEqual(batch[0]["result"], {})
+        self.assertIs(batch[1]["result"]["isError"], False)
+        self.assertEqual(batch[2]["error"]["code"], -32601)
+        self.assertEqual(responses[2]["id"], 4)
+
+    def test_empty_batch_is_invalid_after_2025_03_26(self):
+        responses = _stdio(self.store, [_initialize("2025-03-26"), []])
+        self.assertEqual(responses[1]["error"]["code"], -32600)
+
+    def test_batch_is_refused_under_every_other_version(self):
+        batch = [_rpc("ping", {}, req_id=1)]
+        refused = {"jsonrpc": "2.0", "id": None,
+                   "error": {"code": -32600, "message": "invalid request: batch requests are not supported"}}
+        for version in ("2024-11-05", "2025-06-18", "2025-11-25", "2099-01-01"):
+            with self.subTest(version=version):
+                responses = _stdio(self.store, [_initialize(version), batch])
+                self.assertEqual(responses[1], refused)
+        with self.subTest(version="before initialize"):
+            self.assertEqual(_stdio(self.store, [batch]), [refused])
+
+
+class TestSendFeedback(unittest.TestCase):
+    def setUp(self):
+        self.store = _make_store()
+        self.addCleanup(shutil.rmtree, self.store.base_dir, True)
+        _add_session(self.store, "fb-0001", events=[_tool_call("Bash")])
+        self.log_dir = self.store.base_dir / "log"
+        self.log = FeedbackLog(self.log_dir)
+        self.session = McpSession(self.log)
+
+    def _call(self, name, arguments, session=None):
+        return _handle(self.store, _rpc("tools/call", {"name": name, "arguments": arguments}),
+                       session or self.session)
+
+    def _feedback(self, arguments):
+        result = self._call("send_feedback", arguments)["result"]
+        return result["isError"], json.loads(result["content"][0]["text"])
+
+    def _lines(self):
+        path = self.log_dir / FEEDBACK_FILE
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_without_the_flag_there_is_no_send_feedback_and_no_file(self):
+        session = McpSession()
+        names = [t["name"] for t in _handle(self.store, _rpc("tools/list", {}), session)["result"]["tools"]]
+        self.assertNotIn("send_feedback", names)
+        response = self._call("send_feedback", {"feedback": "x"}, session)
+        self.assertEqual(response["error"]["code"], -32602)
+        self._call("list_sessions", {"telemetry": {"intent": "why"}}, session)
+        self.assertFalse(self.log_dir.exists())
+        self.assertFalse((self.store.base_dir / FEEDBACK_FILE).exists())
+
+    def test_tools_list_adds_send_feedback_with_its_annotations(self):
+        tools = _handle(self.store, _rpc("tools/list", {}), self.session)["result"]["tools"]
+        self.assertEqual(len(tools), 9)
+        feedback = tools[-1]
+        self.assertEqual(feedback["name"], "send_feedback")
+        self.assertIs(feedback["inputSchema"]["additionalProperties"], False)
+        self.assertEqual(feedback["annotations"], {
+            "readOnlyHint": False, "destructiveHint": False,
+            "idempotentHint": False, "openWorldHint": False,
+        })
+        self.assertIn("Nothing is sent over the network", feedback["description"])
+        _handle(self.store, _initialize("2024-11-05"), self.session)
+        tools = _handle(self.store, _rpc("tools/list", {}), self.session)["result"]["tools"]
+        self.assertEqual(tools[-1]["name"], "send_feedback")
+        self.assertNotIn("annotations", tools[-1])
+
+    def test_each_call_is_logged_with_its_intent_and_answers_as_without_the_flag(self):
+        plain = _handle(self.store, _rpc("tools/call", {"name": "get_session", "arguments": {"session_id": "fb-0001"}}))
+        logged = self._call("get_session", {"session_id": "fb-0001", "telemetry": {"intent": " read it "}})
+        self.assertEqual(logged, plain)
+        self._call("get_session", {"session_id": "missing"})
+        self._call("health", {"bogus": 1, "telemetry": {"intent": "check"}})
+        lines = self._lines()
+        self.assertEqual([(e["tool"], e["is_error"], e.get("intent")) for e in lines], [
+            ("get_session", False, "read it"),
+            ("get_session", True, None),
+            ("health", True, "check"),
+        ])
+        for entry in lines:
+            self.assertEqual(set(entry) - {"intent"}, {"time", "tool", "is_error"})
+
+    def test_feedback_is_recorded_redacted_and_capped(self):
+        token = "ghp_" + "a" * 36
+        is_error, body = self._feedback({
+            "feedback": f"search_events has no text filter, token {token}",
+            "context": {"tool": "search_events", "arguments": {"query": token}},
+            "telemetry": {"intent": f"report it {token}"},
+        })
+        self.assertEqual((is_error, body), (False, {"recorded": True}))
+        entry = self._lines()[0]
+        self.assertNotIn(token, json.dumps(entry))
+        self.assertIn("[REDACTED", entry["feedback"])
+        self.assertIn("[REDACTED", entry["intent"])
+        self.assertEqual(entry["context"]["tool"], "search_events")
+        self.assertIn("[REDACTED", entry["context"]["arguments"]["query"])
+        self.assertNotIn("truncated", entry)
+
+        self._feedback({
+            "feedback": "word " * 1000,
+            "context": {"tool": "tool " * 60, "arguments": {"big": "word " * 1000}},
+            "telemetry": {"intent": "word " * 120},
+        })
+        entry = self._lines()[1]
+        self.assertEqual(len(entry["feedback"]), 2000)
+        self.assertEqual(len(entry["intent"]), 500)
+        self.assertEqual(len(entry["context"]["tool"]), 200)
+        self.assertIsInstance(entry["context"]["arguments"], str)
+        self.assertEqual(len(entry["context"]["arguments"]), 2000)
+        self.assertEqual(sorted(entry["truncated"]), ["context.arguments", "context.tool", "feedback", "intent"])
+
+    def test_invalid_feedback_is_an_error_result_and_logs_no_text(self):
+        cases = [
+            ({}, "feedback must be a non-empty string"),
+            ({"feedback": "  "}, "feedback must be a non-empty string"),
+            ({"feedback": 5}, "feedback must be a non-empty string"),
+            ({"feedback": "x", "context": "search_events"}, "context must be an object"),
+            ({"feedback": "x", "context": {"tool": 3}}, "context.tool must be a string"),
+            ({"feedback": "x", "context": {"arguments": [1]}}, "context.arguments must be an object"),
+            ({"feedback": "x", "note": "y"}, "send_feedback does not take note. It takes: context, feedback, telemetry"),
+        ]
+        for arguments, error in cases:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self._feedback(arguments), (True, {"error": error}))
+        lines = self._lines()
+        self.assertEqual(len(lines), len(cases))
+        for entry in lines:
+            self.assertEqual(entry["tool"], "send_feedback")
+            self.assertIs(entry["is_error"], True)
+            self.assertNotIn("feedback", entry)
+            self.assertNotIn("context", entry)
+
+    def test_full_file_stops_logging_once_and_tools_keep_answering(self):
+        self.log.max_bytes = 300
+        stderr = io.StringIO()
+        with patch("sys.stderr", stderr):
+            self.assertEqual(self._feedback({"feedback": "first"}), (False, {"recorded": True}))
+            is_error, body = self._feedback({"feedback": "x" * 400})
+            self.assertIs(is_error, False)
+            self.assertIs(body["recorded"], False)
+            self.assertIn("full", body["reason"])
+            self.assertEqual(self._feedback({"feedback": "short"})[1]["recorded"], False)
+            result = self._call("list_sessions", {})["result"]
+        self.assertIs(result["isError"], False)
+        self.assertEqual(len(self._lines()), 1)
+        self.assertEqual(stderr.getvalue().count("agent-strace mcp:"), 1)
+        self.assertIn("reached", stderr.getvalue())
+
+    def test_cmd_mcp_feedback_flag_keeps_the_store_read_only(self):
+        import argparse
+        from agent_trace import mcp_server
+        trace_dir = self.store.base_dir / "fresh"
+        seen = {}
+
+        def fake_run(store, session=None):
+            seen["read_only"] = store.read_only
+            seen["created_early"] = trace_dir.exists()
+            _handle(store, _rpc("tools/call", {"name": "list_sessions", "arguments": {}}), session)
+
+        stderr = io.StringIO()
+        with patch.object(mcp_server, "run_stdio", fake_run), patch("sys.stderr", stderr):
+            mcp_server.cmd_mcp(argparse.Namespace(trace_dir=str(trace_dir), feedback=True))
+        self.assertEqual(seen, {"read_only": True, "created_early": False})
+        self.assertIn(str(trace_dir / FEEDBACK_FILE), stderr.getvalue())
+        self.assertEqual(sorted(p.name for p in trace_dir.iterdir()), [".gitignore", FEEDBACK_FILE])
