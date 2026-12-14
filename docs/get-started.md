@@ -83,9 +83,9 @@ Pick your agent. Each one gets hooks that record its session events.
     agent-strace setup --cli gemini
     ```
 
-=== "Cursor"
+=== "Cursor (Grok Build)"
 
-    Run this in your project:
+    Run this in your project. Grok Build's Agents Window and terminal UI both read the file it writes, `.cursor/hooks.json`:
 
     ```bash
     agent-strace setup --cli cursor

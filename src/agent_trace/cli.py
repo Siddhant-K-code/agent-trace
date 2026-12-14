@@ -34,6 +34,8 @@ from .setup_verify import (
     codex_plugin_remove_commands,
     find_codex_plugins,
     find_copilot_plugins,
+    grok_build_claude_hook_files,
+    grok_build_cursor_hook_files,
     verify_claude_managed,
     verify_claude_setup,
     verify_codex_setup,
@@ -1263,6 +1265,7 @@ def _verify_claude_setup(args: argparse.Namespace) -> int:
     if not ok:
         for message in messages:
             sys.stderr.write(f"Setup verification failed: {message}\n")
+        _note_grok_build_double_hooks("claude")
         return 1
     lines = [
         "Claude Code static hook setup verified.",
@@ -1280,6 +1283,7 @@ def _verify_claude_setup(args: argparse.Namespace) -> int:
         "event; run a local session and inspect its trace to check actual capture.",
     ]
     sys.stdout.write("\n".join(lines) + "\n")
+    _note_grok_build_double_hooks("claude")
     if getattr(args, "live", False):
         return _verify_live_capture(args, "claude")
     return 0
@@ -1715,6 +1719,29 @@ def _write_cursor_hooks_config(args: argparse.Namespace) -> Path:
     hooks_path = config_dir / "hooks.json"
     hooks_path.write_text(json.dumps(_cursor_hooks_config(args), indent=2) + "\n", newline="\n")
     return hooks_path
+
+
+def _note_grok_build_double_hooks(cli: str) -> None:
+    """Warn when Grok Build would run both the Cursor and the Claude Code hooks."""
+    if cli == "all":
+        found = "This sets up both"
+    else:
+        project, home = Path.cwd(), Path.home()
+        if cli == "cursor":
+            kind, paths = "Claude Code", grok_build_claude_hook_files(project, home)
+        else:
+            kind, paths = "Cursor", grok_build_cursor_hook_files(project, home)
+        if not paths:
+            return
+        found = f"agent-strace {kind} hooks are already in {', '.join(str(p) for p in paths)}"
+    sys.stderr.write(
+        "\nGrok Build (formerly Cursor) runs .cursor/hooks.json and, by default, Claude Code "
+        f"hooks from .claude/settings.json and ~/.claude/settings.json. {found}, so Grok Build "
+        "can record one session twice, as cursor-agent and as claude-code. To keep one copy, "
+        "turn off its Claude Code import: in the Agents Window, Settings > Agents > "
+        "Third-Party Imports (this also drops imported Claude skills and plugins); in the "
+        "terminal UI, hooks = false under [compat.claude] in ~/.grok/config.toml.\n"
+    )
 
 
 def _write_copilot_hooks_config(args: argparse.Namespace) -> Path:
@@ -2192,7 +2219,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         )
     if cli in ("cursor", "all"):
         hooks_path = _write_cursor_hooks_config(args)
-        sys.stderr.write(f"Wrote Cursor hooks config: {hooks_path}\n")
+        sys.stderr.write(f"Wrote Cursor (Grok Build) hooks config: {hooks_path}\n")
     copilot_plugins: list[Path] = []
     if cli in ("copilot", "all"):
         copilot_plugins = find_copilot_plugins(_copilot_config_dir())
@@ -2255,7 +2282,10 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         sys.stderr.write(
             "For Cursor, MCP proxy tracing still captures MCP calls; native hooks "
             "capture only the prompt, shell, file-edit, and response events Cursor emits.\n"
+            "Grok Build's terminal UI runs project hooks only after /hooks-trust or --trust.\n"
         )
+    if cli in ("cursor", "claude", "all"):
+        _note_grok_build_double_hooks(cli)
     sys.stderr.write("Replay with: agent-strace replay\n")
 
 

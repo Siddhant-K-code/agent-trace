@@ -632,6 +632,58 @@ def _has_agenttrace_hooks(hooks: object) -> bool:
     )
 
 
+def _has_agenttrace_cursor_hooks(data: object) -> bool:
+    """True when a Cursor-format hooks.json (flat entries per event) runs agent-strace."""
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    return any(
+        isinstance(entry, dict)
+        and isinstance(entry.get("command"), str)
+        and _AGENTTRACE_COMMAND in _command_and_mode(entry["command"])[0]
+        for entries in hooks.values()
+        if isinstance(entries, list)
+        for entry in entries
+    )
+
+
+def _files_matching(paths: list[Path], matches: Callable[[object], bool]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for path in paths:
+        try:
+            key = path.resolve()
+        except (OSError, RuntimeError):
+            key = path
+        # The project and user paths are one file when run from the home directory.
+        if key in seen:
+            continue
+        seen.add(key)
+        if matches(_load_json(path)):
+            found.append(path)
+    return found
+
+
+def grok_build_claude_hook_files(project: Path, home: Path) -> list[Path]:
+    """Claude Code settings files with agent-trace hooks that Grok Build also runs."""
+    return _files_matching(
+        [
+            project / ".claude" / "settings.local.json",
+            project / ".claude" / "settings.json",
+            home / ".claude" / "settings.json",
+        ],
+        lambda data: isinstance(data, dict) and _has_agenttrace_hooks(data.get("hooks")),
+    )
+
+
+def grok_build_cursor_hook_files(project: Path, home: Path) -> list[Path]:
+    """Cursor hooks files with agent-trace hooks that Grok Build runs."""
+    return _files_matching(
+        [project / ".cursor" / "hooks.json", home / ".cursor" / "hooks.json"],
+        _has_agenttrace_cursor_hooks,
+    )
+
+
 def _only_agenttrace_hooks(data: object) -> bool:
     """True when a hooks file holds agent-trace hooks and nothing else."""
     if not isinstance(data, dict) or set(data) != {"hooks"}:
