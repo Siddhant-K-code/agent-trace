@@ -210,7 +210,17 @@ is turned off. The `session_start` the reader writes records the mode
 where event times came from: `transcript`, `checkpoint_created_at`, or
 `import_time` when the checkpoint gives no time. Without a compact transcript,
 each file in the session's `files_touched` list becomes a `file_write` with
-the source `entire files_touched`. A session is named the
+the source `entire files_touched`. Since Entire CLI 0.13.7, the transcript can
+hold the goal the agent stated with `echo "Entire-Session-Intent: <goal>"`
+and anchors that tie a commit to the turn that wrote it. The `session_start`
+records the latest goal as `session_intent`, whitespace collapsed and cut to
+200 characters as Entire cuts it, and the anchors as `entire_turn_anchors`, a
+list of `{"session": "<agent>:<id>", "turn": "<turn id>"}` in transcript
+order, without duplicates and at most 1,000. An anchor is dropped unless its
+session is `<agent>:<id>` and the agent, the ID and the turn are each 1 to 128
+letters, digits, `.`, `_` or `-`.
+Nothing grades either one yet; [`review`](review.md#the-agents-stated-goal)
+shows the goal in its text output. A session is named the
 way the agent's hooks name it, by the first 16 characters of the agent's own
 session ID, so a session captured by hooks and read from a checkpoint has one
 ID. Older Entire versions put the date before that ID; the dated and undated

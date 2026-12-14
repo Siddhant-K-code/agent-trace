@@ -641,6 +641,7 @@ def _session_outcome(
     final: list[dict[str, Any]],
     claim: Claim | None,
     tool_calls: int,
+    described_test: bool = False,
 ) -> tuple[str, str, str] | None:
     if claim is not None:
         for label in sorted({run["label"] for run in tests}):
@@ -655,6 +656,14 @@ def _session_outcome(
                 "claimed_after_failure", _exact(last),
                 f'The agent said "{claim.phrase}" after {label} failed{_code(last)}, '
                 f"and no later {label} run passed.",
+            )
+        if not tests and tool_calls and described_test:
+            # The agent's description only makes the finding less sure. The
+            # command or the description is never repeated here.
+            return (
+                "claimed_not_run", "low",
+                f'The agent said "{claim.phrase}". It described a command as a test run, '
+                "but agent-trace does not recognize it as one, so whether tests ran is unknown.",
             )
         if not tests and tool_calls:
             return (
@@ -676,15 +685,19 @@ def apply_crosscheck(
     tool_calls: int,
     ci: CIResult | None = None,
     reported_passed: bool = False,
+    described_test: bool = False,
 ) -> Any:
     """Return the validation *finding* with the claim and CI cross-check.
 
     *runs* are the session's runs in finish order, as assess_validation
     builds them. *reported_passed* says the finding reports that every last
     run passed without holding the runs, as a review note's ``present``
-    validation does. Only a ``ci_contradicts`` outcome changes the status:
-    ``present`` becomes ``partial``. With no claim, no session outcome and
-    no CI read, the finding comes back unchanged.
+    validation does. *described_test* says the agent described a shell
+    command as a test run; when no recognized test ran, it lowers a
+    ``claimed_not_run`` outcome to low confidence. Only a ``ci_contradicts``
+    outcome changes the status: ``present`` becomes ``partial``. With no
+    claim, no session outcome and no CI read, the finding comes back
+    unchanged.
     """
     tests = [run for run in runs if run["kind"] == "test"]
     latest: dict[str, dict[str, Any]] = {}
@@ -695,7 +708,7 @@ def apply_crosscheck(
     noted = reported_passed and not final
     all_passed = from_runs or noted
 
-    session = _session_outcome(tests, final, claim, tool_calls)
+    session = _session_outcome(tests, final, claim, tool_calls, described_test)
     outcome: tuple[str, str, str] | None = None
     if ci is not None and ci.state == "failed" and (claim is not None or all_passed):
         if claim is not None:
@@ -729,6 +742,8 @@ def apply_crosscheck(
     }
     if ci is not None:
         crosscheck["ci"] = ci.to_dict()
+    if outcome is not None and outcome[:2] == ("claimed_not_run", "low"):
+        crosscheck["described_test"] = True
     facts["crosscheck"] = crosscheck
     status = finding.status
     if outcome and outcome[0] == "ci_contradicts" and status == "present":

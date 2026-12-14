@@ -119,6 +119,7 @@ from .session_paths import (
 )
 from .runner_summary import SUMMARY_RUNNERS, summary_outcome
 from .shell_split import is_operator, split_tokens
+from .stated_purpose import describes_test, is_intent_marker, session_goal
 from .store import TraceStore, validate_stored_id
 
 SCHEMA_VERSION = 1
@@ -1272,7 +1273,18 @@ def assess_validation(sessions: Sequence[_Session], ci: CIResult | None = None) 
     :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
     """
     finding, runs, claim, tool_calls = _validation(sessions)
-    return apply_crosscheck(finding, runs, claim, tool_calls=tool_calls, ci=ci)
+    return apply_crosscheck(
+        finding, runs, claim, tool_calls=tool_calls, ci=ci,
+        described_test=_described_test(sessions),
+    )
+
+
+def _described_test(sessions: Sequence[_Session]) -> bool:
+    """True when the agent described a shell command in the sessions as a test run."""
+    return any(
+        describes_test(event) and not is_intent_marker(event)
+        for session in sessions for event in session.events
+    )
 
 
 def _validation(
@@ -1314,6 +1326,10 @@ def _validation(
             if _is_write(event):
                 writes.append((key, _normalise_path(_path_from_event(event), cwd)))
             if not _is_shell_call(event):
+                continue
+            if is_intent_marker(event):
+                # Stating the goal for Entire is not a command the reviewer
+                # needs counted. It stays in tool_calls.
                 continue
             writes.extend((key, path) for path in _shell_writes(event, cwd))
             shell_calls += 1
@@ -2176,6 +2192,14 @@ def _session_lines(sessions: Sequence[LinkedSession]) -> list[str]:
     return lines
 
 
+def _write_goal(report: ReviewReport, session_id: str, w: Callable[[str], object]) -> None:
+    """Write the goal the agent stated for a session. Text output only."""
+    assessed = report.assessed.get(session_id)
+    goal = session_goal(assessed[1]) if assessed else ""
+    if goal:
+        w(f"  Goal (agent-stated, unverified): {inert(goal)}\n")
+
+
 def format_text(report: ReviewReport, out: TextIO) -> None:
     w = out.write
     headline, detail = _headline(report)
@@ -2186,6 +2210,7 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
     if report.sessions:
         for linked in report.sessions:
             w(f"Session:   {inert(linked.session_id)} ({LINK_LABELS[linked.link]})\n")
+            _write_goal(report, linked.session_id, w)
     else:
         w(f"Session:   none ({LINK_LABELS['none']})\n")
     for linked in report.refused:

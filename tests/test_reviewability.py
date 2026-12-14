@@ -322,6 +322,56 @@ class TestFindings(_StoreCase):
         self.assertFalse(report.passed)
         self.assertEqual([f.name for f in report.failing], ["validation"])
 
+    def test_codex_command_without_description_keeps_the_cross_check(self):
+        b = _Builder(self.store, "codexjust001", agent="codex")
+        b.prompt()
+        b.tool("apply_patch", command="*** Begin Patch\n*** Update File: src/auth.py\n")
+        b.tool("exec_command", result="exit_code: 0", cmd=["bash", "-lc", "just test"])
+        b.add(EventType.ASSISTANT_RESPONSE, text="All tests pass.", hook_event="stop")
+        validation = self.finding(self.report(b.save()), "validation")
+        crosscheck = validation.facts["crosscheck"]
+        self.assertEqual((crosscheck["outcome"], crosscheck["confidence"]),
+                         ("claimed_not_run", "medium"))
+        self.assertNotIn("described_test", crosscheck)
+
+    def test_intent_marker_is_not_counted_as_a_command(self):
+        b = _Builder(self.store, "marker000001")
+        b.prompt()
+        b.tool("Bash", result="Entire-Session-Intent: Fix the auth check",
+               command='echo "Entire-Session-Intent: Fix the auth check"',
+               description="State the session goal for the test run")
+        b.add(EventType.ASSISTANT_RESPONSE, text="All tests pass.", hook_event="stop")
+        report = self.report(b.save())
+        validation = self.finding(report, "validation")
+        self.assertEqual((validation.status, validation.facts["shell_commands"]), ("missing", 0))
+        self.assertEqual(validation.detail.split(" The agent")[0],
+                         "No known test or check command among 0 shell commands.")
+        # The marker's description does not soften the cross-check.
+        self.assertEqual(validation.facts["crosscheck"]["confidence"], "medium")
+        self.assertFalse(report.passed)
+
+    def test_goal_is_shown_in_text_only(self):
+        b = _Builder(self.store, "goal00000001")
+        b.prompt()
+        b.tool("Bash", result="", command='echo "Entire-Session-Intent: Fix the auth check"')
+        b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        b.tool("Bash", result="exit_code: 0", command="python -m pytest -q",
+               description="Run the unit tests")
+        report = self.report(b.save(), _good_session(self.store))
+        out = io.StringIO()
+        format_text(report, out=out)
+        text = out.getvalue()
+        self.assertIn("Session:   goal00000001 (session git branch matches the PR branch)\n"
+                      "  Goal (agent-stated, unverified): Fix the auth check\n"
+                      "Session:   good0001aaaa", text)
+        self.assertEqual(text.count("Goal (agent-stated"), 1)
+        self.assertNotIn("Run the unit tests", text)
+        markdown = render_markdown(report)
+        dumped = json.dumps(report.to_dict())
+        for private in ("Fix the auth check", "Run the unit tests"):
+            self.assertNotIn(private, markdown)
+            self.assertNotIn(private, dumped)
+
     def test_failed_and_stale_validation_is_partial(self):
         b = _Builder(self.store, "failed000001")
         b.prompt()

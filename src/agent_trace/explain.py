@@ -21,6 +21,7 @@ from .event_data import (
 from .inert import inert
 from .models import EventType, TraceEvent, usable_number
 from .review_hint import maybe_print_review_hint
+from .stated_purpose import is_intent_marker, session_goal, stated_purpose
 from .store import TraceStore
 from .subagent import describe_subagent, in_session_subagents
 
@@ -41,6 +42,9 @@ class Phase:
     files_read: list[str] = field(default_factory=list)
     files_written: list[str] = field(default_factory=list)
     commands: list[str] = field(default_factory=list)
+    # What the agent said each command in ``commands`` was for, as it may be
+    # shown, or "". Same order as ``commands``.
+    command_purposes: list[str] = field(default_factory=list)
 
     @property
     def duration(self) -> float:
@@ -59,6 +63,8 @@ class ExplainResult:
     phases: list[Phase]
     total_retries: int
     wasted_seconds: float       # time spent in failed phases
+    # The session goal the agent stated, as it may be shown, or "".
+    goal: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -157,8 +163,9 @@ def _annotate_phase(phase: Phase) -> None:
 
             if name == "bash":
                 cmd = str(args.get("command", "")).strip()
-                if cmd:
+                if cmd and not is_intent_marker(event):
                     phase.commands.append(cmd)
+                    phase.command_purposes.append(stated_purpose(event))
                     seen_commands.append(cmd)
 
             elif name == "read":
@@ -205,7 +212,10 @@ def format_explain(result: ExplainResult, out: TextIO = sys.stdout) -> None:
     w = out.write
 
     w(f"\nSession: {result.session_id} "
-      f"({_fmt_duration(result.total_duration)}, {result.total_events} events)\n\n")
+      f"({_fmt_duration(result.total_duration)}, {result.total_events} events)\n")
+    if result.goal:
+        w(f"Goal (agent-stated, unverified): {inert(result.goal)}\n")
+    w("\n")
 
     for phase in result.phases:
         status = " — FAILED" if phase.failed else ""
@@ -238,6 +248,9 @@ def format_explain(result: ExplainResult, out: TextIO = sys.stdout) -> None:
                 elif phase.failed and i == len(phase.commands) - 1:
                     suffix = "  ← retry"
             w(f"  Ran: {inert(cmd_display)}{suffix}\n")
+            purpose = phase.command_purposes[i] if i < len(phase.command_purposes) else ""
+            if purpose:
+                w(f"    Purpose (agent-stated): {inert(purpose)}\n")
 
         if len(phase.commands) > 8:
             w(f"  ... and {len(phase.commands) - 8} more commands\n")
@@ -287,6 +300,7 @@ def explain_session(
         phases=phases,
         total_retries=total_retries,
         wasted_seconds=wasted_seconds,
+        goal=session_goal(events),
     )
 
 

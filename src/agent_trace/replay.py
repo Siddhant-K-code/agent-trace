@@ -34,6 +34,7 @@ from .models import (
     usable_text,
     usable_time,
 )
+from .stated_purpose import command_intent, display_text, stated_purpose
 from .store import TraceStore
 from .subagent import _returned_preview, _event_agent_id, subagent_label
 
@@ -199,6 +200,16 @@ def _tool_call_detail(tool_name: str, args: dict) -> str:
     return ", ".join(args.keys())
 
 
+def _stated_line(event: TraceEvent) -> str:
+    """What the agent said a shell call was for, or the goal a marker echo states."""
+    intent = command_intent(event)
+    if intent:
+        shown = display_text(intent)
+        return f"Session intent (agent-stated, unverified): {shown}" if shown else ""
+    purpose = stated_purpose(event)
+    return f"Purpose (agent-stated): {purpose}" if purpose else ""
+
+
 def _file_target(data: dict) -> str:
     for key in ("path", "file_path", "uri"):
         value = data.get(key)
@@ -233,6 +244,9 @@ def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
         detail = _tool_call_detail(name, args)
         if detail:
             parts.append(f"\n{C.GRAY}{'':>14}  {inert(detail)}{C.RESET}")
+        stated = _stated_line(event)
+        if stated:
+            parts.append(f"\n{C.GRAY}{'':>14}  {inert(stated)}{C.RESET}")
 
     elif event.event_type == EventType.TOOL_RESULT:
         name = event.data.get("tool_name", "")

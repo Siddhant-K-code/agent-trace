@@ -54,6 +54,7 @@ from .jsonl_import import _usable_session_id
 from .models import EventType, SessionMeta, TraceEvent
 from .pairing import link_response
 from .redact import redact_data_with_status, redact_value, redaction_enabled
+from .stated_purpose import normalise_intent
 from .store import TraceStore, refusal_reason
 from .transcript_import import _timestamp
 
@@ -80,9 +81,11 @@ MAX_PROMPT_CHARS = 16_000
 MAX_TEXT_CHARS = 2_000
 RESULT_HEAD_CHARS = 2_000
 RESULT_TAIL_CHARS = 6_000
+MAX_ANCHORS = 1_000
 
 _ROOT_MATCHES_PER_PATH = 8
 _SESSION_ID_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+_ANCHOR_PART = re.compile(r"[A-Za-z0-9._-]{1,128}")
 # Older Entire versions prefix the agent's session ID with the date.
 _DATED_SESSION_ID = re.compile(r"^\d{4}-\d{2}-\d{2}-(.+)$")
 # Wrappers Entire's compact converter strips from user text. Stripped again in
@@ -644,6 +647,43 @@ def session_id_for(
     return (SESSION_PREFIX + safe)[:128], ""
 
 
+def _anchor(block: dict[str, Any]) -> dict[str, str] | None:
+    """Return a turn anchor's session and turn, or None when either is not valid.
+
+    The session is ``<agent>:<agent session ID>``. Each part and the turn ID
+    are 1 to 128 of the characters Entire allows.
+    """
+    session, turn = block.get("session"), block.get("turn")
+    if not isinstance(session, str) or not isinstance(turn, str):
+        return None
+    agent, colon, agent_session = session.partition(":")
+    if not colon or not all(_ANCHOR_PART.fullmatch(part) for part in (agent, agent_session, turn)):
+        return None
+    return {"session": session, "turn": turn}
+
+
+def _intent_and_anchors(lines: Sequence[dict[str, Any]]) -> tuple[str, list[dict[str, str]]]:
+    """Return the session goal the agent stated last, and the transcript's turn anchors.
+
+    Entire writes a ``session_intent`` block after the tool call that ran
+    ``echo "Entire-Session-Intent: <goal>"``, and an ``anchor`` line for each
+    turn it can tie to the agent's own log. Anchors are kept in order, once
+    each, and are tied to a turn by its ID, never by position.
+    """
+    intent = ""
+    anchors: list[dict[str, str]] = []
+    for line in lines:
+        for block in _blocks(line):
+            block_type = block.get("type")
+            if block_type == "session_intent":
+                intent = normalise_intent(_text(block.get("text"))) or intent
+            elif block_type == "anchor" and line.get("type") == "anchor":
+                anchor = _anchor(block)
+                if anchor and anchor not in anchors and len(anchors) < MAX_ANCHORS:
+                    anchors.append(anchor)
+    return intent, anchors
+
+
 def _tokens(line: dict[str, Any]) -> int:
     # input_tokens excludes the cache counters; the 5m/1h splits are part of
     # cache_write_tokens, so they are not added.
@@ -758,6 +798,12 @@ def build_session(
     cli_version = parts[-1][0].summary.get("cli_version")
     if isinstance(cli_version, str) and cli_version:
         start_data["entire_cli_version"] = cli_version
+    intent, anchors = _intent_and_anchors(lines)
+    if intent:
+        # The agent's own words, unverified. Shown only in local output.
+        start_data["session_intent"] = intent
+    if anchors:
+        start_data["entire_turn_anchors"] = anchors
     emit(EventType.SESSION_START, start_data)
 
     tool_calls = tokens = 0
