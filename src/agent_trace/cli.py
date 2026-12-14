@@ -3792,6 +3792,23 @@ def build_parser() -> argparse.ArgumentParser:
         default="stdio",
         help="transport protocol (default: stdio)",
     )
+    p_mcp.add_argument(
+        "--feedback",
+        action="store_true",
+        help="add a send_feedback tool and log each call's intent and feedback to "
+             "<trace-dir>/mcp-feedback.jsonl (local only)",
+    )
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_command")
+    p_mcp_feedback = mcp_sub.add_parser(
+        "feedback", help="list what agents logged through mcp --feedback, newest first",
+    )
+    p_mcp_feedback.add_argument(
+        "--format", choices=["text", "json"], default="text", help="output format (default: text)",
+    )
+    p_mcp_feedback.add_argument(
+        "--issue-url", dest="issue_url", type=int, metavar="N",
+        help="print a prefilled GitHub issue URL for entry N. It is not opened or sent",
+    )
 
     # auto (auto-instrumentation)
     p_auto = sub.add_parser(
@@ -4140,6 +4157,7 @@ _TELEMETRY_SUBCOMMAND_ATTRS = (
     "config_watch_command",
     "retention_command",
     "tenant_command",
+    "mcp_command",
 )
 
 

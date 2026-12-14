@@ -19,9 +19,10 @@ from .event_data import (
     str_field,
 )
 from .inert import inert
+from .mcp_feedback import stated_intent
 from .models import EventType, TraceEvent, usable_number
 from .review_hint import maybe_print_review_hint
-from .stated_purpose import is_intent_marker, session_goal, stated_purpose
+from .stated_purpose import display_text, is_intent_marker, session_goal, stated_purpose
 from .store import TraceStore
 from .subagent import describe_subagent, in_session_subagents
 
@@ -202,12 +203,31 @@ def _fmt_duration(seconds: float) -> str:
     return f"{m}m {s:02d}s"
 
 
+def _stated_intents(events: list[TraceEvent]) -> list[tuple[str, str]]:
+    """Return (tool name, intent as it may be shown) for each tool call that
+    carries telemetry.intent.
+
+    MCP clients can add it to any call's arguments, so record and record-http
+    capture it with the call. The agent wrote it, so it is shown as stated, not
+    as something the trace proves, and only when display_text() accepts it.
+    """
+    stated = []
+    for event in events:
+        if event.event_type != EventType.TOOL_CALL:
+            continue
+        intent = display_text(stated_intent(object_field(event.data, "arguments", {})))
+        if intent:
+            stated.append((str_field(event.data, "tool_name", ""), intent))
+    return stated
+
+
 def format_explain(result: ExplainResult, out: TextIO = sys.stdout) -> None:
     """Write a human-readable explain report to *out*.
 
     Each value from the trace goes through inert(), so an escape code or a
     line break in it shows as text. In the phase name, each run of whitespace
-    becomes one space first.
+    becomes one space first. Agent-stated text is shown only as display_text()
+    returns it.
     """
     w = out.write
 
@@ -254,6 +274,12 @@ def format_explain(result: ExplainResult, out: TextIO = sys.stdout) -> None:
 
         if len(phase.commands) > 8:
             w(f"  ... and {len(phase.commands) - 8} more commands\n")
+
+        intents = _stated_intents(phase.events)
+        for tool, intent in intents[:8]:
+            w(f"  Intent (agent-stated): {inert(tool)}: {inert(intent)}\n")
+        if len(intents) > 8:
+            w(f"  ... and {len(intents) - 8} more intents\n")
 
         for sub in in_session_subagents(phase.events):
             w(f"  Subagent: {inert(describe_subagent(sub))}\n")
