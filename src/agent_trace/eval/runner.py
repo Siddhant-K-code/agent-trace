@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from collections import Counter
 from itertools import zip_longest
@@ -737,10 +738,16 @@ def cmd_eval_ci(args: argparse.Namespace) -> int:
     if baseline_path:
         try:
             baseline = _load_baseline(baseline_path)
+            numbered = {
+                match[1] for key in baseline if (match := re.fullmatch(r"(.+) \[[1-9][0-9]*\]", key))
+            }
             for label, result in _ci_rows(report):
-                if label != result.scorer and result.scorer in baseline:
+                name = result.scorer
+                if (label != name and name in baseline) or (
+                    label == name and name not in baseline and name in numbered
+                ):
                     raise ValueError(
-                        f"ambiguous baseline for repeated scorer {result.scorer!r}; "
+                        f"ambiguous baseline for repeated scorer {name!r}; "
                         "use --save-baseline to create a new baseline"
                     )
         except ValueError as exc:

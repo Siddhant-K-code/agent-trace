@@ -703,10 +703,26 @@ class TestEvalCiBaselineCommand(unittest.TestCase):
         self.assertIn("--save-baseline", stderr)
         self.assertFalse(summary.exists())
 
+    def test_numbered_baseline_cannot_choose_a_single_remaining_scorer(self):
+        single = self.config.read_text(encoding="utf-8")
+        with self.config.open("a", encoding="utf-8") as f:
+            f.write("  - type: duration_under\n    max_seconds: 5\n    threshold: 0.01\n")
+        saved = self.tmp / "repeated.json"
+        self.assertEqual(self._ci("--save-baseline", str(saved))[0], 0)
+        self.config.write_text(single, encoding="utf-8")
+        summary = self.tmp / "summary.md"
+        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            code, stderr = self._ci("--baseline", str(saved), "--github-summary")
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("Baseline error:", stderr)
+        self.assertIn("--save-baseline", stderr)
+        self.assertFalse(summary.exists())
+
     def test_valid_baseline_still_gates_on_regression(self):
         cases = (
             ('{"duration_under": 1}', 1),
             ('{"duration_under": 0.62, "retired": 1.0}', 0),
+            ('{"retired [1]": 1.0, "retired [2]": 0.8}', 0),
             ("{}", 0),
         )
         for text, expected in cases:

@@ -2405,7 +2405,9 @@ use numbered keys such as `duration_under [1]` and `duration_under [2]`, in
 configuration order within each type. The GitHub summary uses the same labels.
 Keep that order stable across runs. If an older file has one unnumbered score
 for a repeated type, rerun `ci --save-baseline` on the reference session before
-comparing. Single occurrences still use their original names. A scorer the file
+comparing. Do the same when a scorer that had numbered entries now appears
+only once. The remaining scorer could correspond to any of the earlier entries.
+Single occurrences still use their original names. A scorer the file
 does not name is not compared, and a name that no scorer has is ignored. When
 the file is missing or cannot be read, is not a JSON object, or holds a score
 that is not a finite number, `ci` prints `Baseline error: <why>` on stderr and
