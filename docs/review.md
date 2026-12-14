@@ -988,6 +988,16 @@ git ignores. To review without committing them, publish a
 [review note](#review-notes). Or commit the sessions, or restore them from an
 artifact, before this step.
 
+When Claude writes the pull request in CI with `anthropics/claude-code-action`,
+set `import-claude-action` to that step's `execution_file` output, in the same
+job, or to the file downloaded from an artifact in a later job. The Action
+imports the run into `trace-dir` with
+[`import --claude-action`](commands.md#claude-code-github-action-runs) before
+the check, so the check reviews the run's session. Run the step with
+`if: always()` so a failed Claude run is reviewed too. See
+[Agents that run in CI](ci-agents.md#claude-code-github-action) for both
+layouts.
+
 The ref in `uses:` decides the CLI version. A release tag `vX.Y.Z` installs
 `agent-strace==X.Y.Z` from PyPI. If PyPI does not serve it yet, right after a
 release, the step retries for about 45 seconds and then installs the Action

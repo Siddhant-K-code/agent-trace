@@ -18,6 +18,8 @@ from typing import Any, Sequence, TextIO
 
 from .agent_transcript_import import TRANSCRIPT_START_MODES
 from .backfill import hook_agent_names
+from .claude_action_import import IMPORT_MODE as CLAUDE_ACTION_MODE
+from .claude_action_import import SOURCE as CLAUDE_ACTION_PROVIDER
 from .disclosure import count_redacted_events
 from .entire_checkpoint import ENTIRE_MODE, ENTIRE_PROVIDER
 from .evidence_health import (
@@ -56,7 +58,7 @@ REDACTION_MIXED = "mixed"
 REDACTION_NOT_RECORDED = "not_recorded"
 _RECORDED_REDACTION_MODES = (REDACTION_ON, REDACTION_OFF)
 # Importer session_start modes that record the redaction mode they applied.
-_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE}
+_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE, CLAUDE_ACTION_MODE}
 _REDACTION_LABELS = {
     REDACTION_ON: "on (recorded at session start)",
     REDACTION_OFF: "off (recorded at session start)",
@@ -78,6 +80,7 @@ _SOURCE_LABELS = {
     "hook_events": "hook events",
     "hook_metadata": "hook metadata",
     "checkpoint_import": "Entire checkpoint import",
+    "action_output_import": "Claude Code Action output import",
 }
 _FINALIZED_LABELS = {
     True: "yes",
@@ -198,8 +201,10 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
     an importer is never used, because it does not identify a hook surface.
 
     A session with no hook provider whose ``session_start`` was written by the
-    Entire checkpoint reader gets the ``entire`` entry. Its known gaps make
-    the session ``partial`` at best, so the marker can only lower a status.
+    Entire checkpoint reader gets the ``entire`` entry, and one the Claude
+    Code Action reader wrote gets the ``claude-code-action`` entry. Their
+    known gaps make the session ``partial`` at best, so the marker can only
+    lower a status.
     """
     providers = sorted({_AGENT_PROVIDER[name] for name in hook_agent_names(list(events))})
     if len(providers) > 1:
@@ -208,16 +213,18 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
         return ProviderEvidence(providers[0], "hook_events")
     if _implicit_hook_session(meta):
         return ProviderEvidence(_AGENT_PROVIDER[meta.agent_name], "hook_metadata")
-    if any(_is_entire_start(event) for event in events):
+    if any(_is_import_start(event, ENTIRE_MODE) for event in events):
         return ProviderEvidence(ENTIRE_PROVIDER, "checkpoint_import")
+    if any(_is_import_start(event, CLAUDE_ACTION_MODE) for event in events):
+        return ProviderEvidence(CLAUDE_ACTION_PROVIDER, "action_output_import")
     return ProviderEvidence()
 
 
-def _is_entire_start(event: TraceEvent) -> bool:
+def _is_import_start(event: TraceEvent, mode: str) -> bool:
     return (
         event.event_type == EventType.SESSION_START
         and isinstance(event.data, dict)
-        and event.data.get("mode") == ENTIRE_MODE
+        and event.data.get("mode") == mode
     )
 
 

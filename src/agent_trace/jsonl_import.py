@@ -113,7 +113,7 @@ class _UnreadableLog(OSError):
 
 _IMPORT_FORMATS = (
     "Claude Code transcripts, gh-aw aw_session.jsonl files, GitHub Copilot "
-    "events.jsonl files and Codex rollouts"
+    "events.jsonl files, Codex rollouts and Claude Code Action execution files"
 )
 
 
@@ -216,6 +216,23 @@ def cmd_import(args: argparse.Namespace) -> int:
     """Import a session log (CLI handler): see :data:`_IMPORT_FORMATS`."""
     from .agent_transcript_import import import_summary as transcript_summary
     from .aw_session_import import import_summary
+    from .claude_action_import import import_summary as claude_action_summary
+
+    claude_action = getattr(args, "claude_action", None)
+    if claude_action is not None:
+        other = [flag for flag, value in (
+            ("a path", args.path),
+            ("--discover", args.discover),
+            ("--enrich", getattr(args, "enrich", False)),
+            ("--with-text", getattr(args, "with_text", False)),
+            ("--entire", getattr(args, "entire", None) is not None),
+            ("--commits", getattr(args, "commits", None) is not None),
+        ) if value]
+        if other:
+            sys.stderr.write(
+                f"import: --claude-action cannot be combined with {', '.join(other)}\n"
+            )
+            return 2
 
     if getattr(args, "entire", None) is not None or getattr(args, "commits", None) is not None:
         from .entire_checkpoint import cmd_import_entire
@@ -227,11 +244,14 @@ def cmd_import(args: argparse.Namespace) -> int:
     if args.discover:
         return _discover(args)
 
-    if not args.path:
+    if claude_action is not None:
+        args.path = claude_action
+    elif not args.path:
         sys.stderr.write("Usage: agent-strace import <session.jsonl>\n")
         sys.stderr.write("       agent-strace import --enrich [--with-text] <events.jsonl>\n")
         sys.stderr.write("       agent-strace import --discover\n")
         sys.stderr.write("       agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]\n")
+        sys.stderr.write("       agent-strace import --claude-action <claude-execution-output.json>\n")
         return 1
 
     with_text = getattr(args, "with_text", False)
@@ -242,7 +262,12 @@ def cmd_import(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        session_id, written = _import_jsonl(args.path, store)
+        if claude_action is not None:
+            from .claude_action_import import import_claude_action
+
+            session_id, written = import_claude_action(claude_action, store)
+        else:
+            session_id, written = _import_jsonl(args.path, store)
     except FileNotFoundError as e:
         sys.stderr.write(f"{e}\n")
         return 1
@@ -290,7 +315,7 @@ def cmd_import(args: argparse.Namespace) -> int:
         f"Imported session {session_id}\n"
         f"{counts}"
         f"  {len(events)} events\n"
-        f"{extra or import_summary(events)}"
+        f"{extra or import_summary(events) or claude_action_summary(events)}"
         f"  Replay with: agent-strace replay {session_id}\n"
     )
     return 0
@@ -437,9 +462,11 @@ def import_jsonl(
 
     A gh-aw ``aw_session.jsonl`` file, whose first record is a
     ``session.format`` header, is read by
-    :func:`agent_trace.aw_session_import.import_aw_session` instead, and a
+    :func:`agent_trace.aw_session_import.import_aw_session` instead, a
     GitHub Copilot ``events.jsonl`` or a Codex rollout by
-    :func:`agent_trace.agent_transcript_import.import_transcript`.
+    :func:`agent_trace.agent_transcript_import.import_transcript`, and a
+    Claude Code Action execution file, one JSON array, by
+    :func:`agent_trace.claude_action_import.import_claude_action`.
 
     If the store already holds a session with the log's ID, nothing is
     written and that ID is returned, so importing a file again does not
@@ -500,7 +527,12 @@ def _import_jsonl(
     Events are built in memory and written only after the whole log has been
     converted, so a log that fails to parse leaves no partial session behind.
     """
+    from .claude_action_import import import_claude_action, sniff_execution_file
+
     path = _resolve(path)
+    parsed = sniff_execution_file(path)
+    if parsed is not None:
+        return import_claude_action(path, store, merge=merge, parsed=parsed)
 
     # First pass: extract metadata from first entry
     session_id = ""

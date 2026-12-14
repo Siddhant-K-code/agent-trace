@@ -90,6 +90,9 @@ inputs:
   cognitive-debt-window:
     description: Reporting window for cognitive-debt-team, passed to cognitive-debt --since. A duration such as 30d or 12h, or an ISO date. The commits on the checked-out branch since then are read.
     default: "30d"
+  import-claude-action:
+    description: Path to the execution file of a Claude Code GitHub Action run (the execution_file output of anthropics/claude-code-action), imported into trace-dir before the eval, the review and the PR comment, so the review can link the run's session. The file exists only in the job that ran Claude; in another job, download it as an artifact first. A path with no file is a warning, and a file that cannot be imported fails the step. Empty imports nothing.
+    default: ""
 
 outputs:
   passed:
@@ -169,6 +172,19 @@ runs:
         INSTALL_EXTRAS: ${{ inputs.install-extras }}
         AGENT_STRACE_VERSION: ${{ inputs.agent-strace-version }}
       run: bash "$GITHUB_ACTION_PATH/scripts/install-agent-strace.sh"
+
+    - name: Import Claude Code Action run
+      if: ${{ inputs.import-claude-action != '' && steps.resolve.outputs.team != 'true' }}
+      shell: bash
+      env:
+        AGENT_TRACE_DIR: ${{ inputs.trace-dir }}
+        IMPORT_CLAUDE_ACTION: ${{ inputs.import-claude-action }}
+      run: |
+        if [ -f "$IMPORT_CLAUDE_ACTION" ]; then
+          agent-strace --trace-dir "$AGENT_TRACE_DIR" import --claude-action "$IMPORT_CLAUDE_ACTION"
+        else
+          echo "::warning::The import-claude-action file does not exist, so no Claude Code Action run was imported. The Action writes none when its job is cancelled or times out, and the file stays in the job that ran Claude."
+        fi
 
     - name: Run evals
       id: eval

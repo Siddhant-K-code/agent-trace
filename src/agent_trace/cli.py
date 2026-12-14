@@ -2747,11 +2747,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_import = sub.add_parser(
         "import",
         help="import a Claude Code transcript, gh-aw aw_session.jsonl, GitHub Copilot "
-             "events.jsonl, Codex rollout or Entire checkpoints")
+             "events.jsonl, Codex rollout, Claude Code Action run or Entire checkpoints")
     p_import.add_argument(
         "path", nargs="?",
         help="path to a Claude Code .jsonl session file, a gh-aw aw_session.jsonl, a GitHub "
-             "Copilot events.jsonl or a Codex rollout-*.jsonl")
+             "Copilot events.jsonl, a Codex rollout-*.jsonl or a Claude Code Action "
+             "execution file")
     p_import.add_argument(
         "--discover", action="store_true",
         help="list available Claude Code, GitHub Copilot and Codex sessions")
@@ -2777,6 +2778,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--commits", default=None, metavar="RANGE",
         help="with --entire, also import the checkpoints that Entire-Checkpoint trailers "
              "in this git revision range name, such as origin/main..HEAD")
+    p_import.add_argument(
+        "--claude-action", default=None, metavar="FILE",
+        help="import a Claude Code GitHub Action run from its execution file "
+             "(the execution_file output, claude-execution-output.json)")
 
     # explain
     p_explain = sub.add_parser("explain", help="explain a session in plain English")

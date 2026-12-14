@@ -118,6 +118,27 @@ health = assess_evidence_health(
 
 A declared blind spot makes the result `partial` even when the observed event stream is structurally clean. Include the applicable `capture_matrix_version` in the assessment so downstream consumers can interpret provider limitations against the version of the matrix used to declare them. An empty version means the adapter did not supply a reference; it must not be interpreted as verified completeness. This prevents `healthy` from becoming a false claim about activity a provider cannot expose.
 
+### Sessions imported from a Claude Code Action run
+
+[`import --claude-action`](commands.md#claude-code-github-action-runs) reads
+the execution file a Claude Code GitHub Action run wrote. The `session_start`
+it writes records the mode `claude-action-import` and `redaction` as `on` or
+`off`. `health` applies the `claude-code-action` entry of the
+[capture matrix](capture-matrix.md#claude-code-github-action), with the
+capture method `action_output_import`. Its known gaps make every such session
+`partial` with the reason `provider_blind_spot`, never `healthy`:
+
+- The file is read after the run, not captured by hooks while it ran. It is
+  the workflow's own record and is unsigned.
+- The prompt is not in the file, and only assistant messages carry a time.
+- When the run stopped before Claude Code finished, the session ends with
+  status `error` and `result: missing`.
+
+In `review`, the Evidence health finding is then `partial` with high
+confidence, and its facts name the provider `claude-code-action`. With no
+prompt, the Rationale finding is `inconclusive`. See
+[Agents that run in CI](ci-agents.md#claude-code-github-action).
+
 ## External evidence
 
 Other tools record evidence that agent-strace did not capture. `health`,

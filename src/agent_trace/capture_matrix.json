@@ -240,6 +240,55 @@
         "Exit codes are recorded only when the agent's compact transcript carries them; failed tool calls are tool results marked as errors, not error events.",
         "Session start and end events are written by agent-strace from the checkpoint; a checkpoint records neither."
       ]
+    },
+    {
+      "id": "claude-code-action",
+      "name": "Claude Code GitHub Action",
+      "capture_method": "action_output_import",
+      "setup_command": "agent-strace import --claude-action FILE",
+      "config_location": "$RUNNER_TEMP/claude-execution-output.json (the Action's execution_file output)",
+      "rollback": "Nothing to roll back: agent-strace reads the file the Action wrote and changes nothing in the workflow, the Action or Claude Code's settings. Delete the session's directory in the trace store to remove an import.",
+      "verification_status": "unverified",
+      "tested_version": null,
+      "last_verified": null,
+      "fixture_test_reference": null,
+      "coverage_status": "partial",
+      "captured_signals": [
+        "Session ID, working directory, model, Claude Code version, permission mode, tools and MCP server status (system/init)",
+        "Tool calls with tool name and arguments (tool_use blocks of assistant messages)",
+        "Tool results, including failed ones (tool_result blocks of user messages)",
+        "Assistant text and token usage, counted once per model response",
+        "Subagent messages, in their own context stream",
+        "API errors on assistant messages",
+        "Run outcome, turn count, reported cost, permission denials and errors (result)"
+      ],
+      "not_captured_signals": [
+        "The prompt and the GitHub context the Action builds, which are not in the file",
+        "Reasoning and system prompts",
+        "A per-event time for anything but assistant messages",
+        "Any run whose job was cancelled or timed out, or ran with RUNNER_TEMP unset, since the Action writes no file then",
+        "Steps of the job outside Claude Code"
+      ],
+      "coverage": {
+        "session_start": "provider_defined",
+        "session_end": "provider_defined",
+        "prompt": "unavailable",
+        "response": "captured",
+        "tool": "captured",
+        "file": "provider_defined",
+        "command": "provider_defined",
+        "error": "provider_defined",
+        "stop": "unavailable"
+      },
+      "privacy": "The file holds full tool output whatever show_full_output is set to. agent-strace runs its secret redaction on import, before any text is cut, unless the trace store turns redaction off.",
+      "known_gaps": [
+        "Read from the Action's output after the run, not captured by agent-strace hooks while it ran. The file is the workflow's own record and carries no signature.",
+        "Only assistant messages may carry a timestamp, and the Agent SDK says it is for display only. Other events take the latest time before them and are marked inferred.",
+        "The file is missing when the job is cancelled or times out, or when RUNNER_TEMP is unset. When the Agent SDK fails mid-run, the file has no result message and the session ends with status error.",
+        "The prompt is not in the file, so review cannot find the stated rationale in it.",
+        "On pull requests, the run's .claude/ settings come from the base branch.",
+        "Not yet checked in a live run: whether the job also leaves Claude Code's native transcript under ~/.claude/projects/, and agent-strace hooks passed through the Action's settings input."
+      ]
     }
   ]
 }

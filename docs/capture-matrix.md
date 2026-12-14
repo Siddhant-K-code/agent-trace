@@ -33,6 +33,7 @@ versioned, reproducible provider fixture for the adapter contract.
 | GitHub Copilot cloud agent | `agent-strace setup --cli copilot-cloud` | **partial**: start + end per job, only when streamed to a collector | prompt only | captured | provider-defined; errors captured | unverified |
 | OpenCode | `agent-strace setup --cli opencode` | **partial**: start + end per run | captured | captured | provider-defined; errors captured | unverified |
 | Entire checkpoints | none: read by `agent-strace review --entire` and `import --entire` | written by agent-strace, not recorded | captured, from the compact transcript | captured | provider-defined | unverified |
+| Claude Code GitHub Action | none: read by `agent-strace import --claude-action FILE` | **partial**: written by agent-strace from the run's output | response only | captured | provider-defined | unverified |
 
 ## Claude Code
 
@@ -230,10 +231,40 @@ The script never uses your home directory, your git config or an existing reposi
 
 When the newest release fails, compare the kept repository's checkpoint with the reader in `src/agent_trace/entire_checkpoint.py`. To move the pin, set `PINNED_TAG` and `PINNED_SHA256` in the workflow to a release tag and the SHA-256 on the `entire_linux_amd64.tar.gz` line of that release's `checksums.txt`.
 
+## Claude Code GitHub Action
+
+`anthropics/claude-code-action` writes every message of a run to an execution file and names it in its `execution_file` output. [`agent-strace import --claude-action`](commands.md#claude-code-github-action-runs) stores the run as a session, and the GitHub Action does it with the `import-claude-action` input; nothing is installed. Coverage is **partial**, and every session imported this way is graded `partial` at best: see [sessions imported from a Claude Code Action run](evidence-health.md#sessions-imported-from-a-claude-code-action-run). The entry is **unverified**: the unit tests build execution files from the Action's and the Agent SDK's source, but no live run has been recorded. For the workflow, see [Agents that run in CI](ci-agents.md#claude-code-github-action).
+
+- Config: $RUNNER_TEMP/claude-execution-output.json (the Action's execution_file output). The file exists only in the job that ran Claude; to review in another job, upload it as an artifact.
+- Rollback: nothing to roll back. agent-strace reads the file the Action wrote and changes nothing in the workflow, the Action or Claude Code's settings. Delete the session's directory in the trace store to remove an import.
+- Privacy: the file holds full tool output whatever `show_full_output` is set to. agent-strace runs its secret redaction on import, before any text is cut, unless the trace store turns redaction off.
+- Captured (`captured_signals`):
+  - Session ID, working directory, model, Claude Code version, permission mode, tools and MCP server status (system/init)
+  - Tool calls with tool name and arguments (tool_use blocks of assistant messages)
+  - Tool results, including failed ones (tool_result blocks of user messages)
+  - Assistant text and token usage, counted once per model response
+  - Subagent messages, in their own context stream
+  - API errors on assistant messages
+  - Run outcome, turn count, reported cost, permission denials and errors (result)
+- Not captured (`not_captured_signals`):
+  - The prompt and the GitHub context the Action builds, which are not in the file
+  - Reasoning and system prompts
+  - A per-event time for anything but assistant messages
+  - Any run whose job was cancelled or timed out, or ran with RUNNER_TEMP unset, since the Action writes no file then
+  - Steps of the job outside Claude Code
+- Known gaps:
+  - Read from the Action's output after the run, not captured by agent-strace hooks while it ran. The file is the workflow's own record and carries no signature.
+  - Only assistant messages may carry a timestamp, and the Agent SDK says it is for display only. Other events take the latest time before them and are marked inferred.
+  - The file is missing when the job is cancelled or times out, or when `RUNNER_TEMP` is unset. When the Agent SDK fails mid-run, the file has no result message and the session ends with status `error`.
+  - The prompt is not in the file, so review cannot find the stated rationale in it.
+  - On pull requests, the run's `.claude/` settings come from the base branch.
+  - Not yet checked in a live run: whether the job also leaves Claude Code's native transcript under `~/.claude/projects/`, and agent-strace hooks passed through the Action's `settings` input.
+
 ## Evidence from other tools
 
-The matrix covers what agent-strace hooks capture and the Entire checkpoints
-that `review --entire` reads as sessions. Other evidence that tools recorded
+The matrix covers what agent-strace hooks capture, the Entire checkpoints
+that `review --entire` reads as sessions and the Claude Code Action runs that
+`import --claude-action` reads. Other evidence that tools recorded
 is read separately and reported as
 [external evidence](evidence-health.md#external-evidence), never as capture
 coverage: Entire checkpoint trailers and their push state, Copilot cloud agent
@@ -259,8 +290,9 @@ published matrix.
 | copilot-cloud | captured | captured | captured | unavailable | captured | provider_defined | provider_defined | captured | captured | unverified |
 | opencode | captured | captured | captured | captured | captured | provider_defined | provider_defined | captured | captured | unverified |
 | entire | provider_defined | provider_defined | captured | captured | captured | provider_defined | provider_defined | provider_defined | unavailable | unverified |
+| claude-code-action | provider_defined | provider_defined | unavailable | captured | captured | provider_defined | provider_defined | provider_defined | unavailable | unverified |
 
-An entry with incomplete coverage may also set `coverage_status` to `partial` and list `captured_signals` and `not_captured_signals`: plain-language lists of what the template records and what it cannot. They are documentation for readers and are not read by `health` or `validate`. `copilot-cloud` is the only partial entry.
+An entry with incomplete coverage may also set `coverage_status` to `partial` and list `captured_signals` and `not_captured_signals`: plain-language lists of what the template records and what it cannot. They are documentation for readers and are not read by `health` or `validate`. `copilot-cloud`, `opencode` and `claude-code-action` are partial.
 
 An entry may also list `events_before_start`: event types the provider is known to send before its session start hook. `agent-strace health` reports events of those types before the first `session_start` as the provider limitation `declared_events_before_session_start`. Any other event before the start is still the observed `events_before_session_start`, which makes the session `invalid`.
 

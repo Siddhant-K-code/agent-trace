@@ -562,8 +562,8 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
 TOO_DEEP = b"[" * 1_000_000 + b"]" * 1_000_000
 _ABSENT = object()
 NO_CLAUDE_RECORDS = ("no Claude Code transcript records; import reads Claude Code transcripts, "
-                     "gh-aw aw_session.jsonl files, GitHub Copilot events.jsonl files and "
-                     "Codex rollouts only")
+                     "gh-aw aw_session.jsonl files, GitHub Copilot events.jsonl files, "
+                     "Codex rollouts and Claude Code Action execution files only")
 
 
 def _entry(sid="good1", **over):

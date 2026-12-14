@@ -44,6 +44,7 @@ nav = [
     "copilot-plugin.md",
     "copilot-cloud-agent.md",
     "gh-aw.md",
+    "ci-agents.md",
   ] },
   { "Reference" = [
     "commands.md",

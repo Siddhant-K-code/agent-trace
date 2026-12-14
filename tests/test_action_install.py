@@ -538,5 +538,65 @@ class TestEvalCommentStep(ActionSteps, unittest.TestCase):
                 self.assertNotIn("::", result.stdout)
 
 
+@unittest.skipUnless(shutil.which("bash"), "bash is required")
+class TestImportClaudeActionStep(ActionSteps, unittest.TestCase):
+    NAME = "Import Claude Code Action run"
+
+    def run_step(self, exists: bool, exit_code: int = 0) -> tuple[subprocess.CompletedProcess, str]:
+        script = textwrap.dedent(self.step(self.NAME).split("      run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            calls = root / "calls"
+            shim = bin_dir / "agent-strace"
+            shim.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit {exit_code}\n')
+            shim.chmod(0o755)
+            execution = root / "claude-execution-output.json"
+            if exists:
+                execution.write_text("[]")
+            env = {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "AGENT_TRACE_DIR": str(root / "traces"),
+                "IMPORT_CLAUDE_ACTION": str(execution),
+            }
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script], env=env,
+                capture_output=True, text=True, timeout=30,
+            )
+            called = calls.read_text() if calls.exists() else ""
+            return result, called.replace(str(root), "ROOT")
+
+    def test_imports_the_file_into_the_trace_dir(self):
+        result, called = self.run_step(exists=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            called,
+            "--trace-dir ROOT/traces import --claude-action ROOT/claude-execution-output.json\n",
+        )
+        self.assertNotIn("::", result.stdout)
+
+    def test_missing_file_is_a_warning(self):
+        result, called = self.run_step(exists=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(called, "")
+        self.assertIn("::warning::The import-claude-action file does not exist", result.stdout)
+
+    def test_import_failure_fails_the_step(self):
+        result, _ = self.run_step(exists=True, exit_code=1)
+        self.assertEqual(result.returncode, 1)
+
+    def test_runs_after_install_and_before_the_eval_and_review(self):
+        names = re.findall(r"^    - name: (.+)$", self.action, re.MULTILINE)
+        index = names.index(self.NAME)
+        self.assertEqual(names[index - 1], "Install agent-trace")
+        self.assertLess(index, names.index("Run evals"))
+        self.assertLess(index, names.index("Prepare PR evidence"))
+        step = self.step(self.NAME)
+        self.assertIn("if: ${{ inputs.import-claude-action != '' ", step)
+        self.assertIn("IMPORT_CLAUDE_ACTION: ${{ inputs.import-claude-action }}", step)
+        self.assertEqual(self.default("import-claude-action"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
