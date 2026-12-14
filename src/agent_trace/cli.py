@@ -47,7 +47,7 @@ from .live_verify import (
     inspect_live_capture,
     live_capture_failure_diagnostic,
 )
-from .entry import HOOK_PROVIDERS
+from .entry import HOOK_PROVIDERS, HOOK_SCOPES
 from .hooks import METADATA_ONLY_FLAG, hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
@@ -1186,8 +1186,10 @@ def _hook_command_prefix(args: argparse.Namespace, provider: str = "claude") -> 
         redact_env = "AGENT_TRACE_NO_REDACT=1 "
     elif args.redact:
         redact_env = "AGENT_TRACE_REDACT=1 "
+    # Marks hooks written by setup --global, so the hook applies global_scope's rules.
+    scope_arg = "--scope user " if getattr(args, "global_config", False) else ""
     provider_arg = "" if provider == "claude" else f"--provider {provider} "
-    return f"{redact_env}agent-strace hook {provider_arg}".rstrip()
+    return f"{redact_env}agent-strace hook {scope_arg}{provider_arg}".rstrip()
 
 
 def _claude_hooks_config(args: argparse.Namespace) -> dict:
@@ -1753,16 +1755,16 @@ def _write_copilot_hooks_config(args: argparse.Namespace) -> Path:
     return hooks_path
 
 
-def _setup_opencode(args: argparse.Namespace) -> int:
-    """Install the OpenCode plugin that sends OpenCode events to agent-strace."""
+def _install_opencode(args: argparse.Namespace, hook_args: tuple[str, ...] = ()):
+    """Write the OpenCode plugin and report it. Returns (install, executable), or None on failure."""
     from . import opencode_setup
 
     executable = opencode_setup.find_executable()
     try:
-        result = opencode_setup.install_plugin(_redact_setting(args), executable)
+        result = opencode_setup.install_plugin(_redact_setting(args), executable, hook_args=hook_args)
     except OSError as exc:
         sys.stderr.write(f"Setup failed: could not write the OpenCode plugin: {exc}\n")
-        return 1
+        return None
     if result.backup_created:
         sys.stderr.write(f"Backed up the existing OpenCode plugin: {result.backup}\n")
     elif result.backup is not None:
@@ -1778,6 +1780,17 @@ def _setup_opencode(args: argparse.Namespace) -> int:
             "agent-strace is not on PATH. The plugin runs AGENT_STRACE_BIN, else "
             "~/.local/bin/agent-strace, else agent-strace from OpenCode's PATH.\n"
         )
+    return result, executable
+
+
+def _setup_opencode(args: argparse.Namespace) -> int:
+    """Install the OpenCode plugin that sends OpenCode events to agent-strace."""
+    from . import opencode_setup
+
+    installed = _install_opencode(args)
+    if installed is None:
+        return 1
+    result, executable = installed
     config_path = result.path.parent.parent / "opencode.json"
     sys.stderr.write(
         "\nOpenCode loads the plugin from its plugins folder on the next start. It records "
@@ -1804,7 +1817,8 @@ def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tu
             f"Did not apply {flag} to {product}. The plugin hooks use the default, "
             "which redacts secrets.\n"
         )
-    return note, f"agent-strace setup --cli {cli} {flag}".rstrip()
+    scope = " --global" if getattr(args, "global_config", False) else ""
+    return note, f"agent-strace setup{scope} --cli {cli} {flag}".rstrip()
 
 
 def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) -> None:
@@ -2074,11 +2088,218 @@ def _setup_managed(args: argparse.Namespace, cli: str, verify: bool, live: bool)
     return 0
 
 
+GLOBAL_AGENTS = ("claude", "codex", "gemini", "cursor", "copilot", "opencode")
+
+
+def _setup_cli(args: argparse.Namespace) -> str:
+    """Return the agent(s) setup targets: --cli, else all with --global, else claude."""
+    cli = getattr(args, "cli", None)
+    if cli:
+        return cli
+    return "all" if getattr(args, "global_config", False) else "claude"
+
+
+def _user_cursor_hooks_path() -> Path:
+    # Cursor reads user hooks only from ~/.cursor; CURSOR_CONFIG_DIR is agent-strace's own setting.
+    return Path.home() / ".cursor" / "hooks.json"
+
+
+def _setup_here(enable: bool) -> int:
+    from .global_setup import disable_here, enable_here
+
+    return (enable_here if enable else disable_here)(Path.cwd(), sys.stderr)
+
+
+def _write_planned(name: str, plan) -> None:
+    from .global_setup import write_hook_file
+
+    backup, created = write_hook_file(plan)
+    if plan.unchanged:
+        sys.stderr.write(f"{name} hooks are up to date: {plan.path}\n")
+        return
+    if created:
+        sys.stderr.write(f"Backed up the existing {name} hooks file: {backup}\n")
+    elif backup is not None:
+        sys.stderr.write(f"Preserved existing {name} backup (not overwritten): {backup}\n")
+    sys.stderr.write(f"Wrote {name} hooks: {plan.path}\n")
+    if plan.replaced:
+        sys.stderr.write(
+            f"Replaced {plan.replaced} agent-strace hook{'s' if plan.replaced != 1 else ''} "
+            f"already in {plan.path}\n"
+        )
+
+
+def _setup_global(args: argparse.Namespace, cli: str) -> int:
+    """Write user-level hooks that record only in git repositories (setup --global)."""
+    from .global_scope import claude_plugin_keys
+    from .global_setup import SetupError, plan_hook_merge
+
+    agents = GLOBAL_AGENTS if cli == "all" else (cli,)
+    claude_settings = _claude_config_dir() / "settings.json"
+    claude_plugins: list[str] = []
+    plans = {}
+    # Check everything that can refuse before writing anything.
+    try:
+        if "codex" in agents:
+            problem = _codex_dir_problem(_codex_config_dir())
+            if problem:
+                raise SetupError(problem)
+        if "claude" in agents:
+            claude_plugins = claude_plugin_keys(_read_json_or_none(claude_settings))
+            if not claude_plugins:
+                plans["claude"] = plan_hook_merge(claude_settings, _claude_hooks_config(args), grouped=True)
+        if "cursor" in agents:
+            plans["cursor"] = plan_hook_merge(
+                _user_cursor_hooks_path(), _cursor_hooks_config(args), grouped=False
+            )
+    except SetupError as exc:
+        sys.stderr.write(f"Setup failed: {exc}\nNothing was written.\n")
+        return 1
+
+    written: set[str] = set()
+    codex_needing_trust: list[str] | None = None
+    try:
+        if "claude" in agents:
+            if claude_plugins:
+                plugin = claude_plugins[0]
+                sys.stderr.write(
+                    f"Found the agent-trace Claude Code plugin {plugin} in {claude_settings}; "
+                    "it already registers the agent-strace hooks.\n"
+                    "Did not write Claude Code hooks: Claude Code would run both and record every "
+                    "event twice.\n"
+                    f"To use global hooks instead, turn the plugin off in /plugin (or set "
+                    f"\"{plugin}\": false under enabledPlugins), then run "
+                    "`agent-strace setup --global --cli claude` again.\n"
+                )
+            else:
+                _write_planned("Claude Code", plans["claude"])
+                written.add("claude")
+        if "codex" in agents:
+            codex_plugins = find_codex_plugins(_codex_config_dir())
+            if codex_plugins:
+                _report_codex_plugin(codex_plugins, args)
+            else:
+                previous_path = _codex_config_dir() / "hooks.json"
+                if previous_path.exists():
+                    codex_needing_trust = _codex_hooks_needing_trust(
+                        _read_json_or_none(previous_path), _codex_hooks_config(args)
+                    )
+                hooks_path, backup_path, backup_created = _write_codex_hooks_config(args)
+                if backup_created:
+                    sys.stderr.write(f"Backed up existing OpenAI Codex hooks config: {backup_path}\n")
+                elif backup_path is not None:
+                    sys.stderr.write(
+                        f"Preserved existing OpenAI Codex hooks backup (not overwritten): {backup_path}\n"
+                    )
+                sys.stderr.write(f"Wrote OpenAI Codex hooks: {hooks_path}\n")
+                written.add("codex")
+        if "gemini" in agents:
+            _note_ignored_gemini_config_dir(_gemini_config_dir())
+            manifest_path, hooks_path = _write_gemini_extension(args)
+            sys.stderr.write(f"Wrote Gemini CLI extension: {manifest_path.parent}\n")
+            written.add("gemini")
+        if "cursor" in agents:
+            _write_planned("Cursor (Grok Build)", plans["cursor"])
+            written.add("cursor")
+        if "copilot" in agents:
+            copilot_plugins = find_copilot_plugins(_copilot_config_dir())
+            if copilot_plugins:
+                _report_copilot_plugin(copilot_plugins, args)
+            else:
+                hooks_path = _write_copilot_hooks_config(args)
+                sys.stderr.write(f"Wrote GitHub Copilot CLI hooks: {hooks_path}\n")
+                written.add("copilot")
+    except OSError as exc:
+        sys.stderr.write(f"Setup failed: {exc}\n")
+        return 1
+    if "opencode" in agents:
+        if _install_opencode(args, ("--scope", "user")) is None:
+            return 1
+        written.add("opencode")
+    if not written:
+        return 0
+
+    sys.stderr.write(
+        "\nGlobal hooks record only inside git repositories, into each repository's "
+        ".agent-traces/ (which ignores itself in git). Where a repository has its own "
+        "agent-strace hooks for an agent, the global copy for that agent steps aside.\n"
+        "Turn them off for one repository with: agent-strace setup --disable-here\n"
+        "See what records where with:           agent-strace setup --verify --global\n"
+    )
+    if "codex" in written:
+        sys.stderr.write(
+            "Codex runs a new or changed hook only after you trust it in /hooks, and codex exec "
+            "skips untrusted hooks without a warning."
+        )
+        if codex_needing_trust:
+            sys.stderr.write(f" Changed here: {', '.join(codex_needing_trust)}.")
+        sys.stderr.write("\n")
+    if "cursor" in written:
+        sys.stderr.write(
+            "Grok Build's terminal UI (grok) skips Cursor hooks unless cursor_hook_entries = true "
+            "is under [features] in ~/.grok/config.toml.\n"
+        )
+    if cli in ("cursor", "claude", "all"):
+        _note_grok_build_double_hooks(cli)
+    sys.stderr.write("Replay with: agent-strace replay\n")
+    return 0
+
+
+def _verify_global_scope(cli: str) -> int:
+    """Report which agent-strace hooks record in the current directory (setup --verify --global)."""
+    from . import opencode_setup
+    from .global_scope import claude_plugin_keys
+    from .global_setup import AgentSources, scope_report
+
+    def json_files(directory: Path) -> tuple[Path, ...]:
+        try:
+            return tuple(sorted(directory.glob("*.json")))
+        except OSError:
+            return ()
+
+    claude_settings = _claude_config_dir() / "settings.json"
+    claude_managed = _claude_managed_settings_dir()
+    sources = {
+        "claude": AgentSources(
+            "claude", "Claude Code", (claude_settings,),
+            tuple(claude_plugin_keys(_read_json_or_none(claude_settings))),
+            (claude_managed / "managed-settings.json", *json_files(claude_managed / "managed-settings.d")),
+        ),
+        "codex": AgentSources(
+            "codex", "OpenAI Codex", (_codex_config_dir() / "hooks.json",),
+            tuple(plugin.key for plugin in find_codex_plugins(_codex_config_dir())),
+        ),
+        "gemini": AgentSources(
+            "gemini", "Gemini CLI",
+            (_gemini_config_dir() / "extensions" / "agent-strace" / "hooks" / "hooks.json",
+             _gemini_config_dir() / "settings.json"),
+        ),
+        "cursor": AgentSources("cursor", "Cursor", (_user_cursor_hooks_path(),)),
+        "copilot": AgentSources(
+            "copilot", "GitHub Copilot CLI", json_files(_copilot_config_dir() / "hooks"),
+            tuple(str(path) for path in find_copilot_plugins(_copilot_config_dir())),
+            json_files(_copilot_policy_dir()),
+        ),
+        "opencode": AgentSources("opencode", "OpenCode", (opencode_setup.plugin_path(),)),
+    }
+    agents = [sources[name] for name in (GLOBAL_AGENTS if cli == "all" else (cli,))]
+    status = scope_report(Path.cwd(), agents, sys.stdout, sys.stderr)
+    project, home = Path.cwd(), Path.home()
+    if (
+        {"claude", "cursor"} & {agent.provider for agent in agents}
+        and grok_build_claude_hook_files(project, home)
+        and grok_build_cursor_hook_files(project, home)
+    ):
+        _note_grok_build_double_hooks("claude")
+    return status
+
+
 def cmd_setup(args: argparse.Namespace) -> int | None:
     """Generate hooks configuration, or verify Codex or Claude Code setup read-only."""
-    cli = getattr(args, "cli", "claude") or "claude"
+    cli = _setup_cli(args)
     verify = getattr(args, "verify", False)
     live = getattr(args, "live", False)
+    global_config = getattr(args, "global_config", False)
     requested_session = getattr(args, "session", None)
     if live and not verify:
         sys.stderr.write("setup --live requires --verify.\n")
@@ -2089,6 +2310,43 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
     if getattr(args, "executable", None) and not getattr(args, "managed", False):
         sys.stderr.write("setup --executable requires --managed.\n")
         return 2
+    here = getattr(args, "disable_here", False) or getattr(args, "enable_here", False)
+    if here:
+        flag = "--disable-here" if getattr(args, "disable_here", False) else "--enable-here"
+        others = [
+            name for name, given in (
+                ("--global", global_config),
+                ("--cli", getattr(args, "cli", None)),
+                ("--verify", verify),
+                ("--managed", getattr(args, "managed", False)),
+            ) if given
+        ]
+        if others:
+            sys.stderr.write(f"setup {flag} cannot be combined with {', '.join(others)}.\n")
+            return 2
+        return _setup_here(getattr(args, "enable_here", False))
+    if global_config:
+        if getattr(args, "managed", False):
+            sys.stderr.write(
+                "setup --global writes your user-level hooks; --managed writes machine policy. "
+                "Use one.\n"
+            )
+            return 2
+        if cli == "copilot-cloud":
+            sys.stderr.write(
+                "setup --global writes user-level hooks; --cli copilot-cloud writes files into "
+                "this repository. Run them separately.\n"
+            )
+            return 2
+        if verify:
+            if live:
+                sys.stderr.write(
+                    "setup --verify --global reports where hooks record and cannot be combined "
+                    "with --live.\n"
+                )
+                return 2
+            return _verify_global_scope(cli)
+        return _setup_global(args, cli)
     if getattr(args, "managed", False):
         return _setup_managed(args, cli, verify, live)
     if verify:
@@ -2676,6 +2934,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="record event types, timing, IDs and tool names only; omit prompts, responses, "
              "tool input and output, errors, paths and diffs; always redact secrets",
     )
+    # Written by `setup --global`; the hook then applies the global-scope rules.
+    p_hook.add_argument("--scope", choices=list(HOOK_SCOPES), help=argparse.SUPPRESS)
     p_hook.add_argument("event", nargs="?", help="hook event: session-start, session-end, pre-tool, post-tool, post-tool-failure")
 
     # setup (generate agent CLI hooks config)
@@ -2695,19 +2955,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--global",
         dest="global_config",
         action="store_true",
-        help="compatibility flag; Claude setup already targets ~/.claude/settings.json, "
-             "or $CLAUDE_CONFIG_DIR/settings.json when that is set",
+        help="write user-level hooks for every agent (or the one --cli names) that record only "
+             "inside git repositories, and step aside where a repository has its own hooks",
+    )
+    setup_here = p_setup.add_mutually_exclusive_group()
+    setup_here.add_argument(
+        "--disable-here",
+        action="store_true",
+        help="stop global hooks recording in this repository (sets git config "
+             "agent-trace.enabled false in this clone)",
+    )
+    setup_here.add_argument(
+        "--enable-here",
+        action="store_true",
+        help="undo --disable-here for this repository",
     )
     p_setup.add_argument("--cli", choices=["claude", "codex", "gemini", "cursor", "copilot", "copilot-cloud",
                                            "opencode", "all"],
-                         default="claude",
-                         help="agent CLI to configure (default: claude); copilot-cloud writes "
-                              "repository hooks for Copilot cloud agent, and opencode installs "
-                              "an OpenCode plugin; neither is part of all")
+                         default=None,
+                         help="agent CLI to configure (default: claude, or all with --global); "
+                              "copilot-cloud writes repository hooks for Copilot cloud agent, and "
+                              "opencode installs an OpenCode plugin; neither is part of all "
+                              "without --global")
     p_setup.add_argument("--verify", action="store_true",
                          help="verify installed hooks without changing files: Codex user-level "
                               "hooks and the config.toml hooks feature flag, or Claude Code "
-                              "settings files (requires --cli codex or --cli claude)")
+                              "settings files (requires --cli codex or --cli claude); with "
+                              "--global, report which hooks record in this folder for each agent")
     p_setup.add_argument(
         "--live",
         action="store_true",
@@ -4155,9 +4429,13 @@ def _telemetry_command_properties(args: argparse.Namespace) -> dict:
         properties["subcommand"] = ".".join(subcommands)
 
     if args.command == "setup":
-        properties["integration"] = getattr(args, "cli", "claude") or "claude"
+        properties["integration"] = _setup_cli(args)
         if getattr(args, "verify", False):
             properties["subcommand"] = "verify"
+        elif getattr(args, "disable_here", False):
+            properties["subcommand"] = "disable-here"
+        elif getattr(args, "enable_here", False):
+            properties["subcommand"] = "enable-here"
     elif args.command == "auto":
         framework = getattr(args, "framework", "") or (
             "detect" if getattr(args, "detect", False) else ""
@@ -4345,6 +4623,8 @@ def main() -> None:
     # hook subcommand is handled separately (reads stdin)
     if args.command == "hook":
         hook_args = ["--provider", getattr(args, "provider", "claude")]
+        if getattr(args, "scope", None):
+            hook_args += ["--scope", args.scope]
         if getattr(args, "metadata_only", False):
             hook_args.append(METADATA_ONLY_FLAG)
         if args.event:

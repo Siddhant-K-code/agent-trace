@@ -168,7 +168,13 @@ class TestOpenCodeSetup(unittest.TestCase):
 
     def test_template_has_each_placeholder_once(self):
         text = (ROOT / "src" / "agent_trace" / "opencode_plugin.js").read_text(encoding="utf-8")
-        for token in ("__AGENT_STRACE_VERSION__", '/* agent-strace:bin */ ""', "/* agent-strace:env */ {}"):
+        tokens = (
+            "__AGENT_STRACE_VERSION__",
+            '/* agent-strace:bin */ ""',
+            "/* agent-strace:env */ {}",
+            "/* agent-strace:hook-args */ []",
+        )
+        for token in tokens:
             self.assertEqual(text.count(token), 1, token)
         self.assertIn(opencode_setup.GENERATED_MARKER, text)
 
@@ -185,6 +191,7 @@ class TestOpenCodeSetup(unittest.TestCase):
         self.assertIn(f"agent-strace {__version__}", text)
         self.assertIn('const SETUP_ENV = /* agent-strace:env */ {"AGENT_TRACE_REDACT": "1"}', text)
         self.assertIn('const SETUP_BIN = /* agent-strace:bin */ ""', text)
+        self.assertIn("const SETUP_HOOK_ARGS = /* agent-strace:hook-args */ []", text)
         self.assertEqual(
             json.loads(out),
             {"mcp": {"servers": {"agent-trace": {"type": "local", "command": ["agent-strace", "mcp"]}}}},

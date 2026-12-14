@@ -85,7 +85,7 @@ class TestParseHookArgv(unittest.TestCase):
         # A new `hook` option must be added to entry.parse_hook_argv too, or
         # hooks that use it silently lose the fast path.
         options = {opt for action in _hook_subparser()._actions for opt in action.option_strings}
-        self.assertEqual(options, {"-h", "--help", "--provider", hooks.METADATA_ONLY_FLAG})
+        self.assertEqual(options, {"-h", "--help", "--provider", "--scope", hooks.METADATA_ONLY_FLAG})
 
     def test_accepted_forms(self):
         cases = {
@@ -100,6 +100,9 @@ class TestParseHookArgv(unittest.TestCase):
             ("hook", "--provider", "copilot", "--metadata-only", "preToolUse"):
                 ["--provider", "copilot", "--metadata-only", "preToolUse"],
             ("hook", "stop", "--metadata-only", "--metadata-only"): ["--provider", "claude", "--metadata-only", "stop"],
+            ("hook", "--scope", "user", "pre-tool"): ["--provider", "claude", "--scope", "user", "pre-tool"],
+            ("hook", "--provider", "codex", "--scope=user", "--metadata-only", "Stop"):
+                ["--provider", "codex", "--scope", "user", "--metadata-only", "Stop"],
         }
         for argv, expected in cases.items():
             with self.subTest(argv=argv):
@@ -127,6 +130,9 @@ class TestParseHookArgv(unittest.TestCase):
             ["hook", "--metadata", "pre-tool"],
             ["hook", "--metadata-only=1", "pre-tool"],
             ["hook", "--provider", "--metadata-only", "pre-tool"],
+            ["hook", "--scope", "project", "pre-tool"],
+            ["hook", "--scope", "pre-tool"],
+            ["hook", "--scope="],
         ]
         for argv in cases:
             with self.subTest(argv=argv):
@@ -138,6 +144,7 @@ class TestParseHookArgv(unittest.TestCase):
             "copilot", "claude", "gemini", "bogus", "hook", "pre-tool", "PostModelRequest", "session-start",
             "-h", "--help", "--prov", "--prov=gemini", "--", "-", "", "-1", "--x", "a b", "-p",
             "--metadata-only", "--metadata", "--metadata-only=1",
+            "--scope", "--scope=user", "--scope=", "user",
         ]
         accepted = 0
         for length in range(4):

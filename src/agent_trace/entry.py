@@ -19,19 +19,23 @@ HOOK_PROVIDERS = ("claude", "codex", "gemini", "cursor", "copilot", "opencode")
 _PROVIDER_OPTION = "--provider"
 # hooks.METADATA_ONLY_FLAG; not imported so that parsing loads nothing.
 _METADATA_ONLY_FLAG = "--metadata-only"
+# Choices of ``agent-strace hook --scope``; global_scope.USER_SCOPE is the one value.
+HOOK_SCOPES = ("user",)
+_SCOPE_OPTION = "--scope"
 
 
 def parse_hook_argv(argv: list[str]) -> list[str] | None:
     """Return :func:`hook_main` arguments for a plain ``hook`` command line.
 
-    Accepts ``hook [--provider P | --provider=P | --metadata-only]... [EVENT]``
-    in any order, the forms the full parser reads the same way: the last
-    provider wins and the default is ``claude``.  Returns None for any other
-    command line.
+    Accepts ``hook [--provider P | --provider=P | --scope S | --scope=S |
+    --metadata-only]... [EVENT]`` in any order, the forms the full parser
+    reads the same way: the last provider or scope wins and the default
+    provider is ``claude``.  Returns None for any other command line.
     """
     if not argv or argv[0] != "hook":
         return None
     provider = "claude"
+    scope = None
     metadata_only = False
     event = None
     args = argv[1:]
@@ -42,24 +46,35 @@ def parse_hook_argv(argv: list[str]) -> list[str] | None:
             metadata_only = True
             index += 1
             continue
-        if arg == _PROVIDER_OPTION:
+        option = next(
+            (name for name in (_PROVIDER_OPTION, _SCOPE_OPTION) if arg == name or arg.startswith(name + "=")),
+            None,
+        )
+        if option is None:
+            if event is None and arg and not arg.startswith("-"):
+                event = arg
+                index += 1
+                continue
+            return None
+        if arg == option:
             if index + 1 == len(args):
                 return None
             value = args[index + 1]
             index += 2
-        elif arg.startswith(_PROVIDER_OPTION + "="):
-            value = arg[len(_PROVIDER_OPTION) + 1:]
-            index += 1
-        elif event is None and arg and not arg.startswith("-"):
-            event = arg
-            index += 1
-            continue
         else:
+            value = arg[len(option) + 1:]
+            index += 1
+        if option == _SCOPE_OPTION:
+            if value not in HOOK_SCOPES:
+                return None
+            scope = value
+        elif value not in HOOK_PROVIDERS:
             return None
-        if value not in HOOK_PROVIDERS:
-            return None
-        provider = value
+        else:
+            provider = value
     hook_args = ["--provider", provider]
+    if scope:
+        hook_args += [_SCOPE_OPTION, scope]
     if metadata_only:
         hook_args.append(_METADATA_ONLY_FLAG)
     if event:
