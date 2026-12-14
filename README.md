@@ -69,7 +69,7 @@ Set up agent-strace (https://github.com/Siddhant-K-code/agent-trace) to record t
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/readme/review-comment-dark.svg"><img src="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/readme/review-comment.svg" alt="Five findings, posted on the pull request: the comment on the demo pull request, trimmed. A GitHub Copilot CLI session with 7 tool calls, recorded by agent-strace hooks. Rationale: present, high confidence, 1 prompt captured. Scope: present, medium, all 4 written files were named in a prompt or read. Validation: present, medium, unittest passed in the session. Stewardship: partial, medium, 1 human turn and no approval decisions. Evidence health: partial, high, redaction on, linked by branch. Check: pass; by default it fails on missing at medium or higher confidence."></picture>
 
-The GitHub Action posts this comment (from a [demo pull request](https://github.com/Siddhant-K-code/agent-trace-demo/pull/1)) and uploads the evidence packet as an artifact. It reads `.agent-traces/`, so the branch has to carry the traces.
+The GitHub Action posts this comment (from a [demo pull request](https://github.com/Siddhant-K-code/agent-trace-demo/pull/1)) and uploads the evidence packet as an artifact. It reads `.agent-traces/`, so the branch has to carry the traces. When the Claude Code GitHub Action wrote the change, set `import-claude-action` to its `execution_file` instead; see [agents that run in CI](docs/ci-agents.md).
 
 ```yaml
 on: pull_request
@@ -123,6 +123,7 @@ The packet leaves out prompts, responses, commands, paths, and tool values unles
 | OpenAI Codex | Prompts, responses, tool calls; tokens from 0.164.0. A failed shell command is a result. |
 | GitHub Copilot CLI | Prompts and tool calls. No response text, model, or tokens. |
 | Copilot cloud agent | Partial and unverified, only through a [collector](docs/copilot-cloud-agent.md). |
+| Claude Code GitHub Action | No hooks. Partial and unverified: tool calls and results [imported](docs/ci-agents.md) from the run's execution file. No prompt. |
 | OpenCode | A [plugin](docs/setup.md#opencode): prompts, tool calls, final replies, subagents. Unverified. |
 | Gemini CLI, Cursor (now [Grok Build](https://docs.grok.com/build/)) | Hooks via [setup](docs/setup.md); not in the capture matrix yet. |
 

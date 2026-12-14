@@ -1031,9 +1031,17 @@ def import_summary(events: list[TraceEvent]) -> str:
 
     Empty for any other session.
     """
+    return import_summary_for(events, IMPORT_MODE)
+
+
+def import_summary_for(events: list[TraceEvent], mode: str) -> str:
+    """Return the timing and skipped-record lines of a session imported in ``mode``.
+
+    The ``session_start`` must carry that ``mode``; otherwise this is empty.
+    """
     if not events or events[0].event_type != EventType.SESSION_START:
         return ""
-    if not isinstance(events[0].data, dict) or events[0].data.get("mode") != IMPORT_MODE:
+    if not isinstance(events[0].data, dict) or events[0].data.get("mode") != mode:
         return ""
     end = next(
         (event for event in reversed(events) if event.event_type == EventType.SESSION_END),

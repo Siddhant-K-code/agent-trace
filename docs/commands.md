@@ -505,6 +505,7 @@ workflow.
 | `cognitive-debt` | `auto` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. `auto` is `false` on `pull_request`, `pull_request_target` and `merge_group` and `report` on other events: cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge, or use `cognitive-debt-team` on a schedule. |
 | `cognitive-debt-team` | `false` | `true` runs the [team cognitive debt report](cognitive-debt.md#team-view-in-ci) instead of the eval, the review and the PR comment: the commits on the checked-out branch in `cognitive-debt-window`, the Entire checkpoints their trailers name (imported into `trace-dir`), the git-ai notes in `refs/notes/ai` and `review-agent-trace-records`, grouped by repository. Writes the JSON, the badge and the job summary, and never fails on debt. Needs `fetch-depth: 0`, `contents: read` and `pull-requests: read`. For `schedule` and `workflow_dispatch`; on a pull request it warns that it cannot see the review. `review-fetch-agent-refs: false` skips the fetch. Any other value fails the step. |
 | `cognitive-debt-window` | `30d` | With `cognitive-debt-team`: the reporting window, passed as `--since`. A duration such as `30d` or an ISO date before now; any other value fails the step. |
+| `import-claude-action` | none | Execution file of a [Claude Code GitHub Action](ci-agents.md#claude-code-github-action) run, the `execution_file` output of `anthropics/claude-code-action`. Imported into `trace-dir` with `import --claude-action` before the eval, the review and the PR comment. The file exists only in the job that ran Claude: in another job, download it as an artifact first. A path with no file is a warning; a file that cannot be imported fails the step. Not used with `cognitive-debt-team`. |
 
 | Output | Description |
 |---|---|
@@ -718,7 +719,7 @@ the reasons or the exit code.
 | `status`, `reasons`, `provider`, `capture_method`, `capture_matrix_version`, `observed_start`, `observed_end`, `event_count`, `schema_version` | The evidence-health result. Each reason has `code`, `message`, `kind` and `event_id` |
 | `session_id` | The resolved session |
 | `session_finalized` | `true`, `false` (active) or `null` (not known) |
-| `provider_source` | `hook_events`, `hook_metadata`, `checkpoint_import` (an Entire checkpoint session) or `null` |
+| `provider_source` | `hook_events`, `hook_metadata`, `checkpoint_import` (an Entire checkpoint session), `action_output_import` (a Claude Code Action run) or `null` |
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
@@ -738,12 +739,16 @@ agent-strace import <path.jsonl>
 agent-strace import --discover [--claude-dir DIR] [--copilot-dir DIR] [--codex-dir DIR]
 agent-strace import --enrich [--with-text] <events.jsonl>
 agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]
+agent-strace import --claude-action <claude-execution-output.json>
 ```
-Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl` or a Codex rollout. A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
+Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl`, a Codex rollout or the execution file of a [Claude Code GitHub Action](ci-agents.md#claude-code-github-action) run; see [Claude Code GitHub Action runs](#claude-code-github-action-runs). A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
 
 `--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
 
-The first JSON-object line that is not skipped (see below) decides the
+A file whose first character is `[` and that parses as a Claude Code Action
+execution file is read as one, whatever it is called; see
+[Claude Code GitHub Action runs](#claude-code-github-action-runs). For any
+other file, the first JSON-object line that is not skipped (see below) decides the
 format. A gh-aw `aw_session.jsonl` file starts with a `session.format` record;
 it is read as described in [Import GitHub Agentic Workflows runs](gh-aw.md),
 never as a Claude Code transcript, and a first line shaped like one of its
@@ -788,9 +793,10 @@ These errors print one line to stderr, exit 1 and write nothing:
   example because it is a directory, a symlink loop or a file you cannot read.
 - `Cannot import <path>: no Claude Code transcript records; import reads
   Claude Code transcripts, gh-aw aw_session.jsonl files, GitHub Copilot
-  events.jsonl files and Codex rollouts only`: no line is a Claude Code
-  transcript record and the first record is not a Copilot or Codex one, for
-  example an empty file or another tool's JSONL. Earlier versions imported
+  events.jsonl files, Codex rollouts and Claude Code Action execution files
+  only`: no line is a Claude Code transcript record and the first record is
+  not a Copilot or Codex one, for example an empty file or another tool's
+  JSONL. Earlier versions imported
   such a file as an empty `claude-code` session, named after the file when the
   log had no `sessionId`. Versions before Copilot and Codex transcripts were
   imported refused those two formats with a pointer to `setup`.
@@ -941,6 +947,69 @@ the file is larger or slower, or enrichment fails for any other reason, it
 adds nothing, prints one `agent-strace: enrichment skipped: <reason>` line to
 stderr and the hook still succeeds. With `AGENT_STRACE_ENDPOINT` set, the
 events are in the collector, not the local store, so enrichment is skipped.
+
+#### Claude Code GitHub Action runs
+
+`anthropics/claude-code-action` writes every message of a run to
+`$RUNNER_TEMP/claude-execution-output.json` and names that file in its
+`execution_file` output. The file is one pretty-printed JSON array, not JSON
+Lines. `agent-strace import --claude-action <file>` imports it, and a plain
+`agent-strace import <file>` does too when the file has that shape. The
+[GitHub Action](review.md#github-action) imports it with the
+`import-claude-action` input; see [Agents that run in CI](ci-agents.md) for
+the workflow.
+
+| Flag | Description |
+|---|---|
+| `--claude-action FILE` | Import this execution file. Unlike a plain path, a file of another format is refused with `Cannot import <path>: not a Claude Code Action execution file, ...` (exit 1), not read as a JSONL log. Cannot be combined with a path, `--discover`, `--enrich`, `--with-text`, `--entire` or `--commits` (exit 2). |
+
+The session ID is the `session_id` of the run's `system`/`init` message, the
+same ID the run's own Claude Code transcript uses, so a run imported from
+both is not duplicated: the second import prints `Session <id> is already
+imported; nothing written.` When the `init` message has no usable ID, the
+session is named `claude-action-` and the first 16 hex characters of the
+file's SHA-256. The session's working directory is the `init` message's
+`cwd`, which lets [`review`](#review) link the session to a pull request by
+the files it wrote.
+
+What is imported:
+
+- The `init` message: working directory, model, Claude Code version,
+  permission mode, tool names and MCP server status, on the `session_start`
+  event (mode `claude-action-import`).
+- Tool calls and results, paired by tool use ID. A subagent's messages (with
+  a `parent_tool_use_id`) form their own `sidechain:<id>` stream.
+- Assistant text and token usage, as `assistant_response` events. The usage
+  each response repeats across its messages is counted once.
+- An assistant message with an `error`, as an `error` event.
+- The `result` message, on the `session_end` event: `status` (`completed` for
+  a `success` without `is_error`, else `error`), `result_subtype`,
+  `num_turns`, the cost the Action reported as `reported_cost_usd`, the
+  number of permission denials and the denied tools, and up to 20 errors.
+
+The Action does not put the prompt in the file, so the session usually has
+no `user_prompt` event and [`review`](#review) rates its rationale
+`inconclusive`. `system` messages
+other than `init`, such as SessionStart hook output, are counted, not
+stored. When the run stopped before Claude Code finished, the file has no
+`result` message: the session ends with `status: error` and `result:
+missing`, and the summary says `No result message: the run stopped before
+Claude Code finished`. The Action writes no file at all when its job is
+cancelled or times out.
+
+Only assistant messages may carry a time. Other events take the latest time
+before them and `timing: inferred`, and a time earlier than one before it is
+replaced by that time and marked the same way. With no time in the file,
+every event has the timestamp `0.0` and `timing: untimed`. Tool results
+never carry a time, so they have no duration. Text is cut to
+2,000 characters and redacted as hook capture is. The summary prints, as for
+an `aw_session.jsonl` file, how many events have no recorded time and the
+records not imported, for example `Skipped 1 records not imported:
+system/hook_response 1`.
+
+[`health`](#health) reads the session as provider `claude-code-action`
+(source `action_output_import`) and grades it `partial` at best: see
+[Sessions imported from a Claude Code Action run](evidence-health.md#sessions-imported-from-a-claude-code-action-run).
 
 #### Entire checkpoints
 
