@@ -30,14 +30,18 @@ from .external_evidence import (
     AGENT_NAMES,
     MAX_COMMITS,
     SOURCE_AGENT_COAUTHOR,
+    SOURCE_AIDER_NAME,
     SOURCE_ASSISTED_BY,
     SOURCE_COPILOT,
     SOURCE_GENERATED_BY,
     SOURCE_LABELS,
+    SOURCE_MADE_WITH,
+    CommitRecord,
     ExternalEvidence,
     ExternalSignal,
     agent_coauthors,
     agent_identity,
+    aider_name,
     assisted_by_tools,
     claude_session_urls,
     copilot_agent_coauthored,
@@ -46,13 +50,23 @@ from .external_evidence import (
     final_trailer_block,
     generated_by_tools,
     is_copilot_agent,
-    read_commits,
+    is_jules_agent,
+    made_with_tools,
+    read_commit_records,
 )
 
 MODES = ("off", "report", "check")
 SOURCES = ("pr_body", "commits")
 SOURCE_NAMES = {"pr_body": "PR description", "commits": "commit messages"}
-DEFAULT_PATTERNS = ("Assisted-by:", "Generated-by:", "Generated with [Claude Code]")
+# Grok Build (formerly Cursor) ends the PR descriptions it writes with
+# "Made with [Cursor](https://cursor.com)", and its commits with Made-with.
+DEFAULT_PATTERNS = (
+    "Assisted-by:",
+    "Generated-by:",
+    "Generated with [Claude Code]",
+    "Made with [Cursor]",
+    "Made-with:",
+)
 CONFIG_KEYS = ("disclosure", "disclosure_patterns", "disclosure_sources")
 
 STATES = (
@@ -108,7 +122,7 @@ class CommitDeclaration:
 
     kind: str
     label: str
-    test: Callable[[str, str, str], bool]
+    test: Callable[[CommitRecord], bool]
     evidence: bool
 
 
@@ -120,38 +134,58 @@ def _entire_trailer(message: str) -> bool:
 COMMIT_DECLARATIONS: tuple[CommitDeclaration, ...] = (
     CommitDeclaration(
         "copilot_author", "Copilot cloud agent author",
-        lambda name, email, message: is_copilot_agent(name, email), True,
+        lambda commit: is_copilot_agent(commit.author_name, commit.author_email), True,
     ),
     CommitDeclaration(
         "copilot_coauthor", "Copilot cloud agent co-author",
-        lambda name, email, message: copilot_agent_coauthored(message), False,
+        lambda commit: copilot_agent_coauthored(commit.message), False,
     ),
     CommitDeclaration(
         "agent_logs_url", "Agent-Logs-Url trailer",
-        lambda name, email, message: bool(copilot_log_urls(message)), True,
+        lambda commit: bool(copilot_log_urls(commit.message)), True,
     ),
     CommitDeclaration(
         "entire_checkpoint", "Entire-Checkpoint trailer",
-        lambda name, email, message: _entire_trailer(message), True,
+        lambda commit: _entire_trailer(commit.message), True,
     ),
     CommitDeclaration(
         "claude_session", "Claude-Session trailer",
-        lambda name, email, message: bool(claude_session_urls(message)), True,
+        lambda commit: bool(claude_session_urls(commit.message)), True,
     ),
     CommitDeclaration(
         "assisted_by", "Assisted-by trailer",
-        lambda name, email, message: bool(assisted_by_tools(message)), False,
+        lambda commit: bool(assisted_by_tools(commit.message)), False,
     ),
     CommitDeclaration(
         "generated_by", "Generated-by trailer",
-        lambda name, email, message: bool(generated_by_tools(message)), False,
+        lambda commit: bool(generated_by_tools(commit.message)), False,
     ),
     CommitDeclaration(
         "agent_coauthor", "agent co-author",
-        lambda name, email, message: any(
-            label != AGENT_COPILOT_CLOUD for label in agent_coauthors(message)
+        lambda commit: any(
+            label != AGENT_COPILOT_CLOUD for label in agent_coauthors(commit.message)
         ),
         False,
+    ),
+    CommitDeclaration(
+        "made_with", "Made-with trailer",
+        lambda commit: bool(made_with_tools(commit.message)), False,
+    ),
+    # Jules's platform sets the bot identity, as GitHub does for the Copilot
+    # cloud agent, so it counts as evidence too.
+    CommitDeclaration(
+        "jules", "Google Jules author or committer",
+        lambda commit: (
+            is_jules_agent(commit.author_name, commit.author_email)
+            or is_jules_agent(commit.committer_name, commit.committer_email)
+        ),
+        True,
+    ),
+    # A committer-only suffix is left out: aider adds it when it commits a
+    # user's uncommitted changes.
+    CommitDeclaration(
+        "aider_author", "aider author name",
+        lambda commit: aider_name(commit.author_name), False,
     ),
 )
 _DECLARATION_LABELS = {item.kind: item.label for item in COMMIT_DECLARATIONS}
@@ -159,13 +193,16 @@ _DECLARATION_LABELS = {item.kind: item.label for item in COMMIT_DECLARATIONS}
 # External signal sources that only restate a declaration, so they are not
 # evidence while commit messages are a declared source.
 _DECLARATION_ONLY_SOURCES = frozenset({
-    SOURCE_ASSISTED_BY, SOURCE_GENERATED_BY, SOURCE_AGENT_COAUTHOR,
+    SOURCE_ASSISTED_BY, SOURCE_GENERATED_BY, SOURCE_AGENT_COAUTHOR, SOURCE_MADE_WITH,
+    SOURCE_AIDER_NAME,
 })
 # The commit line each declaration-only signal rests on.
 _DECLARATION_SIGNAL_LABELS = {
     SOURCE_ASSISTED_BY: _DECLARATION_LABELS["assisted_by"],
     SOURCE_GENERATED_BY: _DECLARATION_LABELS["generated_by"],
     SOURCE_AGENT_COAUTHOR: _DECLARATION_LABELS["agent_coauthor"],
+    SOURCE_MADE_WITH: _DECLARATION_LABELS["made_with"],
+    SOURCE_AIDER_NAME: _DECLARATION_LABELS["aider_author"],
     SOURCE_COPILOT: _DECLARATION_LABELS["copilot_coauthor"],
 }
 
@@ -178,7 +215,7 @@ def agent_signoffs(message: str) -> list[str]:
     """Return the agent labels named by ``Signed-off-by`` in the final trailer block.
 
     Agents are known by a fixed identity (``agent_identity``), never by name
-    alone, except the Copilot cloud agent's bot name.
+    alone, except the Copilot cloud agent's and Google Jules's bot names.
     """
     labels: list[str] = []
     for line in final_trailer_block(message):
@@ -490,7 +527,7 @@ def read_commit_side(external: ExternalEvidence | None, cwd: str | None = None) 
     rev_range = external.commits if external is not None else ""
     if not rev_range:
         return CommitSide(False)
-    commits = read_commits(rev_range, cwd)
+    commits = read_commit_records(rev_range, cwd)
     if commits is None:
         return CommitSide(False, rev_range, read_error=True)
     truncated = len(commits) > MAX_COMMITS
@@ -498,13 +535,13 @@ def read_commit_side(external: ExternalEvidence | None, cwd: str | None = None) 
     declaring: list[str] = []
     counts = {item.kind: 0 for item in COMMIT_DECLARATIONS}
     signoffs: list[tuple[str, str]] = []
-    for sha, name, email, message in reversed(commits):
-        found = [item.kind for item in COMMIT_DECLARATIONS if item.test(name, email, message)]
+    for commit in reversed(commits):
+        found = [item.kind for item in COMMIT_DECLARATIONS if item.test(commit)]
         if found:
-            declaring.append(sha)
+            declaring.append(commit.sha)
             for kind in found:
                 counts[kind] += 1
-        signoffs.extend((sha, label) for label in agent_signoffs(message))
+        signoffs.extend((commit.sha, label) for label in agent_signoffs(commit.message))
     kinds = {kind: count for kind, count in counts.items() if count}
     return CommitSide(
         True, rev_range, False, len(commits), truncated, tuple(declaring), kinds, tuple(signoffs),

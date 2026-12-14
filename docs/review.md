@@ -46,8 +46,9 @@ lists [external evidence](evidence-health.md#external-evidence): Entire
 checkpoints, including a trailer present but not pushed, Copilot cloud agent
 commits (the `Agent-Logs-Url` trailer, or the agent as commit author or
 co-author when the trailer is absent), Claude Code `Claude-Session` links,
-declared assistance (`Assisted-by` and `Generated-by` trailers and agent
-`Co-authored-by` lines), and Claude Code `safety_event` records. Each signal
+declared assistance (`Assisted-by`, `Generated-by` and `Made-with` trailers,
+agent `Co-authored-by` lines, a Google Jules author or committer, and aider's
+` (aider)` name suffix), and Claude Code `safety_event` records. Each signal
 has a source, a status and a confidence. They are reported, not graded.
 Only the [disclosure check](#disclosure) can fail on them.
 `--commits` also reads [git-ai notes](git-ai-and-agent-trace.md), and
@@ -777,12 +778,15 @@ Two sources are read, set by `disclosure_sources`:
 
 - `pr_body`, the PR description. A visible line contains one of the patterns.
 - `commits`, the commit messages in the `--commits` range. A commit declares
-  when its author or trailers name an agent: an `Assisted-by` or
-  `Generated-by` trailer, an agent `Co-authored-by` line, a Copilot cloud
-  agent author, or a `Claude-Session`, `Agent-Logs-Url` or
-  `Entire-Checkpoint` trailer. Agent co-authors are known by their
+  when its author or trailers name an agent: an `Assisted-by`,
+  `Generated-by` or `Made-with` trailer, an agent `Co-authored-by` line, a
+  Copilot cloud agent or Google Jules author (Jules also as committer), an
+  author name ending in ` (aider)`, or a `Claude-Session`, `Agent-Logs-Url`
+  or `Entire-Checkpoint` trailer. Agent co-authors are known by their
   [fixed address](evidence-health.md#claude-code-sessions-and-declared-assistance),
-  never by name. Without `--commits` this source is not read.
+  never by name. A committer name ending in ` (aider)` alone does not declare:
+  aider adds it when it commits a user's uncommitted changes. Without
+  `--commits` this source is not read.
 
 The PR description comes from `--pr-body FILE`, then the GitHub
 `pull_request` event payload, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`
@@ -793,7 +797,10 @@ output lists the patterns that matched.
 
 Patterns are matched as case-insensitive substrings, one line at a time, never
 as regular expressions. The default patterns are `Assisted-by:`,
-`Generated-by:` (used by Apache projects) and `Generated with [Claude Code]`.
+`Generated-by:` (used by Apache projects), `Generated with [Claude Code]`,
+`Made with [Cursor]` (the footer Grok Build, formerly Cursor, adds to the PR
+descriptions it writes) and `Made-with:` (its commit trailer, for a
+description that repeats it).
 These lines are skipped:
 
 - HTML comments: a comment closed on its line, or one that starts a line and
@@ -822,9 +829,10 @@ line, and put template instructions in an HTML comment so they never match.
   declaration.
 
 While `commits` is a source, a line that only declares is a declaration, not
-evidence: the `assisted_by`, `generated_by` and `agent_coauthor` signals, and
-the Copilot signal that rests only on a co-author line. A commit that carries
-its own evidence is both: a Copilot cloud agent author or a `Claude-Session`,
+evidence: the `assisted_by`, `generated_by`, `made_with`, `agent_coauthor` and
+`aider_name` signals, and the Copilot signal that rests only on a co-author
+line. A commit that carries its own evidence is both: a Copilot cloud agent
+author, a Google Jules author or committer, or a `Claude-Session`,
 `Agent-Logs-Url` or `Entire-Checkpoint` trailer is evidence, and a
 declaration for that commit. When only `pr_body` is a source, commit lines are
 not read as declarations, so those signals count as observed. If they are all
@@ -832,15 +840,25 @@ that was observed, the finding says the commits declare agent assistance and
 the PR description has no matching declaration, and `Observed` lists them as
 commit declaration lines.
 
+VS Code adds `Co-authored-by: Copilot <copilot@github.com>` to commits through
+its `git.addAICoAuthor` setting. VS Code 1.117 and 1.118 turned it on by
+default (`all`, then `chatAndAgent`), and 1.119 turned it back off, so commits
+made with those versions, or with the setting on, carry the line. With only
+`pr_body` as a source, that line alone gives `evidence_not_declared`, so a
+check can fail on a pull request whose author never chose to add it. To fix
+it, declare the assistance in the PR description, add `commits` to
+`disclosure_sources`, or set `git.addAICoAuthor` to `off` (or to
+`chatAndAgent`, so inline completions do not add the line) in VS Code.
+
 ### Agent Signed-off-by
 
 `Signed-off-by` certifies the Developer Certificate of Origin, which only a
 person can do. The Linux kernel's rules say AI agents must not add it. When
 `--commits` is given, whatever `disclosure_sources` says, a `Signed-off-by` in
 a commit's final trailer block that names an agent gives `agent_signoff`. An
-agent is the Copilot cloud agent, by bot name or noreply ID, or one of the
-co-author addresses, such as `noreply@anthropic.com`; a name alone never
-matches. `comparison` in JSON keeps the state the comparison gave.
+agent is the Copilot cloud agent or Google Jules, by bot name or noreply ID,
+or one of the co-author addresses, such as `noreply@anthropic.com`; a name
+alone never matches. `comparison` in JSON keeps the state the comparison gave.
 
 ### Configure
 

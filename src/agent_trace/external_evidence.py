@@ -8,10 +8,12 @@ a source, a status, and a confidence:
 - Copilot cloud agent: the ``Agent-Logs-Url`` commit trailer, and commits the
   agent authored or co-authored when no trailer is present.
 - Claude Code sessions: the ``Claude-Session`` commit trailer.
-- Declared assistance: ``Assisted-by`` and ``Generated-by`` trailers and
-  ``Co-authored-by`` lines that name a known agent. They show an agent took
-  part, never what evidence exists, and their absence never shows that no
-  agent did.
+- Declared assistance: ``Assisted-by``, ``Generated-by`` and ``Made-with``
+  trailers, ``Co-authored-by`` lines that name a known agent (including
+  aider's ``aider@aider.chat`` and VS Code's ``copilot@github.com``, which is
+  low confidence), Google Jules as author or committer, and aider's
+  `` (aider)`` name suffix (low confidence). They show an agent took part,
+  never what evidence exists, and their absence never shows that no agent did.
 - Claude Code OpenTelemetry: an exported logs file, including ``safety_event``.
 - Line attribution: git-ai notes (``refs/notes/ai``) on the commits in the
   range, and Agent Trace records. See ``line_attribution``.
@@ -36,7 +38,7 @@ import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, NamedTuple, Sequence
 
 from .fileutil import split_lf_lines
 
@@ -51,6 +53,9 @@ SOURCE_CLAUDE_SESSION = "claude_session"
 SOURCE_ASSISTED_BY = "assisted_by"
 SOURCE_GENERATED_BY = "generated_by"
 SOURCE_AGENT_COAUTHOR = "agent_coauthor"
+SOURCE_MADE_WITH = "made_with"
+SOURCE_AGENT_AUTHOR = "agent_author"
+SOURCE_AIDER_NAME = "aider_name"
 SOURCE_GIT_AI = "git_ai_notes"
 SOURCE_AGENT_TRACE = "agent_trace_records"
 SOURCE_LABELS = {
@@ -62,6 +67,9 @@ SOURCE_LABELS = {
     SOURCE_ASSISTED_BY: "Assisted-by trailer",
     SOURCE_GENERATED_BY: "Generated-by trailer",
     SOURCE_AGENT_COAUTHOR: "Agent co-author",
+    SOURCE_MADE_WITH: "Made-with trailer",
+    SOURCE_AGENT_AUTHOR: "Agent author",
+    SOURCE_AIDER_NAME: "aider name suffix",
     SOURCE_GIT_AI: "git-ai notes",
     SOURCE_AGENT_TRACE: "Agent Trace records",
 }
@@ -71,21 +79,39 @@ AGENT_CODEX = "codex"
 AGENT_CURSOR = "cursor"
 AGENT_COPILOT = "copilot"
 AGENT_COPILOT_CLOUD = "copilot_cloud_agent"
+AGENT_JULES = "jules"
+AGENT_AIDER = "aider"
 AGENT_NAMES = {
     AGENT_CLAUDE_CODE: "Claude Code",
     AGENT_CODEX: "OpenAI Codex",
     AGENT_CURSOR: "Cursor",
     AGENT_COPILOT: "GitHub Copilot",
     AGENT_COPILOT_CLOUD: "Copilot cloud agent",
+    AGENT_JULES: "Google Jules",
+    AGENT_AIDER: "aider",
 }
 # The fixed address each agent writes in its default co-author line. Claude
 # Code puts the model in the name, such as "Claude Opus 4.5"; the address is
-# what identifies the agent. 223556219 is the GitHub Copilot CLI and app.
+# what identifies the agent. 223556219 is the GitHub Copilot CLI and app;
+# copilot@github.com is VS Code's git.addAICoAuthor line.
 AGENT_EMAILS = {
     "noreply@anthropic.com": AGENT_CLAUDE_CODE,
     "noreply@openai.com": AGENT_CODEX,
     "cursoragent@cursor.com": AGENT_CURSOR,
     "223556219+copilot@users.noreply.github.com": AGENT_COPILOT,
+    "aider@aider.chat": AGENT_AIDER,
+    "copilot@github.com": AGENT_COPILOT,
+}
+# Co-author lines are medium confidence unless their address is listed here.
+AGENT_EMAIL_CONFIDENCE = {"copilot@github.com": "low"}
+# Why a low-confidence address is weak, for the signal's detail.
+_WEAK_EMAIL_REASONS = {
+    "copilot@github.com": (
+        "VS Code adds this line through its git.addAICoAuthor setting. VS Code 1.117 "
+        "turned it on for inline completions by default, and a bug added it with AI "
+        "features turned off (microsoft/vscode#313064), so the line alone does not "
+        "show that Copilot wrote part of the change."
+    ),
 }
 
 NOT_GRADED = "Reported, not graded: never changes a status or the exit code."
@@ -97,9 +123,12 @@ ENTIRE_TRAILER = "Entire-Checkpoint"
 COPILOT_TRAILER = "Agent-Logs-Url"
 COPILOT_AGENT_NAME = "copilot-swe-agent[bot]"
 COPILOT_AGENT_ID = "198982749"
+JULES_AGENT_NAME = "google-labs-jules[bot]"
+JULES_AGENT_ID = "161369871"
 CLAUDE_SESSION_TRAILER = "Claude-Session"
 ASSISTED_BY_TRAILER = "Assisted-by"
 GENERATED_BY_TRAILER = "Generated-by"
+MADE_WITH_TRAILER = "Made-with"
 ENTIRE_REF_PREFIX = "refs/entire/checkpoints/"
 ENTIRE_FETCH_REFSPEC = "refs/entire/checkpoints/*:refs/entire/checkpoints/*"
 ENTIRE_V1_BRANCH = "entire/checkpoints/v1"
@@ -134,6 +163,13 @@ _COPILOT_AGENT_EMAIL_RE = re.compile(
     r"^" + COPILOT_AGENT_ID + r"\+[A-Za-z0-9-]+(?:\[bot\])?@users\.noreply\.github\.com$",
     re.IGNORECASE,
 )
+_JULES_AGENT_EMAIL_RE = re.compile(
+    r"^" + JULES_AGENT_ID + r"\+[A-Za-z0-9-]+(?:\[bot\])?@users\.noreply\.github\.com$",
+    re.IGNORECASE,
+)
+# aider's --attribute-author and --attribute-committer form, as aider writes
+# it. A name is easy to edit, so this stays exact and low confidence.
+_AIDER_NAME_RE = re.compile(r"\s\(aider\)$")
 _CLAUDE_SESSION_LINE_RE = re.compile(
     r"^\s*(?:[*-]\s+)?" + CLAUDE_SESSION_TRAILER + r":\s*(\S.*)$", re.IGNORECASE
 )
@@ -143,6 +179,9 @@ _ASSISTED_BY_LINE_RE = re.compile(
 )
 _GENERATED_BY_LINE_RE = re.compile(
     r"^\s*(?:[*-]\s+)?" + GENERATED_BY_TRAILER + r":\s*(\S.*)$", re.IGNORECASE
+)
+_MADE_WITH_LINE_RE = re.compile(
+    r"^\s*(?:[*-]\s+)?" + MADE_WITH_TRAILER + r":\s*(\S.*)$", re.IGNORECASE
 )
 # The Linux kernel 7.2 form: AGENT_NAME:MODEL_VERSION, then optional tools.
 _KERNEL_AGENT_MODEL_RE = re.compile(
@@ -185,12 +224,17 @@ class ExternalSignal:
         """True when the signal shows that an agent took part in the change.
 
         ``present``, ``unpushed``, and ``inconclusive`` count. Commit trailer
-        signals only describe the range (unreadable or empty), and a
-        ``read_error`` signal only says a read failed, so neither counts.
+        signals only describe the range (unreadable or empty), a ``read_error``
+        signal only says a read failed, and a ``committed_only`` signal only
+        says aider committed a change it did not make, so none of them counts.
         """
         if self.status not in ("present", "unpushed", "inconclusive"):
             return False
-        return self.source != SOURCE_COMMITS and not self.facts.get("read_error")
+        return (
+            self.source != SOURCE_COMMITS
+            and not self.facts.get("read_error")
+            and not self.facts.get("committed_only")
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -279,26 +323,49 @@ def validate_range(value: str) -> str:
     return text
 
 
+class CommitRecord(NamedTuple):
+    """One commit as ``read_commit_records`` returns it."""
+
+    sha: str
+    author_name: str
+    author_email: str
+    committer_name: str
+    committer_email: str
+    message: str
+
+
+def read_commit_records(rev_range: str, cwd: str | None = None) -> list[CommitRecord] | None:
+    """Return each commit in the range with its author and committer, newest
+    first, or None. Stops one past ``MAX_COMMITS``."""
+    out = _git(
+        ["log", f"--max-count={MAX_COMMITS + 1}",
+         "--format=%x1e%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B", rev_range, "--"],
+        cwd,
+    )
+    if out is None:
+        return None
+    commits: list[CommitRecord] = []
+    for chunk in out.split("\x1e"):
+        parts = chunk.split("\x1f", 5)
+        if len(parts) != 6:
+            continue
+        sha, *people, message = parts
+        commits.append(CommitRecord(sha.strip(), *people, message))
+    return commits
+
+
 def read_commits(
     rev_range: str, cwd: str | None = None
 ) -> list[tuple[str, str, str, str]] | None:
     """Return ``(sha, author name, author email, message)`` for the range, newest
     first, or None."""
-    out = _git(
-        ["log", f"--max-count={MAX_COMMITS + 1}", "--format=%x1e%H%x1f%an%x1f%ae%x1f%B",
-         rev_range, "--"],
-        cwd,
-    )
-    if out is None:
+    records = read_commit_records(rev_range, cwd)
+    if records is None:
         return None
-    commits: list[tuple[str, str, str, str]] = []
-    for chunk in out.split("\x1e"):
-        parts = chunk.split("\x1f", 3)
-        if len(parts) != 4:
-            continue
-        sha, name, email, message = parts
-        commits.append((sha.strip(), name, email, message))
-    return commits
+    return [
+        (commit.sha, commit.author_name, commit.author_email, commit.message)
+        for commit in records
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +456,19 @@ def is_copilot_agent(name: str, email: str) -> bool:
     )
 
 
+def is_jules_agent(name: str, email: str) -> bool:
+    """True for the Google Jules identity: its bot name or noreply ID."""
+    return (
+        name.strip().lower() == JULES_AGENT_NAME
+        or bool(_JULES_AGENT_EMAIL_RE.match(email.strip()))
+    )
+
+
+def aider_name(name: str) -> bool:
+    """True when a git name ends in aider's `` (aider)`` suffix."""
+    return bool(_AIDER_NAME_RE.search(name))
+
+
 def copilot_agent_coauthored(message: str) -> bool:
     """True when a ``Co-authored-by`` line names the Copilot cloud agent.
 
@@ -435,28 +515,46 @@ def generated_by_tools(message: str) -> list[str]:
     return _trailer_values(message, _GENERATED_BY_LINE_RE)
 
 
+def made_with_tools(message: str) -> list[str]:
+    """Return the tool each ``Made-with`` trailer names, as written.
+
+    Grok Build (formerly Cursor) adds ``Made-with: Cursor`` to agent commits.
+    Read and returned the same way as ``assisted_by_tools``.
+    """
+    return _trailer_values(message, _MADE_WITH_LINE_RE)
+
+
 def agent_identity(name: str, email: str) -> str | None:
     """Return the agent label for a known agent identity, or None.
 
-    The Copilot cloud agent matches by bot name or noreply ID. Other agents
-    match only by the fixed address in ``AGENT_EMAILS``, never by name.
+    The Copilot cloud agent and Google Jules match by bot name or noreply ID.
+    Other agents match only by the fixed address in ``AGENT_EMAILS``, never
+    by name.
     """
     if is_copilot_agent(name, email):
         return AGENT_COPILOT_CLOUD
+    if is_jules_agent(name, email):
+        return AGENT_JULES
     return AGENT_EMAILS.get(email.strip().lower())
 
 
-def _agent_coauthor_lines(message: str) -> list[tuple[str, str]]:
-    """Return distinct ``(agent label, co-author name)`` pairs, on any line."""
-    pairs: dict[tuple[str, str], None] = {}
+def _agent_coauthor_lines(message: str) -> list[tuple[str, str, str]]:
+    """Return distinct ``(agent label, co-author name, address)`` triples, on any line.
+
+    The address is lowercased, and kept only when ``AGENT_EMAIL_CONFIDENCE``
+    lists it; otherwise it is ``""``.
+    """
+    found: dict[tuple[str, str, str], None] = {}
     for line in message.replace("\r\n", "\n").split("\n"):
         match = _COAUTHOR_LINE_RE.match(line)
         if not match:
             continue
         agent = agent_identity(match.group(1), match.group(2))
         if agent:
-            pairs.setdefault((agent, " ".join(match.group(1).split())), None)
-    return list(pairs)
+            email = match.group(2).strip().lower()
+            weak = email if email in AGENT_EMAIL_CONFIDENCE else ""
+            found.setdefault((agent, " ".join(match.group(1).split()), weak), None)
+    return list(found)
 
 
 def agent_coauthors(message: str) -> list[str]:
@@ -466,7 +564,7 @@ def agent_coauthors(message: str) -> list[str]:
     agent, which ``assess_commits`` reports under its own source.
     """
     labels: list[str] = []
-    for agent, _ in _agent_coauthor_lines(message):
+    for agent, _, _ in _agent_coauthor_lines(message):
         if agent not in labels:
             labels.append(agent)
     return labels
@@ -749,11 +847,13 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
     is ``inconclusive``, not ``missing``: the agent was involved, and the
     session log is not linked from the commits.
 
-    ``Claude-Session``, ``Assisted-by``, ``Generated-by``, and agent co-author
-    lines add signals only when found. They are optional and easy to strip, so
-    a range without them gets no ``missing`` signal for them.
+    ``Claude-Session``, ``Assisted-by``, ``Generated-by``, ``Made-with``,
+    agent co-author lines, a Google Jules author or committer, and aider's
+    `` (aider)`` name suffix add signals only when found. They are optional
+    and easy to strip, so a range without them gets no ``missing`` signal for
+    them.
     """
-    commits = read_commits(rev_range, cwd)
+    commits = read_commit_records(rev_range, cwd)
     if commits is None:
         return [ExternalSignal(
             SOURCE_COMMITS, "inconclusive", "low",
@@ -782,12 +882,17 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
     session_commits: dict[str, list[str]] = {}
     assisted_commits: dict[str, list[str]] = {}
     generated_commits: dict[str, list[str]] = {}
-    coauthor_commits: dict[str, list[str]] = {}
-    coauthor_names: dict[str, dict[str, None]] = {}
-    for sha, name, email, message in reversed(commits):
+    made_commits: dict[str, list[str]] = {}
+    coauthor_commits: dict[tuple[str, str], list[str]] = {}
+    coauthor_names: dict[tuple[str, str], dict[str, None]] = {}
+    author_commits: dict[str, list[str]] = {}
+    author_roles: dict[str, Counter[str]] = {}
+    aider_authored: list[str] = []
+    aider_committed: list[str] = []
+    for sha, name, email, committer, committer_email, message in reversed(commits):
         authored = is_copilot_agent(name, email)
-        coauthor_pairs = _agent_coauthor_lines(message)
-        coauthored = any(agent == AGENT_COPILOT_CLOUD for agent, _ in coauthor_pairs)
+        coauthor_lines = _agent_coauthor_lines(message)
+        coauthored = any(agent == AGENT_COPILOT_CLOUD for agent, _, _ in coauthor_lines)
         if authored or coauthored:
             agent_commits.append(sha)
             agent_authored += authored
@@ -804,20 +909,32 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
         for declared, values in (
             (assisted_commits, assisted_by_tools(message)),
             (generated_commits, generated_by_tools(message)),
+            (made_commits, made_with_tools(message)),
         ):
             for value in values:
                 shas = declared.setdefault(printable_value(value), [])
                 if not shas or shas[-1] != sha:
                     shas.append(sha)
-        for agent, coauthor in coauthor_pairs:
+        for agent, coauthor, weak in coauthor_lines:
             if agent == AGENT_COPILOT_CLOUD:
                 continue
-            shas = coauthor_commits.setdefault(agent, [])
+            shas = coauthor_commits.setdefault((agent, weak), [])
             if not shas or shas[-1] != sha:
                 shas.append(sha)
-            names = coauthor_names.setdefault(agent, {})
+            names = coauthor_names.setdefault((agent, weak), {})
             if printable_value(coauthor):
                 names.setdefault(coauthor, None)
+        for role, person, address in (("authored", name, email),
+                                      ("committed", committer, committer_email)):
+            if is_jules_agent(person, address):
+                shas = author_commits.setdefault(AGENT_JULES, [])
+                if not shas or shas[-1] != sha:
+                    shas.append(sha)
+                author_roles.setdefault(AGENT_JULES, Counter())[role] += 1
+        if aider_name(name):
+            aider_authored.append(sha)
+        elif aider_name(committer):
+            aider_committed.append(sha)
 
     signals: list[ExternalSignal] = []
     if checkpoint_commits:
@@ -899,6 +1016,7 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
     for source, trailer, declared in (
         (SOURCE_ASSISTED_BY, ASSISTED_BY_TRAILER, assisted_commits),
         (SOURCE_GENERATED_BY, GENERATED_BY_TRAILER, generated_commits),
+        (SOURCE_MADE_WITH, MADE_WITH_TRAILER, made_commits),
     ):
         for value, shas in declared.items():
             in_commits = f"{trailer} in {_plural(len(shas), 'commit')}"
@@ -911,6 +1029,8 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
                     _assisted_by_facts(value) if source == SOURCE_ASSISTED_BY
                     else {"value": value}
                 )
+                if source == SOURCE_MADE_WITH and value.lower() == AGENT_CURSOR:
+                    facts["agent"] = AGENT_CURSOR
                 facts["commits"] = shas
             else:
                 detail = (
@@ -921,16 +1041,59 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
             signals.append(ExternalSignal(
                 source, "inconclusive", "medium", detail, value, facts,
             ))
-    for agent, shas in coauthor_commits.items():
+    for (agent, weak), shas in coauthor_commits.items():
+        facts = {
+            "agent": agent,
+            "names": list(coauthor_names[(agent, weak)]),
+            "commits": shas,
+        }
+        names = f"{AGENT_NAMES[agent]} in {_plural(len(shas), 'commit')}"
+        if weak:
+            facts["address"] = weak
+            names = f"{AGENT_NAMES[agent]} as {weak} in {_plural(len(shas), 'commit')}"
         signals.append(ExternalSignal(
-            SOURCE_AGENT_COAUTHOR, "inconclusive", "medium",
-            f"Co-authored-by names {AGENT_NAMES[agent]} in {_plural(len(shas), 'commit')}. "
-            "A co-author line links no session log, so it does not show what evidence "
+            SOURCE_AGENT_COAUTHOR, "inconclusive", AGENT_EMAIL_CONFIDENCE.get(weak, "medium"),
+            f"Co-authored-by names {names}. "
+            + (f"{_WEAK_EMAIL_REASONS[weak]} " if weak else "")
+            + "A co-author line links no session log, so it does not show what evidence "
             "exists.",
+            agent, facts,
+        ))
+    for agent, shas in author_commits.items():
+        roles = author_roles[agent]
+        signals.append(ExternalSignal(
+            SOURCE_AGENT_AUTHOR, "inconclusive", "medium",
+            f"{AGENT_NAMES[agent]} is the author or committer of "
+            f"{_plural(len(shas), 'commit')}. The commits link no session log, so they do "
+            "not show what evidence exists.",
             agent, {
                 "agent": agent,
-                "names": list(coauthor_names[agent]),
                 "commits": shas,
+                "authored": roles["authored"],
+                "committed": roles["committed"],
+            },
+        ))
+    if aider_authored:
+        signals.append(ExternalSignal(
+            SOURCE_AIDER_NAME, "inconclusive", "low",
+            f"The author name ends in (aider) in {_plural(len(aider_authored), 'commit')}. "
+            "aider adds this when it commits a change it made, by default before aider "
+            "0.85.0. A name is easy to edit and links no session log, so it does not show "
+            "what evidence exists.",
+            "", {"agent": AGENT_AIDER, "role": "author", "commits": aider_authored},
+        ))
+    if aider_committed:
+        signals.append(ExternalSignal(
+            SOURCE_AIDER_NAME, "inconclusive", "low",
+            f"Only the committer name ends in (aider) in "
+            f"{_plural(len(aider_committed), 'commit')}. aider marks only the committer "
+            "when it commits changes it did not make, so this does not show that an agent "
+            "took part in them.",
+            "", {
+                "agent": AGENT_AIDER,
+                "role": "committer",
+                "commits": aider_committed,
+                "committed_only": True,
             },
         ))
     return signals
@@ -1219,20 +1382,26 @@ def signal_lines(evidence: ExternalEvidence, *, code: Any = None) -> list[str]:
 
 __all__ = [
     "AGENT_EMAILS",
+    "AGENT_EMAIL_CONFIDENCE",
     "AGENT_NAMES",
+    "CommitRecord",
     "ExternalEvidence",
     "ExternalEvidenceError",
     "ExternalSignal",
     "SIGNAL_CONFIDENCES",
     "SIGNAL_STATUSES",
+    "SOURCE_AGENT_AUTHOR",
     "SOURCE_AGENT_COAUTHOR",
+    "SOURCE_AIDER_NAME",
     "SOURCE_ASSISTED_BY",
     "SOURCE_CLAUDE_SESSION",
     "SOURCE_GENERATED_BY",
     "SOURCE_LABELS",
+    "SOURCE_MADE_WITH",
     "add_external_arguments",
     "agent_coauthors",
     "agent_identity",
+    "aider_name",
     "assess_commits",
     "assess_entire_checkpoint",
     "assess_otel_logs",
@@ -1247,7 +1416,10 @@ __all__ = [
     "final_trailer_block",
     "generated_by_tools",
     "is_copilot_agent",
+    "is_jules_agent",
+    "made_with_tools",
     "printable_value",
+    "read_commit_records",
     "read_entire_store",
     "signal_lines",
 ]

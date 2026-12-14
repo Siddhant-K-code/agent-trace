@@ -146,8 +146,11 @@ with two exceptions that only describe the input: the `commit_trailers`
 signal for a range that could not be read or has no commits, and a signal with
 `facts.read_error` set, such as a logs file that could not be read. A
 `missing` signal never counts. Declared assistance counts too: a pull request
-whose commits carry an `Assisted-by` or `Generated-by` trailer or an agent
-co-author line, such as the Copilot app's, shows agent involvement. A
+whose commits carry an `Assisted-by`, `Generated-by` or `Made-with` trailer,
+an agent co-author line, such as the Copilot app's, Google Jules as author or
+committer, or an author name ending in ` (aider)` shows agent involvement. An
+`aider_name` signal for a committer name alone does not count, because aider
+also marks the committer when it commits a user's uncommitted changes. A
 [git-ai notes or Agent Trace records](git-ai-and-agent-trace.md) signal counts
 only when it attributes at least one line to an agent. The GitHub
 Action uses it to decide whether to post a PR comment when there is no session. It is not graded.
@@ -283,7 +286,7 @@ counts.
 
 ### Claude Code sessions and declared assistance
 
-Four more commit signals show that an agent took part. They are read on every
+More commit signals show that an agent took part. They are read on every
 line of every commit in the range, like `Agent-Logs-Url`, so squash-merge
 bodies count. They differ from the signals above in one way: they are added
 only when found. These lines are optional and easy to strip, and Claude Code
@@ -317,6 +320,10 @@ A value that is not short plain text (letters, digits, spaces and
 `._:+/()[],@-`, at most 100 characters) is never printed: its signals share an
 empty subject and `facts.value` is `null`.
 
+**`made_with`.** Grok Build (formerly Cursor) adds a `Made-with: Cursor`
+trailer to the commits it makes. Like the trailers above, there is one signal
+per distinct value. When the value is `Cursor`, `facts.agent` is `cursor`.
+
 **`agent_coauthor`.** Agents add a `Co-authored-by` line with a fixed
 address. The address identifies the agent; the name is reported in
 `facts.names` but never used to match, because Claude Code puts the model in
@@ -328,22 +335,51 @@ it, such as `Claude Opus 4.5`:
 | `noreply@openai.com` | `codex`, OpenAI Codex |
 | `cursoragent@cursor.com` | `cursor`, Cursor |
 | `223556219+Copilot@users.noreply.github.com` | `copilot`, the GitHub Copilot CLI and app |
+| `aider@aider.chat` | `aider`, aider |
+| `copilot@github.com` | `copilot`, VS Code, at low confidence |
 
-There is one signal per agent. The Copilot cloud agent co-author is reported
-only by the `copilot_agent_logs` signal above.
+There is one signal per agent, and a separate one for `copilot@github.com`,
+with the address in `facts.address`. The Copilot cloud agent co-author is
+reported only by the `copilot_agent_logs` signal above.
+
+VS Code adds `Co-authored-by: Copilot <copilot@github.com>` through its
+`git.addAICoAuthor` setting. VS Code 1.117 turned it on by default for all AI
+features, including inline completions, and a bug added it even with AI
+features turned off (microsoft/vscode#313064). 1.118 narrowed the default to
+chat and agent changes, and 1.119 turned it off again. The line alone does not
+show that Copilot wrote part of the change, so its signal is low confidence.
+See [Disclosure](review.md#observed) for what to do when it fails a check.
+
+**`agent_author`.** Google Jules commits as `google-labs-jules[bot]` with the
+noreply address of bot ID 161369871. A commit with Jules as author or
+committer, matched by either one, gives one `jules` signal with `authored` and
+`committed` counts in `facts`.
+
+**`aider_name`.** aider can append ` (aider)` to the git author and committer
+names, which it did by default before 0.85.0, when the `aider@aider.chat`
+co-author line replaced it. It marks the author only for changes aider wrote,
+and the committer of every commit it makes, including the user's uncommitted
+changes it commits before editing a file. So a committer suffix alone does not
+show that aider wrote the change. There is one signal for author suffixes, and
+one for commits where only the committer has it, with `facts.committed_only`
+set. Only the first shows agent involvement. The match is exact and
+case-sensitive.
 
 | Signal | Status | Confidence |
 |---|---|---|
 | A `Claude-Session` trailer with a claude.ai session URL | `present` | low. The session is not read, and it may be private. |
 | A `Claude-Session` trailer with any other value | `inconclusive` | medium |
-| An `Assisted-by` or `Generated-by` trailer | `inconclusive` | medium. It declares assistance but links no session log. |
+| An `Assisted-by`, `Generated-by` or `Made-with` trailer | `inconclusive` | medium. It declares assistance but links no session log. |
 | A `Co-authored-by` line with an agent address | `inconclusive` | medium. It shows the agent took part but links no session log. |
+| A `Co-authored-by` line with `copilot@github.com` | `inconclusive` | low. VS Code can add it without Copilot writing the change. |
+| Google Jules as author or committer | `inconclusive` | medium. The commits link no session log. |
+| An author or committer name ending in ` (aider)` | `inconclusive` | low. A name is easy to edit. |
 | None of these in the range | no signal | |
 
 At most 500 commits are read, as for the signals above, so a commit count can
 be a floor. JSON output names the source of each signal, so a consumer can
-tell a declaration (`assisted_by`, `generated_by`, `agent_coauthor`) from a
-link to evidence (`claude_session`).
+tell a declaration (`assisted_by`, `generated_by`, `made_with`,
+`agent_coauthor`, `aider_name`) from a link to evidence (`claude_session`).
 
 ### Claude Code OpenTelemetry
 
@@ -406,6 +442,16 @@ step.
   `codex-rs/ext/git-attribution` source in
   [openai/codex](https://github.com/openai/codex), and commits made by Cursor's
   agent and by the GitHub Copilot app.
+- Grok Build: [Git integration](https://docs.grok.com/build/agents-window/help/integrations/git)
+  for the `Made-with` trailer, and the footer on the PR descriptions it writes,
+  such as elastic/docs-content#9845.
+- Google Jules: commits by `google-labs-jules[bot]`, GitHub user ID 161369871.
+- aider: [Git integration](https://aider.chat/docs/git.html) for the
+  co-author line and the `--attribute-author` and `--attribute-committer`
+  name suffixes.
+- VS Code: microsoft/vscode#314311 for the `git.addAICoAuthor` defaults,
+  microsoft/vscode#313064 for the bug, and microsoft/vscode#313931 for the
+  1.119 default.
 - git-ai: [Git AI Standard v3.0.0](https://github.com/git-ai-project/git-ai/blob/main/specs/git_ai_standard_v3.0.0.md).
 - Agent Trace: [agent-trace.dev](https://agent-trace.dev/), RFC v0.1.0.
 
