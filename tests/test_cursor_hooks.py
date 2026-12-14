@@ -4,15 +4,22 @@ import argparse
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_trace.cli import cmd_setup
+try:  # keeps product telemetry off in this process and its children
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _no_telemetry  # noqa: F401
+
+from agent_trace.cli import _claude_hooks_config, _cursor_hooks_config, cmd_setup
 from agent_trace.hooks import (
     _active_session_path,
+    _cursor_root_path,
     _read_active_session,
     handle_file_write,
     handle_post_tool,
@@ -212,22 +219,237 @@ class TestCursorHooks(unittest.TestCase):
         self.assertFalse(_active_session_path(provider="cursor").exists())
 
 
+class TestCursorAppHooks(unittest.TestCase):
+    """Cursor 3.15.6 payloads, with a user and a project hooks file."""
+
+    CONVERSATION = "cursorapp0123456789"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.home = base / "home"
+        self.user_dir = self.home / ".cursor"
+        self.repo = base / "repo"
+        self.user_dir.mkdir(parents=True)
+        (self.repo / "src").mkdir(parents=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        env = patch.dict(os.environ, {"HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("AGENT_TRACE_DIR", "AGENT_TRACE_CURSOR_SESSION_ID", "AGENT_TRACE_REDACT"):
+            os.environ.pop(name, None)
+        home = patch.object(Path, "home", return_value=self.home)
+        home.start()
+        self.addCleanup(home.stop)
+
+    def _write_hooks(self, directory, config):
+        (directory / "hooks.json").write_text(
+            config if isinstance(config, str) else json.dumps(config),
+            encoding="utf-8",
+        )
+
+    def _setup_config(self, redact=False):
+        return _cursor_hooks_config(argparse.Namespace(redact=redact, no_redact=False))
+
+    def _run(self, hook_cwd, step, event, **fields):
+        payload = {
+            "conversation_id": self.CONVERSATION,
+            "session_id": self.CONVERSATION,
+            "hook_event_name": step,
+            "cursor_version": "3.15.6",
+            "workspace_roots": [str(self.repo)],
+            "user_email": None,
+            "transcript_path": None,
+            **fields,
+        }
+        os.environ.pop("AGENT_TRACE_CURSOR_SESSION_ID", None)
+        os.chdir(hook_cwd)
+        with (
+            patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
+            patch("agent_trace.hooks._product_telemetry.capture"),
+            patch("sys.stdout", io.StringIO()),
+        ):
+            hook_main(["--provider", "cursor", event])
+
+    def _session(self, hook_cwd, shell_cwd):
+        self._run(hook_cwd, "sessionStart", "session-start")
+        self._run(
+            hook_cwd, "beforeShellExecution", "before-shell-execution",
+            command="pytest", cwd=str(shell_cwd), sandbox=False,
+        )
+        self._run(
+            hook_cwd, "afterShellExecution", "after-shell-execution",
+            command="pytest", output="ok", duration=12, sandbox=False,
+        )
+
+    def _events(self, store_dir):
+        store = TraceStore(str(store_dir))
+        sessions = store.list_sessions()
+        self.assertEqual(len(sessions), 1, store_dir)
+        return store.load_events(sessions[0].session_id)
+
+    def _count(self, events, event_type):
+        return sum(1 for event in events if event.event_type == event_type)
+
+    def test_records_in_the_workspace_not_the_hook_or_command_directory(self):
+        self._write_hooks(self.user_dir, self._setup_config())
+
+        self._session(self.user_dir, shell_cwd=self.repo / "src")
+
+        events = self._events(self.repo / ".agent-traces")
+        self.assertEqual(self._count(events, EventType.SESSION_START), 1)
+        self.assertEqual(self._count(events, EventType.TOOL_CALL), 1)
+        self.assertEqual(events[0].data["cwd"], str(self.repo))
+        self.assertFalse((self.user_dir / ".agent-traces").exists())
+        self.assertFalse((self.repo / "src" / ".agent-traces").exists())
+
+    def test_records_once_when_user_and_project_files_match(self):
+        self._write_hooks(self.user_dir, self._setup_config())
+        (self.repo / ".cursor").mkdir()
+        self._write_hooks(self.repo / ".cursor", self._setup_config())
+
+        # Cursor runs both copies of every hook: the project one from the
+        # project root, the user one from ~/.cursor.
+        for hook_cwd in (self.repo, self.user_dir):
+            self._session(hook_cwd, shell_cwd=self.repo)
+
+        events = self._events(self.repo / ".agent-traces")
+        self.assertEqual(self._count(events, EventType.SESSION_START), 1)
+        self.assertEqual(self._count(events, EventType.TOOL_CALL), 1)
+        self.assertFalse((self.user_dir / ".agent-traces").exists())
+
+    def test_keeps_both_copies_apart_when_the_project_file_differs(self):
+        self._write_hooks(self.user_dir, self._setup_config())
+        (self.repo / ".cursor").mkdir()
+        self._write_hooks(self.repo / ".cursor", self._setup_config(redact=True))
+
+        for hook_cwd in (self.repo, self.user_dir):
+            self._session(hook_cwd, shell_cwd=self.repo / "src")
+
+        for store_dir in (self.repo / ".agent-traces", self.user_dir / ".agent-traces"):
+            events = self._events(store_dir)
+            self.assertEqual(self._count(events, EventType.SESSION_START), 1)
+            self.assertEqual(self._count(events, EventType.TOOL_CALL), 1)
+        self.assertFalse((self.repo / "src" / ".agent-traces").exists())
+
+    def test_project_copy_records_when_cursor_would_skip_the_user_file(self):
+        config = self._setup_config()
+        hook = config["hooks"]["sessionStart"][0]
+
+        def with_own_hook(**fields):
+            own = {"command": "./mine.sh", **fields}
+            return {**config, "hooks": {**config["hooks"], "sessionStart": [hook, own]}}
+
+        cases = {
+            "no version": {"hooks": config["hooks"]},
+            "string version": {**config, "version": "1"},
+            "unknown step": {**config, "hooks": {**config["hooks"], "onSave": []}},
+            "comment": "// mine\n" + json.dumps(config),
+            # Python accepts this regex, JavaScript does not.
+            "named group matcher": with_own_hook(matcher="(?P<x>Shell)"),
+            "bool timeout": with_own_hook(timeout=True),
+            "blank prompt": with_own_hook(type="prompt", prompt=" "),
+        }
+        (self.repo / ".cursor").mkdir()
+        self._write_hooks(self.repo / ".cursor", config)
+        store_dir = self.repo / ".agent-traces"
+        for name, user_config in cases.items():
+            with self.subTest(name):
+                self._write_hooks(self.user_dir, user_config)
+                self._run(self.repo, "sessionStart", "session-start")
+                self.assertEqual(self._count(self._events(store_dir), EventType.SESSION_START), 1)
+                shutil.rmtree(store_dir)
+
+    def test_windows_workspace_roots_lose_the_uri_slash(self):
+        self.assertEqual(_cursor_root_path("/c:/Users/me/repo"), "c:/Users/me/repo")
+        self.assertEqual(_cursor_root_path("/D:"), "D:")
+        self.assertEqual(_cursor_root_path("/home/me/repo"), "/home/me/repo")
+        self.assertEqual(_cursor_root_path("/c:repo"), "/c:repo")
+
+
 class TestCursorSetup(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self.codex_dir = tempfile.mkdtemp()
         self.gemini_dir = tempfile.mkdtemp()
         self.copilot_home = tempfile.mkdtemp()
+        # Setup looks for Claude Code and Cursor hooks in the home and current
+        # directories, so keep the developer's own hooks out of these tests.
+        home = tempfile.TemporaryDirectory()
+        project = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.addCleanup(project.cleanup)
+        self.home = Path(home.name)
         env = patch.dict(os.environ, {
             "CURSOR_CONFIG_DIR": self.tmpdir,
             "CODEX_HOME": self.codex_dir,
             "GEMINI_CLI_HOME": self.gemini_dir,
             "COPILOT_HOME": self.copilot_home,
+            "HOME": home.name,
+            "USERPROFILE": home.name,
         })
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("CODEX_CONFIG_DIR", None)
         os.environ.pop("GEMINI_CONFIG_DIR", None)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(project.name)
+
+    def _setup(self, cli, **extra):
+        args = argparse.Namespace(redact=False, no_redact=False, global_config=False, cli=cli, **extra)
+        err = io.StringIO()
+        with patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", err):
+            status = cmd_setup(args)
+        return status, err.getvalue()
+
+    def _write(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def _hooks(self, cli):
+        args = argparse.Namespace(redact=False, no_redact=False, global_config=False, cli=cli)
+        return _claude_hooks_config(args) if cli == "claude" else _cursor_hooks_config(args)
+
+    def test_setup_cursor_warns_about_claude_hooks_the_grok_build_app_also_runs(self):
+        project_settings = Path.cwd() / ".claude" / "settings.json"
+        self._write(project_settings, self._hooks("claude"))
+        self._write(self.home / ".claude" / "settings.json", {"hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command": "echo done"}]},
+        ]}})
+
+        _, err = self._setup("cursor")
+
+        self.assertIn(
+            f"agent-strace Claude Code hooks are already in {project_settings}, so the app "
+            "would record each session twice, as cursor-agent and as claude-code.",
+            err,
+        )
+        self.assertIn("Settings > Agents > Third-Party Imports", err)
+        self.assertIn("The grok terminal UI records once, through the Claude Code hooks", err)
+        self.assertNotIn("[compat.claude]", err)
+
+    def test_setup_claude_warns_about_cursor_hooks(self):
+        cursor_hooks = self.home / ".cursor" / "hooks.json"
+        self._write(cursor_hooks, self._hooks("cursor"))
+
+        _, err = self._setup("claude")
+        self.assertIn(f"agent-strace Cursor hooks are already in {cursor_hooks}, so the app", err)
+
+        status, err = self._setup("claude", verify=True)
+        self.assertEqual(status, 1)
+        self.assertIn(f"agent-strace Cursor hooks are already in {cursor_hooks}, so the app", err)
+
+    def test_setup_lists_a_hooks_file_once_when_run_from_home(self):
+        os.chdir(self.home)
+        self._write(self.home / ".claude" / "settings.json", self._hooks("claude"))
+
+        _, err = self._setup("cursor")
+
+        self.assertIn(
+            f"hooks are already in {Path.cwd() / '.claude' / 'settings.json'}, so the app", err
+        )
 
     def test_setup_cli_cursor_writes_hooks_json(self):
         args = argparse.Namespace(
@@ -260,7 +482,9 @@ class TestCursorSetup(unittest.TestCase):
             "agent-strace hook --provider cursor stop",
         )
         self.assertEqual(printed_hooks, hooks)
-        self.assertIn("Cursor hooks config", err.getvalue())
+        self.assertIn("Cursor (Grok Build) hooks config", err.getvalue())
+        self.assertIn("skips these hooks unless cursor_hook_entries = true", err.getvalue())
+        self.assertIn("For grok sessions, add the hooks agent-strace setup --cli claude prints", err.getvalue())
 
     def test_setup_cli_all_includes_cursor(self):
         args = argparse.Namespace(
@@ -278,8 +502,10 @@ class TestCursorSetup(unittest.TestCase):
         self.assertTrue((Path(self.tmpdir) / "hooks.json").exists())
         self.assertTrue((Path(self.copilot_home) / "hooks" / "agent-strace.json").exists())
         self.assertIn("agent-strace hook --provider codex user-prompt", out.getvalue())
-        self.assertIn("Cursor hooks config", err.getvalue())
+        self.assertIn("Cursor (Grok Build) hooks config", err.getvalue())
         self.assertIn("For Cursor, MCP proxy tracing", err.getvalue())
+        self.assertIn("This sets up both, so the app would record each session twice", err.getvalue())
+        self.assertNotIn("For grok sessions", err.getvalue())
 
     def test_setup_prints_only_its_own_provider_notes(self):
         products = {

@@ -1115,7 +1115,12 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
             ),
         )
         for active in (
-            patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config_dir)}),
+            # setup also looks for Cursor hooks in the home directory (Grok Build runs both).
+            patch.dict(os.environ, {
+                "CLAUDE_CONFIG_DIR": str(self.config_dir),
+                "HOME": str(self.root),
+                "USERPROFILE": str(self.root),
+            }),
             patch("agent_trace.cli._claude_managed_settings_dir", return_value=self.managed),
             patch("agent_trace.cli.Path.cwd", return_value=self.project),
             self.which,
