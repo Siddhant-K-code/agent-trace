@@ -718,6 +718,34 @@ class TestEvalCiBaselineCommand(unittest.TestCase):
         self.assertIn("--save-baseline", stderr)
         self.assertFalse(summary.exists())
 
+    def test_repeated_baseline_requires_the_exact_set_of_labels(self):
+        with self.config.open("a", encoding="utf-8") as f:
+            f.write("  - type: duration_under\n    max_seconds: 200\n    threshold: 0.5\n")
+        summary = self.tmp / "summary.md"
+        for suffixes in ((" [1]",), (" [1]", " [2]", " [3]"), (" [1]", " [3]"), ("", " [2]")):
+            with self.subTest(suffixes=suffixes), patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+                saved = {"duration_under" + suffix: 0.1 for suffix in suffixes}
+                code, stderr = self._ci("--baseline", self._baseline(json.dumps(saved)), "--github-summary")
+                self.assertEqual(code, 1, stderr)
+                self.assertIn("Baseline error:", stderr)
+                self.assertIn("--save-baseline", stderr)
+                self.assertFalse(summary.exists())
+
+    def test_threshold_failure_does_not_hide_regressions_or_count_twice(self):
+        with self.config.open("a", encoding="utf-8") as f:
+            f.write("  - type: duration_under\n    max_seconds: 5\n    threshold: 0.5\n")
+        summary = self.tmp / "summary.md"
+        baseline = self._baseline('{"duration_under [1]": 1, "duration_under [2]": 0.6}')
+        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            code, stderr = self._ci("--baseline", baseline, "--github-summary")
+        self.assertEqual(code, 1)
+        self.assertIn("duration_under [1] regressed", stderr)
+        self.assertIn("duration_under [2] regressed", stderr)
+        self.assertIn("CI: FAIL — 2 scorer(s) failed", stderr)
+        text = summary.read_text(encoding="utf-8")
+        self.assertEqual(text.count("❌"), 2)
+        self.assertIn("**Result: FAIL** — 2 scorer(s) failed", text)
+
     def test_valid_baseline_still_gates_on_regression(self):
         cases = (
             ('{"duration_under": 1}', 1),
