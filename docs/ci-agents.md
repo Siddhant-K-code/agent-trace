@@ -29,7 +29,12 @@ review runs without it.
 ### Same job
 
 ```yaml
-# ...
+on: pull_request
+
+jobs:
+  claude:
+    runs-on: ubuntu-latest
+    steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -50,11 +55,20 @@ branch, so the session is linked to the pull request by
 [the files it changed](review.md#the-prs-changed-files); `review-commits`
 gives the check those files.
 
+`github.base_ref` is set only on `pull_request` and `pull_request_target`
+events. A workflow that runs Claude on `issue_comment`, such as an `@claude`
+mention, has an empty `github.base_ref`, so `review-commits` becomes
+`origin/..HEAD`, which names no base branch. Run the review on
+`pull_request`, or build `review-commits` from the pull request's base branch
+some other way.
+
 ### Separate jobs
 
 Upload the file in the job that ran Claude and download it in the review job:
 
 ```yaml
+on: pull_request
+
 jobs:
   claude:
     runs-on: ubuntu-latest
@@ -74,7 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.head_ref }}
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         continue-on-error: true
@@ -91,6 +105,12 @@ The file holds every tool result in full, whatever `show_full_output` is set
 to. `import` redacts secrets before it stores anything, but the artifact keeps
 the raw file, so keep its retention short. `continue-on-error` lets the review
 run when there is no artifact, as after a cancelled Claude job.
+
+The review job checks out the pull request's branch, `github.head_ref`, not
+the commit the workflow started on. That commit is from before Claude pushed,
+so the review would miss Claude's commits and could not link the session by
+the files it changed. Like `github.base_ref`, `github.head_ref` is empty on
+`issue_comment` events.
 
 ### What the import records
 
