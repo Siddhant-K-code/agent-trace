@@ -337,6 +337,14 @@ Set `CURSOR_CONFIG_DIR` to write the file somewhere else. The generated config r
 
 Cursor hook coverage depends on the events Cursor emits. Native hooks capture prompts, shell commands, file edits, stop markers, and agent responses when available. MCP server tool calls are still captured most reliably through the MCP proxy configuration below. `setup --cli cursor` (and `--cli all`) prints this note; other providers do not.
 
+#### Where Cursor traces go
+
+The Grok Build desktop app sends the open folders with every hook, so agent-strace writes to `.agent-traces` in the open folder, whichever hooks file ran it and whichever directory a shell command ran in. In a workspace with several folders, that is the folder holding the project hooks file, or the first folder for `~/.cursor/hooks.json`. `AGENT_TRACE_DIR` still overrides it. Earlier versions wrote what `~/.cursor/hooks.json` recorded to `~/.cursor/.agent-traces`, and a shell command run in a subdirectory to that subdirectory's `.agent-traces`. Read those with `AGENT_TRACE_DIR=~/.cursor/.agent-traces agent-strace list`.
+
+The app runs `~/.cursor/hooks.json` and, in a trusted workspace, `.cursor/hooks.json` side by side, without merging identical entries, so with agent-strace hooks in both, every hook fires twice. When every agent-strace hook in the project file is also in the user file, the project copy does nothing and the session is recorded once. When the project file has hooks of its own, such as the user file without `--redact` and the project file with it, both copies record: the project copy in the workspace, the user copy in `~/.cursor/.agent-traces`. agent-strace compares the two files only when it reads the user file the way the app does: plain JSON without comments, passing the app's checks, with matchers made only of letters, digits, spaces and `_ | . * ^ $ : / -`. Otherwise both copies record. To be sure of one copy, keep the agent-strace hooks in one file.
+
+This was checked against the hook runtime in Cursor 3.15.6, not against a signed-in session.
+
 #### Grok Build terminal UI
 
 The `grok` terminal UI skips the hooks `setup --cli cursor` writes unless you set `cursor_hook_entries = true` under `[features]` in `~/.grok/config.toml` (or `GROK_CURSOR_HOOK_ENTRIES=1`). Even then it skips `afterShellExecution` and `afterFileEdit`, so the trace gets shell commands but no command output or file edits.
