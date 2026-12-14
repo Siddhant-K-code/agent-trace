@@ -18,6 +18,7 @@ import os
 import posixpath
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence, TextIO
@@ -58,6 +59,7 @@ from .disclosure_check import (
 from .entire_checkpoint import ImportedSession, checkpoints_in_range, entire_store
 from .entire_signature import (
     NOT_GRADED as SIGNATURE_NOT_GRADED,
+    STATES as SIGNATURE_STATES,
     CheckpointSignature,
     check_signatures,
     describe_signature,
@@ -2231,8 +2233,14 @@ def _signature_lines(signatures: Sequence[CheckpointSignature]) -> list[str]:
     if lines[-1] != "":
         lines.append("")
     lines.extend(
-        f"- {_markdown_line(describe_signature(signature, code))}" for signature in signatures
+        f"- {_markdown_line(describe_signature(signature, code))}"
+        for signature in signatures[:_SESSION_PREVIEW]
     )
+    rest = Counter(signature.state for signature in signatures[_SESSION_PREVIEW:])
+    if rest:
+        order = sorted(rest, key=lambda state: (-rest[state], SIGNATURE_STATES.index(state)))
+        counts = ", ".join(f"{rest[state]} {state}" for state in order)
+        lines.append(f"- +{sum(rest.values())} more: {counts}")
     lines.append("")
     return lines
 

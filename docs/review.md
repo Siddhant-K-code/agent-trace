@@ -1660,8 +1660,11 @@ in. For a checkpoint only in a fork it may not, and the state stays
 The states appear under `checkpoint_signatures` in `review --format json`,
 with the keys [`health --format json`](commands.md#health) lists, in a
 "Checkpoint signatures" section of the text and Markdown output, and so in the
-PR comment. The change record's limits name each state. Only
-`bad_signature` adds a warning line. No state changes a finding, the
+PR comment. The Markdown lists the first 10 checkpoints and counts the rest by
+state, so a long pull request does not push the comment past GitHub's size
+limit; the text and JSON list every checkpoint. The change record's limits
+name each state. Only `bad_signature` adds a warning line, for every
+checkpoint, listed or not. No state changes a finding, the
 threshold or the exit code, and Evidence health stays `partial`: a signature
 shows who wrote the record, not that what it says is true.
 [`health`](evidence-health.md#entire-checkpoints) reports the same states for

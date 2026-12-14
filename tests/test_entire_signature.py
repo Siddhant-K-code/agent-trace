@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,10 +35,10 @@ except ImportError:  # pragma: no cover - run as a package module
     )
 
 from agent_trace.entire_checkpoint import import_sessions
-from agent_trace.entire_signature import check_signatures
+from agent_trace.entire_signature import CheckpointSignature, check_signatures
 from agent_trace.health import cmd_health
 from agent_trace.models import EventType, SessionMeta, TraceEvent
-from agent_trace.reviewability import cmd_review
+from agent_trace.reviewability import Threshold, build_report, cmd_review, render_markdown
 from agent_trace.store import TraceStore
 
 _CI_ENV = ("GITHUB_", "GH_", "CI_", "SYSTEM_", "BITBUCKET_", "GERRIT_", "BUILD_")
@@ -366,6 +367,35 @@ class TestGpgSignedCheckpoints(_Repo):
         self.assertEqual(
             (signature.state, signature.key, signature.checked_by),
             ("signed_same_key", long_id, "github"),
+        )
+
+
+class TestSignatureMarkdown(unittest.TestCase):
+    def test_markdown_lists_ten_checkpoints_then_counts_the_rest_by_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = build_report(TraceStore(tmp), [], Threshold())
+        states = ["unsigned"] * 10 + ["bad_signature"]
+        signatures = tuple(
+            CheckpointSignature(f"{index:012x}", state, commit=f"{index:040x}")
+            for index, state in enumerate(states, 1)
+        )
+        report = replace(report, checkpoint_signatures=signatures)
+        markdown = render_markdown(report)
+        for index in range(1, 11):
+            self.assertIn(f"- Checkpoint `{index:012x}`", markdown)
+        self.assertNotIn(f"- Checkpoint `{11:012x}`", markdown)
+        self.assertIn("- +1 more: 1 bad_signature\n", markdown)
+        self.assertIn(f"**Warning:** Checkpoint `{11:012x}` changed after it was signed", markdown)
+        self.assertEqual(len(report.to_dict()["checkpoint_signatures"]), 11)
+
+        more = ["signed_unverifiable", "unsigned", "signed_unverifiable", "unsigned", "unsigned"]
+        report = replace(report, checkpoint_signatures=signatures + tuple(
+            CheckpointSignature(f"{index:012x}", state)
+            for index, state in enumerate(more, 12)
+        ))
+        self.assertIn(
+            "- +6 more: 3 unsigned, 2 signed_unverifiable, 1 bad_signature\n",
+            render_markdown(report),
         )
 
 
