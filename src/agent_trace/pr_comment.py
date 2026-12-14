@@ -1257,6 +1257,16 @@ def _valid_project(project: str, platform: str) -> bool:
     return expected and all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in segments)
 
 
+def pull_request_merged_at() -> str:
+    """Return the pull request's ``merged_at`` timestamp from GitHub event data, or ""."""
+    event = _github_event()
+    pull = event.get("pull_request")
+    if not isinstance(pull, dict):
+        return ""
+    merged_at = pull.get("merged_at")
+    return merged_at.strip() if isinstance(merged_at, str) and merged_at.strip() else ""
+
+
 def _github_event() -> dict[str, Any]:
     path = os.environ.get("GITHUB_EVENT_PATH", "")
     if not path:

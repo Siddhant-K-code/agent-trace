@@ -296,6 +296,62 @@ class TestClassifyCI(unittest.TestCase):
         self.assertEqual(result.sentence(), "CI on a1b2c3d failed: evil\\x1b[2J" + "x" * 92
                          + ", job 00, job 01, +10 more.")
 
+    def test_post_merge_checks_and_statuses_are_annotated_without_changing_aggregate(self):
+        merged_at = "2026-12-10T15:00:00Z"
+        runs = [
+            {**_run("unit"), "completed_at": "2026-12-10T14:58:00Z"},
+            {**_run("lint"), "completed_at": "2026-12-10T15:00:00Z"},
+            {**_run("docs"), "completed_at": "2026-12-10T15:03:22Z"},
+            {**_run("naive"), "completed_at": "2026-12-10T15:10:00"},
+        ]
+        statuses = [
+            {**_status("ci/before", "success"), "updated_at": "2026-12-10T14:59:00Z"},
+            {**_status("ci/after", "success"), "updated_at": "2026-12-10T15:01:00Z"},
+            {**_status("ci/still-running", "pending"), "updated_at": "2026-12-10T15:02:00Z"},
+        ]
+        result = classify_ci(SHA, REPO, runs, statuses, merged_at=merged_at)
+        self.assertEqual(result.state, "pending")
+        self.assertEqual(result.ok, 6)
+        self.assertEqual(result.pending, ("ci/still-running",))
+        self.assertEqual(result.post_merge, ("ci/after", "docs"))
+        self.assertEqual(result.post_merge_count, 2)
+        self.assertIn("Completed after merge: ci/after, docs.", result.sentence())
+
+        # All passing, with one post-merge docs check: aggregate stays passed.
+        passed = classify_ci(SHA, REPO, runs[:3], [], merged_at=merged_at)
+        self.assertEqual((passed.state, passed.ok), ("passed", 3))
+        self.assertEqual(passed.post_merge, ("docs",))
+        self.assertEqual(
+            ci_line({"crosscheck": {"ci": passed.to_dict()}}),
+            "CI: passed on a1b2c3d; completed after merge: docs",
+        )
+
+        # Without merged_at, no post-merge annotation is emitted.
+        no_merge = classify_ci(SHA, REPO, runs[:3], [])
+        self.assertEqual(no_merge.post_merge, ())
+        self.assertNotIn("post_merge", no_merge.to_dict())
+
+    def test_post_merge_count_is_distinct_names(self):
+        # Two workflows can each have a completed check run named "docs".
+        merged_at = "2026-12-10T15:00:00Z"
+        runs = [
+            {**_run("docs"), "completed_at": "2026-12-10T15:01:00Z"},
+            {**_run("docs"), "completed_at": "2026-12-10T15:02:00Z"},
+        ]
+        result = classify_ci(SHA, REPO, runs, [], merged_at=merged_at)
+        self.assertEqual((result.post_merge, result.post_merge_count), (("docs",), 1))
+        self.assertEqual(
+            ci_line({"crosscheck": {"ci": result.to_dict()}}),
+            "CI: passed on a1b2c3d; completed after merge: docs",
+        )
+
+        many = classify_ci(SHA, REPO, [
+            {**_run(f"job {n:02}"), "completed_at": "2026-12-10T15:01:00Z"} for n in range(12)
+        ], [], merged_at=merged_at)
+        self.assertEqual(many.post_merge_count, 12)
+        self.assertTrue(ci_line({"crosscheck": {"ci": many.to_dict()}}).endswith(
+            "job 08, job 09, +2 more"))
+
 
 class TestReadCI(_PREnv):
     def test_reads_the_pull_request_head(self):
@@ -463,6 +519,8 @@ class TestReadCI(_PREnv):
             json.dumps({**data, "status_notes": [0]}),
             json.dumps({**data, "status_history_incomplete": "yes"}),
             json.dumps({**data, "status_notes_omitted": True}),
+            json.dumps({**data, "post_merge": "docs"}),
+            json.dumps({**data, "post_merge_count": True}),
             json.dumps({**data, "state": {"a": 1}}),
             json.dumps({**data, "version": 2}),
             json.dumps([data]),
@@ -489,6 +547,34 @@ class TestReadCI(_PREnv):
         result, _ = self.read(fake, GITHUB_TOKEN="", GH_TOKEN="other")
         self.assertEqual(result.state, "passed")
         self.assertEqual(fake.requests[0].get_header("Authorization"), "Bearer other")
+
+    def test_reads_pull_request_merged_at_from_event_and_caches_post_merge(self):
+        event = Path(self.tmp.name) / "merged-event.json"
+        event.write_text(json.dumps({
+            "pull_request": {
+                "head": {"sha": SHA},
+                "merged_at": "2026-12-10T15:00:00Z",
+            }
+        }))
+        cache = Path(self.tmp.name) / "ci-post-merge.json"
+        runs = [
+            {**_run("unit"), "completed_at": "2026-12-10T14:59:00Z"},
+            {**_run("docs"), "completed_at": "2026-12-10T15:03:22Z"},
+        ]
+        first, err = self.read(
+            FakeGitHub(runs),
+            GITHUB_EVENT_PATH=str(event),
+            **{CACHE_ENV: str(cache)},
+        )
+        self.assertEqual((first.state, first.ok, err), ("passed", 2, ""))
+        self.assertEqual(first.post_merge, ("docs",))
+        self.assertEqual(first.post_merge_count, 1)
+        again, err2 = self.read(
+            _no_network,
+            GITHUB_EVENT_PATH=str(event),
+            **{CACHE_ENV: str(cache)},
+        )
+        self.assertEqual((again, err2), (first, ""))
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -702,6 +788,18 @@ class TestSeededSessions(_PREnv):
         markdown = render_markdown(report)
         self.assertIn("**Commit status notes** (status history incomplete)", markdown)
         self.assertIn("- `unit: First; later`\n- `docs: Finished`", markdown)
+
+    def test_post_merge_checks_appear_in_text_and_markdown(self):
+        ci = CIResult("passed", SHA, REPO, ok=2, post_merge=("docs",), post_merge_count=1)
+        report = build_report(self.store, [LinkedSession("ranpass00002", "branch")],
+                              Threshold(), branch=BRANCH, ci=ci)
+        out = io.StringIO()
+        format_text(report, out=out)
+        text = out.getvalue()
+        self.assertIn("Completed after merge: docs.", text)
+        self.assertIn("CI: passed on a1b2c3d; completed after merge: docs\n", text)
+        markdown = render_markdown(report)
+        self.assertIn("Completed after merge: docs.", markdown)
 
     def test_weak_link_caps_the_cross_check(self):
         report = build_report(self.store, [LinkedSession("claimfail001", "latest")],

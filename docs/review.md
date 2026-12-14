@@ -243,7 +243,10 @@ given, so other reports are unchanged:
 
 The optional fields in `ci` are `status_notes` (up to 10 notes, omitted if
 empty), `status_notes_omitted` (the number beyond the limit, omitted if zero),
-and `status_history_incomplete` (omitted when false).
+`status_history_incomplete` (omitted when false), `post_merge` (up to 10 names
+of checks and statuses that completed after the pull request merged, omitted
+if empty), and `post_merge_count` (how many distinct names there are in all,
+omitted if zero).
 
 Text output adds `Cross-check:` and `CI:` lines under validation, followed by
 one indented line per commit-status note. Markdown PR comments and step
@@ -279,6 +282,16 @@ agree.
   could not be read. When it cannot be read (no token, no GitHub repository,
   an API error), stderr has one warning, the `ci` state is `unreadable`, and
   the result and exit code do not change.
+- When the pull request has merged, a completed check run whose `completed_at`
+  is after the merge, or a finished commit status whose `updated_at` is, is
+  named as completed after merge: the detail adds
+  `Completed after merge: docs.` and the `CI:` line adds
+  `; completed after merge: docs`. This shows which results were not there
+  when the pull request merged. They still count toward the CI state. The
+  merge time is the event's `pull_request.merged_at`, which only the `closed`
+  event of a merged pull request carries: the default `pull_request` types
+  (`opened`, `synchronize`, `reopened`) have none, so the annotation needs a
+  run on `types: [closed]`. A local run never has it.
 - Check and status names come from the API. They are printed inert, like any
   trace text.
 - `--publish-note` cannot be combined with `--ci-checks`: a note records the
