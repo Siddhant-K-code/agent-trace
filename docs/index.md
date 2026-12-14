@@ -4,7 +4,7 @@
 not prove.**
 
 agent-trace records Claude Code, Copilot CLI, Codex, Gemini CLI and Cursor
-sessions as local traces. `review` then checks a branch against them for
+(now Grok Build) sessions as local traces. `review` then checks a branch against them for
 rationale, scope, validation, stewardship and evidence health. It runs no
 model and has no runtime dependencies.
 
@@ -85,7 +85,7 @@ Provider guides:
 - [Copilot cloud agent capture](copilot-cloud-agent.md): partial, unverified
   repository hooks that stream events to a collector.
 - [GitHub Agentic Workflows runs](gh-aw.md): import a run's `aw_session.jsonl`.
-- [Setup](setup.md): Gemini CLI and Cursor are also covered here.
+- [Setup](setup.md): Gemini CLI and Cursor (now Grok Build) are also covered here.
 
 ## Reference
 
