@@ -539,6 +539,23 @@ class TestCliTelemetry(TelemetryTestCase):
         self.assertNotIn("session_id", properties)
         self.assertNotIn("endpoint", properties)
 
+    def test_setup_properties_for_global_and_here_flags(self):
+        def properties(*argv):
+            return _telemetry_command_properties(build_parser().parse_args(["setup", *argv]))
+
+        for flag in ("--disable-here", "--enable-here"):
+            with self.subTest(flag=flag):
+                self.assertEqual(properties(flag), {"command": "setup", "subcommand": flag[2:]})
+        self.assertEqual(
+            properties("--global"),
+            {"command": "setup", "integration": "all", "subcommand": "global"},
+        )
+        self.assertEqual(
+            properties("--global", "--cli", "codex", "--verify"),
+            {"command": "setup", "integration": "codex", "subcommand": "verify"},
+        )
+        self.assertEqual(properties("--cli", "all"), {"command": "setup", "integration": "all"})
+
     def test_wrapper_captures_success_and_preserves_return_code(self):
         args = argparse.Namespace(command="list")
         with patch("agent_trace.cli._product_telemetry.capture") as capture:

@@ -4429,13 +4429,17 @@ def _telemetry_command_properties(args: argparse.Namespace) -> dict:
         properties["subcommand"] = ".".join(subcommands)
 
     if args.command == "setup":
-        properties["integration"] = _setup_cli(args)
-        if getattr(args, "verify", False):
-            properties["subcommand"] = "verify"
-        elif getattr(args, "disable_here", False):
+        if getattr(args, "disable_here", False):
             properties["subcommand"] = "disable-here"
         elif getattr(args, "enable_here", False):
             properties["subcommand"] = "enable-here"
+        else:
+            # The here flags configure no agent, so only real setups name one.
+            properties["integration"] = _setup_cli(args)
+            if getattr(args, "verify", False):
+                properties["subcommand"] = "verify"
+            elif getattr(args, "global_config", False):
+                properties["subcommand"] = "global"
     elif args.command == "auto":
         framework = getattr(args, "framework", "") or (
             "detect" if getattr(args, "detect", False) else ""
