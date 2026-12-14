@@ -45,8 +45,10 @@ agent-strace setup --cli copilot
 # Configure all supported hook integrations
 agent-strace setup --cli all
 
-# For all projects (global config)
+# Every agent on this machine, recording only inside git repositories
 agent-strace setup --global
+# Turn those global hooks off in this repository
+agent-strace setup --disable-here
 
 # Trusted local traces only: disable secret redaction
 agent-strace setup --no-redact
@@ -83,6 +85,79 @@ agent-strace list     # list sessions; Tools counts hook tool calls, LLM stays 0
 agent-strace replay   # replay the latest
 agent-strace explain  # plain-English summary
 ```
+
+### Global setup
+
+`agent-strace setup --global` writes user-level hooks for every agent at once, so each repository you work in is recorded without its own setup. The hooks record only inside git repositories, into that repository's `.agent-traces/`.
+
+```bash
+agent-strace setup --global              # every agent in the table below
+agent-strace setup --global --cli codex  # one agent
+agent-strace setup --verify --global     # what records in this directory, per agent
+agent-strace setup --disable-here        # turn global hooks off in this repository
+agent-strace setup --enable-here         # turn them back on
+```
+
+| Agent | What `--global` writes |
+|---|---|
+| Claude Code | Merges into `$CLAUDE_CONFIG_DIR/settings.json` or `~/.claude/settings.json`. Other keys and hooks stay; agent-strace hooks already there are replaced. The first run that changes the file copies it to `settings.json.agent-strace.bak`. If the agent-trace Claude Code plugin is enabled there, it writes nothing for Claude Code and says how to switch |
+| OpenAI Codex | `$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`, as `--cli codex` does, including the plugin check and the backup |
+| Gemini CLI | The user extension, as `--cli gemini` does |
+| Cursor (Grok Build) | Merges into `~/.cursor/hooks.json`, like Claude Code. Cursor reads user hooks only from `~/.cursor`, so `--global` ignores `CURSOR_CONFIG_DIR` |
+| GitHub Copilot CLI | `$COPILOT_HOME/hooks/agent-strace.json` or `~/.copilot/hooks/agent-strace.json`, as `--cli copilot` does, including the plugin check |
+| OpenCode | The user plugin, as `--cli opencode` does |
+
+Setup reads every file it merges before it writes anything, so a file it cannot parse stops the whole run with nothing written. `--cli` picks one agent. Without it, or with `--cli all`, `--global` covers all six agents, OpenCode included. `--redact` and `--no-redact` work as usual.
+
+Each command carries a `--scope user` argument, for example `agent-strace hook --scope user pre-tool`. That argument is what makes a hook global. Hooks without it, such as project hooks, plugin hooks or hooks you pasted yourself, behave exactly as before. `setup --cli codex`, `gemini`, `copilot` and `opencode` write the same user-level files as `--global`, so running one of them again without `--global` turns that agent's hooks back into ordinary user-level hooks that record everywhere.
+
+A global hook does nothing when:
+
+- The agent's working directory is not inside a git repository. Set `AGENT_STRACE_SCOPE=all` in the agent's environment to record there too. The OpenCode plugin uses its own `AGENT_STRACE_OPENCODE_SCOPE=all` for this.
+- The repository or folder is turned off (see below).
+- The repository has its own agent-strace hooks for that agent, in the working directory or any parent up to the repository root: `.claude/settings.json` or `.claude/settings.local.json` (hooks, or the agent-trace plugin enabled), `.codex/hooks.json`, `.gemini/settings.json`, `.cursor/hooks.json`, `.github/hooks/*.json` (including the [Copilot cloud agent](#copilot-cloud-agent) hooks), or an `.opencode/plugins/` file setup wrote. The project copy records and the global copy steps aside.
+
+Codex runs a new or changed user hook only after you trust it in `/hooks`, and `codex exec` skips untrusted hooks without a warning, so open `/hooks` in Codex once after `setup --global`. Setup prints this reminder.
+
+A folder counts as inside a git repository when it or a parent holds `.git`. The opt-outs in git config are read with `git`, so without a `git` binary they read as unset. If your home directory is itself a git repository, such as a dotfiles checkout, every folder under it counts as inside one. A project copy counts even when the agent ignores it, for example hooks in a Codex project you have not trusted, so the global copy steps aside there too.
+
+#### Turning global hooks off
+
+`agent-strace setup --disable-here` runs `git config --local agent-trace.enabled false` in the current repository, which covers every worktree of that clone. `agent-strace setup --enable-here` removes it again. Neither writes a file inside the repository.
+
+To turn repositories off across every clone, or whole folders, add rules to `$XDG_CONFIG_HOME/agent-trace/settings.json` or `~/.config/agent-trace/settings.json`:
+
+```json
+{
+  "repos": {
+    "github.com/org/repo": { "enabled": false },
+    "github.com/client-org": { "enabled": false }
+  },
+  "folders": {
+    "~/personal/": { "enabled": false }
+  }
+}
+```
+
+A `repos` key is a remote URL or `host/owner/repo`, or `host/owner` for a whole owner. It is compared with the repository's `origin` after dropping the scheme, user, port and `.git` and ignoring case. For an SSH remote, a host alias from `~/.ssh/config` is resolved with `ssh -G`, so `git@work:org/repo` matches `github.com/org/repo` when `Host work` has `HostName github.com`. A `folders` key is an absolute path or starts with `~`. The longest matching key wins.
+
+The first rule that applies decides:
+
+1. `agent-trace.enabled` in the repository's local or worktree git config (what `--disable-here` and `--enable-here` set).
+2. A matching `repos` rule.
+3. A matching `folders` rule.
+4. `agent-trace.enabled` in your global or system git config.
+5. Otherwise, global hooks record.
+
+If the settings file cannot be read or is not valid, global hooks record nothing until it is fixed, and `setup --verify --global` says why and exits 1.
+
+#### Checking what records
+
+`agent-strace setup --verify --global` reports, for the current directory, whether global hooks are on and which rule decided, then one line per agent: global, project, project shadowing global, user-level hooks that are not global, plugin or managed. It warns when two copies would both record, when the Grok Build desktop app would also run your Claude Code hooks (see [Recording one session twice](#recording-one-session-twice)), and when the repository commits the Copilot cloud agent hooks while you have user-level Copilot CLI hooks. Add `--cli` to check one agent. It reads only; it does not check the agent-strace executable like `--verify --cli claude` does.
+
+#### Two copies of one hook
+
+`--scope user` makes a global command differ from every other agent-strace hook, so an agent that loads a global hook and another copy for itself, such as a plugin installed later or managed hooks, runs both. When a global hook sees an event that a hook without `--scope user` recorded in the same store in the last 5 seconds, it drops its own copy. It matches on the provider, session ID, hook event and the tool call ID, or else the turn ID, tool name and a hash of the prompt or tool input. The store keeps only these hashes and their times, in `.recent-hook-events.json`. Agents start both copies at once, so when a hook without `--scope user` for the same agent has recorded in that store in the last hour, a global hook waits up to half a second for it. A global hook on its own never drops an event, so two identical commands in one turn are both recorded, and two hooks without `--scope user` are never deduplicated. The first events in a new trace store can still be recorded twice, and the Grok Build desktop app's Claude Code and Cursor copies record under different provider names, so they are not matched. Keep one copy to be sure.
 
 ### Live capture verification
 

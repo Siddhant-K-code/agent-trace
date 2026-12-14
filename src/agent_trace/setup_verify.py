@@ -28,6 +28,8 @@ _MATCH_ALL = (None, "", "*", ".*")
 # Codex and Claude Code ignore matchers on these events.
 _IGNORED_MATCHER_EVENTS = ("Stop", "UserPromptSubmit")
 _AGENTTRACE_COMMAND = "agent-strace hook "
+# setup --global marks its hooks with this argument; verification compares them as unmarked.
+_USER_SCOPE_COMMAND = "agent-strace hook --scope user "
 _CLAUDE_TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
 _CLAUDE_SETUP_HINT = "Run agent-strace setup --cli claude and add the printed hooks to that file."
 # Codex applies [features] keys in sorted order, so "hooks" wins over its
@@ -319,10 +321,12 @@ def check_codex_hooks_feature(config_path: Path) -> tuple[list[str], str]:
 
 def _command_and_mode(command: str) -> tuple[str, str]:
     """Normalize installed redaction flags without hiding the event action."""
-    for prefix, mode in _REDACTION_PREFIXES.items():
+    mode = "default"
+    for prefix, prefix_mode in _REDACTION_PREFIXES.items():
         if command.startswith(prefix):
-            return command[len(prefix):], mode
-    return command, "default"
+            command, mode = command[len(prefix):], prefix_mode
+            break
+    return command.replace(_USER_SCOPE_COMMAND, _AGENTTRACE_COMMAND, 1), mode
 
 
 def _matcher_matches(event: str, actual: object, expected: object) -> bool:
@@ -954,21 +958,32 @@ def _agenttrace_handlers_by_event(hooks: dict) -> dict[str, list[dict]]:
 
 def _claude_extra_hooks(
     path: Path, scope: str, settings: dict, user_handlers: dict[str, list[dict]]
-) -> tuple[int, str | None]:
-    """Return (agent-trace handler count, problem) for a file other than user settings.
+) -> tuple[int, str | None, bool]:
+    """Return (agent-trace handler count, problem, global steps aside) for a file other than user settings.
 
     Claude Code runs a handler defined in several settings files once, so
-    only exact copies of the user settings handlers are safe.
+    only exact copies of the user settings handlers are safe. The exception is
+    user hooks from setup --global: they step aside in a repository whose
+    project or local settings have agent-trace hooks.
     """
     handlers = _agenttrace_handlers_by_event(settings.get("hooks", {}))
+    global_events = set()
+    if scope != "managed":
+        global_events = {
+            event
+            for event, entries in user_handlers.items()
+            if all(_USER_SCOPE_COMMAND in entry["command"] for entry in entries)
+        }
     differing = sorted(
         event
         for event, entries in handlers.items()
-        if any(entry not in user_handlers.get(event, []) for entry in entries)
+        if event not in global_events
+        and any(entry not in user_handlers.get(event, []) for entry in entries)
     )
     count = sum(len(entries) for entries in handlers.values())
+    steps_aside = any(event in global_events for event in handlers)
     if not differing:
-        return count, None
+        return count, None, steps_aside
     fix = (
         "Ask your administrator to remove them, or make your user settings hooks identical."
         if scope == "managed"
@@ -979,7 +994,7 @@ def _claude_extra_hooks(
         f"{', '.join(differing)} that are not exact copies of the user settings hooks. "
         "Claude Code merges hooks from all settings files and runs only identical "
         f"handlers once, so these can record events twice or with another redaction mode. {fix}"
-    )
+    ), steps_aside
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -1046,9 +1061,13 @@ def verify_claude_setup(
                 continue
             files.append((scope, path, settings))
             notes.append("found")
-            count, problem = _claude_extra_hooks(path, scope, settings, user_handlers)
+            count, problem, steps_aside = _claude_extra_hooks(path, scope, settings, user_handlers)
             if problem:
                 problems.append(problem)
+            elif steps_aside:
+                notes.append(
+                    f"{count} agent-trace hooks; the global user hooks step aside in this repository"
+                )
             elif count:
                 notes.append(f"{count} agent-trace hooks identical to user settings")
 
@@ -1068,7 +1087,7 @@ def verify_claude_setup(
             managed_notes.append("no managed settings files")
         copies = 0
         for path, settings in read:
-            count, problem = _claude_extra_hooks(path, "managed", settings, user_handlers)
+            count, problem, _ = _claude_extra_hooks(path, "managed", settings, user_handlers)
             copies += count
             if problem:
                 problems.append(problem)

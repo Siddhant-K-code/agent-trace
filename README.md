@@ -45,6 +45,8 @@ agent-strace review   # findings for this branch
 
 For Claude Code, `setup` prints the hooks to merge into `~/.claude/settings.json`. A [plugin](#agents) installs the hooks instead: use one or the other, not both.
 
+`agent-strace setup --global` sets up every agent at once for every git repository on the machine, with a per-repository opt-out ([Global setup](docs/setup.md#global-setup)).
+
 New here? [Get started](https://siddhant-k-code.github.io/agent-trace/get-started/) covers uv, pipx and pip installs and each agent's setup.
 
 <details>

@@ -351,10 +351,10 @@ keep test and sandbox noise out:
 2. **Command adoption:** event count grouped by `command`, filtered to successful
    events, excluding `share` events with `subcommand = dry_run` (`share --dry-run`
    previews).
-3. **Integration adoption:** successful `setup` events grouped by `integration`, excluding `subcommand = verify`.
+3. **Integration adoption:** successful `setup` events grouped by `integration`, excluding `subcommand = verify`, `disable-here` and `enable-here`.
 4. **Reliability:** failed command events divided by all command events, grouped
    by command and agent-strace version.
-5. **Activation funnel:** successful `setup` command (excluding `subcommand = verify`) →
+5. **Activation funnel:** successful `setup` command (excluding `subcommand = verify`, `disable-here` and `enable-here`) →
    `agent_strace_session_completed` → successful `replay`, `inspect`, `explain`,
    or `export` command.
 6. **Retention:** users whose first `agent_strace_session_completed` event is

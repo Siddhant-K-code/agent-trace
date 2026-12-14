@@ -53,6 +53,13 @@ from typing import Any
 
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
+from .global_scope import (
+    DEDUPE_FILE,
+    USER_SCOPE,
+    claim_duplicate,
+    note_project_event,
+    user_scope_skip_reason,
+)
 from .models import (
     EventType,
     SessionMeta,
@@ -1872,11 +1879,33 @@ def _show_telemetry_notice(provider: str, data: dict) -> None:
         pass
 
 
+def _hook_event_is_duplicate(provider: str, event: str, input_data: dict, user_scope: bool) -> bool:
+    """Run the backstop for agents that run a global and a project copy.
+
+    A project hook notes each event once a global hook has used this store.
+    A global hook drops an event a project hook noted moments ago.
+    """
+    try:
+        if not user_scope:
+            # Only a stat until a global hook has used this store.
+            base_dir = TraceStore(_get_store_dir(), read_only=True).base_dir
+            if not (base_dir / DEDUPE_FILE).is_file():
+                return False
+        store = _get_store()
+    except Exception:
+        return False
+    if user_scope:
+        return claim_duplicate(store.base_dir, store.write_lock, provider, event, input_data)
+    note_project_event(store.base_dir, store.write_lock, provider, event, input_data)
+    return False
+
+
 def hook_main(args: list[str]) -> None:
     """Entry point for `agent-strace hook <event>` CLI command."""
     provider = "claude"
     metadata_only = False
     provider_given = False
+    scope = ""
     rest = list(args)
     while rest:
         if rest[0] == "--provider" and len(rest) >= 2:
@@ -1885,6 +1914,12 @@ def hook_main(args: list[str]) -> None:
             rest = rest[2:]
         elif rest[0] == METADATA_ONLY_FLAG:
             metadata_only = True
+            rest = rest[1:]
+        elif rest[0] == "--scope" and len(rest) >= 2:
+            scope = rest[1]
+            rest = rest[2:]
+        elif rest[0].startswith("--scope="):
+            scope = rest[0].partition("=")[2]
             rest = rest[1:]
         else:
             break
@@ -1901,8 +1936,12 @@ def hook_main(args: list[str]) -> None:
         sys.stderr.write(f"Unknown hook provider: {provider}\n")
         sys.exit(1)
 
+    if scope and scope != USER_SCOPE:
+        sys.stderr.write(f"Unknown hook scope: {scope}\n")
+        sys.exit(1)
+
     if not rest:
-        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] <event>\n")
+        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] [--scope user] <event>\n")
         sys.exit(1)
 
     aliases = {
@@ -1964,17 +2003,29 @@ def hook_main(args: list[str]) -> None:
         sys.stderr.write(f"Valid events: {', '.join(handlers.keys())}\n")
         sys.exit(1)
 
+    user_scope = scope == USER_SCOPE
     store_dir = _payload_store_dir(input_data)
-    cursor_copy = _cursor_hook_copy(input_data, provider)
-    if cursor_copy == "skip":
-        return
-    if cursor_copy == "legacy":
-        # Keep the user copy in ~/.cursor/.agent-traces, as before, so the
-        # two copies never write one session into the same store.
-        store_dir = None
+    if user_scope:
+        # Installed by `setup --global`: stay quiet outside git, where the
+        # user opted out, and where the project has its own copy.
+        try:
+            if user_scope_skip_reason(provider, _payload_cwd(input_data)) is not None:
+                return
+        except Exception:
+            return
+    else:
+        cursor_copy = _cursor_hook_copy(input_data, provider)
+        if cursor_copy == "skip":
+            return
+        if cursor_copy == "legacy":
+            # Keep the user copy in ~/.cursor/.agent-traces, as before, so the
+            # two copies never write one session into the same store.
+            store_dir = None
     store_dir_token = _HOOK_STORE_DIR.set(store_dir)
     metadata_token = _HOOK_METADATA_ONLY.set(metadata_only)
     try:
+        if _hook_event_is_duplicate(provider, event, input_data, user_scope):
+            return
         handler(input_data)
     except Exception as e:
         # Hooks must not crash Claude Code. Log and exit cleanly.

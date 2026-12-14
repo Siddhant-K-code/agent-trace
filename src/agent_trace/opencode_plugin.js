@@ -23,6 +23,8 @@ const PROVIDER = "opencode"
 // Filled in by `agent-strace setup`: the agent-strace it found, and the redaction setting it was given.
 const SETUP_BIN = /* agent-strace:bin */ ""
 const SETUP_ENV = /* agent-strace:env */ {}
+// ["--scope", "user"] when written by `agent-strace setup --global`.
+const SETUP_HOOK_ARGS = /* agent-strace:hook-args */ []
 const HOOK_TIMEOUT_MS = 15_000
 const REVIEW_TIMEOUT_MS = 120_000
 const OUTPUT_LIMIT = 200_000
@@ -201,7 +203,7 @@ export default {
     }
 
     const hook = async (event, payload) => {
-      const { code, stderr } = await run(["hook", "--provider", PROVIDER, event], {
+      const { code, stderr } = await run(["hook", ...SETUP_HOOK_ARGS, "--provider", PROVIDER, event], {
         cwd: payload.cwd,
         input: JSON.stringify(payload),
       })
