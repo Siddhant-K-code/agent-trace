@@ -18,6 +18,7 @@ import os
 import posixpath
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence, TextIO
@@ -56,6 +57,14 @@ from .disclosure_check import (
     with_pr_body,
 )
 from .entire_checkpoint import ImportedSession, checkpoints_in_range, entire_store
+from .entire_signature import (
+    NOT_GRADED as SIGNATURE_NOT_GRADED,
+    STATES as SIGNATURE_STATES,
+    CheckpointSignature,
+    check_signatures,
+    describe_signature,
+    signature_warnings,
+)
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
@@ -510,6 +519,8 @@ class ReviewReport:
     # --strict-links: sessions linked only weakly are refused, not reviewed.
     strict_links: bool = False
     refused: tuple[LinkedSession, ...] = ()
+    # The signature state of each Entire checkpoint read. Reported, never graded.
+    checkpoint_signatures: tuple[CheckpointSignature, ...] = ()
     # The metadata and events the findings were assessed from, by session ID.
     assessed: Mapping[str, tuple[SessionMeta, list[TraceEvent]]] = field(
         default_factory=dict, repr=False, compare=False,
@@ -579,6 +590,10 @@ class ReviewReport:
             payload["artifacts"] = self.artifacts.to_dict()
         if self.note is not None:
             payload["note"] = self.note.to_dict()
+        if self.checkpoint_signatures:
+            payload["checkpoint_signatures"] = [
+                signature.to_dict() for signature in self.checkpoint_signatures
+            ]
         return payload
 
 
@@ -2208,6 +2223,28 @@ def _write_goal(report: ReviewReport, session_id: str, w: Callable[[str], object
         w(f"  Goal (agent-stated, unverified): {inert(goal)}\n")
 
 
+def _signature_lines(signatures: Sequence[CheckpointSignature]) -> list[str]:
+    """Return the Markdown section on the Entire checkpoints' signatures."""
+    code = lambda text: f"`{_safe_code_text(text)}`"  # noqa: E731
+    lines = [f"**Checkpoint signatures.** {SIGNATURE_NOT_GRADED}", ""]
+    lines.extend(
+        f"**Warning:** {_markdown_line(text)}" for text in signature_warnings(signatures, code)
+    )
+    if lines[-1] != "":
+        lines.append("")
+    lines.extend(
+        f"- {_markdown_line(describe_signature(signature, code))}"
+        for signature in signatures[:_SESSION_PREVIEW]
+    )
+    rest = Counter(signature.state for signature in signatures[_SESSION_PREVIEW:])
+    if rest:
+        order = sorted(rest, key=lambda state: (-rest[state], SIGNATURE_STATES.index(state)))
+        counts = ", ".join(f"{rest[state]} {state}" for state in order)
+        lines.append(f"- +{sum(rest.values())} more: {counts}")
+    lines.append("")
+    return lines
+
+
 def format_text(report: ReviewReport, out: TextIO) -> None:
     w = out.write
     headline, detail = _headline(report)
@@ -2228,6 +2265,13 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
     w(f"Threshold: {report.threshold.describe().replace('`', '')} ({report.threshold.source})\n\n")
     if detail and not headline:
         w(f"{detail}\n\n")
+    if report.checkpoint_signatures:
+        w("Checkpoint signatures:\n")
+        for signature in report.checkpoint_signatures:
+            w(f"  - {describe_signature(signature)}\n")
+        for warning in signature_warnings(report.checkpoint_signatures):
+            w(f"  WARNING: {warning}\n")
+        w(f"  {SIGNATURE_NOT_GRADED}\n\n")
     if report.note is not None:
         lines = report.note.text_lines()
         w(f"{lines[0]}\n")
@@ -2380,6 +2424,8 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         lines.extend(["**Linked sessions**", ""])
         lines.extend(_linked_session_lines(report))
         lines.append("")
+    if report.checkpoint_signatures:
+        lines.extend(_signature_lines(report.checkpoint_signatures))
     if report.refused:
         count = len(report.refused)
         lines.extend([
@@ -2788,6 +2834,10 @@ def _entire_report(
         report = build_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, changed_files=changed_files, ci=ci,
+        )
+        checkpoint_ids = [cid for session in read.sessions for cid in session.checkpoint_ids]
+        report = replace(
+            report, checkpoint_signatures=check_signatures(checkpoint_ids, rev_range),
         )
         if on_report is not None:
             on_report(report, store, {s.meta.session_id: s for s in read.sessions})

@@ -200,7 +200,7 @@ Entire records agent sessions as git checkpoints. `agent-strace review --entire 
 - Privacy: Entire redacts secrets before it writes a checkpoint. agent-strace removes the project root and home directories from every string and runs its own secret redaction before any text is cut.
 - Coverage: prompts, assistant text, tool calls and tool results from the compact transcript, with the model and token counts the checkpoint carries. The token total adds fresh input, output, cache reads and cache writes. The session start and end are written by agent-strace from the checkpoint metadata. File and command activity is visible in tool arguments and results; a Codex `FileChange` whose result is a success is also recorded as file writes.
 - Known gaps:
-  - Read from a checkpoint after the session, not captured by agent-strace hooks while it ran. A checkpoint is the session author's own record and carries no signature.
+  - Read from a checkpoint after the session, not captured by agent-strace hooks while it ran. A checkpoint is the session author's own record. Entire signs its commit when the author's git signs commits; a good signature shows who wrote the record, not that it is true, so its state is reported and not graded.
   - Reasoning, system prompts and anything else the compact transcript leaves out are absent.
   - Long tool results keep only their start and end, and long prompts and assistant text only their start. Text is cut after secret redaction.
   - Approval decisions, permission modes and subagent transcripts are not read.
