@@ -173,16 +173,15 @@ def _panel_notes(packet: EvidencePacket, view: SessionView) -> dict[str, str]:
     return {key: f'<ul class="notes">{"".join(items)}</ul>' for key, items in notes.items()}
 
 
-def _render_cost(cost_result, explain: ExplainResult, view: SessionView, content_included: bool,
+def _render_cost(cost_result, view: SessionView, content_included: bool,
                  total_cost_str: str, wasted_cost: float) -> str:
     if not (cost_result and cost_result.phase_costs):
         return ""
     labels = {turn.index: turn.label for turn in view.turns}
     rows = ""
     for pc in cost_result.phase_costs:
-        phase_name = pc.phase_name
-        if not content_included and 0 < pc.phase_index <= len(explain.phases):
-            phase_name = explain.phases[pc.phase_index - 1].name
+        # A minimized packet leaves the prompt out, and says so.
+        phase_name = pc.phase_name if content_included else "Prompt left out of this packet"
         failed = ' class="is-failed"' if pc.failed else ""
         wasted = '<span class="tag">Wasted</span>' if pc.failed else ""
         rows += (
@@ -387,7 +386,7 @@ def render_html(
 {checks}
 {_render_bookmarks(packet, view)}
 {render_trace(view, panels)}
-{_render_cost(cost_result, explain, view, content_included, total_cost_str, wasted_cost)}
+{_render_cost(cost_result, view, content_included, total_cost_str, wasted_cost)}
 {tree_html}
 {_render_evidence(packet, meta_items, manifest_json)}
 <script type="application/json" id="agent-evidence-manifest">{manifest_json}</script>

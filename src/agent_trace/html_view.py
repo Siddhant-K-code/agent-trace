@@ -62,6 +62,8 @@ def fmt_duration(seconds: float | None) -> str:
     if seconds is None:
         return ""
     seconds = max(seconds, 0.0)
+    if seconds == 0:
+        return "0 s"
     if seconds < 0.9995:
         return f"{seconds * 1000:.0f} ms"
     if seconds < 9.95:
@@ -286,6 +288,9 @@ class Step:
     ref: str = ""
     reason: str = ""
     recovered: bool = False
+    # True for a tool call, with or without its result. A result that could
+    # not be paired, or an error event, is a step but not a call.
+    call: bool = False
 
 
 @dataclass
@@ -320,7 +325,7 @@ class Turn:
 
     @property
     def tool_steps(self) -> list[Step]:
-        return [step for step in self.steps if step.kind == "tool"]
+        return [step for step in self.steps if step.call]
 
 
 @dataclass
@@ -452,6 +457,28 @@ def failure_reason(data: Mapping[str, Any]) -> str:
     return line[:240]
 
 
+def _pair_operations(events: Sequence[TraceEvent], taken: set[int]) -> dict[int, int]:
+    """Pair outcomes the correlation left alone by their ``operation_ref``.
+
+    A privacy-minimized packet keeps ``operation_ref`` on a call and its
+    outcome but drops ``tool_use_id``, the only link some imports have. An
+    outcome pairs with the latest earlier unpaired call of the same ref.
+    """
+    open_calls: dict[str, list[int]] = {}
+    pairs: dict[int, int] = {}
+    for index, event in enumerate(events):
+        ref = event.data.get("operation_ref")
+        if not isinstance(ref, str) or not ref or index in taken:
+            continue
+        if event.event_type == EventType.TOOL_CALL:
+            open_calls.setdefault(ref, []).append(index)
+        elif event.event_type in (EventType.TOOL_RESULT, EventType.ERROR):
+            waiting = open_calls.get(ref)
+            if waiting:
+                pairs[waiting.pop()] = index
+    return pairs
+
+
 def _pair_models(events: Sequence[TraceEvent]) -> dict[int, int]:
     requests: dict[str, list[int]] = {}
     for index, event in enumerate(events):
@@ -512,6 +539,9 @@ def build_view(
             partner[call] = index
             status_of[call] = status
     taken = set(partner) | set(partner.values())
+    for call, outcome in _pair_operations(events, taken).items():
+        partner[call] = outcome
+        taken.update((call, outcome))
     for pairs in (_pair_models(events), _pair_subagents(events)):
         for start, end in pairs.items():
             if start not in taken and end not in taken:
@@ -563,11 +593,19 @@ def build_view(
         )
         data = event.data
         if event.event_type == EventType.TOOL_CALL:
+            step.call = True
             if end is None:
                 step.outcome = "no result"
             else:
                 recorded = end.data.get("outcome")
-                step.outcome = recorded if recorded in _OUTCOMES else status_of.get(index, "succeeded")
+                if recorded in _OUTCOMES:
+                    step.outcome = recorded
+                elif index in status_of:
+                    step.outcome = status_of[index]
+                elif end.event_type == EventType.ERROR or _result_failed(end):
+                    step.outcome = "failed"
+                else:
+                    step.outcome = "succeeded"
             state = analysis.calls.get(index)
             retry, recovery = data.get("retry"), data.get("recovery_attempt")
             step.retry = retry if isinstance(retry, bool) else bool(state and state.retry)
@@ -652,8 +690,8 @@ def agent_title(name: str) -> str:
 
 def session_tagline(view: SessionView) -> str:
     """Three short sentences on the session, for the cover."""
-    turns = sum(1 for turn in view.turns if turn.prompted) or len(view.turns)
-    tools = sum(1 for step in view.steps if step.kind == "tool")
+    turns = sum(1 for turn in view.turns if turn.prompted)
+    tools = sum(1 for step in view.steps if step.call)
     behavior = view.behavior
     failed = behavior.failed_operation_count
     if behavior.unresolved_failed_operation_count:
@@ -664,7 +702,8 @@ def session_tagline(view: SessionView) -> str:
         closing = f"{plural(behavior.failure_event_count, 'error')} recorded."
     else:
         closing = "No failures recorded."
-    return f"{plural(turns, 'turn')}. {plural(tools, 'tool call')}. {closing}"
+    lead = f"{plural(turns, 'turn')}." if turns else "No prompts recorded."
+    return f"{lead} {plural(tools, 'tool call')}. {closing}"
 
 
 def status_pill(view: SessionView) -> tuple[str, str]:
@@ -692,20 +731,31 @@ def _why(view: SessionView, step: Step) -> str:
     return "The trace recorded no error text."
 
 
-def render_failures(view: SessionView) -> str:
-    """What failed and why, for the cover: still-failing steps first."""
+def failure_groups(view: SessionView) -> tuple[list[Step], list[Step], list[Step]]:
+    """Failed calls still failing (latest first), errors not tied to a call,
+    and failed calls a later try fixed."""
     failed = [step for step in view.steps if step.outcome == "failed"]
+    still = [step for step in reversed(failed) if step.call and not step.recovered]
+    errors = [step for step in failed if not step.call]
+    recovered = [step for step in failed if step.call and step.recovered]
+    return still, errors, recovered
+
+
+def render_failures(view: SessionView) -> str:
+    """What failed and why, for the cover: still-failing calls first."""
+    still, errors, recovered = failure_groups(view)
+    failed = still + errors + recovered
     if not failed:
         return ""
-    still = [step for step in failed if not step.recovered]
-    shown = (list(reversed(still)) + [step for step in failed if step.recovered])[:3]
+    shown = failed[:3]
     items = []
     for step in shown:
         clock = fmt_clock(view.base_ts + step.start)
+        verb = "failed" if step.call else "recorded an error"
         after = ", then succeeded on a later try." if step.recovered else "."
         items.append(
             f'<li><a href="#p-{step.key}" data-goto="{step.key}">'
-            f'<span class="fl-head"><b>{esc(step.name)}</b> failed {esc(_where(step))}'
+            f'<span class="fl-head"><b>{esc(step.name)}</b> {verb} {esc(_where(step))}'
             f" at {esc(clock)} UTC{after}</span>"
             f'<span class="fl-why{"" if step.reason else " plain"}">{esc(_why(view, step))}</span></a></li>'
         )
@@ -713,7 +763,12 @@ def render_failures(view: SessionView) -> str:
         f'<p class="fl-more">And {plural(len(failed) - len(shown), "more failed step")} in the trace.</p>'
         if len(failed) > len(shown) else ""
     )
-    tone, title = ("brick", "What failed, and why.") if still else ("sun", "What failed, then recovered.")
+    # Errors not tied to a call are failures too, unless a failed call was
+    # fixed later, which the pill reports as a recovery.
+    if still or not recovered:
+        tone, title = "brick", "What failed, and why."
+    else:
+        tone, title = "sun", "What failed, then recovered."
     return _pop_panel(tone, title, f'<ul class="pop-list">{"".join(items)}</ul>{more}')
 
 
@@ -1072,8 +1127,8 @@ def _failure_card(view: SessionView) -> str:
         if getattr(behavior, name)
     ]
     note_html = f'<p class="small">{esc(". ".join(notes))}.</p>' if notes else ""
-    failed_steps = [step for step in view.steps if step.outcome == "failed"]
-    failed_steps = [s for s in failed_steps if not s.recovered] + [s for s in failed_steps if s.recovered]
+    still, errors, recovered = failure_groups(view)
+    failed_steps = still + errors + recovered
     links = "".join(
         _step_link(step, "recovered" if step.recovered else _where(step), _why(view, step))
         for step in failed_steps[:5]
@@ -1092,7 +1147,7 @@ def _failure_card(view: SessionView) -> str:
 
 
 def _time_card(view: SessionView) -> str:
-    timed = [step for step in view.steps if step.kind == "tool" and step.duration]
+    timed = [step for step in view.steps if step.call and step.duration]
     tool_time = sum(step.duration or 0.0 for step in timed)
     total = view.duration
     if tool_time > total and view.events:
@@ -1124,7 +1179,7 @@ def _time_card(view: SessionView) -> str:
 
 
 def _tools_card(view: SessionView) -> str:
-    counts = Counter(step.name for step in view.steps if step.kind == "tool")
+    counts = Counter(step.name for step in view.steps if step.call)
     total = sum(counts.values())
     files: list[str] = []
     for turn in view.turns:

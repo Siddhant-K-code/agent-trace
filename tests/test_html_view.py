@@ -119,6 +119,45 @@ class TestBuildView(unittest.TestCase):
         block = render_failures(build_view(events, content=False))
         self.assertIn("The error text is left out of this packet.", block)
 
+    def test_minimized_outcomes_pair_by_operation_ref(self):
+        # A minimized packet drops tool_use_id, the only link some imports have.
+        events = [
+            _event(EventType.USER_PROMPT, 0, "p1", content_omitted=True),
+            _event(EventType.TOOL_CALL, 1, "c1", tool_name="Bash", effect="command",
+                   operation_ref="operation-001", content_omitted=True),
+            _event(EventType.TOOL_RESULT, 3, "r1", outcome="failed",
+                   operation_ref="operation-001", content_omitted=True),
+        ]
+        view = build_view(events, content=False)
+        (call,) = [step for step in view.steps if step.kind == "tool"]
+        self.assertEqual((call.events, call.outcome, call.duration), ((1, 2), "failed", 2.0))
+        self.assertTrue(session_tagline(view).startswith("1 turn. 1 tool call."))
+
+    def test_an_error_on_its_own_is_an_error_not_a_failing_call(self):
+        events = _session({"result": "boom", "exit_code": 1}) + [
+            _event(EventType.TOOL_CALL, 7, "c2", tool_name="Bash",
+                   arguments={"command": "pytest -q", "description": "Run the tests"}),
+            _event(EventType.TOOL_RESULT, 8, "r2", parent_id="c2", result="ok", exit_code=0),
+            _event(EventType.ERROR, 9, "x1", message="hook crashed"),
+        ]
+        block = render_failures(build_view(events, content=True))
+        self.assertIn("What failed, then recovered.", block)
+        self.assertIn("<b>Error</b> recorded an error in turn 1", block)
+        self.assertIn("then succeeded on a later try.", block)
+
+    def test_a_result_with_no_call_is_not_a_tool_call(self):
+        events = [
+            _event(EventType.USER_PROMPT, 0, "p1", prompt="go"),
+            _event(EventType.TOOL_RESULT, 1, "r1", result="orphan"),
+        ]
+        view = build_view(events, content=True)
+        self.assertEqual([step.call for step in view.steps], [False, False])
+        self.assertTrue(session_tagline(view).startswith("1 turn. 0 tool calls."))
+
+    def test_a_session_with_no_prompts_says_so(self):
+        view = build_view(_session()[2:4], content=True)
+        self.assertTrue(session_tagline(view).startswith("No prompts recorded. 1 tool call."))
+
     def test_a_call_without_a_result_says_so(self):
         view = build_view(_session()[:3], content=True)
         step = next(step for step in view.steps if step.kind == "tool")
@@ -251,7 +290,7 @@ class TestRendering(unittest.TestCase):
         self.assertEqual(event_summary(call), "shell: $ ls -la")
 
     def test_durations_read_like_people_write_them(self):
-        cases = {None: "", 0.42: "420 ms", 3.44: "3.4 s", 45: "45 s", 245: "4 min 05 s",
+        cases = {None: "", 0: "0 s", 0.42: "420 ms", 3.44: "3.4 s", 45: "45 s", 245: "4 min 05 s",
                  1800: "30 min", 3725: "1 h 02 min"}
         for seconds, text in cases.items():
             with self.subTest(seconds=seconds):

@@ -124,6 +124,55 @@ class TestInsights(unittest.TestCase):
         lead, blocks = insight_lines({"s1": (SessionMeta(), events)}, ["s1"], [])
         self.assertEqual((lead, blocks), ([], []))
 
+    def test_model_steps_are_named_by_a_fixed_label(self):
+        events = _events() + [
+            _event(EventType.LLM_REQUEST, 40, "q1", model="SECRET-MODEL", message_count=2),
+            _event(EventType.LLM_RESPONSE, 400, "q2", parent_id="q1", total_tokens=10),
+        ]
+        markdown = render_markdown(_report(events))
+        self.assertNotIn("SECRET-MODEL", markdown)
+        self.assertIn("| Model call | 2 | 6 min 00 s |", markdown)
+
+    def test_a_checkpoint_with_no_transcript_gets_its_lead_only(self):
+        events = [
+            _event(EventType.SESSION_START, 0, "start", mode="entire-checkpoint",
+                   transcript=False, timestamps="import_time"),
+            _event(EventType.USER_PROMPT, 0, "p1", prompt="SECRET-PROMPT"),
+            _event(EventType.SESSION_END, 0, "end"),
+        ]
+        lead, blocks = insight_lines({"s1": (SessionMeta(), events)}, ["s1"],
+                                     [_health(provider="entire")])
+        self.assertEqual(lead, [
+            "**At a glance.** Entire session. Read from a checkpoint with no transcript, "
+            "so its steps and times are not recorded.", "",
+        ])
+        text = "\n".join(blocks)
+        self.assertIn("The recording has gaps", text)
+        self.assertNotIn("at a glance", text)
+        self.assertNotIn("Where the time went", text)
+
+    def test_shared_gaps_are_listed_once(self):
+        report = _report(_events(), sessions=("s1", "s2"))
+        evidence = report.findings[0]
+        evidence.facts["sessions"] = [_health(), {**_health(), "session_id": "s2"}]
+        markdown = render_markdown(report)
+        self.assertEqual(markdown.count("Subagent transcripts are not read."), 1)
+        self.assertIn("- Subagent transcripts are not read. (2 of 2 sessions)", markdown)
+
+    def test_an_error_on_its_own_is_listed_as_an_error(self):
+        events = _events(fail_last=False) + [_event(EventType.ERROR, 32, "x1", message="SECRET-ERROR")]
+        markdown = render_markdown(_report(events))
+        self.assertIn("<summary>⚠️ What failed, then recovered: 1 step, 1 error recorded</summary>", markdown)
+        self.assertIn("| `Error` | 2 | ", markdown)
+        self.assertIn("| Error recorded |", markdown)
+        self.assertNotIn("SECRET-ERROR", markdown)
+
+    def test_errors_alone_are_what_failed(self):
+        events = _events()[:3] + [_event(EventType.ERROR, 4, "x1", message="SECRET-ERROR")]
+        markdown = render_markdown(_report(events))
+        self.assertIn("<summary>❌ What failed: 1 error recorded</summary>", markdown)
+        self.assertIn("| Error recorded |", markdown)
+
     def test_findings_table_marks_status_and_folds_sources(self):
         markdown = render_markdown(_report(_events()))
         self.assertIn("| | Finding | Status | Confidence | Evidence |", markdown)
