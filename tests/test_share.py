@@ -28,10 +28,10 @@ from agent_trace.share import (
     build_share_disclosure_preview,
     cmd_share,
     render_html,
-    _event_summary,
     _esc,
     _render_subagent_tree_html,
 )
+from agent_trace.html_view import event_summary as _event_summary
 from agent_trace.subagent import AggregatedStats, SessionNode
 from agent_trace.postmortem import (
     analyze_session,
@@ -154,7 +154,7 @@ class TestEscaping(unittest.TestCase):
 
     def test_subagent_tree_numbers_render_as_before(self):
         section = _render_subagent_tree_html(*_tree())
-        for text in ("depth=1", "5 tools", "✗ 3 err", "2 sessions", "7 total tool calls",
+        for text in ("depth 1", "/ 5 tools", ">3 errors<", "2 sessions", "7 tool calls in all",
                      ">1 errors<"):
             with self.subTest(text):
                 self.assertIn(text, section)
@@ -229,16 +229,20 @@ class TestRenderHtml(unittest.TestCase):
         html = render_html(self.store, "html1")
         self.assertIn("<script>", html)
 
-    def test_phase_section_present(self):
+    def test_turns_and_trace_present(self):
         html = render_html(self.store, "html1")
-        self.assertIn("Phase", html)
+        self.assertIn("The session, at a glance.", html)
+        self.assertIn('<ol class="tree" id="tree">', html)
+        self.assertIn('<section class="panel" id="p-s', html)
 
     def test_failed_session_shows_failed(self):
         events = _failed_events("html2")
         store2, tmp2 = _make_store(events, "html2")
         try:
             html = render_html(store2, "html2")
-            self.assertIn("FAILED", html)
+            self.assertIn("<dt>Status</dt><dd>FAILED</dd>", html)
+            self.assertIn('<summary class="pill pill-brick">Failed', html)
+            self.assertIn("What failed, and why.", html)
         finally:
             tmp2.cleanup()
 
@@ -266,10 +270,10 @@ class TestRenderHtml(unittest.TestCase):
         html = render_html(store, "root", include_content=True)
 
         # The section is left out without a message if rendering it raises.
-        self.assertIn("<h2>Subagent Tree</h2>", html)
+        self.assertIn("<h2>Subagents.</h2>", html)
         self.assertNotIn(HTML_PAYLOAD, html)
         self.assertNotIn(html_escape(HTML_PAYLOAD), html)
-        self.assertIn("&nbsp;·&nbsp;0 tools", html)
+        self.assertIn("/ 0 tools", html)
 
 
 class TestPacketCost(unittest.TestCase):
@@ -280,12 +284,8 @@ class TestPacketCost(unittest.TestCase):
 
     def test_cost_not_captured_without_model_or_token_usage(self):
         html = self._html(_basic_events("cost1"))
-        self.assertIn(
-            '<div class="meta-label">Est. cost</div>\n'
-            '        <div class="meta-value">not captured</div>',
-            html,
-        )
-        self.assertNotIn("Cost Breakdown", html)
+        self.assertIn("<dt>Est. cost</dt><dd>not captured</dd>", html)
+        self.assertNotIn("Estimated cost, by turn.", html)
         self.assertNotRegex(html, r"\$\d+\.\d{4}")
 
     def test_recorded_model_shows_estimated_cost(self):
@@ -294,12 +294,8 @@ class TestPacketCost(unittest.TestCase):
             EventType.LLM_REQUEST, 1.5, "cost1", model="claude-sonnet-4-5",
         ))
         html = self._html(events)
-        self.assertIn("Estimated Cost Breakdown", html)
-        self.assertRegex(
-            html,
-            r'<div class="meta-label">Est\. cost</div>\s*'
-            r'<div class="meta-value">\$\d+\.\d{4}</div>',
-        )
+        self.assertIn("Estimated cost, by turn.", html)
+        self.assertRegex(html, r"<dt>Est\. cost</dt><dd>\$\d+\.\d{4}</dd>")
 
 
 _SENTINELS = (

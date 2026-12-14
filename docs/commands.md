@@ -328,6 +328,19 @@ result values, and other content-rich values.
 
 Values from the trace are escaped in the HTML, so markup in them shows as text.
 
+The packet opens with a cover: the agent, a one-line summary, and the
+session's shape, one bar per step with taller bars for slower steps and red
+for failures. Its status pills open on hover or click: a failure pill says
+what failed and why, and the recording pill (`Recording has gaps` for
+evidence health `partial`) lists what the recording may miss. Below it come the turns at a glance (one row per prompt and the
+work after it), what to check (evidence health, failures and recovery, where
+the time went, tools used), and a trace explorer. The explorer lists every
+step by turn, pairs each tool call with its result, and shows the selected
+step's input, output and attributes. Press `/` to search it and the arrow keys
+to move between steps. The page uses the reader's system font and makes no
+network request. The packet's own record (session, mode, evidence source,
+times, counts, status) and its disclosure manifest close the page.
+
 The packet's `Est. cost` and its estimated cost breakdown appear only when the
 trace records a model name or token usage. Otherwise `Est. cost` says `not
 captured` and no breakdown is shown.
@@ -1157,7 +1170,7 @@ agent-strace replay [session-id] [--format terminal|html] [--live] [--speed N]
 
 | Flag | Description |
 |---|---|
-| `--format html` | Export self-contained HTML viewer |
+| `--format html` | Export a self-contained HTML replay: the same layout as [`share`](#share), with a play button and a slider |
 | `--diff SESSION_B` | Export side-by-side HTML diff against SESSION_B |
 | `--live` | Replay with real-time delays |
 | `--speed N` | Speed multiplier for `--live` (default: 1.0) |
@@ -1167,6 +1180,11 @@ agent-strace replay [session-id] [--format terminal|html] [--live] [--speed N]
 | `--tree` | Show session hierarchy without full replay |
 
 Both HTML outputs show event text and session ids as plain text.
+
+The `--format html` page opens with every step shown. Play replays the session
+from the start, revealing steps in order, and the slider jumps to any point;
+the estimated cost follows the position. The page holds the full event data,
+like `share --include-content`, so review it before you share it.
 
 A shell call the agent gave a `description`, as Claude Code, Copilot CLI and
 Gemini CLI do, shows `Purpose (agent-stated): <description>` under the call.

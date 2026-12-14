@@ -1575,6 +1575,12 @@ def _assess_evidence(
                 "provider": report.result.provider or None,
                 "redaction": report.redaction.mode,
                 "reason_codes": sorted({reason.code for reason in report.result.reasons}),
+                # The capture matrix's fixed text on what this capture misses,
+                # safe to show in a public comment. Other reasons are codes.
+                "limitations": list(dict.fromkeys(
+                    reason.message for reason in report.result.reasons
+                    if reason.code == "provider_blind_spot" and reason.message
+                )),
             }
             for report in reports
         ],
@@ -2357,6 +2363,10 @@ def _disclosure_grade(disclosure: DisclosureResult) -> str:
     return 'Passes the check: only "evidence, not declared" and an agent Signed-off-by fail it.'
 
 
+# A finding that fails the threshold is marked ❌ whatever its status.
+_STATUS_MARKS = {"present": "✅", "partial": "🟡", "missing": "🟠", "inconclusive": "⚪"}
+
+
 def _markdown_line(text: str) -> str:
     return text.replace("\n", " ").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -2367,8 +2377,10 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
     The check result comes first, then the evidence headline, the linked
     sessions, and the findings. An empty ``heading`` leaves the heading out.
     """
+    from .review_insights import insight_lines
+
     lines = [heading, ""] if heading else []
-    lines.extend([_verdict_line(report), ""])
+    lines.extend([f"{'✅' if report.passed else '❌'} {_verdict_line(report)}", ""])
     headline, detail = _headline(report)
     if headline:
         lines.extend([f"**{headline}.** {detail}", ""])
@@ -2376,6 +2388,13 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         lines.extend([detail, ""])
     if report.note is not None and report.note.state != "skipped":
         lines.extend([" ".join(report.note.markdown_lines()), ""])
+    evidence = next((finding for finding in report.findings if finding.name == "evidence"), None)
+    lead, insights = insight_lines(
+        report.assessed,
+        [linked.session_id for linked in report.sessions],
+        (evidence.facts.get("sessions") or []) if evidence is not None else [],
+    )
+    lines.extend(lead)
     if report.sessions:
         lines.extend(["**Linked sessions**", ""])
         lines.extend(_linked_session_lines(report))
@@ -2390,12 +2409,13 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         lines.extend(_session_lines(report.refused))
         lines.append("")
     lines.extend([
-        "| Finding | Status | Confidence | Evidence | Source |",
+        "| | Finding | Status | Confidence | Evidence |",
         "|---|---|---|---|---|",
     ])
     for finding in report.findings:
         status = finding.status
-        if report.threshold.fails(finding):
+        fails = report.threshold.fails(finding)
+        if fails:
             status = f"**{status}** (fails)"
         detail = _table_text(finding.detail)
         paths = _scope_paths(finding)
@@ -2420,10 +2440,12 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             more = f" +{count - _PATH_PREVIEW} more" if count > _PATH_PREVIEW else ""
             detail += f" {_NOT_WRITTEN} ({count} of {total}): {shown}{more}"
         detail += coverage_cell(finding.facts, lambda path: f"`{_code_cell(path)}`", _PATH_PREVIEW)
-        lines.append(
-            f"| {finding.label} | {status} | {finding.confidence} | {detail} | "
-            f"{_table_text(finding.source)} |"
-        )
+        mark = "❌" if fails else _STATUS_MARKS.get(finding.status, "⚪")
+        lines.append(f"| {mark} | {finding.label} | {status} | {finding.confidence} | {detail} |")
+    lines.extend(["", "<details>", "<summary>Where each finding comes from</summary>", ""])
+    lines.extend(f"- **{finding.label}**: {_table_text(finding.source)}" for finding in report.findings)
+    lines.extend(["", "</details>"])
+    lines.extend(insights)
     for finding in report.findings:
         notes = ci_note_lines(finding.facts)
         incomplete = ci_history_is_incomplete(finding.facts)

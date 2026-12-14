@@ -1434,7 +1434,7 @@ class TestCommands(_StoreCase):
         b.save()
         code, out, _ = self._run(["pr-comment", "--dry-run", "--review"])
         self.assertEqual(code, 1)
-        self.assertTrue(out.startswith(f"{COMMENT_MARKER}\n## agent-trace review\n\nCheck: **fail**."))
+        self.assertTrue(out.startswith(f"{COMMENT_MARKER}\n## agent-trace review\n\n❌ Check: **fail**."))
         self.assertEqual(out.count(COMMENT_MARKER), 1)
         self.assertIn("**missing** (fails)", out)
         self.assertIn("- `notest000002` (agent-trace session), linked by `branch`: session git "
@@ -1442,7 +1442,7 @@ class TestCommands(_StoreCase):
         order = [out.index(text) for text in (
             "Check: **fail**", "**Linked sessions**", "| Finding |",
             "<summary>Session details</summary>", "| **Session** |", "### What the agent did",
-            "agent-strace replay notest000002", "</details>")]
+            "agent-strace replay notest000002")] + [out.rindex("</details>")]
         self.assertEqual(order, sorted(order))
         self.assertNotIn("## agent-trace session summary", out)
 
@@ -1471,7 +1471,7 @@ class TestCommands(_StoreCase):
         self.assertEqual(code, 1)
         self.assertIn("Created agent-trace comment on PR #7", out)
         self.assertIn("reviewability check failed", err)
-        self.assertIn("## agent-trace review\n\nCheck: **fail**.", posted["body"])
+        self.assertIn("## agent-trace review\n\n❌ Check: **fail**.", posted["body"])
 
     def _ci_run(self, argv: list[str], check_runs=(), read_error=None, **env):
         """Run *argv* in a GitHub pull request job whose API answers *check_runs*.
@@ -2253,7 +2253,7 @@ class TestFileOverlapLinking(_StoreCase):
         with redirect_stdout(out), redirect_stderr(io.StringIO()):
             cmd_review(args)
         self.assertTrue(out.getvalue().startswith(
-            "## agent-trace reviewability\n\nCheck: **pass**. No finding fails the threshold."
+            "## agent-trace reviewability\n\n✅ Check: **pass**. No finding fails the threshold."
             " Threshold "
         ), out.getvalue())
         self.assertIn("\n\n**No session evidence.** No recorded agent session", out.getvalue())
@@ -2393,12 +2393,14 @@ class TestMarkdownLayout(unittest.TestCase):
         lines = markdown.split("\n")
         self.assertEqual(lines[:2], ["## agent-trace reviewability", ""])
         self.assertEqual(lines[2], (
-            "Check: **fail**. Fails: Validation is `missing` at medium confidence. "
+            "❌ Check: **fail**. Fails: Validation is `missing` at medium confidence. "
             "Threshold fails on `missing` at `medium` or higher confidence (default)."))
         self.assertLess(markdown.index("**Linked sessions**"), markdown.index("| Finding |"))
+        self.assertIn("| ❌ | Validation | **missing** (fails) | medium | detail |", markdown)
+        self.assertIn("<summary>Where each finding comes from</summary>\n\n- **Validation**: src", markdown)
         self.assertEqual(markdown.count("Check: **"), 1)
         self.assertTrue(markdown.rstrip("\n").endswith("</sub>"))
-        self.assertTrue(render_markdown(report, heading="").startswith("Check: **fail**."))
+        self.assertTrue(render_markdown(report, heading="").startswith("❌ Check: **fail**."))
 
         finding = Finding("validation", "present", "high", "src", "detail")
         report = ReviewReport("b", (), (finding,), Threshold(),

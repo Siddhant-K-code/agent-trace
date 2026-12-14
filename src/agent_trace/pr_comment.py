@@ -839,10 +839,10 @@ def _format_path_preview(paths: list[str], limit: int = 8) -> str:
 
 
 def _format_duration(seconds: float) -> str:
-    whole = max(0, int(round(seconds)))
-    if whole < 60:
-        return f"{whole}s"
-    return f"{whole // 60}m {whole % 60:02d}s"
+    """The same duration format as the review's insight blocks: 2 min 14 s."""
+    from .html_view import fmt_duration
+
+    return fmt_duration(seconds)
 
 
 def _plural(count: int, singular: str, plural: str | None = None) -> str:
@@ -879,7 +879,8 @@ def _session_table(summaries: list[SessionSummary], *, drop_uncaptured: bool = F
         lines = [
             "| | |",
             "|---|---|",
-            f"| **Session** | `{_table_text(summary.session_id)}` · {_format_duration(summary.duration_seconds)} |",
+            f"| **Session** | `{_table_text(summary.session_id)}` |",
+            f"| **Duration** | {_format_duration(summary.duration_seconds)} |",
         ]
         if show_cost:
             lines.append(f"| **Cost** | {cost} |")

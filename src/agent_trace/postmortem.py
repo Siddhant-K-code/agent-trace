@@ -875,50 +875,47 @@ def render_postmortem_html(report: PostmortemReport) -> str:
         cls = ""
         suffix = ""
         if entry.is_root_cause:
-            cls = ' style="color:#f85149;font-weight:bold"'
+            cls = ' class="is-root"'
             suffix = "  ← ROOT CAUSE"
         elif entry.is_retry:
-            cls = ' style="color:#e3b341"'
+            cls = ' class="is-retry"'
             suffix = "  ← retry"
         elif entry.is_failure:
-            cls = ' style="color:#f85149"'
-        rows += f'<tr{cls}><td style="color:#484f58;padding-right:12px">{esc(ts)}</td><td>{esc(entry.description)}{esc(suffix)}</td></tr>\n'
+            cls = ' class="is-failure"'
+        rows += f'<tr{cls}><td class="t">{esc(ts)}</td><td>{esc(entry.description)}{esc(suffix)}</td></tr>\n'
 
     violations_html = ""
     if report.agents_md_violations:
         items = "".join(f"<li>{esc(v)}</li>" for v in report.agents_md_violations)
-        violations_html = f'<p style="color:#e3b341;margin-top:8px">AGENTS.md violations:</p><ul style="margin-left:16px;color:#e3b341">{items}</ul>'
+        violations_html = f'<p><strong>AGENTS.md violations:</strong></p><ul>{items}</ul>'
 
-    recs_html = "".join(
-        f'<li style="margin-bottom:4px">{esc(r)}</li>'
-        for r in report.recommendations
-    )
+    recs_html = "".join(f"<li>{esc(r)}</li>" for r in report.recommendations)
 
     wasted_html = ""
     if report.wasted_seconds > 0 and report.total_seconds > 0:
         pct = report.wasted_seconds / report.total_seconds * 100
         wasted_html = (
-            f'<p style="color:#f85149;margin-top:8px">'
+            f'<p class="root">'
             f'Wasted: {report.wasted_seconds:.0f}s after root cause ({pct:.0f}% of session)'
-            f'{f" · Est. wasted cost: ${report.wasted_cost:.4f}" if report.wasted_cost > 0 else ""}'
+            f'{f". Est. wasted cost: ${report.wasted_cost:.4f}" if report.wasted_cost > 0 else ""}'
             f"</p>"
         )
 
     return f"""
-<div style="border:1px solid #6e2020;border-radius:8px;padding:16px;margin-bottom:16px;background:#1a0d0d">
-  <h2 style="color:#f85149;margin-bottom:8px">Postmortem</h2>
+<div class="postmortem" role="region" aria-label="Postmortem">
+  <h2>Postmortem</h2>
   <p><strong>Status:</strong> {esc(report.status_summary)}</p>
-  <p><strong>Root cause:</strong> <span style="color:#f85149">{esc(report.root_cause)}</span></p>
+  <p><strong>Root cause:</strong> <span class="root">{esc(report.root_cause)}</span></p>
   {wasted_html}
   {violations_html}
-  <details style="margin-top:12px">
-    <summary style="cursor:pointer;color:#8b949e">Timeline</summary>
-    <table style="margin-top:8px;font-size:12px">
+  <details>
+    <summary>Timeline</summary>
+    <table>
       <tbody>{rows}</tbody>
     </table>
   </details>
-  <p style="margin-top:12px"><strong>Recommendations:</strong></p>
-  <ol style="margin-left:16px;margin-top:4px">{recs_html}</ol>
+  <p><strong>Recommendations:</strong></p>
+  <ol>{recs_html}</ol>
 </div>"""
 
 

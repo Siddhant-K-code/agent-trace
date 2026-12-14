@@ -162,14 +162,16 @@ class TestPageScriptsShowDataAsText(unittest.TestCase):
 
     @staticmethod
     def _scripts() -> dict:
-        from agent_trace.replay import _DIFF_HTML_TEMPLATE, _HTML_TEMPLATE
+        from agent_trace.html_view import EXPLORER_JS, REPLAY_JS, SHARE_JS
+        from agent_trace.replay import _DIFF_HTML_TEMPLATE
         pages = {
             "sessions": render_sessions_page(),
             "detail": render_detail_page("t"),
             "cost": render_cost_page(),
             "violations": render_violations_page(),
             "health": render_health_page(),
-            "replay": _HTML_TEMPLATE,
+            "replay": f"<script>{EXPLORER_JS}{REPLAY_JS}</script>",
+            "share": f"<script>{SHARE_JS}</script>",
             "diff": _DIFF_HTML_TEMPLATE,
         }
         return {

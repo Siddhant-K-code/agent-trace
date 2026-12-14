@@ -962,8 +962,12 @@ without one this job runs the check alone.
 The step posts or updates one PR comment. It leads with the check result and
 why, then the evidence headline, each linked session with its source (an
 agent-trace session, a review note, or an Entire checkpoint) and how it was
-linked, and the five findings. The session summary, flags, and replay commands
-follow in a collapsed **Session details** block. With `post-pr-comment: auto`,
+linked, and the five findings. Collapsed blocks follow: where each finding
+comes from, what failed (each failing step's tool, turn, time and exit code,
+and whether a later try recovered it), gaps in the recording, the turns at a
+glance, and where the time went. They never quote a prompt, command, path,
+output or error text, since the comment can be public. The session summary,
+flags, and replay commands follow in a collapsed **Session details** block. With `post-pr-comment: auto`,
 it posts on `pull_request` and `pull_request_target` events. A comment it
 cannot post, for example without `pull-requests: write`, is a warning and
 leaves the result unchanged. Set `post-pr-comment: "true"` to post on any
@@ -1614,20 +1618,92 @@ commands follows it.
 ```markdown
 ### Reviewability
 
-Check: **pass**. No finding fails the threshold. Threshold fails on `missing` at `medium` or higher confidence (default).
+✅ Check: **pass**. No finding fails the threshold. Threshold fails on `missing` at `medium` or higher confidence (default).
+
+**At a glance.**
+
+- `3f9c2a71b0d4`: Claude Code session, 6 min 40 s. 2 turns. 14 tool calls. 1 step failed, then recovered.
+- `8e1d5b6c4a20`: Claude Code session, 1 min 12 s. 1 turn. 3 tool calls. No failures recorded.
 
 **Linked sessions**
 
 - `3f9c2a71b0d4` (agent-trace session), linked by `branch`: session git branch matches the PR branch
 - `8e1d5b6c4a20` (agent-trace session), linked by `branch`: session git branch matches the PR branch
 
-| Finding | Status | Confidence | Evidence | Source |
+| | Finding | Status | Confidence | Evidence |
 |---|---|---|---|---|
-| Rationale | present | high | 3 prompts captured in 2 sessions. | user\_prompt events \(content not shown\) |
-| Scope | partial | medium | 1 of 2 written files were named in a prompt or read in the session. Not named or read: `src/extra.py` | file and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
-| Validation | partial | medium | Last run: pytest passed, exit 0; ruff passed, exit 0. Files changed after the last run of: pytest \(1 file\), ruff \(1 file\). | shell tool calls and linked results inside the session \(not CI\) |
-| Stewardship | present | medium | 3 human turns, 1 after the first tool call, 0 approval decisions. Permission modes: default. | user\_prompt events, approval requests, recorded permission modes |
-| Evidence health | partial | high | Health: 2 partial \(claude\). Redaction: on. Linked by: branch. | agent-strace health, capture matrix, session link |
+| ✅ | Rationale | present | high | 3 prompts captured in 2 sessions. |
+| 🟡 | Scope | partial | medium | 1 of 2 written files were named in a prompt or read in the session. Not named or read: `src/extra.py` |
+| 🟡 | Validation | partial | medium | Last run: pytest passed, exit 0; ruff passed, exit 0. Files changed after the last run of: pytest \(1 file\), ruff \(1 file\). |
+| ✅ | Stewardship | present | medium | 3 human turns, 1 after the first tool call, 0 approval decisions. Permission modes: default. |
+| 🟡 | Evidence health | partial | high | Health: 2 partial \(claude\). Redaction: on. Linked by: branch. |
+
+<details>
+<summary>Where each finding comes from</summary>
+
+- **Rationale**: user\_prompt events \(content not shown\)
+- **Scope**: file and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets
+- **Validation**: shell tool calls and linked results inside the session \(not CI\)
+- **Stewardship**: user\_prompt events, approval requests, recorded permission modes
+- **Evidence health**: agent-strace health, capture matrix, session link
+
+</details>
+
+<details>
+<summary>⚠️ What failed, then recovered: 1 step</summary>
+
+| Step | Session | Turn | Started (UTC) | Exit code | Result |
+|---|---|---|---|---|---|
+| `Bash` | `3f9c2a71b0d4` | 1 | 10:02:41 | 1 | Recovered on a later try |
+
+Error text is not shown here, as prompts and commands are not. Read it with `agent-strace replay <session>` where the trace is stored.
+
+</details>
+
+<details>
+<summary>⚠️ The recording has gaps: 2 of 2 sessions</summary>
+
+The trace is usable for review, but it may not hold everything the agent did. None of these gaps means the agent's work failed.
+
+- `3f9c2a71b0d4`: The session end marker was not captured.
+- `8e1d5b6c4a20`: The session end marker was not captured.
+
+</details>
+
+<details>
+<summary>The sessions, at a glance: 3 turns, 17 tool calls</summary>
+
+One row per turn: a prompt and the work after it.
+
+**Session `3f9c2a71b0d4`**
+
+| Turn | Started (UTC) | Took | Tool calls | Most used | Failed |
+|---:|---|---:|---:|---|---:|
+| 1 | 10:02 | 4 min 10 s | 11 | `Bash` 6, `Read` 3, `Edit` 2 | 1 |
+| 2 | 10:06 | 2 min 30 s | 3 | `Bash` 2, `Edit` 1 |  |
+
+**Session `8e1d5b6c4a20`**
+
+| Turn | Started (UTC) | Took | Tool calls | Most used | Failed |
+|---:|---|---:|---:|---|---:|
+| 1 | 10:15 | 1 min 12 s | 3 | `Edit` 1, `Bash` 1, `Read` 1 |  |
+
+</details>
+
+<details>
+<summary>Where the time went: tools ran for 1 min 05 s of 7 min 52 s</summary>
+
+The rest is model time and waiting between prompts.
+
+| Slowest steps | Session | Turn | Took |
+|---|---|---:|---:|
+| `Bash` | `3f9c2a71b0d4` | 1 | 31 s |
+| `Bash` | `3f9c2a71b0d4` | 2 | 18 s |
+| `Bash` | `8e1d5b6c4a20` | 1 | 9.2 s |
+
+Tools used: `Bash` 9, `Read` 4, `Edit` 4.
+
+</details>
 
 **Artifacts**
 

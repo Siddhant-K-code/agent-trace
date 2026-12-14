@@ -251,10 +251,9 @@ def _of(events, event_type: EventType) -> list:
 
 
 def _packet_header(page: str) -> dict[str, str]:
-    """Return the label and value of each item in a share packet's header."""
-    items = re.findall(
-        r'<div class="meta-label">([^<]*)</div>\s*<div class="meta-value"[^>]*>([^<]*)</div>', page,
-    )
+    """Return the label and value of each fact a share packet records about itself."""
+    facts = re.search(r'<dl class="facts-table">(.*?)</dl>', page, re.S).group(1)
+    items = re.findall(r"<dt>([^<]*)</dt><dd>([^<]*)</dd>", facts)
     return {html.unescape(label): html.unescape(value) for label, value in items}
 
 
@@ -865,7 +864,7 @@ class TestReviewWithEntire(_EntireRepo):
         ))
         self.assertNotIn("Weak link", out)
         self.assertNotIn("No session evidence", out)
-        [evidence] = [line for line in out.splitlines() if line.startswith("| Evidence ")]
+        [evidence] = [line for line in out.splitlines() if "| Evidence health |" in line]
         self.assertIn("| partial | high |", evidence)
         self.assertIn("Linked by: entire checkpoint.", evidence)
 
@@ -1628,12 +1627,12 @@ class TestImportEntire(_EntireRepo):
              "Started": "2026-01-02 10:00:00 UTC", "Duration": "4.0s", "Tool calls": "3",
              "LLM requests": "not recorded"},
         )
-        self.assertIn("| Source: Entire checkpoint", page)
+        self.assertIn("Source: Entire checkpoint.", page)
         self.assertNotIn(ROOT, page)
         # The footer names the second the page was generated; the rest is the same.
-        generated = re.compile(r"\| \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC \|")
+        generated = re.compile(r"Generated \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC")
         again = self.run_cmd(cmd_share, "share", LOCAL, "--stdout")[1]
-        self.assertEqual(generated.sub("|", again), generated.sub("|", page))
+        self.assertEqual(generated.sub("", again), generated.sub("", page))
 
     def test_share_packet_without_a_compact_transcript(self):
         native = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
