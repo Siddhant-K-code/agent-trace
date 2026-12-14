@@ -308,7 +308,7 @@ Gemini sends one JSON object to each command hook on stdin. agent-strace records
 
 ### Cursor hooks
 
-Cursor is now [Grok Build](https://docs.grok.com/build/). Its Agents Window (the former Cursor desktop app) reads `.cursor/hooks.json` and `~/.cursor/hooks.json`, and its terminal UI reads `.cursor/hooks.json` too, so one setup covers both. The `cursor` CLI value and the `cursor-agent` session label are unchanged, so existing configs and traces keep working.
+Cursor is now [Grok Build](https://docs.grok.com/build/). The Grok Build desktop app (the former Cursor app, with its editor and Agents Window) reads `.cursor/hooks.json` and `~/.cursor/hooks.json`, so `setup --cli cursor` covers it. The `grok` terminal UI needs the Claude Code hooks instead; see [Grok Build terminal UI](#grok-build-terminal-ui). The `cursor` CLI value and the `cursor-agent` session label are unchanged, so existing configs and traces keep working.
 
 `agent-strace setup --cli cursor` writes a project-local Cursor hooks file:
 
@@ -337,14 +337,19 @@ Set `CURSOR_CONFIG_DIR` to write the file somewhere else. The generated config r
 
 Cursor hook coverage depends on the events Cursor emits. Native hooks capture prompts, shell commands, file edits, stop markers, and agent responses when available. MCP server tool calls are still captured most reliably through the MCP proxy configuration below. `setup --cli cursor` (and `--cli all`) prints this note; other providers do not.
 
-The Grok Build terminal UI runs project hooks only after you trust the folder with `/hooks-trust` or start it with `--trust` ([hooks](https://docs.grok.com/build/features/hooks)).
+#### Grok Build terminal UI
 
-Grok Build also runs Claude Code hooks from `.claude/settings.local.json`, `.claude/settings.json` and `~/.claude/settings.json`, and does so by default ([third-party hooks](https://docs.grok.com/build/agents-window/reference/third-party-hooks)). With both `setup --cli cursor` and `setup --cli claude` hooks installed, one Grok Build session can be recorded twice, as `cursor-agent` and as `claude-code`. `setup --cli cursor`, `setup --cli claude` (also with `--verify`) and `setup --cli all` warn when they find both. To keep one copy, turn off the Claude Code import in Grok Build:
+The `grok` terminal UI skips the hooks `setup --cli cursor` writes unless you set `cursor_hook_entries = true` under `[features]` in `~/.grok/config.toml` (or `GROK_CURSOR_HOOK_ENTRIES=1`). Even then it skips `afterShellExecution` and `afterFileEdit`, so the trace gets shell commands but no command output or file edits.
 
-- Agents Window: in Settings > Agents > Third-Party Imports, turn off Include Third-Party Plugins, Skills, and Other Configs. This also turns off imported Claude skills and plugins.
-- Terminal UI: set `hooks = false` under `[compat.claude]` in `~/.grok/config.toml`, or set `GROK_CLAUDE_HOOKS_ENABLED=0` ([settings reference](https://docs.grok.com/build/settings/reference)).
+`grok` runs Claude Code hooks by default, so record its sessions with those: add the hooks `agent-strace setup --cli claude` prints to `~/.claude/settings.json`. Sessions are recorded as `claude-code`, with Grok's tool names such as `run_terminal_command` and `search_replace`. An interactive session runs your hooks only after you trust the folder; `grok -p` runs them without that. Project hooks, such as `.claude/settings.json`, always need `/hooks-trust` or `--trust`, and never load when `grok` starts in your home directory, `/tmp`, or a filesystem root ([hooks](https://docs.grok.com/build/features/hooks)).
 
-Claude Code does not read `.cursor/hooks.json`, so its own sessions are recorded once either way. This section follows the Grok Build docs and has not yet been checked against a live Grok Build install.
+#### Recording one session twice
+
+The Grok Build desktop app also runs Claude Code hooks from `.claude/settings.local.json`, `.claude/settings.json` and `~/.claude/settings.json`, by default ([third-party hooks](https://docs.grok.com/build/agents-window/reference/third-party-hooks)). It runs both hook sets, so with `setup --cli cursor` and `setup --cli claude` hooks installed, each app session is recorded twice, as `cursor-agent` and as `claude-code`. `setup --cli cursor`, `setup --cli claude` (also with `--verify`) and `setup --cli all` warn when they find both.
+
+To keep one copy, turn off Settings > Agents > Third-Party Imports > Include Third-Party Plugins, Skills, and Other Configs in the app. This also turns off its other Claude imports, such as skills and plugins. The `grok` terminal UI records once, as `claude-code`, unless you turn on `cursor_hook_entries`. Claude Code does not read `.cursor/hooks.json`, so its own sessions are recorded once either way.
+
+This section was checked against `grok` 2.0.21 (`grok inspect`, its bundled hooks guide, and simulated hook payloads) and the hook loader in Cursor 3.15.6, not against a signed-in session.
 
 ### GitHub Copilot CLI hooks
 

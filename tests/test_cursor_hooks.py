@@ -211,27 +211,6 @@ class TestCursorHooks(unittest.TestCase):
         self.assertFalse((Path(self.tmpdir) / ".active-session").exists())
         self.assertFalse(_active_session_path(provider="cursor").exists())
 
-    def test_hook_main_reads_grok_build_terminal_tool_input(self):
-        start = json.dumps({"sessionId": "grokterminal123456", "hookEventName": "SessionStart"})
-        with patch.object(sys, "stdin", io.StringIO(start)):
-            hook_main(["--provider", "cursor", "session-start"])
-        session_id = _read_active_session(provider="cursor")
-
-        os.environ.pop("AGENT_TRACE_CURSOR_SESSION_ID", None)
-        shell = json.dumps({
-            "sessionId": "grokterminal123456",
-            "hookEventName": "PreToolUse",
-            "toolName": "bash",
-            "toolInput": {"command": "make test"},
-        })
-        with patch.object(sys, "stdin", io.StringIO(shell)):
-            hook_main(["--provider", "cursor", "before-shell-execution"])
-
-        events = TraceStore(self.tmpdir).load_events(session_id)
-        calls = [event for event in events if event.event_type == EventType.TOOL_CALL]
-        self.assertEqual(calls[0].data["tool_name"], "bash")
-        self.assertEqual(calls[0].data["arguments"], {"command": "make test"})
-
 
 class TestCursorSetup(unittest.TestCase):
     def setUp(self):
@@ -277,7 +256,7 @@ class TestCursorSetup(unittest.TestCase):
         args = argparse.Namespace(redact=False, no_redact=False, global_config=False, cli=cli)
         return _claude_hooks_config(args) if cli == "claude" else _cursor_hooks_config(args)
 
-    def test_setup_cursor_warns_about_claude_hooks_grok_build_also_runs(self):
+    def test_setup_cursor_warns_about_claude_hooks_the_grok_build_app_also_runs(self):
         project_settings = Path.cwd() / ".claude" / "settings.json"
         self._write(project_settings, self._hooks("claude"))
         self._write(self.home / ".claude" / "settings.json", {"hooks": {"Stop": [
@@ -287,23 +266,24 @@ class TestCursorSetup(unittest.TestCase):
         _, err = self._setup("cursor")
 
         self.assertIn(
-            f"agent-strace Claude Code hooks are already in {project_settings}, so Grok Build "
-            "can record one session twice, as cursor-agent and as claude-code.",
+            f"agent-strace Claude Code hooks are already in {project_settings}, so the app "
+            "would record each session twice, as cursor-agent and as claude-code.",
             err,
         )
         self.assertIn("Settings > Agents > Third-Party Imports", err)
-        self.assertIn("hooks = false under [compat.claude] in ~/.grok/config.toml", err)
+        self.assertIn("The grok terminal UI records once, through the Claude Code hooks", err)
+        self.assertNotIn("[compat.claude]", err)
 
     def test_setup_claude_warns_about_cursor_hooks(self):
         cursor_hooks = self.home / ".cursor" / "hooks.json"
         self._write(cursor_hooks, self._hooks("cursor"))
 
         _, err = self._setup("claude")
-        self.assertIn(f"agent-strace Cursor hooks are already in {cursor_hooks}, so Grok Build", err)
+        self.assertIn(f"agent-strace Cursor hooks are already in {cursor_hooks}, so the app", err)
 
         status, err = self._setup("claude", verify=True)
         self.assertEqual(status, 1)
-        self.assertIn(f"agent-strace Cursor hooks are already in {cursor_hooks}, so Grok Build", err)
+        self.assertIn(f"agent-strace Cursor hooks are already in {cursor_hooks}, so the app", err)
 
     def test_setup_lists_a_hooks_file_once_when_run_from_home(self):
         os.chdir(self.home)
@@ -312,7 +292,7 @@ class TestCursorSetup(unittest.TestCase):
         _, err = self._setup("cursor")
 
         self.assertIn(
-            f"hooks are already in {Path.cwd() / '.claude' / 'settings.json'}, so Grok Build", err
+            f"hooks are already in {Path.cwd() / '.claude' / 'settings.json'}, so the app", err
         )
 
     def test_setup_cli_cursor_writes_hooks_json(self):
@@ -347,6 +327,8 @@ class TestCursorSetup(unittest.TestCase):
         )
         self.assertEqual(printed_hooks, hooks)
         self.assertIn("Cursor (Grok Build) hooks config", err.getvalue())
+        self.assertIn("skips these hooks unless cursor_hook_entries = true", err.getvalue())
+        self.assertIn("For grok sessions, add the hooks agent-strace setup --cli claude prints", err.getvalue())
 
     def test_setup_cli_all_includes_cursor(self):
         args = argparse.Namespace(
@@ -366,7 +348,8 @@ class TestCursorSetup(unittest.TestCase):
         self.assertIn("agent-strace hook --provider codex user-prompt", out.getvalue())
         self.assertIn("Cursor (Grok Build) hooks config", err.getvalue())
         self.assertIn("For Cursor, MCP proxy tracing", err.getvalue())
-        self.assertIn("This sets up both, so Grok Build can record one session twice", err.getvalue())
+        self.assertIn("This sets up both, so the app would record each session twice", err.getvalue())
+        self.assertNotIn("For grok sessions", err.getvalue())
 
     def test_setup_prints_only_its_own_provider_notes(self):
         products = {

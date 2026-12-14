@@ -1735,12 +1735,13 @@ def _note_grok_build_double_hooks(cli: str) -> None:
             return
         found = f"agent-strace {kind} hooks are already in {', '.join(str(p) for p in paths)}"
     sys.stderr.write(
-        "\nGrok Build (formerly Cursor) runs .cursor/hooks.json and, by default, Claude Code "
-        f"hooks from .claude/settings.json and ~/.claude/settings.json. {found}, so Grok Build "
-        "can record one session twice, as cursor-agent and as claude-code. To keep one copy, "
-        "turn off its Claude Code import: in the Agents Window, Settings > Agents > "
-        "Third-Party Imports (this also drops imported Claude skills and plugins); in the "
-        "terminal UI, hooks = false under [compat.claude] in ~/.grok/config.toml.\n"
+        "\nThe Grok Build (formerly Cursor) app runs .cursor/hooks.json and, by default, Claude "
+        f"Code hooks from .claude/settings.json and ~/.claude/settings.json. {found}, so the app "
+        "would record each session twice, as cursor-agent and as claude-code. To keep one "
+        "copy, turn off Settings > Agents > Third-Party Imports > Include Third-Party Plugins, "
+        "Skills, and Other Configs (this also drops its other Claude imports, such as skills "
+        "and plugins). The grok terminal UI records once, through the Claude Code hooks, "
+        "unless cursor_hook_entries is on in ~/.grok/config.toml.\n"
     )
 
 
@@ -2282,8 +2283,15 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         sys.stderr.write(
             "For Cursor, MCP proxy tracing still captures MCP calls; native hooks "
             "capture only the prompt, shell, file-edit, and response events Cursor emits.\n"
-            "Grok Build's terminal UI runs project hooks only after /hooks-trust or --trust.\n"
+            "Grok Build's terminal UI (grok) skips these hooks unless cursor_hook_entries = true "
+            "is under [features] in ~/.grok/config.toml, and even then it skips "
+            "afterShellExecution and afterFileEdit.\n"
         )
+        if cli == "cursor":
+            sys.stderr.write(
+                "For grok sessions, add the hooks agent-strace setup --cli claude prints to "
+                "~/.claude/settings.json. grok runs them by default, in trusted folders.\n"
+            )
     if cli in ("cursor", "claude", "all"):
         _note_grok_build_double_hooks(cli)
     sys.stderr.write("Replay with: agent-strace replay\n")

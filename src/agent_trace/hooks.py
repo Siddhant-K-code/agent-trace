@@ -708,9 +708,6 @@ def _normalise_payload(input_data: dict, provider: str, event: str) -> dict:
             data["tool_name"] = data.get("toolName")
         if data.get("toolArgs") is not None and "tool_input" not in data:
             data["tool_input"] = data.get("toolArgs")
-        # Grok Build's terminal UI sends toolInput when it runs .cursor/hooks.json.
-        if data.get("toolInput") is not None and "tool_input" not in data:
-            data["tool_input"] = data.get("toolInput")
         result = data.get("toolResult", data.get("tool_result"))
         if isinstance(result, dict) and "tool_output" not in data:
             for key in ("textResultForLlm", "text_result_for_llm", "output"):

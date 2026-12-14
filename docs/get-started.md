@@ -85,7 +85,7 @@ Pick your agent. Each one gets hooks that record its session events.
 
 === "Cursor (Grok Build)"
 
-    Run this in your project. Grok Build's Agents Window and terminal UI both read the file it writes, `.cursor/hooks.json`:
+    Run this in your project. The Grok Build desktop app reads the file it writes, `.cursor/hooks.json`. The `grok` terminal UI skips it by default, so for `grok` add the hooks `agent-strace setup --cli claude` prints to `~/.claude/settings.json` instead ([why](setup.md#grok-build-terminal-ui)):
 
     ```bash
     agent-strace setup --cli cursor
