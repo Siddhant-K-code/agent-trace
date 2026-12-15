@@ -137,7 +137,7 @@ copilot plugin marketplace add Siddhant-K-code/agent-trace && copilot plugin ins
 codex plugin marketplace add Siddhant-K-code/agent-trace && codex plugin add agent-strace@agent-trace
 ```
 
-In Codex, trust the hooks in `/hooks`. Guides: [Claude Code](docs/claude-code-plugin.md) · [Copilot CLI](docs/copilot-plugin.md) · [Codex](docs/codex-plugin.md). Also: an [MCP server](docs/mcp.md) (`agent-strace mcp`), a [VS Code extension](docs/vscode.md), [machine-wide installs](docs/platform-install.md), and a Python library for your own agent:
+In Codex, trust the hooks in `/hooks`. Guides: [Claude Code](docs/claude-code-plugin.md) · [Copilot CLI](docs/copilot-plugin.md) · [Codex](docs/codex-plugin.md). Also: an [MCP server](docs/mcp.md) (`agent-strace mcp`), a [VS Code extension](docs/vscode.md), [machine-wide installs](docs/platform-install.md), [Nix packages](https://github.com/sudosubin/agents.nix) of the skill and plugins, and a Python library for your own agent:
 
 ```python
 from agent_trace import trace_tool, start_session, end_session

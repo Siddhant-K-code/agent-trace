@@ -93,6 +93,17 @@ Pick your agent. Each one gets hooks that record its session events.
 
 Other agents, MCP clients and Python code: see [Setup](setup.md).
 
+!!! note "Using Nix?"
+    [agents.nix](https://github.com/sudosubin/agents.nix) packages the agent-strace skill, the Copilot CLI plugin and the Codex marketplace, pinned to each release. Add [its overlay](https://github.com/sudosubin/agents.nix#overlay), then use:
+
+    ```nix
+    pkgs.agent-skills.github.siddhant-k-code.agent-trace.agent-strace       # skill
+    pkgs.agent-plugins.github.siddhant-k-code.agent-trace.agent-strace      # Copilot CLI plugin
+    pkgs.codex-marketplaces.github.siddhant-k-code.agent-trace.agent-trace  # Codex marketplace
+    ```
+
+    They don't include the CLI. Install it as in step 1, because the hooks call `agent-strace` from `PATH`.
+
 ## 3. Record a session
 
 1. Restart the agent from a new terminal so it loads the hooks.
