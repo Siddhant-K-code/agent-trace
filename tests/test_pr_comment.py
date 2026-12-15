@@ -412,8 +412,8 @@ class TestRenderCostCapture(unittest.TestCase):
             _summary("one", cost_usd=None, models=[]),
             _summary("two", cost_usd=0.2),
         ])
-        self.assertIn("| `one` | 2m 14s | not captured | 142 | not captured |", body)
-        self.assertIn("| `two` | 2m 14s | $0.2000 | 142 |", body)
+        self.assertIn("| `one` | 2 min 14 s | not captured | 142 | not captured |", body)
+        self.assertIn("| `two` | 2 min 14 s | $0.2000 | 142 |", body)
 
 
 class TestRenderReviewLayout(unittest.TestCase):
@@ -441,10 +441,10 @@ class TestRenderReviewLayout(unittest.TestCase):
             self.assertNotIn("not captured", body)
             self.assertNotIn("Cost", body)
             self.assertNotIn("Model", body)
-        self.assertIn("| **Session** | `abc123` · 2m 14s |\n| **Tool calls** | 142 |\n"
+        self.assertIn("| **Session** | `abc123` |\n| **Duration** | 2 min 14 s |\n| **Tool calls** | 142 |\n"
                       "| **Status** | completed |", single)
         self.assertIn("| Session | Duration | Tool calls | Status |\n|---|---:|---:|---|\n"
-                      "| `one` | 2m 14s | 142 | completed |", multi)
+                      "| `one` | 2 min 14 s | 142 | completed |", multi)
         # The plain comment keeps both rows.
         self.assertIn("| **Model** | not captured |", render_comment([_summary(**uncaptured)]))
 
@@ -456,8 +456,8 @@ class TestRenderReviewLayout(unittest.TestCase):
                                 _summary("two", cost_usd=0.2, models=[])],
                                review_section=self.SECTION)
         self.assertIn("| Session | Duration | Est. cost | Tool calls | Status |", multi)
-        self.assertIn("| `one` | 2m 14s | not captured | 142 | completed |", multi)
-        self.assertIn("| `two` | 2m 14s | $0.2000 | 142 | completed |", multi)
+        self.assertIn("| `one` | 2 min 14 s | not captured | 142 | completed |", multi)
+        self.assertIn("| `two` | 2 min 14 s | $0.2000 | 142 | completed |", multi)
 
 
 class TestSessionSelection(unittest.TestCase):
@@ -521,7 +521,7 @@ class TestRenderComment(unittest.TestCase):
         body = render_comment([_summary()])
 
         self.assertTrue(body.startswith(COMMENT_MARKER))
-        self.assertIn("`abc123` · 2m 14s", body)
+        self.assertIn("| **Session** | `abc123` |\n| **Duration** | 2 min 14 s |", body)
         self.assertIn("| **Cost** | $0.3100 (estimate) |", body)
         self.assertIn("| **Tool calls** | 142 |", body)
         self.assertIn("claude-opus-4-6", body)
@@ -545,8 +545,8 @@ class TestRenderComment(unittest.TestCase):
             _summary("two", cost_usd=0.20, status="failed"),
         ])
         self.assertIn("| Session | Duration | Est. cost |", body)
-        self.assertIn("| `one` | 2m 14s | $0.1000", body)
-        self.assertIn("| `two` | 2m 14s | $0.2000", body)
+        self.assertIn("| `one` | 2 min 14 s | $0.1000", body)
+        self.assertIn("| `two` | 2 min 14 s | $0.2000", body)
         self.assertIn("failed", body)
 
     def test_optional_share_url_template(self):

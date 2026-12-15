@@ -427,7 +427,7 @@ class TestLoadSkipsLinesWithTheWrongShape(unittest.TestCase):
                 code, out, err = _run(cmd_share, trace_dir, "share", SESSION, "--stdout")
                 self.assertEqual(code, 0, err)
                 self.assertIn("GOOD-NOTE", out)
-                self.assertEqual(out.count('<li><a href="#ev-'), 1)
+                self.assertEqual(out.count('class="bm"'), 1)
                 self.assertEqual(out.count("BAD-"), 0)
 
     def test_annotate_list_prints_the_good_line(self):

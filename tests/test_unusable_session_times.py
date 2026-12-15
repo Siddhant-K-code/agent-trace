@@ -775,33 +775,34 @@ class PrCommentTest(SessionTimeCase):
     def rows(outcome: tuple) -> list[str]:
         return [
             line for line in outcome[1].splitlines()
-            if line.startswith(("| **Session** |", "| **Status** |"))
+            if line.startswith(("| **Session** |", "| **Duration** |", "| **Status** |"))
         ]
 
     @staticmethod
     def expect(duration: str, status: str) -> list[str]:
-        return [f"| **Session** | `{BAD}` · {duration} |", f"| **Status** | {status} |"]
+        return [f"| **Session** | `{BAD}` |", f"| **Duration** | {duration} |",
+                f"| **Status** | {status} |"]
 
     def test_unusable_start(self):
-        self.assertEqual(self.rows(self.comment({})), self.expect("10m 00s", "completed"))
+        self.assertEqual(self.rows(self.comment({})), self.expect("10 min", "completed"))
         null = self.comment({"started_at": None})
-        self.assertEqual(self.rows(null), self.expect("25s", "completed"))
+        self.assertEqual(self.rows(null), self.expect("25 s", "completed"))
         for name, value in UNUSABLE:
             with self.subTest(value=name):
                 self.assertEqual(self.comment({"started_at": value}), null)
 
     def test_unusable_end(self):
         null = self.comment({"ended_at": None})
-        self.assertEqual(self.rows(null), self.expect("25s", "in progress"))
+        self.assertEqual(self.rows(null), self.expect("25 s", "in progress"))
         for name, value in UNUSABLE:
             with self.subTest(value=name):
                 self.assertEqual(self.comment({"ended_at": value}), null)
 
     def test_times_of_zero(self):
-        self.assertEqual(self.rows(self.comment({"ended_at": 0})), self.expect("25s", "completed"))
+        self.assertEqual(self.rows(self.comment({"ended_at": 0})), self.expect("25 s", "completed"))
         self.assertEqual(
             self.rows(self.comment({"started_at": 0, "ended_at": 12})),
-            self.expect("12s", "completed"),
+            self.expect("12 s", "completed"),
         )
 
     def test_int_times(self):
@@ -809,7 +810,7 @@ class PrCommentTest(SessionTimeCase):
         as_int = self.comment({"started_at": start, "ended_at": start + 600})
         as_float = self.comment({"started_at": float(start), "ended_at": float(start + 600)})
         self.assertEqual(as_int, as_float)
-        self.assertEqual(self.rows(as_int), self.expect("10m 00s", "completed"))
+        self.assertEqual(self.rows(as_int), self.expect("10 min", "completed"))
 
 
 class LinkTest(SessionTimeCase):

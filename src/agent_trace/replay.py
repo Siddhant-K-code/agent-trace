@@ -6,6 +6,7 @@ Supports filtering by event type and time range.
 
 from __future__ import annotations
 
+import copy
 import html
 import json
 import sys
@@ -624,184 +625,6 @@ def _script_json(value: object) -> str:
     return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
-_HTML_TEMPLATE = """\
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>agent-strace: {session_id}</title>
-<style>
-  :root {{
-    --bg: #0d1117; --surface: #161b22; --border: #30363d;
-    --text: #e6edf3; --dim: #8b949e; --green: #3fb950; --red: #f85149;
-    --yellow: #d29922; --blue: #58a6ff; --purple: #bc8cff; --cyan: #39d353;
-  }}
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{ background: var(--bg); color: var(--text); font-family: 'SF Mono', 'Fira Code', monospace; font-size: 13px; }}
-  header {{ background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; align-items: center; gap: 16px; position: sticky; top: 0; z-index: 10; }}
-  header h1 {{ font-size: 14px; font-weight: 600; }}
-  .meta {{ color: var(--dim); font-size: 12px; }}
-  .cost-counter {{ margin-left: auto; color: var(--green); font-weight: 600; }}
-  .controls {{ display: flex; gap: 8px; }}
-  button {{ background: var(--surface); border: 1px solid var(--border); color: var(--text); padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }}
-  button:hover {{ background: var(--border); }}
-  #timeline {{ padding: 16px 20px; max-width: 1100px; margin: 0 auto; }}
-  .event {{ border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; overflow: hidden; opacity: 0; transform: translateY(4px); transition: opacity 0.2s, transform 0.2s; }}
-  .event.visible {{ opacity: 1; transform: none; }}
-  .event-header {{ display: flex; align-items: center; gap: 10px; padding: 8px 12px; cursor: pointer; user-select: none; }}
-  .event-header:hover {{ background: rgba(255,255,255,0.03); }}
-  .ts {{ color: var(--dim); font-size: 11px; min-width: 70px; }}
-  .icon {{ font-size: 14px; min-width: 20px; text-align: center; }}
-  .type {{ font-weight: 600; font-size: 12px; min-width: 130px; }}
-  .summary {{ color: var(--dim); font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
-  .dur {{ color: var(--dim); font-size: 11px; margin-left: auto; }}
-  .event-body {{ display: none; padding: 10px 12px; border-top: 1px solid var(--border); background: rgba(0,0,0,0.2); }}
-  .event-body.open {{ display: block; }}
-  pre {{ white-space: pre-wrap; word-break: break-all; font-size: 12px; color: var(--dim); max-height: 300px; overflow-y: auto; }}
-  .type-tool_call {{ border-left: 3px solid var(--cyan); }}
-  .type-tool_result {{ border-left: 3px solid var(--blue); }}
-  .type-llm_request {{ border-left: 3px solid var(--purple); }}
-  .type-llm_response {{ border-left: 3px solid var(--purple); }}
-  .type-session_start, .type-session_end {{ border-left: 3px solid var(--green); }}
-  .type-error {{ border-left: 3px solid var(--red); }}
-  .type-user_prompt {{ border-left: 3px solid var(--green); }}
-  .type-assistant_response {{ border-left: 3px solid var(--purple); }}
-  .type-file_read, .type-file_write {{ border-left: 3px solid var(--yellow); }}
-  #scrubber {{ width: 100%; margin: 8px 0; accent-color: var(--blue); }}
-  .paused {{ opacity: 0.5; }}
-</style>
-</head>
-<body>
-<header>
-  <div>
-    <h1>agent-strace replay</h1>
-    <div class="meta">{session_id} &nbsp;·&nbsp; {event_count} events &nbsp;·&nbsp; {duration}</div>
-  </div>
-  <div class="controls">
-    <button id="btn-play" onclick="togglePlay()">⏸ Pause</button>
-    <button onclick="showAll()">Show all</button>
-  </div>
-  <div class="cost-counter"><span id="cost">{cost_initial}</span></div>
-</header>
-<div id="timeline">
-  <input type="range" id="scrubber" min="0" max="{max_idx}" value="0" oninput="scrubTo(this.value)">
-</div>
-<script>
-const EVENTS = {events_json};
-const COSTS = {costs_json};
-let playing = true;
-let currentIdx = 0;
-let timer = null;
-
-function fmtTs(offset) {{
-  if (offset < 60) return '+' + offset.toFixed(1) + 's';
-  return '+' + Math.floor(offset/60) + 'm' + (offset%60).toFixed(0).padStart(2,'0') + 's';
-}}
-
-function icon(type) {{
-  const m = {{tool_call:'→',tool_result:'←',llm_request:'⬆',llm_response:'⬇',
-    session_start:'▶',session_end:'■',file_read:'📖',file_write:'📝',
-    error:'✗',user_prompt:'👤',assistant_response:'🤖',decision:'◆'}};
-  return m[type] || '·';
-}}
-
-function summary(ev) {{
-  const d = ev.data || {{}};
-  if (ev.event_type === 'tool_call') return (d.tool_name||'') + ' ' + JSON.stringify(d.arguments||{{}}).slice(0,60);
-  if (ev.event_type === 'tool_result') return String(d.content||d.result||'').slice(0,80);
-  if (ev.event_type === 'llm_request') return (d.model||'') + ' (' + (d.message_count||0) + ' msgs)';
-  if (ev.event_type === 'llm_response') return (d.total_tokens||0) + ' tokens';
-  if (ev.event_type === 'user_prompt') return String(d.content||'').slice(0,80);
-  if (ev.event_type === 'assistant_response') return String(d.content||'').slice(0,80);
-  return '';
-}}
-
-function renderEvent(ev, idx) {{
-  const div = document.createElement('div');
-  div.className = 'event type-' + ev.event_type;
-  div.id = 'ev-' + idx;
-  const dur = ev.duration_ms ? (ev.duration_ms < 1000 ? ev.duration_ms.toFixed(0)+'ms' : (ev.duration_ms/1000).toFixed(1)+'s') : '';
-  // Event text is set with textContent, so markup in it shows as typed.
-  const header = document.createElement('div');
-  header.className = 'event-header';
-  header.addEventListener('click', () => toggle(idx));
-  [['ts', fmtTs(ev._offset||0)], ['icon', icon(ev.event_type)], ['type', ev.event_type],
-   ['summary', summary(ev)], ['dur', dur]].forEach(([cls, text]) => {{
-    const span = document.createElement('span');
-    span.className = cls;
-    span.textContent = text;
-    header.appendChild(span);
-  }});
-  const body = document.createElement('div');
-  body.className = 'event-body';
-  body.id = 'body-' + idx;
-  const pre = document.createElement('pre');
-  pre.textContent = JSON.stringify(ev.data||{{}}, null, 2);
-  body.appendChild(pre);
-  div.append(header, body);
-  return div;
-}}
-
-function toggle(idx) {{
-  const body = document.getElementById('body-' + idx);
-  body.classList.toggle('open');
-}}
-
-function showEvent(idx) {{
-  if (idx >= EVENTS.length) {{ playing = false; return; }}
-  const ev = EVENTS[idx];
-  const div = renderEvent(ev, idx);
-  document.getElementById('timeline').appendChild(div);
-  requestAnimationFrame(() => div.classList.add('visible'));
-  const cost = COSTS[idx];
-  document.getElementById('cost').textContent = cost === null ? 'n/a' : '$' + cost.toFixed(4);
-  document.getElementById('scrubber').value = idx;
-  currentIdx = idx + 1;
-}}
-
-function showAll() {{
-  clearTimeout(timer);
-  playing = false;
-  document.getElementById('btn-play').textContent = '▶ Play';
-  while (currentIdx < EVENTS.length) showEvent(currentIdx);
-}}
-
-function scrubTo(val) {{
-  clearTimeout(timer);
-  playing = false;
-  document.getElementById('btn-play').textContent = '▶ Play';
-  const tl = document.getElementById('timeline');
-  // Remove events after scrubber range
-  const existing = tl.querySelectorAll('.event');
-  existing.forEach(el => el.remove());
-  currentIdx = 0;
-  for (let i = 0; i <= parseInt(val); i++) showEvent(i);
-}}
-
-function togglePlay() {{
-  playing = !playing;
-  document.getElementById('btn-play').textContent = playing ? '⏸ Pause' : '▶ Play';
-  if (playing) scheduleNext();
-}}
-
-function scheduleNext() {{
-  if (!playing || currentIdx >= EVENTS.length) return;
-  const ev = EVENTS[currentIdx];
-  const next = EVENTS[currentIdx + 1];
-  const delay = next ? Math.min((next._offset - ev._offset) * 1000 / 4, 800) : 0;
-  showEvent(currentIdx);
-  timer = setTimeout(scheduleNext, Math.max(delay, 80));
-}}
-
-// Start playback
-scheduleNext();
-</script>
-</body>
-</html>
-"""
-
-
 def _dict_rejected_indexes(events: list[TraceEvent]) -> list[int]:
     """Return the indexes of events whose data dict() cannot convert."""
     indexes = []
@@ -824,14 +647,25 @@ def replay_to_html(
 
     Returns the HTML string. If output_path is given, also writes to disk.
     """
+    from . import html_view as view_html
     from .cost import DEFAULT_MODEL, TokenUsage, _usage_dollars, session_cost, session_event_usage
 
     # Refuses a session whose meta.json is missing or corrupt.
-    store.load_meta(session_id)
+    meta = store.load_meta(session_id)
     events = store.load_events(session_id)
+    title = f"agent-strace: {session_id[:16]}"
 
     if not events:
-        return "<html><body>No events found.</body></html>"
+        page = view_html.page(title, (
+            '<main class="wrap empty-page">'
+            f'<p class="small">agent-strace replay / {view_html.esc(session_id[:16])}</p>'
+            '<h1 class="section">This session has no events yet.</h1>'
+            '<p class="lede">Run the agent with agent-strace recording, then export the replay again.</p>'
+            "</main>"
+        ))
+        if output_path:
+            Path(output_path).write_text(page, encoding="utf-8")
+        return page
 
     # The loop below copies each event's data with dict(), which accepts an
     # empty array or an array of pairs, so only refuse what dict() rejects.
@@ -839,11 +673,6 @@ def replay_to_html(
     require_usable_timestamps(events)
 
     base_ts = events[0].timestamp
-    duration_s = events[-1].timestamp - base_ts
-    if duration_s < 60:
-        duration_str = f"{duration_s:.0f}s"
-    else:
-        duration_str = f"{int(duration_s)//60}m {int(duration_s)%60:02d}s"
 
     # The counter shows the `agent-strace cost` estimate, so it is n/a for a
     # session that command refuses rather than a guess.
@@ -857,6 +686,7 @@ def replay_to_html(
     # usage total makes the last value equal session_cost exactly.
     events_data = []
     costs_data: list[float | None] = []
+    view_events: list[TraceEvent] = []
     running = TokenUsage()
     for e, usage in zip(events, session_event_usage(events)):
         d = dict(e.data)
@@ -870,16 +700,61 @@ def replay_to_html(
         running = running + usage
         events_data.append(d_out)
         costs_data.append(_usage_dollars(running, DEFAULT_MODEL) if priced else None)
+        # The page reads each event's data as an object, so it gets the copy.
+        shown = copy.copy(e)
+        shown.data = d
+        view_events.append(shown)
 
-    page = _HTML_TEMPLATE.format(
-        session_id=html.escape(session_id[:16]),
-        event_count=len(events),
-        duration=duration_str,
-        max_idx=len(events) - 1,
-        events_json=_script_json(events_data),
-        costs_json=_script_json(costs_data),
-        cost_initial="$0.0000" if priced else "n/a",
+    view = view_html.build_view(view_events, content=True)
+    final_cost = "n/a" if costs_data[-1] is None else f"${costs_data[-1]:.4f}"
+    status_text, status_tone = view_html.status_pill(view)
+    last = len(events) - 1
+    cover = view_html.render_cover(
+        running=("agent-strace replay", session_id[:16]),
+        mode="Full content",
+        title=view_html.agent_title(usable_text(meta.agent_name)),
+        tagline=view_html.session_tagline(view),
+        pills=(
+            (view_html.fmt_date(base_ts), "sun"),
+            view_html.render_status(view, status_text, status_tone),
+        ),
+        stats=(
+            ("Duration", view_html.fmt_duration(view.duration)),
+            ("Turns", f"{sum(1 for turn in view.turns if turn.prompted):,}"),
+            ("Tool calls", f"{sum(1 for step in view.steps if step.kind == 'tool'):,}"),
+            ("Events", f"{len(events):,}"),
+            ("Est. cost", final_cost),
+        ),
+        skyline=view_html.render_skyline(view),
     )
+    player = f"""
+<div class="player" role="region" aria-label="Replay controls">
+  <div class="wrap">
+    <button type="button" class="btn" id="btn-play" aria-pressed="false">Play from start</button>
+    <button type="button" class="btn btn-quiet" id="btn-all">Show all</button>
+    <input type="range" id="scrubber" min="0" max="{last}" value="{last}" aria-label="Replay position">
+    <span class="pos" id="position">{len(events)} of {len(events)} events</span>
+    <span class="cost">Est. cost <span id="cost">{"$0.0000" if priced else "n/a"}</span></span>
+  </div>
+</div>"""
+    trace = view_html.render_trace(view, lazy=True, lede=(
+        "Play the session from the start, or drag the slider to any point. "
+        "Select a step to see its input, output and attributes. Press / to search."
+    ))
+    footer = view_html.render_footer(
+        ("agent-strace replay", view_html.plural(len(events), "event")),
+        "Contains full event content",
+    )
+    body = (
+        f"{cover}{player}\n<main class=\"wrap\">{view_html.render_glance(view)}"
+        f"{view_html.render_checks(view)}{trace}{footer}</main>"
+    )
+    script = (
+        f"\nconst EVENTS = {_script_json(events_data)};\n"
+        f"const COSTS = {_script_json(costs_data)};\n"
+        + view_html.EXPLORER_JS + view_html.REPLAY_JS
+    )
+    page = view_html.page(title, body, script, body_class="has-player")
 
     if output_path:
         Path(output_path).write_text(page, encoding="utf-8")

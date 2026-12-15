@@ -1021,7 +1021,7 @@ class TestPrCommentWithoutSession(_RepoCase):
         self.assertTrue(out.startswith(COMMENT_MARKER))
         self.assertEqual(out.count(COMMENT_MARKER), 1)
         self.assertTrue(out.startswith(
-            f"{COMMENT_MARKER}\n## agent-trace review\n\nCheck: **pass**."), out)
+            f"{COMMENT_MARKER}\n## agent-trace review\n\n✅ Check: **pass**."), out)
         self.assertEqual(out.count("No session evidence"), 1)
         self.assertNotIn(NO_SESSION_NOTE, out)
         self.assertLess(out.index("**No session evidence.**"), out.index("| Finding |"))

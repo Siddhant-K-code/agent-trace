@@ -1,0 +1,185 @@
+"""Tests for the session insights in the review's Markdown."""
+
+from __future__ import annotations
+
+import unittest
+
+from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.review_insights import insight_lines
+from agent_trace.reviewability import (
+    Finding,
+    LinkedSession,
+    ReviewReport,
+    Threshold,
+    render_markdown,
+)
+
+SECRETS = ("SECRET-PROMPT", "SECRET-CMD", "SECRET-PATH", "SECRET-ERROR", "SECRET-REPLY")
+
+
+def _event(event_type, ts, event_id, parent_id="", duration_ms=None, **data):
+    return TraceEvent(
+        event_type=event_type, timestamp=1_800_000_000.0 + ts, event_id=event_id,
+        parent_id=parent_id, duration_ms=duration_ms, data=data,
+    )
+
+
+def _events(fail_last=True):
+    """Two prompts; a failing test run, then a fix, then a run that passes or fails."""
+    return [
+        _event(EventType.SESSION_START, 0, "start"),
+        _event(EventType.USER_PROMPT, 1, "p1", prompt="SECRET-PROMPT fix it"),
+        _event(EventType.TOOL_CALL, 2, "c1", tool_name="Bash", arguments={"command": "SECRET-CMD"}),
+        _event(EventType.TOOL_RESULT, 9, "r1", parent_id="c1", duration_ms=7000,
+               result="Traceback\nSECRET-ERROR", exit_code=1),
+        _event(EventType.TOOL_CALL, 10, "c2", tool_name="Edit",
+               arguments={"file_path": "SECRET-PATH/a.py"}),
+        _event(EventType.TOOL_RESULT, 11, "r2", parent_id="c2", duration_ms=400, result="ok"),
+        _event(EventType.USER_PROMPT, 20, "p2", prompt="SECRET-PROMPT again"),
+        _event(EventType.TOOL_CALL, 21, "c3", tool_name="Bash", arguments={"command": "SECRET-CMD"}),
+        _event(EventType.TOOL_RESULT, 30, "r3", parent_id="c3", duration_ms=9000,
+               result="SECRET-ERROR" if fail_last else "passed", exit_code=2 if fail_last else 0),
+        _event(EventType.ASSISTANT_RESPONSE, 31, "a1", text="SECRET-REPLY"),
+    ]
+
+
+def _health(status="partial", **extra):
+    return {"session_id": "s1", "status": status, "provider": "claude",
+            "reason_codes": ["provider_blind_spot", "session_active"],
+            "limitations": ["Subagent transcripts are not read."], **extra}
+
+
+def _report(events, health=None, sessions=("s1",)):
+    evidence = Finding("evidence", "partial", "high", "health", "Health: 1 partial.",
+                       {"sessions": [health or _health()]})
+    return ReviewReport(
+        "b", tuple(LinkedSession(sid, "branch") for sid in sessions), (evidence,), Threshold(),
+        assessed={sid: (SessionMeta(session_id=sid), events) for sid in sessions},
+    )
+
+
+class TestInsights(unittest.TestCase):
+    def test_no_trace_content_reaches_the_markdown(self):
+        markdown = render_markdown(_report(_events()))
+        for secret in SECRETS:
+            self.assertNotIn(secret, markdown)
+        # It still says what failed, where, and with which exit code.
+        self.assertIn("| `Bash` | 2 | ", markdown)
+        self.assertIn("| 2 | **Still failing** |", markdown)
+
+    def test_lead_sentence_names_the_agent_length_and_outcome(self):
+        lead, _ = insight_lines({"s1": (SessionMeta(), _events())}, ["s1"], [_health()])
+        self.assertEqual(lead, [
+            "**At a glance.** Claude Code session, 31 s. 2 turns. 3 tool calls. "
+            "1 step still failing at the end.", "",
+        ])
+
+    def test_a_failure_a_later_try_fixed_shows_as_recovered(self):
+        _, blocks = insight_lines({"s1": (SessionMeta(), _events(fail_last=False))}, ["s1"], [])
+        text = "\n".join(blocks)
+        self.assertIn("<summary>⚠️ What failed, then recovered: 1 step</summary>", text)
+        self.assertIn("| `Bash` | 1 | ", text)
+        self.assertIn("| 1 | Recovered on a later try |", text)
+
+    def test_gaps_list_the_capture_matrix_text_and_known_codes(self):
+        _, blocks = insight_lines({"s1": (SessionMeta(), _events())}, ["s1"], [_health()])
+        text = "\n".join(blocks)
+        self.assertIn("<summary>⚠️ The recording has gaps</summary>", text)
+        self.assertIn("- Subagent transcripts are not read.", text)
+        self.assertIn("- The session is still running, so no end marker is expected yet.", text)
+        self.assertNotIn("Provider blind spot", text)
+        _, healthy = insight_lines({"s1": (SessionMeta(), _events())}, ["s1"],
+                                   [_health("healthy", reason_codes=[], limitations=[])])
+        self.assertNotIn("recording", "\n".join(healthy).lower())
+
+    def test_glance_and_time_blocks(self):
+        _, blocks = insight_lines({"s1": (SessionMeta(), _events())}, ["s1"], [])
+        text = "\n".join(blocks)
+        self.assertIn("<summary>The session, at a glance: 2 turns, 3 tool calls</summary>", text)
+        self.assertIn("| 1 | ", text)
+        self.assertIn("| `Bash` 1, `Edit` 1 | 1 |", text)
+        self.assertIn("<summary>Where the time went: tools ran for 16 s of 31 s</summary>", text)
+        self.assertIn("| `Bash` | 2 | 9.0 s |", text)
+        self.assertIn("Tools used: `Bash` 2, `Edit` 1.", text)
+
+    def test_more_than_one_session_adds_a_session_column(self):
+        report = _report(_events(), sessions=("s1", "s2"))
+        markdown = render_markdown(report)
+        self.assertIn("**At a glance.**\n\n- `s1`: ", markdown)
+        self.assertIn("| Step | Session | Turn |", markdown)
+        self.assertIn("**Session `s2`**", markdown)
+
+    def test_tool_names_cannot_break_the_markdown(self):
+        events = _events()
+        events[2].data["tool_name"] = "x|`@team <b>"
+        markdown = render_markdown(_report(events))
+        self.assertNotIn("@team", markdown)
+        self.assertNotIn("<b>", markdown)
+        self.assertIn("`x\\|&#96;&#64;team &lt;b&gt;`", markdown)
+
+    def test_a_session_that_is_not_a_readable_trace_is_left_out(self):
+        events = _events()
+        events[3] = _event(EventType.TOOL_RESULT, 9, "r1", parent_id="c1")
+        events[3].data = ["not", "an", "object"]
+        lead, blocks = insight_lines({"s1": (SessionMeta(), events)}, ["s1"], [])
+        self.assertEqual((lead, blocks), ([], []))
+
+    def test_model_steps_are_named_by_a_fixed_label(self):
+        events = _events() + [
+            _event(EventType.LLM_REQUEST, 40, "q1", model="SECRET-MODEL", message_count=2),
+            _event(EventType.LLM_RESPONSE, 400, "q2", parent_id="q1", total_tokens=10),
+        ]
+        markdown = render_markdown(_report(events))
+        self.assertNotIn("SECRET-MODEL", markdown)
+        self.assertIn("| Model call | 2 | 6 min 00 s |", markdown)
+
+    def test_a_checkpoint_with_no_transcript_gets_its_lead_only(self):
+        events = [
+            _event(EventType.SESSION_START, 0, "start", mode="entire-checkpoint",
+                   transcript=False, timestamps="import_time"),
+            _event(EventType.USER_PROMPT, 0, "p1", prompt="SECRET-PROMPT"),
+            _event(EventType.SESSION_END, 0, "end"),
+        ]
+        lead, blocks = insight_lines({"s1": (SessionMeta(), events)}, ["s1"],
+                                     [_health(provider="entire")])
+        self.assertEqual(lead, [
+            "**At a glance.** Entire session. Read from a checkpoint with no transcript, "
+            "so its steps and times are not recorded.", "",
+        ])
+        text = "\n".join(blocks)
+        self.assertIn("The recording has gaps", text)
+        self.assertNotIn("at a glance", text)
+        self.assertNotIn("Where the time went", text)
+
+    def test_shared_gaps_are_listed_once(self):
+        report = _report(_events(), sessions=("s1", "s2"))
+        evidence = report.findings[0]
+        evidence.facts["sessions"] = [_health(), {**_health(), "session_id": "s2"}]
+        markdown = render_markdown(report)
+        self.assertEqual(markdown.count("Subagent transcripts are not read."), 1)
+        self.assertIn("- Subagent transcripts are not read. (2 of 2 sessions)", markdown)
+
+    def test_an_error_on_its_own_is_listed_as_an_error(self):
+        events = _events(fail_last=False) + [_event(EventType.ERROR, 32, "x1", message="SECRET-ERROR")]
+        markdown = render_markdown(_report(events))
+        self.assertIn("<summary>⚠️ What failed, then recovered: 1 step, 1 error recorded</summary>", markdown)
+        self.assertIn("| `Error` | 2 | ", markdown)
+        self.assertIn("| Error recorded |", markdown)
+        self.assertNotIn("SECRET-ERROR", markdown)
+
+    def test_errors_alone_are_what_failed(self):
+        events = _events()[:3] + [_event(EventType.ERROR, 4, "x1", message="SECRET-ERROR")]
+        markdown = render_markdown(_report(events))
+        self.assertIn("<summary>❌ What failed: 1 error recorded</summary>", markdown)
+        self.assertIn("| Error recorded |", markdown)
+
+    def test_findings_table_marks_status_and_folds_sources(self):
+        markdown = render_markdown(_report(_events()))
+        self.assertIn("| | Finding | Status | Confidence | Evidence |", markdown)
+        self.assertIn("| 🟡 | Evidence health | partial | high | Health: 1 partial. |", markdown)
+        self.assertIn("<summary>Where each finding comes from</summary>\n\n- **Evidence health**: health",
+                      markdown)
+
+
+if __name__ == "__main__":
+    unittest.main()

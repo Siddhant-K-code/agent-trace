@@ -341,13 +341,11 @@ class TestReportFromNote(unittest.TestCase):
                          commit=HEAD, head=HEAD),
             Threshold(),
         )
-        row = next(
-            line for line in render_markdown(report).splitlines()
-            if line.startswith("| Scope |")
-        )
+        markdown = render_markdown(report)
+        row = next(line for line in markdown.splitlines() if line.startswith("| 🟡 | Scope |"))
         self.assertEqual(len(re.findall(r"(?<!\\)\|", row)), 6)
         self.assertIn("`x\\|[Approved](https://evil.example/)\\|`", row)
-        self.assertRegex(row, r"\| review note from the author's machine: scope source \|$")
+        self.assertIn("- **Scope**: review note from the author's machine: scope source\n", markdown)
 
     def test_unused_note_states_render(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -703,7 +701,7 @@ class TestPrComment(_GitCase):
         self.assertIn(NOTE_LEAD, out)
         self.assertIn(TRUST_TEXT, out)
         self.assertNotIn("No agent-trace session was linked to this branch", out)
-        self.assertTrue(out.startswith(f"{COMMENT_MARKER}\n## agent-trace review\n\nCheck: **pass**."))
+        self.assertTrue(out.startswith(f"{COMMENT_MARKER}\n## agent-trace review\n\n✅ Check: **pass**."))
         self.assertLess(out.index("Check: **pass**."), out.index(NOTE_LEAD))
         self.assertLess(out.index(NOTE_LEAD), out.index("| Finding |"))
         self.assertIn(" (review note), linked by `note`: review note on the head commit\n", out)

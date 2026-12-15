@@ -253,5 +253,5 @@ class TestHTMLReplayShowsTextAsText(unittest.TestCase):
 
         shown = "L&lt;&quot;&amp;a #?%20&amp;&gt;&#x27;b&amp;"
         self.assertIn(f"<title>agent-strace: {shown}</title>", page)
-        self.assertIn(f'<div class="meta">{shown} &nbsp;', page)
+        self.assertIn(f"<span>agent-strace replay / {shown}</span>", page)
         self.assertNotIn('L<"', page)
