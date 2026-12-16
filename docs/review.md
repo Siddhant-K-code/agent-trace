@@ -1138,10 +1138,12 @@ permissions:
 ```
 
 The check's Markdown run passes [`review --pr-artifact`](commands.md#review),
-which publishes one Markdown artifact named `agent-trace review`:
+which publishes two artifacts, both tied to that commit.
+
+`agent-trace review` is Markdown:
 
 - **The commit.** The pull request's head commit that the run reviewed, read
-  from the event, with a link to the workflow run.
+  from the event, with a link to the workflow run and to the evidence packet.
 - **Recorded checks.** The last run of each test or check in the linked
   sessions: how many times it ran, its result and exit code, and how many
   files changed after it. A file changed after a check's last run is flagged,
@@ -1151,14 +1153,25 @@ which publishes one Markdown artifact named `agent-trace review`:
 - **The review.** The same Markdown as `review.md`, the step summary and the
   PR comment.
 
-Like the PR comment, it never holds a trace, prompt, command string, tool
-output or error text. Check names are the fixed labels the
-[validation finding](#findings) uses, such as `pytest`.
+`agent-trace evidence packet` is HTML: the interactive
+[evidence packet](commands.md#share) of the first linked session, the page
+`share` writes. Reviewers step through the session on the pull request: its
+turns, each step paired with its result, what failed and whether a later try
+recovered, gaps in the recording, and where the time went. It is rendered
+again for the artifact, always privacy-minimized, so it is never a
+full-content packet. It is self-contained and loads nothing from the network.
+A review that reads Entire checkpoints or a review note, or links no session,
+has no packet.
 
-Each run saves a new version of the artifact tied to its commit, so the
+Like the PR comment, neither holds a trace, prompt, command string, tool
+output or error text. The review names the files the findings are about, as
+the PR comment does; the packet names none. Check names are the fixed labels
+the [validation finding](#findings) uses, such as `pytest`.
+
+Each run saves a new version of each artifact tied to its commit, so the
 report for an earlier commit stays with that commit. Before it publishes, the
 review reads the pull request again. When the head has moved on, for example
-after a push during the run, it publishes nothing and the step adds a notice,
+after a push during the run, it publishes neither and the step adds a notice,
 so a late run never looks like it covers the newer commit. The run for the
 newer commit publishes its own report.
 
@@ -1171,18 +1184,20 @@ commit's report is unchanged.
 
 It runs on `pull_request`, `pull_request_target`, `pull_request_review` and
 `pull_request_review_comment` events, needs `pull-requests: write`, and skips
-fork pull requests, whose `pull_request` token is read-only. A report it
-cannot publish, for example without that permission or while the preview API
-is not available, is a warning: the check result, the PR comment and the
-workflow artifacts stay as they are. A review that ends in error publishes
-nothing. When it published, the `pr-artifact-url` output is the artifact's
-page. To see the tab, each reviewer turns on **Pull Request Artifacts** under
-**Feature preview** in their GitHub account.
+fork pull requests, whose `pull_request` token is read-only. An artifact it
+cannot publish, for example without that permission, while the preview API
+is not available, or a packet GitHub finds too large, is a warning: the
+check result, the PR comment and the workflow artifacts stay as they are. A
+packet that fails still leaves the review published, without the link. A
+review that ends in error publishes nothing. The `pr-artifact-url` and
+`pr-artifact-packet-url` outputs are the pages of the artifacts it
+published. To see the tab, each reviewer turns on **Pull Request Artifacts**
+under **Feature preview** in their GitHub account.
 
-Outside the Action, `agent-strace review --pr-artifact` publishes the report
-for `HEAD` to the open pull request of the current branch with `GITHUB_TOKEN`
-or `GH_TOKEN`. It publishes nothing until `HEAD` is the pull request's head,
-so push first.
+Outside the Action, `agent-strace review --pr-artifact` publishes both
+artifacts for `HEAD` to the open pull request of the current branch with
+`GITHUB_TOKEN` or `GH_TOKEN`. It publishes nothing until `HEAD` is the pull
+request's head, so push first.
 
 ### Cognitive debt
 

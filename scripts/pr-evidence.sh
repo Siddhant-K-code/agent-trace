@@ -48,10 +48,11 @@
 #   PR_COMMENT_FAILURE       warning to report a failed post as a warning and
 #                            keep the check result; error (default) fails (check)
 #   PUBLISH_PR_ARTIFACT      true to pass --pr-artifact to the Markdown review,
-#                            which publishes it to the pull request's Artifacts
-#                            tab tied to the head commit; false (default). A
-#                            report that is not published is a warning and
-#                            never changes the result (check)
+#                            which publishes it and the session's evidence
+#                            packet to the pull request's Artifacts tab tied
+#                            to the head commit; false (default). An artifact
+#                            that is not published is a warning and never
+#                            changes the result (check)
 #   PR_HEAD_REPOSITORY       head repository of the pull request
 #   PR_BASE_REPOSITORY       repository running the workflow
 
@@ -301,18 +302,35 @@ artifact_wanted() {
   return 1
 }
 
-# Report what review --pr-artifact did, from the stderr it wrote to $1, with
-# $2 the exit status of the review. Sets the pr-artifact-url output when it
-# published. A review that was not published is a warning or a notice and
-# never changes the result.
-report_artifact() {
+# Print the URL at the end of the first line in file $1 that starts with $2,
+# if it is an https URL.
+artifact_url() {
   local line url
-  line="$(grep -m 1 '^review: published the review to the Artifacts tab' "$1" 2>/dev/null)"
-  if [ -n "$line" ]; then
-    url="${line##*: }"
-    case "$url" in
-      https://*) emit pr-artifact-url "$url" ;;
-    esac
+  line="$(grep -m 1 "^$2" "$1" 2>/dev/null)"
+  url="${line##*: }"
+  case "$url" in
+    https://*) printf '%s' "$url" ;;
+  esac
+}
+
+# Report what review --pr-artifact did, from the stderr it wrote to $1, with
+# $2 the exit status of the review. Sets the pr-artifact-url and
+# pr-artifact-packet-url outputs for what it published. An artifact that was
+# not published is a warning or a notice and never changes the result.
+report_artifact() {
+  local url
+  url="$(artifact_url "$1" 'review: published the evidence packet to the Artifacts tab')"
+  if [ -n "$url" ]; then
+    emit pr-artifact-packet-url "$url"
+  fi
+  if grep -q '^review: could not publish the evidence packet to the Artifacts tab' "$1" 2>/dev/null; then
+    echo "::warning::The evidence packet was not published to the pull request's Artifacts tab."
+  fi
+  if grep -q '^review: published the review to the Artifacts tab' "$1" 2>/dev/null; then
+    url="$(artifact_url "$1" 'review: published the review to the Artifacts tab')"
+    if [ -n "$url" ]; then
+      emit pr-artifact-url "$url"
+    fi
     return 0
   fi
   if grep -q '^review: did not publish the review to the Artifacts tab' "$1" 2>/dev/null; then

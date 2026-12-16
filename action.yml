@@ -82,7 +82,7 @@ inputs:
     description: true also reads the GitHub pull request's reviews and commits into the change record's approval block, with whether someone other than the author, the commit authors and the session operators approved its head. Give the job pull-requests read permission. Approvals usually come after the pull request opens, so a pull_request run usually records none; run it on merge_group, or on pull_request_review with types submitted. It never changes the check result. true or false.
     default: "false"
   publish-pr-artifact:
-    description: true also publishes the review Markdown (review.md) to the pull request's Artifacts tab, a GitHub public preview, as the artifact agent-trace review tied to the head commit the run reviewed. It shows the commit, the recorded checks with their last result and the files changed after them, and the review. It holds no trace, prompt or command string. When the pull request's head moved on before the run published, it publishes nothing, so a late run never looks like it covers a newer push. Give the job pull-requests write permission. Runs on pull_request, pull_request_target, pull_request_review and pull_request_review_comment events; forks are skipped. A report that is not published is a warning and never changes the check result. The PR comment and the workflow artifacts are unchanged. true or false.
+    description: true also publishes the review Markdown (review.md) to the pull request's Artifacts tab, a GitHub public preview, as the artifact agent-trace review tied to the head commit the run reviewed. It shows the commit, the recorded checks with their last result and the files changed after them, and the review. Next to it, the HTML artifact agent-trace evidence packet is the interactive, privacy-minimized evidence packet of the first linked session, rendered again so it is never a full-content packet. Neither holds a prompt, command string or tool output. When the pull request's head moved on before the run published, it publishes nothing, so a late run never looks like it covers a newer push. Give the job pull-requests write permission. Runs on pull_request, pull_request_target, pull_request_review and pull_request_review_comment events; forks are skipped. A report that is not published is a warning and never changes the check result. The PR comment and the workflow artifacts are unchanged. true or false.
     default: "false"
   cognitive-debt:
     description: Cognitive debt report for the review session. false skips it, report adds it to the review, check also fails the check unless the result is a pass. Status unknown is never a pass. auto (the default) is false on pull_request, pull_request_target and merge_group and report on any other event; cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge, or use cognitive-debt-team on a schedule.
@@ -149,6 +149,9 @@ outputs:
   pr-artifact-url:
     description: URL of the agent-trace review artifact in the pull request's Artifacts tab, with publish-pr-artifact. Empty if it was not published.
     value: ${{ steps.review.outputs.pr-artifact-url }}
+  pr-artifact-packet-url:
+    description: URL of the agent-trace evidence packet artifact in the pull request's Artifacts tab, with publish-pr-artifact. Empty if it was not published.
+    value: ${{ steps.review.outputs.pr-artifact-packet-url }}
 
 runs:
   using: composite

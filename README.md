@@ -93,7 +93,7 @@ jobs:
           review-commits: origin/${{ github.base_ref }}..HEAD
 ```
 
-With the defaults, the Action reviews on every run and comments on `pull_request` events. A comment it cannot post is a warning, not a failure. Set `publish-pr-artifact: "true"` to also publish the review to the pull request's [Artifacts tab](docs/review.md#artifacts-tab), tied to the commit it reviewed.
+With the defaults, the Action reviews on every run and comments on `pull_request` events. A comment it cannot post is a warning, not a failure. Set `publish-pr-artifact: "true"` to also publish the review and the session's interactive evidence packet to the pull request's [Artifacts tab](docs/review.md#artifacts-tab), tied to the commit it reviewed.
 
 On GitLab, Azure Pipelines, Bitbucket Pipelines or Jenkins, `agent-strace review --junit FILE` writes the findings as a JUnit test report, and the job's exit code gates the merge. `--change-record FILE` also writes a JSON record of the change for change-management evidence. On GitLab, the [`agent-review` CI/CD component](docs/review.md#gitlab-component) adds the job. See [gate merges on any forge](docs/review.md#gate-merges-on-any-forge).
 

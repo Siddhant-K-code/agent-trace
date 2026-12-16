@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -27,13 +28,19 @@ from agent_trace.cli import build_parser
 from agent_trace.pr_artifact import (
     ARTIFACT_NAME,
     FAILED,
+    NO_PACKET,
     NOT_PUBLISHED,
+    PACKET_FAILED,
+    PACKET_NAME,
+    PACKET_PUBLISHED,
     PUBLISHED,
     PRArtifactError,
     check_lines,
+    packet_session,
     publish,
     publish_review,
     render_artifact,
+    render_packet,
     reviewed_commit,
     run_url,
     server_url,
@@ -102,14 +109,22 @@ class _Response:
 
 
 class FakeGitHub:
-    """An opener for the pull request and its artifacts endpoints."""
+    """An opener for the pull request and its artifacts endpoints.
+
+    Each artifact name gets its own number, from *number* up, as GitHub
+    numbers a pull request's artifacts. *fail* names the artifacts whose
+    PUT raises *put_error*; empty means every one.
+    """
 
     def __init__(self, head: str = SHA_A, *, put_error: Exception | None = None,
-                 get_error: Exception | None = None, number: object = 3):
+                 get_error: Exception | None = None, number: object = 3,
+                 fail: tuple[str, ...] = ()):
         self.head = head
         self.put_error = put_error
         self.get_error = get_error
         self.number = number
+        self.fail = fail
+        self.numbers: dict[str, object] = {}
         self.requests: list = []
         self.saved: list[dict] = []
 
@@ -121,25 +136,59 @@ class FakeGitHub:
             if self.get_error is not None:
                 raise self.get_error
             return _Response(json.dumps({"number": PULL, "head": {"sha": self.head}}).encode())
-        if method == "PUT" and path.startswith(f"/repos/{REPO}/pulls/{PULL}/artifacts/"):
-            if self.put_error is not None:
+        prefix = f"/repos/{REPO}/pulls/{PULL}/artifacts/"
+        if method == "PUT" and path.startswith(prefix):
+            name = urllib.parse.unquote(path[len(prefix):])
+            if self.put_error is not None and (not self.fail or name in self.fail):
                 raise self.put_error
             payload = json.loads(request.data.decode("utf-8"))
-            self.saved.append({"path": path, "payload": payload,
+            self.saved.append({"path": path, "name": name, "payload": payload,
                                "auth": request.get_header("Authorization")})
+            if name not in self.numbers:
+                first = self.number
+                self.numbers[name] = (
+                    first + len(self.numbers) if isinstance(first, int) else first
+                )
             return _Response(json.dumps({
-                "id": 99, "number": self.number, "name": ARTIFACT_NAME,
+                "id": 99, "number": self.numbers[name], "name": name,
                 "type": payload["type"], "commit_oid": payload["commit_oid"],
             }).encode())
         raise AssertionError(f"unexpected request {method} {request.full_url}")
+
+    def named(self, name: str) -> list[dict]:
+        return [saved for saved in self.saved if saved["name"] == name]
 
 
 def _target() -> ReviewTarget:
     return ReviewTarget("github", REPO, PULL, "https://api.github.com")
 
 
+class _NoNetwork:
+    """An opener that refuses every request and remembers it.
+
+    publish_review turns any exception into a line on stderr, so a refused
+    request alone would not fail a test; the cleanup below does.
+    """
+
+    def __init__(self) -> None:
+        self.attempts: list[str] = []
+
+    def open(self, request, timeout=None):
+        self.attempts.append(request.full_url)
+        raise AssertionError(f"no network call expected: {request.full_url}")
+
+
 class _StoreCase(unittest.TestCase):
     def setUp(self):
+        # A request without a fake opener would reach the real GitHub API.
+        network = _NoNetwork()
+        self.addCleanup(
+            lambda: self.assertEqual(network.attempts, [], "a test reached the network")
+        )
+        for name in ("same_origin_opener", "no_redirect_opener"):
+            guard = patch(f"agent_trace.pr_comment.{name}", return_value=network)
+            guard.start()
+            self.addCleanup(guard.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = TraceStore(os.path.join(self.tmp.name, "traces"))
@@ -354,35 +403,101 @@ class TestPublish(unittest.TestCase):
 
 
 class TestPublishReview(_StoreCase):
-    def publish(self, github: FakeGitHub, **env: str) -> tuple[object, str]:
+    def publish(self, github: FakeGitHub, *, store: bool = True,
+                **env: str) -> tuple[object, str]:
         err = io.StringIO()
         report = self.report(_edited_after_tests(self.store))
         with self.pr_env(**env):
-            result = publish_review(report, branch=BRANCH, opener=github, out=err)
+            result = publish_review(report, store=self.store if store else None,
+                                    branch=BRANCH, opener=github, out=err)
         return result, err.getvalue()
 
-    def test_published_line_names_the_pull_request_commit_and_url(self):
+    def test_publishes_the_packet_then_the_review_that_links_it(self):
         github = FakeGitHub(head=SHA_A)
         result, err = self.publish(github, GITHUB_SERVER_URL="https://github.com",
                                    GITHUB_RUN_ID="5")
+        packet_url = f"https://github.com/{REPO}/pull/{PULL}/artifacts/3"
+        review_url = f"https://github.com/{REPO}/pull/{PULL}/artifacts/4"
         self.assertEqual(result.state, "published")
-        self.assertEqual(err, f"{PUBLISHED} of pull request #{PULL} for commit {SHA_A[:12]}: "
-                              f"https://github.com/{REPO}/pull/{PULL}/artifacts/3\n")
-        body = github.saved[0]["payload"]["body"]
+        self.assertEqual((result.url, result.packet_url), (review_url, packet_url))
+        self.assertEqual(err.splitlines(), [
+            f"{PACKET_PUBLISHED} of pull request #{PULL} for commit {SHA_A[:12]}: {packet_url}",
+            f"{PUBLISHED} of pull request #{PULL} for commit {SHA_A[:12]}: {review_url}",
+        ])
+        [packet] = github.named(PACKET_NAME)
+        self.assertEqual(packet["path"],
+                         f"/repos/{REPO}/pulls/{PULL}/artifacts/agent-trace%20evidence%20packet")
+        self.assertEqual(packet["payload"]["type"], "embedded_html")
+        self.assertEqual(packet["payload"]["commit_oid"], SHA_A)
+        [review] = github.named(ARTIFACT_NAME)
+        self.assertEqual(review["payload"]["type"], "generic")
+        self.assertEqual(review["payload"]["commit_oid"], SHA_A)
+        body = review["payload"]["body"]
         self.assertIn(f"https://github.com/{REPO}/commit/{SHA_A}", body)
         self.assertIn(f"https://github.com/{REPO}/actions/runs/5", body)
+        self.assertIn(f"in the [evidence packet]({packet_url}) for session `edit0001aaaa`", body)
         self.assertIn("⚠️ 1 file, not run again", body)
-        self.assertNotIn(SECRET_PROMPT, body)
-        self.assertNotIn("hunter2", body)
-        self.assertEqual(github.saved[0]["payload"]["commit_oid"], SHA_A)
+        for text in (body, packet["payload"]["body"]):
+            self.assertNotIn(SECRET_PROMPT, text)
+            self.assertNotIn("zebra", text)
+            self.assertNotIn("hunter2", text)
+
+    def test_the_packet_is_privacy_minimized_and_self_contained(self):
+        github = FakeGitHub(head=SHA_A)
+        self.publish(github)
+        html = github.named(PACKET_NAME)[0]["payload"]["body"]
+        self.assertIn("<title>agent-trace: edit0001aaaa</title>", html)
+        self.assertIn("Privacy-minimized", html)
+        self.assertNotIn("Full content", html)
+        self.assertNotIn("auth.py", html)
+        self.assertNotIn("python -m", html)
+        self.assertNotRegex(html, r'(?:src|href)="https?://')
+
+    def test_a_packet_that_fails_leaves_the_review_published(self):
+        error = urllib.error.HTTPError("u", 413, "Payload Too Large", {}, None)
+        github = FakeGitHub(head=SHA_A, put_error=error, fail=(PACKET_NAME,))
+        result, err = self.publish(github, GITHUB_SERVER_URL="https://github.com")
+        self.assertEqual(result.state, "published")
+        self.assertEqual(result.packet_url, "")
+        first, second = err.splitlines()
+        self.assertTrue(first.startswith(f"{PACKET_FAILED}: "), first)
+        self.assertIn("too large", first)
+        self.assertTrue(second.startswith(f"{PUBLISHED} of pull request #{PULL}"), second)
+        [review] = github.named(ARTIFACT_NAME)
+        self.assertNotIn("evidence packet](", review["payload"]["body"])
+
+    def test_no_packet_without_a_store_or_a_session_in_it(self):
+        github = FakeGitHub(head=SHA_A)
+        result, err = self.publish(github, store=False)
+        self.assertEqual(result.state, "published")
+        self.assertEqual(err.splitlines()[0],
+                         f"{NO_PACKET}: no linked session is in the trace store.")
+        self.assertEqual(github.named(PACKET_NAME), [])
+        # A session read from an Entire checkpoint or a review note is not in
+        # the trace store, so it has no packet.
+        report = self.report(_edited_after_tests(self.store))
+        for link in ("entire_checkpoint", "note"):
+            with self.subTest(link=link):
+                linked = replace(report, sessions=(LinkedSession("edit0001aaaa", link),))
+                self.assertEqual(packet_session(linked), "")
+        self.assertEqual(packet_session(report), "edit0001aaaa")
+        self.assertEqual(packet_session(self.report()), "")
+
+    def test_render_packet_refuses_a_session_share_refuses(self):
+        with self.assertRaises(PRArtifactError):
+            render_packet(self.store, "missing00000")
 
     def test_head_moved_line(self):
-        result, err = self.publish(FakeGitHub(head=SHA_B))
+        github = FakeGitHub(head=SHA_B)
+        result, err = self.publish(github)
         self.assertEqual(result.state, "skipped")
+        self.assertEqual(err.count("\n"), 1)
         self.assertTrue(err.startswith(f"{NOT_PUBLISHED}: pull request #{PULL}'s head is now "
                                        f"{SHA_B[:12]}, not the reviewed commit {SHA_A[:12]}."))
+        # Neither the packet nor the review is published.
+        self.assertEqual(github.saved, [])
 
-    def test_failures_are_one_line_and_never_raise(self):
+    def test_failures_are_one_line_each_and_never_raise(self):
         cases = (
             (urllib.error.HTTPError("u", 403, "Forbidden", {}, None), "pull-requests: write"),
             (urllib.error.HTTPError("u", 404, "Not Found", {}, None), "public preview"),
@@ -393,16 +508,26 @@ class TestPublishReview(_StoreCase):
             with self.subTest(error=error):
                 result, err = self.publish(FakeGitHub(put_error=error))
                 self.assertIsNone(result)
-                self.assertTrue(err.startswith(f"{FAILED}: "), err)
-                self.assertIn(hint, err)
-                self.assertEqual(err.count("\n"), 1)
+                packet, review = err.splitlines()
+                self.assertTrue(packet.startswith(f"{PACKET_FAILED}: "), packet)
+                self.assertTrue(review.startswith(f"{FAILED}: "), review)
+                self.assertIn(hint, review)
                 self.assertNotIn("t0ken", err)
+        error = urllib.error.HTTPError("u", 403, "Forbidden", {}, None)
+        result, err = self.publish(FakeGitHub(get_error=error))
+        self.assertIsNone(result)
+        self.assertEqual(err.count("\n"), 1)
+        self.assertTrue(err.startswith(f"{FAILED}: "), err)
 
     def test_an_unexpected_error_is_one_line(self):
         with patch("agent_trace.pr_artifact.render_artifact", side_effect=KeyError("x")):
-            result, err = self.publish(FakeGitHub())
+            result, err = self.publish(FakeGitHub(), store=False)
         self.assertIsNone(result)
-        self.assertEqual(err, f"{FAILED}: unexpected KeyError.\n")
+        self.assertEqual(err.splitlines()[-1], f"{FAILED}: unexpected KeyError.")
+        with patch("agent_trace.pr_artifact.render_packet", side_effect=KeyError("x")):
+            result, err = self.publish(FakeGitHub())
+        self.assertEqual(result.state, "published")
+        self.assertEqual(err.splitlines()[0], f"{PACKET_FAILED}: unexpected KeyError.")
 
     def test_no_token(self):
         err = io.StringIO()
@@ -417,18 +542,23 @@ class TestPublishReview(_StoreCase):
         report_b = self.report(_rerun_after_edit(self.store))
         err = io.StringIO()
         with self.pr_env(head=SHA_A):
-            publish_review(report_a, branch=BRANCH, opener=github, out=err)
+            publish_review(report_a, store=self.store, branch=BRANCH, opener=github, out=err)
         github.head = SHA_B
         with self.pr_env(head=SHA_B):
-            publish_review(report_b, branch=BRANCH, opener=github, out=err)
+            publish_review(report_b, store=self.store, branch=BRANCH, opener=github, out=err)
         # A late run for A, after the push of B, publishes nothing.
         with self.pr_env(head=SHA_A):
-            publish_review(report_a, branch=BRANCH, opener=github, out=err)
-        first, second = github.saved
+            publish_review(report_a, store=self.store, branch=BRANCH, opener=github, out=err)
+        first, second = github.named(ARTIFACT_NAME)
         self.assertEqual(first["payload"]["commit_oid"], SHA_A)
         self.assertIn("⚠️ 1 file, not run again", first["payload"]["body"])
         self.assertEqual(second["payload"]["commit_oid"], SHA_B)
         self.assertIn("| `pytest` | test | 2 | ✅ passed | 0 | none |", second["payload"]["body"])
+        packet_a, packet_b = github.named(PACKET_NAME)
+        self.assertEqual(packet_a["payload"]["commit_oid"], SHA_A)
+        self.assertIn("edit0001aaaa", packet_a["payload"]["body"])
+        self.assertEqual(packet_b["payload"]["commit_oid"], SHA_B)
+        self.assertIn("rerun001aaaa", packet_b["payload"]["body"])
         self.assertIn(NOT_PUBLISHED, err.getvalue().splitlines()[-1])
 
 
@@ -472,7 +602,10 @@ class TestReviewFlag(_StoreCase):
 
     def test_the_review_prints_in_full_when_publishing_breaks(self):
         _edited_after_tests(self.store)
-        with patch("agent_trace.pr_artifact.render_artifact", side_effect=TypeError("x")):
+        github = FakeGitHub(head=SHA_A)
+        with patch("agent_trace.pr_artifact.render_artifact", side_effect=TypeError("x")), \
+                patch("agent_trace.pr_artifact._request_json",
+                      lambda method, url, token, **kw: _fake_json(github, method, url, kw)):
             code, out, err = self.run_review("--format", "markdown", "--pr-artifact",
                                              "--fail-on", "partial")
         self.assertEqual(code, 1)
@@ -509,6 +642,8 @@ class TestActionWiring(unittest.TestCase):
             action, r'\n  publish-pr-artifact:\n    description: [^\n]+\n    default: "false"\n')
         self.assertIn("  pr-artifact-url:\n", action)
         self.assertIn("value: ${{ steps.review.outputs.pr-artifact-url }}", action)
+        self.assertIn("  pr-artifact-packet-url:\n", action)
+        self.assertIn("value: ${{ steps.review.outputs.pr-artifact-packet-url }}", action)
         self.assertEqual(action.count("PUBLISH_PR_ARTIFACT: ${{ inputs.publish-pr-artifact }}"), 1)
         check = action.split('scripts/pr-evidence.sh" check')[0].rsplit("\n    - name:", 1)[1]
         self.assertIn("PUBLISH_PR_ARTIFACT: ${{ inputs.publish-pr-artifact }}", check)
@@ -544,6 +679,7 @@ class _FakeAPI(ThreadingHTTPServer):
         self.put_status = 201
         self.lock = threading.Lock()
         self.puts: list[dict] = []
+        self.numbers: dict[str, int] = {}
 
     def handle_error(self, request, client_address) -> None:
         pass
@@ -572,13 +708,15 @@ class _Handler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         payload = json.loads(self.rfile.read(length))
+        name = urllib.parse.unquote(self.path.rsplit("/", 1)[-1])
         with self.server.lock:
-            self.server.puts.append({"path": self.path, "payload": payload,
+            self.server.puts.append({"path": self.path, "name": name, "payload": payload,
                                      "auth": self.headers.get("Authorization")})
+            number = self.server.numbers.setdefault(name, 4 + len(self.server.numbers))
         if self.server.put_status >= 400:
             self.reply(self.server.put_status, {"message": "Forbidden"})
         else:
-            self.reply(self.server.put_status, {"id": 1, "number": 4, "name": ARTIFACT_NAME})
+            self.reply(self.server.put_status, {"id": 1, "number": number, "name": name})
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
@@ -658,14 +796,23 @@ class TestActionScript(unittest.TestCase):
         json_run, markdown_run = self.review_calls()
         self.assertNotIn("--pr-artifact", json_run)
         self.assertIn("--pr-artifact", markdown_run)
-        [put] = self.api.puts
+        packet, put = self.api.puts
+        self.assertEqual(packet["name"], PACKET_NAME)
+        self.assertEqual(packet["payload"]["type"], "embedded_html")
+        self.assertEqual(packet["payload"]["commit_oid"], SHA_A)
+        self.assertIn("Privacy-minimized", packet["payload"]["body"])
+        self.assertNotIn("hunter2", packet["payload"]["body"])
         self.assertEqual(put["path"], f"/repos/{REPO}/pulls/{PULL}/artifacts/agent-trace%20review")
         self.assertEqual(put["payload"]["commit_oid"], SHA_A)
         self.assertEqual(put["payload"]["type"], "generic")
         self.assertEqual(put["auth"], "Bearer t0ken")
         out = self.outputs()
-        self.assertEqual(out["pr-artifact-url"],
+        self.assertEqual(out["pr-artifact-packet-url"],
                          f"https://github.com/{REPO}/pull/{PULL}/artifacts/4")
+        self.assertEqual(out["pr-artifact-url"],
+                         f"https://github.com/{REPO}/pull/{PULL}/artifacts/5")
+        self.assertIn(f"[evidence packet]({out['pr-artifact-packet-url']})",
+                      put["payload"]["body"])
         self.assertEqual(out["review-result"], "pass")
         # The artifact holds the same review Markdown as review.md.
         markdown = Path(out["review-markdown-path"]).read_text(encoding="utf-8")
@@ -696,6 +843,8 @@ class TestActionScript(unittest.TestCase):
                 self.assertEqual(checked.returncode, code, checked.stdout + checked.stderr)
                 self.assertIn("::warning::The review was not published to the pull request's "
                               "Artifacts tab.", checked.stdout)
+                self.assertIn("::warning::The evidence packet was not published",
+                              checked.stdout)
                 self.assertNotIn("::error::", checked.stdout)
                 self.assertEqual(self.outputs()["review-result"], result)
                 self.assertIn("pull-requests: write", checked.stderr)
