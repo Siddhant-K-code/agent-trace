@@ -854,12 +854,17 @@ These errors print one line to stderr, exit 1 and write nothing:
   for example because it was erased, the rollout is a Codex Guardian review
   thread (`it is a Codex Guardian review thread, not an agent session`), or
   an `aw_session.jsonl` file has a missing, invalid or unsupported
-  `session.format` header (see [The header](gh-aw.md#the-header)).
+  `session.format` header (see [The header](gh-aw.md#the-header)) or an
+  invalid `session.checkpoint` (see [The checkpoint](gh-aw.md#the-checkpoint)).
 
-For an `aw_session.jsonl` file, the summary also prints how many events had
-no recorded time (`timing: inferred`) and the records it did not import, by
-type, for example `Skipped 3 records not imported: engine.heartbeat 1,
-firewall.token_usage (repeated requestId) 1, otel.span 1`.
+For an `aw_session.jsonl` file, the summary also prints whether its
+checkpoint verified (`Checkpoint verified: sha256 a3632efd898f…, 721
+records`, or `No session.checkpoint: the file's integrity is not verified`),
+how many events had no recorded time (`timing: inferred`), the records it did
+not import, by type, for example `Skipped 3 records not imported:
+engine.heartbeat 1, firewall.token_usage (repeated requestId) 1, otel.span 1`,
+and the run's gh-aw grader results and safe outputs (see
+[Grades and run outcome](gh-aw.md#grades-and-run-outcome)).
 
 Claude Code writes one log line per content block of a model response and
 repeats the response's token usage on each. The import keeps that usage once,

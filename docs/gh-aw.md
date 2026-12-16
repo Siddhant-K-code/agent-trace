@@ -5,9 +5,11 @@ run as one `aw_session.jsonl` file in the run's `usage` artifact. The file
 follows the
 [Unified Agent Session specification](https://github.github.com/gh-aw/specs/unified-agent-session-specification/)
 and covers the Claude, Copilot, Codex, Gemini, Pi and custom engines.
-`agent-strace import` reads file-format version 1 (specification draft 2.12.0)
+`agent-strace import` reads file-format version 1 (specification draft 2.21.0)
 and stores the run as an agent-strace session, so `replay`, `explain`, `cost`,
 `health`, evidence packets and `export --format otlp|otlp-genai` work on it.
+It verifies the file's [checkpoint](#the-checkpoint) and keeps the run's
+[grader results and outcome](#grades-and-run-outcome).
 
 ## Import a run
 
@@ -22,12 +24,31 @@ agent-strace export claude-run-0001 --format otlp-genai --output run.json
 fails once the artifact has expired. agent-strace does not download artifacts
 itself.
 
+On GitHub.com, gh-aw also publishes the same file unzipped as a `uas.jsonl`
+artifact. `gh run download -n uas.jsonl` cannot fetch it, because it expects a
+ZIP archive (GitHub CLI 2.107.0). Fetch it through the API instead:
+
+```bash
+id=$(gh api repos/<owner>/<repo>/actions/runs/<run-id>/artifacts \
+  --jq '.artifacts[] | select(.name == "uas.jsonl") | .id')
+gh api repos/<owner>/<repo>/actions/artifacts/$id/zip > uas.jsonl
+agent-strace import uas.jsonl
+```
+
+A run started by a reusable workflow call prefixes both artifact names with
+`call-<id>-`. The file inside the `usage` ZIP is still `aw_session.jsonl`.
+GitHub Enterprise Server publishes only the `usage` ZIP.
+
+For a Claude-engine run (the skipped list is shortened here):
+
 ```
 Imported session claude-run-0001
-  4 tool calls, 2 LLM requests, 1820 tokens
-  14 events
-  1 event has no recorded time (timing: inferred)
-  Skipped 3 records not imported: engine.heartbeat 1, firewall.token_usage (repeated requestId) 1, otel.span 1
+  8 tool calls, 14 LLM requests, 354149 tokens
+  39 events
+  Checkpoint verified: sha256 a3632efd898f…, 721 records
+  Skipped 666 records not imported: firewall.event 483, firewall.http_access 80, github_api.rate_limit 46, session.info 17, …
+  gh-aw graders: 70 results (53 unavailable, 17 pass)
+  Safe outputs: noop success
   Replay with: agent-strace replay claude-run-0001
 ```
 
@@ -54,8 +75,10 @@ another repository. Keep the default JSONL output: agent-strace cannot import
 the `--format markdown` or `--atif` output.
 
 agent-strace was tested on files that gh-aw v1.2.2 reconstructed for Claude,
-Codex, Copilot and Pi runs. All of them import, and `cost`, `explain` and
-`export` work on them. A file rebuilt from a raw log, such as Copilot's
+Codex, Copilot and Pi runs, and on a published Claude-engine `aw_session.jsonl`
+from December 16, 2026 (specification draft 2.21.0, with a checkpoint and 70
+grader results). All of them import, and `cost`, `explain` and `export` work on
+them. A file rebuilt from a raw log, such as Copilot's
 `agent-stdio.log`, can have no `toolCallId` and no times. Its tool calls and
 results then stay unpaired (see [Tool calls](#tool-calls)), and their times are
 inferred (see [Times](#times)).
@@ -74,6 +97,43 @@ one line, exit 1 and write nothing:
 - `Cannot import <path>: unsupported aw_session format version 2; this
   agent-strace reads version 1`
 
+## The checkpoint
+
+Since specification draft 2.19.0, gh-aw ends each file with one
+`session.checkpoint` record: the SHA-256 of every byte before that line and
+the number of records those bytes hold (T-UAS-095 to T-UAS-097). The import
+reads the file's original bytes and checks it before it writes anything:
+
+| State | What the import does |
+|---|---|
+| Valid: well formed, last in the file, digest and record count match | Imports the run. Prints `Checkpoint verified: sha256 <first 12 hex digits>…, <n> records`. `session_start` keeps `source_checkpoint` with `state: valid`, `algorithm`, the first 16 hex digits as `digest_prefix`, and `event_count` |
+| Absent, as in files from before draft 2.19.0 | Imports the run. Prints `No session.checkpoint: the file's integrity is not verified`. `session_start` keeps `source_checkpoint: {"state": "absent"}` |
+| Invalid | Prints one line, exits 1 and writes nothing |
+
+The hash covers the bytes as stored, so CRLF line endings or extra spaces
+verify when the checkpoint was computed over them. A checkpoint is invalid
+when its digest or record count does not match, anything follows its line
+(even one blank line), its line does not end with LF, there are two, a line
+before it is blank or not a JSON record with a string `type` and object
+`data`, or it is malformed: extra or missing fields, a repeated member, an
+algorithm other than `sha256`, a digest that is not 64 lowercase hex digits,
+a `provenance` that is not the collector's `usage/aw_session.jsonl` with
+`index` equal to `eventCount`, or a checkpoint version other than 1. The
+error names the reason, for example:
+
+```
+Cannot import uas.jsonl: invalid session.checkpoint: digest mismatch: the checkpoint records a3632efd898f…, the bytes before it hash to 81f3919d76a4…
+```
+
+A checkpoint detects corruption and edits that did not recompute it. It does
+not show who wrote the file: anyone who can rewrite it can write a new
+checkpoint. To import a file you changed on purpose, delete its last line. It
+then imports as unverified, which is what it is.
+
+The store would redact a 64-digit hex string as a possible secret, so
+`session_start` keeps only the first 16 digits of the digest. The full digest
+stays in the file.
+
 ## What is kept
 
 | Record | Stored as |
@@ -88,6 +148,9 @@ one line, exit 1 and write nothing:
 | `subagent.started`, `subagent.completed`, `subagent.failed` | `subagent_start`, `subagent_stop` |
 | `session.result` | `session_end` fields, as a snapshot |
 | `agent.execution` | `session_end` `exit_code`, `error_categories`, `error_codes`, `error_types` |
+| `grader.manifest`, `grader.result` | `session_end` `graders` and `grader_run`; see [Grades and run outcome](#grades-and-run-outcome) |
+| `workflow.job_result`, `detection.result`, `firewall.agent_runtime_outcome`, `routing.observation`, `safe_output.execution` | `session_end` `job_results`, `threat_detection`, `runtime_outcome`, `routing_verdict`, `safe_outputs` |
+| `session.checkpoint` | Verified, not stored; see [The checkpoint](#the-checkpoint) |
 
 Every stored event keeps its record `type` as `source_type`, its source
 `provenance` (`component`, `phase`, `path`, `index`, `timestampMs`,
@@ -173,16 +236,45 @@ provenance.
 `subagent.request` records are skipped: they repeat requests the firewall
 already counts.
 
+## Grades and run outcome
+
+gh-aw's conclusion job runs its
+[graders](https://github.github.com/gh-aw/specs/graders-specification/) on
+the run and records the results in the file. The import keeps them and the
+records that say how the run ended, all on `session_end`. Each comes only
+from the source gh-aw writes it from. The same record type from anywhere
+else, such as the agent's own event stream, is counted as
+`<type> (unexpected source)` and not kept.
+
+| Field | From | Holds |
+|---|---|---|
+| `graders` | `grader.result` with phase `conclusion`, joined with `grader.manifest` | One entry per grader ID, the latest result: `id`, `name`, `source`, `status` (`pass`, `fail`, `unavailable`, `error` or `observed`), `value`, `unit`, `passed`, a `message` cut at 500 characters, `implementation` (`id`, `version`, and the first 16 hex digits of a custom grader's source digest as `digest_prefix`) and `evidence` (`mode`, `interpretation`, `sampleSize`), plus the manifest's `direction`, `threshold`, `min`, `max` and `enabled`. Up to 200; more are counted in `graders_omitted` |
+| `grader_run` | `grader.result` `run` | `grader_count`, `passed`, `failed`, `errors` |
+| `job_results` | `workflow.job_result` from the `workflow` component | Each job's `job`, `result` and `duration_ms` |
+| `threat_detection` | `detection.result` from the `detection` phase | `conclusion`, `job_result`, a categorical `reason`, and `prompt_injection`, `secret_leak`, `malicious_patch` |
+| `runtime_outcome` | `firewall.agent_runtime_outcome` from AWF's protected `host-outcome.json` path only (T-UAS-094) | `outcome` (such as `exited`, `timed_out` or `cancelled`), `exit_code`, `agent_timeout_minutes` |
+| `routing_verdict` | `routing.observation` from the collector in the `conclusion` phase | `outcome` (`success`, `failure` or `skip`) and, with `skip`, its `reason` |
+| `safe_outputs` | `safe_output.execution` from the `safe_output` component, outside the agent phase | What the run applied: `type`, `status`, `staged`, `repository`, `number`, and a GitHub `url` without a query. Up to 50; more are counted in `safe_outputs_omitted` |
+
+A `null` grader value stays `null`: the grader recorded no measurement, which
+is not zero. A missing `routing_verdict` means no verdict, never a failure. A
+safe output records what gh-aw's handler did at run time, not whether anyone
+later kept it. The agent's own `safe_output.request` records are skipped.
+These fields do not change `status`, `cost` or the review.
+
 ## What is dropped
 
 Records with no stored form are counted in the import output and in
 `session_end` `skipped_records`; no placeholder events are written. They
 include `assistant.reasoning`, `engine.heartbeat`, `firewall.model_routing`,
-`otel.span` (exporting them would duplicate agent-strace's own spans),
-MCP gateway, guardrail and safe-output records, `session.result` from a
-subagent or another phase, and a `session.format` record after the header.
-Lines that are not JSON objects are counted as `(unreadable line)`.
+`firewall.event`, `firewall.http_access`, `otel.span` (exporting them would
+duplicate agent-strace's own spans), harness attempts and retries, MCP
+gateway, guardrail and inventory records, `safe_output.request`,
+`session.result` from a subagent or another phase, and a `session.format`
+record after the header. Lines that are not JSON objects are counted as
+`(unreadable line)`.
 
 Not supported: writing `aw_session.jsonl`, the compact profile (specification
-section 3.8), and modelling MCP gateway, firewall or safe-output payloads
-beyond their provenance.
+section 3.8), the context research records (`context.*`, compaction and
+history retrieval), and modelling MCP gateway or firewall payloads beyond
+their provenance.
