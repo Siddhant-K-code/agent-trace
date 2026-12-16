@@ -57,6 +57,7 @@ FILE_EXPORTS = (
     ("--format", "temporal"),
     ("--format", "eu-ai-act"),
     ("--format", "aw-session"),
+    ("--format", "autofa"),
     ("--anonymize",),
 )
 
