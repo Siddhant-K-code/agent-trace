@@ -842,6 +842,9 @@ def _export_aw_session(
     """Write the session as a gh-aw aw_session.jsonl file, to --output or stdout."""
     from .aw_session_export import session_to_aw_session, summary_lines
 
+    # Tool pairing reads each event's data, so a session with a non-object one
+    # is refused in one line, as the OTLP exports refuse it.
+    require_object_event_data(events, session_id=session_id)
     raw, summary = session_to_aw_session(events, store.load_meta(session_id))
     output_path = getattr(args, "output", "") or ""
     if output_path:
@@ -897,6 +900,12 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     # Route to anonymized export when --anonymize is set
     if getattr(args, "anonymize", False):
+        if getattr(args, "format", "") == "aw-session":
+            sys.stderr.write(
+                "--anonymize is not used with --format aw-session; "
+                "it writes anonymized JSON only\n"
+            )
+            return 1
         return cmd_anonymize_export(args)
 
     if getattr(args, "format", "") == "eu-ai-act":

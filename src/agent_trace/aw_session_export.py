@@ -38,10 +38,11 @@ from typing import Any
 
 from .aw_session_checkpoint import checkpoint_line
 from .correlation import correlate_tool_events
-from .cost import usage_detail
-from .event_data import event_id_of, parent_id_of
+from .cost import usage_detail_with_cache
+from .event_data import event_id_of
 from .models import EventType, SessionMeta, TraceEvent, usable_number
 from .pairing import event_model
+from .redact import contains_redaction_marker
 
 FORMAT_VERSION = 1
 # The logical source path in each record's provenance: where the events came
@@ -84,7 +85,10 @@ def _number(value: int | float) -> str:
     if isinstance(value, int):
         if -_MAX_SAFE_INTEGER <= value <= _MAX_SAFE_INTEGER:
             return str(value)
-        value = float(value)
+        try:
+            value = float(value)
+        except OverflowError:
+            raise _Unserializable("integer too large for a JSON number") from None
     if not math.isfinite(value):
         raise _Unserializable("non-finite number")
     if value == 0:
@@ -150,9 +154,12 @@ def canonical_json(value: Any) -> str:
     if isinstance(value, str):
         return _string(value)
     if isinstance(value, Mapping):
-        keys = sorted((str(key) for key in value), key=lambda key: key.encode("utf-16-be"))
+        members = {str(key): item for key, item in value.items()}
+        if len(members) != len(value):
+            raise _Unserializable("two keys with the same text")
+        keys = sorted(members, key=lambda key: key.encode("utf-16-be"))
         return "{" + ",".join(
-            f"{_string(key)}:{canonical_json(value[key])}" for key in keys
+            f"{_string(key)}:{canonical_json(members[key])}" for key in keys
         ) + "}"
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(canonical_json(item) for item in value) + "]"
@@ -164,7 +171,13 @@ def canonical_json(value: Any) -> str:
 # ---------------------------------------------------------------------------
 
 def _iso(timestamp: float) -> str:
-    moment = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    """Return the time as ISO 8601 UTC, or "" when it is out of range (such as milliseconds)."""
+    try:
+        moment = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return ""
+    if moment.year > 9999:
+        return ""
     return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
 
 
@@ -193,15 +206,17 @@ def _usage(data: Mapping[str, Any]) -> dict[str, Any] | None:
     the record says ``inputTokensIncludeCache: true`` and readers do not add
     the cache counters again.
     """
-    usage, has_input, has_output = usage_detail(data)
+    usage, has_input, has_output, has_cache = usage_detail_with_cache(data)
     if not (has_input or has_output):
         return None
     shaped: dict[str, Any] = {}
     if has_input:
         shaped["inputTokens"] = usage.input_tokens
         shaped["inputTokensIncludeCache"] = True
-        shaped["cacheReadInputTokens"] = usage.cache_read_tokens
-        shaped["cacheCreationInputTokens"] = usage.cache_write_tokens
+        if has_cache:
+            # Only a split the provider recorded; otherwise the counts are unknown.
+            shaped["cacheReadInputTokens"] = usage.cache_read_tokens
+            shaped["cacheCreationInputTokens"] = usage.cache_write_tokens
     if has_output:
         shaped["outputTokens"] = usage.output_tokens
     if has_input and has_output:
@@ -225,10 +240,22 @@ def _tool_input(data: Mapping[str, Any]) -> dict[str, Any]:
     return fields
 
 
-def _is_tool_error(event: TraceEvent) -> bool:
+def _usable_id(value: object) -> str:
+    """Return an ID that still identifies something: not empty and not redacted.
+
+    The store redacts long hex runs, so different IDs can be stored as the
+    same redacted text, which must not be read as one request.
+    """
+    text = _text(value)
+    return "" if not text or contains_redaction_marker(text) else text
+
+
+def _failed(event: TraceEvent) -> bool:
     data = event.data
-    return bool(
-        parent_id_of(event) or _text(data.get("tool_use_id")) or _text(data.get("tool_name"))
+    return (
+        event.event_type == EventType.ERROR
+        or data.get("is_error") is True
+        or data.get("success") is False
     )
 
 
@@ -278,7 +305,9 @@ class _Writer:
             timestamp is not None and timestamp > 0
             and _text(event.data.get("timing")) not in _UNTIMED
         ):
-            record["timestamp"] = _iso(float(timestamp))
+            text = _iso(float(timestamp))
+            if text:
+                record["timestamp"] = text
         written = self._line(record, record_type)
         if written:
             self.index += 1
@@ -288,7 +317,8 @@ class _Writer:
 
     def session_start(self, event: TraceEvent) -> None:
         data: dict[str, Any] = {}
-        session_id = event.session_id or (self.meta.session_id if self.meta else "")
+        # The agent's own session ID, not agent-strace's local one.
+        session_id = _text(getattr(self.meta, "conversation_id", "")) if self.meta else ""
         if session_id:
             data["sessionId"] = session_id
         engine = (
@@ -314,24 +344,28 @@ class _Writer:
 
     def assistant(self, event: TraceEvent) -> None:
         text = event.data.get("text")
+        wrote = False
         if isinstance(text, str) and text:
             data: dict[str, Any] = {"content": text}
             model = event_model(event.data)
             if model:
                 data["model"] = model
-            self.record("assistant.message", event, data)
-        self.usage(event)
+            wrote = self.record("assistant.message", event, data)
+        if not self.usage(event) and not wrote:
+            self.summary.skipped["assistant_response (no text or usage)"] += 1
 
     def usage(self, event: TraceEvent) -> bool:
         """Write a ``usage.report`` when ``event`` recorded a request's token usage."""
         usage = _usage(event.data)
         if usage is None:
             return False
-        message_id = _text(event.data.get("message_id"))
-        if message_id:
-            # A message recorded on several events is one request, as cost counts it.
+        message_id = _usable_id(event.data.get("message_id"))
+        if message_id and event.event_type == EventType.ASSISTANT_RESPONSE:
+            # A message recorded on several assistant_response events is one
+            # request, as cost counts it. Every llm_response is its own request.
             if message_id in self.seen_messages:
-                return False
+                self.summary.skipped["assistant_response (repeated message_id)"] += 1
+                return True
             self.seen_messages.add(message_id)
         data: dict[str, Any] = {"usage": usage}
         model = event_model(event.data)
@@ -372,18 +406,24 @@ class _Writer:
         data: dict[str, Any] = {"toolName": tool_name or "unknown"}
         if call_id:
             data["toolCallId"] = call_id
-        if event.event_type == EventType.ERROR:
+        result = event.data.get("result")
+        if result is None:
+            # The MCP proxy keeps a result's text as content_preview.
+            result = event.data.get("content_preview")
+        if _failed(event):
             data["success"] = False
             error = event.data.get("error")
+            if error in (None, ""):
+                error = event.data.get("message")
+            if error in (None, ""):
+                error = result
             if error not in (None, ""):
                 data["error"] = error
         else:
-            result = event.data.get("result")
             if result is not None:
                 data["output"] = result
-            success = event.data.get("success")
-            if isinstance(success, bool):
-                data["success"] = success
+            if event.data.get("success") is True:
+                data["success"] = True
         exit_code = event.data.get("exit_code")
         if isinstance(exit_code, int) and not isinstance(exit_code, bool):
             data["exitCode"] = exit_code
@@ -400,6 +440,8 @@ class _Writer:
     def session_error(self, event: TraceEvent) -> None:
         data: dict[str, Any] = {}
         error = event.data.get("error")
+        if error in (None, ""):
+            error = event.data.get("message")
         if error not in (None, ""):
             data["message"] = error
         error_type = event.data.get("error_type")
@@ -416,7 +458,7 @@ class _Writer:
         if duration is not None and duration >= 0:
             data["durationMs"] = duration
         turns = event.data.get("num_turns")
-        if isinstance(turns, int) and not isinstance(turns, bool) and turns >= 0:
+        if isinstance(turns, int) and not isinstance(turns, bool) and 0 <= turns < _MAX_SAFE_INTEGER:
             data["numTurns"] = turns
         cost = usable_number(event.data.get("reported_cost_usd"))
         if cost is not None and cost >= 0:
@@ -445,7 +487,13 @@ class _Writer:
             elif kind == EventType.TOOL_RESULT:
                 self.tool_outcome(position, event)
             elif kind == EventType.ERROR:
-                if _is_tool_error(event):
+                # A tool's error pairs with its call or names the tool; any other
+                # error, such as a failed model request, is the session's.
+                if (
+                    position in self.outcome_calls
+                    or _text(event.data.get("tool_use_id"))
+                    or _text(event.data.get("tool_name"))
+                ):
                     self.tool_outcome(position, event)
                 else:
                     self.session_error(event)
@@ -476,7 +524,8 @@ def summary_lines(summary: ExportSummary) -> str:
     noun = "record" if total == 1 else "records"
     lines = f"  {total} {noun} and a session.checkpoint\n"
     if summary.usage_records:
-        lines += f"  {summary.usage_records} model requests with recorded token usage\n"
+        noun = "model request" if summary.usage_records == 1 else "model requests"
+        lines += f"  {summary.usage_records} {noun} with recorded token usage\n"
     else:
         lines += (
             "  No model request recorded its token usage: gh-aw's step, duration and "

@@ -303,16 +303,17 @@ it, one grader per run, with no network access:
 
 ```bash
 agent-strace export <session-id> --format aw-session -o aw_session.jsonl
-printf -- '---\non: workflow_dispatch\n---\n# Grade local sessions\n' > grade.md
+printf -- '---\non: workflow_dispatch\ngraders:\n  tool-result-coverage: {}\n---\n# Grade local sessions\n' > grade.md
 for grader in tool-success-rate tool-failure-count loops execution-step-count execution-duration tool-result-coverage; do
   gh aw graders run grade.md "$grader" < aw_session.jsonl
 done
 ```
 
 `graders run` needs a workflow file whose frontmatter has `on:`. Its default
-graders are enabled without listing them; list others under `graders:`. It
-prints one JSON result per grader, with `status` `pass`, `fail` or
-`unavailable`.
+graders are enabled without listing them; list others under `graders:`, as
+`tool-result-coverage` is here for gh-aw v1.4.8, which does not enable it by
+default. It prints one JSON result per grader, with `status` `pass`, `fail`
+or `unavailable`.
 
 For a session captured by hooks that see tool calls but not model requests,
 export prints:
@@ -326,19 +327,20 @@ aw_session export written to aw_session.jsonl
 Without `--output` the file goes to stdout, so it can be piped:
 `agent-strace export <session-id> --format aw-session | gh aw graders run grade.md loops`.
 The summary goes to stderr. The file is written as bytes: the checkpoint
-covers them exactly.
+covers them exactly. In Windows PowerShell 5.1, a pipe or `>` re-encodes the
+bytes and breaks the checkpoint, so use `-o` there.
 
 ### What is written
 
 | agent-strace event | Unified record |
 |---|---|
-| `session_start` | `session.init`: `sessionId`, `sourceEngine` (the engine or the agent that captured it), `model`, `agentVersion` |
+| `session_start` | `session.init`: `sessionId` (the agent's own session ID, when recorded), `sourceEngine` (the engine or the agent that captured it), `model`, `agentVersion` |
 | `user_prompt` | `user.message` `content` |
 | `assistant_response` | `assistant.message` `content` and `model`; also `usage.report` when it recorded token usage |
 | `llm_response` with token usage | `usage.report` |
 | `tool_call` | `tool.execution_start`: `toolCallId` (the `tool_use_id`, else the event ID), `toolName`, `input`, `command`, `mcpServerName` |
-| `tool_result`, or `error` from a tool | `tool.execution_complete` with its call's `toolCallId`, `output`, `durationMs`, `exitCode` and `status`. `success` is written only when the trace recorded an outcome; an `error` is `success: false` with its `error` text |
-| other `error` | `session.error` `message` and `errorType` |
+| `tool_result`, or an `error` that pairs with a call or names a tool | `tool.execution_complete` with its call's `toolCallId`, `output` (or the MCP proxy's `content_preview`), `durationMs`, `exitCode` and `status`. A recorded failure (an `error` event, `is_error: true` or `success: false`) is `success: false` with its text as `error`. Otherwise `success` is written only when the trace recorded `success: true` |
+| other `error`, such as a failed model request | `session.error` `message` and `errorType` |
 | `session_end` | `session.result`: `status`, `durationMs`, `numTurns`, and `totalCostUsd` only when the agent reported a cost |
 
 The file starts with the `session.format` header and ends with a
@@ -346,8 +348,10 @@ The file starts with the `session.format` header and ends with a
 canonical JSON on one line. Each event record has `component: agent`,
 `phase: agent`, the path `agent-strace/events.ndjson` and a dense `index`, so
 gh-aw counts it as the main agent's work. An event imported from a gh-aw file
-keeps its phase, such as `detection`, which the graders leave out. A subagent's
-events carry its `agentId`.
+keeps its phase, such as `detection`, which the graders leave out. A
+subagent's events in the session carry its `agentId`; a subagent recorded as
+its own session, as the OpenCode and Copilot hooks record them, is not
+included.
 
 Nothing is invented:
 
@@ -355,17 +359,24 @@ Nothing is invented:
   an import inferred is not written.
 - A model request's `usage.report` comes only from token counts the request
   recorded, never from the size estimates `cost` falls back to. A message
-  recorded on several events is one request. `durationMs` is written only
-  when the request's duration was recorded.
+  recorded on several `assistant_response` events is one request; each
+  `llm_response` is its own. A message ID the store redacted is not used to
+  match requests or as `requestId`. `durationMs` is written only when the
+  request's duration was recorded.
 - `inputTokens` is the whole input, cache reads and writes included, with
-  `inputTokensIncludeCache: true` and the cache counters beside it.
+  `inputTokensIncludeCache: true`. The cache counters are written only when
+  the provider recorded them.
 
 A record that RFC 8785 cannot represent, such as one holding an infinite
-number, is left out and counted. Not exported: `file_read`, `file_write`,
-`decision`, `llm_request` and subagent start and stop events, and the
-session's working directory. The file holds the session's prompts, responses,
-tool inputs and outputs, as `export --format json` does; text was redacted
-when it was captured.
+number or an integer too large for a JSON number, is left out and counted. A
+time out of range, such as milliseconds stored as seconds, is not written.
+Not exported: `file_read`, `file_write`, `decision`, `llm_request` and
+subagent start and stop events, and the session's working directory.
+
+The file holds the session's prompts, responses, tool inputs and outputs, as
+`export --format json` does. Text was redacted for secrets when it was
+captured, but local paths in tool inputs and outputs remain. `--anonymize`
+writes anonymized JSON only and is refused with `--format aw-session`.
 
 ### What gh-aw's graders return
 
