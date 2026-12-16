@@ -1097,15 +1097,10 @@ def _nested_usage(data: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [candidate for candidate in candidates if isinstance(candidate, Mapping)]
 
 
-def _usage_detail(data: Mapping[str, Any]) -> tuple[TokenUsage, bool, bool]:
-    """Read common provider token-counter shapes without an SDK dependency.
-
-    Returns ``(usage, has_input, has_output)``.  Counters at the top level of
-    *data* win over nested usage objects.  When the top-level counters carry
-    no cache detail but repeat a nested object's input and output counts, as
-    the Codex hooks copy them from ``token_usage``, the nested object's cache
-    detail is used.
-    """
+def _usage_detail_with_cache(
+    data: Mapping[str, Any],
+) -> tuple[TokenUsage, bool, bool, bool]:
+    """Return ``(usage, has_input, has_output, has_cache_detail)``; see :func:`_usage_detail`."""
     usage, has_input, has_output, detailed = _usage_shape(data)
     if has_input or has_output:
         if not detailed:
@@ -1121,20 +1116,45 @@ def _usage_detail(data: Mapping[str, Any]) -> tuple[TokenUsage, bool, bool]:
                     continue
                 inner, inner_input, inner_output, inner_detailed = _usage_shape(nested)
                 if inner_detailed:
-                    return inner, inner_input, inner_output
-        return usage, has_input, has_output
+                    return inner, inner_input, inner_output, True
+        return usage, has_input, has_output, detailed
 
     for nested in _nested_usage(data):
-        usage, has_input, has_output, _ = _usage_shape(nested)
+        usage, has_input, has_output, detailed = _usage_shape(nested)
         if has_input or has_output:
-            return usage, has_input, has_output
-    return TokenUsage(), False, False
+            return usage, has_input, has_output, detailed
+    return TokenUsage(), False, False, False
+
+
+def _usage_detail(data: Mapping[str, Any]) -> tuple[TokenUsage, bool, bool]:
+    """Read common provider token-counter shapes without an SDK dependency.
+
+    Returns ``(usage, has_input, has_output)``.  Counters at the top level of
+    *data* win over nested usage objects.  When the top-level counters carry
+    no cache detail but repeat a nested object's input and output counts, as
+    the Codex hooks copy them from ``token_usage``, the nested object's cache
+    detail is used.
+    """
+    usage, has_input, has_output, _ = _usage_detail_with_cache(data)
+    return usage, has_input, has_output
 
 
 def _usage_tokens(data: Mapping[str, Any]) -> tuple[int, int, bool, bool]:
     """Return ``(input, output, has_input, has_output)``; see :func:`_usage_detail`."""
     usage, has_input, has_output = _usage_detail(data)
     return usage.input_tokens, usage.output_tokens, has_input, has_output
+
+
+def usage_detail_with_cache(data: Any) -> tuple[TokenUsage, bool, bool, bool]:
+    """Return ``(usage, has_input, has_output, has_cache_detail)`` for *data*.
+
+    As :func:`usage_detail`, plus whether the provider recorded a cache split:
+    without one, the cache counts are zeros the normalization filled in, not
+    counts anyone observed.
+    """
+    if not isinstance(data, Mapping):
+        return TokenUsage(), False, False, False
+    return _usage_detail_with_cache(data)
 
 
 def usage_detail(data: Any) -> tuple[TokenUsage, bool, bool]:

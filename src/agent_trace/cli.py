@@ -836,8 +836,40 @@ def _export_otlp_tree(
     return 0 if ok else 1
 
 
+def _export_aw_session(
+    args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
+) -> int:
+    """Write the session as a gh-aw aw_session.jsonl file, to --output or stdout."""
+    from .aw_session_export import session_to_aw_session, summary_lines
+
+    # Tool pairing reads each event's data, so a session with a non-object one
+    # is refused in one line, as the OTLP exports refuse it.
+    require_object_event_data(events, session_id=session_id)
+    raw, summary = session_to_aw_session(events, store.load_meta(session_id))
+    output_path = getattr(args, "output", "") or ""
+    if output_path:
+        try:
+            # Bytes, so no newline translation changes what the checkpoint covers.
+            with open(output_path, "wb") as f:
+                f.write(raw)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(f"aw_session export written to {output_path}\n")
+    else:
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            sys.stdout.flush()
+            buffer.write(raw)
+            buffer.flush()
+        else:
+            sys.stdout.write(raw.decode("utf-8"))
+    sys.stderr.write(summary_lines(summary))
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
-    """Export a session to JSON, CSV, or OTLP."""
+    """Export a session to JSON, CSV, OTLP or a gh-aw aw_session file."""
     # Check --endpoint, --header, --protocol, --agent-id and the window
     # flags before routing and before anything is read or written, so a bad
     # value costs one line and exit status 1.
@@ -868,6 +900,12 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     # Route to anonymized export when --anonymize is set
     if getattr(args, "anonymize", False):
+        if getattr(args, "format", "") == "aw-session":
+            sys.stderr.write(
+                "--anonymize is not used with --format aw-session; "
+                "it writes anonymized JSON only\n"
+            )
+            return 1
         return cmd_anonymize_export(args)
 
     if getattr(args, "format", "") == "eu-ai-act":
@@ -892,6 +930,9 @@ def cmd_export(args: argparse.Namespace) -> int:
         return _export_otlp_tree(args, store, session_id, headers, protocol, agent_id)
 
     events = store.load_events(session_id)
+
+    if args.format == "aw-session":
+        return _export_aw_session(args, store, session_id, events)
 
     if args.format in ("json", "csv", "ndjson"):
         output_path = getattr(args, "output", "") or ""
@@ -2852,9 +2893,11 @@ def build_parser() -> argparse.ArgumentParser:
     # export
     p_export = sub.add_parser("export", help="export a session")
     p_export.add_argument("session_id", nargs="?", help="session ID or prefix")
-    p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act"],
+    p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
+                                               "aw-session"],
                           default="json",
-                          help="output format (temporal preserves an upstream activity parent span)")
+                          help="output format (temporal preserves an upstream activity parent span; aw-session "
+                               "writes a gh-aw Unified Agent Session file for gh aw graders run)")
     p_export.add_argument("--endpoint",
                           help="OTLP/HTTP collector base URL for --format otlp, otlp-genai or temporal; "
                                "spans are POSTed to its /v1/traces path (e.g. http://localhost:4318)")
@@ -2908,7 +2951,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
-                          help="write the export to FILE (json, csv, ndjson and eu-ai-act default to stdout; "
+                          help="write the export to FILE (json, csv, ndjson, eu-ai-act and aw-session default to stdout; "
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",
