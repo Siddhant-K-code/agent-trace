@@ -42,6 +42,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -885,6 +886,8 @@ def _failure_text(error: object) -> object:
 def _normalise_payload(input_data: dict, provider: str, event: str) -> dict:
     """Map provider-specific hook payloads to the Claude-shaped fields."""
     data = dict(input_data)
+    if provider == "opencode" and event == "post-model-request":
+        return _opencode_model_request(data)
     if provider not in ("codex", "gemini", "cursor", "copilot"):
         # Claude Code's PostToolUseFailure sends its text in error, with no
         # tool_response. The OpenCode plugin sends the same shape.
@@ -1280,15 +1283,96 @@ def _token_count(value: object) -> int | None:
     return value
 
 
-def handle_post_model_request(input_data: dict, provider: str = "claude") -> None:
-    """Handle Codex PostModelRequest: one ``llm_response`` per model request.
+def _opencode_count(value: object) -> int | None:
+    """Return an OpenCode token count, a JSON number, as an int, or None."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return _token_count(value)
 
-    The payload names no request event to pair with, so the response has no
-    ``parent_id``. ``token_usage`` is kept as the provider sent it; Codex counts
-    cached input inside ``input_tokens`` and reasoning inside
-    ``output_tokens``, and ``total_tokens`` is their sum. It is null when the
-    request failed or was cancelled. A failed request adds one to the
-    session's ``errors``; a cancelled one does not.
+
+def _opencode_token_usage(tokens: object) -> dict | None:
+    """Return the ``token_usage`` of one OpenCode model step, or None.
+
+    OpenCode (``session.step.ended``) counts ``input`` without cache reads and
+    writes, which it reports beside it as ``cache.read`` and ``cache.write``,
+    and ``output`` without ``reasoning``, which it bills at the output rate.
+    ``token_usage`` counts cached input inside ``input_tokens`` and reasoning
+    inside ``output_tokens``, as Codex does, so the cost report prices it.
+    """
+    if not isinstance(tokens, dict):
+        return None
+    uncached = _opencode_count(tokens.get("input"))
+    visible = _opencode_count(tokens.get("output"))
+    if uncached is None and visible is None:
+        return None
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    read = _opencode_count(cache.get("read")) or 0
+    write = _opencode_count(cache.get("write")) or 0
+    reasoning = _opencode_count(tokens.get("reasoning")) or 0
+    input_tokens = (uncached or 0) + read + write
+    output_tokens = (visible or 0) + reasoning
+    return {
+        "input_tokens": input_tokens,
+        "cached_input_tokens": read,
+        "cache_write_input_tokens": write,
+        "output_tokens": output_tokens,
+        "reasoning_output_tokens": reasoning,
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def _opencode_model_request(data: dict) -> dict:
+    """Map one OpenCode model step, as the plugin sends it, to the Codex shape.
+
+    The plugin sends the step's ``model`` (``id`` and ``providerID``),
+    ``tokens``, ``cost`` and ``finish`` from ``session.step.started`` and
+    ``session.step.ended``, or ``error`` from ``session.step.failed``. OpenCode
+    reports a step the user interrupted as an ``aborted`` error, which is a
+    cancelled request, not a failed one. Of an error only its type, message
+    and HTTP status are kept, never the provider's response body.
+    """
+    model = data.get("model")
+    if isinstance(model, dict):
+        data["model"] = model.get("id") if isinstance(model.get("id"), str) else ""
+        if isinstance(model.get("providerID"), str):
+            data["model_provider"] = model["providerID"]
+    usage = _opencode_token_usage(data.get("tokens"))
+    if usage is not None:
+        data["token_usage"] = usage
+    cost = data.get("cost")
+    if (
+        isinstance(cost, (int, float)) and not isinstance(cost, bool)
+        and math.isfinite(cost) and cost >= 0
+    ):
+        data["cost_usd"] = cost
+    error = data.get("error")
+    if isinstance(error, dict):
+        kept = {key: error[key] for key in ("type", "message", "status") if key in error}
+        if kept.get("type") == "aborted":
+            data["status"] = "cancelled"
+            data.pop("error")
+        else:
+            data["status"] = "failed"
+            data["error"] = kept
+    elif error not in (None, ""):
+        data["status"] = "failed"
+    elif data.get("finish") == "error":
+        data["status"] = "failed"
+    return data
+
+
+def handle_post_model_request(input_data: dict, provider: str = "claude") -> None:
+    """Handle one model request: an ``llm_response`` per request.
+
+    Codex sends PostModelRequest, and the OpenCode plugin sends each model
+    step (see :func:`_opencode_model_request`). The payload names no request
+    event to pair with, so the response has no ``parent_id``. ``token_usage``
+    is kept as the provider sent it; Codex counts cached input inside
+    ``input_tokens`` and reasoning inside ``output_tokens``, and
+    ``total_tokens`` is their sum. It is null when the request failed or was
+    cancelled. A failed request adds one to the session's ``errors``; a
+    cancelled one does not. ``cost_usd``, when the provider recorded one, is
+    what it says the request cost; the cost report still prices the tokens.
     """
     store = _get_store()
     session_id = _resolve_session_id(input_data, provider=provider)
@@ -1297,7 +1381,7 @@ def handle_post_model_request(input_data: dict, provider: str = "claude") -> Non
 
     redact = _should_redact()
     event_data: dict = {"hook_event": "post_model_request", "provider": provider}
-    for key in ("model", "status", "turn_id"):
+    for key in ("model", "model_provider", "status", "turn_id", "message_id", "finish", "cost_usd"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
     if input_data.get("error") not in (None, ""):

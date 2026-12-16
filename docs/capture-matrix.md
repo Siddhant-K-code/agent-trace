@@ -177,17 +177,22 @@ Coverage is **partial**, and the entry is **unverified**: runs with OpenCode 2.4
   - The last assistant reply and the run outcome when a run ends (session.execution.succeeded, failed or interrupted)
   - Session end when a run ends, or when the session is deleted or archived
   - Subagent start and stop in the parent's trace, with the child session linked to its parent
+  - Each model step's model, token counts (input, cache reads and writes, output and reasoning) and the cost OpenCode recorded, as one llm_response (session.step.started, session.step.ended and session.step.failed)
+- Model steps: each step OpenCode runs (one model request) is recorded when it ends, as an `llm_response` with the same fields a Codex `PostModelRequest` gives: the model, and `token_usage` with cached input inside `input_tokens` and reasoning inside `output_tokens`. OpenCode reports input without the cache and output without reasoning, so the plugin's counts are added up that way, and the cost report and evidence packet price them. The record keeps the step's message ID, its finish reason, the model's provider, and `cost_usd`, the cost OpenCode recorded: what the endpoint reported it charged, else its catalog price, which can be zero, as under a subscription. A failed step is a failed request and counts as a session error, with only the error's type, message and HTTP status kept, never the provider's response body. A step you interrupt is a cancelled request, not an error. A step is recorded only into a run in progress, so it never reopens one.
 - Runs: an OpenCode session never ends; it waits for the next prompt. The plugin records each run (the agent's work on one prompt) as a `session_start` and `session_end` pair in the same trace. A subagent can run in the background: the parent's run may end first, and when the subagent's result arrives OpenCode starts a new run with it, which the plugin records the same way. The first run starts the session, later runs resume it, and the end reason is `completed`, `error`, `interrupted`, `deleted` or `archived`. While a run is in progress, `health` reports the session as still active. The reply recorded at the end of a run is the assistant text after the run's prompt or subagent result, so a run that ends before it replies records no reply.
 - Subagents: OpenCode runs a subagent in a child session with its own ID. The plugin records the child as its own session, adds `subagent_start` and `subagent_stop` events to the parent's trace, and links the child's `meta.json` to the parent, as for [GitHub Copilot CLI](#github-copilot-cli). [`tree`](commands.md#tree) and `replay --expand-subagents` then show the child under its parent. When the parent run ends first, for example when you interrupt it while a subagent works, the subagent's later start or stop is added to the parent only if a new parent run has begun, as when a background subagent's result arrives, so nothing follows a `session_end` outside a run.
 - Not captured (`not_captured_signals`):
-  - Model name, token usage and reasoning
+  - Reasoning text, and the session's model at session start: each model step records its own model
   - Sessions outside a git repository, unless AGENT_STRACE_OPENCODE_SCOPE=all
   - Tool calls that a provider runs itself, such as the subagent tool under the claude-agent provider, which do not pass through OpenCode's tool hooks
+  - Token usage OpenCode records outside model steps, such as title generation and compaction (session.usage.recorded)
   - Events from an OpenCode version whose plugin API differs from 2.4
 - Known gaps:
   - Checked by hand with OpenCode 2.4.3 (opencode run: prompts, tools, a resumed session and a background subagent), but no recording has been added as a fixture. Tests replay the hook payloads the plugin sends.
   - OpenCode sessions have no end. Each run (the agent's work on one prompt or one background subagent result) is recorded as a start and end pair, so a session that is still running shows as active and a later run resumes it.
   - A subagent session is linked to its parent only when the parent session is recorded too.
+  - Model steps follow the event schema and token fields of OpenCode 2.5.1, checked against its API description and a 2.5.1 session's messages; no recording of the step events has been added as a fixture.
+  - A session that records model steps is priced from them alone, as for Codex. An OpenCode session resumes across runs, so in a session whose earlier runs were recorded before the plugin sent model steps, those runs add no tokens.
 
 ## Entire checkpoints
 

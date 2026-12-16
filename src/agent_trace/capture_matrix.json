@@ -193,19 +193,23 @@
         "Tool results and failed tool calls (tool.execute.after)",
         "The last assistant reply and the run outcome when a run ends (session.execution.succeeded, failed or interrupted)",
         "Session end when a run ends, or when the session is deleted or archived",
-        "Subagent start and stop in the parent's trace, with the child session linked to its parent"
+        "Subagent start and stop in the parent's trace, with the child session linked to its parent",
+        "Each model step's model, token counts (input, cache reads and writes, output and reasoning) and the cost OpenCode recorded, as one llm_response (session.step.started, session.step.ended and session.step.failed)"
       ],
       "not_captured_signals": [
-        "Model name, token usage and reasoning",
+        "Reasoning text, and the session's model at session start: each model step records its own model",
         "Sessions outside a git repository, unless AGENT_STRACE_OPENCODE_SCOPE=all",
         "Tool calls that a provider runs itself, such as the subagent tool under the claude-agent provider, which do not pass through OpenCode's tool hooks",
+        "Token usage OpenCode records outside model steps, such as title generation and compaction (session.usage.recorded)",
         "Events from an OpenCode version whose plugin API differs from 2.4"
       ],
       "privacy": "Events stay on the machine in .agent-traces/ of the session's repository. Secret redaction follows the setup flags: --redact or --no-redact are written into the plugin; otherwise the hook's default applies.",
       "known_gaps": [
         "Checked by hand with OpenCode 2.4.3 (opencode run: prompts, tools, a resumed session and a background subagent), but no recording has been added as a fixture. Tests replay the hook payloads the plugin sends.",
         "OpenCode sessions have no end. Each run (the agent's work on one prompt or one background subagent result) is recorded as a start and end pair, so a session that is still running shows as active and a later run resumes it.",
-        "A subagent session is linked to its parent only when the parent session is recorded too."
+        "A subagent session is linked to its parent only when the parent session is recorded too.",
+        "Model steps follow the event schema and token fields of OpenCode 2.5.1, checked against its API description and a 2.5.1 session's messages; no recording of the step events has been added as a fixture.",
+        "A session that records model steps is priced from them alone, as for Codex. An OpenCode session resumes across runs, so in a session whose earlier runs were recorded before the plugin sent model steps, those runs add no tokens."
       ]
     },
     {
