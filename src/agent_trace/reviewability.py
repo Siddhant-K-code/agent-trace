@@ -3073,7 +3073,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         # One line on stderr says what happened; the exit code stays the
         # review's, so an unpublished report never changes the result.
         sys.stdout.flush()
-        publish_review(report, branch=branch)
+        publish_review(report, store=store, branch=branch)
     return report.exit_code
 
 
