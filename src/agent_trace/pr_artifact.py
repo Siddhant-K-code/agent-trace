@@ -40,6 +40,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, TextIO
 
+# Bound here, not inside a function, so tests can patch every check.
+from .event_data import (
+    require_object_event_data,
+    require_usable_session_times,
+    require_usable_timestamps,
+)
 from .http_post import url_problem
 from .inert import inert
 from .pr_comment import (
@@ -393,11 +399,6 @@ def render_packet(store: TraceStore, session_id: str) -> str:
 
     Refuses a session ``share`` refuses. It is never a full-content packet.
     """
-    from .event_data import (
-        require_object_event_data,
-        require_usable_session_times,
-        require_usable_timestamps,
-    )
     from .evidence_packet import build_evidence_packet
     from .share import render_html
 
