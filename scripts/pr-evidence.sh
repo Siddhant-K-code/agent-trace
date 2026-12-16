@@ -3,8 +3,9 @@
 #
 #   pr-evidence.sh prepare  writes the evidence packet and cognitive debt files
 #   pr-evidence.sh check    writes review.json, review.md, a JUnit report and a
-#                           change record, posts one PR comment, and exits with
-#                           the check result
+#                           change record, posts one PR comment, optionally
+#                           publishes review.md to the PR's Artifacts tab, and
+#                           exits with the check result
 #
 # Inputs come from environment variables only. Values are passed to
 # agent-strace as single arguments and are never evaluated by the shell.
@@ -46,6 +47,11 @@
 #   REVIEW_POST_COMMENT      true to post or update the PR comment (check)
 #   PR_COMMENT_FAILURE       warning to report a failed post as a warning and
 #                            keep the check result; error (default) fails (check)
+#   PUBLISH_PR_ARTIFACT      true to pass --pr-artifact to the Markdown review,
+#                            which publishes it to the pull request's Artifacts
+#                            tab tied to the head commit; false (default). A
+#                            report that is not published is a warning and
+#                            never changes the result (check)
 #   PR_HEAD_REPOSITORY       head repository of the pull request
 #   PR_BASE_REPOSITORY       repository running the workflow
 
@@ -61,6 +67,7 @@ note_mode="${REVIEW_NOTE:-true}"
 strict_mode="${REVIEW_STRICT_LINKS:-false}"
 ci_mode="${REVIEW_CI_CHECKS:-false}"
 approvals_mode="${REVIEW_APPROVALS:-false}"
+artifact_mode="${PUBLISH_PR_ARTIFACT:-false}"
 fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"
 notes_ref="refs/notes/agent-strace"
 git_ai_ref="refs/notes/ai"
@@ -262,6 +269,59 @@ check_approvals_mode() {
       exit 2
       ;;
   esac
+}
+
+check_artifact_mode() {
+  case "$artifact_mode" in
+    true | false) ;;
+    *)
+      echo "::error::publish-pr-artifact must be true or false."
+      exit 2
+      ;;
+  esac
+}
+
+# Succeed when this run can publish the review to the pull request's
+# Artifacts tab. A fork's pull_request token is read-only, and an event with
+# no pull request names no head commit to tie the report to; both get a
+# notice instead.
+artifact_wanted() {
+  local head_repo="${PR_HEAD_REPOSITORY:-}"
+  [ "$artifact_mode" = "true" ] || return 1
+  if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
+    echo "::notice::Skipping the PR artifact for a fork because pull_request tokens are read-only."
+    return 1
+  fi
+  case "${GITHUB_EVENT_NAME:-}" in
+    pull_request | pull_request_target | pull_request_review | pull_request_review_comment)
+      return 0
+      ;;
+  esac
+  echo "::notice::publish-pr-artifact is true, but a ${GITHUB_EVENT_NAME:-non-GitHub} run names no pull request head commit, so the review is not published to the Artifacts tab."
+  return 1
+}
+
+# Report what review --pr-artifact did, from the stderr it wrote to $1, with
+# $2 the exit status of the review. Sets the pr-artifact-url output when it
+# published. A review that was not published is a warning or a notice and
+# never changes the result.
+report_artifact() {
+  local line url
+  line="$(grep -m 1 '^review: published the review to the Artifacts tab' "$1" 2>/dev/null)"
+  if [ -n "$line" ]; then
+    url="${line##*: }"
+    case "$url" in
+      https://*) emit pr-artifact-url "$url" ;;
+    esac
+    return 0
+  fi
+  if grep -q '^review: did not publish the review to the Artifacts tab' "$1" 2>/dev/null; then
+    echo "::notice::The pull request's head moved on after this run started, so the review of the older commit was not published to the Artifacts tab. The run for the newer commit publishes its own."
+  elif [ "$2" -gt 1 ]; then
+    echo "::warning::The review ended in error, so it was not published to the pull request's Artifacts tab."
+  else
+    echo "::warning::The review was not published to the pull request's Artifacts tab. Pull request artifacts are in public preview: give the job pull-requests: write, or set publish-pr-artifact to false."
+  fi
 }
 
 # In a merge_group run with review-commits empty, set REVIEW_COMMITS to the
@@ -649,6 +709,7 @@ check() {
   check_strict_mode
   check_ci_mode
   check_approvals_mode
+  check_artifact_mode
   check_fetch_mode
   merge_group_commits notice
   mkdir -p "$dir" || exit 2
@@ -729,7 +790,20 @@ check() {
   status=0
   agent-strace --trace-dir "$trace_dir" review --format json "${args[@]}" \
     "${gate_args[@]}" > "$review_json" || status=$?
-  agent-strace --trace-dir "$trace_dir" review --format markdown "${args[@]}" > "$review_md" || true
+  if artifact_wanted; then
+    # The Markdown run publishes the same Markdown it writes to review.md.
+    artifact_log="$base_tmp/agent-trace-pr-artifact-$$.log"
+    rm -f "$artifact_log"
+    agent-strace --trace-dir "$trace_dir" review --format markdown "${args[@]}" \
+      --pr-artifact > "$review_md" 2> "$artifact_log" || true
+    if [ -s "$artifact_log" ]; then
+      cat "$artifact_log" >&2
+    fi
+    report_artifact "$artifact_log" "$status"
+    rm -f "$artifact_log"
+  else
+    agent-strace --trace-dir "$trace_dir" review --format markdown "${args[@]}" > "$review_md" || true
+  fi
 
   case "$status" in
     0) result=pass ;;

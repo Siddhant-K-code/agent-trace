@@ -3295,6 +3295,12 @@ def build_parser() -> argparse.ArgumentParser:
              "Entire-Checkpoint trailers name",
     )
     add_review_gate_arguments(p_review)
+    p_review.add_argument(
+        "--pr-artifact", dest="pr_artifact", action="store_true",
+        help="also publish the review Markdown to the GitHub pull request's Artifacts tab, "
+             "tied to the reviewed head commit (needs GITHUB_TOKEN or GH_TOKEN); a report "
+             "that cannot be published is one line on stderr and never changes the exit code",
+    )
 
     # postmortem
     p_postmortem = sub.add_parser("postmortem", help="generate a structured postmortem for a failed session")

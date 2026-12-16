@@ -1118,6 +1118,72 @@ default `upload-traces: auto` it is uploaded only when the eval step runs, so
 the job above uploads it only in a repository with an eval config. Set
 `upload-traces: "true"` to upload it on every run, as earlier versions did.
 
+### Artifacts tab
+
+GitHub pull requests have an **Artifacts** tab, in public preview, for
+Markdown and HTML evidence tied to a commit. Set `publish-pr-artifact: "true"`
+to publish the review there, so reviewers read it on the pull request and see
+which commit it covers without downloading a workflow artifact:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+
+# ...
+      - uses: Siddhant-K-code/agent-trace@v0.137.0
+        with:
+          review-commits: origin/${{ github.base_ref }}..HEAD
+          publish-pr-artifact: "true"
+```
+
+The check's Markdown run passes [`review --pr-artifact`](commands.md#review),
+which publishes one Markdown artifact named `agent-trace review`:
+
+- **The commit.** The pull request's head commit that the run reviewed, read
+  from the event, with a link to the workflow run.
+- **Recorded checks.** The last run of each test or check in the linked
+  sessions: how many times it ran, its result and exit code, and how many
+  files changed after it. A file changed after a check's last run is flagged,
+  since that run does not show the changed code passes. Missing or
+  inconclusive validation, and a run with no recorded result, say they are
+  not a pass.
+- **The review.** The same Markdown as `review.md`, the step summary and the
+  PR comment.
+
+Like the PR comment, it never holds a trace, prompt, command string, tool
+output or error text. Check names are the fixed labels the
+[validation finding](#findings) uses, such as `pytest`.
+
+Each run saves a new version of the artifact tied to its commit, so the
+report for an earlier commit stays with that commit. Before it publishes, the
+review reads the pull request again. When the head has moved on, for example
+after a push during the run, it publishes nothing and the step adds a notice,
+so a late run never looks like it covers the newer commit. The run for the
+newer commit publishes its own report.
+
+For example, an agent runs `pytest`, which passes, then edits a file. The
+report for that commit shows the passing run and flags the file changed after
+it, and validation is `partial`. On the next revision the agent runs `pytest`
+again after the edit, and it passes: that commit's report shows two runs with
+no file changed after the last, and validation is `present`. The first
+commit's report is unchanged.
+
+It runs on `pull_request`, `pull_request_target`, `pull_request_review` and
+`pull_request_review_comment` events, needs `pull-requests: write`, and skips
+fork pull requests, whose `pull_request` token is read-only. A report it
+cannot publish, for example without that permission or while the preview API
+is not available, is a warning: the check result, the PR comment and the
+workflow artifacts stay as they are. A review that ends in error publishes
+nothing. When it published, the `pr-artifact-url` output is the artifact's
+page. To see the tab, each reviewer turns on **Pull Request Artifacts** under
+**Feature preview** in their GitHub account.
+
+Outside the Action, `agent-strace review --pr-artifact` publishes the report
+for `HEAD` to the open pull request of the current branch with `GITHUB_TOKEN`
+or `GH_TOKEN`. It publishes nothing until `HEAD` is the pull request's head,
+so push first.
+
 ### Cognitive debt
 
 `cognitive-debt` reads `schema_version` and `status` from the JSON report. It

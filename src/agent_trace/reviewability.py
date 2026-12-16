@@ -3066,6 +3066,14 @@ def cmd_review(args: argparse.Namespace) -> int:
         sys.stdout.write(render_markdown(report, heading="## agent-trace reviewability"))
     else:
         format_text(report, sys.stdout)
+    if getattr(args, "pr_artifact", False):
+        from .pr_artifact import publish_review
+
+        # After the output, so the review prints in full whatever happens.
+        # One line on stderr says what happened; the exit code stays the
+        # review's, so an unpublished report never changes the result.
+        sys.stdout.flush()
+        publish_review(report, branch=branch)
     return report.exit_code
 
 
