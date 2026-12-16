@@ -12,3 +12,5 @@ Inputs for `tests/test_aw_session_import.py`: gh-aw unified agent session files
   `session.result` snapshots, and a nonzero agent exit.
 - `pi_interleaved.jsonl`: copied from github/gh-aw (MIT, see `LICENSE-gh-aw`). Two
   interleaved Pi sub-agents with their requests and proxy usage.
+- `session-checkpoint-vectors.json`: copied from github/gh-aw (MIT, see `LICENSE-gh-aw`).
+  The fixed `session.checkpoint` test vectors of specification section 3.5.2.

@@ -18,6 +18,7 @@ try:
 except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
+from agent_trace.aw_session_checkpoint import checkpoint_line
 from agent_trace.cost import estimate_cost
 from agent_trace.jsonl_import import cmd_import, import_jsonl
 from agent_trace.models import EventType
@@ -533,6 +534,437 @@ class TestRunnerSummaries(_ImportCase):
                                               output=_VITEST_PASSED)
         self.assertEqual((run["outcome"], run["outcome_source"]), ("passed", "runner_summary"))
         self.assertEqual(validation.status, "present")
+
+
+def _canonical(record):
+    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _checkpointed(records, *, count=None, newline=b"\n"):
+    """Return file bytes for ``records`` followed by a checkpoint over those bytes."""
+    prefix = b"".join(_canonical(r).encode("utf-8") + newline for r in records)
+    return prefix + checkpoint_line(prefix, len(records) if count is None else count)
+
+
+def _replace_checkpoint(raw, change):
+    """Return ``raw`` with its checkpoint record changed by ``change`` (a dict -> None)."""
+    body, line = raw[:-1].rsplit(b"\n", 1)
+    record = json.loads(line)
+    change(record)
+    return body + b"\n" + _canonical(record).encode("utf-8") + b"\n"
+
+
+_RUN = [
+    _header(),
+    _record("session.init", {"sessionId": "run-1", "sourceEngine": "claude"}, 0,
+            timestamp="2026-12-16T04:04:00Z"),
+    _record("user.message", {"content": "fix the build"}, 1,
+            timestamp="2026-12-16T04:04:01Z"),
+]
+
+
+class TestCheckpoint(_ImportCase):
+    def _write_bytes(self, raw, name="aw_session.jsonl"):
+        path = self.tmp / name
+        path.write_bytes(raw)
+        return path
+
+    def assert_refused(self, raw, reason):
+        path = self._write_bytes(raw)
+        code, _, err = self._cli(path)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, f"Cannot import {path}: invalid session.checkpoint: {reason}\n")
+        self.assertEqual(self._sessions(), [])
+
+    def test_verified_file_imports_and_records_the_check(self):
+        code, out, err = self._cli(self._write_bytes(_checkpointed(_RUN)))
+        self.assertEqual(code, 0, err)
+        self.assertIn("  Checkpoint verified: sha256 ", err + out)
+        self.assertIn("…, 3 records\n", err + out)
+        events = self.store.load_events("run-1")
+        checkpoint = events[0].data["source_checkpoint"]
+        self.assertEqual(checkpoint["state"], "valid")
+        self.assertEqual(checkpoint["event_count"], 3)
+        self.assertEqual(len(checkpoint["digest_prefix"]), 16)
+        # The checkpoint is file metadata: neither stored nor counted as skipped.
+        self.assertNotIn("skipped_records", events[-1].data)
+        self.assertEqual(len(self._of(events, EventType.USER_PROMPT)), 1)
+
+    def test_crlf_file_is_hashed_as_written(self):
+        sid, _ = self._import(self._write_bytes(_checkpointed(_RUN, newline=b"\r\n")))
+        events = self.store.load_events(sid)
+        self.assertEqual(events[0].data["source_checkpoint"]["state"], "valid")
+        self.assertEqual(len(self._of(events, EventType.USER_PROMPT)), 1)
+
+    def test_file_without_a_checkpoint_is_unverified(self):
+        code, out, err = self._cli(FIXTURES / "claude_engine.jsonl")
+        self.assertEqual(code, 0)
+        self.assertIn("  No session.checkpoint: the file's integrity is not verified\n", err + out)
+        sid = self._sessions()[0]
+        events = self.store.load_events(sid)
+        self.assertEqual(events[0].data["source_checkpoint"], {"state": "absent"})
+
+    def test_a_changed_byte_is_refused(self):
+        raw = _checkpointed(_RUN).replace(b"fix the build", b"fix the bulid")
+        path = self._write_bytes(raw)
+        code, _, err = self._cli(path)
+        self.assertEqual(code, 1)
+        self.assertIn("invalid session.checkpoint: digest mismatch:", err)
+        self.assertEqual(self._sessions(), [])
+
+    def test_a_wrong_record_count_is_refused(self):
+        self.assert_refused(
+            _checkpointed(_RUN, count=2),
+            "record count mismatch: the checkpoint records 2, the file has 3",
+        )
+
+    def test_content_after_the_checkpoint_is_refused(self):
+        raw = _checkpointed(_RUN)
+        self.assert_refused(raw + b"\n", "content follows the session.checkpoint")
+        self.assert_refused(
+            raw + _canonical(_RUN[2]).encode() + b"\n", "content follows the session.checkpoint",
+        )
+
+    def test_a_second_checkpoint_is_refused(self):
+        raw = _checkpointed(_RUN)
+        line = raw[:-1].rsplit(b"\n", 1)[1] + b"\n"
+        self.assert_refused(raw + line, "the file has more than one session.checkpoint")
+
+    def test_a_checkpoint_without_its_final_lf_is_refused(self):
+        self.assert_refused(
+            _checkpointed(_RUN)[:-1], "the session.checkpoint line does not end with LF",
+        )
+
+    def test_a_blank_line_before_the_checkpoint_is_refused(self):
+        prefix = b"".join(_canonical(r).encode() + b"\n" for r in _RUN) + b"\n"
+        self.assert_refused(
+            prefix + checkpoint_line(prefix, 3), "line 4 is blank in a checkpointed file",
+        )
+
+    def test_a_legacy_agy_step_is_not_the_checkpoint(self):
+        agy = {"type": "session.checkpoint", "data": {"step_type": "checkpoint"},
+               "provenance": {"component": "agent", "phase": "agent",
+                              "path": "agent-stdio.log", "index": 3}}
+        reply = _record("assistant.message", {"content": "done"}, 4,
+                        timestamp="2026-12-16T04:04:02Z")
+        # Without a final checkpoint: unverified, and the step is counted.
+        sid, _ = self._import(self._write_bytes(
+            b"".join(_canonical(r).encode() + b"\n" for r in [*_RUN, agy, reply])
+        ))
+        events = self.store.load_events(sid)
+        self.assertEqual(events[0].data["source_checkpoint"], {"state": "absent"})
+        self.assertEqual(
+            events[-1].data["skipped_records"], {"session.checkpoint (legacy Agy step)": 1},
+        )
+        self.assertEqual(len(self._of(events, EventType.ASSISTANT_RESPONSE)), 1)
+
+    def test_a_legacy_agy_step_before_the_checkpoint_verifies(self):
+        agy = {"type": "session.checkpoint", "data": {},
+               "provenance": {"component": "agent", "phase": "agent",
+                              "path": "agent-stdio.log", "index": 3}}
+        code, out, err = self._cli(self._write_bytes(_checkpointed([*_RUN, agy])))
+        self.assertEqual(code, 0, err)
+        self.assertIn("…, 4 records\n", err + out)
+
+    def test_a_cut_checkpoint_line_is_refused(self):
+        # A download cut inside the checkpoint's last member. A cut before its
+        # "type" leaves nothing that names it, as for gh-aw's own verifier.
+        raw = _checkpointed(_RUN)
+        self.assert_refused(
+            raw[:-2], "line 4 names session.checkpoint but is not valid JSON",
+        )
+
+    def test_a_checkpoint_hidden_behind_a_second_type_is_refused(self):
+        line = (b'{"type":"session.checkpoint","type":"user.message","data":{},'
+                b'"provenance":{"component":"agent","phase":"agent","path":"p","index":9}}\n')
+        prefix = b"".join(_canonical(r).encode() + b"\n" for r in _RUN)
+        self.assert_refused(prefix + line, "line 4 has more than one type member")
+
+    def test_a_carriage_return_inside_a_record_is_imported_as_verified(self):
+        # JSON allows CR as whitespace; only LF ends a record.
+        prompt = b'{"type":"user.message",\r"data":{"content":"cr"},"provenance":{"component":"agent","phase":"agent","path":"agent-session.jsonl","index":2}}\n'
+        prefix = b"".join(_canonical(r).encode() + b"\n" for r in _RUN) + prompt
+        code, out, err = self._cli(self._write_bytes(prefix + checkpoint_line(prefix, 4)))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("unreadable", err + out)
+        events = self.store.load_events("run-1")
+        self.assertEqual(
+            [e.data["prompt"] for e in self._of(events, EventType.USER_PROMPT)],
+            ["fix the build", "cr"],
+        )
+
+    def test_the_session_id_digest_is_unchanged_for_crlf_files(self):
+        records = [_header(), _record("user.message", {"content": "hi"}, 0, timestamp=1)]
+        lf = "".join(json.dumps(r) + "\n" for r in records).encode()
+        first = self.tmp / "lf.jsonl"
+        first.write_bytes(lf)
+        second = self.tmp / "crlf.jsonl"
+        second.write_bytes(lf.replace(b"\n", b"\r\n"))
+        sid_lf, _ = self._import(first)
+        other = TraceStore(str(self.tmp / "other"), use_workspace_env=False)
+        sid_crlf, _ = self._import(second, store=other)
+        self.assertEqual(sid_lf, sid_crlf)
+
+    def test_malformed_checkpoints_are_refused(self):
+        cases = [
+            (lambda r: r["data"].update(version=2),
+             "unsupported checkpoint version 2; this agent-strace verifies version 1"),
+            (lambda r: r["data"].update(extra=1),
+             "the checkpoint data must have exactly algorithm, digest, eventCount and version"),
+            (lambda r: r.update(timestamp="2026-12-16T04:04:02Z"),
+             "the checkpoint must have exactly type, data and provenance"),
+            (lambda r: r["data"].update(algorithm="sha512"),
+             "the checkpoint algorithm is not sha256"),
+            (lambda r: r["data"].update(digest=r["data"]["digest"].upper()),
+             "the checkpoint digest is not 64 lowercase hexadecimal characters"),
+            (lambda r: r["data"].update(eventCount=True),
+             "the checkpoint eventCount is not a whole number in range"),
+            (lambda r: r["provenance"].update(index=0),
+             "the checkpoint provenance index does not equal its eventCount"),
+            (lambda r: r["provenance"].update(phase="agent"),
+             "the checkpoint provenance phase is not 'conclusion'"),
+        ]
+        for change, reason in cases:
+            with self.subTest(reason=reason):
+                self.assert_refused(_replace_checkpoint(_checkpointed(_RUN), change), reason)
+
+    def test_a_repeated_member_is_refused(self):
+        raw = _checkpointed(_RUN)
+        body, line = raw[:-1].rsplit(b"\n", 1)
+        line = line.replace(b'"version":1}', b'"version":1,"vers\\u0069on":1}')
+        self.assert_refused(
+            body + b"\n" + line + b"\n", "the checkpoint repeats the member 'version'",
+        )
+
+
+class TestRunOutcome(_ImportCase):
+    @staticmethod
+    def _from(record_type, data, component, phase, path, index=0):
+        return {
+            "type": record_type, "data": data,
+            "provenance": {"component": component, "phase": phase, "path": path,
+                           "index": index},
+        }
+
+    def _end(self, records):
+        sid, _ = self._import(self._write([*_RUN, *records]))
+        return self.store.load_events(sid)[-1].data
+
+    def test_grader_results_keep_value_status_and_declared_threshold(self):
+        manifest = self._from("grader.manifest", {"version": 2, "graders": [
+            {"id": "tool-success-rate", "source": "builtin", "threshold": 0.8,
+             "direction": "higher_is_better", "min": 0, "max": 1, "enabled": True},
+        ]}, "grader", "conclusion", "usage/graders/grader_manifest.json")
+        result = self._from("grader.result", {"version": 2, "run": {
+            "graderCount": 2, "passed": 1, "failed": 0, "errors": 0,
+        }, "results": [
+            {"id": "tool-success-rate", "name": "Tool Success Rate", "source": "builtin",
+             "status": "pass", "unit": "ratio", "value": 0.875, "passed": True,
+             "implementation": {"id": "gh-aw/graders", "version": 2}},
+            {"id": "policy-near-miss", "status": "unavailable", "unit": "ratio",
+             "value": None, "passed": None,
+             "message": "not applicable: no declared objectives in the trace"},
+        ]}, "grader", "conclusion", "usage/graders/grader_results.json")
+        end = self._end([manifest, result])
+        self.assertEqual(end["graders"], [
+            {"id": "tool-success-rate", "name": "Tool Success Rate", "source": "builtin",
+             "status": "pass", "unit": "ratio", "value": 0.875, "passed": True,
+             "implementation": {"id": "gh-aw/graders", "version": 2},
+             "direction": "higher_is_better", "threshold": 0.8, "min": 0, "max": 1,
+             "enabled": True},
+            {"id": "policy-near-miss", "status": "unavailable", "unit": "ratio",
+             "value": None, "passed": None,
+             "message": "not applicable: no declared objectives in the trace"},
+        ])
+        self.assertEqual(
+            end["grader_run"], {"grader_count": 2, "passed": 1, "failed": 0, "errors": 0},
+        )
+        self.assertNotIn("skipped_records", end)
+
+    def test_import_output_summarizes_grades_and_safe_outputs(self):
+        result = self._from("grader.result", {"results": [
+            {"id": "a", "status": "pass", "value": 1},
+            {"id": "b", "status": "unavailable", "value": None},
+            {"id": "c", "status": "unavailable", "value": None},
+        ]}, "grader", "conclusion", "usage/graders/grader_results.json")
+        output = self._from("safe_output.execution", {
+            "type": "create_pull_request", "status": "success", "staged": False,
+            "url": "https://github.com/octo/repo/pull/7",
+        }, "safe_output", "safe_outputs", "safe-output-executions.jsonl")
+        code, out, err = self._cli(self._write([*_RUN, result, output]))
+        self.assertEqual(code, 0)
+        self.assertIn("  gh-aw graders: 3 results (2 unavailable, 1 pass)\n", err + out)
+        self.assertIn("  Safe outputs: create_pull_request success\n", err + out)
+
+    def test_a_missing_value_is_not_stored_as_null(self):
+        digest = "ab" * 32
+        result = self._from("grader.result", {"results": [
+            {"id": "custom-1", "source": "javascript", "status": "error",
+             "implementation": {"id": "custom", "version": 1, "digest": f"sha256:{digest}"}},
+        ]}, "grader", "conclusion", "usage/graders/grader_results.json")
+        grade = self._end([result])["graders"][0]
+        self.assertNotIn("value", grade)
+        self.assertNotIn("passed", grade)
+        self.assertEqual(grade["implementation"], {
+            "id": "custom", "version": 1, "digest_prefix": digest[:16],
+        })
+
+    def test_grades_from_another_source_are_not_kept(self):
+        spoofed = _record("grader.result", {"results": [
+            {"id": "tool-success-rate", "status": "pass", "value": 1},
+        ]}, 3)
+        end = self._end([spoofed])
+        self.assertNotIn("graders", end)
+        self.assertEqual(end["skipped_records"], {"grader.result (unexpected source)": 1})
+
+    def test_job_detection_runtime_and_routing_outcomes(self):
+        end = self._end([
+            self._from("workflow.job_result", {"jobId": "agent", "result": "success",
+                                               "durationMs": 144000},
+                       "workflow", "conclusion", "usage/aw_session.jsonl"),
+            self._from("detection.result", {
+                "conclusion": "success", "jobResult": "success", "reason": "",
+                "promptInjection": False, "secretLeak": False, "maliciousPatch": False,
+            }, "detection", "detection", "usage/detection/detection_result.json"),
+            self._from("firewall.agent_runtime_outcome", {
+                "outcome": "timed_out", "exitCode": 124, "agentTimeoutMinutes": 10,
+            }, "firewall", "agent",
+                "sandbox/firewall/logs/api-proxy-logs/agent-runtime/host-outcome.json"),
+            self._from("routing.observation", {"outcome": "skip", "reason": "rate_limited"},
+                       "collector", "conclusion", "usage/aw_session.jsonl"),
+        ])
+        self.assertEqual(
+            end["job_results"], [{"job": "agent", "result": "success", "duration_ms": 144000}],
+        )
+        self.assertEqual(end["threat_detection"], {
+            "conclusion": "success", "job_result": "success", "reason": "",
+            "prompt_injection": False, "secret_leak": False, "malicious_patch": False,
+        })
+        self.assertEqual(end["runtime_outcome"], {
+            "outcome": "timed_out", "exit_code": 124, "agent_timeout_minutes": 10,
+        })
+        self.assertEqual(end["routing_verdict"], {"outcome": "skip", "reason": "rate_limited"})
+
+    def test_runtime_outcome_from_an_agent_writable_path_is_not_kept(self):
+        end = self._end([self._from(
+            "firewall.agent_runtime_outcome", {"outcome": "cancelled"}, "firewall", "agent",
+            "agent/host-outcome.json",
+        )])
+        self.assertNotIn("runtime_outcome", end)
+        self.assertEqual(
+            end["skipped_records"], {"firewall.agent_runtime_outcome (unexpected source)": 1},
+        )
+
+    def test_routing_reason_is_kept_only_with_skip(self):
+        end = self._end([self._from(
+            "routing.observation", {"outcome": "failure", "reason": "rate_limited"},
+            "collector", "conclusion", "usage/aw_session.jsonl",
+        )])
+        self.assertEqual(end["routing_verdict"], {"outcome": "failure"})
+
+    def test_safe_outputs_keep_only_clean_urls_and_are_bounded(self):
+        outputs = [
+            self._from("safe_output.execution", {
+                "type": "add_comment", "status": "success",
+                "url": "https://github.com/octo/repo/issues/1#issuecomment-9",
+                "repo": "octo/repo", "number": 1,
+            }, "safe_output", "safe_outputs", "safe-output-executions.jsonl"),
+            self._from("safe_output.execution", {
+                "type": "add_comment", "status": "failed",
+                "url": "https://github.com/octo/repo/issues/1?token=x",
+            }, "safe_output", "safe_outputs", "safe-output-executions.jsonl", 1),
+        ] + [
+            self._from("safe_output.execution", {"type": "noop", "status": "success"},
+                       "safe_output", "safe_outputs", "safe-output-executions.jsonl", i)
+            for i in range(2, 60)
+        ]
+        end = self._end(outputs)
+        self.assertEqual(end["safe_outputs"][0], {
+            "type": "add_comment", "status": "success",
+            "url": "https://github.com/octo/repo/issues/1#issuecomment-9",
+            "repository": "octo/repo", "number": 1,
+        })
+        self.assertEqual(end["safe_outputs"][1], {"type": "add_comment", "status": "failed"})
+        self.assertEqual(len(end["safe_outputs"]), 50)
+        self.assertEqual(end["safe_outputs_omitted"], 10)
+
+    def test_grader_errors_and_severity_are_kept(self):
+        result = self._from("grader.result", {"results": [
+            {"id": "x", "status": "error", "value": None, "passed": None,
+             "error": "grader x runtime error: boom", "severity": "high", "threshold": 0.5},
+        ]}, "grader", "conclusion", "usage/graders/grader_results.json")
+        grade = self._end([result])["graders"][0]
+        self.assertEqual(grade["error"], "grader x runtime error: boom")
+        self.assertEqual(grade["severity"], "high")
+        self.assertEqual(grade["threshold"], 0.5)
+
+    def test_a_grader_message_is_redacted_before_it_is_cut(self):
+        message = "x" * 480 + " " + _TOKEN
+        result = self._from("grader.result", {"results": [
+            {"id": "x", "status": "unavailable", "message": message},
+        ]}, "grader", "conclusion", "usage/graders/grader_results.json")
+        grade = self._end([result])["graders"][0]
+        self.assertNotIn("ghp_", grade["message"])
+        self.assertLessEqual(len(grade["message"]), 500)
+
+    def test_grades_are_bounded(self):
+        result = self._from("grader.result", {"results": [
+            {"id": f"g{i}", "status": "pass", "value": i} for i in range(205)
+        ]}, "grader", "conclusion", "usage/graders/grader_results.json")
+        end = self._end([result])
+        self.assertEqual(len(end["graders"]), 200)
+        self.assertEqual(end["graders_omitted"], 5)
+
+    def test_a_manifest_or_detection_from_another_component_is_not_kept(self):
+        end = self._end([
+            self._from("grader.manifest", {"graders": [{"id": "a", "threshold": 1}]},
+                       "agent", "conclusion", "x.json"),
+            self._from("detection.result", {"conclusion": "success"},
+                       "agent", "detection", "x.json"),
+        ])
+        self.assertNotIn("threat_detection", end)
+        self.assertEqual(end["skipped_records"], {
+            "detection.result (unexpected source)": 1,
+            "grader.manifest (unexpected source)": 1,
+        })
+
+    def test_a_routing_reason_outside_the_specification_is_dropped(self):
+        end = self._end([self._from(
+            "routing.observation", {"outcome": "skip", "reason": "something else"},
+            "collector", "conclusion", "usage/aw_session.jsonl",
+        )])
+        self.assertEqual(end["routing_verdict"], {"outcome": "skip"})
+
+    def test_job_results_are_bounded(self):
+        jobs = [self._from("workflow.job_result", {"jobId": f"j{i}", "result": "success"},
+                           "workflow", "conclusion", "usage/aw_session.jsonl", i)
+                for i in range(55)]
+        end = self._end(jobs)
+        self.assertEqual(len(end["job_results"]), 50)
+        self.assertEqual(end["job_results_omitted"], 5)
+
+    def test_safe_output_error_code_and_unsafe_urls(self):
+        end = self._end([
+            self._from("safe_output.execution", {
+                "type": "create_issue", "status": "failed", "errorCode": "forbidden",
+                "url": "https://github.com/octo/repo/issues/2‮",
+            }, "safe_output", "safe_outputs", "safe-output-executions.jsonl"),
+            self._from("safe_output.execution", {
+                "type": "create_issue", "status": "success",
+                "url": "https://github.com/" + "a" * 3000,
+            }, "safe_output", "safe_outputs", "safe-output-executions.jsonl", 1),
+        ])
+        self.assertEqual(end["safe_outputs"], [
+            {"type": "create_issue", "status": "failed", "error_code": "forbidden"},
+            {"type": "create_issue", "status": "success"},
+        ])
+
+    def test_safe_output_requests_from_the_agent_are_not_outcomes(self):
+        end = self._end([self._from(
+            "safe_output.execution", {"type": "noop", "status": "success"},
+            "safe_output", "agent", "safeoutputs.jsonl",
+        )])
+        self.assertNotIn("safe_outputs", end)
 
 
 if __name__ == "__main__":
