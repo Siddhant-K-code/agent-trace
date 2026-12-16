@@ -134,6 +134,93 @@ class TestOpenCodeHooks(_HookTest):
         self.assertEqual(child.agent_name, "opencode")
         self.assertEqual(len(self.events(PARENT, EventType.SUBAGENT_STOP)), 1)
 
+    # A step as OpenCode 2.5.1 reports it: input without the cache, output without reasoning.
+    STEP_TOKENS = {"input": 2, "output": 205, "reasoning": 111, "cache": {"read": 474056, "write": 1816}}
+
+    def test_model_step_records_model_tokens_and_cost(self):
+        self.dispatch("session-start", PARENT, source="startup")
+        self.dispatch("user-prompt", PARENT, prompt="hi")
+        self.dispatch("post-model-request", PARENT, message_id="msg_1",
+                      model={"id": "claude-sonnet-4-5", "providerID": "anthropic", "variant": "high"},
+                      finish="tool-calls", tokens=self.STEP_TOKENS, cost=0.42)
+        self.dispatch("session-end", PARENT, reason="completed", stop_reason="completed",
+                      last_assistant_message="done")
+
+        [step] = self.events(PARENT, EventType.LLM_RESPONSE)
+        self.assertEqual(step.data["model"], "claude-sonnet-4-5")
+        self.assertEqual(step.data["model_provider"], "anthropic")
+        self.assertEqual(step.data["message_id"], "msg_1")
+        self.assertEqual(step.data["finish"], "tool-calls")
+        self.assertEqual(step.data["cost_usd"], 0.42)
+        self.assertEqual(step.data["token_usage"], {
+            "input_tokens": 2 + 474056 + 1816,
+            "cached_input_tokens": 474056,
+            "cache_write_input_tokens": 1816,
+            "output_tokens": 205 + 111,
+            "reasoning_output_tokens": 111,
+            "total_tokens": 2 + 474056 + 1816 + 205 + 111,
+        })
+        self.assertNotIn("status", step.data)
+        self.assertNotIn("tokens", step.data)
+        meta = self.store().load_meta(local(PARENT))
+        self.assertEqual(meta.total_tokens, 2 + 474056 + 1816 + 205 + 111)
+        self.assertEqual(meta.errors, 0)
+
+        # The cost report reads the recorded usage, with its cache split, instead of event sizes.
+        from agent_trace.cost import cost_inputs_captured, session_event_usage, usage_detail
+        events = self.events(PARENT)
+        self.assertTrue(cost_inputs_captured(events))
+        usage, has_input, has_output = usage_detail(step.data)
+        self.assertTrue(has_input and has_output)
+        self.assertEqual((usage.input_tokens, usage.output_tokens), (475874, 316))
+        self.assertEqual((usage.cache_read_tokens, usage.cache_write_tokens), (474056, 1816))
+        self.assertEqual(sum(u.input_tokens for u in session_event_usage(events)), 475874)
+
+    def test_failed_and_interrupted_steps(self):
+        self.dispatch("session-start", PARENT, source="startup")
+        # OpenCode reports a step the user interrupted as an aborted error: cancelled, not an error.
+        self.dispatch("post-model-request", PARENT, message_id="msg_1", model={"id": "gpt-5"},
+                      error={"type": "aborted", "message": "Step interrupted"})
+        self.dispatch("post-model-request", PARENT, message_id="msg_2", model={"id": "gpt-5"},
+                      error={"type": "provider.rate_limit", "message": "slow down", "status": 429,
+                             "response": {"body": "zebra-quartz-77 raw provider body"},
+                             "retryAfterMs": 1000},
+                      tokens={"input": 10, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}})
+        self.dispatch("post-model-request", PARENT, message_id="msg_3", model={"id": "gpt-5"},
+                      finish="error", tokens=self.STEP_TOKENS, cost=0)
+
+        cancelled, failed, finished_in_error = self.events(PARENT, EventType.LLM_RESPONSE)
+        self.assertEqual(cancelled.data["status"], "cancelled")
+        self.assertNotIn("error", cancelled.data)
+        self.assertEqual(failed.data["status"], "failed")
+        self.assertEqual(failed.data["error"],
+                         {"type": "provider.rate_limit", "message": "slow down", "status": 429})
+        self.assertNotIn("zebra-quartz-77", json.dumps([e.data for e in self.events(PARENT)]))
+        self.assertEqual(failed.data["token_usage"]["input_tokens"], 10)
+        self.assertEqual(finished_in_error.data["status"], "failed")
+        self.assertEqual(finished_in_error.data["cost_usd"], 0)
+        self.assertEqual(self.store().load_meta(local(PARENT)).errors, 2)
+
+    def test_step_values_that_are_not_counts_are_left_out(self):
+        from agent_trace.hooks import _opencode_token_usage
+
+        self.assertIsNone(_opencode_token_usage(None))
+        self.assertIsNone(_opencode_token_usage({"reasoning": 5}))
+        self.assertIsNone(_opencode_token_usage({"input": -1, "output": True}))
+        usage = _opencode_token_usage({"input": 3.0, "output": 4, "reasoning": "x", "cache": "y"})
+        self.assertEqual(usage, {
+            "input_tokens": 3, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+            "output_tokens": 4, "reasoning_output_tokens": 0, "total_tokens": 7,
+        })
+        self.assertIsNone(_opencode_token_usage({"input": 2.5, "output": float("nan")}))
+        self.dispatch("session-start", PARENT, source="startup")
+        self.dispatch("post-model-request", PARENT, message_id="msg_1", model="not-a-ref",
+                      tokens="lots", cost=float("inf"))
+        [step] = self.events(PARENT, EventType.LLM_RESPONSE)
+        self.assertEqual(step.data["model"], "not-a-ref")
+        for key in ("token_usage", "cost_usd", "input_tokens", "model_provider"):
+            self.assertNotIn(key, step.data)
+
     def test_unreadable_payload_does_not_end_the_active_session(self):
         self.dispatch("session-start", PARENT, source="startup")
         # A truncated payload has no session_id; it must not fall back to the active session.
@@ -404,6 +491,90 @@ _EXIT_HARNESS = textwrap.dedent(
 )
 
 
+# Model steps as OpenCode 2.5.1 emits them: session.step.started names the model, session.step.ended or
+# session.step.failed carries the tokens and cost.
+_STEP_HARNESS = textwrap.dedent(
+    r"""
+    import { existsSync, readFileSync } from "node:fs"
+    const [pluginPath, repo, other, log] = process.argv.slice(2)
+    const plugin = (await import(pluginPath)).default
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const completed = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).length : 0)
+    async function settle(count) {
+      for (let i = 0; i < 1200 && completed() < count; i++) await sleep(25)
+      if (completed() !== count) throw new Error(`expected ${count} hooks, saw ${completed()}`)
+      await sleep(100)
+      if (completed() !== count) throw new Error(`expected ${count} hooks, saw ${completed()}`)
+    }
+    const PARENT = "ses_dc3de8b97ffeWoDV3JwEIu2igw"
+    const ELSEWHERE = "ses_dc3de8000005ElsEwhErEOtHeRr"
+    const location = { directory: repo }
+    const infos = { [PARENT]: { id: PARENT, location }, [ELSEWHERE]: { id: ELSEWHERE, location: { directory: other } } }
+    const hooks = {}
+    const events = []
+    let wake = () => {}
+    const ctx = {
+      location,
+      session: {
+        get: async ({ sessionID }) => infos[sessionID],
+        context: async () => [{ type: "user", text: "q" }, { type: "assistant", content: [{ type: "text", text: "ok" }] }],
+        hook: async (name, fn) => { hooks[name] = fn },
+        prompt: async () => {},
+      },
+      tool: { hook: async () => {}, transform: async () => {} },
+      command: { transform: async () => {} },
+      storage: { get: async () => undefined, set: async () => {} },
+      event: {
+        subscribe: ({ types, signal }) => {
+          globalThis.subscribed = types
+          return {
+            async *[Symbol.asyncIterator]() {
+              while (!signal.aborted) {
+                if (events.length) yield events.shift()
+                else await new Promise((resolve) => { wake = resolve; signal.addEventListener("abort", resolve) })
+              }
+            },
+          }
+        },
+      },
+    }
+    const emit = (type, data) => {
+      events.push({ type, data, created: Date.now() })
+      wake()
+    }
+    const model = { id: "claude-sonnet-4-5", providerID: "anthropic", variant: "high" }
+    const tokens = { input: 2, output: 205, reasoning: 111, cache: { read: 474056, write: 1816 } }
+
+    const stop = await plugin.setup(ctx)
+    for (const type of ["session.step.started", "session.step.ended", "session.step.failed"]) {
+      if (!globalThis.subscribed.includes(type)) throw new Error(`not subscribed to ${type}`)
+    }
+    hooks.prompt({ sessionID: PARENT, prompt: { text: "hello" } })
+    emit("session.execution.started", { sessionID: PARENT })
+    await settle(2)
+    emit("session.step.started", { sessionID: PARENT, assistantMessageID: "msg_1", agent: "build", model, started: 1 })
+    emit("session.step.ended", { sessionID: PARENT, assistantMessageID: "msg_1", finish: "tool-calls", cost: 0.42, tokens })
+    emit("session.step.started", { sessionID: PARENT, assistantMessageID: "msg_2", agent: "build", model, started: 2 })
+    emit("session.step.failed", {
+      sessionID: PARENT, assistantMessageID: "msg_2",
+      error: { type: "provider.overloaded", message: "try later", status: 529, response: { body: "zebra-quartz-77" } },
+    })
+    emit("session.step.started", { sessionID: PARENT, assistantMessageID: "msg_3", agent: "build", model, started: 3 })
+    emit("session.step.failed", { sessionID: PARENT, assistantMessageID: "msg_3", error: { type: "aborted", message: "Step interrupted" } })
+    // Another location's session, and a step with no start seen: neither may open a run or be recorded there.
+    emit("session.step.ended", { sessionID: ELSEWHERE, assistantMessageID: "msg_x", finish: "stop", cost: 1, tokens })
+    await settle(5)
+    emit("session.execution.succeeded", { sessionID: PARENT })
+    await settle(6)
+    // A step that ends after its run ended must not reopen the run or follow its session-end.
+    emit("session.step.ended", { sessionID: PARENT, assistantMessageID: "msg_4", finish: "stop", cost: 0, tokens })
+    await sleep(500)
+    await settle(6)
+    stop()
+    """
+)
+
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 @unittest.skipIf(os.name == "nt", "the fake agent-strace is a shell script")
 class TestOpenCodePlugin(unittest.TestCase):
@@ -527,6 +698,52 @@ class TestOpenCodePlugin(unittest.TestCase):
             self.assertEqual(child2.parent_session_id, local(PARENT))
             self.assertEqual(child2.parent_event_id, calls[1].event_id)
             self.assertIsNotNone(child2.ended_at)
+
+    def test_records_model_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            repo = tmp / "repo"
+            (repo / ".git").mkdir(parents=True)
+            other = tmp / "other"
+            (other / ".git").mkdir(parents=True)
+            log, plugin, harness, env = self._setup(tmp, _STEP_HARNESS)
+            proc = subprocess.run(
+                ["node", str(harness), plugin.as_uri(), str(repo), str(other), str(log)],
+                env=env, capture_output=True, text=True, timeout=120,
+            )
+            lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            self.assertEqual(proc.returncode, 0, proc.stderr + "\n" + "\n".join(lines))
+            self.assertEqual(lines, [
+                "session-start 0", "user-prompt 0",
+                "post-model-request 0", "post-model-request 0", "post-model-request 0",
+                "session-end 0",
+            ])
+            self.assertFalse((other / ".agent-traces").exists())
+
+            store = TraceStore(repo / ".agent-traces")
+            events = store.load_events(local(PARENT))
+            kinds = [e.event_type for e in events]
+            self.assertEqual(kinds[-1], EventType.SESSION_END)
+            finished, failed, interrupted = [e.data for e in events if e.event_type == EventType.LLM_RESPONSE]
+            self.assertEqual(finished["model"], "claude-sonnet-4-5")
+            self.assertEqual(finished["model_provider"], "anthropic")
+            self.assertEqual(finished["message_id"], "msg_1")
+            self.assertEqual(finished["cost_usd"], 0.42)
+            self.assertEqual(finished["token_usage"]["input_tokens"], 475874)
+            self.assertEqual(finished["token_usage"]["output_tokens"], 316)
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["error"], {"type": "provider.overloaded", "message": "try later", "status": 529})
+            self.assertEqual(failed["model"], "claude-sonnet-4-5")
+            self.assertEqual(interrupted["status"], "cancelled")
+            self.assertNotIn("zebra-quartz-77", json.dumps([e.data for e in events]))
+            meta = store.load_meta(local(PARENT))
+            self.assertEqual(meta.errors, 1)
+            self.assertIsNotNone(meta.ended_at)
+            health = assess_evidence_health(events, provider="opencode")
+            self.assertNotIn("events_after_session_end", [r.code for r in health.reasons])
+
+            from agent_trace.cost import cost_inputs_captured
+            self.assertTrue(cost_inputs_captured(events))
 
 
 if __name__ == "__main__":
