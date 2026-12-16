@@ -59,12 +59,10 @@ from .aw_session_checkpoint import (
     CHECKPOINT_TYPE,
     INVALID,
     VALID,
-    Checkpoint,
     verify,
 )
 from .jsonl_import import (
     _UnreadableLog,
-    _log_lines,
     _redact_text,
     _resolve,
     _too_deep,
@@ -107,15 +105,24 @@ _USAGE_TYPES = frozenset({"firewall.token_usage", "usage.report"})
 # Records read for session metadata only; they are not counted as skipped.
 _METADATA_TYPES = frozenset({
     HEADER_TYPE, "session.collection", "workflow.info", "session.init",
-    "session.start", "agent.execution", CHECKPOINT_TYPE,
+    "session.start", "agent.execution",
 })
 _GRADER_LIMIT = 200
 _SAFE_OUTPUT_LIMIT = 50
+_JOB_LIMIT = 50
 _MESSAGE_LIMIT = 500
 _REASON_LIMIT = 64
+_URL_LIMIT = 2048
 _ROUTING_OUTCOMES = frozenset({"success", "failure", "skip"})
+# T-UAS-094's skip reasons.
+_ROUTING_SKIP_REASONS = frozenset({
+    "cancelled", "infrastructure", "rate_limited", "pair_mismatch", "unknown_evidence",
+})
 _HEX_DIGEST = re.compile(r"[0-9a-f]{16,}")
-_GITHUB_URL = re.compile(r"https://[A-Za-z0-9.-]+(?::\d+)?/[^\s?#]*(?:#[A-Za-z0-9_-]+)?")
+# An HTTPS URL without credentials, query or free-form fragment, printable ASCII only.
+_RESOURCE_URL = re.compile(
+    r"https://[A-Za-z0-9.-]+(?::\d+)?/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*(?:#[A-Za-z0-9_-]+)?"
+)
 # T-UAS-094 trusts the host-owned runtime outcome only from these paths.
 _RUNTIME_OUTCOME_PATHS = frozenset({
     "sandbox/firewall/logs/api-proxy-logs/agent-runtime/host-outcome.json",
@@ -124,11 +131,11 @@ _RUNTIME_OUTCOME_PATHS = frozenset({
 # Run-outcome records, each read only from the source gh-aw writes it from:
 # record type -> (component, phase); None matches any value.
 _OUTCOME_SOURCES: dict[str, tuple[str | None, str | None]] = {
-    "grader.manifest": (None, "conclusion"),
-    "grader.result": (None, "conclusion"),
+    "grader.manifest": ("grader", "conclusion"),
+    "grader.result": ("grader", "conclusion"),
     "workflow.job_result": ("workflow", "conclusion"),
     "routing.observation": ("collector", "conclusion"),
-    "detection.result": (None, "detection"),
+    "detection.result": ("detection", "detection"),
     "safe_output.execution": ("safe_output", None),
     "firewall.agent_runtime_outcome": ("firewall", "agent"),
 }
@@ -185,18 +192,29 @@ def check_header(record: Mapping[str, Any]) -> None:
 # Reading
 # ---------------------------------------------------------------------------
 
-def _records(path: Path) -> tuple[list[dict[str, Any]], int, str]:
-    """Return the JSON object records of ``path`` in file order.
+def _read_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Session log not found: {path}") from None
+    except OSError as e:
+        raise _UnreadableLog(e.errno, e.strerror or str(e), e.filename) from e
 
-    Also return how many lines were unusable and a SHA-256 digest of the
-    file's lines, which names a session whose records give no ID.
+
+def _records(raw: bytes) -> tuple[list[dict[str, Any]], int, str]:
+    """Return the JSON object records of the file's bytes, in file order.
+
+    Records are the physical LF-delimited lines the checkpoint covers, so
+    what is verified is what is imported. Also return how many lines were
+    unusable and a SHA-256 digest that names a session whose records give no
+    ID. The digest is over the text with CRLF and CR read as LF, as earlier
+    versions read the file, so the same file keeps the same session ID.
     """
     records: list[dict[str, Any]] = []
     unusable = 0
-    digest = hashlib.sha256()
-    for line in _log_lines(path):
-        digest.update(line.encode("utf-8", "surrogateescape"))
-        line = line.strip()
+    digest = hashlib.sha256(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+    for chunk in raw.split(b"\n"):
+        line = chunk.decode("utf-8", "surrogateescape").strip()
         if not line:
             continue
         try:
@@ -567,7 +585,8 @@ class _Builder:
         self.grades_omitted = 0
         self.grader_declared: dict[str, dict[str, Any]] = {}
         self.grader_run: dict[str, int] = {}
-        self.jobs: list[dict[str, Any]] = []
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.jobs_omitted = 0
         self.detection: dict[str, Any] = {}
         self.runtime: dict[str, Any] = {}
         self.routing: dict[str, Any] = {}
@@ -947,9 +966,18 @@ class _Builder:
                 result["passed"] is None or isinstance(result["passed"], bool)
             ):
                 grade["passed"] = result["passed"]
-            message = result.get("message")
-            if isinstance(message, str) and message:
-                grade["message"], _ = _cut(message[:_MESSAGE_LIMIT], self.redact)
+            for key in ("message", "error"):
+                text = result.get(key)
+                if isinstance(text, str) and text:
+                    # Redact the whole text before cutting it, so a cut never
+                    # leaves part of a secret that no longer matches.
+                    text, _ = _cut(text, self.redact)
+                    grade[key] = text[:_MESSAGE_LIMIT]
+            severity = _label(result.get("severity"), _REASON_LIMIT)
+            if severity:
+                grade["severity"] = severity
+            if usable_number(result.get("threshold")) is not None:
+                grade["threshold"] = result["threshold"]
             implementation = result.get("implementation")
             if isinstance(implementation, Mapping):
                 kept: dict[str, Any] = {}
@@ -991,17 +1019,22 @@ class _Builder:
         entry: dict[str, Any] = {"job": job, "result": result}
         if usable_number(data.get("durationMs")) is not None:
             entry["duration_ms"] = data["durationMs"]
-        self.jobs = [kept for kept in self.jobs if kept["job"] != job] + [entry]
+        if job not in self.jobs and len(self.jobs) >= _JOB_LIMIT:
+            self.jobs_omitted += 1
+            return
+        self.jobs.pop(job, None)
+        self.jobs[job] = entry
 
     def detection_result(self, data) -> None:
         detection: dict[str, Any] = {}
-        for key, name in (
-            ("conclusion", "conclusion"), ("jobResult", "job_result"),
-            ("reason", "reason"),
-        ):
+        for key, name in (("conclusion", "conclusion"), ("jobResult", "job_result")):
             value = _label(data.get(key), _REASON_LIMIT)
             if value:
                 detection[name] = value
+        reason = data.get("reason")
+        if isinstance(reason, str) and len(reason) <= _REASON_LIMIT:
+            # An explicit empty reason is kept: it is not a missing one.
+            detection["reason"] = reason
         for key, name in (
             ("promptInjection", "prompt_injection"), ("secretLeak", "secret_leak"),
             ("maliciousPatch", "malicious_patch"),
@@ -1030,7 +1063,7 @@ class _Builder:
             return
         verdict: dict[str, Any] = {"outcome": outcome}
         reason = _label(data.get("reason"))
-        if outcome == "skip" and reason:
+        if outcome == "skip" and reason in _ROUTING_SKIP_REASONS:
             verdict["reason"] = reason
         self.routing = verdict
 
@@ -1046,11 +1079,15 @@ class _Builder:
         if isinstance(data.get("staged"), bool):
             output["staged"] = data["staged"]
         url = data.get("url")
-        if isinstance(url, str) and _GITHUB_URL.fullmatch(url):
+        if isinstance(url, str) and len(url) <= _URL_LIMIT and _RESOURCE_URL.fullmatch(url):
             output["url"] = url
-        repository = _label(data.get("repository"))
+        # The unified projection names the repository "repo".
+        repository = _label(data.get("repo")) or _label(data.get("repository"))
         if repository:
             output["repository"] = repository
+        error_code = _label(data.get("errorCode"), _REASON_LIMIT)
+        if error_code:
+            output["error_code"] = error_code
         number = _whole_number(data.get("number"))
         if number is not None:
             output["number"] = number
@@ -1073,7 +1110,9 @@ class _Builder:
         if self.grader_run:
             fields["grader_run"] = dict(self.grader_run)
         if self.jobs:
-            fields["job_results"] = list(self.jobs)
+            fields["job_results"] = list(self.jobs.values())
+        if self.jobs_omitted:
+            fields["job_results_omitted"] = self.jobs_omitted
         if self.detection:
             fields["threat_detection"] = dict(self.detection)
         if self.runtime:
@@ -1127,16 +1166,6 @@ def _trusted_source(record_type: str, prov: Mapping[str, Any]) -> bool:
     return True
 
 
-def _read_checkpoint(path: Path) -> Checkpoint:
-    """Verify the file's checkpoint over its original bytes (T-UAS-097)."""
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        raise FileNotFoundError(f"Session log not found: {path}") from None
-    except OSError as e:
-        raise _UnreadableLog(e.errno, e.strerror or str(e), e.filename) from e
-    return verify(raw)
-
 
 def import_aw_session(
     path: str | Path, store: TraceStore, *, merge: bool = False
@@ -1151,17 +1180,23 @@ def import_aw_session(
     not set.
     """
     path = _resolve(path)
-    records, unusable, digest = _records(path)
+    # One read: the bytes the checkpoint covers are the bytes imported.
+    raw = _read_bytes(path)
+    checkpoint = verify(raw)
+    if checkpoint.state == INVALID:
+        # T-UAS-097: a bad checkpoint is refused, never read as unverified.
+        raise AwSessionFormatError(f"invalid session.checkpoint: {checkpoint.reason}")
+    records, unusable, digest = _records(raw)
     if not records:
         raise AwSessionFormatError(
             "no session.format header; an aw_session.jsonl file starts with one"
         )
     check_header(records[0])
-    checkpoint = _read_checkpoint(path)
-    if checkpoint.state == INVALID:
-        # T-UAS-097: a bad checkpoint is refused, never read as unverified.
-        raise AwSessionFormatError(f"invalid session.checkpoint: {checkpoint.reason}")
-    records = records[1:]
+    if checkpoint.state == VALID:
+        # The verified checkpoint is the last record: file metadata, not an event.
+        records = records[1:-1]
+    else:
+        records = records[1:]
     units = _source_units(records)
     times = _event_times(records, units)
 
@@ -1242,6 +1277,10 @@ def import_aw_session(
         elif record_type == HEADER_TYPE:
             # A source-native session.format record never replaces the header.
             builder.skipped[f"{record_type} (after the header)"] += 1
+        elif record_type == CHECKPOINT_TYPE:
+            # Not the file's checkpoint: verify() refuses a file with any other
+            # kind, so this is a legacy Agy engine step of the same name.
+            builder.skipped[f"{record_type} (legacy Agy step)"] += 1
         elif record_type not in _METADATA_TYPES:
             builder.skipped[record_type] += 1
 

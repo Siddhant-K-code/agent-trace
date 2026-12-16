@@ -73,8 +73,15 @@ class TestVerify(unittest.TestCase):
                 self.assertEqual(result.state, INVALID)
                 self.assertEqual(
                     result.reason,
-                    f"line {number} is not a record with a string type and object data",
+                    f"line {number} is not a record with a nonempty string type and object data",
                 )
+
+    def test_nan_and_an_empty_type_are_not_records(self):
+        for line in (b'{"type":"x","data":{"v":NaN}}\n', b'{"type":"","data":{}}\n'):
+            with self.subTest(line=line):
+                prefix = _HEADER + line
+                result = verify(prefix + checkpoint_line(prefix, 2))
+                self.assertEqual(result.state, INVALID)
 
     def test_a_large_event_count_is_out_of_range(self):
         line = checkpoint_line(_HEADER, 1).replace(b'"eventCount":1', b'"eventCount":9007199254740992')

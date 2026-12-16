@@ -30,7 +30,7 @@ ZIP archive (GitHub CLI 2.107.0). Fetch it through the API instead:
 
 ```bash
 id=$(gh api repos/<owner>/<repo>/actions/runs/<run-id>/artifacts \
-  --jq '.artifacts[] | select(.name == "uas.jsonl") | .id')
+  --jq '.artifacts[] | select(.name | endswith("uas.jsonl")) | .id')
 gh api repos/<owner>/<repo>/actions/artifacts/$id/zip > uas.jsonl
 agent-strace import uas.jsonl
 ```
@@ -111,15 +111,24 @@ reads the file's original bytes and checks it before it writes anything:
 | Invalid | Prints one line, exits 1 and writes nothing |
 
 The hash covers the bytes as stored, so CRLF line endings or extra spaces
-verify when the checkpoint was computed over them. A checkpoint is invalid
-when its digest or record count does not match, anything follows its line
-(even one blank line), its line does not end with LF, there are two, a line
-before it is blank or not a JSON record with a string `type` and object
-`data`, or it is malformed: extra or missing fields, a repeated member, an
-algorithm other than `sha256`, a digest that is not 64 lowercase hex digits,
-a `provenance` that is not the collector's `usage/aw_session.jsonl` with
-`index` equal to `eventCount`, or a checkpoint version other than 1. The
-error names the reason, for example:
+verify when the checkpoint was computed over them. Records are the file's
+LF-delimited lines, read from the same bytes that were verified; a CR inside
+a line is JSON whitespace. A checkpoint is invalid when its digest or record
+count does not match, anything follows its line (even one blank line), its
+line does not end with LF, there are two, a line before it is blank or not a
+JSON record with a nonempty string `type` and object `data` (`NaN` and
+`Infinity` are not JSON), or it is malformed: extra or missing fields, a
+repeated member, an algorithm other than `sha256`, a digest that is not 64
+lowercase hex digits, a `provenance` that is not the collector's
+`usage/aw_session.jsonl` with `index` equal to `eventCount`, or a checkpoint
+version other than 1. So is a file with a line that names `session.checkpoint`
+but is not JSON, such as a download cut short inside the checkpoint, or a
+record with more than one `type` member when one of them is
+`session.checkpoint`. A legacy Agy engine step of the same type (from
+`agent-stdio.log`, with empty `data` or `step_type: checkpoint`) is not a
+checkpoint, as in gh-aw's own verifier; it is counted as
+`session.checkpoint (legacy Agy step)`. The error names the reason, for
+example:
 
 ```
 Cannot import uas.jsonl: invalid session.checkpoint: digest mismatch: the checkpoint records a3632efd898f…, the bytes before it hash to 81f3919d76a4…
@@ -248,13 +257,13 @@ else, such as the agent's own event stream, is counted as
 
 | Field | From | Holds |
 |---|---|---|
-| `graders` | `grader.result` with phase `conclusion`, joined with `grader.manifest` | One entry per grader ID, the latest result: `id`, `name`, `source`, `status` (`pass`, `fail`, `unavailable`, `error` or `observed`), `value`, `unit`, `passed`, a `message` cut at 500 characters, `implementation` (`id`, `version`, and the first 16 hex digits of a custom grader's source digest as `digest_prefix`) and `evidence` (`mode`, `interpretation`, `sampleSize`), plus the manifest's `direction`, `threshold`, `min`, `max` and `enabled`. Up to 200; more are counted in `graders_omitted` |
+| `graders` | `grader.result` from the `grader` component in the `conclusion` phase, joined with `grader.manifest` from the same source | One entry per grader ID, the latest result: `id`, `name`, `source`, `status` (`pass`, `fail`, `unavailable`, `error` or `observed`), `value`, `unit`, `passed`, `threshold`, `severity`, and a `message` and `error`, each redacted and then cut at 500 characters, `implementation` (`id`, `version`, and the first 16 hex digits of a custom grader's source digest as `digest_prefix`) and `evidence` (`mode`, `interpretation`, `sampleSize`), plus the manifest's `direction`, `threshold`, `min`, `max` and `enabled`. Up to 200; more are counted in `graders_omitted` |
 | `grader_run` | `grader.result` `run` | `grader_count`, `passed`, `failed`, `errors` |
-| `job_results` | `workflow.job_result` from the `workflow` component | Each job's `job`, `result` and `duration_ms` |
-| `threat_detection` | `detection.result` from the `detection` phase | `conclusion`, `job_result`, a categorical `reason`, and `prompt_injection`, `secret_leak`, `malicious_patch` |
+| `job_results` | `workflow.job_result` from the `workflow` component in the `conclusion` phase | Each job's `job`, `result` and `duration_ms`. Up to 50; more are counted in `job_results_omitted` |
+| `threat_detection` | `detection.result` from the `detection` component and phase | `conclusion`, `job_result`, a categorical `reason` (an empty one is kept), and `prompt_injection`, `secret_leak`, `malicious_patch` |
 | `runtime_outcome` | `firewall.agent_runtime_outcome` from AWF's protected `host-outcome.json` path only (T-UAS-094) | `outcome` (such as `exited`, `timed_out` or `cancelled`), `exit_code`, `agent_timeout_minutes` |
-| `routing_verdict` | `routing.observation` from the collector in the `conclusion` phase | `outcome` (`success`, `failure` or `skip`) and, with `skip`, its `reason` |
-| `safe_outputs` | `safe_output.execution` from the `safe_output` component, outside the agent phase | What the run applied: `type`, `status`, `staged`, `repository`, `number`, and a GitHub `url` without a query. Up to 50; more are counted in `safe_outputs_omitted` |
+| `routing_verdict` | `routing.observation` from the collector in the `conclusion` phase | `outcome` (`success`, `failure` or `skip`) and, with `skip`, its `reason` when it is one of the specification's: `cancelled`, `infrastructure`, `rate_limited`, `pair_mismatch`, `unknown_evidence` |
+| `safe_outputs` | `safe_output.execution` from the `safe_output` component, outside the agent phase | What the run applied: `type`, `status`, `staged`, `repository` (the record's `repo`), `number`, `error_code`, and an HTTPS `url` of printable ASCII up to 2,048 characters, without credentials, a query or a free-form fragment. Up to 50; more are counted in `safe_outputs_omitted` |
 
 A `null` grader value stays `null`: the grader recorded no measurement, which
 is not zero. A missing `routing_verdict` means no verdict, never a failure. A

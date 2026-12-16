@@ -60,8 +60,12 @@ class _DuplicateMember(ValueError):
     pass
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    # json.loads has already decoded escapes, so "a" and "a" collide here.
+    # json.loads has already decoded escapes, so "a" and "\u0061" collide here.
     seen: dict[str, Any] = {}
     for key, value in pairs:
         if key in seen:
@@ -71,19 +75,59 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _parse(line: bytes, *, strict_members: bool = False) -> Any:
-    """Decode one physical line; raise ``ValueError`` when it is not JSON."""
+    """Decode one physical line; raise ``ValueError`` when it is not JSON.
+
+    NaN and Infinity are not JSON, so they are refused as gh-aw refuses them.
+    """
     text = line.decode("utf-8")  # UnicodeDecodeError is a ValueError
     if strict_members:
-        return json.loads(text, object_pairs_hook=_no_duplicates)
-    return json.loads(text)
+        return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
+    return json.loads(text, parse_constant=_reject_constant)
 
 
-def _is_checkpoint(line: bytes) -> bool:
-    try:
-        record = _parse(line)
-    except (ValueError, RecursionError):
+def _type_members(line: bytes) -> tuple[Any, bool, bool]:
+    """Return ``(record, names_checkpoint, repeats_type)`` for one JSON line.
+
+    ``names_checkpoint`` is True when any top-level ``type`` member is the
+    string ``session.checkpoint``, even when a later member replaces it, and
+    ``repeats_type`` when the object has more than one string ``type``
+    member. Raises ``ValueError`` when the line is not JSON.
+    """
+    objects: list[list[tuple[str, Any]]] = []
+
+    def keep(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        objects.append(pairs)
+        return dict(pairs)
+
+    record = json.loads(line.decode("utf-8"), object_pairs_hook=keep,
+                        parse_constant=_reject_constant)
+    if not isinstance(record, dict):
+        return record, False, False
+    # The outermost object is the last one the decoder builds.
+    types = [value for key, value in objects[-1] if key == "type" and isinstance(value, str)]
+    return record, CHECKPOINT_TYPE in types, len(types) > 1
+
+
+def is_legacy_agy_step(record: Any) -> bool:
+    """Return whether ``record`` is a legacy Agy engine step named ``session.checkpoint``.
+
+    gh-aw's Agy engine once wrote its own step records under that type, from
+    ``agent-stdio.log``. They are agent events, not the file's checkpoint, and
+    gh-aw's verifier skips them the same way.
+    """
+    if not isinstance(record, dict) or record.get("type") != CHECKPOINT_TYPE:
         return False
-    return isinstance(record, dict) and record.get("type") == CHECKPOINT_TYPE
+    provenance = record.get("provenance")
+    data = record.get("data")
+    if not (
+        isinstance(provenance, dict)
+        and provenance.get("component") == "agent"
+        and provenance.get("phase") == "agent"
+        and provenance.get("path") == "agent-stdio.log"
+        and isinstance(data, dict)
+    ):
+        return False
+    return not data or data.get("step_type") == "checkpoint"
 
 
 def _whole(value: object) -> bool:
@@ -137,47 +181,71 @@ def _envelope_problem(line: bytes) -> tuple[str, str, int | None]:
     return "", digest, count
 
 
-def _lines(raw: bytes) -> list[tuple[int, bytes]]:
-    """Return each physical LF-delimited line with its start offset, without the LF.
-
-    A file that ends with LF has no empty last line here.
+def _lines(raw: bytes) -> list[tuple[int, bytes, bool]]:
+    """Return each physical LF-delimited line: its start offset, its bytes without
+    the LF, and whether an LF ends it. A file that ends with LF has no empty
+    last line here.
     """
-    lines: list[tuple[int, bytes]] = []
+    lines: list[tuple[int, bytes, bool]] = []
     start = 0
     size = len(raw)
     while start < size:
         end = raw.find(b"\n", start)
         if end < 0:
-            lines.append((start, raw[start:]))
+            lines.append((start, raw[start:], False))
             break
-        lines.append((start, raw[start:end]))
+        lines.append((start, raw[start:end], True))
         start = end + 1
     return lines
+
+
+def _might_name_checkpoint(line: bytes) -> bool:
+    # The type can only name the checkpoint when the text holds it or an escape.
+    return b"checkpoint" in line or b"\\u" in line
 
 
 def verify(raw: bytes) -> Checkpoint:
     """Return the checkpoint state of an aw_session file's original bytes.
 
     ``raw`` must be the file exactly as stored: hashing is over bytes, not
-    over decoded or re-serialized records.
+    over decoded or re-serialized records. The rules follow T-UAS-097 and
+    gh-aw's own verifier: a line that names ``session.checkpoint`` but is not
+    JSON, or names it in one of several ``type`` members, makes the file
+    invalid rather than unverified.
     """
     lines = _lines(raw)
-    marked = [i for i, (_, line) in enumerate(lines) if _is_checkpoint(line)]
-    if not marked:
+    found: list[int] = []
+    for number, (_, line, _) in enumerate(lines):
+        if not _might_name_checkpoint(line):
+            continue
+        try:
+            record, names_checkpoint, repeats_type = _type_members(line)
+        except (ValueError, RecursionError):
+            if b'"session.checkpoint"' in line:
+                return Checkpoint(INVALID, f"line {number + 1} names session.checkpoint "
+                                           "but is not valid JSON")
+            continue
+        if names_checkpoint and repeats_type:
+            return Checkpoint(INVALID, f"line {number + 1} has more than one type member")
+        if not isinstance(record, dict) or record.get("type") != CHECKPOINT_TYPE:
+            continue
+        if not is_legacy_agy_step(record):
+            found.append(number)
+    if not found:
         return Checkpoint(ABSENT)
-    if len(marked) > 1:
+    if len(found) > 1:
         return Checkpoint(INVALID, "the file has more than one session.checkpoint")
-    position = marked[0]
-    start, line = lines[position]
+    position = found[0]
+    start, line, terminated = lines[position]
     if position != len(lines) - 1:
         return Checkpoint(INVALID, "content follows the session.checkpoint")
-    if not raw.endswith(b"\n"):
+    if not terminated:
         return Checkpoint(INVALID, "the session.checkpoint line does not end with LF")
     problem, digest, count = _envelope_problem(line)
     if problem:
         return Checkpoint(INVALID, problem)
     messages = 0
-    for number, (_, before) in enumerate(lines[:position], start=1):
+    for number, (_, before, _) in enumerate(lines[:position], start=1):
         if not before.strip():
             return Checkpoint(INVALID, f"line {number} is blank in a checkpointed file")
         try:
@@ -186,11 +254,12 @@ def verify(raw: bytes) -> Checkpoint:
             return Checkpoint(INVALID, f"line {number} is not valid UTF-8 JSON")
         if not (
             isinstance(record, dict)
-            and isinstance(record.get("type"), str)
+            and isinstance(record.get("type"), str) and record["type"]
             and isinstance(record.get("data"), dict)
         ):
             return Checkpoint(
-                INVALID, f"line {number} is not a record with a string type and object data",
+                INVALID,
+                f"line {number} is not a record with a nonempty string type and object data",
             )
         messages += 1
     actual = hashlib.sha256(raw[:start]).hexdigest()
@@ -236,5 +305,6 @@ __all__ = [
     "INVALID",
     "VALID",
     "checkpoint_line",
+    "is_legacy_agy_step",
     "verify",
 ]

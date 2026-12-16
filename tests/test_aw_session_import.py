@@ -641,6 +641,70 @@ class TestCheckpoint(_ImportCase):
             prefix + checkpoint_line(prefix, 3), "line 4 is blank in a checkpointed file",
         )
 
+    def test_a_legacy_agy_step_is_not_the_checkpoint(self):
+        agy = {"type": "session.checkpoint", "data": {"step_type": "checkpoint"},
+               "provenance": {"component": "agent", "phase": "agent",
+                              "path": "agent-stdio.log", "index": 3}}
+        reply = _record("assistant.message", {"content": "done"}, 4,
+                        timestamp="2026-12-16T04:04:02Z")
+        # Without a final checkpoint: unverified, and the step is counted.
+        sid, _ = self._import(self._write_bytes(
+            b"".join(_canonical(r).encode() + b"\n" for r in [*_RUN, agy, reply])
+        ))
+        events = self.store.load_events(sid)
+        self.assertEqual(events[0].data["source_checkpoint"], {"state": "absent"})
+        self.assertEqual(
+            events[-1].data["skipped_records"], {"session.checkpoint (legacy Agy step)": 1},
+        )
+        self.assertEqual(len(self._of(events, EventType.ASSISTANT_RESPONSE)), 1)
+
+    def test_a_legacy_agy_step_before_the_checkpoint_verifies(self):
+        agy = {"type": "session.checkpoint", "data": {},
+               "provenance": {"component": "agent", "phase": "agent",
+                              "path": "agent-stdio.log", "index": 3}}
+        code, out, err = self._cli(self._write_bytes(_checkpointed([*_RUN, agy])))
+        self.assertEqual(code, 0, err)
+        self.assertIn("…, 4 records\n", err + out)
+
+    def test_a_cut_checkpoint_line_is_refused(self):
+        # A download cut inside the checkpoint's last member. A cut before its
+        # "type" leaves nothing that names it, as for gh-aw's own verifier.
+        raw = _checkpointed(_RUN)
+        self.assert_refused(
+            raw[:-2], "line 4 names session.checkpoint but is not valid JSON",
+        )
+
+    def test_a_checkpoint_hidden_behind_a_second_type_is_refused(self):
+        line = (b'{"type":"session.checkpoint","type":"user.message","data":{},'
+                b'"provenance":{"component":"agent","phase":"agent","path":"p","index":9}}\n')
+        prefix = b"".join(_canonical(r).encode() + b"\n" for r in _RUN)
+        self.assert_refused(prefix + line, "line 4 has more than one type member")
+
+    def test_a_carriage_return_inside_a_record_is_imported_as_verified(self):
+        # JSON allows CR as whitespace; only LF ends a record.
+        prompt = b'{"type":"user.message",\r"data":{"content":"cr"},"provenance":{"component":"agent","phase":"agent","path":"agent-session.jsonl","index":2}}\n'
+        prefix = b"".join(_canonical(r).encode() + b"\n" for r in _RUN) + prompt
+        code, out, err = self._cli(self._write_bytes(prefix + checkpoint_line(prefix, 4)))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("unreadable", err + out)
+        events = self.store.load_events("run-1")
+        self.assertEqual(
+            [e.data["prompt"] for e in self._of(events, EventType.USER_PROMPT)],
+            ["fix the build", "cr"],
+        )
+
+    def test_the_session_id_digest_is_unchanged_for_crlf_files(self):
+        records = [_header(), _record("user.message", {"content": "hi"}, 0, timestamp=1)]
+        lf = "".join(json.dumps(r) + "\n" for r in records).encode()
+        first = self.tmp / "lf.jsonl"
+        first.write_bytes(lf)
+        second = self.tmp / "crlf.jsonl"
+        second.write_bytes(lf.replace(b"\n", b"\r\n"))
+        sid_lf, _ = self._import(first)
+        other = TraceStore(str(self.tmp / "other"), use_workspace_env=False)
+        sid_crlf, _ = self._import(second, store=other)
+        self.assertEqual(sid_lf, sid_crlf)
+
     def test_malformed_checkpoints_are_refused(self):
         cases = [
             (lambda r: r["data"].update(version=2),
@@ -773,8 +837,8 @@ class TestRunOutcome(_ImportCase):
             end["job_results"], [{"job": "agent", "result": "success", "duration_ms": 144000}],
         )
         self.assertEqual(end["threat_detection"], {
-            "conclusion": "success", "job_result": "success", "prompt_injection": False,
-            "secret_leak": False, "malicious_patch": False,
+            "conclusion": "success", "job_result": "success", "reason": "",
+            "prompt_injection": False, "secret_leak": False, "malicious_patch": False,
         })
         self.assertEqual(end["runtime_outcome"], {
             "outcome": "timed_out", "exit_code": 124, "agent_timeout_minutes": 10,
@@ -803,7 +867,7 @@ class TestRunOutcome(_ImportCase):
             self._from("safe_output.execution", {
                 "type": "add_comment", "status": "success",
                 "url": "https://github.com/octo/repo/issues/1#issuecomment-9",
-                "repository": "octo/repo", "number": 1,
+                "repo": "octo/repo", "number": 1,
             }, "safe_output", "safe_outputs", "safe-output-executions.jsonl"),
             self._from("safe_output.execution", {
                 "type": "add_comment", "status": "failed",
@@ -823,6 +887,77 @@ class TestRunOutcome(_ImportCase):
         self.assertEqual(end["safe_outputs"][1], {"type": "add_comment", "status": "failed"})
         self.assertEqual(len(end["safe_outputs"]), 50)
         self.assertEqual(end["safe_outputs_omitted"], 10)
+
+    def test_grader_errors_and_severity_are_kept(self):
+        result = self._from("grader.result", {"results": [
+            {"id": "x", "status": "error", "value": None, "passed": None,
+             "error": "grader x runtime error: boom", "severity": "high", "threshold": 0.5},
+        ]}, "grader", "conclusion", "usage/graders/grader_results.json")
+        grade = self._end([result])["graders"][0]
+        self.assertEqual(grade["error"], "grader x runtime error: boom")
+        self.assertEqual(grade["severity"], "high")
+        self.assertEqual(grade["threshold"], 0.5)
+
+    def test_a_grader_message_is_redacted_before_it_is_cut(self):
+        message = "x" * 480 + " " + _TOKEN
+        result = self._from("grader.result", {"results": [
+            {"id": "x", "status": "unavailable", "message": message},
+        ]}, "grader", "conclusion", "usage/graders/grader_results.json")
+        grade = self._end([result])["graders"][0]
+        self.assertNotIn("ghp_", grade["message"])
+        self.assertLessEqual(len(grade["message"]), 500)
+
+    def test_grades_are_bounded(self):
+        result = self._from("grader.result", {"results": [
+            {"id": f"g{i}", "status": "pass", "value": i} for i in range(205)
+        ]}, "grader", "conclusion", "usage/graders/grader_results.json")
+        end = self._end([result])
+        self.assertEqual(len(end["graders"]), 200)
+        self.assertEqual(end["graders_omitted"], 5)
+
+    def test_a_manifest_or_detection_from_another_component_is_not_kept(self):
+        end = self._end([
+            self._from("grader.manifest", {"graders": [{"id": "a", "threshold": 1}]},
+                       "agent", "conclusion", "x.json"),
+            self._from("detection.result", {"conclusion": "success"},
+                       "agent", "detection", "x.json"),
+        ])
+        self.assertNotIn("threat_detection", end)
+        self.assertEqual(end["skipped_records"], {
+            "detection.result (unexpected source)": 1,
+            "grader.manifest (unexpected source)": 1,
+        })
+
+    def test_a_routing_reason_outside_the_specification_is_dropped(self):
+        end = self._end([self._from(
+            "routing.observation", {"outcome": "skip", "reason": "something else"},
+            "collector", "conclusion", "usage/aw_session.jsonl",
+        )])
+        self.assertEqual(end["routing_verdict"], {"outcome": "skip"})
+
+    def test_job_results_are_bounded(self):
+        jobs = [self._from("workflow.job_result", {"jobId": f"j{i}", "result": "success"},
+                           "workflow", "conclusion", "usage/aw_session.jsonl", i)
+                for i in range(55)]
+        end = self._end(jobs)
+        self.assertEqual(len(end["job_results"]), 50)
+        self.assertEqual(end["job_results_omitted"], 5)
+
+    def test_safe_output_error_code_and_unsafe_urls(self):
+        end = self._end([
+            self._from("safe_output.execution", {
+                "type": "create_issue", "status": "failed", "errorCode": "forbidden",
+                "url": "https://github.com/octo/repo/issues/2‮",
+            }, "safe_output", "safe_outputs", "safe-output-executions.jsonl"),
+            self._from("safe_output.execution", {
+                "type": "create_issue", "status": "success",
+                "url": "https://github.com/" + "a" * 3000,
+            }, "safe_output", "safe_outputs", "safe-output-executions.jsonl", 1),
+        ])
+        self.assertEqual(end["safe_outputs"], [
+            {"type": "create_issue", "status": "failed", "error_code": "forbidden"},
+            {"type": "create_issue", "status": "success"},
+        ])
 
     def test_safe_output_requests_from_the_agent_are_not_outcomes(self):
         end = self._end([self._from(
