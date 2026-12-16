@@ -34,7 +34,7 @@ inputs:
     description: Post or update an agent session summary on the pull request. auto posts on pull_request and pull_request_target events when github-token is set, and a failed post is a warning that leaves the result unchanged. true posts on any event and a failed post fails the step. false never posts. With review, a pull request with no session gets a comment only when a review note or Entire checkpoints were read, review-commits or review-otel-logs evidence shows agent involvement, or the review-disclosure check fails.
     default: "auto"
   github-token:
-    description: GitHub token used to post the PR comment, in a merge queue to read the pull request a gh-readonly-queue branch tests, and with cognitive-debt-team to read the reviews of merged pull requests. The default workflow token needs pull-requests write permission to post, and pull-requests read to read reviews.
+    description: GitHub token used to post the PR comment, with publish-pr-artifact to publish the review to the pull request's Artifacts tab, in a merge queue to read the pull request a gh-readonly-queue branch tests, and with cognitive-debt-team to read the reviews of merged pull requests. The default workflow token needs pull-requests write permission to post or publish, and pull-requests read to read reviews.
     default: ${{ github.token }}
   run-eval:
     description: Run agent-strace eval. auto runs it only when the config file exists. true always runs it, false never does.
@@ -80,6 +80,9 @@ inputs:
     default: ""
   review-approvals:
     description: true also reads the GitHub pull request's reviews and commits into the change record's approval block, with whether someone other than the author, the commit authors and the session operators approved its head. Give the job pull-requests read permission. Approvals usually come after the pull request opens, so a pull_request run usually records none; run it on merge_group, or on pull_request_review with types submitted. It never changes the check result. true or false.
+    default: "false"
+  publish-pr-artifact:
+    description: true also publishes the review Markdown (review.md) to the pull request's Artifacts tab, a GitHub public preview, as the artifact agent-trace review tied to the head commit the run reviewed. It shows the commit, the recorded checks with their last result and the files changed after them, and the review. It holds no trace, prompt or command string. When the pull request's head moved on before the run published, it publishes nothing, so a late run never looks like it covers a newer push. Give the job pull-requests write permission. Runs on pull_request, pull_request_target, pull_request_review and pull_request_review_comment events; forks are skipped. A report that is not published is a warning and never changes the check result. The PR comment and the workflow artifacts are unchanged. true or false.
     default: "false"
   cognitive-debt:
     description: Cognitive debt report for the review session. false skips it, report adds it to the review, check also fails the check unless the result is a pass. Status unknown is never a pass. auto (the default) is false on pull_request, pull_request_target and merge_group and report on any other event; cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge, or use cognitive-debt-team on a schedule.
@@ -143,6 +146,9 @@ outputs:
   evidence-artifact-url:
     description: URL of the agent-trace-pr-evidence artifact. Empty if the upload did not happen.
     value: ${{ steps.upload-evidence.outputs.artifact-url }}
+  pr-artifact-url:
+    description: URL of the agent-trace review artifact in the pull request's Artifacts tab, with publish-pr-artifact. Empty if it was not published.
+    value: ${{ steps.review.outputs.pr-artifact-url }}
 
 runs:
   using: composite
@@ -300,6 +306,7 @@ runs:
         REVIEW_CI_CHECKS: ${{ inputs.review-ci-checks }}
         REVIEW_COVERAGE: ${{ inputs.review-coverage }}
         REVIEW_APPROVALS: ${{ inputs.review-approvals }}
+        PUBLISH_PR_ARTIFACT: ${{ inputs.publish-pr-artifact }}
         REVIEW_POST_COMMENT: ${{ steps.resolve.outputs.post-pr-comment }}
         PR_COMMENT_FAILURE: ${{ steps.resolve.outputs.comment-failure }}
         COGNITIVE_DEBT_MODE: ${{ inputs.cognitive-debt }}
