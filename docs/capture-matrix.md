@@ -192,6 +192,7 @@ Coverage is **partial**, and the entry is **unverified**: runs with OpenCode 2.4
   - OpenCode sessions have no end. Each run (the agent's work on one prompt or one background subagent result) is recorded as a start and end pair, so a session that is still running shows as active and a later run resumes it.
   - A subagent session is linked to its parent only when the parent session is recorded too.
   - Model steps follow the event schema and token fields of OpenCode 2.5.1, checked against its API description and a 2.5.1 session's messages; no recording of the step events has been added as a fixture.
+  - A session that records model steps is priced from them alone, as for Codex. An OpenCode session resumes across runs, so in a session whose earlier runs were recorded before the plugin sent model steps, those runs add no tokens.
 
 ## Entire checkpoints
 
