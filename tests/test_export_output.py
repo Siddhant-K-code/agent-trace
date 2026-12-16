@@ -56,6 +56,7 @@ FILE_EXPORTS = (
     ("--format", "otlp-genai"),
     ("--format", "temporal"),
     ("--format", "eu-ai-act"),
+    ("--format", "aw-session"),
     ("--anonymize",),
 )
 

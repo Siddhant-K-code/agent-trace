@@ -1,4 +1,4 @@
-# Import GitHub Agentic Workflows runs
+# GitHub Agentic Workflows sessions
 
 [GitHub Agentic Workflows](https://github.github.com/gh-aw/) (gh-aw) writes each
 run as one `aw_session.jsonl` file in the run's `usage` artifact. The file
@@ -10,6 +10,11 @@ and stores the run as an agent-strace session, so `replay`, `explain`, `cost`,
 `health`, evidence packets and `export --format otlp|otlp-genai` work on it.
 It verifies the file's [checkpoint](#the-checkpoint) and keeps the run's
 [grader results and outcome](#grades-and-run-outcome).
+
+`agent-strace export --format aw-session` goes the other way: it writes a
+session that agent-strace recorded, from any coding agent, as an
+`aw_session.jsonl` file that gh-aw's graders read. See
+[Export a session for gh-aw](#export-a-session-for-gh-aw).
 
 ## Import a run
 
@@ -283,7 +288,114 @@ gateway, guardrail and inventory records, `safe_output.request`,
 record after the header. Lines that are not JSON objects are counted as
 `(unreadable line)`.
 
-Not supported: writing `aw_session.jsonl`, the compact profile (specification
-section 3.8), the context research records (`context.*`, compaction and
-history retrieval), and modelling MCP gateway or firewall payloads beyond
-their provenance.
+Not supported: the compact profile (specification section 3.8), the context
+research records (`context.*`, compaction and history retrieval), and
+modelling MCP gateway or firewall payloads beyond their provenance.
+
+## Export a session for gh-aw
+
+`agent-strace export --format aw-session` writes a session as an
+`aw_session.jsonl` file: file-format version 1, specification draft 2.21.0.
+It works for a session from any capture path: hooks, plugins, the proxy or an
+import. gh-aw's tools then read a session recorded on a laptop, outside
+GitHub Actions. `gh aw graders run` computes gh-aw's deterministic graders on
+it, one grader per run, with no network access:
+
+```bash
+agent-strace export <session-id> --format aw-session -o aw_session.jsonl
+printf -- '---\non: workflow_dispatch\n---\n# Grade local sessions\n' > grade.md
+for grader in tool-success-rate tool-failure-count loops execution-step-count execution-duration tool-result-coverage; do
+  gh aw graders run grade.md "$grader" < aw_session.jsonl
+done
+```
+
+`graders run` needs a workflow file whose frontmatter has `on:`. Its default
+graders are enabled without listing them; list others under `graders:`. It
+prints one JSON result per grader, with `status` `pass`, `fail` or
+`unavailable`.
+
+For a session captured by hooks that see tool calls but not model requests,
+export prints:
+
+```
+aw_session export written to aw_session.jsonl
+  201 records and a session.checkpoint
+  No model request recorded its token usage: gh-aw's step, duration and context graders will be unavailable
+```
+
+Without `--output` the file goes to stdout, so it can be piped:
+`agent-strace export <session-id> --format aw-session | gh aw graders run grade.md loops`.
+The summary goes to stderr. The file is written as bytes: the checkpoint
+covers them exactly.
+
+### What is written
+
+| agent-strace event | Unified record |
+|---|---|
+| `session_start` | `session.init`: `sessionId`, `sourceEngine` (the engine or the agent that captured it), `model`, `agentVersion` |
+| `user_prompt` | `user.message` `content` |
+| `assistant_response` | `assistant.message` `content` and `model`; also `usage.report` when it recorded token usage |
+| `llm_response` with token usage | `usage.report` |
+| `tool_call` | `tool.execution_start`: `toolCallId` (the `tool_use_id`, else the event ID), `toolName`, `input`, `command`, `mcpServerName` |
+| `tool_result`, or `error` from a tool | `tool.execution_complete` with its call's `toolCallId`, `output`, `durationMs`, `exitCode` and `status`. `success` is written only when the trace recorded an outcome; an `error` is `success: false` with its `error` text |
+| other `error` | `session.error` `message` and `errorType` |
+| `session_end` | `session.result`: `status`, `durationMs`, `numTurns`, and `totalCostUsd` only when the agent reported a cost |
+
+The file starts with the `session.format` header and ends with a
+`session.checkpoint` over the bytes before it. Each record is RFC 8785
+canonical JSON on one line. Each event record has `component: agent`,
+`phase: agent`, the path `agent-strace/events.ndjson` and a dense `index`, so
+gh-aw counts it as the main agent's work. An event imported from a gh-aw file
+keeps its phase, such as `detection`, which the graders leave out. A subagent's
+events carry its `agentId`.
+
+Nothing is invented:
+
+- A record has a `timestamp` only when the event recorded one. A time that
+  an import inferred is not written.
+- A model request's `usage.report` comes only from token counts the request
+  recorded, never from the size estimates `cost` falls back to. A message
+  recorded on several events is one request. `durationMs` is written only
+  when the request's duration was recorded.
+- `inputTokens` is the whole input, cache reads and writes included, with
+  `inputTokensIncludeCache: true` and the cache counters beside it.
+
+A record that RFC 8785 cannot represent, such as one holding an infinite
+number, is left out and counted. Not exported: `file_read`, `file_write`,
+`decision`, `llm_request` and subagent start and stop events, and the
+session's working directory. The file holds the session's prompts, responses,
+tool inputs and outputs, as `export --format json` does; text was redacted
+when it was captured.
+
+### What gh-aw's graders return
+
+These results come from gh-aw v1.4.8 and v1.4.13 on exported files. On a
+session whose model requests recorded token usage and durations,
+`tool-success-rate`, `tool-failure-count`, `retries`, `loops`,
+`trajectory-efficiency`, `execution-step-count`, `execution-duration`,
+`working-set-rebuild-factor`, `context-growth`, `artifact-production`,
+`event-entropy-rate`, `lempel-ziv-trajectory-complexity` and
+`tool-result-coverage` return values. The rest are `unavailable`: they need
+evidence only a gh-aw run has, such as the firewall's request records,
+harness retries or declared objectives.
+
+- Without recorded token usage, as with hooks that see tool calls but not
+  model requests, `execution-step-count`, `execution-duration`,
+  `working-set-rebuild-factor` and `context-growth` are `unavailable`. So is
+  `execution-duration` when any request recorded no duration.
+- A grader with nothing to measure can still return a number: with no tool
+  calls, `tool-success-rate` is `1`. Read it beside `tool-result-coverage`
+  and `execution-step-count`.
+- `context-growth` and `working-set-rebuild-factor` read `inputTokens` as
+  written. agent-strace writes the whole input, so on a Claude session they
+  measure the whole context. gh-aw's own Claude runs record only the uncached
+  input there, so the two are not comparable.
+- gh-aw v1.4.8, the latest stable release, enables 10 default graders and does
+  not check the checkpoint. v1.4.9 and later enable 70 and refuse a file whose
+  checkpoint does not verify.
+
+The output passes gh-aw's `validate_session.cjs unified` validator. A gh-aw
+run imported and exported again got the same `tool-success-rate`,
+`tool-failure-count`, `trajectory-efficiency`, `execution-step-count`,
+`execution-duration` and `tool-result-coverage` from v1.4.13 as gh-aw
+recorded for the run.

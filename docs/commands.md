@@ -1526,7 +1526,7 @@ its comments follow a redirect only to the same scheme, host and port.
 
 ### `export`
 ```
-agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act]
+agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|aw-session]
                     [--endpoint URL] [--header 'NAME: VALUE'] [--service-name NAME]
                     [--protocol http/json|http/protobuf] [--agent-id ID]
                     [--include-subagents] [--anonymize] [--output FILE]
@@ -1536,6 +1536,14 @@ agent-strace export [<session-id> | --since Nd] [--scores] [--metrics]
                     [--backend otlp|langfuse]
 ```
 Export a session. See [production.md](production.md) for per-backend OTLP setup.
+
+`--format aw-session` writes the session as a GitHub Agentic Workflows
+`aw_session.jsonl` file (Unified Agent Session file-format version 1, ending
+in a `session.checkpoint`), to `--output` or to stdout, so
+`gh aw graders run` can grade a session recorded outside GitHub Actions. It
+prints how many records it wrote, how many model requests recorded token
+usage, and the events it did not export. See
+[Export a session for gh-aw](gh-aw.md#export-a-session-for-gh-aw).
 
 `--format otlp-genai` writes OTLP/HTTP JSON that follows the OpenTelemetry
 GenAI semantic conventions, with additive OpenInference attributes: an
