@@ -49,6 +49,8 @@ LABELS = ("pass", "fail")
 # A str never holds a valid surrogate pair as two code points, so any
 # surrogate code point is a lone one, which UTF-8 cannot encode.
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+# Deeper values are replaced, so json.dumps never hits the recursion limit.
+_MAX_DEPTH = 200
 
 
 @dataclass
@@ -92,6 +94,7 @@ class _Builder:
         self.summary = ExportSummary()
         self.steps: list[dict[str, Any]] = []
         self.call_steps: dict[int, dict[str, Any]] = {}
+        self.calls_with_outcome: set[int] = set()
         self.outcome_calls = correlate_tool_events(events).outcome_calls
         self.question = ""
         self.model = ""
@@ -122,6 +125,9 @@ class _Builder:
 
     def user_prompt(self, event: TraceEvent) -> None:
         prompt = event.data.get("prompt")
+        if isinstance(prompt, (Mapping, list)) and prompt:
+            # Some imports keep a prompt's content blocks; keep them as JSON text.
+            prompt = json.dumps(prompt, ensure_ascii=False, default=str)
         if not isinstance(prompt, str) or not prompt:
             self.summary.skipped["user_prompt (no prompt text)"] += 1
             return
@@ -195,8 +201,9 @@ class _Builder:
         fields = self._outcome_fields(event)
         call = self.outcome_calls.get(position)
         step = self.call_steps.get(call) if call is not None else None
-        if step is not None and not any(key in step for key in ("observation", "is_error")):
+        if step is not None and call not in self.calls_with_outcome:
             step.update(fields)
+            self.calls_with_outcome.add(call)
             self.summary.results_on_calls += 1
             return
         tool = _text(event.data.get("tool_name"))
@@ -238,9 +245,14 @@ class _Builder:
             elif kind == EventType.TOOL_RESULT:
                 self.tool_outcome(position, event)
             elif kind == EventType.ERROR:
-                # A tool's error pairs with its call or names the tool; any other
-                # error, such as a failed model request, is the session's.
-                if position in self.outcome_calls or _text(event.data.get("tool_name")):
+                # A tool's error pairs with its call or names the tool or call,
+                # as aw-session reads it; any other error, such as a failed model
+                # request, is the session's.
+                if (
+                    position in self.outcome_calls
+                    or _text(event.data.get("tool_use_id"))
+                    or _text(event.data.get("tool_name"))
+                ):
                     self.tool_outcome(position, event)
                 else:
                     self.session_error(event)
@@ -250,21 +262,26 @@ class _Builder:
                 self.summary.skipped[kind.value] += 1
 
 
+def _clean_text(value: str, replaced: Counter[str]) -> str:
+    if _LONE_SURROGATE.search(value):
+        replaced["lone surrogate"] += 1
+        return _LONE_SURROGATE.sub("\ufffd", value)
+    return value
+
+
 def _clean(value: Any, replaced: Counter[str], depth: int = 0) -> Any:
     """Return ``value`` with text UTF-8 can encode and numbers JSON can hold."""
-    if depth > 200:
-        raise ValueError("event data nested too deeply to export")
+    if depth > _MAX_DEPTH:
+        replaced["value nested too deeply"] += 1
+        return None
     if isinstance(value, str):
-        if _LONE_SURROGATE.search(value):
-            replaced["lone surrogate"] += 1
-            return _LONE_SURROGATE.sub("�", value)
-        return value
+        return _clean_text(value, replaced)
     if isinstance(value, float) and not math.isfinite(value):
         replaced["non-finite number"] += 1
         return None
     if isinstance(value, Mapping):
         return {
-            _clean(str(key), replaced, depth + 1): _clean(item, replaced, depth + 1)
+            _clean_text(str(key), replaced): _clean(item, replaced, depth + 1)
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):

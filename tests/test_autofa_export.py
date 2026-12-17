@@ -174,6 +174,44 @@ class TestRow(unittest.TestCase):
         self.assertIn("first", texts)
         self.assertIn("second", texts)
 
+    def test_ambiguous_outcomes_stay_off_the_call(self):
+        # Two results for one call are ambiguous, so neither is the call's.
+        events = [
+            TraceEvent(EventType.TOOL_CALL, T0, event_id="c1",
+                       data={"tool_name": "Bash", "tool_use_id": "t1"}),
+            TraceEvent(EventType.TOOL_RESULT, T0 + 1, parent_id="c1", data={"tool_use_id": "t1"}),
+            TraceEvent(EventType.TOOL_RESULT, T0 + 2, parent_id="c1", data={"tool_use_id": "t1"}),
+        ]
+        _, row, summary = _row(events)
+        self.assertNotIn("observation", row["steps"][0])
+        self.assertEqual(summary.results_on_calls, 0)
+        self.assertEqual(summary.steps["tool result (no call)"], 2)
+        self.assertIn("tool call 1 (0 with their result or error)", summary_lines(summary))
+
+    def test_an_error_naming_a_call_is_a_tool_outcome(self):
+        # As aw-session reads it: a tool_use_id makes an error a tool's, even
+        # when no recorded call pairs with it.
+        events = [TraceEvent(EventType.ERROR, T0, data={"tool_use_id": "t9", "error": "denied"})]
+        _, row, _ = _row(events)
+        self.assertEqual(row["steps"], [{"source": "tool", "is_error": True, "observation": "denied"}])
+
+    def test_a_structured_prompt_is_kept_as_json_text(self):
+        blocks = [{"type": "text", "text": "fix it"}]
+        events = [TraceEvent(EventType.USER_PROMPT, T0, data={"prompt": blocks})]
+        _, row, _ = _row(events)
+        self.assertEqual(json.loads(row["question"]), blocks)
+        self.assertEqual(json.loads(row["steps"][0]["message"]), blocks)
+
+    def test_deeply_nested_data_is_replaced_not_raised(self):
+        deep = current = {}
+        for _ in range(300):
+            current["x"] = {}
+            current = current["x"]
+        events = [TraceEvent(EventType.TOOL_CALL, T0, data={"tool_name": "t", "arguments": deep})]
+        raw, _, summary = _row(events)
+        json.loads(raw)
+        self.assertEqual(summary.replaced["value nested too deeply"], 1)
+
     def test_sidechain_steps_name_their_agent(self):
         events = [TraceEvent(EventType.ASSISTANT_RESPONSE, T0,
                              data={"text": "sub", "is_sidechain": True, "agent_id": "a1"})]
