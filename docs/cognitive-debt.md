@@ -117,7 +117,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.139.0
+      - uses: Siddhant-K-code/agent-trace@v0.140.0
         with:
           cognitive-debt-team: "true"
           cognitive-debt-window: "30d"
