@@ -868,8 +868,43 @@ def _export_aw_session(
     return 0
 
 
+def _export_autofa(
+    args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
+) -> int:
+    """Write the session as one AutoFA trajectory JSONL row, to --output or stdout."""
+    from .autofa_export import session_to_autofa, summary_lines
+
+    # Tool pairing reads each event's data, so a session with a non-object one
+    # is refused in one line, as aw-session refuses it.
+    require_object_event_data(events, session_id=session_id)
+    raw, summary = session_to_autofa(
+        events, store.load_meta(session_id), session_id=session_id,
+        label=getattr(args, "label", None),
+    )
+    output_path = getattr(args, "output", "") or ""
+    if output_path:
+        try:
+            with open(output_path, "wb") as f:
+                f.write(raw)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(f"AutoFA row written to {output_path} (experimental)\n")
+    else:
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            sys.stdout.flush()
+            buffer.write(raw)
+            buffer.flush()
+        else:
+            sys.stdout.write(raw.decode("utf-8"))
+        sys.stderr.write("AutoFA row written to stdout (experimental)\n")
+    sys.stderr.write(summary_lines(summary))
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
-    """Export a session to JSON, CSV, OTLP or a gh-aw aw_session file."""
+    """Export a session to JSON, CSV, OTLP, a gh-aw aw_session file or an AutoFA row."""
     # Check --endpoint, --header, --protocol, --agent-id and the window
     # flags before routing and before anything is read or written, so a bad
     # value costs one line and exit status 1.
@@ -893,6 +928,9 @@ def cmd_export(args: argparse.Namespace) -> int:
     if problem:
         sys.stderr.write(f"{problem}\n")
         return 1
+    if getattr(args, "label", None) is not None and getattr(args, "format", "") != "autofa":
+        sys.stderr.write("--label is used only with --format autofa\n")
+        return 1
 
     # Route to Langfuse/OTLP export when --scores, --metrics, or --backend is set
     if getattr(args, "scores", False) or getattr(args, "metrics", False) or getattr(args, "backend", None):
@@ -900,9 +938,9 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     # Route to anonymized export when --anonymize is set
     if getattr(args, "anonymize", False):
-        if getattr(args, "format", "") == "aw-session":
+        if getattr(args, "format", "") in ("aw-session", "autofa"):
             sys.stderr.write(
-                "--anonymize is not used with --format aw-session; "
+                f"--anonymize is not used with --format {args.format}; "
                 "it writes anonymized JSON only\n"
             )
             return 1
@@ -933,6 +971,8 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     if args.format == "aw-session":
         return _export_aw_session(args, store, session_id, events)
+    if args.format == "autofa":
+        return _export_autofa(args, store, session_id, events)
 
     if args.format in ("json", "csv", "ndjson"):
         output_path = getattr(args, "output", "") or ""
@@ -2894,10 +2934,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = sub.add_parser("export", help="export a session")
     p_export.add_argument("session_id", nargs="?", help="session ID or prefix")
     p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
-                                               "aw-session"],
+                                               "aw-session", "autofa"],
                           default="json",
                           help="output format (temporal preserves an upstream activity parent span; aw-session "
-                               "writes a gh-aw Unified Agent Session file for gh aw graders run)")
+                               "writes a gh-aw Unified Agent Session file for gh aw graders run; autofa, "
+                               "experimental, writes one row of NVIDIA AutoFA's trajectory JSONL)")
+    p_export.add_argument("--label", choices=["pass", "fail"], default=None,
+                          help="with --format autofa: the session's outcome, written as is_correct and "
+                               "reward (pass is true and 1.0, fail is false and 0.0); without it AutoFA "
+                               "treats the outcome as unknown")
     p_export.add_argument("--endpoint",
                           help="OTLP/HTTP collector base URL for --format otlp, otlp-genai or temporal; "
                                "spans are POSTed to its /v1/traces path (e.g. http://localhost:4318)")
@@ -2951,7 +2996,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
-                          help="write the export to FILE (json, csv, ndjson, eu-ai-act and aw-session default to stdout; "
+                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, aw-session and autofa default "
+                               "to stdout; "
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",

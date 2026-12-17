@@ -1526,10 +1526,10 @@ its comments follow a redirect only to the same scheme, host and port.
 
 ### `export`
 ```
-agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|aw-session]
+agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|aw-session|autofa]
                     [--endpoint URL] [--header 'NAME: VALUE'] [--service-name NAME]
                     [--protocol http/json|http/protobuf] [--agent-id ID]
-                    [--include-subagents] [--anonymize] [--output FILE]
+                    [--include-subagents] [--anonymize] [--label pass|fail] [--output FILE]
 agent-strace export --format eu-ai-act --all [--since DURATION_OR_DATE]
                     [--until DURATION_OR_DATE] [--output FILE]
 agent-strace export [<session-id> | --since Nd] [--scores] [--metrics]
@@ -1544,6 +1544,32 @@ in a `session.checkpoint`), to `--output` or to stdout, so
 prints how many records it wrote, how many model requests recorded token
 usage, and the events it did not export. See
 [Export a session for gh-aw](gh-aw.md#export-a-session-for-gh-aw).
+
+`--format autofa` is experimental: its fields may change. It writes the
+session as one line of the standalone trajectory JSONL that NVIDIA AutoFA's
+generic file loader reads for failure discovery, to `--output` or to stdout.
+The row has AutoFA's identity columns (`model_id`, `benchmark` `agent-strace`,
+`problem_id` the session ID, `run_idx` 0), `question` (the first prompt) and
+`steps`: user and agent messages, one agent step per tool call with its
+result or error as the `observation`, and one environment step per error
+that is not a tool's. A step has `is_error` only when a failure was recorded
+and `exit_code` only when one was, and no step says a call succeeded.
+`--label pass` or `--label fail` writes `is_correct` and `reward` (true and
+1.0, or false and 0.0). Without `--label` the outcome is unknown to AutoFA,
+and discovery needs failed rows. `--label` is refused with any other format,
+and `--anonymize` with this one. Build a dataset with one line per session:
+
+```
+agent-strace export <session-id> --format autofa --label fail >> rollouts.jsonl
+```
+
+AutoFA's JSONL loader takes the model and benchmark from an
+`eval_metadata.json` in the same folder, such as
+`{"model": "claude-sonnet-4-6", "benchmark": "agent-strace"}`, not from each
+row; without it they are `unknown` and `gym`. The row holds prompts,
+responses, tool arguments and results as stored, after agent-strace's
+redaction, and AutoFA's discovery sends trace content to the model provider
+it is configured to use. Read the file before you share it.
 
 `--format otlp-genai` writes OTLP/HTTP JSON that follows the OpenTelemetry
 GenAI semantic conventions, with additive OpenInference attributes: an
