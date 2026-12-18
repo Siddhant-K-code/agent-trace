@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .aw_session_checkpoint import checkpoint_line
+from .aw_session_usage import MAX_SAFE_TOKENS, USAGE_TYPES, UsageCounts
 from .correlation import correlate_tool_events
 from .cost import usage_detail_with_cache
 from .event_data import event_id_of
@@ -199,13 +200,32 @@ def _agent_id(data: Mapping[str, Any]) -> str:
     return ""
 
 
-def _usage(data: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Return the request's recorded usage in the unified camelCase shape, or None.
+def _imported_usage(native: Mapping[str, Any], provider: str) -> dict[str, Any]:
+    """Recompute from the UAS observations, including for older stored imports."""
+    counts = UsageCounts.from_record(native, provider)
+    fields: dict[str, Any] = {}
+    whole = counts.inclusive_input
+    if whole is not None:
+        fields["inputTokens"] = whole
+        fields["inputTokensIncludeCache"] = True
+        if counts.output_tokens is not None and whole + counts.output_tokens <= MAX_SAFE_TOKENS:
+            fields["totalTokens"] = whole + counts.output_tokens
+    elif counts.input_tokens is not None:
+        # Reusing cost's partial sum would turn an unobserved count into zero.
+        fields["inputTokens"] = counts.input_tokens
+        if counts.inclusive is not None:
+            fields["inputTokensIncludeCache"] = counts.inclusive
+    if counts.read is not None:
+        fields["cacheReadInputTokens"] = counts.read
+    if counts.write is not None:
+        fields["cacheCreationInputTokens"] = counts.write
+    if counts.output_tokens is not None:
+        fields["outputTokens"] = counts.output_tokens
+    return fields
 
-    agent-strace's input count already includes cache reads and writes, so
-    the record says ``inputTokensIncludeCache: true`` and readers do not add
-    the cache counters again.
-    """
+
+def _usage(data: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return the request's recorded usage in the unified camelCase shape."""
     usage, has_input, has_output, has_cache = usage_detail_with_cache(data)
     if not (has_input or has_output):
         return None
@@ -356,7 +376,13 @@ class _Writer:
 
     def usage(self, event: TraceEvent) -> bool:
         """Write a ``usage.report`` when ``event`` recorded a request's token usage."""
-        usage = _usage(event.data)
+        native = event.data.get("native_usage")
+        provider = ""
+        if isinstance(native, Mapping) and _text(event.data.get("source_type")) in USAGE_TYPES:
+            provider = _text(event.data.get("provider"))
+            usage = _imported_usage(native, provider)
+        else:
+            usage = _usage(event.data)
         if usage is None:
             return False
         message_id = _usable_id(event.data.get("message_id"))
@@ -371,8 +397,10 @@ class _Writer:
         model = event_model(event.data)
         if model:
             data["model"] = model
-        # No "provider": agent-strace often records the hook surface under that
-        # key, and the unified field names the model provider.
+        # Only a UAS import supplies the model provider here. Hooks use this
+        # key for the capture surface.
+        if provider:
+            data["provider"] = provider
         if message_id:
             data["requestId"] = message_id
         purpose = _text(event.data.get("purpose"))

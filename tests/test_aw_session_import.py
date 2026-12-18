@@ -101,6 +101,35 @@ class _ImportCase(unittest.TestCase):
         ]
 
 
+class TestInputAccounting(_ImportCase):
+    def test_legacy_provider_defaults_and_explicit_flags(self):
+        # gh-aw #89265. Anthropic reports uncached input unless explicitly flagged.
+        cases = [
+            ("anthropic", 3, None, 26281),
+            ("anthropic", 26281, True, 26281),
+            ("openai", 25592, None, 26281),
+            ("github-copilot", 25592, None, 26281),
+            ("azure-openai", 25592, None, 26281),
+            ("", 25592, None, 26281),
+            ("openai", 3, False, 26281),
+        ]
+        records = [_header()]
+        for i, (provider, count, flag, _) in enumerate(cases):
+            usage = {"inputTokens": count, "cacheReadInputTokens": 25589,
+                     "cacheCreationInputTokens": 689, "outputTokens": 10}
+            if flag is not None:
+                usage["inputTokensIncludeCache"] = flag
+            records.append(_record("usage.report", {"provider": provider, "usage": usage}, i))
+        sid, _ = self._import(self._write(records))
+        events = self._of(self.store.load_events(sid), EventType.ASSISTANT_RESPONSE)
+        self.assertEqual(len(events), len(cases))
+        self.assertEqual(events[0].data["usage"]["input_tokens"], 3)
+        cost = estimate_cost(self.store, sid)
+        self.assertEqual(cost.input_tokens, sum(case[3] for case in cases))
+        self.assertEqual(cost.cache_read_tokens, len(cases) * 25589)
+        self.assertEqual(cost.cache_write_tokens, len(cases) * 689)
+
+
 class TestHeader(_ImportCase):
     def assert_refused(self, records, message):
         path = self._write(records)
@@ -246,7 +275,7 @@ class TestClaudeEngine(_ImportCase):
             a["key"]: next(iter(a["value"].values())) for a in chats[0]["attributes"]
         }
         self.assertEqual(attrs["gen_ai.response.id"], "req-1")
-        self.assertEqual(int(attrs["gen_ai.usage.input_tokens"]), 1400)
+        self.assertEqual(int(attrs["gen_ai.usage.input_tokens"]), 2400)
         self.assertEqual(int(attrs["gen_ai.usage.cache_read.input_tokens"]), 1000)
         self.assertEqual(int(attrs["gen_ai.usage.cache_write.input_tokens"]), 200)
         self.assertEqual(int(attrs["gen_ai.usage.output_tokens"]), 80)
@@ -259,7 +288,7 @@ class TestClaudeEngine(_ImportCase):
 
     def test_cost_uses_recorded_usage(self):
         result = estimate_cost(self.store, self.sid)
-        self.assertEqual(result.input_tokens, 1700)
+        self.assertEqual(result.input_tokens, 2700)
         self.assertEqual(result.cache_read_tokens, 1000)
         self.assertEqual(result.cache_write_tokens, 200)
         self.assertEqual(result.output_tokens, 120)
@@ -272,7 +301,7 @@ class TestClaudeEngine(_ImportCase):
         self.assertEqual(end.data["reported_cost_usd"], 0.0123)
         self.assertEqual(end.data["exit_code"], 0)
         # The result's usage is a snapshot; it adds nothing to the recorded total.
-        self.assertEqual(self.store.load_meta(self.sid).total_tokens, 1820)
+        self.assertEqual(self.store.load_meta(self.sid).total_tokens, 2820)
         self.assertEqual(self.store.load_meta(self.sid).total_duration_ms, 12000)
         self.assertEqual(recorded_session_status(self.events), "completed")
 
