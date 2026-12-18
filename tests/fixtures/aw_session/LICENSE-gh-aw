@@ -1,9 +1,12 @@
 pi_interleaved.jsonl in this directory is a verbatim copy of
 pkg/cli/testdata/subagent_attribution/pi-interleaved/aw_session.jsonl
-from github/gh-aw at commit 1d9b4b43897d2d462e12360dd0bcdedafbe1ba5e, and
+from github/gh-aw at commit 1d9b4b43897d2d462e12360dd0bcdedafbe1ba5e,
 session-checkpoint-vectors.json is a verbatim copy of
 docs/public/schemas/session-checkpoint-vectors.json from github/gh-aw at commit
-914deb6f3922a3e65b7d795e251bf50cae3cb6bb, both used under the license below.
+914deb6f3922a3e65b7d795e251bf50cae3cb6bb, and
+uas-external-producer.jsonl is a verbatim copy of
+actions/setup/js/fixtures/uas-external-producer.jsonl from github/gh-aw at
+v1.4.15. All three files are used under the license below.
 The other files here are original synthetic data.
 
 MIT License

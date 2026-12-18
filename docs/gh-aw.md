@@ -48,7 +48,7 @@ For a Claude-engine run (the skipped list is shortened here):
 
 ```
 Imported session claude-run-0001
-  8 tool calls, 14 LLM requests, 354149 tokens
+  8 tool calls, 14 LLM requests, 354166 tokens
   39 events
   Checkpoint verified: sha256 a3632efd898f…, 721 records
   Skipped 666 records not imported: firewall.event 483, firewall.http_access 80, github_api.rate_limit 46, session.info 17, …
@@ -201,18 +201,21 @@ from output the import cut at 2,000 characters.
 Each `firewall.token_usage` record is one model request. Its usage is stored
 on an `assistant_response` with `model`, `provider` and the `requestId` as
 `message_id`; a record that repeats a `requestId` is skipped. A `usage.report`
-without a `requestId` is skipped when the file has firewall records, because
+without a `requestId` is skipped when the same phase has firewall usage, because
 it would count the same request twice. `cost` prices these recorded tokens,
 and `export --format otlp|otlp-genai` turns each into a `chat {model}` span
 with its token counts and `gen_ai.response.id`. The span's start is inferred
 (`agent.strace.timing` `inferred`), as for
 [imported transcripts](production.md#model-responses-imported-from-a-transcript).
 
-Cache reads and writes stay separate. Whether `inputTokens` already includes
-them follows the record's `inputTokensIncludeCache`. When the record does not
-say, gh-aw's rule applies: Anthropic, OpenAI, Azure OpenAI and GitHub Copilot
-counts include cache reads but not writes, and other providers include
-neither. No token is counted twice.
+Cache reads and writes stay separate. When `inputTokensIncludeCache` is
+`true`, `inputTokens` already includes both. When it is `false`, add both.
+If the flag is absent, agent-strace follows
+[gh-aw v1.4.15](https://github.com/github/gh-aw/blob/v1.4.15/actions/setup/js/input_token_accounting.cjs).
+Anthropic reports uncached input, so 3 input tokens, 25,589 cache reads and
+689 cache writes give 26,281 input tokens in total. OpenAI, Azure OpenAI,
+GitHub Copilot and requests without a provider already include reads. Other
+providers follow the Anthropic rule.
 
 A request that failed (HTTP status 400 or more) is kept with `status: failed`
 and `http_status`. Without usage it gets no `chat` span. Usage records with
@@ -304,7 +307,8 @@ it, one grader per run, with no network access:
 ```bash
 agent-strace export <session-id> --format aw-session -o aw_session.jsonl
 printf -- '---\non: workflow_dispatch\ngraders:\n  tool-result-coverage: {}\n---\n# Grade local sessions\n' > grade.md
-for grader in tool-success-rate tool-failure-count loops execution-step-count execution-duration tool-result-coverage; do
+for grader in tool-success-rate tool-failure-count loops execution-step-count execution-duration \
+              tool-result-coverage context-growth working-set-rebuild-factor; do
   gh aw graders run grade.md "$grader" < aw_session.jsonl
 done
 ```
@@ -314,6 +318,9 @@ graders are enabled without listing them; list others under `graders:`, as
 `tool-result-coverage` is here for gh-aw v1.4.8, which does not enable it by
 default. It prints one JSON result per grader, with `status` `pass`, `fail`
 or `unavailable`.
+
+gh-aw v1.4.8 skips checkpoint verification. Versions v1.4.13 and v1.4.15
+refuse files with invalid checkpoints.
 
 For a session captured by hooks that see tool calls but not model requests,
 export prints:
@@ -363,9 +370,17 @@ Nothing is invented:
   `llm_response` is its own. A message ID the store redacted is not used to
   match requests or as `requestId`. `durationMs` is written only when the
   request's duration was recorded.
-- `inputTokens` is the whole input, cache reads and writes included, with
-  `inputTokensIncludeCache: true`. The cache counters are written only when
-  the provider recorded them.
+- When the whole input is known, `inputTokens` includes cache reads and
+  writes and `inputTokensIncludeCache` is `true`. If an imported gh-aw
+  request lacks a required cache count, export keeps the original input,
+  any recorded flag and the available counters. It leaves out `totalTokens`.
+  A recorded zero stays zero. A counter marked in `overflowedTokens` stays
+  unknown. If every counter overflowed or a request returned no usage,
+  the request stays in the file with an empty usage object so the graders
+  can see the gap.
+
+Re-export uses the original counters in `native_usage` when available, even
+for older gh-aw imports. It leaves stored session totals and costs unchanged.
 
 A record that RFC 8785 cannot represent, such as one holding an infinite
 number or an integer too large for a JSON number, is left out and counted. A
@@ -380,33 +395,26 @@ writes anonymized JSON only and is refused with `--format aw-session`.
 
 ### What gh-aw's graders return
 
-These results come from gh-aw v1.4.8 and v1.4.13 on exported files. On a
-session whose model requests recorded token usage and durations,
-`tool-success-rate`, `tool-failure-count`, `retries`, `loops`,
-`trajectory-efficiency`, `execution-step-count`, `execution-duration`,
-`working-set-rebuild-factor`, `context-growth`, `artifact-production`,
-`event-entropy-rate`, `lempel-ziv-trajectory-complexity` and
-`tool-result-coverage` return values. The rest are `unavailable`: they need
-evidence only a gh-aw run has, such as the firewall's request records,
-harness retries or declared objectives.
+The [gh-aw v1.4.15 graders](https://github.com/github/gh-aw/blob/v1.4.15/docs/src/content/docs/specs/graders-specification.md#default-tool-and-token-evidence)
+use implementation version 3. Regrade both files with the same version
+when comparing results. Some graders need data only a gh-aw run has, such
+as the firewall's request records or declared objectives.
 
 - Without recorded token usage, as with hooks that see tool calls but not
   model requests, `execution-step-count`, `execution-duration`,
   `working-set-rebuild-factor` and `context-growth` are `unavailable`. So is
   `execution-duration` when any request recorded no duration.
-- A grader with nothing to measure can still return a number: with no tool
-  calls, `tool-success-rate` is `1`. Read it beside `tool-result-coverage`
-  and `execution-step-count`.
-- `context-growth` and `working-set-rebuild-factor` read `inputTokens` as
-  written. agent-strace writes the whole input, so on a Claude session they
-  measure the whole context. gh-aw's own Claude runs record only the uncached
-  input there, so the two are not comparable.
-- gh-aw v1.4.8, the latest stable release, enables 10 default graders and does
-  not check the checkpoint. v1.4.9 and later enable 70 and refuse a file whose
-  checkpoint does not verify.
+- `context-growth` and `working-set-rebuild-factor` use the whole input.
+  Both return `unavailable` if a main-agent request lacks a required cache
+  count, even when `cost` can price the known tokens.
+- With no tool calls, `tool-success-rate` and `trajectory-efficiency` return
+  `unavailable` in v1.4.15. Both returned `1` in v1.4.13.
+  `tool-failure-count` and `loops` return zero in both versions.
 
-The output passes gh-aw's `validate_session.cjs unified` validator. A gh-aw
-run imported and exported again got the same `tool-success-rate`,
-`tool-failure-count`, `trajectory-efficiency`, `execution-step-count`,
-`execution-duration` and `tool-result-coverage` from v1.4.13 as gh-aw
-recorded for the run.
+On [Claude run 49714745813](https://github.com/github/gh-aw/actions/runs/49714745813),
+the original and the re-export had the same 310,303 input tokens across 12
+main-agent requests. The graders exclude two detection requests. With
+v1.4.15, 11 of 13 graders checked matched in status and value, including
+both context graders. `event-entropy-rate` and
+`lempel-ziv-trajectory-complexity` differed because the export preserves
+only part of the event stream.
