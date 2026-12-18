@@ -61,6 +61,7 @@ from .aw_session_checkpoint import (
     VALID,
     verify,
 )
+from .aw_session_evidence import IMPORT_MODE, event_digest, source_evidence
 from .aw_session_usage import USAGE_TYPES, UsageCounts, observed_usage
 from .jsonl_import import (
     _UnreadableLog,
@@ -75,7 +76,6 @@ from .redact import redact_data
 from .store import TraceStore
 
 FORMAT_VERSION = 1
-IMPORT_MODE = "aw-session-import"
 HEADER_TYPE = "session.format"
 TEXT_LIMIT = 2000
 # Native provenance strings longer than this are left out, not cut.
@@ -1148,6 +1148,7 @@ def import_aw_session(
     times = _event_times(records, units)
 
     builder = _Builder(store, path)
+    evidence = source_evidence(records) if not unusable else {}
     if unusable:
         builder.skipped["(unreadable line)"] += unusable
 
@@ -1219,6 +1220,13 @@ def import_aw_session(
         elif record_type == "agent.execution":
             if _text(prov.get("phase")) in ("", "agent"):
                 builder.agent_execution(data)
+        elif (
+            record_type in ("harness.retry", "harness.attempt") and "harness" in evidence
+            and prov.get("component") == "harness" and prov.get("phase") == "agent"
+        ):
+            continue  # Preserved together in the end event, never as tool calls.
+        elif record_type == "trajectory.ir" and "kinds" in evidence and prov.get("phase") == "agent":
+            continue
         elif record_type in _OUTCOME_SOURCES:
             if _trusted_source(record_type, prov):
                 _OUTCOME_READERS[record_type](builder, data)
@@ -1312,6 +1320,9 @@ def import_aw_session(
     ]
     for event in events:
         event.session_id = session_id
+    if evidence:
+        end_data["aw_evidence"] = evidence
+        end_data["aw_event_digest"] = event_digest(events, redact=store.redact)
 
     if merge:
         store.create_session(meta)

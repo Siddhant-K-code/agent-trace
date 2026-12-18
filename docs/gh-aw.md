@@ -51,7 +51,7 @@ Imported session claude-run-0001
   8 tool calls, 14 LLM requests, 354166 tokens
   39 events
   Checkpoint verified: sha256 a3632efd898f…, 721 records
-  Skipped 666 records not imported: firewall.event 483, firewall.http_access 80, github_api.rate_limit 46, session.info 17, …
+  Skipped 663 records not imported: firewall.event 483, firewall.http_access 80, github_api.rate_limit 46, session.info 17, …
   gh-aw graders: 70 results (53 unavailable, 17 pass)
   Safe outputs: noop success
   Replay with: agent-strace replay claude-run-0001
@@ -285,7 +285,7 @@ Records with no stored form are counted in the import output and in
 `session_end` `skipped_records`; no placeholder events are written. They
 include `assistant.reasoning`, `engine.heartbeat`, `firewall.model_routing`,
 `firewall.event`, `firewall.http_access`, `otel.span` (exporting them would
-duplicate agent-strace's own spans), harness attempts and retries, MCP
+duplicate agent-strace's own spans), unsupported harness records, MCP
 gateway, guardrail and inventory records, `safe_output.request`,
 `session.result` from a subagent or another phase, and a `session.format`
 record after the header. Lines that are not JSON objects are counted as
@@ -352,9 +352,9 @@ bytes and breaks the checkpoint, so use `-o` there.
 
 The file starts with the `session.format` header and ends with a
 `session.checkpoint` over the bytes before it. Each record is RFC 8785
-canonical JSON on one line. Each event record has `component: agent`,
-`phase: agent`, the path `agent-strace/events.ndjson` and a dense `index`, so
-gh-aw counts it as the main agent's work. An event imported from a gh-aw file
+canonical JSON on one line. Events from the local trace have `component: agent`,
+the path `agent-strace/events.ndjson` and a dense `index` within each phase.
+The default phase is `agent`. An event imported from a gh-aw file
 keeps its phase, such as `detection`, which the graders leave out. A
 subagent's events in the session carry its `agentId`; a subagent recorded as
 its own session, as the OpenCode and Copilot hooks record them, is not
@@ -381,6 +381,26 @@ Nothing is invented:
 
 Re-export uses the original counters in `native_usage` when available, even
 for older gh-aw imports. It leaves stored session totals and costs unchanged.
+
+New gh-aw imports can also preserve two observations on `session_end` for
+regrading. Neither adds tool calls or model requests to the trace.
+
+- For up to 5,000 recognized main-agent event kinds, the import keeps the
+  sequence of names. For example, it can keep the position of
+  `assistant.reasoning` without its text. The export adds a `trajectory.ir`
+  record when its events would otherwise give a different sequence. This
+  includes an observed empty sequence. An existing IR must contain only
+  densely indexed event kinds. Richer IR with references or objectives is
+  omitted, so gh-aw may grade the exported events differently.
+- The export keeps a supported main-agent `harness.retry` manifest and
+  matching `harness.attempt` records under their own harness source. An
+  absent, conflicting or partial history cannot establish zero retries.
+  Detection retries are excluded. Free-form diagnostics are discarded.
+
+These observations apply to the unchanged import. Editing, filtering or
+combining traces can invalidate them. Older stores need a fresh import
+of the original file in a separate store to recover them. The check for
+edits does not authenticate the producer.
 
 A record that RFC 8785 cannot represent, such as one holding an infinite
 number or an integer too large for a JSON number, is left out and counted. A
@@ -414,7 +434,9 @@ as the firewall's request records or declared objectives.
 On [Claude run 49714745813](https://github.com/github/gh-aw/actions/runs/49714745813),
 the original and the re-export had the same 310,303 input tokens across 12
 main-agent requests. The graders exclude two detection requests. With
-v1.4.15, 11 of 13 graders checked matched in status and value, including
-both context graders. `event-entropy-rate` and
-`lempel-ziv-trajectory-complexity` differed because the export preserves
-only part of the event stream.
+v1.4.15, 68 of 70 graders matched in status and value. Fifteen numeric
+results matched, including `event-entropy-rate`,
+`lempel-ziv-trajectory-complexity`, `retry-duration-overhead` and
+`repeated-failure-signature-count`. Another 53 were unavailable on both
+files. The export omits protected firewall records, so
+`token-accounting-coverage` and `network-denial-count` became unavailable.
