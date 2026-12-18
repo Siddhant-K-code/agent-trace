@@ -201,7 +201,7 @@ from output the import cut at 2,000 characters.
 Each `firewall.token_usage` record is one model request. Its usage is stored
 on an `assistant_response` with `model`, `provider` and the `requestId` as
 `message_id`; a record that repeats a `requestId` is skipped. A `usage.report`
-without a `requestId` is skipped when the file has firewall records, because
+without a `requestId` is skipped when the same phase has firewall usage, because
 it would count the same request twice. `cost` prices these recorded tokens,
 and `export --format otlp|otlp-genai` turns each into a `chat {model}` span
 with its token counts and `gen_ai.response.id`. The span's start is inferred
@@ -375,8 +375,9 @@ Nothing is invented:
   request lacks a required cache count, export keeps the original input,
   any recorded flag and the available counters. It leaves out `totalTokens`.
   A recorded zero stays zero. A counter marked in `overflowedTokens` stays
-  unknown. Even if every counter overflowed, the request stays in the file
-  so the graders can see the gap.
+  unknown. If every counter overflowed or a request returned no usage,
+  the request stays in the file with an empty usage object so the graders
+  can see the gap.
 
 Re-export uses the original counters in `native_usage` when available, even
 for older gh-aw imports. It leaves stored session totals and costs unchanged.

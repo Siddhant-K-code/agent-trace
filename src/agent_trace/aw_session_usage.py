@@ -9,12 +9,13 @@ from typing import Any
 USAGE_TYPES = frozenset({"firewall.token_usage", "usage.report"})
 MAX_SAFE_TOKENS = 2**53 - 1
 
-_INPUT = ("input_tokens", "inputTokens")
-_OUTPUT = ("output_tokens", "outputTokens")
-_READ = ("cache_read_input_tokens", "cacheReadInputTokens", "cacheReadTokens")
-_WRITE = ("cache_creation_input_tokens", "cacheCreationInputTokens", "cacheWriteTokens")
-_REASONING = ("reasoning_output_tokens", "reasoningOutputTokens")
-_FLAG = ("input_tokens_include_cache", "inputTokensIncludeCache")
+_INPUT = ("inputTokens", "input_tokens")
+_OUTPUT = ("outputTokens", "output_tokens")
+_READ = ("cacheReadInputTokens", "cache_read_input_tokens", "cacheReadTokens")
+_WRITE = ("cacheCreationInputTokens", "cache_creation_input_tokens", "cacheWriteTokens")
+_REASONING = ("reasoningOutputTokens", "reasoning_output_tokens")
+_FLAG = ("inputTokensIncludeCache", "input_tokens_include_cache")
+_COUNTERS = (_INPUT, _OUTPUT, _READ, _WRITE, _REASONING)
 
 # gh-aw input_token_accounting.cjs: absent an explicit flag these providers
 # include reads in input, but report cache creation separately.
@@ -32,18 +33,20 @@ def observed_usage(usage: Mapping[str, Any]) -> Mapping[str, Any]:
     leaving apparently valid counts for the next export.
     """
     overflow = usage.get("overflowedTokens", [])
-    bad_flag = any(k in usage and not isinstance(usage[k], bool) for k in _FLAG)
-    if not overflow and isinstance(overflow, list) and not bad_flag:
-        return usage
     invalid = {"overflowedTokens"}
+    # Drop aliases before filtering out non-scalar values. An invalid canonical
+    # counter must not silently become a valid alias on the next export.
+    for canonical, *aliases in (*_COUNTERS, _FLAG):
+        if canonical in usage:
+            invalid.update(aliases)
     if isinstance(overflow, list):
-        for keys in (_INPUT, _OUTPUT, _READ, _WRITE, _REASONING):
+        for keys in _COUNTERS:
             if any(k in overflow for k in keys):
                 invalid.update(keys)
     else:
         # An invalid marker makes every term of the inclusive input unknown.
         invalid.update(_INPUT + _READ + _WRITE)
-    if bad_flag:
+    if any(k in usage and k not in invalid and not isinstance(usage[k], bool) for k in _FLAG):
         invalid.update(_INPUT + _FLAG)
     return {k: v for k, v in usage.items() if k not in invalid}
 
@@ -64,6 +67,8 @@ class UsageCounts:
             for key in keys:
                 value = usage.get(key)
                 # gh-aw accepts only nonnegative JavaScript safe integers.
+                if type(value) is float and value.is_integer():
+                    value = int(value)
                 if type(value) is int and 0 <= value <= MAX_SAFE_TOKENS:
                     return value
             return None

@@ -399,6 +399,41 @@ class TestRoundTrip(unittest.TestCase):
         self.assertIs(complete["success"], False)
         self.assertEqual(complete["error"], "File not found")
 
+    def test_request_without_usage_is_still_a_request(self):
+        raw = self._round_trip(EXTERNAL_PRODUCER.with_name("codex_engine.jsonl"))
+        reports = [r["data"] for r in _records(raw) if r["type"] == "usage.report"
+                   and r["provenance"]["phase"] == "agent"]
+        self.assertEqual([r["requestId"] for r in reports], ["r-1", "r-2", "r-3"])
+        self.assertEqual(reports[-1]["usage"], {})
+        self.assertNotIn("durationMs", reports[-1])
+        source = self._with_second_request()
+        rows = _records(source.read_bytes())
+        del rows[-1]["data"]["usage"]
+        source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        reports = [r["data"] for r in _records(self._round_trip(source)) if r["type"] == "usage.report"]
+        self.assertEqual([r["usage"].get("inputTokens") for r in reports], [120, None])
+
+    def test_legacy_missing_usage_and_invalid_flag(self):
+        events = [TraceEvent(EventType.ASSISTANT_RESPONSE, T0, data={
+            "source_type": "firewall.token_usage", **extra,
+        }) for extra in [
+            {"http_status": 503},
+            {"native_usage": {"inputTokens": 10, "outputTokens": 1, "inputTokensIncludeCache": 1}},
+        ]]
+        raw, _ = session_to_aw_session(events)
+        reports = [r["data"]["usage"] for r in _records(raw) if r["type"] == "usage.report"]
+        self.assertEqual(reports, [{}, {"outputTokens": 1}])
+
+    def test_detection_firewall_does_not_hide_main_agent_reports(self):
+        source = self._with_second_request(inputTokensIncludeCache=True)
+        detection = {"type": "firewall.token_usage", "data": {"usage": {"outputTokens": 7}},
+                     "provenance": {"component": "firewall", "phase": "detection",
+                                    "path": "detection/usage.jsonl", "index": 0}}
+        source.write_bytes(source.read_bytes() + canonical_json(detection).encode() + b"\n")
+        out = _records(self._round_trip(source))
+        phases = [r["provenance"]["phase"] for r in out if r["type"] == "usage.report"]
+        self.assertEqual(phases, ["agent", "agent", "detection"])
+
     def test_cache_observations_survive_round_trip(self):
         read = {"cacheReadInputTokens": 25589}
         write = {"cacheCreationInputTokens": 689}
@@ -426,6 +461,10 @@ class TestRoundTrip(unittest.TestCase):
              {**base, **read, "cacheCreationInputTokens": 2**53 - 1}),
             ({**read, **write, "inputTokensIncludeCache": "false"},
              {"outputTokens": 10, **read, **write}),
+            ({"cacheReadInputTokens": None, "cacheReadTokens": 9, **write}, {**base, **write}),
+            ({"inputTokens": 3.0, "input_tokens": 7, "input_tokens_include_cache": True,
+              **read, **write, **split},
+             {**base, **inclusive, **read, **write, "inputTokens": 26281, "totalTokens": 26291}),
         ]
         for fields, expected in cases:
             with self.subTest(fields=fields):
@@ -470,6 +509,12 @@ class TestRoundTrip(unittest.TestCase):
         for name in ("tool-success-rate", "tool-failure-count", "tool-result-coverage"):
             with self.subTest(grader=name):
                 self.assertEqual(grade(name, exported), grade(name, EXTERNAL_PRODUCER.read_bytes()))
+
+        failed = EXTERNAL_PRODUCER.with_name("codex_engine.jsonl")
+        exported = self._round_trip(failed)
+        for name in ("context-growth", "working-set-rebuild-factor", "execution-step-count", "execution-duration"):
+            with self.subTest(grader=name, request="503"):
+                self.assertEqual(grade(name, exported), grade(name, failed.read_bytes()))
 
         for write, status in [(689, "pass"), (0, "pass"), (None, "unavailable")]:
             fields = {"cacheReadInputTokens": 25589}

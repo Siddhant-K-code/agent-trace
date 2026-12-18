@@ -683,11 +683,8 @@ class _Builder:
             return
         provider = _text(data.get("provider"))
         raw_usage = data.get("usage")
-        observed = observed_usage(raw_usage) if isinstance(raw_usage, Mapping) else None
+        observed = observed_usage(raw_usage) if isinstance(raw_usage, Mapping) else {}
         status = _whole_number(data.get("status"))
-        if observed is None and (status is None or status < 400):
-            self.skipped[f"{record_type} (no usage)"] += 1
-            return
         if request_id:
             self.request_ids.add(request_id)
         response: dict[str, Any] = {}
@@ -698,15 +695,14 @@ class _Builder:
             response["provider"] = provider
         if request_id:
             response["message_id"] = request_id
-        if observed is not None:
-            # Keep the request even when all its counts overflowed. Dropping
-            # it would let gh-aw grade the remaining requests as complete.
-            response["native_usage"] = _native_usage(observed)
-            shaped = normalize_usage(observed, provider)
-            if shaped is not None:
-                usage, whole_input = shaped
-                response["usage"] = usage
-                self.total_tokens += whole_input + usage.get("output_tokens", 0)
+        # A declared request may lack usage entirely. Dropping it would let
+        # gh-aw grade the remaining requests as complete.
+        response["native_usage"] = _native_usage(observed)
+        shaped = normalize_usage(observed, provider)
+        if shaped is not None:
+            usage, whole_input = shaped
+            response["usage"] = usage
+            self.total_tokens += whole_input + usage.get("output_tokens", 0)
         for key, name in (
             ("purpose", "purpose"), ("path", "api_path"), ("xInitiator", "x_initiator"),
             ("agentName", "caller_agent"), ("callerSource", "caller_source"),
@@ -1183,7 +1179,10 @@ def import_aw_session(
     model = model or _text(workflow.get("model"))
     session_id = native_id or f"aw-{digest[:16]}"
 
-    has_firewall = any(record.get("type") == "firewall.token_usage" for record in records)
+    firewall_phases = {
+        _text(_provenance(record).get("phase"))
+        for record in records if record.get("type") == "firewall.token_usage"
+    }
     for record, when in zip(records, times):
         record_type = record.get("type")
         data = record.get("data")
@@ -1199,7 +1198,7 @@ def import_aw_session(
         elif record_type == "tool.execution_complete":
             builder.tool_complete(record, data, prov, when, scope)
         elif record_type in USAGE_TYPES:
-            builder.usage(record, data, prov, when, scope, has_firewall)
+            builder.usage(record, data, prov, when, scope, _text(prov.get("phase")) in firewall_phases)
         elif record_type == "user.message":
             builder.message(EventType.USER_PROMPT, "prompt", record, data, prov, when, scope)
         elif record_type == "assistant.message":

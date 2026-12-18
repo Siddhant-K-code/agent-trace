@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .aw_session_checkpoint import checkpoint_line
-from .aw_session_usage import MAX_SAFE_TOKENS, USAGE_TYPES, UsageCounts
+from .aw_session_usage import MAX_SAFE_TOKENS, USAGE_TYPES, UsageCounts, observed_usage
 from .correlation import correlate_tool_events
 from .cost import usage_detail_with_cache
 from .event_data import event_id_of
@@ -202,7 +202,7 @@ def _agent_id(data: Mapping[str, Any]) -> str:
 
 def _imported_usage(native: Mapping[str, Any], provider: str) -> dict[str, Any]:
     """Recompute from the UAS observations, including for older stored imports."""
-    counts = UsageCounts.from_record(native, provider)
+    counts = UsageCounts.from_record(observed_usage(native), provider)
     fields: dict[str, Any] = {}
     whole = counts.inclusive_input
     if whole is not None:
@@ -378,9 +378,10 @@ class _Writer:
         """Write a ``usage.report`` when ``event`` recorded a request's token usage."""
         native = event.data.get("native_usage")
         provider = ""
-        if isinstance(native, Mapping) and _text(event.data.get("source_type")) in USAGE_TYPES:
+        if _text(event.data.get("source_type")) in USAGE_TYPES:
             provider = _text(event.data.get("provider"))
-            usage = _imported_usage(native, provider)
+            # Older stores omitted native_usage on failed requests.
+            usage = _imported_usage(native, provider) if isinstance(native, Mapping) else (_usage(event.data) or {})
         else:
             usage = _usage(event.data)
         if usage is None:
