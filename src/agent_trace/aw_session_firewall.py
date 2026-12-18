@@ -1,0 +1,285 @@
+"""Recompute two gh-aw firewall measurements from the original UAS bytes.
+
+Follow github/gh-aw v1.4.15 pkg/cli/graders_native_firewall.go (v3). Require
+the source inventory and checkpoint even when the upstream reader would
+accept their absence. A freshly counted subset could otherwise turn a lost
+denial into a zero or missing usage into perfect coverage.
+
+Only fixed labels and aggregate counts cross the reporting boundary. Never
+pass through a record, exception, filename, stored grade or grader message.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import posixpath
+import sys
+from pathlib import Path
+from typing import Any
+
+from .aw_session_checkpoint import ABSENT, INVALID, _no_duplicates, _reject_constant, verify
+from .aw_session_import import check_header
+from .aw_session_usage import MAX_SAFE_TOKENS
+from .jsonl_import import _too_deep
+from .redact import contains_redaction_marker
+
+_TOKEN = "token-accounting-coverage"
+_NETWORK = "network-denial-count"
+_ROOTS = ("sandbox/firewall/logs/", "sandbox/firewall/audit/")
+_PROXY = tuple(root + "api-proxy-logs/token-usage.jsonl" for root in _ROOTS)
+_AUDIT = tuple(root + "audit.jsonl" for root in _ROOTS)
+_ALLOWED = ("TCP_TUNNEL", "TCP_MISS", "TCP_HIT", "TCP_MEM_HIT", "TCP_REFRESH_HIT", "TCP_REFRESH_MODIFIED")
+# ECMAScript String.trim includes the byte order mark.
+_SPACE = (
+    " \t\r\n\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+    "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_Record = dict[str, Any]
+
+
+def _count(value: Any) -> int | None:
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= MAX_SAFE_TOKENS else None
+
+
+def _unavailable(reason: str) -> _Record:
+    return {"status": "unavailable", "value": None, "reason": reason}
+
+
+def _measured(value: float | int, **counts: int) -> _Record:
+    return {"status": "pass", "value": value, "counts": counts}
+
+
+def _coverage(rows: list[_Record]) -> _Record:
+    requests = {}
+    for row in rows:
+        data = row["data"]
+        request_id = data.get("requestId")
+        if (not isinstance(request_id, str) or not request_id
+                or request_id.strip(_SPACE) != request_id or "***" in request_id
+                or contains_redaction_marker(request_id)):
+            return _unavailable("missing_request_id")
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        # Only the two canonical base counters matter. An observed zero counts.
+        overflow = usage.get("overflowedTokens", [])
+        pair = tuple(
+            _count(usage.get(key)) if isinstance(overflow, list) and key not in overflow else None
+            for key in ("inputTokens", "outputTokens")
+        )
+        if requests.setdefault(request_id, pair) != pair:
+            return _unavailable("conflicting_request_counts")
+
+    total = len(requests)
+    covered = sum(None not in pair for pair in requests.values())
+    return _measured(covered / total, coveredRequests=covered, recordedRequests=total,
+                     duplicateRows=len(rows) - total, unidentifiedRows=0)
+
+
+def _denials(rows: list[_Record]) -> _Record:
+    allowed = denied = ignored = 0
+    for row in rows:
+        decision = row["data"].get("decision")
+        if decision == "TCP_DENIED":
+            denied += 1
+        elif decision in _ALLOWED:
+            allowed += 1
+        elif decision in ("NONE", "NONE_NONE"):
+            ignored += 1
+        else:
+            return _unavailable("unknown_decision")
+    if allowed + denied == 0:
+        return _unavailable("no_decisions")
+    return _measured(denied, allowedRecords=allowed, deniedRecords=denied, ignoredRecords=ignored)
+
+
+def _main_source(source: _Record, paths: tuple[str, ...]) -> bool:
+    return (source.get("component") == "firewall" and source.get("phase") == "agent"
+            and source.get("path") in paths)
+
+
+def _grade(rows: list[_Record], sources: list[_Record], warnings: list[str],
+           paths: tuple[str, ...], kind: str) -> _Record:
+    """Check the original population independently for each grader."""
+    # A warning for the containing directory can mean a missing source, too.
+    if any(path == warning or path.startswith(warning + "/") for warning in warnings for path in paths):
+        return _unavailable("source_warning")
+    declared = {}
+    for source in sources:
+        if not _main_source(source, paths):
+            continue
+        path = source["path"]
+        count = _count(source.get("events"))
+        if path in declared or count is None:
+            return _unavailable("invalid_inventory")
+        declared[path] = count
+
+    indexed: dict[tuple[str, int], _Record] = {}
+    observed = []
+    for row in rows:
+        prov = row["provenance"]
+        if not _main_source(prov, paths):
+            continue
+        path, index = prov["path"], _count(prov.get("index"))
+        if row["type"] != kind or index is None or index >= declared.get(path, 0):
+            return _unavailable("inconsistent_source")
+        key = (path, index)
+        if key in indexed:
+            # Compare the entire record before discarding hosts or other data.
+            # Ordinary Python equality would equate a boolean with a number.
+            if json.dumps(indexed[key], sort_keys=True) != json.dumps(row, sort_keys=True):
+                return _unavailable("conflicting_source_index")
+        else:
+            indexed[key] = row
+        observed.append(row)
+
+    # Distinct in-range coordinates exhaust each declared zero-based stream.
+    if len(indexed) != sum(declared.values()):
+        return _unavailable("incomplete_source")
+    if not indexed:
+        return _unavailable("no_records")
+    if kind == "firewall.token_usage":
+        return _coverage(observed)
+    if len({path for path, _ in indexed}) != 1:
+        return _unavailable("multiple_audit_streams")
+    return _denials(list(indexed.values()))
+
+
+def _both_unavailable(reason: str) -> _Record:
+    return {name: _unavailable(reason) for name in (_TOKEN, _NETWORK)}
+
+
+def _record(line: bytes) -> _Record:
+    # Use the same numeric representation as gh-aw for comparisons of repeated
+    # source coordinates (200 and 200.0 agree, true and 1 do not).
+    row = json.loads(line.decode("utf-8"), object_pairs_hook=_no_duplicates,
+                     parse_constant=_reject_constant, parse_int=float)
+    if (not isinstance(row, dict) or _too_deep(row)
+            or not isinstance(row.get("type"), str) or not row["type"]
+            or not isinstance(row.get("data"), dict) or not isinstance(row.get("provenance"), dict)):
+        raise ValueError
+    return row
+
+
+def _collector(prov: _Record) -> bool:
+    return (prov.get("component") == "collector" and prov.get("phase") == "conclusion"
+            and prov.get("path") == "usage/aw_session.jsonl")
+
+
+def _valid_inventory(inventory: _Record, warnings: int) -> bool:
+    sources = inventory.get("sources")
+    absent = inventory.get("absentComponents")
+    if (not isinstance(sources, list) or _count(inventory.get("warnings")) != warnings
+            or _count(inventory.get("untimedEvents")) is None
+            or not isinstance(absent, list) or not all(isinstance(c, str) for c in absent)):
+        return False
+    for source in sources:
+        if (not isinstance(source, dict) or _count(source.get("events")) is None
+                or not all(isinstance(source.get(k), str) for k in ("component", "phase", "path"))):
+            return False
+        if source["component"] == "firewall" and "firewall" in absent:
+            return False
+    return True
+
+
+def _recompute(raw: bytes, checkpoint: str) -> _Record:
+    stream = io.BytesIO(raw)
+    header = _record(stream.readline())
+    check_header(header)
+    if not _collector(header["provenance"]) or _count(header["provenance"].get("index")) != 0:
+        raise ValueError
+    inventory = None
+    warnings = []
+    rows = []
+    for line in stream:
+        row = _record(line)
+        if row["type"] == "session.format":
+            raise ValueError
+        prov = row["provenance"]
+        if _main_source(prov, _PROXY + _AUDIT):
+            rows.append(row)
+        elif _collector(prov) and row["type"] in ("session.collection", "session.collection_warning"):
+            if _count(prov.get("index")) is None:
+                return _both_unavailable("invalid_inventory")
+            data = row["data"]
+            if row["type"] == "session.collection":
+                if inventory is not None:
+                    return _both_unavailable("invalid_inventory")
+                inventory = data
+            else:
+                path = data.get("path")
+                if not isinstance(path, str):
+                    return _both_unavailable("unscoped_warning")
+                path = posixpath.normpath(path.strip().replace("\\", "/"))
+                if path in (".", "..") or path.startswith(("/", "../")):
+                    return _both_unavailable("unscoped_warning")
+                warnings.append(path)
+
+    if checkpoint == ABSENT:
+        return _both_unavailable("missing_checkpoint")
+    if inventory is None:
+        return _both_unavailable("missing_inventory")
+    if not _valid_inventory(inventory, len(warnings)):
+        return _both_unavailable("invalid_inventory")
+    sources = inventory["sources"]
+    return {
+        _TOKEN: _grade(rows, sources, warnings, _PROXY, "firewall.token_usage"),
+        _NETWORK: _grade(rows, sources, warnings, _AUDIT, "firewall.http_access"),
+    }
+
+
+def grade_firewall(raw: bytes) -> _Record:
+    """Read the same bytes we check. Return aggregates without importing a trace."""
+    try:
+        checkpoint = verify(raw)
+        if checkpoint.state == INVALID:
+            raise ValueError
+        grades = _recompute(raw, checkpoint.state)
+    except (ValueError, RecursionError, OverflowError):
+        # The decoder and checkpoint verifier can name an offending member.
+        raise ValueError("Invalid gh-aw session or checkpoint") from None
+    return {"gh_aw_reference": "v1.4.15", "implementation_version": 3,
+            "checkpoint": checkpoint.state, "recomputed": grades}
+
+
+def _summary(report: _Record) -> str:
+    lines = ["Local firewall grades (gh-aw v1.4.15 rules, v3)"]
+    for key, label in ((_TOKEN, "Token accounting coverage"), (_NETWORK, "Network denials")):
+        grade = report["recomputed"][key]
+        if grade["value"] is None:
+            text = "unavailable (" + grade["reason"].replace("_", " ") + ")"
+        elif key == _TOKEN:
+            counts = grade["counts"]
+            text = (f"{grade['value']:.2%} "
+                    f"({counts['coveredRequests']}/{counts['recordedRequests']} requests)")
+        else:
+            counts = grade["counts"]
+            text = f"{grade['value']} ({counts['allowedRecords']} allowed, {counts['ignoredRecords']} ignored)"
+        lines.append(f"  {label:<27} {text}")
+    return "\n".join(lines)
+
+
+def cmd_grade_firewall(args: argparse.Namespace) -> int:
+    if (not getattr(args, "grade_firewall", False) or not args.path
+            or any(getattr(args, k, False) for k in ("discover", "enrich", "with_text"))
+            or any(getattr(args, k, None) is not None for k in ("entire", "commits", "claude_action"))):
+        sys.stderr.write("Usage: agent-strace import --grade-firewall <aw_session.jsonl|-> [--json]\n")
+        return 2
+    try:
+        if args.path == "-":
+            stream = getattr(sys.stdin, "buffer", None)
+            if stream is None:
+                raise OSError
+            raw = stream.read()
+        else:
+            raw = Path(args.path).expanduser().read_bytes()
+        report = grade_firewall(raw)
+    except (OSError, ValueError, RuntimeError):
+        sys.stderr.write("Cannot grade firewall evidence. Check the session file, header and checkpoint.\n")
+        return 1
+    print(json.dumps(report, allow_nan=False) if getattr(args, "json", False) else _summary(report))
+    return 0

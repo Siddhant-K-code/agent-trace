@@ -785,12 +785,19 @@ agent-strace health <session-id> --format json | jq '.reasons[] | select(.kind =
 ### `import`
 ```
 agent-strace import <path.jsonl>
+agent-strace import --grade-firewall <aw_session.jsonl|-> [--json]
 agent-strace import --discover [--claude-dir DIR] [--copilot-dir DIR] [--codex-dir DIR]
 agent-strace import --enrich [--with-text] <events.jsonl>
 agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]
 agent-strace import --claude-action <claude-execution-output.json>
 ```
 Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl`, a Codex rollout or the execution file of a [Claude Code GitHub Action](ci-agents.md#claude-code-github-action) run; see [Claude Code GitHub Action runs](#claude-code-github-action-runs). A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
+
+`--grade-firewall` reads the original gh-aw file or standard input (`-`) and
+prints [aggregate firewall grades](gh-aw.md#grade-firewall-evidence-locally).
+This mode skips import, storage and telemetry. Use `--json` with this mode
+only. Exit 0 means a report was produced, including unavailable measurements.
+Unreadable or invalid input exits 1. Conflicting import modes exit 2.
 
 `--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
 

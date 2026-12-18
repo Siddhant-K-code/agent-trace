@@ -88,6 +88,62 @@ them. A file rebuilt from a raw log, such as Copilot's
 results then stay unpaired (see [Tool calls](#tool-calls)), and their times are
 inferred (see [Times](#times)).
 
+## Grade firewall evidence locally
+
+To check the two firewall grades without saving the run, give the original
+file from the workflow artifact directly to the command. Use `-` to read
+the original bytes from standard input.
+
+```bash
+agent-strace import --grade-firewall usage/aw_session.jsonl
+agent-strace import --grade-firewall - --json < usage/aw_session.jsonl
+```
+
+On [run 49714745813](https://github.com/github/gh-aw/actions/runs/49714745813)
+the text report reads
+
+```text
+Local firewall grades (gh-aw v1.4.15 rules, v3)
+  Token accounting coverage   100.00% (12/12 requests)
+  Network denials             0 (21 allowed, 26 ignored)
+```
+
+AgentTrace calculates both measurements in memory using the
+[gh-aw v1.4.15 rules](https://github.com/github/gh-aw/blob/v1.4.15/pkg/cli/graders_native_firewall.go).
+It reads the agent phase of the two protected firewall sources before any
+import transformations. It excludes detection records and ignores embedded
+grades and workflow thresholds. No gh-aw installation is needed.
+
+- `token-accounting-coverage` is the fraction of distinct recorded proxy
+  request IDs with valid base input and output counts. A recorded zero counts.
+  A request missing a count stays in the denominator. An unknown or masked ID
+  or conflicting counts for the same ID make coverage unavailable.
+- `network-denial-count` counts explicit `TCP_DENIED` decisions by source
+  index in one audit stream. A remote HTTP 403 alone proves nothing about
+  enforcement. An observed allow can establish zero denials. A stream
+  containing only `NONE` or `NONE_NONE` cannot.
+
+The local check requires a valid [checkpoint](#the-checkpoint) and the
+original collector inventory even when gh-aw can grade a file without
+them. A missing checkpoint or inventory makes both results unavailable.
+Each stream must match its declared counts and indexes. Conflicting rows
+or a collector warning for a source or its directory invalidate the
+affected measurement. An unscoped warning prevents both. Use a trusted
+artifact. A checkpoint and a recounted inventory can both be regenerated
+after records are removed.
+
+`--json` returns `gh_aw_reference`, `implementation_version`, `checkpoint`
+and `recomputed` keyed by grader ID. A measured result has `status: pass`,
+`value` and aggregate `counts`. The status means the measurement was
+available, even if the count of denials is positive. For an unavailable
+measurement, `value` is null and `reason` is a fixed code. A normal import
+separately retains the run's [recorded grades](#grades-and-run-outcome).
+
+This mode skips the trace store and telemetry. It prints no request IDs,
+token amounts, hosts, URLs, per-request times or source text. Aggregate
+counts can still reveal activity levels. The command leaves the original
+file and the contents of `export --format aw-session` unchanged.
+
 ## The header
 
 The first record must be `session.format` with a whole-number `data.version`.

@@ -214,6 +214,11 @@ def _enrich(args: argparse.Namespace, store: TraceStore) -> int:
 
 def cmd_import(args: argparse.Namespace) -> int:
     """Import a session log (CLI handler): see :data:`_IMPORT_FORMATS`."""
+    if getattr(args, "grade_firewall", False) or getattr(args, "json", False):
+        from .aw_session_firewall import cmd_grade_firewall
+
+        return cmd_grade_firewall(args)
+
     from .agent_transcript_import import import_summary as transcript_summary
     from .aw_session_import import import_summary
     from .claude_action_import import import_summary as claude_action_summary

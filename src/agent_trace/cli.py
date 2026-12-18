@@ -3117,6 +3117,12 @@ def build_parser() -> argparse.ArgumentParser:
              "Copilot events.jsonl, a Codex rollout-*.jsonl or a Claude Code Action "
              "execution file")
     p_import.add_argument(
+        "--grade-firewall", action="store_true",
+        help="grade an original gh-aw session locally (or - for stdin), print only "
+             "aggregate token coverage and network denials, and skip import")
+    p_import.add_argument(
+        "--json", action="store_true", help="print the --grade-firewall report as JSON")
+    p_import.add_argument(
         "--discover", action="store_true",
         help="list available Claude Code, GitHub Copilot and Codex sessions")
     p_import.add_argument("--claude-dir", default="~/.claude", help="Claude config directory (default: ~/.claude)")
@@ -4732,11 +4738,30 @@ def _normalise_skills_argv(argv: list[str]) -> list[str]:
     return normalised
 
 
+def _parse_cli_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    index = _command_index(argv)
+    if (argv[index:index + 1] != ["import"]
+            or not any(arg.partition("=")[0] == "--grade-firewall" for arg in argv[index + 1:])):
+        return parser.parse_args(argv)
+
+    # argparse normally echoes unrecognized arguments, including private paths.
+    from contextlib import redirect_stderr
+    from io import StringIO
+
+    try:
+        with redirect_stderr(StringIO()):
+            return parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code:
+            sys.stderr.write("Invalid firewall grading arguments. See agent-strace import --help.\n")
+        raise
+
+
 def main() -> None:
     parser = build_parser()
     raw_argv = sys.argv[1:]
     argv = _normalise_skills_argv(_normalise_policy_argv(raw_argv))
-    args = parser.parse_args(_normalise_eval_argv(argv))
+    args = _parse_cli_args(parser, _normalise_eval_argv(argv))
 
     if not args.command:
         parser.print_help()
@@ -4756,6 +4781,10 @@ def main() -> None:
 
     if args.command == "telemetry":
         sys.exit(_product_telemetry.cmd_telemetry(args))
+
+    # Even failed grade-only requests must bypass notice, telemetry and invitations.
+    if args.command == "import" and (args.grade_firewall or args.json):
+        sys.exit(cmd_import(args))
 
     _product_telemetry.maybe_show_telemetry_notice()
 
