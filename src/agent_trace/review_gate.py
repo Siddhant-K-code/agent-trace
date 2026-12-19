@@ -1000,9 +1000,9 @@ def _approval_limits(
     ]
     if approval["independent"] == "unknown":
         limits.append(
-            "A bot opened the pull request, and no human assignee, session operator or "
-            "Co-authored-by trailer with a person's GitHub noreply address was found, so "
-            "the person who asked for the change may have approved it."
+            "A bot opened the pull request, and no human assignee, Co-authored-by trailer "
+            "with a person's GitHub noreply address, or session driven_by that could be a "
+            "login was found, so the person who asked for the change may have approved it."
         )
     reviewed = approval["head_sha"]
     if github_head is not None and github_head.lower() != reviewed.lower():

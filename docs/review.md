@@ -1539,21 +1539,21 @@ reports, and the record omits trailer names and emails.
 
 An agent often credits itself in a trailer, as in `Co-authored-by: Claude
 <noreply@anthropic.com>`, so most trailers cannot show who asked for the
-change. An otherwise independent approval is `yes` only when one of these
-names that person:
+change. An otherwise independent approval is `yes` only when at least one of
+these points to who asked for the change:
 
 - a non-bot assignee
 - a `Co-authored-by` trailer with a GitHub noreply address
   (`ID+login@users.noreply.github.com` or `login@users.noreply.github.com`)
-  for an account that is not a bot on the pull request: its author, or an
-  assignee, reviewer or commit author or committer GitHub reports as a `Bot`
+  of an account that is not one of the pull request's bots: its author, or a
+  `Bot` assignee, reviewer, commit author or committer
 - a linked session's `driven_by`, when it is a login or an email whose local
   part could be one
 
 Otherwise it is `unknown` and `limits` says why. Readers of
 `agent-strace-change-record/v1` should treat only `yes` as evidence of
 independent approval. An assignee, co-author or operator is a clue to who
-asked for the change, not proof. This field does not affect the merge gate.
+asked for the change, not proof. `independent` does not affect the merge gate.
 
 ## Review notes
 

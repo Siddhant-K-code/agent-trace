@@ -1230,10 +1230,12 @@ class TestApprovals(_Case):
         self.assertEqual(record["approval"]["independent"], "yes")
 
     def test_a_bot_pull_requests_session_operator_names_who_asked(self):
-        for driven_by, carol, bob in (("bob", "yes", "no"), ("bob@example.org", "yes", "no"),
-                                      ("Bob Smith", "unknown", "unknown")):
+        for index, (driven_by, carol, bob) in enumerate((
+            ("bob", "yes", "no"), ("bob@example.org", "yes", "no"),
+            ("Bob Smith", "unknown", "unknown"),
+        )):
             with self.subTest(driven_by):
-                sid = self.session("driven" + str(len(driven_by)).zfill(4) + "aa", driven_by)
+                sid = self.session(f"driven{index:04d}aa", driven_by)
                 record = self.bot_record([_review("carol")], sid)
                 self.assertEqual(record["approval"]["independent"], carol)
                 record = self.bot_record([_review("bob")], sid)
