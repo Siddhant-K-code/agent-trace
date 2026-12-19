@@ -1465,10 +1465,10 @@ The `approval` block then holds:
 | `recorded`, `source` | `true` and `github`. `source` names the API the approvals were read from, not the forge. |
 | `author` | the pull request author's login |
 | `head_sha` | the head approvals are compared with: `change.head_sha`, the head the findings describe. A merge queue record has no `change.head_sha`, so it is the pull request's head as GitHub reports it. |
-| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request) and `matches_operator` |
+| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request) and `matches_operator`. When a `Bot` opened the pull request, also `is_assignee` and `is_coauthor`; see [bot-opened pull requests](#bot-opened-pull-requests) |
 | `changes_requested` | each reviewer whose deciding review requested changes, with its `commit_id` and `on_head` |
 | `commit_authors` | the logins GitHub links to the authors and committers of the pull request's commits, without `web-flow`, the committer of changes made in GitHub's web UI. No email or name is written. |
-| `independent` | `none` when nobody approved the head, `no` when all its approvers are bots, authors or session operators, `unknown` when a bot opened the pull request and the evidence below is missing for an otherwise independent approval, and `yes` when at least one approval qualifies |
+| `independent` | `none` when no approval is on the head; `no` when every approval of the head is from a bot, the author, a commit author, a session operator or, on a bot-opened pull request, an assignee or co-author; `unknown` when a bot opened the pull request, an approval of the head would otherwise qualify, and nothing names who asked for the change (see [bot-opened pull requests](#bot-opened-pull-requests)); `yes` when an approval of the head qualifies |
 | `truncated` | `true` when GitHub may list more reviews or commits than were read: the first 1,000 reviews are read, and GitHub lists at most 250 commits |
 | `join_on` | the same keys as without `--approvals` |
 
@@ -1479,20 +1479,6 @@ approval is in neither list. An approval from an account GitHub reports as type
 a bot approves for whoever set it up. When the only approvals of the head are
 from bots, `independent` is `no`, and `limits` says how many approvals are from
 bots.
-
-When a `Bot` opens a pull request, the person who asked it to do the work
-may also approve it. For these pull requests, `is_author` includes non-bot
-assignees and `authored_commits` includes reviewers who match a commit's
-`Co-authored-by` trailer. The comparison uses the login or email in the
-trailer, ignoring the display name, with the same rules as `matches_operator`.
-The `author` and `commit_authors` fields still list only the accounts GitHub
-reports. The record omits trailer names and emails.
-
-If neither source yields a usable login, an otherwise independent approval
-becomes `unknown` and `limits` explains why. Readers of
-`agent-strace-change-record/v1` should treat only `yes` as evidence of
-independent approval. An assignee or co-author is a clue to who started the
-agent, not proof. This field does not affect the merge gate.
 
 `matches_operator` compares text: it is `true` when a linked session's
 `driven_by` is the reviewer's login, or an email whose local part is the login
@@ -1535,6 +1521,39 @@ gives an HTTP error's status and reason or a network error's reason. Any other
 error is named only by its type, so the warning never holds the token.
 Approvals never change the printed review, its exit code, `gate` or the JUnit
 file.
+
+##### Bot-opened pull requests
+
+When a `Bot` opens a pull request, the person who asked it for the change can
+approve it without being its author or the author of a commit. For these pull
+requests, each approval also has:
+
+| Field | `true` when the reviewer |
+|---|---|
+| `is_assignee` | is a non-bot assignee of the pull request |
+| `is_coauthor` | matches a commit's `Co-authored-by` trailer: the login or email in it, with the same rules as `matches_operator`. The display name is ignored. |
+
+An assignee or co-author approval is not independent. `is_author`,
+`authored_commits`, `author` and `commit_authors` still hold only what GitHub
+reports, and the record omits trailer names and emails.
+
+An agent often credits itself in a trailer, as in `Co-authored-by: Claude
+<noreply@anthropic.com>`, so most trailers cannot show who asked for the
+change. An otherwise independent approval is `yes` only when one of these
+names that person:
+
+- a non-bot assignee
+- a `Co-authored-by` trailer with a GitHub noreply address
+  (`ID+login@users.noreply.github.com` or `login@users.noreply.github.com`)
+  for an account that is not a bot on the pull request: its author, or an
+  assignee, reviewer or commit author or committer GitHub reports as a `Bot`
+- a linked session's `driven_by`, when it is a login or an email whose local
+  part could be one
+
+Otherwise it is `unknown` and `limits` says why. Readers of
+`agent-strace-change-record/v1` should treat only `yes` as evidence of
+independent approval. An assignee, co-author or operator is a clue to who
+asked for the change, not proof. This field does not affect the merge gate.
 
 ## Review notes
 

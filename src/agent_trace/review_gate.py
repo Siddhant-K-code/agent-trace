@@ -125,6 +125,10 @@ _ACCOUNT_TYPE_RE = re.compile(r"[A-Za-z]{1,32}")
 _PULL_NUMBER_RE = re.compile(r"[1-9][0-9]{0,18}")
 # The account GitHub names as the committer of a change made in its web UI.
 _WEB_COMMITTER = "web-flow"
+# GitHub's noreply email domain: ID+login@ or, for older accounts, login@.
+_NOREPLY_DOMAIN = "users.noreply.github.com"
+# An approval with any of these is not independent of the change.
+_NOT_INDEPENDENT = ("is_author", "is_assignee", "authored_commits", "is_coauthor", "matches_operator")
 _PAGE_SIZE = 100
 _REVIEW_PAGES = 10
 # GitHub lists at most 250 commits of a pull request.
@@ -732,8 +736,11 @@ def read_github_approvals(
     reviewer's latest review in a deciding state (``APPROVED``,
     ``CHANGES_REQUESTED`` or ``DISMISSED``; a comment never changes it), the
     logins that authored or committed its commits, and whether a list had
-    more than was read. For bot authors, also read assignees and candidate
-    co-author logins, without retaining commit messages or emails.
+    more than was read. When a bot opened the pull request, also returns its
+    non-bot assignees, the logins its commits' ``Co-authored-by`` trailers may
+    name, and the GitHub accounts those trailers name by noreply address,
+    other than accounts GitHub reports as bots on the pull request. Commit
+    messages, trailer names and emails are not returned.
 
     When nothing can be read, returns ``reason``, a key of
     :data:`APPROVAL_REASONS`, and ``detail`` for one warning line, which
@@ -797,23 +804,38 @@ def read_github_approvals(
             "commit_id": _sha(review.get("commit_id")),
         }
     bot_author = _account_type(pull["user"]) == _BOT_TYPE
+    # Every account GitHub reports as a bot, so a trailer naming one is not a person.
+    agents = {_account_name(author)} | {
+        _account_name(item["reviewer"]) for item in decisions.values()
+        if item["reviewer_type"] == _BOT_TYPE
+    }
     assignees = set()
     if bot_author and isinstance(pull.get("assignees"), list):
         for account in pull["assignees"]:
             login = _login(account)
-            if login and _account_type(account) != _BOT_TYPE:
+            if login and _account_type(account) == _BOT_TYPE:
+                agents.add(_account_name(login))
+            elif login:
                 assignees.add(login.lower())
-    coauthors = set()
+    coauthors, noreply = set(), set()
     authors: dict[str, str] = {}
     for commit in commits:
         if not isinstance(commit, dict):
             continue
         if bot_author and isinstance(commit.get("commit"), dict):
-            coauthors.update(_coauthor_logins(commit["commit"].get("message")))
+            for identity in _coauthor_identities(commit["commit"].get("message")):
+                login = _operator_login(identity)
+                if _LOGIN_RE.fullmatch(login):
+                    coauthors.add(login)
+                account = _noreply_login(identity)
+                if account is not None:
+                    noreply.add(account)
         for role in ("author", "committer"):
             login = _login(commit.get(role))
             if login is not None and login.lower() != _WEB_COMMITTER:
                 authors.setdefault(login.lower(), login)
+                if _account_type(commit.get(role)) == _BOT_TYPE:
+                    agents.add(_account_name(login))
     count = pull.get("commits")
     unlisted = isinstance(count, int) and not isinstance(count, bool) and count > len(commits)
     return {
@@ -821,6 +843,9 @@ def read_github_approvals(
         "bot_author": bot_author,
         "assignees": sorted(assignees),
         "coauthors": sorted(coauthors),
+        # An agent often credits itself in a trailer, so a bot's account does
+        # not show who asked for the change.
+        "named_coauthors": sorted(noreply - agents),
         "head_sha": head_sha,
         "decisions": [decisions[key] for key in sorted(decisions)],
         "commit_authors": [authors[key] for key in sorted(authors)],
@@ -828,8 +853,19 @@ def read_github_approvals(
     }
 
 
+def _account_name(login: str) -> str:
+    """Return *login* in lower case without a bot's ``[bot]`` suffix."""
+    return login.lower().removesuffix(_BOT_SUFFIX)
+
+
 def _operator_login(identity: str) -> str:
-    """Compare a login, an email local part or GitHub's ID+login form, ignoring case."""
+    """Return the GitHub login *identity* may name, in lower case.
+
+    A login is returned as is. An email gives its local part, or the login in
+    GitHub's noreply form ``ID+login``. A name, or an email in another form,
+    does not give the person's login, so a non-match is not proof of a
+    different person.
+    """
     text = identity.strip().lower()
     local, at, _domain = text.rpartition("@")
     if not at:
@@ -838,11 +874,24 @@ def _operator_login(identity: str) -> str:
     return name if plus and re.fullmatch(r"[0-9]+", prefix) else local
 
 
-def _coauthor_logins(message: Any) -> set[str]:
-    """Extract possible logins from trailers, ignoring display names."""
-    logins = set()
+def _noreply_login(identity: str) -> str | None:
+    """Return the login a GitHub noreply address names, or None for any other text.
+
+    A noreply address names a GitHub account by its form, so unlike the local
+    part of another email it is not a guess at one.
+    """
+    _local, at, domain = identity.strip().lower().rpartition("@")
+    if not at or domain != _NOREPLY_DOMAIN:
+        return None
+    login = _operator_login(identity)
+    return login if _LOGIN_RE.fullmatch(login) else None
+
+
+def _coauthor_identities(message: Any) -> list[str]:
+    """Return the login or email of each ``Co-authored-by`` trailer, without its name."""
+    identities: list[str] = []
     if not isinstance(message, str):
-        return logins
+        return identities
     for line in final_trailer_block(message):
         key, _, value = line.partition(":")
         if key.lower() != "co-authored-by":
@@ -850,12 +899,9 @@ def _coauthor_logins(message: Any) -> set[str]:
         value = value.strip()
         match = re.fullmatch(r"[^<>]*<([^<>]+)>", value)
         identity = match[1] if match else value
-        if not re.fullmatch(r"[^<>\s@]+(?:@[^<>\s@]+)?", identity):
-            continue
-        login = _operator_login(identity)
-        if _LOGIN_RE.fullmatch(login):
-            logins.add(login)
-    return logins
+        if re.fullmatch(r"[^<>\s@]+(?:@[^<>\s@]+)?", identity):
+            identities.append(identity)
+    return identities
 
 
 def _approval(
@@ -877,6 +923,7 @@ def _approval(
     reviewed = join_on["head_sha"] or read["head_sha"]
     head, author = reviewed.lower(), read["author"].lower()
     committers = {login.lower() for login in read["commit_authors"]}
+    bot_author = bool(read.get("bot_author"))
     assignees = set(read.get("assignees", ()))
     coauthors = set(read.get("coauthors", ()))
     operators = {
@@ -888,15 +935,19 @@ def _approval(
         login = reviewer.lower()
         on_head = (decision["commit_id"] or "").lower() == head
         if decision["state"] == "APPROVED":
-            approvals.append({
+            approval = {
                 "reviewer": reviewer,
                 "reviewer_type": decision["reviewer_type"],
                 "commit_id": decision["commit_id"],
                 "on_head": on_head,
-                "is_author": login == author or login in assignees,
-                "authored_commits": login in committers or login in coauthors,
+                "is_author": login == author,
+                "authored_commits": login in committers,
                 "matches_operator": login in operators,
-            })
+            }
+            if bot_author:
+                approval["is_assignee"] = login in assignees
+                approval["is_coauthor"] = login in coauthors
+            approvals.append(approval)
         elif decision["state"] == "CHANGES_REQUESTED":
             changes_requested.append(
                 {"reviewer": reviewer, "commit_id": decision["commit_id"], "on_head": on_head}
@@ -904,11 +955,14 @@ def _approval(
     on_head = [item for item in approvals if item["on_head"]]
     # A bot approves for whoever set it up, so its approval is never independent.
     if any(
-        item["reviewer_type"] != _BOT_TYPE
-        and not (item["is_author"] or item["authored_commits"] or item["matches_operator"])
+        item["reviewer_type"] != _BOT_TYPE and not any(item.get(key) for key in _NOT_INDEPENDENT)
         for item in on_head
     ):
-        independent = "unknown" if read.get("bot_author") and not (assignees or coauthors) else "yes"
+        # Without a sign of who asked the bot for the change, they may be the approver.
+        named = assignees or read.get("named_coauthors") or any(
+            _LOGIN_RE.fullmatch(operator) for operator in operators
+        )
+        independent = "unknown" if bot_author and not named else "yes"
     else:
         independent = "no" if on_head else "none"
     return {
@@ -946,8 +1000,9 @@ def _approval_limits(
     ]
     if approval["independent"] == "unknown":
         limits.append(
-            "A bot opened the pull request and no human assignee or usable Co-authored-by "
-            "trailer was found, so the person who started it may have approved it."
+            "A bot opened the pull request, and no human assignee, session operator or "
+            "Co-authored-by trailer with a person's GitHub noreply address was found, so "
+            "the person who asked for the change may have approved it."
         )
     reviewed = approval["head_sha"]
     if github_head is not None and github_head.lower() != reviewed.lower():

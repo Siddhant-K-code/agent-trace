@@ -1162,36 +1162,82 @@ class TestApprovals(_Case):
         self.assertEqual([(a["reviewer"], a["on_head"]) for a in approval["approvals"]],
                          [("author1", True), ("reviewer1", False)])
 
-    def bot_record(self, reviews, *, assignees=(), message="Change"):
-        bot = _user("agent[bot]", "Bot")
+    def bot_record(self, reviews, *session_ids, assignees=(), message="Change", bot="agent[bot]",
+                   committer=None):
+        bot = _user(bot, "Bot")
         pull = {"user": bot, "head": {"sha": SHA}, "commits": 1, "assignees": assignees}
-        commit = {"author": bot, "committer": bot, "commit": {"message": message}}
-        return self.record(_FakeGitHub(reviews, [commit], pull=pull))
+        commit = {"author": bot, "committer": committer or bot, "commit": {"message": message}}
+        return self.record(_FakeGitHub(reviews, [commit], pull=pull), *session_ids)
 
-    def test_a_bot_pull_requests_assignees_count_as_authors(self):
+    def test_a_bot_pull_requests_assignees_are_not_independent(self):
         reviews = [_review("alice")]
         assignees = [_user("Bob"), _user("Alice")]
         approval = self.bot_record(reviews, assignees=assignees)["approval"]
         self.assertEqual(approval["independent"], "no")
-        self.assertTrue(approval["approvals"][0]["is_author"])
+        self.assertEqual(approval["approvals"][0], {
+            "reviewer": "alice", "reviewer_type": "User", "commit_id": SHA, "on_head": True,
+            "is_author": False, "authored_commits": False, "matches_operator": False,
+            "is_assignee": True, "is_coauthor": False,
+        })
         self.assertEqual(approval["author"], "agent[bot]")
         outside = self.bot_record([*reviews, _review("carol")], assignees=assignees)
         self.assertEqual(outside["approval"]["independent"], "yes")
 
-    def test_a_bot_pull_requests_coauthors_count_as_commit_authors(self):
-        for identity in ("Alice", "Alice@example.org", "123+ALICE@users.noreply.github.com"):
+    def test_a_bot_pull_requests_coauthors_are_not_independent(self):
+        for identity, outside in (("Alice", "unknown"), ("Alice@example.org", "unknown"),
+                                  ("123+ALICE@users.noreply.github.com", "yes"),
+                                  ("alice@users.noreply.github.com", "yes")):
             with self.subTest(identity):
                 message = ("Change\n\nCo-authored-by: Bob <bob@example.org>\n"
                            f"co-Authored-By: Private Name <{identity}>")
                 record = self.bot_record([_review("alice")], message=message)
                 approval = record["approval"]
                 self.assertEqual(approval["independent"], "no")
-                self.assertTrue(approval["approvals"][0]["authored_commits"])
+                self.assertTrue(approval["approvals"][0]["is_coauthor"])
+                self.assertFalse(approval["approvals"][0]["authored_commits"])
                 self.assertEqual(approval["commit_authors"], ["agent[bot]"])
                 self.assertNotIn("Private Name", json.dumps(record))
                 self.assertNotIn("@", json.dumps(record))
-                outside = self.bot_record([_review("carol")], message=message)
-                self.assertEqual(outside["approval"]["independent"], "yes")
+                # Only a GitHub noreply address names an account, not a guess at one.
+                record = self.bot_record([_review("carol")], message=message)
+                self.assertEqual(record["approval"]["independent"], outside)
+
+    def test_an_agents_own_coauthor_trailer_does_not_name_who_asked(self):
+        helper = _user("helper[bot]", "Bot")
+        for message, bot in (
+            ("Co-Authored-By: Claude <noreply@anthropic.com>", "agent[bot]"),
+            ("Co-authored-by: Cursor Agent <cursoragent@cursor.com>", "agent[bot]"),
+            ("Co-authored-by: Copilot <198982749+Copilot@users.noreply.github.com>", "Copilot"),
+            ("Co-authored-by: agent <1+agent@users.noreply.github.com>", "agent[bot]"),
+            ("Co-authored-by: helper <2+helper@users.noreply.github.com>", "agent[bot]"),
+            ("Co-authored-by: agent[bot] <1+agent[bot]@users.noreply.github.com>", "agent[bot]"),
+        ):
+            with self.subTest(message):
+                record = self.bot_record([_review("alice")], message=f"Change\n\n{message}",
+                                         bot=bot, committer=helper)
+                self.assertEqual(record["approval"]["independent"], "unknown")
+        copilot = "Change\n\nCo-authored-by: Copilot <198982749+Copilot@users.noreply.github.com>"
+        for reviews, assignees in (([_review("alice")], [_user("Copilot", "Bot")]),
+                                   ([_review("alice"), _review("Copilot", kind="Bot")], ())):
+            with self.subTest(reviews=len(reviews)):
+                record = self.bot_record(reviews, assignees=assignees, message=copilot)
+                self.assertEqual(record["approval"]["independent"], "unknown")
+        record = self.bot_record(
+            [_review("carol")], committer=helper,
+            message="Change\n\nCo-authored-by: Claude <noreply@anthropic.com>\n"
+                    "Co-authored-by: Alice <3+alice@users.noreply.github.com>",
+        )
+        self.assertEqual(record["approval"]["independent"], "yes")
+
+    def test_a_bot_pull_requests_session_operator_names_who_asked(self):
+        for driven_by, carol, bob in (("bob", "yes", "no"), ("bob@example.org", "yes", "no"),
+                                      ("Bob Smith", "unknown", "unknown")):
+            with self.subTest(driven_by):
+                sid = self.session("driven" + str(len(driven_by)).zfill(4) + "aa", driven_by)
+                record = self.bot_record([_review("carol")], sid)
+                self.assertEqual(record["approval"]["independent"], carol)
+                record = self.bot_record([_review("bob")], sid)
+                self.assertEqual(record["approval"]["independent"], bob)
 
     def test_a_bot_pull_request_without_usable_authorship_is_unknown_only_for_yes(self):
         for message in (None, "Change", "Change\n\nCo-authored-by: A <alice@example.org>\n\nBody",
@@ -1217,6 +1263,8 @@ class TestApprovals(_Case):
         commit = {**_commit(), "commit": {"message": "Change\n\nCo-authored-by: A <alice@ex.org>"}}
         record = self.record(_FakeGitHub([_review("alice")], [commit], pull=pull))
         self.assertEqual(record["approval"]["independent"], "yes")
+        self.assertNotIn("is_assignee", record["approval"]["approvals"][0])
+        self.assertNotIn("is_coauthor", record["approval"]["approvals"][0])
 
     def test_a_bot_approval_is_listed_but_not_independent(self):
         bot = _review("ci-app[bot]", kind="Bot")
