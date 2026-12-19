@@ -1408,9 +1408,10 @@ for the pull or merge request. Change-management controls such as SOC 2 CC8.1
 and ISO/IEC 27001:2022 Annex A 8.32 ask who requested a change, what it
 touched, how it was tested and who approved it. An auditor samples a change
 and follows it from the request to its approval and pipeline. The record is
-the agent part of that trail. Keep it as a pipeline artifact. The GitHub
-Action writes it on every review run, uploads it in the `agent-trace-pr-review`
-artifact and gives its path as the `change-record-path` output.
+the agent part of that trail. The GitHub Action includes `change-record.json`
+in the `agent-trace-pr-review` artifact and exposes the file's path on the
+runner as `change-record-path`. If your audit period is longer than the
+artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 
 | Field | Holds |
 |---|---|
@@ -1447,6 +1448,40 @@ refused before either is written, and if a rename still fails after the other
 file was replaced, that file gets its previous content back. The two flags
 cannot name the same file. On a file system that ignores case, such as the
 macOS and Windows defaults, names that differ only in case are the same file.
+
+#### Keeping the change record
+
+GitHub deletes workflow artifacts and logs after the
+[retention period](https://docs.github.com/en/organizations/managing-organization-settings/configuring-the-retention-period-for-github-actions-artifacts-and-logs-in-your-organization).
+The default is 90 days. Public repositories allow 1 to 90 days and private
+repositories 1 to 400 days. Organization or enterprise limits can be shorter.
+Since October 1, 2026, the policy also covers workflow runs, checks and
+commit statuses. The pull request, its commits and its reviews are outside
+that policy. A link to a check can expire even while the pull request is
+still available.
+
+For example, give the Action step `id: agent-review` and add this step
+in the same job. It assumes a trusted Linux runner with a persistent
+directory at `/mnt/audit/agent-trace`. Keep that storage away from jobs
+that execute untrusted pull request code.
+
+```yaml
+- name: Keep the change record
+  if: ${{ !cancelled() && steps.agent-review.outputs.change-record-path != '' }}
+  shell: bash
+  env:
+    RECORD: ${{ steps.agent-review.outputs.change-record-path }}
+  run: |
+    umask 077
+    dest="/mnt/audit/agent-trace/${GITHUB_REPOSITORY_ID}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+    mkdir "$dest"
+    cp -- "$RECORD" "$dest/change-record.json"
+```
+
+The step also runs when the review fails its gate and produces a record.
+It skips a cancelled run or an empty output. Each rerun gets its own
+directory. Your team controls access and retention there. Save any CI
+reports you need separately. Copying the JSON preserves only the record.
 
 #### Approvals
 

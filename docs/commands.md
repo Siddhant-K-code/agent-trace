@@ -578,7 +578,8 @@ it. Set `upload-traces` to `true` to upload it on every run, or `false` to
 never upload it.
 With `review`, the evidence packet and cognitive debt files are uploaded as
 `agent-trace-pr-evidence`, and `review.json`, `review.md`, `review.junit.xml`
-and `change-record.json` as `agent-trace-pr-review`. See [review.md](review.md#github-action).
+and `change-record.json` as `agent-trace-pr-review`. See [review.md](review.md#github-action)
+and [keeping the change record after artifacts expire](review.md#keeping-the-change-record).
 
 [Marketplace listing](https://github.com/marketplace/actions/agent-trace-eval)
 
