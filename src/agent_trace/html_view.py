@@ -295,6 +295,8 @@ class Step:
     call: bool = False
     # One-based position in the trace explorer, counting paired events once.
     check_number: int = 0
+    check_failed: bool = False
+    check_conflict: bool = False
 
 
 @dataclass
@@ -352,6 +354,11 @@ class SessionView:
         return sum(step.outcome in ("unknown", "no result") for step in self.steps)
 
     @property
+    def runner_failure(self) -> bool:
+        """Runner failed even though the shell did not report a failure."""
+        return any(step.check_failed and step.outcome != "failed" for step in self.steps)
+
+    @property
     def unpaired_failures(self) -> int:
         return sum(step.outcome == "failed" and not step.call for step in self.steps)
 
@@ -391,6 +398,22 @@ def _duration(event: TraceEvent, end: TraceEvent | None) -> float | None:
         return max(end.timestamp - event.timestamp, 0.0)
     ms = usable_number(duration_ms_of(event))
     return ms / 1000 if ms is not None else None
+
+
+def _packet_checks(data: dict) -> list[dict[str, str]]:
+    """Validate even a caller-supplied minimized packet before displaying it."""
+    checks = data.get("checks")
+    if not data.get("content_omitted") or not isinstance(checks, list):
+        return []
+    from .reviewability import _VALIDATION_PREFIXES
+
+    known = {(label, kind) for _, label, kind in _VALIDATION_PREFIXES}
+    return [
+        item for item in checks
+        if isinstance(item, dict) and isinstance(item.get("label"), str)
+        and isinstance(item.get("kind"), str) and (item["label"], item["kind"]) in known
+        and item.get("outcome") in ("passed", "failed", "unknown")
+    ]
 
 
 def _check_brief(checks: list[dict[str, str]]) -> str:
@@ -670,10 +693,17 @@ def build_view(
     succeeded_last: dict[str, int] = {}
     ordered = [step for turn in turns for step in turn.steps]
     for position, step in enumerate(ordered):
+        if content and step.call and step.outcome == "unknown" and len(step.events) == 2:
+            from .session_outcome import tool_result_status
+            from .session_paths import is_shell_call
+            if is_shell_call(events[step.events[0]]):
+                step.check_conflict = tool_result_status(events[step.events[1]])[2] == "conflicting status"
         if step.call and not content:
-            checks = events[step.events[0]].data.get("checks")
+            checks = _packet_checks(events[step.events[0]].data)
             if checks:
                 step.check_number = position + 1
+                step.check_failed = any(check["outcome"] == "failed" for check in checks)
+                step.check_conflict = any(check.get("outcome_source") == "conflict" for check in checks)
                 step.brief = f"Step {step.check_number} · {_check_brief(checks)}"
         if step.ref and step.outcome == "succeeded":
             succeeded_last[step.ref] = position
@@ -727,6 +757,8 @@ def session_tagline(view: SessionView) -> str:
         closing = f"{plural(behavior.unresolved_failed_operation_count, 'step')} still failing at the end."
     elif errors := view.unpaired_failures:
         closing = f"{plural(errors, 'error')} recorded."
+    elif view.runner_failure:
+        closing = "A runner reported a failure."
     elif failed:
         closing = f"{plural(failed, 'step')} failed, then recovered."
     else:
@@ -743,6 +775,8 @@ def status_pill(view: SessionView) -> tuple[str, str]:
         return f"Failed: {plural(behavior.unresolved_failed_operation_count, 'step')} still failing", "brick"
     if view.unpaired_failures:
         return "Failed", "brick"
+    if view.runner_failure:
+        return "Runner failure recorded", "line"
     if view.unknown_steps:
         if behavior.failed_operation_count:
             return "Outcome unknown", "line"
@@ -1269,10 +1303,12 @@ def step_facts(view: SessionView, step: Step) -> list[tuple[str, str]]:
     facts: list[tuple[str, str]] = []
     if step.check_number:
         facts.append((step.brief, ""))
-    if step.outcome == "failed":
+    if step.check_conflict:
+        facts.append(("Conflicting exit status", "warn"))
+    elif step.outcome == "failed":
         facts.append(("Shell failed" if step.check_number else "Failed", "failed"))
     elif step.outcome == "succeeded":
-        facts.append(("Shell succeeded" if step.check_number else "Succeeded", "ok"))
+        facts.append(("Shell succeeded" if step.check_number else "Succeeded", "" if step.check_number else "ok"))
     elif step.outcome == "unknown":
         facts.append(("Exit status not recorded", ""))
     elif step.outcome == "no result":

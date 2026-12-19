@@ -267,7 +267,7 @@ class TestRenderHtml(unittest.TestCase):
         self.assertEqual(packet.behavior.failure_event_count, 1)
         for content in (False, True):
             html = render_html(store, "s1", include_content=content)
-            self.assertIn("Exit status not recorded", html)
+            self.assertIn("Conflicting exit status", html)
             self.assertIn("<dt>Status</dt><dd>UNKNOWN</dd>", html)
             self.assertNotIn("Succeeded", html)
             self.assertNotIn("still failing", html)
@@ -331,7 +331,7 @@ class TestRenderHtml(unittest.TestCase):
         self.assertNotIn("is_error", packet.events[3].data)
         self.assertEqual(packet.events[3].data["outcome"], "unknown")
         html = render_html(store, "s1", packet=packet)
-        self.assertIn("Exit status not recorded", html)
+        self.assertIn("Conflicting exit status", html)
         self.assertNotIn("Succeeded", html)
 
     def test_minimization_drops_free_text_in_status_fields(self):

@@ -270,6 +270,8 @@ def render_html(
     duration = (usable_number(meta.total_duration_ms) or 0.0) / 1000
     if view.unpaired_failures or view.behavior.unresolved_failed_operation_count:
         status = "FAILED"
+    elif view.runner_failure:
+        status = "RUNNER FAILURE RECORDED"
     elif view.unknown_steps:
         status = "UNKNOWN"
     elif view.behavior.recovered_operation_count:

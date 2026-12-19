@@ -61,6 +61,15 @@ class TestBuildView(unittest.TestCase):
         self.assertEqual(view.step_of_event["r1"], step.key)
         self.assertEqual(status_pill(view), ("No failures", "green"))
 
+    def test_malformed_and_unknown_check_labels_are_ignored(self):
+        for checks in ({"label": "fake"}, [None], [{"label": [], "kind": "test"}],
+                       [{"label": PAYLOAD, "kind": "test", "outcome": "passed"}],
+                       [{"label": "pytest", "kind": "test", "outcome": PAYLOAD}]):
+            events = _session()
+            events[2].data.update(content_omitted=True, checks=checks)
+            view = build_view(events, content=False)
+            self.assertFalse(any(step.check_number for step in view.steps))
+
     def test_unknown_result_is_neutral_in_replay_and_packet(self):
         for data, content in (({"result": "FAILED (failures=1)"}, True),
                               ({"content_omitted": True, "outcome": "unknown", "exit_code": 0}, False)):

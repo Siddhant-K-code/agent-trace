@@ -1284,6 +1284,8 @@ def packet_checks(
             check["outcome_source"] = "runner_summary"
         elif run["reason"] in ("no exit status", "no valid result recorded"):
             check["outcome_source"] = "no_exit_status"
+        elif run["reason"] == "conflicting status":
+            check["outcome_source"] = "conflict"
         checks.setdefault(run["call_index"], []).append(check)
     return checks
 

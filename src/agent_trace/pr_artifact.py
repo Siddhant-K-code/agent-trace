@@ -248,7 +248,8 @@ def check_lines(
         ])
         if check_links:
             lines.extend([
-                "If a link opens at the top, search the packet for its step number "
+                "Match the packet to this review's commit. If a link opens at the top, "
+                "search the packet for its step number "
                 "(for example, `Step 12`).",
                 "",
             ])

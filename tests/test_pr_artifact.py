@@ -610,6 +610,9 @@ class TestRecordedCheckSteps(_StoreCase):
         body, html, _ = self.publish(self.report(b.save()))
         self.assertIn("Check: ruff (passed) · Check: mypy (passed)", html)
         self.assertIn("Test run: pytest (failed from runner summary)", html)
+        self.assertIn("Runner failure recorded", html)
+        self.assertNotIn('pill-green">No failures', html)
+        self.assertNotIn("<dt>Status</dt><dd>OK</dd>", html)
         self.assertEqual(body.count("[Step 2]("), 2)
         self.assertEqual(body.count("#p-s1)"), 2)
         self.assertIn("[Step 3](", body)
@@ -617,6 +620,14 @@ class TestRecordedCheckSteps(_StoreCase):
         self.assertIn('data-check-step="3"', html)
         self.assertIn("Step 3 · Test run: pytest", html)
         self.assertIn("search the packet", body)
+
+    def test_conflicting_status_is_not_missing(self):
+        b = _Builder(self.store, "checks07aaaa")
+        b.tool("Bash", command="pytest")
+        b.events[-1].data = {"exit_code": 0, "success": False}
+        html = render_packet(self.store, b.save())
+        self.assertIn("Conflicting exit status", html)
+        self.assertNotIn("Exit status not recorded", html)
 
     def test_link_follows_completion_order_and_points_at_the_call_panel(self):
         b = _Builder(self.store, "checks03aaaa")
