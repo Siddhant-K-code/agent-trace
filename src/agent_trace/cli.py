@@ -1793,7 +1793,10 @@ def _cursor_config_dir() -> Path:
 
 
 def _copilot_config_dir() -> Path:
-    return Path(os.environ.get("COPILOT_HOME", "~/.copilot")).expanduser()
+    from .transcript_import import default_copilot_dir
+
+    # Match session discovery. Path("") would install user hooks in the workspace.
+    return Path(default_copilot_dir()).expanduser()
 
 
 def _write_cursor_hooks_config(args: argparse.Namespace) -> Path:

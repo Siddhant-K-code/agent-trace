@@ -1,0 +1,731 @@
+{
+  "provider": "copilot",
+  "cli": "GitHub Copilot CLI",
+  "tested_version": "1.0.129",
+  "recorded": "2026-12-19",
+  "sanitized": "Recorded through agent-strace setup in a throwaway workspace. Hook order, keys and value types are preserved. Identifiers, text, paths, counts and timestamps are synthetic. Startup offsets between sessionStart and the first userPromptSubmitted are preserved. Includes recorder-only permissionRequest and userPromptTransformed events.",
+  "scenarios": {
+    "plain": {
+      "description": "No tool calls.",
+      "hooks": [
+        {
+          "event": "sessionStart",
+          "payload": {
+            "sessionId": "c0000001-0000-4000-8000-000000000001",
+            "timestamp": 1700000000000,
+            "cwd": "/workspace/project",
+            "source": "new",
+            "initialPrompt": "Synthetic plain prompt."
+          }
+        },
+        {
+          "event": "userPromptSubmitted",
+          "payload": {
+            "sessionId": "c0000001-0000-4000-8000-000000000001",
+            "timestamp": 1700000000016,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic plain prompt."
+          }
+        },
+        {
+          "event": "userPromptTransformed",
+          "payload": {
+            "sessionId": "c0000001-0000-4000-8000-000000000001",
+            "timestamp": 1700000000124,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic plain prompt.",
+            "transformedPrompt": "<current_datetime>2023-11-14T00:00:00Z</current_datetime>\nSynthetic plain prompt."
+          }
+        },
+        {
+          "event": "agentStop",
+          "payload": {
+            "sessionId": "c0000001-0000-4000-8000-000000000001",
+            "timestamp": 1700000000136,
+            "cwd": "/workspace/project",
+            "transcriptPath": "/copilot-home/session-state/c0000001-0000-4000-8000-000000000001/events.jsonl",
+            "stopReason": "end_turn",
+            "stop_hook_active": false
+          }
+        },
+        {
+          "event": "sessionEnd",
+          "payload": {
+            "sessionId": "c0000001-0000-4000-8000-000000000001",
+            "timestamp": 1700000000148,
+            "cwd": "/workspace/project",
+            "reason": "complete"
+          }
+        }
+      ]
+    },
+    "tool": {
+      "description": "Read a file, run a command and edit one line.",
+      "hooks": [
+        {
+          "event": "sessionStart",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000000,
+            "cwd": "/workspace/project",
+            "source": "new",
+            "initialPrompt": "Synthetic tool prompt."
+          }
+        },
+        {
+          "event": "userPromptSubmitted",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000008,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic tool prompt."
+          }
+        },
+        {
+          "event": "userPromptTransformed",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000124,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic tool prompt.",
+            "transformedPrompt": "<current_datetime>2023-11-14T00:00:00Z</current_datetime>\nSynthetic tool prompt."
+          }
+        },
+        {
+          "event": "preToolUse",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000136,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000003",
+            "toolName": "view",
+            "toolArgs": {
+              "path": "/workspace/project/notes.txt"
+            }
+          }
+        },
+        {
+          "event": "postToolUse",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000148,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000003",
+            "toolName": "view",
+            "toolArgs": {
+              "path": "/workspace/project/notes.txt"
+            },
+            "toolResult": {
+              "resultType": "success",
+              "textResultForLlm": "line-1\n"
+            }
+          }
+        },
+        {
+          "event": "preToolUse",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000160,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000004",
+            "toolName": "bash",
+            "toolArgs": {
+              "command": "printf sample",
+              "description": "Synthetic action."
+            }
+          }
+        },
+        {
+          "event": "permissionRequest",
+          "payload": {
+            "hookName": "permissionRequest",
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000172,
+            "cwd": "/workspace/project",
+            "toolName": "bash",
+            "toolInput": {
+              "command": "printf sample"
+            },
+            "permissionSuggestions": []
+          }
+        },
+        {
+          "event": "postToolUse",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000184,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000004",
+            "toolName": "bash",
+            "toolArgs": {
+              "command": "printf sample",
+              "description": "Synthetic action."
+            },
+            "toolResult": {
+              "resultType": "success",
+              "textResultForLlm": "sample\n<shellId: 0 completed with exit code 0>"
+            }
+          }
+        },
+        {
+          "event": "preToolUse",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000196,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000005",
+            "toolName": "edit",
+            "toolArgs": {
+              "path": "/workspace/project/notes.txt",
+              "old_str": "line-1",
+              "new_str": "line-2"
+            }
+          }
+        },
+        {
+          "event": "permissionRequest",
+          "payload": {
+            "hookName": "permissionRequest",
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000208,
+            "cwd": "/workspace/project",
+            "toolName": "edit",
+            "toolInput": {
+              "file_path": "/workspace/project/notes.txt",
+              "diff": "@@ -1 +1 @@\n-line-1\n+line-2"
+            },
+            "permissionSuggestions": []
+          }
+        },
+        {
+          "event": "postToolUse",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000220,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000005",
+            "toolName": "edit",
+            "toolArgs": {
+              "path": "/workspace/project/notes.txt",
+              "old_str": "line-1",
+              "new_str": "line-2"
+            },
+            "toolResult": {
+              "resultType": "success",
+              "textResultForLlm": "File /workspace/project/notes.txt updated with changes."
+            }
+          }
+        },
+        {
+          "event": "agentStop",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000232,
+            "cwd": "/workspace/project",
+            "transcriptPath": "/copilot-home/session-state/c0000002-0000-4000-8000-000000000002/events.jsonl",
+            "stopReason": "end_turn",
+            "stop_hook_active": false
+          }
+        },
+        {
+          "event": "sessionEnd",
+          "payload": {
+            "sessionId": "c0000002-0000-4000-8000-000000000002",
+            "timestamp": 1700000000244,
+            "cwd": "/workspace/project",
+            "reason": "complete"
+          }
+        }
+      ]
+    },
+    "tool_failure": {
+      "description": "Read a missing file, then run a command that exits 1.",
+      "hooks": [
+        {
+          "event": "sessionStart",
+          "payload": {
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000000,
+            "cwd": "/workspace/project",
+            "source": "new",
+            "initialPrompt": "Synthetic tool_failure prompt."
+          }
+        },
+        {
+          "event": "userPromptSubmitted",
+          "payload": {
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000012,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic tool_failure prompt."
+          }
+        },
+        {
+          "event": "userPromptTransformed",
+          "payload": {
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000124,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic tool_failure prompt.",
+            "transformedPrompt": "<current_datetime>2023-11-14T00:00:00Z</current_datetime>\nSynthetic tool_failure prompt."
+          }
+        },
+        {
+          "event": "preToolUse",
+          "payload": {
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000136,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000007",
+            "toolName": "view",
+            "toolArgs": {
+              "path": "/workspace/project/missing.txt"
+            }
+          }
+        },
+        {
+          "event": "postToolUseFailure",
+          "payload": {
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000148,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000007",
+            "toolName": "view",
+            "toolArgs": {
+              "path": "/workspace/project/missing.txt"
+            },
+            "error": "File not found: /workspace/project/missing.txt"
+          }
+        },
+        {
+          "event": "preToolUse",
+          "payload": {
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000160,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000008",
+            "toolName": "bash",
+            "toolArgs": {
+              "command": "false",
+              "description": "Synthetic action."
+            }
+          }
+        },
+        {
+          "event": "permissionRequest",
+          "payload": {
+            "hookName": "permissionRequest",
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000172,
+            "cwd": "/workspace/project",
+            "toolName": "bash",
+            "toolInput": {
+              "command": "false"
+            },
+            "permissionSuggestions": []
+          }
+        },
+        {
+          "event": "postToolUse",
+          "payload": {
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000184,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000008",
+            "toolName": "bash",
+            "toolArgs": {
+              "command": "false",
+              "description": "Synthetic action."
+            },
+            "toolResult": {
+              "resultType": "success",
+              "textResultForLlm": "\n<shellId: 0 completed with exit code 1>"
+            }
+          }
+        },
+        {
+          "event": "agentStop",
+          "payload": {
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000196,
+            "cwd": "/workspace/project",
+            "transcriptPath": "/copilot-home/session-state/c0000006-0000-4000-8000-000000000006/events.jsonl",
+            "stopReason": "end_turn",
+            "stop_hook_active": false
+          }
+        },
+        {
+          "event": "sessionEnd",
+          "payload": {
+            "sessionId": "c0000006-0000-4000-8000-000000000006",
+            "timestamp": 1700000000208,
+            "cwd": "/workspace/project",
+            "reason": "complete"
+          }
+        }
+      ]
+    },
+    "permission_denied": {
+      "description": "Explicitly deny a shell call.",
+      "hooks": [
+        {
+          "event": "sessionStart",
+          "payload": {
+            "sessionId": "c0000009-0000-4000-8000-000000000009",
+            "timestamp": 1700000000000,
+            "cwd": "/workspace/project",
+            "source": "new",
+            "initialPrompt": "Synthetic permission_denied prompt."
+          }
+        },
+        {
+          "event": "userPromptSubmitted",
+          "payload": {
+            "sessionId": "c0000009-0000-4000-8000-000000000009",
+            "timestamp": 1700000000009,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic permission_denied prompt."
+          }
+        },
+        {
+          "event": "userPromptTransformed",
+          "payload": {
+            "sessionId": "c0000009-0000-4000-8000-000000000009",
+            "timestamp": 1700000000124,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic permission_denied prompt.",
+            "transformedPrompt": "<current_datetime>2023-11-14T00:00:00Z</current_datetime>\nSynthetic permission_denied prompt."
+          }
+        },
+        {
+          "event": "preToolUse",
+          "payload": {
+            "sessionId": "c0000009-0000-4000-8000-000000000009",
+            "timestamp": 1700000000136,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000010",
+            "toolName": "bash",
+            "toolArgs": {
+              "command": "printf blocked",
+              "description": "Synthetic action."
+            }
+          }
+        },
+        {
+          "event": "permissionRequest",
+          "payload": {
+            "hookName": "permissionRequest",
+            "sessionId": "c0000009-0000-4000-8000-000000000009",
+            "timestamp": 1700000000148,
+            "cwd": "/workspace/project",
+            "toolName": "bash",
+            "toolInput": {
+              "command": "printf blocked"
+            },
+            "permissionSuggestions": []
+          }
+        },
+        {
+          "event": "agentStop",
+          "payload": {
+            "sessionId": "c0000009-0000-4000-8000-000000000009",
+            "timestamp": 1700000000160,
+            "cwd": "/workspace/project",
+            "transcriptPath": "/copilot-home/session-state/c0000009-0000-4000-8000-000000000009/events.jsonl",
+            "stopReason": "end_turn",
+            "stop_hook_active": false
+          }
+        },
+        {
+          "event": "sessionEnd",
+          "payload": {
+            "sessionId": "c0000009-0000-4000-8000-000000000009",
+            "timestamp": 1700000000172,
+            "cwd": "/workspace/project",
+            "reason": "complete"
+          }
+        }
+      ]
+    },
+    "subagent": {
+      "description": "Start a subagent to read a file and wait for its response.",
+      "hooks": [
+        {
+          "event": "sessionStart",
+          "payload": {
+            "sessionId": "c0000011-0000-4000-8000-000000000011",
+            "timestamp": 1700000000000,
+            "cwd": "/workspace/project",
+            "source": "new",
+            "initialPrompt": "Synthetic subagent prompt."
+          }
+        },
+        {
+          "event": "userPromptSubmitted",
+          "payload": {
+            "sessionId": "c0000011-0000-4000-8000-000000000011",
+            "timestamp": 1700000000008,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic subagent prompt."
+          }
+        },
+        {
+          "event": "userPromptTransformed",
+          "payload": {
+            "sessionId": "c0000011-0000-4000-8000-000000000011",
+            "timestamp": 1700000000124,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic subagent prompt.",
+            "transformedPrompt": "<current_datetime>2023-11-14T00:00:00Z</current_datetime>\nSynthetic subagent prompt."
+          }
+        },
+        {
+          "event": "preToolUse",
+          "payload": {
+            "sessionId": "c0000011-0000-4000-8000-000000000011",
+            "timestamp": 1700000000136,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000012",
+            "toolName": "task",
+            "toolArgs": {
+              "agent_type": "explore",
+              "name": "reader",
+              "description": "Synthetic action.",
+              "mode": "sync",
+              "prompt": "Synthetic subagent child prompt."
+            }
+          }
+        },
+        {
+          "event": "subagentStart",
+          "payload": {
+            "sessionId": "c0000011-0000-4000-8000-000000000011",
+            "timestamp": 1700000000148,
+            "cwd": "/workspace/project",
+            "transcriptPath": "/copilot-home/session-state/c0000011-0000-4000-8000-000000000011/events.jsonl",
+            "agentName": "reader",
+            "agentId": "c0000013-0000-4000-8000-000000000013",
+            "agentType": "explore",
+            "parentAgentId": "c0000011-0000-4000-8000-000000000011"
+          }
+        },
+        {
+          "event": "userPromptSubmitted",
+          "payload": {
+            "sessionId": "c0000013-0000-4000-8000-000000000013",
+            "timestamp": 1700000000160,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic subagent child prompt.",
+            "agentId": "c0000013-0000-4000-8000-000000000013",
+            "agentType": "explore",
+            "parentAgentId": "c0000011-0000-4000-8000-000000000011"
+          }
+        },
+        {
+          "event": "userPromptTransformed",
+          "payload": {
+            "sessionId": "c0000013-0000-4000-8000-000000000013",
+            "timestamp": 1700000000172,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic subagent child prompt.",
+            "transformedPrompt": "<current_datetime>2023-11-14T00:00:00Z</current_datetime>\nSynthetic subagent child prompt.",
+            "agentId": "c0000013-0000-4000-8000-000000000013",
+            "agentType": "explore",
+            "parentAgentId": "c0000011-0000-4000-8000-000000000011"
+          }
+        },
+        {
+          "event": "preToolUse",
+          "payload": {
+            "sessionId": "c0000013-0000-4000-8000-000000000013",
+            "timestamp": 1700000000184,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000014",
+            "toolName": "view",
+            "toolArgs": {
+              "path": "/workspace/project/notes.txt"
+            },
+            "agentId": "c0000013-0000-4000-8000-000000000013",
+            "agentType": "explore",
+            "parentAgentId": "c0000011-0000-4000-8000-000000000011"
+          }
+        },
+        {
+          "event": "postToolUse",
+          "payload": {
+            "sessionId": "c0000013-0000-4000-8000-000000000013",
+            "timestamp": 1700000000196,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000014",
+            "toolName": "view",
+            "toolArgs": {
+              "path": "/workspace/project/notes.txt"
+            },
+            "toolResult": {
+              "resultType": "success",
+              "textResultForLlm": "line-1\n"
+            },
+            "agentId": "c0000013-0000-4000-8000-000000000013",
+            "agentType": "explore",
+            "parentAgentId": "c0000011-0000-4000-8000-000000000011"
+          }
+        },
+        {
+          "event": "agentStop",
+          "payload": {
+            "sessionId": "c0000013-0000-4000-8000-000000000013",
+            "timestamp": 1700000000208,
+            "cwd": "/workspace/project",
+            "transcriptPath": "/copilot-home/session-state/c0000011-0000-4000-8000-000000000011/events.jsonl",
+            "stopReason": "end_turn",
+            "stop_hook_active": false,
+            "agentId": "c0000013-0000-4000-8000-000000000013",
+            "agentType": "explore",
+            "parentAgentId": "c0000011-0000-4000-8000-000000000011"
+          }
+        },
+        {
+          "event": "subagentStop",
+          "payload": {
+            "sessionId": "c0000011-0000-4000-8000-000000000011",
+            "timestamp": 1700000000220,
+            "cwd": "/workspace/project",
+            "transcriptPath": "/copilot-home/session-state/c0000011-0000-4000-8000-000000000011/events.jsonl",
+            "agentId": "c0000013-0000-4000-8000-000000000013",
+            "agentType": "explore",
+            "agentName": "reader",
+            "response": "line-1",
+            "stopReason": "end_turn",
+            "stop_hook_active": false,
+            "parentAgentId": "c0000011-0000-4000-8000-000000000011"
+          }
+        },
+        {
+          "event": "postToolUse",
+          "payload": {
+            "sessionId": "c0000011-0000-4000-8000-000000000011",
+            "timestamp": 1700000000232,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000012",
+            "toolName": "task",
+            "toolArgs": {
+              "agent_type": "explore",
+              "name": "reader",
+              "description": "Synthetic action.",
+              "mode": "sync",
+              "prompt": "Synthetic subagent child prompt."
+            },
+            "toolResult": {
+              "resultType": "success",
+              "textResultForLlm": "line-1"
+            }
+          }
+        },
+        {
+          "event": "agentStop",
+          "payload": {
+            "sessionId": "c0000011-0000-4000-8000-000000000011",
+            "timestamp": 1700000000244,
+            "cwd": "/workspace/project",
+            "transcriptPath": "/copilot-home/session-state/c0000011-0000-4000-8000-000000000011/events.jsonl",
+            "stopReason": "end_turn",
+            "stop_hook_active": false
+          }
+        },
+        {
+          "event": "sessionEnd",
+          "payload": {
+            "sessionId": "c0000011-0000-4000-8000-000000000011",
+            "timestamp": 1700000000256,
+            "cwd": "/workspace/project",
+            "reason": "complete"
+          }
+        }
+      ]
+    },
+    "interactive": {
+      "description": "Read a file in an interactive session and end with /exit.",
+      "hooks": [
+        {
+          "event": "sessionStart",
+          "payload": {
+            "sessionId": "c0000015-0000-4000-8000-000000000015",
+            "timestamp": 1700000000000,
+            "cwd": "/workspace/project",
+            "source": "new",
+            "initialPrompt": "Synthetic interactive prompt."
+          }
+        },
+        {
+          "event": "userPromptSubmitted",
+          "payload": {
+            "sessionId": "c0000015-0000-4000-8000-000000000015",
+            "timestamp": 1700000000065,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic interactive prompt."
+          }
+        },
+        {
+          "event": "userPromptTransformed",
+          "payload": {
+            "sessionId": "c0000015-0000-4000-8000-000000000015",
+            "timestamp": 1700000000124,
+            "cwd": "/workspace/project",
+            "prompt": "Synthetic interactive prompt.",
+            "transformedPrompt": "<current_datetime>2023-11-14T00:00:00Z</current_datetime>\nSynthetic interactive prompt."
+          }
+        },
+        {
+          "event": "preToolUse",
+          "payload": {
+            "sessionId": "c0000015-0000-4000-8000-000000000015",
+            "timestamp": 1700000000136,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000016",
+            "toolName": "view",
+            "toolArgs": {
+              "path": "/workspace/project/notes.txt"
+            }
+          }
+        },
+        {
+          "event": "postToolUse",
+          "payload": {
+            "sessionId": "c0000015-0000-4000-8000-000000000015",
+            "timestamp": 1700000000148,
+            "cwd": "/workspace/project",
+            "toolCallId": "call_c0000016",
+            "toolName": "view",
+            "toolArgs": {
+              "path": "/workspace/project/notes.txt"
+            },
+            "toolResult": {
+              "resultType": "success",
+              "textResultForLlm": "line-2\n"
+            }
+          }
+        },
+        {
+          "event": "agentStop",
+          "payload": {
+            "sessionId": "c0000015-0000-4000-8000-000000000015",
+            "timestamp": 1700000000160,
+            "cwd": "/workspace/project",
+            "transcriptPath": "/copilot-home/session-state/c0000015-0000-4000-8000-000000000015/events.jsonl",
+            "stopReason": "end_turn",
+            "stop_hook_active": false
+          }
+        },
+        {
+          "event": "sessionEnd",
+          "payload": {
+            "sessionId": "c0000015-0000-4000-8000-000000000015",
+            "timestamp": 1700000000172,
+            "cwd": "/workspace/project",
+            "reason": "user_exit"
+          }
+        }
+      ]
+    }
+  }
+}

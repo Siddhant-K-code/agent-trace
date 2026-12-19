@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from agent_trace import __version__
 from agent_trace.cli import _codex_hooks_config, build_parser, cmd_setup
+from agent_trace.health import load_capture_matrix
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
 
@@ -180,9 +181,12 @@ class LiveSetupVerifyTests(unittest.TestCase):
             "End marker: observed",
             "Redaction: on",
             "Capture matrix gaps (",
-            'SessionEnd always reports reason "other"',
         ):
             self.assertIn(expected, out)
+        gaps = load_capture_matrix().entry("codex")["known_gaps"]
+        self.assertTrue(gaps)
+        for gap in gaps:
+            self.assertIn(f"  - {gap}", out)
         self.assertNotIn("claude-newest-session", out)
 
     def test_codex_session_without_model_requests_gets_a_trust_note(self):

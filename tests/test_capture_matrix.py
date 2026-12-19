@@ -92,6 +92,19 @@ class TestCaptureMatrix(unittest.TestCase):
                 self.assertTrue(set(provider["results_without_requests"]) <= results)
                 self.assertIn("`results_without_requests`", self.docs)
 
+    def test_human_verification_summary_and_dates_match_the_matrix(self):
+        for provider in self.matrix["providers"]:
+            if provider["verification_status"] != "verified":
+                continue
+            with self.subTest(provider=provider["id"]):
+                version = provider["tested_version"]
+                name = provider["name"]
+                row, = (line for line in self.docs.splitlines() if line.startswith(f"| {name} |"))
+                self.assertTrue(row.endswith(f"| verified, {version} |"), row)
+                section = self.docs.split(f"\n## {name}\n", 1)[1].split("\n## ", 1)[0]
+                verification, = (line for line in section.splitlines() if line.startswith("- Verified with "))
+                self.assertIn(f"{version}` on {provider['last_verified']}", verification)
+
     def test_human_coverage_table_matches_json(self):
         rows = {}
         for line in self.docs.splitlines():
