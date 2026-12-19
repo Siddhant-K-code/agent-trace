@@ -1468,7 +1468,7 @@ The `approval` block then holds:
 | `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request) and `matches_operator` |
 | `changes_requested` | each reviewer whose deciding review requested changes, with its `commit_id` and `on_head` |
 | `commit_authors` | the logins GitHub links to the authors and committers of the pull request's commits, without `web-flow`, the committer of changes made in GitHub's web UI. No email or name is written. |
-| `independent` | `yes` when an approval of the head is from someone who is not a bot, is not the author, did not author or commit a commit and does not match a session operator; `no` when the head has approvals but none of them is; `none` when no approval is on the head |
+| `independent` | `none` when nobody approved the head, `no` when all its approvers are bots, authors or session operators, `unknown` when a bot opened the pull request and the evidence below is missing for an otherwise independent approval, and `yes` when at least one approval qualifies |
 | `truncated` | `true` when GitHub may list more reviews or commits than were read: the first 1,000 reviews are read, and GitHub lists at most 250 commits |
 | `join_on` | the same keys as without `--approvals` |
 
@@ -1479,6 +1479,20 @@ approval is in neither list. An approval from an account GitHub reports as type
 a bot approves for whoever set it up. When the only approvals of the head are
 from bots, `independent` is `no`, and `limits` says how many approvals are from
 bots.
+
+When a `Bot` opens a pull request, the person who asked it to do the work
+may also approve it. For these pull requests, `is_author` includes non-bot
+assignees and `authored_commits` includes reviewers who match a commit's
+`Co-authored-by` trailer. The comparison uses the login or email in the
+trailer, ignoring the display name, with the same rules as `matches_operator`.
+The `author` and `commit_authors` fields still list only the accounts GitHub
+reports. The record omits trailer names and emails.
+
+If neither source yields a usable login, an otherwise independent approval
+becomes `unknown` and `limits` explains why. Readers of
+`agent-strace-change-record/v1` should treat only `yes` as evidence of
+independent approval. An assignee or co-author is a clue to who started the
+agent, not proof. This field does not affect the merge gate.
 
 `matches_operator` compares text: it is `true` when a linked session's
 `driven_by` is the reviewer's login, or an email whose local part is the login

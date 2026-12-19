@@ -51,6 +51,7 @@ from . import __version__
 from .entire_checkpoint import ImportedSession
 from .entire_signature import CheckpointSignature
 from .evidence_packet import canonical_digest, source_trace_digest
+from .external_evidence import final_trailer_block
 from .fileutil import commit_atomic, discard_staged, stage_atomic
 from .http_post import post_error_detail, printable_ascii
 from .inert import escape_surrogates, inert
@@ -731,7 +732,8 @@ def read_github_approvals(
     reviewer's latest review in a deciding state (``APPROVED``,
     ``CHANGES_REQUESTED`` or ``DISMISSED``; a comment never changes it), the
     logins that authored or committed its commits, and whether a list had
-    more than was read.
+    more than was read. For bot authors, also read assignees and candidate
+    co-author logins, without retaining commit messages or emails.
 
     When nothing can be read, returns ``reason``, a key of
     :data:`APPROVAL_REASONS`, and ``detail`` for one warning line, which
@@ -794,10 +796,20 @@ def read_github_approvals(
             "state": review["state"],
             "commit_id": _sha(review.get("commit_id")),
         }
+    bot_author = _account_type(pull["user"]) == _BOT_TYPE
+    assignees = set()
+    if bot_author and isinstance(pull.get("assignees"), list):
+        for account in pull["assignees"]:
+            login = _login(account)
+            if login and _account_type(account) != _BOT_TYPE:
+                assignees.add(login.lower())
+    coauthors = set()
     authors: dict[str, str] = {}
     for commit in commits:
         if not isinstance(commit, dict):
             continue
+        if bot_author and isinstance(commit.get("commit"), dict):
+            coauthors.update(_coauthor_logins(commit["commit"].get("message")))
         for role in ("author", "committer"):
             login = _login(commit.get(role))
             if login is not None and login.lower() != _WEB_COMMITTER:
@@ -806,6 +818,9 @@ def read_github_approvals(
     unlisted = isinstance(count, int) and not isinstance(count, bool) and count > len(commits)
     return {
         "author": author,
+        "bot_author": bot_author,
+        "assignees": sorted(assignees),
+        "coauthors": sorted(coauthors),
         "head_sha": head_sha,
         "decisions": [decisions[key] for key in sorted(decisions)],
         "commit_authors": [authors[key] for key in sorted(authors)],
@@ -813,22 +828,34 @@ def read_github_approvals(
     }
 
 
-def _matches_operator(login: str, driven_by: str) -> bool:
-    """Return True when the text of *driven_by* names the GitHub *login*.
-
-    It does when it is the login, or an email whose local part is the login
-    or GitHub's noreply form ``ID+login``. Case is ignored. A name, or an
-    email from another account, does not match, so a False is not proof of
-    a different person.
-    """
-    text, login = driven_by.strip().lower(), login.lower()
-    if text == login:
-        return True
+def _operator_login(identity: str) -> str:
+    """Compare a login, an email local part or GitHub's ID+login form, ignoring case."""
+    text = identity.strip().lower()
     local, at, _domain = text.rpartition("@")
     if not at:
-        return False
+        return text
     prefix, plus, name = local.partition("+")
-    return local == login or bool(plus and re.fullmatch(r"[0-9]+", prefix) and name == login)
+    return name if plus and re.fullmatch(r"[0-9]+", prefix) else local
+
+
+def _coauthor_logins(message: Any) -> set[str]:
+    """Extract possible logins from trailers, ignoring display names."""
+    logins = set()
+    if not isinstance(message, str):
+        return logins
+    for line in final_trailer_block(message):
+        key, _, value = line.partition(":")
+        if key.lower() != "co-authored-by":
+            continue
+        value = value.strip()
+        match = re.fullmatch(r"[^<>]*<([^<>]+)>", value)
+        identity = match[1] if match else value
+        if not re.fullmatch(r"[^<>\s@]+(?:@[^<>\s@]+)?", identity):
+            continue
+        login = _operator_login(identity)
+        if _LOGIN_RE.fullmatch(login):
+            logins.add(login)
+    return logins
 
 
 def _approval(
@@ -850,10 +877,15 @@ def _approval(
     reviewed = join_on["head_sha"] or read["head_sha"]
     head, author = reviewed.lower(), read["author"].lower()
     committers = {login.lower() for login in read["commit_authors"]}
-    operators = [s["driven_by"] for s in sessions if isinstance(s.get("driven_by"), str)]
+    assignees = set(read.get("assignees", ()))
+    coauthors = set(read.get("coauthors", ()))
+    operators = {
+        _operator_login(s["driven_by"]) for s in sessions if isinstance(s.get("driven_by"), str)
+    }
     approvals, changes_requested = [], []
     for decision in read["decisions"]:
         reviewer = decision["reviewer"]
+        login = reviewer.lower()
         on_head = (decision["commit_id"] or "").lower() == head
         if decision["state"] == "APPROVED":
             approvals.append({
@@ -861,9 +893,9 @@ def _approval(
                 "reviewer_type": decision["reviewer_type"],
                 "commit_id": decision["commit_id"],
                 "on_head": on_head,
-                "is_author": reviewer.lower() == author,
-                "authored_commits": reviewer.lower() in committers,
-                "matches_operator": any(_matches_operator(reviewer, op) for op in operators),
+                "is_author": login == author or login in assignees,
+                "authored_commits": login in committers or login in coauthors,
+                "matches_operator": login in operators,
             })
         elif decision["state"] == "CHANGES_REQUESTED":
             changes_requested.append(
@@ -876,7 +908,7 @@ def _approval(
         and not (item["is_author"] or item["authored_commits"] or item["matches_operator"])
         for item in on_head
     ):
-        independent = "yes"
+        independent = "unknown" if read.get("bot_author") and not (assignees or coauthors) else "yes"
     else:
         independent = "no" if on_head else "none"
     return {
@@ -912,6 +944,11 @@ def _approval_limits(
         "driven_by can be an email or a name, so a different format is a non-match, "
         "not proof of a different person.",
     ]
+    if approval["independent"] == "unknown":
+        limits.append(
+            "A bot opened the pull request and no human assignee or usable Co-authored-by "
+            "trailer was found, so the person who started it may have approved it."
+        )
     reviewed = approval["head_sha"]
     if github_head is not None and github_head.lower() != reviewed.lower():
         limits.append(
