@@ -1151,7 +1151,10 @@ which publishes two artifacts, both tied to that commit.
   files changed after it. A file changed after a check's last run is flagged,
   since that run does not show the changed code passes. Missing or
   inconclusive validation, and a run with no recorded result, say they are
-  not a pass.
+  not a pass. When the last run belongs to the published packet, the
+  **Step** link points to its shell call. If the preview opens at the top,
+  search the packet for the exact step shown in the row, such as `Step 12`.
+  A run in another session has no link.
 - **The review.** The same Markdown as `review.md`, the step summary and the
   PR comment.
 
@@ -1163,7 +1166,8 @@ recovered, gaps in the recording, and where the time went. It is rendered
 again for the artifact, always privacy-minimized, so it is never a
 full-content packet. It is self-contained and loads nothing from the network.
 A review that reads Entire checkpoints or a review note, or links no session,
-has no packet.
+has no packet. If the recorded session changes between review and publication,
+the review still publishes and the packet is skipped.
 
 Like the PR comment, neither holds a trace, prompt, command string, tool
 output or error text. The review names the files the findings are about, as

@@ -381,6 +381,14 @@ IDs leave the result unpaired, and an unpaired failure stays visible even
 when another step recovered. The [review check](review.md#findings) can
 separately assess an individual test runner from its summary.
 
+Recognized shell calls in a minimized packet include a `checks` list. Each
+entry gives the fixed runner label and kind used by `review`, its outcome,
+and, when relevant, whether a runner summary supplied the result or an exit
+status was missing. Search for a runner such as `unittest` to find every run,
+or use the step number from [Recorded checks](review.md#artifacts-tab).
+The shell and runner outcomes can differ. For example, a pipeline may exit
+successfully while the runner reports a failure.
+
 The packet's `Est. cost` and its estimated cost breakdown appear only when the
 trace records a model name or token usage. Otherwise `Est. cost` says `not
 captured` and no breakdown is shown.

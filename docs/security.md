@@ -171,8 +171,10 @@ Run `agent-strace share <session-id> --dry-run` to review the selected
 disclosure boundary without values.
 
 Minimized packets replace event, parent, and annotation identifiers with
-packet-local references. Annotation labels and notes marked `--shareable` are
-included verbatim and should be reviewed before sharing.
+packet-local references. Recognized checks show a fixed runner label such as
+`pytest`, the check kind and its outcome. These labels omit command text,
+arguments, paths, test names and output. Annotation labels and notes marked
+`--shareable` are included verbatim and should be reviewed before sharing.
 
 Full replay content requires `--include-content`:
 
