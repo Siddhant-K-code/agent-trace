@@ -635,6 +635,12 @@ class TestValidationOutcomes(_StoreCase):
         _, run = self._validate("single000003", "pytest", {"error": "boom"}, failed=True)
         self.assertEqual(run["outcome"], "failed")
 
+    def test_tool_failure_status_agrees_with_the_evidence_packet(self):
+        _, run = self._validate("status000001", "pytest", {"status": "failed"})
+        self.assertEqual(run["outcome"], "failed")
+        _, run = self._validate("status000002", "pytest", {"status": "failed", "exit_code": 0})
+        self.assertEqual(run["outcome"], "unknown")
+
     def test_compound_shell_shapes_are_unknown(self):
         for index, command in enumerate((
             "pytest || true", "pytest | tee log.txt", "pytest > log.txt", "pytest &",

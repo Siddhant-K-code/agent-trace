@@ -26,7 +26,6 @@ from .event_data import (
     require_usable_timestamps,
 )
 from .evidence_packet import EvidencePacket, build_evidence_packet
-from .explain import ExplainResult, build_phases
 from .html_view import (
     SHARE_JS,
     Health,
@@ -99,24 +98,6 @@ def _render_subagent_tree_html(tree: "SessionNode", stats: object) -> str:
   </p>
   <ol class="agents">{_node_html(tree)}</ol>
 </section>"""
-
-
-def _packet_explain(packet: EvidencePacket) -> ExplainResult:
-    events = list(packet.events)
-    base_ts = events[0].timestamp if events else packet.meta.started_at
-    phases = build_phases(events, base_ts)
-    for phase in phases:
-        if not phase.name:
-            phase.name = f"Phase {phase.index}"
-    duration = (usable_number(packet.meta.total_duration_ms) or 0) / 1000
-    return ExplainResult(
-        session_id=packet.meta.session_id,
-        total_duration=duration,
-        total_events=len(events),
-        phases=phases,
-        total_retries=packet.behavior.retry_count,
-        wasted_seconds=sum(phase.duration for phase in phases if phase.failed),
-    )
 
 
 _BEHAVIOR_ROWS = (
@@ -263,7 +244,7 @@ def render_html(
     meta = packet.meta
     events = list(packet.events)
     require_object_event_data(events)
-    explain = _packet_explain(packet)
+    view = build_view(events, content=content_included, behavior=packet.behavior)
 
     cost_result = None
     total_cost_str = "not captured"
@@ -280,7 +261,14 @@ def render_html(
 
     started = datetime.fromtimestamp(meta.started_at, tz=timezone.utc)
     duration = (usable_number(meta.total_duration_ms) or 0.0) / 1000
-    status = "FAILED" if any(p.failed for p in explain.phases) else "OK"
+    if view.unpaired_failures or view.behavior.unresolved_failed_operation_count:
+        status = "FAILED"
+    elif view.unknown_steps:
+        status = "UNKNOWN"
+    elif view.behavior.recovered_operation_count:
+        status = "RECOVERED"
+    else:
+        status = "OK"
     provenance = packet.manifest["provenance"]
     entire = provenance.get("entire_checkpoint") or {}
     not_recorded = set(entire.get("not_recorded") or ())
@@ -315,7 +303,6 @@ def render_html(
     if content_included and (agent or "agent" in not_recorded):
         meta_items.insert(1, ("Agent", agent or "not recorded"))
 
-    view = build_view(events, content=content_included, behavior=packet.behavior)
     if "duration" not in not_recorded and duration > 0:
         view.recorded_seconds = duration
     health_manifest = packet.manifest["evidence_health"]
@@ -330,8 +317,6 @@ def render_html(
         source=str(provenance.get("evidence_source") or "unknown"),
     )
     status_text, status_tone = status_pill(view)
-    if status == "FAILED" and status_tone == "green":
-        status_text, status_tone = "Failed", "brick"
     started_text = recorded("started_at", fmt_date(meta.started_at))
     cover = render_cover(
         running=("agent-strace evidence packet", meta.session_id),

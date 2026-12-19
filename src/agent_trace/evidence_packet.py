@@ -31,6 +31,8 @@ from .session_outcome import (
     BehaviorSummary,
     _first_value,
     behavior_analysis as _behavior_analysis,
+    recorded_exit_code,
+    tool_outcome,
 )
 from .store import TraceStore
 
@@ -142,6 +144,10 @@ def _copy_safe_fields(data: Mapping[str, Any], keys: Sequence[str]) -> dict[str,
     result: dict[str, Any] = {}
     for key in keys:
         value = data.get(key)
+        if key in ("success", "ok") and not isinstance(value, bool):
+            continue
+        if key == "exit_code":
+            value = recorded_exit_code(value)
         if isinstance(value, (str, int, float, bool)) and value != "":
             result[key] = value
     return result
@@ -336,6 +342,10 @@ def _minimized_data(
             if state is not None:
                 result["operation_ref"] = state.ref
                 result["recovered"] = status == "succeeded" and state.recovery_attempt
+        else:
+            # Even an unpaired result can have explicit failure evidence,
+            # such as is_error, that the minimized packet omits.
+            result["outcome"] = tool_outcome(event)
         result.update(_copy_safe_fields(data, ("exit_code", "success", "ok")))
         return result
 

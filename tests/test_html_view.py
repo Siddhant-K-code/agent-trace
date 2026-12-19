@@ -22,6 +22,7 @@ from agent_trace.html_view import (
     render_status,
     render_trace,
     session_tagline,
+    status_pill,
 )
 from agent_trace.models import EventType, TraceEvent
 
@@ -57,6 +58,42 @@ class TestBuildView(unittest.TestCase):
         self.assertEqual((step.name, step.brief, step.code), ("Bash", "pytest -q", True))
         self.assertEqual((step.outcome, step.duration, step.events), ("succeeded", 2.5, (2, 3)))
         self.assertEqual(view.step_of_event["r1"], step.key)
+        self.assertEqual(status_pill(view), ("No failures", "green"))
+
+    def test_unknown_result_is_neutral_in_replay_and_packet(self):
+        for data, content in (({"result": "FAILED (failures=1)"}, True),
+                              ({"content_omitted": True, "outcome": "unknown", "exit_code": 0}, False)):
+            with self.subTest(content=content):
+                view = build_view(_session(data), content=content)
+                step = next(s for s in view.steps if s.call)
+                self.assertEqual(step.outcome, "unknown")
+                self.assertIn("Exit status not recorded", render_panel(view, step))
+                self.assertIn("Exit status not recorded", render_trace(view, lazy=True))
+                self.assertIn("No failures recorded. Outcome not recorded for 1 step.", session_tagline(view))
+                self.assertEqual(status_pill(view), ("No failures recorded", "line"))
+
+    def test_missing_result_and_unpaired_unknown_result_count_as_separate_steps(self):
+        events = _session()
+        events[3].parent_id = "missing"
+        events[3].data = {"result": "ok"}
+        view = build_view(events, content=True)
+        self.assertEqual([s.outcome for s in view.steps if s.outcome], ["no result", "unknown"])
+        self.assertIn("Outcome not recorded for 2 steps.", session_tagline(view))
+        self.assertEqual(status_pill(view), ("No failures recorded", "line"))
+
+    def test_uncertain_retry_leaves_the_previous_failure_visible(self):
+        events = _session({"exit_code": 1}) + [
+            _event(EventType.TOOL_CALL, 7, "c2", tool_name="Bash",
+                   arguments={"command": "pytest -q", "description": "Run the tests"}),
+            _event(EventType.TOOL_RESULT, 8, "r2", parent_id="c2", result="ok"),
+        ]
+        view = build_view(events, content=True)
+        first, retry = [step for step in view.steps if step.call]
+        self.assertFalse(first.recovered)
+        self.assertTrue(retry.recovery)
+        self.assertEqual(retry.outcome, "unknown")
+        self.assertEqual(status_pill(view)[1], "brick")
+        self.assertNotIn("then succeeded", render_failures(view))
 
     def test_a_failed_result_fails_the_step(self):
         view = build_view(_session({"result": "1 failed", "exit_code": 1}), content=True)

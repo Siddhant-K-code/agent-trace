@@ -6,22 +6,27 @@ Evidence packets, assignment bundles and the OTLP root span read them from
 here, so they agree on what a session did. The eval gate's ``session_status``
 scorer applies the same :func:`session_end_status` rules.
 
-This module imports only :mod:`correlation`, :mod:`models` and the standard
-library, so any exporter can use it without an import cycle.
+This module stays independent of the exporters and review so they can
+share the same interpretation of recorded tool results.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
 
 from .correlation import correlate_tool_events
 from .models import EventType, TraceEvent
+from .session_paths import is_shell_call
 
 _COMMAND_KEYS = ("command", "cmd", "argv")
 _PATH_KEYS = ("file_path", "path", "file", "uri", "cwd", "workdir")
+_EXIT_CODE_RE = re.compile(
+    r"\bexit(?:ed with)?[ _]code['\"]?\s*[:=]?\s*(-?\d+)(?!\w|\.\d)", re.IGNORECASE,
+)
 _FAILURE_STATUSES = frozenset({"error", "failed", "failure", "cancelled", "timeout"})
 
 SESSION_END_REASON_KEYS = ("reason", "stop_reason", "termination_reason")
@@ -102,18 +107,70 @@ def _tool_signature(event: TraceEvent) -> bytes:
         return repr(signature).encode("utf-8", "surrogatepass")
 
 
-def _result_failed(event: TraceEvent) -> bool:
+def recorded_exit_code(value: object) -> int | None:
+    """Read a whole-number exit code without forwarding arbitrary text."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
+        try:
+            return int(value.strip())
+        except ValueError:  # More digits than Python permits.
+            return None
+    return None
+
+
+def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tuple[str, int | None, str]:
+    """Read one terminal outcome. Return ``(outcome, exit_code, reason)``.
+
+    A pass requires a zero exit code or a true success flag. A failure
+    status, error event or ``is_error: true`` also signals failure. Missing
+    or contradictory signals give ``unknown``. Only command results may
+    carry an exit code in their text, such as Copilot's shell footer.
+    """
     data = event.data
-    if data.get("success") is False or data.get("ok") is False:
-        return True
-    # A Claude Code transcript marks a failed tool result is_error: true.
-    if data.get("is_error") is True:
-        return True
-    exit_code = data.get("exit_code")
-    if isinstance(exit_code, (int, float)) and not isinstance(exit_code, bool):
-        return exit_code != 0
+    code = recorded_exit_code(data.get("exit_code"))
+    codes = set() if code is None else {code}
+    if read_exit_text:
+        for key in ("result", "error"):
+            text = data.get(key)
+            if isinstance(text, str):
+                for match in _EXIT_CODE_RE.finditer(text):
+                    parsed = recorded_exit_code(match.group(1))
+                    if parsed is None:
+                        return "unknown", None, "invalid exit code"
+                    codes.add(parsed)
     status = data.get("status")
-    return isinstance(status, str) and status.strip().lower() in _FAILURE_STATUSES
+    passed = any(code == 0 for code in codes)
+    failed = (
+        any(code != 0 for code in codes)
+        or event.event_type == EventType.ERROR
+        or data.get("is_error") is True
+        or (isinstance(status, str) and status.strip().lower() in _FAILURE_STATUSES)
+    )
+    for key in ("success", "ok"):
+        flag = data.get(key)
+        if flag is True:
+            passed = True
+        elif flag is False:
+            failed = True
+    if len(codes) > 1 or (passed and failed):
+        return "unknown", None, "conflicting status"
+    code = next(iter(codes)) if codes else None
+    if failed:
+        return "failed", code, ""
+    if passed:
+        return "passed", code, ""
+    return "unknown", None, "no exit status"
+
+
+def tool_outcome(event: TraceEvent, call: TraceEvent | None = None) -> str:
+    """Classify a tool step without treating the presence of output as a pass."""
+    if event.event_type == EventType.ERROR:
+        return "failed"
+    status, _, _ = tool_result_status(event, read_exit_text=call is not None and is_shell_call(call))
+    return "succeeded" if status == "passed" else status
 
 
 def behavior_analysis(events: Sequence[TraceEvent]) -> BehaviorAnalysis:
@@ -123,10 +180,8 @@ def behavior_analysis(events: Sequence[TraceEvent]) -> BehaviorAnalysis:
     outcome belongs to a call only through :func:`correlate_tool_events`.
     A call that repeats an earlier call is a retry, and a recovery attempt
     when an earlier call of that operation failed. Outcomes are read in call
-    order: an operation recovered when its last outcome succeeded after an
-    earlier failure. A failed operation whose last outcome failed is
-    unresolved, even if it recovered before, and so is one retried only with
-    different arguments.
+    order. Only a known success resolves a failure. A retry with unknown
+    status counts as an attempt but leaves the previous known outcome intact.
 
     Event data must be objects and timestamps must be numbers.
     """
@@ -135,11 +190,8 @@ def behavior_analysis(events: Sequence[TraceEvent]) -> BehaviorAnalysis:
     correlation = correlate_tool_events(events)
 
     for index, call_index in correlation.outcome_calls.items():
-        event = events[index]
-        outcome = "failed"
-        if event.event_type == EventType.TOOL_RESULT and not _result_failed(event):
-            outcome = "succeeded"
-        else:
+        outcome = tool_outcome(events[index], events[call_index])
+        if outcome == "failed":
             failed_calls.add(call_index)
         outcomes[index] = (call_index, outcome)
 
@@ -167,16 +219,16 @@ def behavior_analysis(events: Sequence[TraceEvent]) -> BehaviorAnalysis:
         )
         previous.append(index)
 
-    outcome_of_call = {
-        call_index: index for index, (call_index, _) in outcomes.items()
+    known_outcome = {
+        call_index: index for index, (call_index, status) in outcomes.items() if status != "unknown"
     }
     unresolved_refs: set[str] = set()
     unresolved_indices: list[int] = []
     for ref, calls in signatures.values():
         observed = [
-            (outcome_of_call[call_index], call_index in failed_calls)
+            (known_outcome[call_index], call_index in failed_calls)
             for call_index in calls
-            if call_index in outcome_of_call
+            if call_index in known_outcome
         ]
         if not any(failed for _, failed in observed):
             continue
@@ -313,6 +365,9 @@ __all__ = [
     "behavior_analysis",
     "final_session_end",
     "final_session_end_index",
+    "recorded_exit_code",
     "recorded_session_status",
     "session_end_status",
+    "tool_outcome",
+    "tool_result_status",
 ]

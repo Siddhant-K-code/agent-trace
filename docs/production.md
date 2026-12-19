@@ -989,7 +989,7 @@ failed along the way. It is ERROR when any of these holds:
 |---|---|
 | The recorded session status is `timeout` or `terminated` | `timeout` or `terminated` |
 | The session's last model request failed | That request's error type (see [Failed and cancelled model requests](#failed-and-cancelled-model-requests)), else `_OTHER` |
-| A failed tool operation's last outcome failed | The `error_type` or `exception_type` of the last unresolved failure, else `_OTHER` |
+| A failed tool operation's last known outcome failed | The `error_type` or `exception_type` of the last unresolved failure, else `_OTHER` |
 
 When more than one holds, the first row in the table names `error.type`. Every
 ERROR root has `error.type`, as
@@ -1004,6 +1004,8 @@ OK, and has no `error.type`: the export does not claim the session succeeded.
   is ERROR, and only the failures after its last success count as unresolved.
 - A failed operation retried with different arguments is a new operation, so
   the failed one stays unresolved and the root is ERROR.
+- A retry with missing or contradictory status leaves the last known outcome
+  unchanged. Only a recorded pass can resolve an earlier failure.
 - An earlier failed model request followed by one that completed leaves the
   root UNSET. A cancelled last request does not fail the root.
 - An `error` that names no tool call and no model request, such as a proxy
@@ -1018,8 +1020,8 @@ without the `agent.strace.` prefix.
 |---|---|
 | `agent.strace.behavior.failed_operation_count` | Tool calls whose result failed or that an `error` ended |
 | `agent.strace.behavior.retry_count` | Tool calls that repeat an earlier call with the same tool name, arguments, command and path |
-| `agent.strace.behavior.recovered_operation_count` | Failed operations whose last outcome was a successful retry |
-| `agent.strace.behavior.unresolved_failed_operation_count` | Failed operations whose last outcome failed |
+| `agent.strace.behavior.recovered_operation_count` | Failed operations whose last known outcome was a successful retry |
+| `agent.strace.behavior.unresolved_failed_operation_count` | Failed operations whose last known outcome failed |
 | `agent.strace.session_status` | `completed`, `timeout`, `terminated`, or `not_recorded` when there is no `session_end` or a later `session_start` resumed the session |
 | `agent.strace.last_model_request_failed` | Whether the session's last model request failed |
 
@@ -1027,7 +1029,10 @@ A tool result failed when it has `is_error: true` (how a Claude Code
 transcript marks a failed result, and how `record` and `record-http` store an
 MCP result with `isError: true`), `success` or `ok` false, a nonzero
 `exit_code`, or a `status` of `error`, `failed`, `failure`, `cancelled` or
-`timeout`. The session status comes from the last `session_end`, unless a
+`timeout`. Only exit code zero or a true `success` or `ok` flag establishes
+success. Shell exit codes can also appear in tool output. Conflicting
+signals make a result unknown, as in the [evidence packet](commands.md#share).
+The session status comes from the last `session_end`, unless a
 later `session_start` (a resume) reopened the session, which is
 `not_recorded`. It reads the `session_end`'s `status`
 (`timed_out` and `timeout` are `timeout`; `killed`, `cancelled`,

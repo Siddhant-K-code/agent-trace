@@ -22,6 +22,7 @@ from agent_trace.disclosure import (
     NonObjectEventDataError,
 )
 from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.evidence_packet import build_evidence_packet
 from agent_trace.store import TraceStore
 from agent_trace.share import (
     _DISCLOSURE_TEXT_ROWS,
@@ -234,6 +235,77 @@ class TestRenderHtml(unittest.TestCase):
         self.assertIn("The session, at a glance.", html)
         self.assertIn('<ol class="tree" id="tree">', html)
         self.assertIn('<section class="panel" id="p-s', html)
+
+    def test_unknown_tool_outcome_survives_minimization_and_is_not_a_pass(self):
+        events = _basic_events()
+        events[3].parent_id = events[2].event_id
+        events[3].data = {"result": "PRIVATE-OUTPUT FAILED (failures=1)"}
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        packet = build_evidence_packet(store, "s1")
+        self.assertEqual(packet.events[3].data["outcome"], "unknown")
+        self.assertFalse(packet.events[3].data["recovered"])
+        for content in (False, True):
+            html = render_html(store, "s1", include_content=content)
+            self.assertIn("Exit status not recorded", html)
+            self.assertIn("Outcome not recorded for 1 step.", html)
+            self.assertIn('<li class="pill pill-line">No failures recorded</li>', html)
+            self.assertIn("<dt>Status</dt><dd>UNKNOWN</dd>", html)
+            self.assertNotIn("Succeeded", html)
+            self.assertEqual("PRIVATE-OUTPUT" in html, content)
+
+    def test_minimized_packet_uses_the_outcome_before_removing_error_flags(self):
+        events = _basic_events()
+        events[3].parent_id = events[2].event_id
+        events[3].data = {"is_error": True, "exit_code": 0}
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        packet = build_evidence_packet(store, "s1")
+        self.assertNotIn("is_error", packet.events[3].data)
+        self.assertEqual(packet.events[3].data["outcome"], "unknown")
+        html = render_html(store, "s1", packet=packet)
+        self.assertIn("Exit status not recorded", html)
+        self.assertNotIn("Succeeded", html)
+
+    def test_minimization_drops_free_text_in_status_fields(self):
+        events = _basic_events()
+        events[3].parent_id = events[2].event_id
+        events[3].data = {"success": "PRIVATE-SUCCESS", "ok": "PRIVATE-OK", "exit_code": "PRIVATE-EXIT"}
+        events[-1].data = {"success": "PRIVATE-END", "exit_code": "PRIVATE-CODE"}
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        packet = build_evidence_packet(store, "s1")
+        self.assertEqual(packet.events[3].data["outcome"], "unknown")
+        self.assertNotIn("PRIVATE-", render_html(store, "s1", packet=packet))
+
+    def test_unpaired_error_result_is_never_shown_as_a_success(self):
+        events = _basic_events()
+        events[3].data = {"is_error": True}
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        for content in (False, True):
+            html = render_html(store, "s1", include_content=content)
+            self.assertIn("<dt>Status</dt><dd>FAILED</dd>", html)
+            self.assertNotIn("No failures", html)
+            self.assertNotIn("Succeeded", html)
+
+    def test_recovery_needs_a_recorded_success_in_the_minimized_packet(self):
+        for retry_status, expected in (({}, "FAILED"), ({"ok": True}, "RECOVERED")):
+            with self.subTest(status=retry_status):
+                events = _basic_events()
+                events[3].parent_id = events[2].event_id
+                events[3].data = {"exit_code": 1}
+                retry = _make_event(EventType.TOOL_CALL, 3.1, **events[2].data)
+                result = _make_event(EventType.TOOL_RESULT, 3.2, result="ok", **retry_status)
+                result.parent_id = retry.event_id
+                events[4:4] = [retry, result]
+                store, tmp = _make_store(events)
+                self.addCleanup(tmp.cleanup)
+                packet = build_evidence_packet(store, "s1")
+                self.assertEqual(packet.events[5].data["recovered"], expected == "RECOVERED")
+                html = render_html(store, "s1", packet=packet)
+                self.assertIn(f"<dt>Status</dt><dd>{expected}</dd>", html)
+                self.assertEqual("then succeeded on a later try" in html, expected == "RECOVERED")
 
     def test_failed_session_shows_failed(self):
         events = _failed_events("html2")

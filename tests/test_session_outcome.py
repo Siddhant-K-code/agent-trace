@@ -23,10 +23,10 @@ def _session(outcomes, command="make test"):
             event_type=EventType.TOOL_CALL, event_id=call_id, timestamp=ts,
             data={"tool_name": "Bash", "command": command},
         ))
-        if outcome == "ok":
+        if outcome != "fail":
             events.append(TraceEvent(
                 event_type=EventType.TOOL_RESULT, parent_id=call_id, timestamp=ts + 1,
-                data={"tool_name": "Bash", "result": "ok"},
+                data={"tool_name": "Bash", **({"ok": True} if outcome == "ok" else outcome)},
             ))
         else:
             events.append(TraceEvent(
@@ -69,6 +69,43 @@ class TestRecoveryFollowsLastOutcome(unittest.TestCase):
         self.assertEqual(summary.recovered_operation_count, 1)
         self.assertEqual(summary.unresolved_failed_operation_count, 0)
         self.assertEqual(analysis.unresolved_failures, ())
+
+    def test_only_explicit_consistent_signals_establish_an_outcome(self):
+        for expected, results in (
+            ("unknown", [{}, {"result": "FAILED (failures=1)"}, {"result": "ok"},
+                         {"is_error": False}, {"success": "true"}, {"ok": 1}, {"exit_code": False},
+                         {"exit_code": 0, "is_error": True}, {"ok": True, "success": False},
+                         {"result": "exit code 0\nexit code 1"},
+                         {"result": "expected_exit_code: 0"}, {"result": "exit code 0.5"}]),
+            ("succeeded", [{"exit_code": 0}, {"success": True}, {"ok": True},
+                           {"result": "<shellId: 0 completed with exit code 0>"}]),
+            ("failed", [{"exit_code": "1"}, {"status": "failed"}, {"is_error": True},
+                        {"ok": False}, {"result": "<shellId: 0 completed with exit code 1>"}]),
+        ):
+            for data in results:
+                with self.subTest(data=data):
+                    analysis, summary = self._summary([data])
+                    self.assertEqual(analysis.outcomes[1], (0, expected))
+                    self.assertEqual(summary.failed_operation_count, int(expected == "failed"))
+
+    def test_file_contents_do_not_report_a_shell_exit_status(self):
+        events = _session([{"result": "example: exit code 0"}])
+        events[0].data = {"tool_name": "Read", "arguments": {"file_path": "notes.txt"}}
+        self.assertEqual(behavior_analysis(events).outcomes[1], (0, "unknown"))
+
+    def test_retry_without_status_neither_recovers_nor_creates_a_failure(self):
+        analysis, summary = self._summary(["fail", {"result": "ok"}])
+        self.assertEqual(analysis.unresolved_failures, (1,))
+        self.assertEqual(summary.retry_count, 1)
+        self.assertEqual(summary.recovery_attempt_count, 1)
+        self.assertEqual(summary.recovered_operation_count, 0)
+        self.assertEqual(summary.unresolved_failed_operation_count, 1)
+        self.assertEqual(summary.unobserved_operation_count, 0)
+        analysis, summary = self._summary(["fail", {}, "ok", {}])
+        self.assertEqual(analysis.unresolved_failures, ())
+        self.assertEqual(summary.recovered_operation_count, 1)
+        analysis, summary = self._summary(["fail", {}, "fail", {}])
+        self.assertEqual(analysis.unresolved_failures, (1, 5))
 
     def test_failure_after_recovery_is_unresolved(self):
         analysis, summary = self._summary(["fail", "ok", "fail"])

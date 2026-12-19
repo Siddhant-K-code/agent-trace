@@ -71,7 +71,7 @@ class TestInsights(unittest.TestCase):
         lead, _ = insight_lines({"s1": (SessionMeta(), _events())}, ["s1"], [_health()])
         self.assertEqual(lead, [
             "**At a glance.** Claude Code session, 31 s. 2 turns. 3 tool calls. "
-            "1 step still failing at the end.", "",
+            "1 step still failing at the end. Outcome not recorded for 1 step.", "",
         ])
 
     def test_a_failure_a_later_try_fixed_shows_as_recovered(self):
