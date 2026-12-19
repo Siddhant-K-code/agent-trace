@@ -1077,9 +1077,7 @@ def _unset_tool_span(event: TraceEvent, index: int, analysis: BehaviorAnalysis) 
     """
     if index in analysis.outcomes:
         return analysis.outcomes[index][1] != "failed"
-    if event.event_type == EventType.ERROR and not parent_id_of(event) and event.data.get("tool_name"):
-        return tool_outcome(event) != "failed"
-    return event.event_type == EventType.TOOL_RESULT and tool_outcome(event) != "failed"
+    return event.event_type in (EventType.TOOL_RESULT, EventType.ERROR) and tool_outcome(event) != "failed"
 
 
 def _tool_error_message(event: TraceEvent) -> Any:

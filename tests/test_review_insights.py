@@ -59,6 +59,24 @@ def _report(events, health=None, sessions=("s1",)):
 
 
 class TestInsights(unittest.TestCase):
+    def test_model_error_cannot_be_cleared_by_an_exit_code(self):
+        events = [
+            _event(EventType.LLM_REQUEST, 1, "m"),
+            _event(EventType.ERROR, 2, "e", parent_id="m", exit_code=0, error="SECRET-ERROR"),
+        ]
+        markdown = render_markdown(_report(events))
+        self.assertIn("1 error recorded", markdown)
+        self.assertNotIn("No failures recorded", markdown)
+        self.assertNotIn("SECRET-ERROR", markdown)
+
+    def test_copilot_footer_supplies_only_the_exit_code(self):
+        events = _events()
+        events[8].data = {"result": "SECRET-ERROR\n<shellId: 0 completed with exit code 7>"}
+        markdown = render_markdown(_report(events))
+        self.assertIn("| 7 | **Still failing** |", markdown)
+        self.assertNotIn("SECRET-ERROR", markdown)
+        self.assertNotIn("shellId", markdown)
+
     def test_no_trace_content_reaches_the_markdown(self):
         markdown = render_markdown(_report(_events()))
         for secret in SECRETS:

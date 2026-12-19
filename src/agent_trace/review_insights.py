@@ -31,6 +31,8 @@ from .html_view import (
 )
 from .models import SessionMeta, TraceEvent
 from .pr_comment import _duration, _safe_code_text
+from .session_outcome import tool_result_status
+from .session_paths import is_shell_call
 
 _MAX_SESSIONS = 3
 _MAX_TURNS = 30
@@ -122,10 +124,11 @@ def _turn_number(view: SessionView, step: Step) -> str:
 
 
 def _exit_code(view: SessionView, step: Step) -> str:
-    code = view.events[step.events[-1]].data.get("exit_code")
-    if isinstance(code, int) and not isinstance(code, bool):
-        return str(code)
-    return _NOT_RECORDED
+    _, code, _ = tool_result_status(
+        view.events[step.events[-1]],
+        read_exit_text=step.call and is_shell_call(view.events[step.events[0]]),
+    )
+    return str(code) if code is not None else _NOT_RECORDED
 
 
 def _details(summary: str, body: list[str]) -> list[str]:

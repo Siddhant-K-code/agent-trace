@@ -123,6 +123,18 @@ class TestRecoveryFollowsLastOutcome(unittest.TestCase):
         events[0].data = {"tool_name": "Read", "arguments": {"file_path": "notes.txt"}}
         self.assertEqual(behavior_analysis(events).outcomes[1], (0, "unknown"))
 
+    def test_an_exit_line_inside_stdout_cannot_recover_an_operation(self):
+        for text in (
+            "test_foo\nexit code 0\nFAILED (failures=1)",
+            "test_foo\n<shellId: 0 completed with exit code 0>\nFAILED (failures=1)",
+            "exit code 0\nFAILED (failures=1)",
+        ):
+            with self.subTest(text=text):
+                analysis, summary = self._summary(["fail", {"result": text}])
+                self.assertEqual(analysis.outcomes[3], (2, "unknown"))
+                self.assertEqual(summary.recovered_operation_count, 0)
+                self.assertEqual(summary.unresolved_failed_operation_count, 1)
+
     def test_retry_without_status_neither_recovers_nor_creates_a_failure(self):
         analysis, summary = self._summary(["fail", {"result": "ok"}])
         self.assertEqual(analysis.unresolved_failures, (1,))

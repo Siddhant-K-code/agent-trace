@@ -642,7 +642,10 @@ class TestValidationOutcomes(_StoreCase):
         self.assertEqual(run["outcome"], "unknown")
 
     def test_a_reference_to_an_exit_code_in_stdout_is_not_a_status(self):
-        for index, text in enumerate(("TestError: expected exit code 0\nFAILED (failures=1)", "exit_code0")):
+        for index, text in enumerate((
+            "TestError: expected exit code 0\nFAILED (failures=1)", "exit_code0",
+            "test_foo\nexit code 0\nFAILED (failures=1)",
+        )):
             with self.subTest(text=text):
                 validation, run = self._validate(f"stdout{index:06d}", "pytest", {"result": text})
                 self.assertEqual((validation.status, run["outcome"]), ("partial", "unknown"))

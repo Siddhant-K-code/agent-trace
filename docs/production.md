@@ -1031,10 +1031,11 @@ transcript marks a failed result, and how `record` and `record-http` store an
 MCP result with `isError: true`), `success` or `ok` false, a nonzero
 `exit_code`, or a `status` of `error`, `failed`, `failure`, `cancelled` or
 `timeout`. Only exit code zero or a true `success` or `ok` flag establishes
-success. The exporter reads shell exit codes from complete exit lines and
-serialized result objects. Conflicting signals, including an error event
+success. The exporter reads shell exit codes from headers, footers and
+serialized result objects. Conflicting signals, including a tool error
 with a zero exit code, leave the tool span UNSET and the outcome unknown,
-as in the [evidence packet](commands.md#share).
+as in the [evidence packet](commands.md#share). An error linked to a model
+request still fails that request even if it carries a zero exit code.
 The session status comes from the last `session_end`, unless a
 later `session_start` (a resume) reopened the session, which is
 `not_recorded`. It reads the `session_end`'s `status`

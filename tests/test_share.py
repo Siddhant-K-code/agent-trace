@@ -294,10 +294,17 @@ class TestRenderHtml(unittest.TestCase):
         events[2].event_type = EventType.LLM_REQUEST
         events[3].parent_id = events[2].event_id
         events[3].event_type = EventType.ERROR
+        events[3].data = {"tool_name": "Bash", "exit_code": 0, "error": "model failed"}
         store, tmp = _make_store(events)
         self.addCleanup(tmp.cleanup)
         packet = build_evidence_packet(store, "s1")
         self.assertEqual(packet.events[3].parent_id, packet.events[2].event_id)
+        self.assertTrue(packet.events[3].data["failure"])
+        self.assertEqual(packet.events[3].data["outcome"], "failed")
+        for content in (False, True):
+            html = render_html(store, "s1", include_content=content)
+            self.assertIn("<dt>Status</dt><dd>FAILED</dd>", html)
+            self.assertNotIn("No failures", html)
 
     def test_overlapping_calls_with_only_tool_ids_keep_their_own_results(self):
         events = _basic_events()

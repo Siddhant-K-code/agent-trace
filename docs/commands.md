@@ -356,7 +356,9 @@ times, counts, status) and its disclosure manifest close the page.
 The packet and HTML replay label a tool step `Succeeded` only for exit code
 zero or an explicit `success: true` or `ok: true` without a conflicting
 signal. For shell tools, they also read a top-level `exit_code` from a
-serialized result or a complete exit line such as Copilot's shell footer.
+serialized result or an exit line in a shell header or footer. A bare
+zero inside command output cannot establish a pass. Copilot's final
+shell footer also supplies the numeric exit code for the review table.
 Duplicate keys or conflicting status fields in that object leave the
 outcome unknown.
 An assertion mentioning an expected exit code is ordinary output.

@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
 
 from .correlation import correlate_tool_events
-from .event_data import MAX_ARGUMENT_CHARS
+from .event_data import MAX_ARGUMENT_CHARS, parent_id_of
 from .models import EventType, TraceEvent
 from .session_paths import is_shell_call
 
@@ -163,6 +163,7 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
     sources = [data]
     code = recorded_exit_code(data.get("exit_code"))
     codes = set() if code is None else {code}
+    ambiguous_zero = False
     if read_exit_text:
         for key in ("result", "error"):
             text = data.get(key)
@@ -179,14 +180,27 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
                     codes.add(parsed)
                     sources.append(obj)
                 continue
-            for line in text.splitlines():
-                if match := _EXIT_LINE_RE.fullmatch(line.strip()):
-                    for value in match.groups():
-                        if value is None:
-                            continue
-                        parsed = recorded_exit_code(value)
-                        if parsed is None:
-                            return "unknown", None, "invalid exit code"
+            # A test can print "exit code 0" anywhere in its output. Only
+            # inspect a status line at the edge of the provider response.
+            lines = text.strip().splitlines()
+            if not lines:
+                continue
+            edges = (0, -1) if len(lines) > 1 else (-1,)
+            for index in edges:
+                match = _EXIT_LINE_RE.fullmatch(lines[index].strip())
+                if not match:
+                    continue
+                for value in match.groups():
+                    if value is None:
+                        continue
+                    parsed = recorded_exit_code(value)
+                    if parsed is None:
+                        return "unknown", None, "invalid exit code"
+                    if index == 0 and parsed == 0 and not lines[1].strip().startswith(("Output:", "Wall time:")):
+                        # A bare leading zero can contradict an error,
+                        # but cannot prove a pass without a shell header.
+                        ambiguous_zero = True
+                    else:
                         codes.add(parsed)
     passed = 0 in codes
     failed = event.event_type == EventType.ERROR or any(code != 0 for code in codes)
@@ -202,7 +216,7 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
                 passed = True
             elif flag is False:
                 failed = True
-    if len(codes) > 1 or (passed and failed):
+    if len(codes) > 1 or (failed and (passed or ambiguous_zero)):
         return "unknown", None, "conflicting status"
     code = next(iter(codes)) if codes else None
     if failed:
@@ -214,6 +228,12 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
 
 def tool_outcome(event: TraceEvent, call: TraceEvent | None = None) -> str:
     """Classify a tool step without treating the presence of output as a pass."""
+    # Unpaired errors can belong to a model request or the session itself.
+    # Only a standalone named tool error has shell semantics without a call.
+    if call is None and event.event_type == EventType.ERROR and (
+        parent_id_of(event) or not event.data.get("tool_name")
+    ):
+        return "failed"
     status, _, _ = tool_result_status(event, read_exit_text=call is not None and is_shell_call(call))
     return "succeeded" if status == "passed" else status
 
