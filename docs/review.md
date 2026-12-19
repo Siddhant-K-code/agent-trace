@@ -128,9 +128,19 @@ The exit code belongs to the whole shell invocation. It is assigned to a check
 only when the check is the whole command, such as `pytest -k 'a && b'` or
 `CI=1 uv run pytest`. Pipes, `||`, `;`, redirects, background jobs, command
 substitution, and multi-line scripts make the outcome unknown. One exception:
-in a chain joined only by `&&`, exit 0 means every part ran and passed, so a
-pass is kept. A failing `&&` chain is unknown because the failing part is not
-known.
+in a chain joined only by `&&`, exit 0 means every part exited successfully.
+A failing `&&` chain is unknown because the failing part is not known.
+
+**Skipped tests.** A complete summary that reports only skips or zero tests
+leaves the test outcome `unknown` even with exit 0, `success: true` or `ok: true`.
+Validation is `partial` if this is the latest run. Review keeps any attributable
+exit code and adds `skipped_tests` to that run (zero for an empty suite).
+The evidence packet shows the fixed runner label and skip count. A skipped
+retry cannot confirm recovery from a failure. A mixed pass and skip still
+counts as a pass. With `unittest`, fixture and subtest skips can outnumber
+test methods. If the counts leave no confirmed pass, review checks for
+standard success markers in the progress output before qualifying exit 0.
+A quiet run can leave the result uncertain.
 
 When the exit code is masked this way, or the result has no explicit status,
 the outcome is read from the test runner's own final summary in the linked
@@ -171,7 +181,7 @@ The parsing is strict, and any doubt keeps the outcome unknown:
   summary is still read in a compound command.
 - No tests run, all tests skipped, counts that do not add up, unknown count
   words, and a coverage threshold failure all stay unknown.
-- An explicit exit code still wins. A single `pytest` call with exit code 1 is
+- An explicit nonzero exit code still wins. A single `pytest` call with exit code 1 is
   failed even if its output shows a passing summary. `is_error: true` also
   makes a single command failed, whatever its output shows. With exit code 0,
   `success: true` or `ok: true`, it conflicts, and the run is unknown. A

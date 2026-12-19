@@ -33,6 +33,7 @@ from .session_outcome import (
     behavior_analysis as _behavior_analysis,
     recorded_exit_code,
     tool_outcome,
+    tool_result_status,
 )
 from .store import TraceStore
 
@@ -338,6 +339,10 @@ def _minimized_data(
         if outcome is not None:
             call_index, status = outcome
             result["outcome"] = status
+            if index in behavior.skipped_tests:
+                result["skipped_tests"] = behavior.skipped_tests[index]
+                if tool_result_status(event)[1] == 0:
+                    result["exit_code"] = 0
             state = behavior.calls.get(call_index)
             if state is not None:
                 result["operation_ref"] = state.ref

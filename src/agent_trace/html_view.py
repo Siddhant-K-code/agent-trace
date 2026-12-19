@@ -33,7 +33,8 @@ from .event_data import (
 )
 from .explain import build_phases
 from .models import EventType, TraceEvent, usable_count, usable_number
-from .session_outcome import BehaviorSummary, behavior_analysis, tool_outcome
+from .runner_summary import SUMMARY_RUNNERS, NoPass
+from .session_outcome import BehaviorSummary, behavior_analysis, tool_outcome, tool_result_status
 
 
 def esc(value: object) -> str:
@@ -280,6 +281,8 @@ class Step:
     duration: float | None
     events: tuple[int, ...]
     outcome: str = ""
+    skipped_tests: dict[str, int] = field(default_factory=dict)
+    exited_zero: bool = False
     retry: bool = False
     recovery: bool = False
     tokens: int | None = None
@@ -615,6 +618,17 @@ def build_view(
                     step.outcome = status_of[index]
                 else:
                     step.outcome = tool_outcome(end, event)
+                if step.outcome == "unknown":
+                    counts = analysis.skipped_tests.get(end_index, {})
+                    if not content and end.data.get("content_omitted"):
+                        counts = end.data.get("skipped_tests", {})
+                    if isinstance(counts, dict):
+                        step.skipped_tests = {
+                            label: n for label, n in counts.items()
+                            if label in SUMMARY_RUNNERS and type(n) is int and 0 <= n < 10**15
+                        }
+                    if step.skipped_tests:
+                        step.exited_zero = tool_result_status(end)[1] == 0
             state = analysis.calls.get(index)
             minimized = data if not content and data.get("content_omitted") else {}
             retry, recovery = minimized.get("retry"), minimized.get("recovery_attempt")
@@ -709,7 +723,10 @@ def session_tagline(view: SessionView) -> str:
         closing = f"{plural(failed, 'step')} failed, then recovered."
     else:
         closing = "No failures recorded."
-    if unknown := view.unknown_steps:
+    skipped = sum(bool(step.skipped_tests) for step in view.steps)
+    if skipped:
+        closing += f" {plural(skipped, 'step')} with skipped or empty tests and no confirmed pass."
+    if unknown := view.unknown_steps - skipped:
         closing += f" Outcome not recorded for {plural(unknown, 'step')}."
     lead = f"{plural(turns, 'turn')}." if turns else "No prompts recorded."
     return f"{lead} {plural(tools, 'tool call')}. {closing}"
@@ -1250,7 +1267,13 @@ def step_facts(view: SessionView, step: Step) -> list[tuple[str, str]]:
     elif step.outcome == "succeeded":
         facts.append(("Succeeded", "ok"))
     elif step.outcome == "unknown":
-        facts.append(("Exit status not recorded", ""))
+        if step.skipped_tests:
+            if step.exited_zero:
+                facts.append(("Command exited 0", ""))
+            for label, n in step.skipped_tests.items():
+                facts.append((f"{label}: {NoPass(n).describe()}", "warn"))
+        else:
+            facts.append(("Exit status not recorded", ""))
     elif step.outcome == "no result":
         facts.append(("No result recorded", "warn"))
     if step.recovery:

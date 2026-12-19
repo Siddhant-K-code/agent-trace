@@ -48,6 +48,7 @@ from .event_data import (
 )
 from .http_post import url_problem
 from .inert import inert
+from .runner_summary import NoPass
 from .pr_comment import (
     PRCommentError,
     ReviewTarget,
@@ -220,6 +221,9 @@ def check_lines(report: ReviewReport) -> list[str]:
             result = _OUTCOMES.get(str(run.get("outcome")), "⚪ unknown, not a pass")
             if run.get("outcome_source") == "runner_summary":
                 result += " (runner summary, not exit code)"
+            skipped = _int(run.get("skipped_tests"))
+            if skipped is not None and 0 <= skipped < 10**15:
+                result += f" ({NoPass(skipped).describe()})"
             code = _int(run.get("exit_code"))
             changed = _int(run.get("changed_after"))
             if changed is None:
