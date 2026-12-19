@@ -133,6 +133,7 @@ from .session_paths import (
 from .runner_summary import NoPass, summary_evidence
 from .session_outcome import tool_result_status as _result_status
 from .validation_commands import (
+    _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
     ShellShape as _ShellShape,
     segment_label as _segment_label,
     shell_shape as _shell_shape,
