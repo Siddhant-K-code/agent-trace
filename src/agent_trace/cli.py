@@ -3121,7 +3121,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="grade an original gh-aw session locally (or - for stdin), print only "
              "aggregate token coverage and network denials, and skip import")
     p_import.add_argument(
-        "--json", action="store_true", help="print the --grade-firewall report as JSON")
+        "--format", choices=["text", "json"], default=None,
+        help="output format of the --grade-firewall report (default: text)")
     p_import.add_argument(
         "--discover", action="store_true",
         help="list available Claude Code, GitHub Copilot and Codex sessions")
@@ -4785,7 +4786,7 @@ def main() -> None:
         sys.exit(_product_telemetry.cmd_telemetry(args))
 
     # Even failed grade-only requests must bypass notice, telemetry and invitations.
-    if args.command == "import" and (args.grade_firewall or args.json):
+    if args.command == "import" and (args.grade_firewall or args.format is not None):
         sys.exit(cmd_import(args))
 
     _product_telemetry.maybe_show_telemetry_notice()

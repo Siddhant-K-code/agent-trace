@@ -157,6 +157,20 @@ class TestFirewallGrades(unittest.TestCase):
         self.assertEqual(_grades([other])[NETWORK]["value"], 0)
         self.assertIsNone(_grades([other, _audit(0, "TCP_DENIED")])[NETWORK]["value"])
 
+    def test_network_reasons_follow_gh_aw_with_collector_inventory(self):
+        other = _audit(0, "TCP_TUNNEL")
+        other["provenance"]["path"] = AUDIT.replace("/logs/", "/audit/")
+        for rows, reason in (
+            ([], "missing_access"),
+            ([_audit(0, "unknown")], "unrecognized_decision"),
+            ([_audit(0, "NONE")], "no_decisions"),
+            ([_audit(0, "TCP_DENIED"), other], "multiple_streams"),
+            ([_audit(0, "TCP_DENIED"), _audit(0, "TCP_HIT")], "inconsistent_capture"),
+            ([_record("firewall.event", 0, {}, AUDIT)], "malformed_audit"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(_grades(rows)[NETWORK]["reason"], reason)
+
     def test_require_original_inventory_and_checkpoint_before_scoring(self):
         rows = _mixed()
         survivors = [rows[0], rows[2]]
@@ -254,7 +268,13 @@ class TestFirewallGrades(unittest.TestCase):
         binary = Path(os.environ["GH_AW_BIN"]).resolve()
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "grade.md").write_text("---\non: workflow_dispatch\n---\n# Offline\n", encoding="utf-8")
+            other = _audit(0, "TCP_TUNNEL")
+            other["provenance"]["path"] = AUDIT.replace("/logs/", "/audit/")
             for raw in (_file(_mixed()), _file(_mixed()[:1] + [_audit(0, "TCP_TUNNEL")]),
+                        _file([]), _file([_audit(0, "NONE")]), _file([_audit(0, "unknown")]),
+                        _file([_audit(0, "TCP_DENIED"), other]), _file([_record("firewall.event", 0, {}, AUDIT)]),
+                        _file([_audit(0, "TCP_DENIED"), _audit(0, "TCP_HIT")]),
+                        _file(_mixed(), warnings=[AUDIT]),
                         _file(_mixed()[:-1], inventory=_inventory(_mixed()))):
                 for name, result in grade_firewall(raw)["recomputed"].items():
                     expected = json.loads(subprocess.check_output(
@@ -264,3 +284,5 @@ class TestFirewallGrades(unittest.TestCase):
                     self.assertEqual((result["status"], result["value"]), (expected["status"], expected["value"]))
                     if result["value"] is not None:
                         self.assertEqual(result["counts"], expected["diagnostics"])
+                    elif name == NETWORK:
+                        self.assertEqual(result["reason"], expected["diagnostics"]["reason"])

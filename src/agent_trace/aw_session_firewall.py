@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .aw_session_checkpoint import ABSENT, INVALID, _no_duplicates, _reject_constant, verify
-from .aw_session_import import check_header
+from .aw_session_import import FORMAT_VERSION, AwSessionFormatError, check_header
 from .aw_session_usage import MAX_SAFE_TOKENS
 from .jsonl_import import _too_deep
 from .redact import contains_redaction_marker
@@ -38,6 +38,22 @@ _SPACE = (
     "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
 _Record = dict[str, Any]
+
+_ERRORS = {
+    "invalid_checkpoint": "Checkpoint verification failed. Obtain the original unmodified file.",
+    "invalid_header": "Expected an original gh-aw session with a session.format header.",
+    "unsupported_version": "Unsupported session format version. Check for an agent-strace update.",
+    "malformed_record": "The session contains an invalid record. Check the original artifact.",
+    "unreadable_input": "Cannot read the session. Check the file or standard input.",
+}
+
+
+class GradeError(ValueError):
+    """Only fixed category codes may cross the CLI error boundary."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
 
 
 def _count(value: Any) -> int | None:
@@ -92,7 +108,7 @@ def _denials(rows: list[_Record]) -> _Record:
         elif decision in ("NONE", "NONE_NONE"):
             ignored += 1
         else:
-            return _unavailable("unknown_decision")
+            return _unavailable("unrecognized_decision")
     if allowed + denied == 0:
         return _unavailable("no_decisions")
     return _measured(denied, allowedRecords=allowed, deniedRecords=denied, ignoredRecords=ignored)
@@ -106,9 +122,16 @@ def _main_source(source: _Record, paths: tuple[str, ...]) -> bool:
 def _grade(rows: list[_Record], sources: list[_Record], warnings: list[str],
            paths: tuple[str, ...], kind: str) -> _Record:
     """Check the original population independently for each grader."""
+    audit = kind == "firewall.http_access"
+
+    def inconsistent(reason: str) -> _Record:
+        # With an inventory, gh-aw catches coordinate conflicts and gaps
+        # before it runs the network grader's decision checks.
+        return _unavailable("inconsistent_capture" if audit else reason)
+
     # A warning for the containing directory can mean a missing source, too.
     if any(path == warning or path.startswith(warning + "/") for warning in warnings for path in paths):
-        return _unavailable("source_warning")
+        return inconsistent("source_warning")
     declared = {}
     for source in sources:
         if not _main_source(source, paths):
@@ -116,7 +139,7 @@ def _grade(rows: list[_Record], sources: list[_Record], warnings: list[str],
         path = source["path"]
         count = _count(source.get("events"))
         if path in declared or count is None:
-            return _unavailable("invalid_inventory")
+            return inconsistent("invalid_inventory")
         declared[path] = count
 
     indexed: dict[tuple[str, int], _Record] = {}
@@ -126,27 +149,29 @@ def _grade(rows: list[_Record], sources: list[_Record], warnings: list[str],
         if not _main_source(prov, paths):
             continue
         path, index = prov["path"], _count(prov.get("index"))
-        if row["type"] != kind or index is None or index >= declared.get(path, 0):
-            return _unavailable("inconsistent_source")
+        if index is None or index >= declared.get(path, 0):
+            return inconsistent("inconsistent_source")
         key = (path, index)
         if key in indexed:
             # Compare the entire record before discarding hosts or other data.
             # Ordinary Python equality would equate a boolean with a number.
             if json.dumps(indexed[key], sort_keys=True) != json.dumps(row, sort_keys=True):
-                return _unavailable("conflicting_source_index")
+                return inconsistent("conflicting_coordinate")
         else:
             indexed[key] = row
         observed.append(row)
 
     # Distinct in-range coordinates exhaust each declared zero-based stream.
     if len(indexed) != sum(declared.values()):
-        return _unavailable("incomplete_source")
+        return inconsistent("incomplete_source")
     if not indexed:
-        return _unavailable("no_records")
-    if kind == "firewall.token_usage":
+        return _unavailable("missing_access" if audit else "no_records")
+    if any(row["type"] != kind for row in observed):
+        return _unavailable("malformed_audit" if audit else "inconsistent_source")
+    if not audit:
         return _coverage(observed)
     if len({path for path, _ in indexed}) != 1:
-        return _unavailable("multiple_audit_streams")
+        return _unavailable("multiple_streams")
     return _denials(list(indexed.values()))
 
 
@@ -211,12 +236,25 @@ def _warning_paths(collected: list[_Record], persisted: list[_Record]) -> list[s
     return paths
 
 
+def _check_format(line: bytes) -> None:
+    try:
+        header = _record(line)
+    except (ValueError, RecursionError, OverflowError):
+        raise GradeError("invalid_header") from None
+    try:
+        check_header(header)
+    except AwSessionFormatError:
+        version = _count(header["data"].get("version"))
+        if header["type"] == "session.format" and version is not None and version > FORMAT_VERSION:
+            raise GradeError("unsupported_version") from None
+        raise GradeError("invalid_header") from None
+    if not _collector(header["provenance"]) or _count(header["provenance"].get("index")) != 0:
+        raise GradeError("invalid_header")
+
+
 def _recompute(raw: bytes, checkpoint: str) -> _Record:
     stream = io.BytesIO(raw)
-    header = _record(stream.readline())
-    check_header(header)
-    if not _collector(header["provenance"]) or _count(header["provenance"].get("index")) != 0:
-        raise ValueError
+    _check_format(stream.readline())
     inventory = None
     collected = []
     persisted = []
@@ -263,11 +301,13 @@ def grade_firewall(raw: bytes) -> _Record:
     try:
         checkpoint = verify(raw)
         if checkpoint.state == INVALID:
-            raise ValueError
+            raise GradeError("invalid_checkpoint")
         grades = _recompute(raw, checkpoint.state)
+    except GradeError:
+        raise
     except (ValueError, RecursionError, OverflowError):
         # The decoder and checkpoint verifier can name an offending member.
-        raise ValueError("Invalid gh-aw session or checkpoint") from None
+        raise GradeError("malformed_record") from None
     return {"gh_aw_reference": "v1.4.15", "implementation_version": 3,
             "checkpoint": checkpoint.state, "recomputed": grades}
 
@@ -298,7 +338,7 @@ def cmd_grade_firewall(args: argparse.Namespace) -> int:
     if (not getattr(args, "grade_firewall", False) or not args.path
             or any(getattr(args, k, False) for k in ("discover", "enrich", "with_text"))
             or any(getattr(args, k, None) is not None for k in ("entire", "commits", "claude_action"))):
-        sys.stderr.write("Usage: agent-strace import --grade-firewall <aw_session.jsonl|-> [--json]\n")
+        sys.stderr.write("Usage: agent-strace import --grade-firewall <aw_session.jsonl|-> [--format text|json]\n")
         return 2
     try:
         if args.path == "-":
@@ -309,8 +349,9 @@ def cmd_grade_firewall(args: argparse.Namespace) -> int:
         else:
             raw = Path(args.path).expanduser().read_bytes()
         report = grade_firewall(raw)
-    except (OSError, ValueError, RuntimeError):
-        sys.stderr.write("Cannot grade firewall evidence. Check the session file, header and checkpoint.\n")
+    except (OSError, ValueError, RuntimeError) as exc:
+        code = exc.code if isinstance(exc, GradeError) else "unreadable_input"
+        sys.stderr.write(f"Cannot grade firewall evidence ({code}). {_ERRORS[code]}\n")
         return 1
-    print(json.dumps(report, allow_nan=False) if getattr(args, "json", False) else _summary(report))
+    print(json.dumps(report, allow_nan=False) if getattr(args, "format", None) == "json" else _summary(report))
     return 0

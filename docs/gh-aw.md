@@ -96,7 +96,7 @@ the original bytes from standard input.
 
 ```bash
 agent-strace import --grade-firewall usage/aw_session.jsonl
-agent-strace import --grade-firewall - --json < usage/aw_session.jsonl
+agent-strace import --grade-firewall - --format json < usage/aw_session.jsonl
 ```
 
 On [run 49714745813](https://github.com/github/gh-aw/actions/runs/49714745813)
@@ -135,12 +135,41 @@ warning count prevents both measurements. Use a trusted
 artifact. A checkpoint and a recounted inventory can both be regenerated
 after records are removed.
 
-`--json` returns `gh_aw_reference`, `implementation_version`, `checkpoint`
-and `recomputed` keyed by grader ID. A measured result has `status: pass`,
+`--format json` returns `gh_aw_reference`, `implementation_version`,
+`checkpoint` (`valid` or `absent`) and `recomputed` keyed by grader ID.
+A measured result has `status: pass`,
 `value` and aggregate `counts`. The status means the measurement was
 available, even if the count of denials is positive. For an unavailable
 measurement, `value` is null and `reason` is a fixed code. A normal import
 separately retains the run's [recorded grades](#grades-and-run-outcome).
+
+| Unavailable reason | Meaning |
+| --- | --- |
+| `missing_checkpoint` | No checkpoint was present. |
+| `missing_inventory` | The collector summary is absent. |
+| `invalid_inventory` | Collector indexes, source declarations or warning counts are inconsistent. |
+| `unscoped_warning` | A warning cannot be safely attributed to a path. |
+| `source_warning` | A warning affects the proxy source or its directory. |
+| `inconsistent_source` | A proxy record has an unexpected type or an invalid source index. |
+| `conflicting_coordinate` | Different proxy records claim one source index. |
+| `incomplete_source` | The proxy stream has fewer distinct records than declared. |
+| `no_records` | No protected proxy records were available. |
+| `missing_request_id` | A request ID is missing, ambiguous or masked. |
+| `conflicting_request_counts` | Base token counts disagree for a repeated request ID. |
+| `inconsistent_capture` | An audit warning, conflicting index or inventory mismatch prevents a reliable count. |
+| `missing_access` | No protected audit records were available. |
+| `malformed_audit` | An audit record has an unexpected type. |
+| `multiple_streams` | More than one audit stream contains access records. |
+| `unrecognized_decision` | An audit decision is missing or unknown. |
+| `no_decisions` | All audit records were ignored. |
+
+With a collector inventory, gh-aw v1.4.15 reports conflicting audit records
+as `inconsistent_capture` before evaluating individual decisions.
+
+An unreadable file (`unreadable_input`), failed checkpoint verification
+(`invalid_checkpoint`), wrong header (`invalid_header`), newer format
+(`unsupported_version`) or invalid event (`malformed_record`) exits 1.
+The command prints a fixed error on stderr and no report.
 
 This mode skips the trace store and telemetry. It prints no request IDs,
 token amounts, hosts, URLs, per-request times or source text. Aggregate

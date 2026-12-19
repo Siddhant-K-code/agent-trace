@@ -18,11 +18,10 @@ throwaway installation identifiers; see
 
 ## When sending starts
 
-`agent-strace import --grade-firewall` skips the notice and sends no telemetry,
-even when telemetry is enabled for other commands.
-
 The CLI shows its notice once per installation, in the first of these places
 that reaches a person. From then on, both CLI commands and hooks send events.
+The exception is `agent-strace import --grade-firewall`, which skips the notice
+and sends no telemetry, even when telemetry is enabled for other commands.
 
 | Where | When the notice appears |
 |---|---|

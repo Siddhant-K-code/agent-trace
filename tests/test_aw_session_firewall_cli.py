@@ -34,7 +34,7 @@ class TestLocalFirewallCLI(unittest.TestCase):
         self.path = Path(tmp.name) / (_PRIVATE + ".jsonl")
         self.store = Path(tmp.name) / "traces"
 
-    def _cli(self, *args, stdin=b"", expected=0, prefix=None):
+    def _cli(self, *args, stdin=b"", expected=0, prefix=None, error=None):
         out, err = io.StringIO(), io.StringIO()
         if prefix is None:
             prefix = ["--trace-dir", str(self.store)]
@@ -57,6 +57,8 @@ class TestLocalFirewallCLI(unittest.TestCase):
         if expected:
             self.assertEqual(out.getvalue(), "")
             self.assertTrue(err.getvalue().strip())
+            if error:
+                self.assertIn(error, err.getvalue())
         else:
             self.assertEqual(err.getvalue(), "")
         return out.getvalue()
@@ -68,8 +70,9 @@ class TestLocalFirewallCLI(unittest.TestCase):
         raw = _file([usage, audit])
         self.path.write_bytes(raw)
         text = self._cli("--grade-firewall", str(self.path))
-        encoded = self._cli("--grade-firewall", "-", "--json", stdin=raw)
-        self.assertEqual(encoded, self._cli("--grade-firewall", str(self.path), "--json"))
+        self.assertEqual(text, self._cli("--grade-firewall", "-", "--format", "text", stdin=raw))
+        encoded = self._cli("--grade-firewall", "-", "--format", "json", stdin=raw)
+        self.assertEqual(encoded, self._cli("--grade-firewall", str(self.path), "--format", "json"))
         self.assertTrue(text.strip())
         for token_count in ("123456", "98765"):
             self.assertNotIn(token_count, text + encoded)
@@ -89,7 +92,7 @@ class TestLocalFirewallCLI(unittest.TestCase):
                                   "value": 98765, "message": _PRIVATE}]},
         }
         raw = _file([_audit(0, "NONE_NONE", host=_PRIVATE), reported])
-        encoded = self._cli("--grade-firewall", "-", "--json", stdin=raw)
+        encoded = self._cli("--grade-firewall", "-", "--format", "json", stdin=raw)
         self.assertNotIn("98765", encoded)
         grades = json.loads(encoded)["recomputed"]
         for name in (_DENIALS, _COVERAGE):
@@ -97,7 +100,7 @@ class TestLocalFirewallCLI(unittest.TestCase):
             self.assertIsNone(grades[name]["value"])
 
     def test_errors_hide_filenames_parse_details_and_duplicate_checkpoint_members(self):
-        self._cli("--grade-firewall", str(self.path), expected=1)
+        self._cli("--grade-firewall", str(self.path), expected=1, error="unreadable_input")
         raw = _file([_audit(0, "TCP_TUNNEL")])
         prefix, checkpoint, _ = raw.rsplit(b"\n", 2)
         key = json.dumps(_PRIVATE).encode()
@@ -109,7 +112,19 @@ class TestLocalFirewallCLI(unittest.TestCase):
                         bad_header + checkpoint_line(bad_header, 3),
                         bad_member + checkpoint_line(bad_member, 3)):
             self.path.write_bytes(content)
-            self._cli("--grade-firewall", str(self.path), "--json", expected=1)
+            self._cli("--grade-firewall", str(self.path), "--format", "json", expected=1)
+
+    def test_failure_codes_never_include_the_path_or_input(self):
+        raw = _file([_audit(0, "TCP_TUNNEL", host=_PRIVATE)])
+        header = raw.splitlines(keepends=True)[0]
+        for data, code in (
+            (raw.replace(b"TCP_TUNNEL", b"TCP_DENIED"), "invalid_checkpoint"),
+            (header.replace(b'"version":1', b'"version":2'), "unsupported_version"),
+            (json.dumps({"type": "assistant", "text": _PRIVATE}).encode(), "invalid_header"),
+            (header + _PRIVATE.encode(), "malformed_record"),
+        ):
+            with self.subTest(code=code):
+                self._cli("--grade-firewall", "-", "--format", "json", stdin=data, expected=1, error=code)
 
     def test_parser_errors_hide_paths_even_with_abbreviated_or_incomplete_options(self):
         for prefix, args in (([], ["--grade=" + _PRIVATE]),
@@ -121,7 +136,10 @@ class TestLocalFirewallCLI(unittest.TestCase):
     def test_bad_flag_combinations_never_start_an_import(self):
         self.path.write_bytes(_file([_audit(0, "TCP_TUNNEL")]))
         self._cli("--grade-firewall", expected=2)
-        self._cli(str(self.path), "--json", expected=2)
+        self._cli("--grade-firewall", "-", "--format", _PRIVATE, expected=2)
+        self._cli("--grade-firewall", str(self.path), "--json", expected=2)
+        self._cli(str(self.path), "--format", "text", expected=2)
+        self._cli(str(self.path), "--format", "json", expected=2)
         self._cli("--grade-firewall=" + _PRIVATE, expected=2)
         self._cli("--grade-firewall", "-" + _PRIVATE, expected=2)
         self._cli("--grade-firewall", str(self.path), _PRIVATE, expected=2)

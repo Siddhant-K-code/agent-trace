@@ -785,7 +785,7 @@ agent-strace health <session-id> --format json | jq '.reasons[] | select(.kind =
 ### `import`
 ```
 agent-strace import <path.jsonl>
-agent-strace import --grade-firewall <aw_session.jsonl|-> [--json]
+agent-strace import --grade-firewall <aw_session.jsonl|-> [--format text|json]
 agent-strace import --discover [--claude-dir DIR] [--copilot-dir DIR] [--codex-dir DIR]
 agent-strace import --enrich [--with-text] <events.jsonl>
 agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]
@@ -795,8 +795,9 @@ Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflow
 
 `--grade-firewall` reads the original gh-aw file or standard input (`-`) and
 prints [aggregate firewall grades](gh-aw.md#grade-firewall-evidence-locally).
-This mode skips import, storage and telemetry. Use `--json` with this mode
-only. Exit 0 means a report was produced, including unavailable measurements.
+This mode skips import, storage and telemetry. Only this mode accepts
+`--format text` (default) or `--format json`. Exit 0 means a report was
+produced, including unavailable measurements.
 Unreadable or invalid input exits 1. Conflicting import modes exit 2.
 
 `--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
