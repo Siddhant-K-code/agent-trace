@@ -74,7 +74,7 @@
       "capture_method": "cli_hooks",
       "setup_command": "agent-strace setup --cli copilot",
       "config_location": "~/.copilot/hooks/agent-strace.json",
-      "rollback": "Setup writes a dedicated file and leaves other Copilot hook files unchanged. Remove it with rm ~/.copilot/hooks/agent-strace.json, using $COPILOT_HOME/hooks/agent-strace.json when COPILOT_HOME is set. If you installed the agent-strace Copilot CLI plugin instead, run copilot plugin uninstall agent-strace.",
+      "rollback": "Setup writes a dedicated file and leaves other Copilot hook files unchanged. Remove it with rm ~/.copilot/hooks/agent-strace.json, using \"$COPILOT_HOME/hooks/agent-strace.json\" when COPILOT_HOME is nonblank. If you installed the agent-strace Copilot CLI plugin instead, run copilot plugin uninstall agent-strace.",
       "verification_status": "verified",
       "tested_version": "1.0.129",
       "last_verified": "2026-12-19",

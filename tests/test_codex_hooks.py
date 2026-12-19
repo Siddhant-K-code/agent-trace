@@ -592,7 +592,7 @@ class TestCodexSessionEndAndSubagentHooks(unittest.TestCase):
         for name in (*_PROVIDER_ENV.values(), "AGENT_TRACE_REDACT"):
             os.environ.pop(name, None)
 
-    def dispatch(self, event, *, expect_stderr="", **payload):
+    def dispatch(self, event, *, expect_stderr="", user_scope=False, **payload):
         payload = {
             "session_id": self.PARENT,
             "cwd": self.CWD,
@@ -603,7 +603,8 @@ class TestCodexSessionEndAndSubagentHooks(unittest.TestCase):
         with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), patch.object(
             sys, "stderr", err
         ):
-            hook_main(["--provider", "codex", event])
+            scope = ["--scope", "user"] if user_scope else []
+            hook_main(["--provider", "codex", *scope, event])
         self.assertEqual(err.getvalue(), expect_stderr, event)
 
     def start(self, source="startup"):
@@ -823,7 +824,24 @@ class TestCodexSessionEndAndSubagentHooks(unittest.TestCase):
         self.tool("PreToolUse", tool_use_id="review", review_only=True, subagent=False)
         self.assertFalse(self.root.exists())
 
+    def test_user_scope_preview_leaves_no_deduplication_state(self):
+        with patch("agent_trace.hooks.user_scope_skip_reason", return_value=None):
+            self.tool("PreToolUse", tool_use_id="review", review_only=True, user_scope=True)
+        self.assertFalse(self.root.exists())
+
+    def test_project_preview_cannot_suppress_a_real_user_scope_call(self):
+        with patch("agent_trace.hooks.user_scope_skip_reason", return_value=None):
+            self.dispatch("SessionStart", source="startup", user_scope=True)
+            self.tool("PreToolUse", tool_use_id="call", review_only=True)
+            self.tool("PreToolUse", tool_use_id="call", review_only=False, user_scope=True)
+            self.tool("PostToolUse", tool_use_id="call", tool_response="ok", user_scope=True)
+        (call,) = self.events(EventType.TOOL_CALL)
+        (result,) = self.events(EventType.TOOL_RESULT)
+        self.assertEqual(result.parent_id, call.event_id)
+
     def test_only_a_codex_boolean_review_marker_skips_capture(self):
+        handle_pre_tool({"session_id": "codex", "review_only": True}, provider="codex")
+        self.assertFalse(self.root.exists())
         for provider, marker in (("codex", "true"), ("claude", True)):
             with self.subTest(provider=provider):
                 handle_pre_tool({

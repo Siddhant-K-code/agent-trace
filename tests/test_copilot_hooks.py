@@ -507,6 +507,19 @@ class TestCopilotSetupWithPlugin(unittest.TestCase):
                 user_hooks = home / ".copilot" / "hooks" / "agent-strace.json"
                 self.assertEqual(json.loads(user_hooks.read_text()), json.loads(out))
 
+    def test_nonblank_copilot_home_preserves_spaces_in_the_directory_name(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.home)
+        sibling = Path("custom") / "hooks" / "agent-strace.json"
+        sibling.parent.mkdir(parents=True)
+        sibling.write_bytes(b'{"existing":true}\n')
+        with patch.dict(os.environ, {"COPILOT_HOME": " custom"}):
+            status, out, _ = self._setup()
+        self.assertIn(status, (0, None))
+        self.assertEqual(sibling.read_bytes(), b'{"existing":true}\n')
+        configured = Path(" custom") / "hooks" / "agent-strace.json"
+        self.assertEqual(json.loads(configured.read_text()), json.loads(out))
+
     def test_installed_plugin_skips_user_hooks(self):
         plugin = self._install_plugin()
         status, out, err = self._setup()

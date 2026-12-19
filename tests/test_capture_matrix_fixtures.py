@@ -794,6 +794,8 @@ class _CodexChecks(_ReplayChecks):
                         self.assertEqual(event.data[key], usage[key])
                     self.assertEqual(event.data["model"], payload["model"])
                     self.assertEqual(event.data["turn_id"], payload["turn_id"])
+                    for key in ("request_id", "thread_id", "response_id"):
+                        self.assertNotIn(key, event.data)
                     self.assertEqual(event.data["status"], "completed")
                     self.assertNotIn("error", event.data)
                     self.assertEqual(event.data.get("agent_id"), payload.get("agent_id"))
