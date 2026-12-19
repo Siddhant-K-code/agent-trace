@@ -16,13 +16,15 @@ import ast
 import json
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping, Sequence
 
 from .correlation import correlate_tool_events
 from .event_data import MAX_ARGUMENT_CHARS, parent_id_of
 from .models import EventType, TraceEvent
-from .session_paths import is_shell_call
+from .runner_summary import NoPass, summary_evidence
+from .session_paths import command_text, is_shell_call
+from .validation_commands import segment_label, shell_shape
 
 _COMMAND_KEYS = ("command", "cmd", "argv")
 _PATH_KEYS = ("file_path", "path", "file", "uri", "cwd", "workdir")
@@ -81,6 +83,8 @@ class BehaviorAnalysis:
     unresolved_failures: tuple[int, ...] = ()
     """Positions of the failed outcomes of unresolved operations after their
     last success, in order."""
+    skipped_tests: dict[int, dict[str, int]] = field(default_factory=dict)
+    """Result index to runner and count, only for all-skipped or empty runs."""
 
 
 def _first_value(data: Mapping[str, Any], keys: Sequence[str]) -> object:
@@ -228,14 +232,29 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
 
 def tool_outcome(event: TraceEvent, call: TraceEvent | None = None) -> str:
     """Classify a tool step without treating the presence of output as a pass."""
+    return _tool_evidence(event, call)[0]
+
+
+def _tool_evidence(event: TraceEvent, call: TraceEvent | None) -> tuple[str, dict[str, int]]:
     # Unpaired errors can belong to a model request or the session itself.
     # Only a standalone named tool error has shell semantics without a call.
     if call is None and event.event_type == EventType.ERROR and (
         parent_id_of(event) or not event.data.get("tool_name")
     ):
-        return "failed"
-    status, _, _ = tool_result_status(event, read_exit_text=call is not None and is_shell_call(call))
-    return "succeeded" if status == "passed" else status
+        return "failed", {}
+    shell = call is not None and is_shell_call(call)
+    status, _, reason = tool_result_status(event, read_exit_text=shell)
+    if shell and call is not None and (status == "passed" or reason == "no exit status"):
+        shape = shell_shape(command_text(call))
+        labels = [label for label, _ in filter(None, map(segment_label, shape.segments))]
+        skipped = {
+            label: summary.skipped for label, summary in summary_evidence(labels, event).items()
+            if isinstance(summary, NoPass)
+        }
+        if skipped:
+            # Exit zero alone cannot establish recovery from a failed test run.
+            return "unknown", skipped
+    return ("succeeded" if status == "passed" else status), {}
 
 
 def behavior_analysis(events: Sequence[TraceEvent]) -> BehaviorAnalysis:
@@ -252,10 +271,13 @@ def behavior_analysis(events: Sequence[TraceEvent]) -> BehaviorAnalysis:
     """
     failed_calls: set[int] = set()
     outcomes: dict[int, tuple[int, str]] = {}
+    skipped_tests: dict[int, dict[str, int]] = {}
     correlation = correlate_tool_events(events)
 
     for index, call_index in correlation.outcome_calls.items():
-        outcome = tool_outcome(events[index], events[call_index])
+        outcome, skipped = _tool_evidence(events[index], events[call_index])
+        if skipped:
+            skipped_tests[index] = skipped
         if outcome == "failed":
             failed_calls.add(call_index)
         outcomes[index] = (call_index, outcome)
@@ -331,6 +353,7 @@ def behavior_analysis(events: Sequence[TraceEvent]) -> BehaviorAnalysis:
         summary=summary,
         calls=call_states,
         outcomes=outcomes,
+        skipped_tests=skipped_tests,
         unresolved_failures=unresolved_failures,
     )
 

@@ -254,6 +254,33 @@ class TestRenderHtml(unittest.TestCase):
             self.assertNotIn("Succeeded", html)
             self.assertEqual("PRIVATE-OUTPUT" in html, content)
 
+    def test_all_skipped_step_shows_the_command_status_without_a_green_pass(self):
+        events = _basic_events()
+        events[3].parent_id = events[2].event_id
+        events[3].data = {"result": "PRIVATE-OUTPUT\n1 skipped in 0.1s", "exit_code": 0}
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        packet = build_evidence_packet(store, "s1")
+        self.assertEqual(packet.events[3].data["skipped_tests"], {"pytest": 1})
+        self.assertEqual(packet.events[3].data["outcome"], "unknown")
+        for content in (False, True):
+            html = render_html(store, "s1", include_content=content)
+            self.assertIn("Command exited 0", html)
+            self.assertIn("pytest: 1 skip reported, no pass confirmed", html)
+            self.assertIn("<dt>Status</dt><dd>UNKNOWN</dd>", html)
+            self.assertNotIn('pill-green">No failures', html)
+            self.assertNotIn("Succeeded", html)
+            self.assertNotIn("Exit status not recorded", html)
+            self.assertEqual("PRIVATE-OUTPUT" in html, content)
+
+    def test_skipped_hook_status_survives_minimization(self):
+        events = _basic_events()
+        events[3].parent_id = events[2].event_id
+        events[3].data = {"result": json.dumps({"stdout": "1 skipped in 0.1s", "exit_code": 0})}
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        self.assertIn("Command exited 0", render_html(store, "s1"))
+
     def test_conflicting_error_has_an_unknown_outcome_in_both_modes(self):
         events = _basic_events()
         events[3].parent_id = events[2].event_id
@@ -357,13 +384,16 @@ class TestRenderHtml(unittest.TestCase):
             self.assertNotIn("Succeeded", html)
 
     def test_recovery_needs_a_recorded_success_in_the_minimized_packet(self):
-        for retry_status, expected in (({}, "FAILED"), ({"ok": True}, "RECOVERED")):
+        for retry_status, expected in (
+            ({}, "FAILED"), ({"ok": True}, "RECOVERED"),
+            ({"exit_code": 0, "output": "2 skipped in 0.01s"}, "FAILED"),
+        ):
             with self.subTest(status=retry_status):
                 events = _basic_events()
                 events[3].parent_id = events[2].event_id
                 events[3].data = {"exit_code": 1}
                 retry = _make_event(EventType.TOOL_CALL, 3.1, **events[2].data)
-                result = _make_event(EventType.TOOL_RESULT, 3.2, result="ok", **retry_status)
+                result = _make_event(EventType.TOOL_RESULT, 3.2, **retry_status)
                 result.parent_id = retry.event_id
                 events[4:4] = [retry, result]
                 store, tmp = _make_store(events)
