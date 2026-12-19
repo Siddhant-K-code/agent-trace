@@ -27,7 +27,7 @@ versioned, reproducible provider fixture for the adapter contract.
 
 | Provider | Setup | Session | Prompt/response | Tools | File/command/error | Verification |
 |---|---|---|---|---|---|---|
-| Claude Code | `agent-strace setup --cli claude` | start + end | captured | captured | provider-defined; errors captured | verified, 2.1.325 |
+| Claude Code | `agent-strace setup --cli claude` | start + end | captured | captured | provider-defined; errors captured | verified, 2.1.353 |
 | OpenAI Codex | `agent-strace setup --cli codex` | start + end | captured | captured | provider-defined | verified, 0.179.0 |
 | GitHub Copilot CLI | `agent-strace setup --cli copilot` | start + end, first prompt can arrive before start | prompt only | captured | provider-defined; errors captured | verified, 1.0.129 |
 | GitHub Copilot cloud agent | `agent-strace setup --cli copilot-cloud` | **partial**: start + end per job, only when streamed to a collector | prompt only | captured | provider-defined; errors captured | unverified |
@@ -42,7 +42,8 @@ versioned, reproducible provider fixture for the adapter contract.
 - Rollback: remove only the agent-trace command hooks you manually merged into that file, retaining unrelated hooks.
 - Privacy: captured fields still pass through agent-trace redaction, but agent-trace cannot expose fields Claude Code never emits.
 - Coverage: session start and end, user prompts, the final response (`Stop`, recorded as an `assistant_response` with `last_assistant_message` as its text), tool calls and results paired by `tool_use_id`, and failed tools (`PostToolUseFailure`, recorded as `error` events). Setup registers 7 hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`.
-- Verified with Claude Code `2.1.325` on 2026-11-19 through `agent-strace setup --cli claude`: five `claude -p` runs (a plain prompt; a read, a shell command and an edit; a read of a missing file and a shell command that exits 1; a write denied at the permission prompt; a `general-purpose` subagent that ran a shell command). Each run used a throwaway workspace, a temporary `AGENT_TRACE_DIR`, `--setting-sources project,local` with the generated hooks passed through `--settings`, so no user-level hooks ran, and one `--allowedTools` grant per needed call (`Bash(wc -l notes.txt)`, `Edit(./notes.txt)`, `Bash(ls missing.txt)`) with no permission-bypass flags. A recorder-only hook logged the raw payloads of the other hook events. A run against `2.1.222` on 2026-11-09 was not performed because no credentials were available; `2.1.325` is the first verified release.
+- Verified with Claude Code `2.1.353` on 2026-12-19 using the seven hooks printed by `agent-strace setup --cli claude`. Five `claude -p` sessions covered a plain prompt, a read followed by a shell command and an edit, two failed tools, a denied write and a `general-purpose` subagent running a shell command. The [sanitized recording](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/capture_matrix/claude-2.1.353.json) uses synthetic values. Replay tests also cover `2.1.325`.
+- The runs used a throwaway workspace and trace directory, `--setting-sources project,local`, `--settings`, `--no-session-persistence` and scoped tool grants. Extra recorder hooks observed events outside the setup configuration.
 - Event order: `SessionStart` (source `startup`), `UserPromptSubmit`, the tool hooks, `Stop`, then `SessionEnd` (reason `other` in every `claude -p` run). `PreToolUse` and `PostToolUse` carry `tool_use_id`, and each result pairs with its call by that ID. Every hook that agent-strace needs fired in `-p` mode.
 - Failed tools: a read of a missing file and a shell command that exits 1 both fire `PostToolUseFailure` with the failure text in a top-level `error` field (for the shell command it starts with `Exit code 1`, followed by the command's error output), `is_interrupt` and `duration_ms`, and no `tool_response` or separate exit code. Each becomes an `error` event paired with its call and counted in the session's errors, with the `error` text, cut to 500 characters, as its text. `is_interrupt` and `duration_ms` are not recorded; the event's duration is measured from its `PreToolUse`.
 - Tool results: `PostToolUse` sends `tool_response` as an object, for example `{"type": "text", "file": {...}}` for a read and `{"stdout": ..., "stderr": ..., "interrupted": ..., "isImage": ..., "noOutputExpected": ...}` for a shell command. The result stores it as compact JSON, cut to 1000 characters; see [`hook`](commands.md#hook).
@@ -52,12 +53,12 @@ versioned, reproducible provider fixture for the adapter contract.
   - `MessageDisplay` fired before every `Stop` with the response text in `delta`.
   - `PermissionRequest` fired for the denied write, with `permission_suggestions`.
   - `SubagentStart` and `SubagentStop` fired around the subagent.
-  - None of the other hook events the recorder registered fired, including `Notification`, `PermissionDenied`, `StopFailure` and the compaction hooks. `WorktreeCreate`, `WorktreeRemove` and `FileChanged` were not recorded.
+  - The recorder also watched `Notification`, `StopFailure`, `PreCompact` and `PostCompact`. None fired in these runs.
 - Known gaps:
   - `PostToolUseFailure` has no separate exit code; a shell command's exit code is only in the recorded `error` text. `is_interrupt` is not recorded, so an `error` event does not say whether the user interrupted the call (no call was interrupted in the verification runs).
-  - `SessionStart` carries no model name and no hook reports token usage, so `session_start` has an empty model and sessions record no tokens.
+  - `SessionStart` still has no model. In 2.1.353, `Stop` supplies the model recorded on `assistant_response`. Older recordings may omit it. The context window size is a capacity limit. Usage in the `Agent` result belongs to the child. Neither field gives the session token total.
   - `SubagentStart` and `SubagentStop` are not registered, so a subagent is visible only through the `agent_id` and `agent_type` on its tool events.
-  - A tool denied at the permission prompt (in `claude -p`, any call without an `--allowedTools` grant) fires `PreToolUse` and `PermissionRequest` but no post hook, so its `tool_call` has no result or error, and `health` reports `unpaired_tool_call`.
+  - The denied `Write` fired `PreToolUse` and `PermissionRequest` without a result or error. Health reports `unpaired_tool_call`.
   - File and command activity is visible only in tool arguments and results (`tool_input.command` for `Bash`, `tool_input.file_path` for `Read`, `Edit` and `Write`); no `file_write` events are recorded.
 - Local verification: accept workspace trust, record one small session, exit it
   cleanly, then run `agent-strace setup --cli claude --verify --live`.

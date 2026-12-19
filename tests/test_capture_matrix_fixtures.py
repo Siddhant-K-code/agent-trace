@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = ROOT / "tests" / "fixtures" / "capture_matrix"
 REFERENCE = "tests/test_capture_matrix_fixtures.py"
 FIXTURES = {
-    "claude": "claude-2.1.325.json",
+    "claude": "claude-2.1.353.json",
     "copilot": "copilot-1.0.129.json",
     "codex": "codex-0.179.0.json",
 }
@@ -53,7 +53,7 @@ LEGACY_CODEX_FIXTURE = "codex-0.163.0-alpha.11.json"
 UNREGISTERED_CODEX_HOOKS = {"PreModelRequest"}
 # Codex hooks that releases before 0.164.0 do not have.
 MODEL_REQUEST_CODEX_HOOKS = {"PostModelRequest"}
-# Claude Code hooks that fired in the 2.1.325 recording but that setup does not register.
+# Claude Code hooks that fired in both recordings but that setup does not register.
 UNREGISTERED_CLAUDE_HOOKS = {
     "PostToolBatch", "MessageDisplay", "PermissionRequest", "SubagentStart", "SubagentStop",
 }
@@ -1152,12 +1152,13 @@ class TestCodexLegacyFixture(_CodexChecks, unittest.TestCase):
 
 
 class TestClaudeFixture(_ReplayChecks, unittest.TestCase):
-    """Claude Code 2.1.325: every claude -p run is one session, a subagent's
+    """Claude Code 2.1.353: every claude -p run is one session, a subagent's
     hooks arrive under the parent session_id, and PostToolUseFailure carries
     its text in a top-level error field."""
 
     provider = "claude"
     agent_id_pattern = SYNTHETIC_CLAUDE_AGENT_ID
+    stop_has_model = True
 
     def test_cognitive_debt_counts_the_edit_tool_line(self):
         self.assertEqual(self.written_lines("tool"), {"/workspace/project/notes.txt": 1})
@@ -1232,7 +1233,7 @@ class TestClaudeFixture(_ReplayChecks, unittest.TestCase):
             ],
         )
 
-    def test_stop_records_the_response_but_no_model_or_tokens(self):
+    def test_stop_preserves_response_model_when_present_without_inventing_usage(self):
         for scenario in self.fixture["scenarios"]:
             (stop,) = self.hook_payloads(scenario, "Stop")
             store, _ = self.replay(scenario)
@@ -1243,6 +1244,15 @@ class TestClaudeFixture(_ReplayChecks, unittest.TestCase):
                 self.assertEqual(response.data["hook_event"], "stop")
                 self.assertEqual(response.data["text"], stop["last_assistant_message"])
                 self.assertEqual(events[0].data["model"], "")
+                if self.stop_has_model:
+                    self.assertTrue(stop["model"])
+                    self.assertGreater(stop["context_window"]["context_window_size"], 0)
+                    self.assertEqual(response.data["model"], stop["model"])
+                else:
+                    self.assertNotIn("model", stop)
+                    self.assertNotIn("model", response.data)
+                self.assertNotIn("token_usage", response.data)
+                self.assertNotIn("total_tokens", response.data)
                 self.assertEqual(meta.total_tokens, 0)
 
     def test_tool_results_pair_by_tool_use_id(self):
@@ -1362,6 +1372,18 @@ class TestClaudeFixture(_ReplayChecks, unittest.TestCase):
         (subagent,) = in_session_subagents(events)
         self.assertEqual(subagent.agent_id, agent_id)
         self.assertEqual(self.codes(self.health(store, meta.session_id), "observed"), [])
+
+
+class TestClaude325Fixture(TestClaudeFixture):
+    """Earlier Stop payloads did not report a response model."""
+
+    fixture_name = "claude-2.1.325.json"
+    stop_has_model = False
+
+    def test_entry_is_verified_by_this_fixture(self):
+        self.assertEqual(self.fixture["provider"], self.provider)
+        self.assertEqual(self.fixture["tested_version"], "2.1.325")
+        self.assertNotEqual(self.entry["tested_version"], self.fixture["tested_version"])
 
 
 if __name__ == "__main__":

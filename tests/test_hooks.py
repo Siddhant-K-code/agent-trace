@@ -660,6 +660,15 @@ class TestHooksStop(unittest.TestCase):
         self.assertEqual(len(responses), 1)
         self.assertIn("fixed the bug", responses[0].data["text"])
 
+    def test_stop_ignores_invalid_model_values(self):
+        for model in (None, "", "  ", 123, {"name": "private"}):
+            handle_stop({"model": model, "last_assistant_message": "done"})
+        events = TraceStore(self.tmpdir).load_events(self.session_id)
+        responses = [e for e in events if e.event_type == EventType.ASSISTANT_RESPONSE]
+        self.assertEqual(len(responses), 5)
+        for response in responses:
+            self.assertNotIn("model", response.data)
+
     def test_stop_skips_when_stop_hook_active(self):
         handle_stop({
             "stop_hook_active": True,

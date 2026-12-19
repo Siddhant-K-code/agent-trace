@@ -11,9 +11,9 @@ agent-trace does not capture hidden reasoning. It records only fields exposed by
 Claude Code hooks or present in an imported JSONL file. A clean replay does not
 prove that every action was captured.
 
-Claude Code hook coverage is verified with Claude Code `2.1.325` in the
-[capture matrix](capture-matrix.md#claude-code), which lists its known gaps,
-such as sessions recorded with no model name or token usage. Hook setup verification checks
+The [capture matrix](capture-matrix.md#claude-code) covers Claude Code
+`2.1.353`. The `Stop` hook supplies the final response model. The hooks do
+not report token usage for the whole session. Hook setup verification checks
 configuration. After recording one harmless local session, live verification
 can inspect the newest matching trace. Neither mode starts Claude Code or makes
 a model request.

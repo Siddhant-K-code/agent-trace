@@ -1252,6 +1252,11 @@ def handle_stop(input_data: dict, provider: str = "claude") -> None:
         "hook_event": "stop",
         "provider": provider,
     }
+    # Claude Code can identify the response model only after SessionStart.
+    # Its context_window_size is capacity, not recorded token usage.
+    model = input_data.get("model")
+    if provider == "claude" and isinstance(model, str) and model.strip():
+        event_data["model"] = model.strip()
     for key in (
         "turn_id",
         "permission_mode",
