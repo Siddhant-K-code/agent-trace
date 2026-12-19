@@ -400,6 +400,13 @@ def _duration(event: TraceEvent, end: TraceEvent | None) -> float | None:
     return ms / 1000 if ms is not None else None
 
 
+def _conflicting_status(call: TraceEvent, result: TraceEvent) -> bool:
+    from .session_outcome import tool_result_status
+    from .session_paths import is_shell_call
+
+    return is_shell_call(call) and tool_result_status(result)[2] == "conflicting status"
+
+
 def _packet_checks(data: dict) -> list[dict[str, str]]:
     """Validate even a caller-supplied minimized packet before displaying it."""
     checks = data.get("checks")
@@ -694,10 +701,7 @@ def build_view(
     ordered = [step for turn in turns for step in turn.steps]
     for position, step in enumerate(ordered):
         if content and step.call and step.outcome == "unknown" and len(step.events) == 2:
-            from .session_outcome import tool_result_status
-            from .session_paths import is_shell_call
-            if is_shell_call(events[step.events[0]]):
-                step.check_conflict = tool_result_status(events[step.events[1]])[2] == "conflicting status"
+            step.check_conflict = _conflicting_status(events[step.events[0]], events[step.events[1]])
         if step.call and not content:
             checks = _packet_checks(events[step.events[0]].data)
             if checks:
