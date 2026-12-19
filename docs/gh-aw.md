@@ -88,6 +88,95 @@ them. A file rebuilt from a raw log, such as Copilot's
 results then stay unpaired (see [Tool calls](#tool-calls)), and their times are
 inferred (see [Times](#times)).
 
+## Grade firewall evidence locally
+
+To check the two firewall grades without saving the run, give the original
+file from the workflow artifact directly to the command. Use `-` to read
+the original bytes from standard input.
+
+```bash
+agent-strace import --grade-firewall usage/aw_session.jsonl
+agent-strace import --grade-firewall - --format json < usage/aw_session.jsonl
+```
+
+On [run 49714745813](https://github.com/github/gh-aw/actions/runs/49714745813)
+the text report reads
+
+```text
+Local firewall grades (gh-aw v1.4.15 rules, v3)
+  Token accounting coverage   100.00% (12/12 requests)
+  Network denials             0 (21 allowed, 26 ignored)
+```
+
+AgentTrace calculates both measurements in memory using the
+[gh-aw v1.4.15 rules](https://github.com/github/gh-aw/blob/v1.4.15/pkg/cli/graders_native_firewall.go).
+It reads the agent phase of the two protected firewall sources before any
+import transformations. It excludes detection records and ignores embedded
+grades and workflow thresholds. No gh-aw installation is needed.
+
+- `token-accounting-coverage` is the fraction of distinct recorded proxy
+  request IDs with valid base input and output counts. A recorded zero counts.
+  A request missing a count stays in the denominator. An unknown or masked ID
+  or conflicting counts for the same ID make coverage unavailable.
+- `network-denial-count` counts explicit `TCP_DENIED` decisions by source
+  index in one audit stream. A remote HTTP 403 alone proves nothing about
+  enforcement. An observed allow can establish zero denials. A stream
+  containing only `NONE` or `NONE_NONE` cannot.
+
+The local check requires a valid [checkpoint](#the-checkpoint) and the
+original collector inventory even when gh-aw can grade a file without
+them. A missing checkpoint or inventory makes both results unavailable.
+Each stream must match its declared counts and indexes. Conflicting rows
+or a warning for a source or its directory invalidate the affected
+measurement. The check accounts for warnings persisted in source records
+as well as those reported by the collector. A masked or missing warning
+path, a gap or duplicate in the collector indexes, or an inconsistent
+warning count prevents both measurements. Use a trusted
+artifact. A checkpoint and a recounted inventory can both be regenerated
+after records are removed.
+
+`--format json` returns `gh_aw_reference`, `implementation_version`,
+`checkpoint` (`valid` or `absent`) and `recomputed` keyed by grader ID.
+A measured result has `status: pass`,
+`value` and aggregate `counts`. The status means the measurement was
+available, even if the count of denials is positive. For an unavailable
+measurement, `value` is null and `reason` is a fixed code. A normal import
+separately retains the run's [recorded grades](#grades-and-run-outcome).
+
+| Unavailable reason | Meaning |
+| --- | --- |
+| `missing_checkpoint` | No checkpoint was present. |
+| `missing_inventory` | The collector summary is absent. |
+| `invalid_inventory` | Collector indexes, source declarations or warning counts are inconsistent. |
+| `unscoped_warning` | A warning cannot be safely attributed to a path. |
+| `source_warning` | A warning affects the proxy source or its directory. |
+| `inconsistent_source` | A proxy record has an unexpected type or an invalid source index. |
+| `conflicting_coordinate` | Different proxy records claim one source index. |
+| `incomplete_source` | The proxy stream has fewer distinct records than declared. |
+| `no_records` | No protected proxy records were available. |
+| `missing_request_id` | A request ID is missing, ambiguous or masked. |
+| `conflicting_request_counts` | Base token counts disagree for a repeated request ID. |
+| `inconsistent_capture` | An audit warning, conflicting index or inventory mismatch prevents a reliable count. |
+| `missing_access` | No protected audit records were available. |
+| `malformed_audit` | An audit record has an unexpected type. |
+| `multiple_streams` | More than one audit stream contains access records. |
+| `unrecognized_decision` | An audit decision is missing or unknown. |
+| `no_decisions` | All audit records were ignored. |
+
+This mode always requires the collector inventory. Conflicting audit
+records therefore report `inconsistent_capture` before any decision is
+evaluated, as in gh-aw v1.4.15 when an inventory is present.
+
+An unreadable file (`unreadable_input`), failed checkpoint verification
+(`invalid_checkpoint`), wrong header (`invalid_header`), newer session or checkpoint version
+(`unsupported_version`) or invalid event (`malformed_record`) exits 1.
+The command prints a fixed error on stderr and no report.
+
+This mode skips the trace store and telemetry. It prints no request IDs,
+token amounts, hosts, URLs, per-request times or source text. Aggregate
+counts can still reveal activity levels. The command leaves the original
+file and the contents of `export --format aw-session` unchanged.
+
 ## The header
 
 The first record must be `session.format` with a whole-number `data.version`.

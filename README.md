@@ -147,6 +147,8 @@ from agent_trace import trace_tool, start_session, end_session
 
 Traces stay local in `.agent-traces/`, with secret redaction on by default ([security](docs/security.md)). Anonymous CLI telemetry is on after a [one-time notice](docs/telemetry.md#when-sending-starts) and off in CI and test environments. It never sends prompts, arguments, paths, repository data, or trace contents. Turn it off with `agent-strace telemetry disable` or `DO_NOT_TRACK=1`.
 
+For a GitHub Agentic Workflows run, [`agent-strace import --grade-firewall aw_session.jsonl`](docs/gh-aw.md#grade-firewall-evidence-locally) checks token coverage and network denials locally without storing the trace or sending telemetry.
+
 ## Labs
 
 `agent-strace --help` shows the core commands. Experimental and specialist ones are in [labs](docs/labs.md) (`agent-strace labs`), including [OpenTelemetry export](docs/production.md), the [collector server](docs/server.md), [auto-instrumentation](docs/integrations.md), `eval` gates, and `watch`. The Action runs `eval` only when `.agent-evals.yaml` exists, or with `run-eval: "true"`.
