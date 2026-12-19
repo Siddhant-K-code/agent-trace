@@ -1072,11 +1072,13 @@ def _tool_call_id(call_event: TraceEvent | None, event: TraceEvent | None = None
 def _unset_tool_span(event: TraceEvent, index: int, analysis: BehaviorAnalysis) -> bool:
     """Known successes and conflicting tool evidence both leave the span UNSET.
 
-    Use the root's classification for paired tools. An unpaired error may
-    belong to a model request, so leave it to the error handler.
+    Use the root's classification for paired tools. Named errors without
+    a parent are standalone tools. A linked error may end a model request.
     """
     if index in analysis.outcomes:
         return analysis.outcomes[index][1] != "failed"
+    if event.event_type == EventType.ERROR and not parent_id_of(event) and event.data.get("tool_name"):
+        return tool_outcome(event) != "failed"
     return event.event_type == EventType.TOOL_RESULT and tool_outcome(event) != "failed"
 
 

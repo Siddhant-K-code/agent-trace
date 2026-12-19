@@ -891,6 +891,17 @@ class TestRootOutcome(unittest.TestCase):
                         self.assertNotIn("error.type", _attribute_values(tool))
                         self.assertNotIn("events", tool)
 
+    def test_conflicting_standalone_tool_error_does_not_override_model_errors(self):
+        for name, convert in self.EXPORTERS:
+            with self.subTest(exporter=name):
+                error = _tool_error("", 1002, exit_code=0)
+                _, tool = all_spans(convert(library_meta(), [error]))
+                self.assertEqual(tool["status"]["code"], 0)
+                self.assertNotIn("error.type", _attribute_values(tool))
+                error.parent_id = "m"
+                _, model = all_spans(convert(library_meta(), [_model_request("m", 1001), error]))
+                self.assertEqual(model["status"]["code"], 2)
+
     def test_every_error_root_carries_error_type(self):
         # Recording Errors: error.type MUST be set when the operation fails.
         for name, convert in self.EXPORTERS:

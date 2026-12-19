@@ -12,6 +12,7 @@ share the same interpretation of recorded tool results.
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
@@ -19,7 +20,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
 
 from .correlation import correlate_tool_events
-from .event_data import parse_mapping
+from .event_data import MAX_ARGUMENT_CHARS
 from .models import EventType, TraceEvent
 from .session_paths import is_shell_call
 
@@ -126,6 +127,30 @@ def recorded_exit_code(value: object) -> int | None:
     return None
 
 
+def _shell_fields(text: str) -> Mapping[str, Any] | None:
+    """Read top-level scalars from a shell object. Repeated keys are ambiguous."""
+    text = text.strip()
+    if not text.startswith("{"):
+        return {}
+    try:
+        # Keep pairs until the outer object has been checked for duplicates.
+        pairs = json.loads(text, object_pairs_hook=tuple)
+    except (ValueError, RecursionError, MemoryError):
+        # Older hooks stored the Python repr. Bound it like parse_mapping.
+        if len(text) > MAX_ARGUMENT_CHARS:
+            return {}
+        try:
+            node = ast.parse(text, mode="eval").body
+            if not isinstance(node, ast.Dict):
+                return {}
+            fields = ast.literal_eval(node)
+        except (ValueError, SyntaxError, MemoryError, RecursionError, TypeError):
+            return {}
+        return fields if len(fields) == len(node.keys) else None
+    fields = dict(pairs)
+    return fields if len(fields) == len(pairs) else None
+
+
 def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tuple[str, int | None, str]:
     """Read one terminal outcome. Return ``(outcome, exit_code, reason)``.
 
@@ -135,6 +160,7 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
     carry an exit code in their text, such as Copilot's shell footer.
     """
     data = event.data
+    sources = [data]
     code = recorded_exit_code(data.get("exit_code"))
     codes = set() if code is None else {code}
     if read_exit_text:
@@ -144,11 +170,14 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
                 continue
             # Hooks can store an object as JSON or its older Python repr.
             # Never search its output or an arbitrary sentence for a code.
-            obj = parse_mapping(text)
-            if obj is not None:
+            obj = _shell_fields(text)
+            if obj is None:
+                return "unknown", None, "conflicting status"
+            if obj:
                 parsed = recorded_exit_code(obj.get("exit_code"))
                 if parsed is not None:
                     codes.add(parsed)
+                    sources.append(obj)
                 continue
             for line in text.splitlines():
                 if match := _EXIT_LINE_RE.fullmatch(line.strip()):
@@ -159,20 +188,20 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
                         if parsed is None:
                             return "unknown", None, "invalid exit code"
                         codes.add(parsed)
-    status = data.get("status")
-    passed = any(code == 0 for code in codes)
-    failed = (
-        any(code != 0 for code in codes)
-        or event.event_type == EventType.ERROR
-        or data.get("is_error") is True
-        or (isinstance(status, str) and status.strip().lower() in _FAILURE_STATUSES)
-    )
-    for key in ("success", "ok"):
-        flag = data.get(key)
-        if flag is True:
-            passed = True
-        elif flag is False:
+    passed = 0 in codes
+    failed = event.event_type == EventType.ERROR or any(code != 0 for code in codes)
+    for fields in sources:
+        status = fields.get("status")
+        if fields.get("is_error") is True or (
+            isinstance(status, str) and status.strip().lower() in _FAILURE_STATUSES
+        ):
             failed = True
+        for key in ("success", "ok"):
+            flag = fields.get(key)
+            if flag is True:
+                passed = True
+            elif flag is False:
+                failed = True
     if len(codes) > 1 or (passed and failed):
         return "unknown", None, "conflicting status"
     code = next(iter(codes)) if codes else None

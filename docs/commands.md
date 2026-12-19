@@ -357,6 +357,8 @@ The packet and HTML replay label a tool step `Succeeded` only for exit code
 zero or an explicit `success: true` or `ok: true` without a conflicting
 signal. For shell tools, they also read a top-level `exit_code` from a
 serialized result or a complete exit line such as Copilot's shell footer.
+Duplicate keys or conflicting status fields in that object leave the
+outcome unknown.
 An assertion mentioning an expected exit code is ordinary output.
 OpenCode can record output without the command's exit status, and Codex
 can report a failing command as a normal tool result. See the

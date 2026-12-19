@@ -704,6 +704,8 @@ class TestValidationOutcomes(_StoreCase):
             "codes0000001": (({"result": "exit code 0 then exit code 3"},), False,
                              "conflicting status"),
             "errzero00001": (({"error": "exit_code: 0"},), False, "conflicting status"),
+            "jsonflags001": (({"result": '{"exit_code":0,"ok":false}'},), False, "conflicting status"),
+            "jsondupes001": (({"result": '{"exit_code":1,"exit_code":0}'},), False, "conflicting status"),
         }
         for sid, (results, before, reason) in cases.items():
             with self.subTest(sid=sid):

@@ -93,6 +93,22 @@ class TestRecoveryFollowsLastOutcome(unittest.TestCase):
                     self.assertEqual(analysis.outcomes[1], (0, expected))
                     self.assertEqual(summary.failed_operation_count, int(expected == "failed"))
 
+    def test_serialized_shell_objects_require_consistent_unique_status_fields(self):
+        for text in (
+            '{"exit_code":0,"ok":false}', '{"exit_code":0,"is_error":true}',
+            '{"exit_code":0,"status":"failed"}', '{"exit_code":1,"success":true}',
+            '{"exit_code":1,"exit_code":0}', '{"exit_code":0,"ok":false,"ok":true}',
+            r'{"exit_code":1,"exit_\u0063ode":0}', "{'exit_code':1,'exit_code':0}",
+            "{'exit_code':0,'success':False}",
+        ):
+            with self.subTest(text=text):
+                analysis, summary = self._summary(["fail", {"result": text}])
+                self.assertEqual(analysis.outcomes[3], (2, "unknown"))
+                self.assertEqual(summary.unresolved_failed_operation_count, 1)
+        for text in ('{"exit_code":0,"ok":true,"output":{"is_error":true}}', "{'exit_code':0,'ok':True}"):
+            analysis, _ = self._summary([{"result": text}])
+            self.assertEqual(analysis.outcomes[1], (0, "succeeded"))
+
     def test_error_event_with_conflicting_evidence_stays_unknown(self):
         events = _session(["fail"])
         events[1].data = {"error": "exit_code: 0"}
