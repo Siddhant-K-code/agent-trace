@@ -84,7 +84,7 @@ from .pairing import (
     llm_pairer,
     tool_pairer,
 )
-from .session_outcome import behavior_analysis, recorded_session_status
+from .session_outcome import BehaviorAnalysis, behavior_analysis, recorded_session_status, tool_outcome
 from .store import TraceStore, validate_optional_tenant_id
 
 if TYPE_CHECKING:
@@ -807,7 +807,7 @@ def _outcome_event(event: TraceEvent) -> TraceEvent:
     )
 
 
-def _root_outcome(events: list[TraceEvent]) -> tuple[dict[str, Any], dict]:
+def _root_outcome(usable: list[TraceEvent], analysis: BehaviorAnalysis) -> tuple[dict[str, Any], dict]:
     """Return the session root's outcome attributes and its span status.
 
     The root is ERROR when the recorded session status is timeout or
@@ -817,8 +817,6 @@ def _root_outcome(events: list[TraceEvent]) -> tuple[dict[str, Any], dict]:
     failure. Any other root is UNSET, never OK: the export does not claim
     the session succeeded. Failed spans below the root keep their own status.
     """
-    usable = [_outcome_event(event) for event in events]
-    analysis = behavior_analysis(usable)
     behavior = analysis.summary
     session_status = recorded_session_status(usable)
     request_failure = last_request_failure(usable)
@@ -1071,14 +1069,15 @@ def _tool_call_id(call_event: TraceEvent | None, event: TraceEvent | None = None
     return event_id_of(call_event if call_event else event)
 
 
-def _failed_tool_result(event: TraceEvent) -> bool:
-    """Return whether ``event`` is a tool_result that records a failure.
+def _unset_tool_span(event: TraceEvent, index: int, analysis: BehaviorAnalysis) -> bool:
+    """Known successes and conflicting tool evidence both leave the span UNSET.
 
-    A Claude Code transcript marks a failed tool result ``is_error: true``,
-    and ``agent-strace import`` keeps the flag. Such a result exports like an
-    error that ends its tool call, with the result text as the message.
+    Use the root's classification for paired tools. An unpaired error may
+    belong to a model request, so leave it to the error handler.
     """
-    return event.event_type == EventType.TOOL_RESULT and event.data.get("is_error") is True
+    if index in analysis.outcomes:
+        return analysis.outcomes[index][1] != "failed"
+    return event.event_type == EventType.TOOL_RESULT and tool_outcome(event) != "failed"
 
 
 def _tool_error_message(event: TraceEvent) -> Any:
@@ -1454,8 +1453,10 @@ def session_to_otlp(
     else:
         gen_ai_system = "unknown"
 
+    usable = [_outcome_event(event) for event in events]
+    analysis = behavior_analysis(usable)
     outcome_attributes, root_status = (
-        _root_outcome(events) if root_outcome else ({}, {"code": 0})
+        _root_outcome(usable, analysis) if root_outcome else ({}, {"code": 0})
     )
     root_attrs = _make_attributes({
         # Standard OTel resource attributes
@@ -1486,7 +1487,7 @@ def session_to_otlp(
     # Model responses read from a transcript, which recorded no request
     response_starts = _imported_response_starts(events)
 
-    for event in events:
+    for index, event in enumerate(events):
         if event.event_type == EventType.USER_PROMPT:
             root_events.append(_make_event(
                 "user_prompt",
@@ -1524,7 +1525,7 @@ def session_to_otlp(
         elif event.event_type == EventType.TOOL_CALL:
             calls.add(event)
 
-        elif event.event_type == EventType.TOOL_RESULT and not _failed_tool_result(event):
+        elif _unset_tool_span(event, index, analysis):
             call_event = calls.match(event)
 
             tool_name = event.data.get("tool_name", "") or (
@@ -2089,8 +2090,10 @@ def session_to_otlp_genai(
     if depth:
         root_attr_values["agent.strace.depth"] = depth
     root_attr_values.update(_root_messages(events))
+    usable = [_outcome_event(event) for event in events]
+    analysis = behavior_analysis(usable)
     outcome_attributes, root_status = (
-        _root_outcome(events) if root_outcome else ({}, {"code": 0})
+        _root_outcome(usable, analysis) if root_outcome else ({}, {"code": 0})
     )
     root_attr_values.update(outcome_attributes)
     root_attr_values["metadata"] = _openinference_metadata(root_attr_values)
@@ -2116,7 +2119,7 @@ def session_to_otlp_genai(
 
         return skill_call_name(call_event)
 
-    for event in events:
+    for index, event in enumerate(events):
         if event.event_type == EventType.USER_PROMPT:
             event_attrs = {
                 "gen_ai.prompt": str_field(event.data, "prompt", "")[:1000],
@@ -2163,7 +2166,7 @@ def session_to_otlp_genai(
         elif event.event_type == EventType.TOOL_CALL:
             calls.add(event)
 
-        elif event.event_type == EventType.TOOL_RESULT and not _failed_tool_result(event):
+        elif _unset_tool_span(event, index, analysis):
             call_event = calls.match(event)
 
             tool_name = event.data.get("tool_name", "") or (

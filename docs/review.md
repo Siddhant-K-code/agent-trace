@@ -121,7 +121,8 @@ A run counts only when it has exactly one result recorded after the call, with
 an explicit exit code, a boolean `success` or `ok` flag, `is_error: true`,
 a [failure status](production.md#session-root-status), or an error event.
 A missing, duplicate, earlier, status-less, or conflicting result makes
-the outcome unknown, and validation is `partial`.
+the outcome unknown, and validation is `partial`. An exit code mentioned
+in a sentence, such as an assertion message, does not establish an outcome.
 
 The exit code belongs to the whole shell invocation. It is assigned to a check
 only when the check is the whole command, such as `pytest -k 'a && b'` or

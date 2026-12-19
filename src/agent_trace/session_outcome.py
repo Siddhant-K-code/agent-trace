@@ -19,13 +19,18 @@ from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
 
 from .correlation import correlate_tool_events
+from .event_data import parse_mapping
 from .models import EventType, TraceEvent
 from .session_paths import is_shell_call
 
 _COMMAND_KEYS = ("command", "cmd", "argv")
 _PATH_KEYS = ("file_path", "path", "file", "uri", "cwd", "workdir")
-_EXIT_CODE_RE = re.compile(
-    r"\bexit(?:ed with)?[ _]code['\"]?\s*[:=]?\s*(-?\d+)(?!\w|\.\d)", re.IGNORECASE,
+_EXIT_FIELD = r"exit[ _]code(?:[ \t]*[:=][ \t]*|[ \t]+)(-?[0-9]+)"
+_EXIT_LINE_RE = re.compile(
+    rf"(?:Exited with |Command failed with )?{_EXIT_FIELD}(?: then {_EXIT_FIELD})?"
+    r"|(?:Process |Command )?exited with code[ \t]+(-?[0-9]+)"
+    r"|<shellId:[ \t]*[0-9]+ completed with exit code (-?[0-9]+)>",
+    re.IGNORECASE,
 )
 _FAILURE_STATUSES = frozenset({"error", "failed", "failure", "cancelled", "timeout"})
 
@@ -135,12 +140,25 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
     if read_exit_text:
         for key in ("result", "error"):
             text = data.get(key)
-            if isinstance(text, str):
-                for match in _EXIT_CODE_RE.finditer(text):
-                    parsed = recorded_exit_code(match.group(1))
-                    if parsed is None:
-                        return "unknown", None, "invalid exit code"
+            if not isinstance(text, str):
+                continue
+            # Hooks can store an object as JSON or its older Python repr.
+            # Never search its output or an arbitrary sentence for a code.
+            obj = parse_mapping(text)
+            if obj is not None:
+                parsed = recorded_exit_code(obj.get("exit_code"))
+                if parsed is not None:
                     codes.add(parsed)
+                continue
+            for line in text.splitlines():
+                if match := _EXIT_LINE_RE.fullmatch(line.strip()):
+                    for value in match.groups():
+                        if value is None:
+                            continue
+                        parsed = recorded_exit_code(value)
+                        if parsed is None:
+                            return "unknown", None, "invalid exit code"
+                        codes.add(parsed)
     status = data.get("status")
     passed = any(code == 0 for code in codes)
     failed = (
@@ -167,8 +185,6 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
 
 def tool_outcome(event: TraceEvent, call: TraceEvent | None = None) -> str:
     """Classify a tool step without treating the presence of output as a pass."""
-    if event.event_type == EventType.ERROR:
-        return "failed"
     status, _, _ = tool_result_status(event, read_exit_text=call is not None and is_shell_call(call))
     return "succeeded" if status == "passed" else status
 

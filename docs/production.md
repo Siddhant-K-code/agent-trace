@@ -94,9 +94,10 @@ that used a compacted context. Temporal and `watch --stream-otlp` do not; see
   `exception_type`, else `_OTHER`. Its span is named after the error's
   `tool_name`, else its call's, else `error`. The `@trace_tool` decorator, for
   one, records the name only on the call. A `tool_result` with
-  `is_error: true` is a failed call too: ERROR status, `error.type` and an
-  `exception` event, with no `gen_ai.tool.call.result`. That is how a Claude
-  Code transcript marks a failed tool, and how `record` and `record-http`
+  an unambiguous failure such as `is_error: true` gets ERROR status,
+  `error.type` and an `exception` event, with no `gen_ai.tool.call.result`.
+  That is how a Claude Code transcript marks a failed tool, and how
+  `record` and `record-http`
   store an MCP result with `isError: true`. When neither it nor a paired call
   names the tool, its span is named `execute_tool tool`, like an unpaired
   result.
@@ -1018,7 +1019,7 @@ without the `agent.strace.` prefix.
 
 | Attribute | Value |
 |---|---|
-| `agent.strace.behavior.failed_operation_count` | Tool calls whose result failed or that an `error` ended |
+| `agent.strace.behavior.failed_operation_count` | Tool calls with an unambiguous failed result or error event |
 | `agent.strace.behavior.retry_count` | Tool calls that repeat an earlier call with the same tool name, arguments, command and path |
 | `agent.strace.behavior.recovered_operation_count` | Failed operations whose last known outcome was a successful retry |
 | `agent.strace.behavior.unresolved_failed_operation_count` | Failed operations whose last known outcome failed |
@@ -1030,8 +1031,10 @@ transcript marks a failed result, and how `record` and `record-http` store an
 MCP result with `isError: true`), `success` or `ok` false, a nonzero
 `exit_code`, or a `status` of `error`, `failed`, `failure`, `cancelled` or
 `timeout`. Only exit code zero or a true `success` or `ok` flag establishes
-success. Shell exit codes can also appear in tool output. Conflicting
-signals make a result unknown, as in the [evidence packet](commands.md#share).
+success. The exporter reads shell exit codes from complete exit lines and
+serialized result objects. Conflicting signals, including an error event
+with a zero exit code, leave the tool span UNSET and the outcome unknown,
+as in the [evidence packet](commands.md#share).
 The session status comes from the last `session_end`, unless a
 later `session_start` (a resume) reopened the session, which is
 `not_recorded`. It reads the `session_end`'s `status`

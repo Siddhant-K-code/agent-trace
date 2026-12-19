@@ -355,21 +355,27 @@ times, counts, status) and its disclosure manifest close the page.
 
 The packet and HTML replay label a tool step `Succeeded` only for exit code
 zero or an explicit `success: true` or `ok: true` without a conflicting
-signal. They also read a shell tool's recorded exit code in its output,
-including Copilot's shell footer. A normal result event alone cannot
-establish success. For example, OpenCode can record output without the
-command's exit status, and Codex can report a failing command as a normal
-tool result. See the [capture matrix](capture-matrix.md) for provider gaps.
+signal. For shell tools, they also read a top-level `exit_code` from a
+serialized result or a complete exit line such as Copilot's shell footer.
+An assertion mentioning an expected exit code is ordinary output.
+OpenCode can record output without the command's exit status, and Codex
+can report a failing command as a normal tool result. See the
+[capture matrix](capture-matrix.md) for provider gaps.
 
 A result without a reliable status has outcome `unknown` and shows
 `Exit status not recorded`. A call with no result shows `No result recorded`.
 The cover counts both and uses a neutral `No failures recorded` label when
-no failure is known. Retrying the same operation counts as a retry even
-when its outcome is unknown. Only an explicit success resolves a failure.
+no failure is known. A conflicting error event still counts as a recorded
+error, but leaves the tool outcome unknown. Retrying the same operation
+counts as a retry even when its outcome is unknown. Only an explicit
+success resolves a failure.
+
 The minimized packet keeps only boolean success flags and numeric exit
 codes from these fields. It drops free text even in a field named `success`.
-The [review check](review.md#findings) can separately assess an individual
-test runner from its summary.
+Packet-local IDs preserve each call's link to its result. Conflicting tool
+IDs leave the result unpaired, and an unpaired failure stays visible even
+when another step recovered. The [review check](review.md#findings) can
+separately assess an individual test runner from its summary.
 
 The packet's `Est. cost` and its estimated cost breakdown appear only when the
 trace records a model name or token usage. Otherwise `Est. cost` says `not

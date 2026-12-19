@@ -76,8 +76,13 @@ class TestRecoveryFollowsLastOutcome(unittest.TestCase):
                          {"is_error": False}, {"success": "true"}, {"ok": 1}, {"exit_code": False},
                          {"exit_code": 0, "is_error": True}, {"ok": True, "success": False},
                          {"result": "exit code 0\nexit code 1"},
+                         {"result": "TestError: expected exit code 0\nFAILED (failures=1)"},
+                         {"result": "exit_code0"}, {"result": "exit code 0 expected"},
+                         {"result": '{"stdout":"exit code 0", "example":{"exit_code":0}}'},
                          {"result": "expected_exit_code: 0"}, {"result": "exit code 0.5"}]),
             ("succeeded", [{"exit_code": 0}, {"success": True}, {"ok": True},
+                           {"result": "Process exited with code 0\nOutput:\nhello"},
+                           {"result": "Exit code: 0\nWall time: 1s"},
                            {"result": "<shellId: 0 completed with exit code 0>"}]),
             ("failed", [{"exit_code": "1"}, {"status": "failed"}, {"is_error": True},
                         {"ok": False}, {"result": "<shellId: 0 completed with exit code 1>"}]),
@@ -88,8 +93,17 @@ class TestRecoveryFollowsLastOutcome(unittest.TestCase):
                     self.assertEqual(analysis.outcomes[1], (0, expected))
                     self.assertEqual(summary.failed_operation_count, int(expected == "failed"))
 
+    def test_error_event_with_conflicting_evidence_stays_unknown(self):
+        events = _session(["fail"])
+        events[1].data = {"error": "exit_code: 0"}
+        analysis = behavior_analysis(events)
+        self.assertEqual(analysis.outcomes[1], (0, "unknown"))
+        self.assertEqual(analysis.summary.failure_event_count, 1)
+        self.assertEqual(analysis.summary.failed_operation_count, 0)
+        self.assertEqual(analysis.unresolved_failures, ())
+
     def test_file_contents_do_not_report_a_shell_exit_status(self):
-        events = _session([{"result": "example: exit code 0"}])
+        events = _session([{"result": "exit code 0"}])
         events[0].data = {"tool_name": "Read", "arguments": {"file_path": "notes.txt"}}
         self.assertEqual(behavior_analysis(events).outcomes[1], (0, "unknown"))
 

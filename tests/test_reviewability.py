@@ -641,6 +641,12 @@ class TestValidationOutcomes(_StoreCase):
         _, run = self._validate("status000002", "pytest", {"status": "failed", "exit_code": 0})
         self.assertEqual(run["outcome"], "unknown")
 
+    def test_a_reference_to_an_exit_code_in_stdout_is_not_a_status(self):
+        for index, text in enumerate(("TestError: expected exit code 0\nFAILED (failures=1)", "exit_code0")):
+            with self.subTest(text=text):
+                validation, run = self._validate(f"stdout{index:06d}", "pytest", {"result": text})
+                self.assertEqual((validation.status, run["outcome"]), ("partial", "unknown"))
+
     def test_compound_shell_shapes_are_unknown(self):
         for index, command in enumerate((
             "pytest || true", "pytest | tee log.txt", "pytest > log.txt", "pytest &",

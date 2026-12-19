@@ -14,6 +14,7 @@ from agent_trace.html_view import (
     failure_reason,
     fmt_duration,
     page,
+    render_checks,
     render_failures,
     render_glance,
     render_health_pill,
@@ -177,10 +178,25 @@ class TestBuildView(unittest.TestCase):
             _event(EventType.TOOL_RESULT, 8, "r2", parent_id="c2", result="ok", exit_code=0),
             _event(EventType.ERROR, 9, "x1", message="hook crashed"),
         ]
-        block = render_failures(build_view(events, content=True))
-        self.assertIn("What failed, then recovered.", block)
+        view = build_view(events, content=True)
+        block = render_failures(view)
+        self.assertIn("What failed, and why.", block)
+        self.assertIn("1 error recorded.", session_tagline(view))
+        self.assertIn("1 error recorded.", render_checks(view))
+        self.assertEqual(status_pill(view), ("Failed", "brick"))
         self.assertIn("<b>Error</b> recorded an error in turn 1", block)
         self.assertIn("then succeeded on a later try.", block)
+
+    def test_recovery_and_an_unknown_step_do_not_claim_a_known_session_outcome(self):
+        events = _session({"exit_code": 1}) + [
+            _event(EventType.TOOL_CALL, 7, "c2", **_session()[2].data),
+            _event(EventType.TOOL_RESULT, 8, "r2", parent_id="c2", exit_code=0),
+            _event(EventType.TOOL_CALL, 9, "c3", **_session()[2].data),
+            _event(EventType.TOOL_RESULT, 10, "r3", parent_id="c3", result="ok"),
+        ]
+        view = build_view(events, content=True)
+        self.assertEqual(status_pill(view), ("Outcome unknown", "line"))
+        self.assertIn("1 step failed, then recovered. Outcome not recorded for 1 step.", session_tagline(view))
 
     def test_a_result_with_no_call_is_not_a_tool_call(self):
         events = [

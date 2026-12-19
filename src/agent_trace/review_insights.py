@@ -102,7 +102,9 @@ def _sessions(
         meta, events = entry
         if not events or not _usable(events):
             continue
-        view = build_view(events, content=False)
+        # These are source events, so do not trust minimized packet fields
+        # such as outcome or operation_ref. Markdown selects safe fields below.
+        view = build_view(events, content=True)
         # The same length the session details block shows.
         seconds = _duration(meta, events)
         if seconds > 0:
@@ -169,11 +171,13 @@ def _failures(sessions: list[_Session]) -> list[str]:
         summary = f"❌ What failed: {plural(len(still), 'step')} still failing"
         if recovered:
             extra.append(f"{len(recovered)} recovered")
-    elif recovered:
-        summary = f"⚠️ What failed, then recovered: {plural(len(recovered), 'step')}"
-    else:
+    elif errors:
         summary = f"❌ What failed: {plural(len(errors), 'error')} recorded"
-    if errors and (still or recovered):
+        if recovered:
+            extra.append(f"{len(recovered)} recovered")
+    else:
+        summary = f"⚠️ What failed, then recovered: {plural(len(recovered), 'step')}"
+    if errors and still:
         extra.append(plural(len(errors), "error") + " recorded")
     if extra:
         summary += ", " + ", ".join(extra)

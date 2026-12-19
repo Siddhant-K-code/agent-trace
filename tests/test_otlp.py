@@ -791,6 +791,9 @@ class TestRootOutcome(unittest.TestCase):
     EXPORTERS = (("otlp", session_to_otlp), ("otlp-genai", session_to_otlp_genai))
     SCENARIOS = {
         "recovered": (_RECOVERED, None),
+        "conflicting error": ([
+            _call("c1", 1001.0), _tool_error("c1", 1002.0, error="exit_code: 0"),
+        ], None),
         "retry without status": ([
             _call("c1", 1001.0), _tool_error("c1", 1002.0, error_type="ShellError"),
             _call("c2", 1003.0),
@@ -867,6 +870,26 @@ class TestRootOutcome(unittest.TestCase):
                     else:
                         self.assertEqual(root["status"], {"code": 2})
                         self.assertEqual(attrs["error.type"], error_type)
+
+    def test_tool_span_and_root_agree_on_conflicts_and_explicit_failures(self):
+        cases = [
+            (EventType.ERROR, {"error": "exit_code: 0"}, 0),
+            (EventType.ERROR, {"error": "boom"}, 2),
+            (EventType.TOOL_RESULT, {"exit_code": 0, "is_error": True}, 0),
+            (EventType.TOOL_RESULT, {"exit_code": 1}, 2),
+            (EventType.TOOL_RESULT, {"result": "<shellId: 1 completed with exit code 1>"}, 2),
+        ]
+        for name, convert in self.EXPORTERS:
+            for kind, data, code in cases:
+                with self.subTest(exporter=name, kind=kind, data=data):
+                    events = [_call("c1", 1001.0), TraceEvent(
+                        event_type=kind, parent_id="c1", timestamp=1002.0, data=data,
+                    )]
+                    root, tool = all_spans(convert(library_meta(), events))
+                    self.assertEqual((root["status"]["code"], tool["status"]["code"]), (code, code))
+                    if code == 0:
+                        self.assertNotIn("error.type", _attribute_values(tool))
+                        self.assertNotIn("events", tool)
 
     def test_every_error_root_carries_error_type(self):
         # Recording Errors: error.type MUST be set when the operation fails.

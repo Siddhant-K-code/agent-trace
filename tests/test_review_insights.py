@@ -162,7 +162,7 @@ class TestInsights(unittest.TestCase):
     def test_an_error_on_its_own_is_listed_as_an_error(self):
         events = _events(fail_last=False) + [_event(EventType.ERROR, 32, "x1", message="SECRET-ERROR")]
         markdown = render_markdown(_report(events))
-        self.assertIn("<summary>⚠️ What failed, then recovered: 1 step, 1 error recorded</summary>", markdown)
+        self.assertIn("<summary>❌ What failed: 1 error recorded, 1 recovered</summary>", markdown)
         self.assertIn("| `Error` | 2 | ", markdown)
         self.assertIn("| Error recorded |", markdown)
         self.assertNotIn("SECRET-ERROR", markdown)
@@ -171,6 +171,15 @@ class TestInsights(unittest.TestCase):
         events = _events()[:3] + [_event(EventType.ERROR, 4, "x1", message="SECRET-ERROR")]
         markdown = render_markdown(_report(events))
         self.assertIn("<summary>❌ What failed: 1 error recorded</summary>", markdown)
+        self.assertIn("| Error recorded |", markdown)
+
+    def test_source_events_cannot_claim_a_minimized_operation_or_outcome(self):
+        events = _events()[:4]
+        events[2].data.update(content_omitted=True, operation_ref="same", tool_use_id="A")
+        events[3].data.update(content_omitted=True, operation_ref="same", tool_use_id="B",
+                              outcome="succeeded")
+        markdown = render_markdown(_report(events))
+        self.assertIn("1 error recorded. Outcome not recorded for 1 step.", markdown)
         self.assertIn("| Error recorded |", markdown)
 
     def test_findings_table_marks_status_and_folds_sources(self):
