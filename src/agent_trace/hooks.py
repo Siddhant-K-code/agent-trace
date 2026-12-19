@@ -1151,6 +1151,11 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
 
 def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
     """Handle PreToolUse hook event. Logs tool_call and tracks pending calls."""
+    # Codex replays a proposed action for review without executing it.
+    # No PostToolUse will follow, so there is no call to count or pair.
+    if provider == "codex" and input_data.get("review_only") is True:
+        return
+
     store = _get_store()
     session_id = _resolve_session_id(input_data, provider=provider)
     if not session_id:

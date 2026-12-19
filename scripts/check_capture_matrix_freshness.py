@@ -98,7 +98,10 @@ def assess_entry(entry: dict, today: date, max_age_days: int) -> EntryResult:
             f"last_verified {last_verified} is after the check date {today.isoformat()}",
         )
     age_days = max(age_days, 0)
-    stale_from = (verified_on + timedelta(days=max_age_days + 1)).isoformat()
+    # An entry can stay fresh beyond the last representable calendar date.
+    stale_from = None
+    if max_age_days < (date.max - verified_on).days:
+        stale_from = (verified_on + timedelta(days=max_age_days + 1)).isoformat()
     version = tested_version or "no tested_version"
     if age_days > max_age_days:
         return result(
@@ -108,10 +111,10 @@ def assess_entry(entry: dict, today: date, max_age_days: int) -> EntryResult:
             age_days,
             stale_from,
         )
+    deadline = f"; stale from {stale_from}" if stale_from else ""
     return result(
         "fresh",
-        f"{version}, last verified {last_verified} ({_days(age_days)} ago; "
-        f"stale from {stale_from})",
+        f"{version}, last verified {last_verified} ({_days(age_days)} ago{deadline})",
         age_days,
         stale_from,
     )

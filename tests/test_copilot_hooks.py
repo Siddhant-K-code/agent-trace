@@ -490,6 +490,23 @@ class TestCopilotSetupWithPlugin(unittest.TestCase):
             status = cmd_setup(args)
         return status, out.getvalue(), err.getvalue()
 
+    def test_blank_copilot_home_never_overwrites_workspace_hooks(self):
+        workspace = self.home / "workspace"
+        hooks = workspace / "hooks" / "agent-strace.json"
+        hooks.parent.mkdir(parents=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(workspace)
+        for index, value in enumerate(("", "   ")):
+            home = self.home / f"user-{index}"
+            env = {"HOME": str(home), "USERPROFILE": str(home), "COPILOT_HOME": value}
+            with self.subTest(value=value), patch.dict(os.environ, env):
+                hooks.write_bytes(b'{"project":true}\n')
+                status, out, _ = self._setup()
+                self.assertIn(status, (0, None))
+                self.assertEqual(hooks.read_bytes(), b'{"project":true}\n')
+                user_hooks = home / ".copilot" / "hooks" / "agent-strace.json"
+                self.assertEqual(json.loads(user_hooks.read_text()), json.loads(out))
+
     def test_installed_plugin_skips_user_hooks(self):
         plugin = self._install_plugin()
         status, out, err = self._setup()

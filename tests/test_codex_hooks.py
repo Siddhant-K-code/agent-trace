@@ -18,6 +18,7 @@ from agent_trace.health import assess_session, load_capture_matrix
 from agent_trace.hooks import (
     _PROVIDER_ENV,
     _read_active_session,
+    _read_pending_calls,
     handle_post_tool,
     handle_pre_tool,
     handle_session_start,
@@ -817,6 +818,36 @@ class TestCodexSessionEndAndSubagentHooks(unittest.TestCase):
         for call in self.events(EventType.TOOL_CALL):
             self.assertNotIn("agent_id", call.data)
             self.assertNotIn("agent_type", call.data)
+
+    def test_review_only_pre_tool_does_not_create_an_implicit_session(self):
+        self.tool("PreToolUse", tool_use_id="review", review_only=True, subagent=False)
+        self.assertFalse(self.root.exists())
+
+    def test_only_a_codex_boolean_review_marker_skips_capture(self):
+        for provider, marker in (("codex", "true"), ("claude", True)):
+            with self.subTest(provider=provider):
+                handle_pre_tool({
+                    "session_id": provider,
+                    "tool_name": "Bash",
+                    "review_only": marker,
+                }, provider=provider)
+                (call,) = self.store().load_events(provider)
+                self.assertEqual(call.event_type, EventType.TOOL_CALL)
+
+    def test_review_only_pre_tool_leaves_no_call_or_pending_result(self):
+        self.start()
+        self.tool("PreToolUse", tool_use_id="call", review_only=True)
+        self.assertEqual(self.events(EventType.TOOL_CALL), [])
+        self.assertEqual(self.store().load_meta(self.PARENT[:16]).tool_calls, 0)
+        self.assertEqual(_read_pending_calls("codex"), {})
+
+        self.tool("PreToolUse", tool_use_id="call", review_only=False)
+        self.tool("PostToolUse", tool_use_id="call", tool_response="synthetic")
+        (call,) = self.events(EventType.TOOL_CALL)
+        (result,) = self.events(EventType.TOOL_RESULT)
+        self.assertEqual(result.parent_id, call.event_id)
+        self.assertEqual(self.store().load_meta(self.PARENT[:16]).tool_calls, 1)
+        self.assertEqual(_read_pending_calls("codex"), {})
 
     def test_interleaved_calls_pair_by_tool_use_id(self):
         self.start()

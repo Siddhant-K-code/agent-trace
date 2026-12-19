@@ -8,7 +8,7 @@ replays them in the terminal or a self-contained HTML viewer.
 The [capture matrix](capture-matrix.md#openai-codex) is the source of truth for
 the Codex version and date last exercised with a real provider run. A
 `verified` entry applies to that tested release and fixture, not every Codex
-release. The current matrix verifies `codex-cli 0.167.0-alpha.3.2`.
+release. The current matrix verifies `codex-cli 0.179.0`.
 
 `agent-strace setup --cli codex --verify` performs a static installation check.
 It validates the hooks file, the Codex hooks feature setting, and the local
