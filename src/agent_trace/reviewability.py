@@ -131,6 +131,7 @@ from .session_paths import (
     shell_writes as _shell_writes,
 )
 from .runner_summary import SUMMARY_RUNNERS, summary_outcome
+from .session_outcome import tool_result_status as _result_status
 from .shell_split import is_operator, split_tokens
 from .stated_purpose import describes_test, is_intent_marker, session_goal
 from .store import TraceStore, validate_stored_id
@@ -188,7 +189,6 @@ EVIDENCE_STATES = ("linked", "weak", "none")
 # share writes the HTML-escaped session ID into the packet title. A stored ID
 # may be a legacy one, with spaces, Unicode, or more than 128 characters.
 _PACKET_TITLE_RE = re.compile(rb"<title>agent-trace: ([^<\r\n]{1,2048})</title>")
-_EXIT_CODE_RE = re.compile(r"exit(?:ed with)?[ _]code['\"]?\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
 _SUBSTITUTION_RE = re.compile(r"\$\(|`|<\(|>\(")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PERMISSION_MODE_RE = re.compile(r"^[A-Za-z][A-Za-z_-]{0,31}$")
@@ -1004,47 +1004,6 @@ def classify_validation(command: str) -> list[tuple[str, str]]:
     return found
 
 
-def _result_status(event: TraceEvent) -> tuple[str, int | None, str]:
-    """Read one terminal outcome. Return ``(outcome, exit_code, reason)``.
-
-    Only explicit signals count: an exit code, a boolean ``success`` or ``ok``,
-    ``is_error: true``, or an ERROR event. No signal, or signals that disagree,
-    is ``unknown``. Only JSON true counts for ``is_error``. Any other value
-    gives no signal, so ``is_error: false`` is not a pass.
-    """
-    data = event.data
-    codes: set[int] = set()
-    value = data.get("exit_code")
-    if isinstance(value, int) and not isinstance(value, bool):
-        codes.add(value)
-    elif isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
-        codes.add(int(value.strip()))
-    for key in ("result", "error"):
-        text = data.get(key)
-        if isinstance(text, str):
-            codes.update(int(match) for match in _EXIT_CODE_RE.findall(text))
-    passed = any(code == 0 for code in codes)
-    failed = (
-        any(code != 0 for code in codes)
-        or event.event_type == EventType.ERROR
-        or data.get("is_error") is True
-    )
-    for key in ("success", "ok"):
-        flag = data.get(key)
-        if flag is True:
-            passed = True
-        elif flag is False:
-            failed = True
-    if len(codes) > 1 or (passed and failed):
-        return "unknown", None, "conflicting status"
-    code = next(iter(codes)) if codes else None
-    if failed:
-        return "failed", code, ""
-    if passed:
-        return "passed", code, ""
-    return "unknown", None, "no exit status"
-
-
 _CORRELATION_REASONS = {
     "result_unobserved": "no valid result recorded",
     "ambiguous_result": "more than one result",
@@ -1074,7 +1033,9 @@ def _call_outcomes(
     for call_index, state in correlation.call_outcomes.items():
         result_index = result_for_call.get(call_index)
         if state in ("recorded_result", "recorded_error") and result_index is not None:
-            outcomes[call_index] = _result_status(events[result_index])
+            outcomes[call_index] = _result_status(
+                events[result_index], read_exit_text=_is_shell_call(events[call_index]),
+            )
             results[call_index] = result_index
         else:
             outcomes[call_index] = (

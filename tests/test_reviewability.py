@@ -635,6 +635,21 @@ class TestValidationOutcomes(_StoreCase):
         _, run = self._validate("single000003", "pytest", {"error": "boom"}, failed=True)
         self.assertEqual(run["outcome"], "failed")
 
+    def test_tool_failure_status_agrees_with_the_evidence_packet(self):
+        _, run = self._validate("status000001", "pytest", {"status": "failed"})
+        self.assertEqual(run["outcome"], "failed")
+        _, run = self._validate("status000002", "pytest", {"status": "failed", "exit_code": 0})
+        self.assertEqual(run["outcome"], "unknown")
+
+    def test_a_reference_to_an_exit_code_in_stdout_is_not_a_status(self):
+        for index, text in enumerate((
+            "TestError: expected exit code 0\nFAILED (failures=1)", "exit_code0",
+            "test_foo\nexit code 0\nFAILED (failures=1)",
+        )):
+            with self.subTest(text=text):
+                validation, run = self._validate(f"stdout{index:06d}", "pytest", {"result": text})
+                self.assertEqual((validation.status, run["outcome"]), ("partial", "unknown"))
+
     def test_compound_shell_shapes_are_unknown(self):
         for index, command in enumerate((
             "pytest || true", "pytest | tee log.txt", "pytest > log.txt", "pytest &",
@@ -692,6 +707,8 @@ class TestValidationOutcomes(_StoreCase):
             "codes0000001": (({"result": "exit code 0 then exit code 3"},), False,
                              "conflicting status"),
             "errzero00001": (({"error": "exit_code: 0"},), False, "conflicting status"),
+            "jsonflags001": (({"result": '{"exit_code":0,"ok":false}'},), False, "conflicting status"),
+            "jsondupes001": (({"result": '{"exit_code":1,"exit_code":0}'},), False, "conflicting status"),
         }
         for sid, (results, before, reason) in cases.items():
             with self.subTest(sid=sid):

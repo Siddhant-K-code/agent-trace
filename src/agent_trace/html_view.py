@@ -33,7 +33,7 @@ from .event_data import (
 )
 from .explain import build_phases
 from .models import EventType, TraceEvent, usable_count, usable_number
-from .session_outcome import BehaviorSummary, _result_failed, behavior_analysis
+from .session_outcome import BehaviorSummary, behavior_analysis, tool_outcome
 
 
 def esc(value: object) -> str:
@@ -170,6 +170,8 @@ def event_summary(event: TraceEvent) -> str:
         return str(d.get("text", ""))[:120]
     if et == EventType.ERROR:
         if d.get("content_omitted"):
+            if d.get("outcome") == "unknown":
+                return "outcome unknown; details omitted"
             return "failure recorded; details omitted"
         return str(d.get("message", d.get("error", "error")))[:120]
     if et == EventType.LLM_REQUEST:
@@ -262,7 +264,7 @@ _EFFECT_BRIEF = {
     "network": "Made a network request",
     "browser": "Used the browser",
 }
-_OUTCOMES = ("succeeded", "failed")
+_OUTCOMES = ("succeeded", "failed", "unknown")
 
 
 @dataclass
@@ -342,6 +344,14 @@ class SessionView:
     @property
     def steps(self) -> list[Step]:
         return [step for turn in self.turns for step in turn.steps]
+
+    @property
+    def unknown_steps(self) -> int:
+        return sum(step.outcome in ("unknown", "no result") for step in self.steps)
+
+    @property
+    def unpaired_failures(self) -> int:
+        return sum(step.outcome == "failed" and not step.call for step in self.steps)
 
     @property
     def duration(self) -> float:
@@ -458,24 +468,24 @@ def failure_reason(data: Mapping[str, Any]) -> str:
 
 
 def _pair_operations(events: Sequence[TraceEvent], taken: set[int]) -> dict[int, int]:
-    """Pair outcomes the correlation left alone by their ``operation_ref``.
-
-    A privacy-minimized packet keeps ``operation_ref`` on a call and its
-    outcome but drops ``tool_use_id``, the only link some imports have. An
-    outcome pairs with the latest earlier unpaired call of the same ref.
-    """
-    open_calls: dict[str, list[int]] = {}
-    pairs: dict[int, int] = {}
+    """Read old minimized packets only when a ref identifies a unique pair."""
+    calls: dict[str, list[int]] = {}
+    outcomes: dict[str, list[int]] = {}
     for index, event in enumerate(events):
         ref = event.data.get("operation_ref")
-        if not isinstance(ref, str) or not ref or index in taken:
+        if not isinstance(ref, str) or not ref or not event.data.get("content_omitted"):
             continue
         if event.event_type == EventType.TOOL_CALL:
-            open_calls.setdefault(ref, []).append(index)
+            calls.setdefault(ref, []).append(index)
         elif event.event_type in (EventType.TOOL_RESULT, EventType.ERROR):
-            waiting = open_calls.get(ref)
-            if waiting:
-                pairs[waiting.pop()] = index
+            outcomes.setdefault(ref, []).append(index)
+    pairs: dict[int, int] = {}
+    for ref, indices in calls.items():
+        if len(indices) != 1 or len(outcomes.get(ref, ())) != 1:
+            continue
+        call, end = indices[0], outcomes[ref][0]
+        if call < end and call not in taken and end not in taken and not parent_id_of(events[end]):
+            pairs[call] = end
     return pairs
 
 
@@ -539,9 +549,10 @@ def build_view(
             partner[call] = index
             status_of[call] = status
     taken = set(partner) | set(partner.values())
-    for call, outcome in _pair_operations(events, taken).items():
-        partner[call] = outcome
-        taken.update((call, outcome))
+    if not content:
+        for call, outcome in _pair_operations(events, taken).items():
+            partner[call] = outcome
+            taken.update((call, outcome))
     for pairs in (_pair_models(events), _pair_subagents(events)):
         for start, end in pairs.items():
             if start not in taken and end not in taken:
@@ -598,35 +609,31 @@ def build_view(
                 step.outcome = "no result"
             else:
                 recorded = end.data.get("outcome")
-                if recorded in _OUTCOMES:
+                if not content and end.data.get("content_omitted") and recorded in _OUTCOMES:
                     step.outcome = recorded
                 elif index in status_of:
                     step.outcome = status_of[index]
-                elif end.event_type == EventType.ERROR or _result_failed(end):
-                    step.outcome = "failed"
                 else:
-                    step.outcome = "succeeded"
+                    step.outcome = tool_outcome(end, event)
             state = analysis.calls.get(index)
-            retry, recovery = data.get("retry"), data.get("recovery_attempt")
+            minimized = data if not content and data.get("content_omitted") else {}
+            retry, recovery = minimized.get("retry"), minimized.get("recovery_attempt")
             step.retry = retry if isinstance(retry, bool) else bool(state and state.retry)
             step.recovery = (
                 recovery if isinstance(recovery, bool) else bool(state and state.recovery_attempt)
             )
-            ref = data.get("operation_ref")
+            ref = minimized.get("operation_ref")
             step.ref = ref if isinstance(ref, str) and ref else (state.ref if state else "")
             if step.outcome == "failed" and end is not None:
                 step.reason = failure_reason(end.data)
-        elif event.event_type == EventType.TOOL_RESULT:
+        elif event.event_type in (EventType.TOOL_RESULT, EventType.ERROR):
             recorded = data.get("outcome")
             step.outcome = (
-                recorded if recorded in _OUTCOMES
-                else "failed" if _result_failed(event) else "succeeded"
+                recorded if not content and data.get("content_omitted") and recorded in _OUTCOMES
+                else tool_outcome(event)
             )
             if step.outcome == "failed":
                 step.reason = failure_reason(data)
-        elif event.event_type == EventType.ERROR:
-            step.outcome = "failed"
-            step.reason = failure_reason(data)
         elif step.kind == "model":
             step.tokens = (_tokens(end.data) if end is not None else None) or _tokens(data)
         turn = turn_of_event[index]
@@ -689,19 +696,21 @@ def agent_title(name: str) -> str:
 
 
 def session_tagline(view: SessionView) -> str:
-    """Three short sentences on the session, for the cover."""
+    """Summarize the session, including gaps in tool outcome evidence."""
     turns = sum(1 for turn in view.turns if turn.prompted)
     tools = sum(1 for step in view.steps if step.call)
     behavior = view.behavior
     failed = behavior.failed_operation_count
     if behavior.unresolved_failed_operation_count:
         closing = f"{plural(behavior.unresolved_failed_operation_count, 'step')} still failing at the end."
+    elif errors := view.unpaired_failures:
+        closing = f"{plural(errors, 'error')} recorded."
     elif failed:
         closing = f"{plural(failed, 'step')} failed, then recovered."
-    elif behavior.failure_event_count:
-        closing = f"{plural(behavior.failure_event_count, 'error')} recorded."
     else:
         closing = "No failures recorded."
+    if unknown := view.unknown_steps:
+        closing += f" Outcome not recorded for {plural(unknown, 'step')}."
     lead = f"{plural(turns, 'turn')}." if turns else "No prompts recorded."
     return f"{lead} {plural(tools, 'tool call')}. {closing}"
 
@@ -710,8 +719,12 @@ def status_pill(view: SessionView) -> tuple[str, str]:
     behavior = view.behavior
     if behavior.unresolved_failed_operation_count:
         return f"Failed: {plural(behavior.unresolved_failed_operation_count, 'step')} still failing", "brick"
-    if behavior.failure_event_count and not behavior.recovered_operation_count:
+    if view.unpaired_failures:
         return "Failed", "brick"
+    if view.unknown_steps:
+        if behavior.failed_operation_count:
+            return "Outcome unknown", "line"
+        return "No failures recorded", "line"
     if behavior.failed_operation_count:
         return "Recovered from failures", "sun"
     return "No failures", "green"
@@ -763,9 +776,7 @@ def render_failures(view: SessionView) -> str:
         f'<p class="fl-more">And {plural(len(failed) - len(shown), "more failed step")} in the trace.</p>'
         if len(failed) > len(shown) else ""
     )
-    # Errors not tied to a call are failures too, unless a failed call was
-    # fixed later, which the pill reports as a recovery.
-    if still or not recovered:
+    if still or errors:
         tone, title = "brick", "What failed, and why."
     else:
         tone, title = "sun", "What failed, then recovered."
@@ -1112,12 +1123,12 @@ def _failure_card(view: SessionView) -> str:
     if unresolved:
         tone = "brick"
         title = f"{plural(unresolved, 'step')} still failing at the end."
+    elif error_count := view.unpaired_failures:
+        tone = "brick"
+        title = f"{plural(error_count, 'error')} recorded."
     elif failed:
         tone = "butter"
         title = f"{plural(failed, 'step')} failed, then recovered."
-    elif behavior.failure_event_count:
-        tone = "butter"
-        title = f"{plural(behavior.failure_event_count, 'error')} recorded."
     else:
         tone = "plain"
         title = "No failed steps recorded."
@@ -1238,6 +1249,8 @@ def step_facts(view: SessionView, step: Step) -> list[tuple[str, str]]:
         facts.append(("Failed", "failed"))
     elif step.outcome == "succeeded":
         facts.append(("Succeeded", "ok"))
+    elif step.outcome == "unknown":
+        facts.append(("Exit status not recorded", ""))
     elif step.outcome == "no result":
         facts.append(("No result recorded", "warn"))
     if step.recovery:

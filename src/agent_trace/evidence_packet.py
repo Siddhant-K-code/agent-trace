@@ -31,6 +31,8 @@ from .session_outcome import (
     BehaviorSummary,
     _first_value,
     behavior_analysis as _behavior_analysis,
+    recorded_exit_code,
+    tool_outcome,
 )
 from .store import TraceStore
 
@@ -142,6 +144,10 @@ def _copy_safe_fields(data: Mapping[str, Any], keys: Sequence[str]) -> dict[str,
     result: dict[str, Any] = {}
     for key in keys:
         value = data.get(key)
+        if key in ("success", "ok") and not isinstance(value, bool):
+            continue
+        if key == "exit_code":
+            value = recorded_exit_code(value)
         if isinstance(value, (str, int, float, bool)) and value != "":
             result[key] = value
     return result
@@ -336,16 +342,22 @@ def _minimized_data(
             if state is not None:
                 result["operation_ref"] = state.ref
                 result["recovered"] = status == "succeeded" and state.recovery_attempt
+        else:
+            # Even an unpaired result can have explicit failure evidence,
+            # such as is_error, that the minimized packet omits.
+            result["outcome"] = tool_outcome(event)
         result.update(_copy_safe_fields(data, ("exit_code", "success", "ok")))
         return result
 
     if event_type == EventType.ERROR:
+        outcome = behavior.outcomes.get(index)
+        status = outcome[1] if outcome is not None else tool_outcome(event)
         result = {
-            "failure": True,
+            "failure": status == "failed",
+            "outcome": status,
             "error_fields": sorted(str(key) for key in data),
             "content_omitted": True,
         }
-        outcome = behavior.outcomes.get(index)
         if outcome is not None:
             call_index, _status = outcome
             state = behavior.calls.get(call_index)
@@ -408,12 +420,23 @@ def _minimize_events(
         for event_id, indices in event_indices.items()
         if len(indices) == 1
     }
+    tool_refs = {packet_refs[index] for index in behavior.calls}
     minimized: list[TraceEvent] = []
     for index, event in enumerate(events):
         selected = copy.copy(event)
         selected.data = _minimized_data(event, index, behavior)
         selected.event_id = packet_refs[index]
         selected.parent_id = unique_event_refs.get(parent_id_of(event), "")
+        # Preserve the original correlation before dropping tool_use_id.
+        # A parent alone might have conflicted with it, and operation_ref
+        # identifies a group of retries, not a particular call.
+        if index in behavior.outcomes:
+            call_index, _ = behavior.outcomes[index]
+            selected.parent_id = packet_refs[call_index]
+        elif event.event_type == EventType.TOOL_RESULT or (
+            event.event_type == EventType.ERROR and selected.parent_id in tool_refs
+        ):
+            selected.parent_id = ""
         selected.prev_hash = ""
         selected.tenant_id = ""
         minimized.append(selected)
