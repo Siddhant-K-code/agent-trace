@@ -1,6 +1,6 @@
 {
   "name": "agent-strace",
-  "version": "0.141.1",
+  "version": "0.141.2",
   "description": "Capture and investigate OpenAI Codex agent sessions with local agent-trace hooks and a reusable skill.",
   "author": {
     "name": "Siddhant Khare",

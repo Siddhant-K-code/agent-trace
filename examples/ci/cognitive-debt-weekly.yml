@@ -43,7 +43,7 @@ jobs:
       # of merged pull requests with pull-requests: read.
       - name: Team cognitive debt
         id: debt
-        uses: Siddhant-K-code/agent-trace@v0.141.1
+        uses: Siddhant-K-code/agent-trace@v0.141.2
         with:
           cognitive-debt-team: "true"
           cognitive-debt-window: "30d"
