@@ -24,7 +24,7 @@ from .event_data import event_id_of, parent_id_of, require_object_event_data
 from .external_evidence import is_checkpoint_id
 from .health import HealthReport, assess_session, load_capture_matrix
 from .models import EventType, SessionMeta, TraceEvent, usable_number, usable_text
-from .reviewability import session_source
+from .reviewability import packet_checks, session_source
 from .session_outcome import (
     _PATH_KEYS,
     BehaviorAnalysis as _BehaviorAnalysis,
@@ -408,6 +408,7 @@ def _minimized_data(
 
 
 def _minimize_events(
+    meta: SessionMeta,
     events: Sequence[TraceEvent],
     behavior: _BehaviorAnalysis,
 ) -> tuple[tuple[TraceEvent, ...], dict[str, str]]:
@@ -426,10 +427,13 @@ def _minimize_events(
         if len(indices) == 1
     }
     tool_refs = {packet_refs[index] for index in behavior.calls}
+    checks = packet_checks(meta, events)
     minimized: list[TraceEvent] = []
     for index, event in enumerate(events):
         selected = copy.copy(event)
         selected.data = _minimized_data(event, index, behavior)
+        if index in checks:
+            selected.data["checks"] = checks[index]
         selected.event_id = packet_refs[index]
         selected.parent_id = unique_event_refs.get(parent_id_of(event), "")
         # Preserve the original correlation before dropping tool_use_id.
@@ -577,7 +581,7 @@ def build_evidence_packet(
         selected_events = tuple(copy.copy(event) for event in source_events)
         selected_annotations = source_annotations
     else:
-        selected_events, event_refs = _minimize_events(source_events, behavior)
+        selected_events, event_refs = _minimize_events(meta, source_events, behavior)
         selected_annotations = _minimize_annotations(source_annotations, event_refs)
     health = assess_session(
         store,

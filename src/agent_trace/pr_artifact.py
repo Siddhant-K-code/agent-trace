@@ -191,7 +191,9 @@ def _plural(count: int, word: str) -> str:
     return f"{count:,} {word if count == 1 else word + 's'}"
 
 
-def check_lines(report: ReviewReport) -> list[str]:
+def check_lines(
+    report: ReviewReport, *, check_links: dict[str, tuple[str, int]] | None = None,
+) -> list[str]:
     """Return the Markdown lines for the recorded checks.
 
     A table holds the last run of each test or check the linked sessions
@@ -218,6 +220,10 @@ def check_lines(report: ReviewReport) -> list[str]:
         ])
         for run in latest:
             label = run["label"]
+            check = _code_cell(label)
+            if check_links and label in check_links:
+                url, number = check_links[label]
+                check += f" [Step {number}]({url})"
             result = _OUTCOMES.get(str(run.get("outcome")), "⚪ unknown, not a pass")
             if run.get("outcome_source") == "runner_summary":
                 result += " (runner summary, not exit code)"
@@ -234,7 +240,7 @@ def check_lines(report: ReviewReport) -> list[str]:
                 changed_cell = "none"
             runs = counts.get(label, 0)
             lines.append(
-                f"| {_code_cell(label)} | {_table_text(run.get('kind') or '')} "
+                f"| {check} | {_table_text(run.get('kind') or '')} "
                 f"| {runs if runs else ''} | {result} "
                 f"| {code if code is not None else 'not recorded'} | {changed_cell} |"
             )
@@ -244,6 +250,13 @@ def check_lines(report: ReviewReport) -> list[str]:
             "means that run does not show the changed code passes.",
             "",
         ])
+        if check_links:
+            lines.extend([
+                "Match the packet to this review's commit. If a link opens at the top, "
+                "search the packet for its step number "
+                "(for example, `Step 12`).",
+                "",
+            ])
     mark = _STATUS_MARKS.get(finding.status, "⚪")
     verdict = f"{mark} **Validation {_table_text(finding.status)}** ({_table_text(finding.confidence)} confidence)"
     if finding.status != "present":
@@ -262,6 +275,7 @@ def render_artifact(
     workflow_run_url: str = "",
     packet_url: str = "",
     packet_session: str = "",
+    check_steps: dict[int, tuple[str, int]] | None = None,
 ) -> str:
     """Render the artifact body: the commit, the recorded checks, the review.
 
@@ -292,7 +306,14 @@ def render_artifact(
             "with no prompt, command or output.",
         ])
     lines.extend(["", "## Recorded checks", ""])
-    lines.extend(check_lines(report))
+    check_links = {}
+    finding = _validation(report)
+    if packet_url and packet_session and check_steps and finding:
+        for label, (session_id, index) in finding.check_calls.items():
+            if session_id == packet_session and index in check_steps:
+                key, number = check_steps[index]
+                check_links[label] = (f"{packet_url}#p-{key}", number)
+    lines.extend(check_lines(report, check_links=check_links))
     lines.extend(["", render_markdown(report, heading="## Reviewability")])
     return "\n".join(lines)
 
@@ -398,7 +419,10 @@ def packet_session(report: ReviewReport) -> str:
     )
 
 
-def render_packet(store: TraceStore, session_id: str) -> str:
+def render_packet(
+    store: TraceStore, session_id: str, *, expected_digest: str = "",
+    check_steps: dict[int, tuple[str, int]] | None = None,
+) -> str:
     """Render the privacy-minimized evidence packet ``share SESSION`` writes.
 
     Refuses a session ``share`` refuses. It is never a full-content packet.
@@ -416,7 +440,9 @@ def render_packet(store: TraceStore, session_id: str) -> str:
     packet = build_evidence_packet(store, full, include_content=False)
     if packet.preview.mode == "include_content":  # pragma: no cover - defensive
         raise PRArtifactError("the evidence packet is not privacy-minimized")
-    return render_html(store, full, include_content=False, packet=packet)
+    if expected_digest and packet.manifest["integrity"]["source_trace_sha256"] != expected_digest:
+        raise PRArtifactError("the session changed after review")
+    return render_html(store, full, include_content=False, packet=packet, check_steps=check_steps)
 
 
 _EXPECTED = (PRArtifactError, PRCommentError, OSError, ValueError)
@@ -438,28 +464,36 @@ def _publish_packet(
     server: str,
     opener: Callable[..., Any] | None,
     stream: TextIO,
-) -> tuple[str, str]:
-    """Publish the evidence packet. Return its session and page, or ("", "").
+) -> tuple[str, str, dict[int, tuple[str, int]]]:
+    """Publish the packet. Return its session, page and index of rendered checks.
 
     Writes one line: published, no packet and why, or could not be published.
     """
     session_id = packet_session(report)
     if store is None or not session_id:
         stream.write(f"{NO_PACKET}: no linked session is in the trace store.\n")
-        return "", ""
+        return "", "", {}
     try:
+        from .evidence_packet import source_trace_digest
+
+        assessed = report.assessed.get(session_id)
+        check_steps: dict[int, tuple[str, int]] = {}
+        html = render_packet(
+            store, session_id, expected_digest=source_trace_digest(*assessed) if assessed else "",
+            check_steps=check_steps if assessed else None,
+        )
         page = put_artifact(
-            target, PACKET_NAME, PACKET_TYPE, render_packet(store, session_id), commit, token,
+            target, PACKET_NAME, PACKET_TYPE, html, commit, token,
             server=server, opener=opener,
         )
     except Exception as exc:  # noqa: BLE001 - publishing must never change the review result
         stream.write(f"{PACKET_FAILED}: {_reason(exc)}.\n")
-        return "", ""
+        return "", "", {}
     where = f": {page}" if page else "."
     stream.write(
         f"{PACKET_PUBLISHED} of pull request #{target.number} for commit {commit[:12]}{where}\n"
     )
-    return session_id, page
+    return session_id, page, check_steps
 
 
 def publish_review(
@@ -500,7 +534,7 @@ def publish_review(
         )
         return PublishResult("skipped", target.number, commit, head=head)
 
-    packet_id, packet_url = _publish_packet(
+    packet_id, packet_url, check_steps = _publish_packet(
         report, store, target, commit, token, server=server, opener=opener, stream=stream,
     )
     try:
@@ -512,6 +546,7 @@ def publish_review(
             workflow_run_url=run_url(server, target.project),
             packet_url=packet_url,
             packet_session=packet_id,
+            check_steps=check_steps,
         )
         page = put_artifact(
             target, ARTIFACT_NAME, ARTIFACT_TYPE, body, commit, token,

@@ -296,6 +296,10 @@ class Step:
     # True for a tool call, with or without its result. A result that could
     # not be paired, or an error event, is a step but not a call.
     call: bool = False
+    # One-based position in the trace explorer, counting paired events once.
+    check_number: int = 0
+    check_failed: bool = False
+    check_conflict: bool = False
 
 
 @dataclass
@@ -353,6 +357,11 @@ class SessionView:
         return sum(step.outcome in ("unknown", "no result") for step in self.steps)
 
     @property
+    def runner_failure(self) -> bool:
+        """Runner failed even though the shell did not report a failure."""
+        return any(step.check_failed and step.outcome != "failed" for step in self.steps)
+
+    @property
     def unpaired_failures(self) -> int:
         return sum(step.outcome == "failed" and not step.call for step in self.steps)
 
@@ -392,6 +401,44 @@ def _duration(event: TraceEvent, end: TraceEvent | None) -> float | None:
         return max(end.timestamp - event.timestamp, 0.0)
     ms = usable_number(duration_ms_of(event))
     return ms / 1000 if ms is not None else None
+
+
+def _conflicting_status(call: TraceEvent, result: TraceEvent) -> bool:
+    from .session_outcome import tool_result_status
+    from .session_paths import is_shell_call
+
+    return is_shell_call(call) and tool_result_status(result)[2] == "conflicting status"
+
+
+def _packet_checks(data: dict) -> list[dict[str, str]]:
+    """Validate even a caller-supplied minimized packet before displaying it."""
+    checks = data.get("checks")
+    if not data.get("content_omitted") or not isinstance(checks, list):
+        return []
+    from .reviewability import _VALIDATION_PREFIXES
+
+    known = {(label, kind) for _, label, kind in _VALIDATION_PREFIXES}
+    return [
+        item for item in checks
+        if isinstance(item, dict) and isinstance(item.get("label"), str)
+        and isinstance(item.get("kind"), str) and (item["label"], item["kind"]) in known
+        and item.get("outcome") in ("passed", "failed", "unknown")
+    ]
+
+
+def _check_brief(checks: list[dict[str, str]]) -> str:
+    parts = []
+    for check in checks:
+        kind = "Test run" if check["kind"] == "test" else "Check"
+        outcome = check["outcome"]
+        if check.get("outcome_source") == "runner_summary":
+            outcome += " from runner summary"
+        elif check.get("outcome_source") == "no_exit_status":
+            outcome = "exit status not recorded"
+        elif outcome == "unknown":
+            outcome = "outcome unknown"
+        parts.append(f"{kind}: {check['label']} ({outcome})")
+    return " · ".join(parts)
 
 
 def _label(event: TraceEvent) -> tuple[str, str, bool]:
@@ -667,6 +714,15 @@ def build_view(
     succeeded_last: dict[str, int] = {}
     ordered = [step for turn in turns for step in turn.steps]
     for position, step in enumerate(ordered):
+        if content and step.call and step.outcome == "unknown" and len(step.events) == 2:
+            step.check_conflict = _conflicting_status(events[step.events[0]], events[step.events[1]])
+        if step.call and not content:
+            checks = _packet_checks(events[step.events[0]].data)
+            if checks:
+                step.check_number = position + 1
+                step.check_failed = any(check["outcome"] == "failed" for check in checks)
+                step.check_conflict = any(check.get("outcome_source") == "conflict" for check in checks)
+                step.brief = f"Step {step.check_number} · {_check_brief(checks)}"
         if step.ref and step.outcome == "succeeded":
             succeeded_last[step.ref] = position
     for position, step in enumerate(ordered):
@@ -719,6 +775,8 @@ def session_tagline(view: SessionView) -> str:
         closing = f"{plural(behavior.unresolved_failed_operation_count, 'step')} still failing at the end."
     elif errors := view.unpaired_failures:
         closing = f"{plural(errors, 'error')} recorded."
+    elif view.runner_failure:
+        closing = "A runner reported a failure."
     elif failed:
         closing = f"{plural(failed, 'step')} failed, then recovered."
     else:
@@ -738,6 +796,8 @@ def status_pill(view: SessionView) -> tuple[str, str]:
         return f"Failed: {plural(behavior.unresolved_failed_operation_count, 'step')} still failing", "brick"
     if view.unpaired_failures:
         return "Failed", "brick"
+    if view.runner_failure:
+        return "Runner failure recorded", "line"
     if view.unknown_steps:
         if behavior.failed_operation_count:
             return "Outcome unknown", "line"
@@ -1262,10 +1322,14 @@ def render_checks(view: SessionView, health: Health | None = None) -> str:
 def step_facts(view: SessionView, step: Step) -> list[tuple[str, str]]:
     """Short facts on *step* for its detail panel, as (text, tone)."""
     facts: list[tuple[str, str]] = []
-    if step.outcome == "failed":
-        facts.append(("Failed", "failed"))
+    if step.check_number:
+        facts.append((step.brief, ""))
+    if step.check_conflict:
+        facts.append(("Conflicting exit status", "warn"))
+    elif step.outcome == "failed":
+        facts.append(("Shell failed" if step.check_number else "Failed", "failed"))
     elif step.outcome == "succeeded":
-        facts.append(("Succeeded", "ok"))
+        facts.append(("Shell succeeded" if step.check_number else "Succeeded", "" if step.check_number else "ok"))
     elif step.outcome == "unknown":
         if step.skipped_tests:
             if step.exited_zero:
@@ -1315,10 +1379,10 @@ def _row(view: SessionView, turn: Turn, step: Step, lazy: bool) -> str:
     brief_cls = "row-brief code" if step.code else "row-brief"
     # A lazy page builds each panel from EVENTS, so its rows carry what the
     # panel shows besides the events.
-    extra = ""
+    extra = f' data-check-step="{step.check_number}"' if step.check_number else ""
     if lazy:
         facts = json.dumps(step_facts(view, step), ensure_ascii=False)
-        extra = (
+        extra += (
             f' data-i="{step.events[0]}" data-ev="{",".join(str(i) for i in step.events)}"'
             f' data-kicker="{esc(_kicker(step))}" data-facts="{esc(facts)}"'
         )
@@ -1529,6 +1593,7 @@ def render_notice(content: bool) -> str:
     return (
         '<div class="notice notice-safe" role="note"><b>Privacy-minimized packet.</b> '
         "Content-rich values are omitted: prompts, responses, commands, paths and tool values. "
+        "Fixed check labels show the runner, kind and outcome without arguments or targets. "
         "Only annotations explicitly marked shareable are included.</div>"
     )
 
@@ -1715,6 +1780,7 @@ code{font:13px var(--code)}
 .row.is-selected{background:var(--pale);box-shadow:inset 4px 0 0 var(--river)}
 .row-name{font-weight:700;white-space:nowrap}
 .row-brief{color:var(--muted);font-size:13.5px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.row[data-check-step] .row-brief{white-space:normal;overflow-wrap:anywhere}
 .row-brief.code{font:12.5px var(--code)}
 .bar{grid-column:2/-1;position:relative;height:4px;border-radius:2px;background:var(--mist)}
 .bar i{position:absolute;top:0;bottom:0;min-width:3px;border-radius:2px;background:var(--river)}
@@ -1973,9 +2039,13 @@ function initExplorer(opts) {
   }
   function apply() {
     var q = search ? search.value.trim().toLowerCase() : '';
+    var step = /^step\s+(\d+)$/.exec(q);
+    var exact = step && rows.some(function (row) { return row.dataset.checkStep === step[1]; });
     var shown = 0;
     rows.forEach(function (row) {
-      var ok = !!active[row.dataset.kind] && (!q || textOf(row).indexOf(q) !== -1);
+      var matches = exact ? row.dataset.checkStep === step[1]
+        : !q || textOf(row).indexOf(q) !== -1;
+      var ok = !!active[row.dataset.kind] && matches;
       row.parentElement.classList.toggle('is-filtered', !ok);
       if (ok) shown++;
     });

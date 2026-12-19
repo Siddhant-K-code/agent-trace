@@ -232,6 +232,7 @@ def render_html(
     *,
     include_content: bool = False,
     packet: EvidencePacket | None = None,
+    check_steps: dict[int, tuple[str, int]] | None = None,
 ) -> str:
     packet = packet or build_evidence_packet(
         store,
@@ -245,6 +246,12 @@ def render_html(
     events = list(packet.events)
     require_object_event_data(events)
     view = build_view(events, content=content_included, behavior=packet.behavior)
+    if check_steps is not None:
+        # Index only rendered check panels. Event offsets and displayed step
+        # numbers differ when a tool call and its result share a panel.
+        for step in view.steps:
+            if step.check_number:
+                check_steps[step.events[0]] = (step.key, step.check_number)
 
     cost_result = None
     total_cost_str = "not captured"
@@ -263,6 +270,8 @@ def render_html(
     duration = (usable_number(meta.total_duration_ms) or 0.0) / 1000
     if view.unpaired_failures or view.behavior.unresolved_failed_operation_count:
         status = "FAILED"
+    elif view.runner_failure:
+        status = "RUNNER FAILURE RECORDED"
     elif view.unknown_steps:
         status = "UNKNOWN"
     elif view.behavior.recovered_operation_count:

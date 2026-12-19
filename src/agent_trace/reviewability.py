@@ -212,6 +212,11 @@ class Finding:
     source: str
     detail: str
     facts: dict[str, Any] = field(default_factory=dict)
+    # Session and source call index for the last run of each check. These
+    # positions only apply to the assessed snapshot, never the public JSON.
+    check_calls: Mapping[str, tuple[str, int]] = field(
+        default_factory=dict, repr=False, compare=False,
+    )
 
     @property
     def label(self) -> str:
@@ -1100,10 +1105,36 @@ def assess_validation(sessions: Sequence[_Session], ci: CIResult | None = None) 
     :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
     """
     finding, runs, claim, tool_calls = _validation(sessions)
-    return apply_crosscheck(
+    finding = apply_crosscheck(
         finding, runs, claim, tool_calls=tool_calls, ci=ci,
         described_test=_described_test(sessions),
     )
+    # Runs are ordered by completion, which can differ from call order.
+    return replace(finding, check_calls={
+        run["label"]: (run["session_id"], run["call_index"]) for run in runs
+    })
+
+
+def packet_checks(
+    meta: SessionMeta, events: Sequence[TraceEvent],
+) -> dict[int, list[dict[str, str]]]:
+    """Project review's fixed check labels and attributed outcomes onto shell calls."""
+    session = _Session(
+        session_id=meta.session_id, link="", meta=meta, events=list(events),
+        provider="", matrix_entry=None,
+    )
+    _, runs, _, _ = _validation([session])
+    checks: dict[int, list[dict[str, str]]] = {}
+    for run in runs:
+        check = {key: run[key] for key in ("label", "kind", "outcome")}
+        if run["outcome_source"] == "runner_summary":
+            check["outcome_source"] = "runner_summary"
+        elif run["reason"] in ("no exit status", "no valid result recorded"):
+            check["outcome_source"] = "no_exit_status"
+        elif run["reason"] == "conflicting status":
+            check["outcome_source"] = "conflict"
+        checks.setdefault(run["call_index"], []).append(check)
+    return checks
 
 
 def _described_test(sessions: Sequence[_Session]) -> bool:
@@ -1189,6 +1220,7 @@ def _validation(
                     run_outcome, run_code, run_reason = outcome, code, reason
                     outcome_source = None if outcome == "unknown" else "exit_status"
                 runs.append({
+                    "call_index": index,
                     "label": label,
                     "kind": kind,
                     "outcome": run_outcome,
