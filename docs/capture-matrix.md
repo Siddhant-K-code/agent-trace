@@ -35,6 +35,24 @@ versioned, reproducible provider fixture for the adapter contract.
 | Entire checkpoints | none: read by `agent-strace review --entire` and `import --entire` | written by agent-strace, not recorded | captured, from the compact transcript | captured | provider-defined | unverified |
 | Claude Code GitHub Action | none: read by `agent-strace import --claude-action FILE` | **partial**: written by agent-strace from the run's output | response only | captured | provider-defined | unverified |
 
+## Background test runs
+
+[`review`](review.md#findings) can recover a test outcome from a later log
+read when the launch has no outcome. The match uses the recorded command
+and path. No particular background flag is required.
+
+| Recorded shape | What can supply the summary |
+|---|---|
+| Copilot CLI `bash` with `background: true` and a waiting response | A later single-file `grep`, `cat`, `tail` or `view` of the log |
+| Claude Code `Bash` with `run_in_background: true` | A later `Read` including the file content, or a shell read |
+| Codex `exec_command` or another shell call, including a trailing `&` | A later shell or file read of the same literal path, even without a launch result |
+
+These are supported recording shapes covered by synthetic regression tests.
+They do not establish that every provider version records a background job.
+A job ID, a background flag, an agent's description or a read without
+captured output supplies no result on its own. Live verification of each
+provider's hooks is tracked separately below.
+
 ## Claude Code
 
 - Config: `~/.claude/settings.json`
