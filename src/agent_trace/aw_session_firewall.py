@@ -42,7 +42,7 @@ _Record = dict[str, Any]
 _ERRORS = {
     "invalid_checkpoint": "Checkpoint verification failed. Obtain the original unmodified file.",
     "invalid_header": "Expected an original gh-aw session with a session.format header.",
-    "unsupported_version": "Unsupported session format version. Check for an agent-strace update.",
+    "unsupported_version": "Newer session or checkpoint version. Check for an agent-strace update.",
     "malformed_record": "The session contains an invalid record. Check the original artifact.",
     "unreadable_input": "Cannot read the session. Check the file or standard input.",
 }
@@ -252,9 +252,7 @@ def _check_format(line: bytes) -> None:
         raise GradeError("invalid_header")
 
 
-def _recompute(raw: bytes, checkpoint: str) -> _Record:
-    stream = io.BytesIO(raw)
-    _check_format(stream.readline())
+def _recompute(stream: io.BytesIO, checkpoint: str) -> _Record:
     inventory = None
     collected = []
     persisted = []
@@ -299,10 +297,12 @@ def _recompute(raw: bytes, checkpoint: str) -> _Record:
 def grade_firewall(raw: bytes) -> _Record:
     """Read the same bytes we check. Return aggregates without importing a trace."""
     try:
+        stream = io.BytesIO(raw)
+        _check_format(stream.readline())
         checkpoint = verify(raw)
         if checkpoint.state == INVALID:
-            raise GradeError("invalid_checkpoint")
-        grades = _recompute(raw, checkpoint.state)
+            raise GradeError("unsupported_version" if checkpoint.newer_version else "invalid_checkpoint")
+        grades = _recompute(stream, checkpoint.state)
     except GradeError:
         raise
     except (ValueError, RecursionError, OverflowError):

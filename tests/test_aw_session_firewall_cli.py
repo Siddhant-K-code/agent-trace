@@ -117,13 +117,23 @@ class TestLocalFirewallCLI(unittest.TestCase):
     def test_failure_codes_never_include_the_path_or_input(self):
         raw = _file([_audit(0, "TCP_TUNNEL", host=_PRIVATE)])
         header = raw.splitlines(keepends=True)[0]
-        for data, code in (
+        newer = header.replace(b'"version":1', b'"version":2')
+
+        def future_checkpoint(prefix):
+            return checkpoint_line(prefix, 1).replace(b'"version":1', b'"version":2')
+
+        cases = (
             (raw.replace(b"TCP_TUNNEL", b"TCP_DENIED"), "invalid_checkpoint"),
-            (header.replace(b'"version":1', b'"version":2'), "unsupported_version"),
+            (newer, "unsupported_version"),
+            (newer + checkpoint_line(newer, 1), "unsupported_version"),
+            (newer + future_checkpoint(newer), "unsupported_version"),
+            (header + future_checkpoint(header), "unsupported_version"),
+            (newer + checkpoint_line(header, 1), "unsupported_version"),
             (json.dumps({"type": "assistant", "text": _PRIVATE}).encode(), "invalid_header"),
             (header + _PRIVATE.encode(), "malformed_record"),
-        ):
-            with self.subTest(code=code):
+        )
+        for index, (data, code) in enumerate(cases):
+            with self.subTest(case=index, code=code):
                 self._cli("--grade-firewall", "-", "--format", "json", stdin=data, expected=1, error=code)
 
     def test_parser_errors_hide_paths_even_with_abbreviated_or_incomplete_options(self):

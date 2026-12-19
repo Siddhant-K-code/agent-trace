@@ -163,11 +163,12 @@ separately retains the run's [recorded grades](#grades-and-run-outcome).
 | `unrecognized_decision` | An audit decision is missing or unknown. |
 | `no_decisions` | All audit records were ignored. |
 
-With a collector inventory, gh-aw v1.4.15 reports conflicting audit records
-as `inconsistent_capture` before evaluating individual decisions.
+This mode always requires the collector inventory. Conflicting audit
+records therefore report `inconsistent_capture` before any decision is
+evaluated, as in gh-aw v1.4.15 when an inventory is present.
 
 An unreadable file (`unreadable_input`), failed checkpoint verification
-(`invalid_checkpoint`), wrong header (`invalid_header`), newer format
+(`invalid_checkpoint`), wrong header (`invalid_header`), newer session or checkpoint version
 (`unsupported_version`) or invalid event (`malformed_record`) exits 1.
 The command prints a fixed error on stderr and no report.
 
