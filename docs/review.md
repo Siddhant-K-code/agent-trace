@@ -117,11 +117,12 @@ A shell call that only runs `echo "Entire-Session-Intent: <goal>"`, which
 [Entire](#review-prs-from-entire-users) has agents run to state the session's
 goal, is not counted as a shell command.
 
-A run counts only when it has exactly one result recorded after the call, with
+An explicit outcome requires one result recorded after the call, with
 an explicit exit code, a boolean `success` or `ok` flag, `is_error: true`,
 a [failure status](production.md#session-root-status), or an error event.
-A missing, duplicate, earlier, status-less, or conflicting result makes
-the outcome unknown, and validation is `partial`. An exit code mentioned
+Missing or status-less results can sometimes be resolved from a runner
+summary. Duplicate, earlier or conflicting results leave the outcome
+unknown and validation `partial`. An exit code mentioned
 in a sentence, such as an assertion message, does not establish an outcome.
 
 The exit code belongs to the whole shell invocation. It is assigned to a check
@@ -157,6 +158,25 @@ explicit status carry `outcome_source: "exit_status"`, with `exit_code: null`
 when no exit code was recorded. Only the runner name and the outcome are
 printed, never the command or the output.
 
+A background run may return only a waiting message or have no recorded
+result. If a command such as `pytest > suite.log 2>&1` or
+`pytest | tee suite.log` has no outcome, `review` checks later reads of
+that file in the same session. Exactly one read must carry a complete
+summary for that runner. A read tool or a single-file `cat`, `tail` or
+`grep` can supply it. The reader's exit code never counts as the test result.
+
+The row says `runner summary from a later log read`. The JSON run has
+`summary_from_log: true`, `outcome_source: "runner_summary"` and
+`exit_code: null`. Confidence is medium. Edits count from the launch, even if
+the read came many steps later. The Validation finding includes no log path
+or output. Scope can still list an ungrounded file written by a redirect.
+
+Matching uses recorded literal paths and working directories. It never opens
+the log or resolves symlinks. Append mode, multiple captured writes to the
+path or multiple reads with summaries leave the run unknown. This can
+change a check result under `review-fail-on`. See the
+[background run capture matrix](capture-matrix.md#background-test-runs).
+
 Supported summaries:
 
 | Runner | Pass | Fail |
@@ -185,7 +205,7 @@ The parsing is strict, and any doubt keeps the outcome unknown:
   failed even if its output shows a passing summary. `is_error: true` also
   makes a single command failed, whatever its output shows. With exit code 0,
   `success: true` or `ok: true`, it conflicts, and the run is unknown. A
-  conflicting or missing result is never repaired from text.
+  conflicting result is never repaired from text.
 - `go test` and `cargo test` are not read. They print one line per package or
   test binary with no run-wide summary, so a `tail` can hide a failing package.
 

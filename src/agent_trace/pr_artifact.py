@@ -225,7 +225,9 @@ def check_lines(
                 url, number = check_links[label]
                 check += f" [Step {number}]({url})"
             result = _OUTCOMES.get(str(run.get("outcome")), "⚪ unknown, not a pass")
-            if run.get("outcome_source") == "runner_summary":
+            if run.get("summary_from_log"):
+                result += " (runner summary from a later log read)"
+            elif run.get("outcome_source") == "runner_summary":
                 result += " (runner summary, not exit code)"
             skipped = _int(run.get("skipped_tests"))
             if skipped is not None and 0 <= skipped < 10**15:

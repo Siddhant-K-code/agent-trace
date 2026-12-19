@@ -68,6 +68,8 @@ from .entire_signature import (
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
+    event_paths,
+    is_edit,
     is_redacted,
     require_object_event_data,
     require_usable_timestamps,
@@ -123,6 +125,8 @@ from .pr_comment import (
     select_sessions_with_link,
     session_file_activity,
 )
+from .runner_log import RunnerLogs, logged_segment
+from .shell_split import write_targets
 from .session_paths import (
     command_text as _command_text,
     is_shell_call as _is_shell_call,
@@ -1160,6 +1164,8 @@ def _validation(
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
         unapplied = _unapplied_patches(session.events)
+        logs = RunnerLogs(cwd)
+        pending: dict[int, tuple[dict[str, Any], int]] = {}
         for index, event in enumerate(session.events):
             # Order writes and runs by when each finished: the linked result,
             # else the event itself. Copilot CLI starts tool calls in parallel
@@ -1177,21 +1183,28 @@ def _validation(
                 # A hooked Codex patch keeps its text in ``command``; it is not a
                 # shell run. A failed or declined patch changed nothing.
                 if index not in unapplied:
-                    writes.extend(
-                        (key, _normalise_path(path, cwd)) for path in _patch_targets(event)
-                    )
+                    paths = _patch_targets(event)
+                    logs.write(index, event, paths)
+                    writes.extend((key, _normalise_path(path, cwd)) for path in paths)
                 continue
             if _is_write(event):
-                writes.append((key, _normalise_path(_path_from_event(event), cwd)))
+                path = _path_from_event(event)
+                logs.write(index, event, event_paths(event) or [path])
+                writes.append((key, _normalise_path(path, cwd)))
+            elif is_edit(event):
+                # Other providers also name targets under filePath or absolute_path.
+                logs.write(index, event, event_paths(event))
             if not _is_shell_call(event):
                 continue
             if is_intent_marker(event):
                 # Stating the goal for Entire is not a command the reviewer
                 # needs counted. It stays in tool_calls.
                 continue
-            writes.extend((key, path) for path in _shell_writes(event, cwd))
-            shell_calls += 1
             command = _command_text(event)
+            paths = write_targets(command)
+            logs.write(index, event, paths)
+            writes.extend((key, _normalise_path(path, cwd)) for path in paths)
+            shell_calls += 1
             shape = _shell_shape(command)
             labels = [label for label in map(_segment_label, shape.segments) if label]
             if not labels:
@@ -1231,6 +1244,24 @@ def _validation(
                     "session_id": session.session_id,
                     "key": key,
                 })
+                if (
+                    run_outcome == "unknown" and label not in summaries
+                    and reason in {"no exit status", "no valid result recorded"}
+                    and len(labels) == 1 and len(paths) == 1 and shape.exact
+                ):
+                    segment = logged_segment(command, shape.segments, shape.operators)
+                    if _segment_label(segment) == (label, kind):
+                        pending[index] = runs[-1], len(writes) - 1
+
+        runners = {i: run["label"] for i, (run, _) in pending.items()}
+        for index, summary in logs.summaries(session.events, runners, results, outcomes).items():
+            run, write = pending[index]
+            # The acknowledgement and log read may arrive long after launch.
+            # Intervening edits matter, but the run's own redirect is not one.
+            key = (float(session.events[index].timestamp), rank, index)
+            writes[write] = key, writes[write][1]
+            run.update(key=key, outcome=summary, outcome_source="runner_summary",
+                       summary_from_log=True, reason="")
 
     source = "shell tool calls and linked results inside the session (not CI)"
     if not runs:
@@ -1259,14 +1290,16 @@ def _validation(
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "session_id",
-            )}
+                "summary_from_log",
+            ) if key in run}
             for run in runs
         ],
         "latest": [
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "changed_after",
-            )}
+                "summary_from_log",
+            ) if key in run}
             for run in final
         ],
         "shell_commands": shell_calls,
@@ -1276,6 +1309,8 @@ def _validation(
     def describe(run: dict[str, Any]) -> str:
         if run["outcome"] == "unknown":
             return f"{run['label']} outcome unknown ({run['reason']})"
+        if run.get("summary_from_log"):
+            return f"{run['label']} {run['outcome']} (runner summary from a later log read)"
         if run["outcome_source"] == "runner_summary":
             return f"{run['label']} {run['outcome']} (runner summary in output, not exit code)"
         code = "" if run["exit_code"] is None else f", exit {run['exit_code']}"
@@ -1283,6 +1318,8 @@ def _validation(
 
     if any(run["outcome_source"] == "runner_summary" or "skipped_tests" in run for run in final):
         source += "; runner summary lines in linked output"
+    if any(run.get("summary_from_log") for run in final):
+        source += " including a later log read"
 
     detail = "Last run: " + "; ".join(describe(run) for run in final) + "."
     stale = [run for run in final if run["changed_after"]]

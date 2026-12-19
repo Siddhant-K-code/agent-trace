@@ -241,6 +241,19 @@ _VITEST_ERRORS = re.compile(r"^Errors\s+\d+ errors?$")
 _VITEST_GATE = re.compile(r"Coverage for \w+ \([\d.]+%\) does not meet (global )?threshold", re.IGNORECASE)
 
 
+def has_summary_marker(runner: str, result: TraceEvent | None) -> bool:
+    """Distinguish a progress update from a summary that could not be graded."""
+    text = _ANSI_RE.sub("", output_text(result) or "")
+    if runner == "unittest":
+        return bool(_UNITTEST_RAN.search(text))
+    markers = {
+        "pytest": (_PYTEST_LINE, _PYTEST_GATE),
+        "jest": (_JEST_LINE, _JEST_GATE),
+        "vitest": (_VITEST_LINE, _VITEST_ERRORS, _VITEST_GATE),
+    }.get(runner, ())
+    return any(pattern.search(line) for line in _lines(text) for pattern in markers)
+
+
 def _jest_adds_up(counts: dict[str, int], match: re.Match[str]) -> bool:
     count = _count(match.group("count"))
     if match.group("total") is None:
