@@ -34,9 +34,11 @@ class TestLocalFirewallCLI(unittest.TestCase):
         self.path = Path(tmp.name) / (_PRIVATE + ".jsonl")
         self.store = Path(tmp.name) / "traces"
 
-    def _cli(self, *args, stdin=b"", expected=0):
+    def _cli(self, *args, stdin=b"", expected=0, prefix=None):
         out, err = io.StringIO(), io.StringIO()
-        argv = ["agent-strace", "--trace-dir", str(self.store), "import", *args]
+        if prefix is None:
+            prefix = ["--trace-dir", str(self.store)]
+        argv = ["agent-strace", *prefix, "import", *args]
         with (
             patch.object(sys, "argv", argv),
             patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(stdin))),
@@ -108,6 +110,13 @@ class TestLocalFirewallCLI(unittest.TestCase):
                         bad_member + checkpoint_line(bad_member, 3)):
             self.path.write_bytes(content)
             self._cli("--grade-firewall", str(self.path), "--json", expected=1)
+
+    def test_parser_errors_hide_paths_even_with_abbreviated_or_incomplete_options(self):
+        for prefix, args in (([], ["--grade=" + _PRIVATE]),
+                             (["--trace-d", "traces"], ["--grade-firewall", "-", _PRIVATE]),
+                             (["--trace-dir"], ["--grade-firewall", _PRIVATE])):
+            with self.subTest(prefix=prefix):
+                self._cli(*args, prefix=prefix, expected=2)
 
     def test_bad_flag_combinations_never_start_an_import(self):
         self.path.write_bytes(_file([_audit(0, "TCP_TUNNEL")]))

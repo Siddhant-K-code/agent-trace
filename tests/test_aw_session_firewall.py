@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
 from agent_trace.aw_session_checkpoint import checkpoint_line
-from agent_trace.aw_session_firewall import grade_firewall
+from agent_trace.aw_session_firewall import _summary, grade_firewall
 
 TOKEN = "token-accounting-coverage"
 NETWORK = "network-denial-count"
@@ -89,6 +89,13 @@ class TestFirewallGrades(unittest.TestCase):
             "status": "pass", "value": 1,
             "counts": {"allowedRecords": 1, "deniedRecords": 1, "ignoredRecords": 1},
         })
+
+    def test_partial_coverage_never_displays_as_complete_or_zero(self):
+        grades = _grades(_mixed())
+        for covered, expected in ((0, "0.00%"), (1, "<0.01%"), (20000, ">99.99%"), (20001, "100.00%")):
+            grades[TOKEN]["counts"].update(coveredRequests=covered, recordedRequests=20001)
+            grades[TOKEN]["value"] = covered / 20001
+            self.assertIn(f" {expected} ({covered}/20001 requests)", _summary({"recomputed": grades}))
 
     def test_base_counts_only_no_alias_or_cache_fallback(self):
         for count in (-1, 1.5, 2**53, True, "3", None):
@@ -181,9 +188,40 @@ class TestFirewallGrades(unittest.TestCase):
             self.assertIsNone(_grades(rows)[key]["value"])
 
     def test_unscoped_and_directory_warnings_do_not_silently_disappear(self):
-        for warning in ("", ".", "sandbox/firewall/logs/", "./sandbox//firewall", "sandbox\\firewall"):
-            for grade in _grades(_mixed(), warnings=[warning]).values():
-                self.assertIsNone(grade["value"])
+        for warning in ("", ".", "sandbox/firewall/logs/", "./sandbox//firewall", "sandbox\\firewall",
+                        "***", "[REDACTED:secret]", "sandbox/firewall/logs/***", "C:/tmp/" + PROXY):
+            with self.subTest(warning=warning):
+                for grade in _grades(_mixed(), warnings=[warning]).values():
+                    self.assertIsNone(grade["value"])
+
+    def test_collector_indexes_cannot_hide_a_missing_warning(self):
+        rows = _mixed()
+        warning = _collector("session.collection_warning", 1, code="malformed_json", path="other.jsonl")
+        for second in (warning, _collector("routing.observation", 2, outcome="success")):
+            summary = _collector("session.collection", 3, sources=_inventory(rows),
+                                 warnings=2 if second is warning else 1, absentComponents=[], untimedEvents=len(rows))
+            grades = _grades([*rows, warning, second, summary], inventory=False)
+            if second is warning:
+                self.assertTrue(all(g["reason"] == "invalid_inventory" for g in grades.values()))
+            else:
+                self.assertEqual(grades, _grades(rows))
+
+    def test_persisted_warnings_count_unless_already_reported_by_collector(self):
+        rows = _mixed()
+        path = "threat-detection/session.jsonl"
+        warning = _record("session.collection_warning", 0, {"path": path, "code": "malformed_json"}, path)
+        warning["provenance"].update(component="detection", phase="detection")
+        sources = _inventory([*rows, warning])
+        summary = _collector("session.collection", 1, sources=sources, warnings=1,
+                             absentComponents=[], untimedEvents=len(rows) + 1)
+        self.assertEqual(_grades([*rows, warning, summary], inventory=False), _grades(rows))
+        self.assertEqual(_grades([*rows, warning], warnings=[path]), _grades(rows))
+        warning["data"]["line"] = 2
+        self.assertTrue(all(g["value"] is None for g in _grades([*rows, warning], warnings=[path]).values()))
+        warning["data"]["path"] = AUDIT
+        grades = _grades([*rows, warning, summary], inventory=False)
+        self.assertIsNone(grades[NETWORK]["value"])
+        self.assertEqual(grades[TOKEN], _grades(rows)[TOKEN])
 
     def test_cannot_silently_repair_a_malformed_collector_inventory(self):
         rows = _mixed()

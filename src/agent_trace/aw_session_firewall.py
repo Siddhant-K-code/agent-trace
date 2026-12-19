@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import ntpath
 import posixpath
 import sys
 from pathlib import Path
@@ -186,6 +187,30 @@ def _valid_inventory(inventory: _Record, warnings: int) -> bool:
     return True
 
 
+def _warning_paths(collected: list[_Record], persisted: list[_Record]) -> list[str] | None:
+    """Match finalizeUnifiedSession's warning count before normalizing paths."""
+    paths = []
+    reported = set()
+    for warnings in (collected, persisted):
+        for data in warnings:
+            path, code, line = data.get("path"), data.get("code"), data.get("line")
+            if (not isinstance(path, str) or "***" in path or contains_redaction_marker(path)
+                    or not isinstance(code, str) or ("line" in data and _count(line) is None)):
+                return None
+            # A persisted warning without a line matches any collector line.
+            # Repeated collector warnings still count separately.
+            if warnings is collected:
+                reported.add((path, code, line))
+                reported.add((path, code, None))
+            elif (path, code, line) in reported:
+                continue
+            path = posixpath.normpath(path.strip().replace("\\", "/"))
+            if path in (".", "..") or path.startswith(("/", "../")) or ntpath.splitdrive(path)[0]:
+                return None
+            paths.append(path)
+    return paths
+
+
 def _recompute(raw: bytes, checkpoint: str) -> _Record:
     stream = io.BytesIO(raw)
     header = _record(stream.readline())
@@ -193,7 +218,9 @@ def _recompute(raw: bytes, checkpoint: str) -> _Record:
     if not _collector(header["provenance"]) or _count(header["provenance"].get("index")) != 0:
         raise ValueError
     inventory = None
-    warnings = []
+    collected = []
+    persisted = []
+    next_index = 1
     rows = []
     for line in stream:
         row = _record(line)
@@ -202,27 +229,26 @@ def _recompute(raw: bytes, checkpoint: str) -> _Record:
         prov = row["provenance"]
         if _main_source(prov, _PROXY + _AUDIT):
             rows.append(row)
-        elif _collector(prov) and row["type"] in ("session.collection", "session.collection_warning"):
-            if _count(prov.get("index")) is None:
+        if _collector(prov) and row["type"] != "session.checkpoint":
+            # Header, warnings, optional routing events, then inventory.
+            # The checkpoint uses the whole file's event count instead.
+            if inventory is not None or _count(prov.get("index")) != next_index:
                 return _both_unavailable("invalid_inventory")
-            data = row["data"]
+            next_index += 1
             if row["type"] == "session.collection":
-                if inventory is not None:
-                    return _both_unavailable("invalid_inventory")
-                inventory = data
-            else:
-                path = data.get("path")
-                if not isinstance(path, str):
-                    return _both_unavailable("unscoped_warning")
-                path = posixpath.normpath(path.strip().replace("\\", "/"))
-                if path in (".", "..") or path.startswith(("/", "../")):
-                    return _both_unavailable("unscoped_warning")
-                warnings.append(path)
+                inventory = row["data"]
+            elif row["type"] == "session.collection_warning":
+                collected.append(row["data"])
+        elif row["type"] == "session.collection_warning":
+            persisted.append(row["data"])
 
     if checkpoint == ABSENT:
         return _both_unavailable("missing_checkpoint")
     if inventory is None:
         return _both_unavailable("missing_inventory")
+    warnings = _warning_paths(collected, persisted)
+    if warnings is None:
+        return _both_unavailable("unscoped_warning")
     if not _valid_inventory(inventory, len(warnings)):
         return _both_unavailable("invalid_inventory")
     sources = inventory["sources"]
@@ -254,8 +280,13 @@ def _summary(report: _Record) -> str:
             text = "unavailable (" + grade["reason"].replace("_", " ") + ")"
         elif key == _TOKEN:
             counts = grade["counts"]
-            text = (f"{grade['value']:.2%} "
-                    f"({counts['coveredRequests']}/{counts['recordedRequests']} requests)")
+            percent = f"{grade['value']:.2%}"
+            if 0 < counts["coveredRequests"] < counts["recordedRequests"]:
+                if percent == "100.00%":
+                    percent = ">99.99%"
+                elif percent == "0.00%":
+                    percent = "<0.01%"
+            text = f"{percent} ({counts['coveredRequests']}/{counts['recordedRequests']} requests)"
         else:
             counts = grade["counts"]
             text = f"{grade['value']} ({counts['allowedRecords']} allowed, {counts['ignoredRecords']} ignored)"

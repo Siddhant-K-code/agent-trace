@@ -127,8 +127,11 @@ The local check requires a valid [checkpoint](#the-checkpoint) and the
 original collector inventory even when gh-aw can grade a file without
 them. A missing checkpoint or inventory makes both results unavailable.
 Each stream must match its declared counts and indexes. Conflicting rows
-or a collector warning for a source or its directory invalidate the
-affected measurement. An unscoped warning prevents both. Use a trusted
+or a warning for a source or its directory invalidate the affected
+measurement. The check accounts for warnings persisted in source records
+as well as those reported by the collector. A masked or missing warning
+path, a gap or duplicate in the collector indexes, or an inconsistent
+warning count prevents both measurements. Use a trusted
 artifact. A checkpoint and a recounted inventory can both be regenerated
 after records are removed.
 

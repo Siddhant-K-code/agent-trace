@@ -4739,9 +4739,11 @@ def _normalise_skills_argv(argv: list[str]) -> list[str]:
 
 
 def _parse_cli_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
-    index = _command_index(argv)
-    if (argv[index:index + 1] != ["import"]
-            or not any(arg.partition("=")[0] == "--grade-firewall" for arg in argv[index + 1:])):
+    # argparse accepts abbreviated options. Even the command position can be
+    # ambiguous when a global option is abbreviated or missing its argument.
+    if "import" not in argv or not any(
+        arg.startswith("--g") and "--grade-firewall".startswith(arg.partition("=")[0]) for arg in argv
+    ):
         return parser.parse_args(argv)
 
     # argparse normally echoes unrecognized arguments, including private paths.
