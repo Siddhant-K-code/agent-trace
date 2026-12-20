@@ -11,12 +11,21 @@ import textwrap
 import unittest
 from pathlib import Path
 
+try:
+    from _planted_modules import plant_modules
+except ImportError:  # pragma: no cover - run as a package module
+    from tests._planted_modules import plant_modules
+
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "scripts" / "install-agent-strace.sh"
 
 # Stands in for python on PATH. Logs each pip call, fails the first
-# SHIM_PIN_FAILURES exact-pin installs, and answers the version query.
+# SHIM_PIN_FAILURES exact-pin installs, and answers the version query. With
+# SHIM_CWD set, it also logs its working directory and how many entries it has.
 PYTHON_SHIM = """#!/bin/sh
+if [ -n "${SHIM_CWD:-}" ]; then
+  echo "$(pwd -P)|$(ls -A | wc -l | tr -d ' ')" >> "$SHIM_CWD"
+fi
 if [ "$1" = "-c" ]; then
   echo "${SHIM_VERSION:-1.2.3}"
   exit 0
@@ -37,6 +46,9 @@ exit 0
 """
 
 PIP = "-m|pip|install|--disable-pip-version-check|"
+
+# A call to python or python3 with an option, as in python3 -c, -m or -.
+PYTHON_CALL_RE = re.compile(r"(?<![\w./-])python3?\s+(?P<flags>-\S*)")
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
@@ -70,10 +82,12 @@ class TestInstallScript(unittest.TestCase):
         (path / "pyproject.toml").write_text('[project]\nname = "agent-strace"\n')
         return path
 
-    def run_script(self, action_path: Path | str, **env: str) -> subprocess.CompletedProcess:
+    def run_script(self, action_path: Path | str, cwd: Path | None = None,
+                   **env: str) -> subprocess.CompletedProcess:
         full_env = dict(self.env, ACTION_PATH=str(action_path), **env)
         return subprocess.run(
-            ["bash", str(SCRIPT)], env=full_env, capture_output=True, text=True, timeout=60,
+            ["bash", str(SCRIPT)], cwd=cwd, env=full_env, capture_output=True, text=True,
+            timeout=60,
         )
 
     def pip_calls(self) -> list[str]:
@@ -199,6 +213,28 @@ class TestInstallScript(unittest.TestCase):
         self.assertIn("::warning::agent-strace==0.108.1 is not on PyPI yet", result.stdout)
         self.assertIn("installed from the Action checkout (Action ref v0.108.1)", result.stdout)
 
+    def test_python_runs_from_an_empty_directory(self):
+        # uses: ./ runs in the checkout, which could hold a pip/ of its own.
+        path = self.checkout(None)
+        plant_modules(path, self.tmp / "imported.log")
+        cwd_log = self.tmp / "cwd.log"
+        result = self.run_script(path, cwd=path, SHIM_CWD=str(cwd_log), TMPDIR=str(self.tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.pip_calls(), [PIP + str(path)])
+        rows = [line.rsplit("|", 1) for line in cwd_log.read_text().splitlines()]
+        self.assertEqual(len(rows), 2)  # the install and the version query
+        for directory, entries in rows:
+            self.assertNotEqual(Path(directory), path.resolve())
+            self.assertEqual(entries, "0")
+            self.assertFalse(Path(directory).exists())
+        self.assertIn("agent-strace 1.2.3 installed", result.stdout)
+
+    def test_relative_action_path_is_installed_by_its_absolute_path(self):
+        path = self.checkout(None)
+        result = self.run_script(path.name, cwd=path.parent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.pip_calls(), [PIP + str(path.resolve())])
+
     def test_missing_action_path_fails(self):
         result = self.run_script("")
         self.assertNotEqual(result.returncode, 0)
@@ -210,6 +246,33 @@ class TestInstallScript(unittest.TestCase):
         self.run_script(self.checkout("v0.108.1"), SHIM_PIN_FAILURES="99")
         for call in self.pip_calls():
             self.assertNotRegex(call, r"\|agent-strace(\[[^\]]*\])?$")
+
+
+class TestActionPython(unittest.TestCase):
+    """No Python call the Action makes imports modules from the checkout."""
+
+    def test_every_python_call_is_isolated(self):
+        action = (ROOT / "action.yml").read_text(encoding="utf-8")
+        names = sorted(set(re.findall(r"\$GITHUB_ACTION_PATH/scripts/([\w.-]+\.sh)", action)))
+        self.assertEqual(names, ["install-agent-strace.sh", "pr-evidence.sh",
+                                 "resolve-inputs.sh", "team-debt.sh"])
+        calls = 0
+        for name in ["action.yml", *names]:
+            path = ROOT / name if name == "action.yml" else ROOT / "scripts" / name
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                for match in PYTHON_CALL_RE.finditer(line):
+                    calls += 1
+                    with self.subTest(file=name, line=number):
+                        # -I, or a call from an empty directory, which keeps
+                        # PYTHONPATH and the user site directory.
+                        self.assertTrue(
+                            match.group("flags") == "-I"
+                            or line[:match.start()].rstrip().endswith("in_empty_dir"),
+                            line,
+                        )
+        self.assertEqual(calls, 13)
 
 
 class TestActionWiring(unittest.TestCase):

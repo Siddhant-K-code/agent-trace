@@ -54,8 +54,22 @@ if [ -n "$INSTALL_EXTRAS" ]; then
   extras_suffix="[$extras]"
 fi
 
+# Run "$@" from a new empty directory. The working directory is the
+# repository checkout, and Python puts it first on sys.path for -c, -m and a
+# script on stdin, so a module there, such as a pip/ or agent_trace/, would be
+# imported in place of the real one. -I would also keep it off, but it
+# ignores PYTHONPATH and the user site directory, where pip installs when
+# site-packages is not writable.
+in_empty_dir() {
+  local empty status=0
+  empty="$(mktemp -d)" || die "Cannot create a directory to run Python from."
+  (cd "$empty" && "$@") || status=$?
+  rm -rf -- "$empty"
+  return "$status"
+}
+
 pip_install() {
-  python -m pip install --disable-pip-version-check "$@"
+  in_empty_dir python -m pip install --disable-pip-version-check "$@"
 }
 
 install_pinned() {
@@ -74,13 +88,19 @@ install_pinned() {
 install_checkout() {
   [ -n "$ACTION_PATH" ] || die "Cannot install agent-strace from the Action checkout: GITHUB_ACTION_PATH is empty."
   [ -f "$ACTION_PATH/pyproject.toml" ] || die "Cannot install agent-strace from the Action checkout: no pyproject.toml in $ACTION_PATH."
+  local path="$ACTION_PATH"
+  # pip runs from another directory, so a relative path is made absolute.
+  case "$path" in
+    /* | [A-Za-z]:[\\/]*) ;;
+    *) path="$PWD/$path" ;;
+  esac
   echo "Installing agent-strace${extras_suffix} from the Action checkout at $ACTION_PATH"
-  pip_install "${ACTION_PATH}${extras_suffix}"
+  pip_install "${path}${extras_suffix}"
 }
 
 report() {
   local source="$1" installed
-  installed="$(python -c 'from importlib.metadata import version; print(version("agent-strace"))' 2>/dev/null || true)"
+  installed="$(in_empty_dir python -c 'from importlib.metadata import version; print(version("agent-strace"))' 2>/dev/null || true)"
   echo "agent-strace ${installed:-unknown} installed from ${source}"
 }
 

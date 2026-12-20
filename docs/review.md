@@ -1604,11 +1604,12 @@ after its fork was deleted. A `pull_request` run from a fork cannot request
 an OIDC token. A `pull_request_target` run can, and a workflow that checks out
 the fork's code there would run that code before the record is signed, so it
 could sign a record of its own under your repository's identity. A job with
-`id-token: write` must not check out a fork's code: the Action's own Python
-and pip calls can import modules from the checkout. That holds on every
-event, also `issue_comment` and `workflow_run`, whose runs name no pull
-request head repository, so the Action cannot tell that they are a fork's.
-GitHub also
+`id-token: write` must not check out a fork's code, on any event: a step that
+runs a file from the checkout, such as a build or a test, runs it with that
+token. That includes `issue_comment` and `workflow_run`, whose runs name no
+pull request head repository, so the Action cannot tell that they are a
+fork's. The Action's own Python and pip calls do not import modules from the
+checkout. GitHub also
 [blocks `pull_request_target` by default](https://github.blog/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/)
 in affected public repositories since December 2, 2026, unless an Actions
 event policy allows it.

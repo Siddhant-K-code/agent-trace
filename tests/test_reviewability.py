@@ -20,8 +20,10 @@ from xml.etree import ElementTree
 
 try:
     from _no_telemetry import without_telemetry
+    from _planted_modules import plant_modules
 except ImportError:  # pragma: no cover - run as a package module
     from tests._no_telemetry import without_telemetry
+    from tests._planted_modules import plant_modules
 
 from agent_trace.approval import ApprovalRequest, save_request
 from agent_trace.cli import build_parser
@@ -2665,6 +2667,27 @@ class TestActionScript(unittest.TestCase):
     def check_calls(self) -> list[list[str]]:
         """The check's review runs, without the probe for a linked session."""
         return [row for row in self.calls("review") if "--evidence-packet" in row]
+
+    def test_modules_in_the_checkout_are_not_imported(self):
+        _good_session(self.store)
+        marker = Path(self.tmp.name) / "imported.log"
+        plant_modules(self.work, marker)
+        prepared = self.run_script("prepare")
+        self.assertEqual(prepared.returncode, 0, prepared.stderr + prepared.stdout)
+        self.assertEqual(self.outputs()["session-id"], "good0001aaaa")
+        checked = self.run_script("check")
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        out = self.outputs()
+        self.assertEqual(out["evidence"], "linked")
+        self.assertEqual(out["passed"], "true")
+        # The merge group's commits are read from the event by python3 too.
+        event = Path(self.tmp.name) / "event.json"
+        event.write_text(json.dumps({"merge_group": {"base_sha": "a" * 40,
+                                                     "head_sha": "b" * 40}}))
+        result = self.run_script("prepare", GITHUB_EVENT_NAME="merge_group",
+                                 GITHUB_EVENT_PATH=str(event))
+        self.assertIn("the merge group's commits are not in this clone", result.stdout)
+        self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
 
     def test_full_flow_with_spaces_and_unknown_cognitive_status(self):
         _good_session(self.store)
