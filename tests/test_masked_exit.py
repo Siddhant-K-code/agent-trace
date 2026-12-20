@@ -284,6 +284,12 @@ class TestMaskedRun(unittest.TestCase):
             "case $x in (a) pytest|tail;; esac",
             "case $x in a|b) pytest | tail ;; *) echo ;; esac",
             "x=$(case $y in a) pytest | tail;; esac)",
+            'out="$(pytest -q 2>&1 | tail -5)"; echo "$out"',
+            'echo "result: $(pytest | tail -1)"',
+            'echo "$(echo "$(pytest | tail)")"',
+            'echo "`pytest | tail -1`"',
+            "coproc pytest | tail",
+            "coproc { pytest | tail; }",
         ]:
             with self.subTest(command=command):
                 self.assertEqual(self.check(command), MaskedRun("pytest", "tail"))
@@ -292,6 +298,8 @@ class TestMaskedRun(unittest.TestCase):
             "for pytest in a b; do echo $pytest; done | tail",
             "if pytest; then echo ok; fi",
             "{ echo } | tail",                       # } is echo's argument here
+            'echo "$(pytest)" | tail',               # the substitution is not piped
+            'echo "price: $5 (tax) | total"',
         ]:
             with self.subTest(command=command):
                 self.assertIsNone(self.check(command))
@@ -459,6 +467,8 @@ class TestClaimsPass(unittest.TestCase):
             "The suite ran successfully.",
             "pytest succeeded.",
             "Everything is green.",
+            "Attestation failed to upload. All tests passed.",
+            "The latest build failed on lint. All tests passed.",
         ]:
             with self.subTest(text=text):
                 self.assertTrue(claims_pass(text))
@@ -484,6 +494,8 @@ class TestClaimsPass(unittest.TestCase):
             "Committed the fix successfully.",
             "The file was written successfully.",
             "The migration succeeded.",
+            "The script runs successfully now.",
+            "Attestation failed to upload; I retried it.",
             "",
             None,
         ]:
@@ -671,8 +683,8 @@ class TestRuleUnreadPassClaim(unittest.TestCase):
         events = _filler() + [
             _bash(COMMAND, "c1"), _background("c1", task="t1"),             # 55, 56
             _prompt(_notice(task="t1", output=OUTPUT)),                     # 57
-            _say("All tests passed."),                                      # 58
-            _bash(COMMAND, "c2"), _background("c2", task="t2"),             # 59, 60
+            _bash(COMMAND, "c2"), _background("c2", task="t2"),             # 58, 59
+            _say("All tests passed."),                                      # 60
             _prompt(_notice(task="t2", output=SECOND)),                     # 61
             *after_first_claim,
             _ev(EventType.SESSION_END),
@@ -681,23 +693,72 @@ class TestRuleUnreadPassClaim(unittest.TestCase):
 
     def test_each_notice_in_a_print_session_checks_its_own_reply(self):
         events = self._print_session(_say("Second run passed too."))  # 62
-        self.assertEqual([f.line_start for f in self.rule(events)], [58, 62])
+        self.assertEqual([f.line_start for f in self.rule(events)], [60, 62])
 
     def test_a_later_grounded_reply_is_not_blamed_for_an_earlier_claim(self):
         events = self._print_session(
             _read(SECOND, "r2"), _result("r2", "5600 passed", tool="Read"),  # 62, 63
             _say("Read the output: all 5600 tests passed."),                 # 64
         )
-        self.assertEqual([f.line_start for f in self.rule(events)], [58])
+        self.assertEqual([f.line_start for f in self.rule(events)], [60])
 
     def test_an_unrelated_later_notice_does_not_hide_a_claim(self):
         events = _filler() + [
             _bash(COMMAND, "c1"), _background("c1", task="t1"),
-            _prompt(_notice(task="t1")),
-            _say("All tests passed."),                                       # 58
             _bash("npm run dev", "dev"), _background("dev", task="dev1"),
+            _prompt(_notice(task="t1")),
+            _say("All tests passed."),                                       # 60
             _prompt(_notice(task="dev1", output="/tmp/dev1.output", command="npm run dev")),
             _say("The dev server stopped."),
+        ]
+        self.assertEqual([f.line_start for f in self.rule(events)], [60])
+
+    def test_a_notice_that_arrives_mid_turn_does_not_end_it(self):
+        build = _notice(task="b1", output="/tmp/b1.output", command="npm run build")
+        narration = "The test suite finished with exit code 0."
+        for order in ("blocks", "message"):
+            with self.subTest(order=order):
+                if order == "blocks":
+                    # Claude Code writes each content block as its own entry.
+                    steps = [_say(narration), _bash("git diff", "gd")]
+                else:
+                    # One message: the import records its tool call first.
+                    reply = _ev(EventType.ASSISTANT_RESPONSE, text=narration,
+                                stop_reason="tool_use")
+                    steps = [_bash("git diff", "gd"), reply]
+                events = _filler() + [
+                    _bash(COMMAND, "c1"), _background("c1", task="t1"),
+                    _bash("npm run build", "b"), _background("b", task="b1"),
+                    _prompt(_notice(task="t1")),
+                    *steps, _result("gd", "diff"),
+                    _prompt(build),
+                    _read(OUTPUT, "r1"), _result("r1", "3 failed", tool="Read"),
+                    _say("3 tests failed: test_a, test_b and test_c."),
+                ]
+                self.assertEqual(self.rule(events), [])
+
+    def test_a_hook_stop_ends_the_turn_even_without_a_prompt_after_it(self):
+        def stop(text):
+            return _ev(EventType.ASSISTANT_RESPONSE, text=text, hook_event="stop")
+        events = _filler() + [
+            _bash(COMMAND, "c1"), _background("c1", task="t1"),
+            _prompt(_notice(task="t1")),                                     # 57
+            stop("All tests passed."),                                       # 58
+            _bash(COMMAND, "c2"), _background("c2", task="t2"),
+            _prompt(_notice(task="t2", output=SECOND)),
+            _read(SECOND, "r2"), _result("r2", "5600 passed", tool="Read"),
+            stop("Read the output: all 5600 tests passed."),                 # 64
+        ]
+        self.assertEqual([f.line_start for f in self.rule(events)], [58])
+
+    def test_a_stop_reason_of_end_turn_ends_it(self):
+        events = _filler() + [
+            _bash(COMMAND, "c1"), _background("c1", task="t1"),
+            _prompt(_notice(task="t1")),
+            _ev(EventType.ASSISTANT_RESPONSE, text="All tests passed.", stop_reason="end_turn"),
+            _prompt(_notice(task="b1", output="/tmp/b1.output", command="npm run build")),
+            _read(OUTPUT, "r1"), _result("r1", "5600 passed", tool="Read"),
+            _say("The build finished."),
         ]
         self.assertEqual([f.line_start for f in self.rule(events)], [58])
 

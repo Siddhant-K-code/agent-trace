@@ -107,7 +107,7 @@ _WRAPPERS: tuple[tuple[tuple[str, ...], frozenset[str]], ...] = (
 )
 # Reserved words that can start a command in a pipeline: ``! pytest | tail``,
 # ``if pytest | tail; then``, ``do pytest | tail; done``.
-_RESERVED = frozenset({"!", "if", "then", "elif", "else", "do", "while", "until"})
+_RESERVED = frozenset({"!", "if", "then", "elif", "else", "do", "while", "until", "coproc"})
 # Options of a runner's first word that come before its subcommand and take a
 # value: ``make -C dir test``, ``npm --prefix web test``, ``go -C mod test``.
 _GLOBAL_VALUE_OPTIONS: dict[str, frozenset[str]] = {
@@ -355,6 +355,40 @@ def _items(command: str) -> list[tuple[bool, str]]:
     return items
 
 
+def _substitutions(word: str) -> list[str]:
+    """Return the top-level ``$( )`` and backtick bodies in a quoted word.
+
+    The tokenizer keeps ``"$(pytest | tail)"`` as one word, so its body is
+    read here. Parentheses are counted without regard to quotes, which is
+    enough to find the body's end. At most 100 bodies are returned.
+    """
+    found: list[str] = []
+    index = 0
+    while index < len(word) and len(found) < 100:
+        if word.startswith("$(", index):
+            depth = 0
+            for end in range(index + 1, len(word)):
+                if word[end] == "(":
+                    depth += 1
+                elif word[end] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        found.append(word[index + 2:end])
+                        index = end
+                        break
+            else:
+                found.append(word[index + 2:])
+                break
+        elif word[index] == "`":
+            end = word.find("`", index + 1)
+            if end < 0:
+                break
+            found.append(word[index + 1:end])
+            index = end
+        index += 1
+    return found
+
+
 def _after_word(items: list[tuple[bool, str]], index: int, word: str) -> int:
     """Return the index after the next ``word``, or the end."""
     while index < len(items):
@@ -443,6 +477,9 @@ def _parse(
             continue
         else:
             command.add(text)
+            if depth < _MAX_DEPTH and ("$(" in text or "`" in text):
+                for body in _substitutions(text):
+                    command.inner.append(_parse(_items(body), 0, depth + 1)[0])
         index += 1
     end_pipeline()
     return pipelines, index, ""
@@ -791,7 +828,7 @@ _SUCCESS_RE = re.compile(
     re.IGNORECASE,
 )
 _TEST_SUBJECT_RE = re.compile(
-    r"\b(?:tests?|testing|suites?|specs?|runs?|checks?|ci|everything|pytest|unittest|jest|vitest"
+    r"\b(?:tests?|testing|suites?|specs?|run|checks?|ci|everything|pytest|unittest|jest|vitest"
     r"|mocha|tox|nox)\b",
     re.IGNORECASE,
 )
@@ -830,6 +867,9 @@ _FAILED_TESTS_RE = re.compile(
 _FAIL_VERB_RE = re.compile(r"[ \t]{1,3}(?:failed|fails|errored)\b", re.IGNORECASE)
 _NAME_PUNCTUATION = frozenset("_.:/[]-")
 _MAX_NAME = 400
+# "test" at the start of a name part, as in test_parser, tests/x.py or
+# ParserTest, not inside a word such as "attestation" or "latest".
+_TEST_PART_RE = re.compile(r"(?<![A-Za-z])[Tt]est|Test")
 
 
 def _names_failed_test(text: str) -> bool:
@@ -846,7 +886,7 @@ def _names_failed_test(text: str) -> bool:
             if not (char.isalnum() or char in _NAME_PUNCTUATION):
                 break
             start -= 1
-        if 0 < end - start <= _MAX_NAME and "test" in text[start:end].lower():
+        if 0 < end - start <= _MAX_NAME and _TEST_PART_RE.search(text[start:end]):
             return True
     return False
 # pytest's and unittest's own failure lines.
@@ -1066,6 +1106,11 @@ def _notice_run(
     return masked_run(notice.command, runners) if notice.command else None
 
 
+def _ends_turn(event: TraceEvent) -> bool:
+    """True when the recorder marks a response as the end of the agent's turn."""
+    return event.data.get("hook_event") == "stop" or event.data.get("stop_reason") == "end_turn"
+
+
 def _unread_reply(
     events: Sequence[TraceEvent],
     notice_index: int,
@@ -1078,10 +1123,16 @@ def _unread_reply(
     """Return the reply that ends the agent's turn after a notice, if nothing was read.
 
     The turn runs to the next user prompt that is not a task notification,
-    or to the next task notification once the agent replied with text: in a
-    ``claude -p`` session every later prompt is a notification. Notices
-    that arrive together, before any reply, share the reply after them. The
-    reply is the turn's last assistant response with text in it. A tool call
+    or to the next task notification that comes after the agent ended its
+    turn: in a ``claude -p`` session every later prompt is a notification.
+    The agent ended its turn when its last event before the notification is
+    a response with text whose ``stop_reason`` is not ``tool_use``. A tool
+    call or result after that text means the turn went on, so a notice that
+    arrives mid-turn does not end it. A response the recorder marks as the
+    turn's end, a hook's Stop event or a ``stop_reason`` of ``end_turn``,
+    ends the turn there. Notices that arrive together, before
+    any reply, share the reply after them. The reply is the turn's last
+    assistant response with text in it. A tool call
     in the turn that reads the output, or a shell call that runs the tests
     again and did not go to the background, so the agent saw its output,
     means the agent did not rely on the notice alone: there is no reply to
@@ -1089,14 +1140,20 @@ def _unread_reply(
     reply's text before the tool call that ends the turn.
     """
     end = len(events)
-    replied = False
+    ended = False
     for index in range(notice_index + 1, len(events)):
         event = events[index]
-        if event.event_type == EventType.USER_PROMPT and (replied or not _is_notice_prompt(event)):
+        kind = event.event_type
+        if kind == EventType.USER_PROMPT and (ended or not _is_notice_prompt(event)):
             end = index
             break
-        if event.event_type == EventType.ASSISTANT_RESPONSE and _reply_text(event):
-            replied = True
+        if kind == EventType.ASSISTANT_RESPONSE and _reply_text(event):
+            if _ends_turn(event):
+                end = index + 1
+                break
+            ended = event.data.get("stop_reason") != "tool_use"
+        elif kind in (EventType.TOOL_CALL, EventType.TOOL_RESULT):
+            ended = False
     reply = next(
         (
             index for index in range(end - 1, notice_index, -1)

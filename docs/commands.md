@@ -2306,18 +2306,22 @@ both `WARN`, look for this:
   user prompt whose `<task-notification>` reported exit code 0 for such a
   command, when the reply claims a pass and nothing in the turn read the
   result. The turn runs to the next user prompt that is not a task
-  notification, or to the next task notification once the agent replied
-  with text, since in a `claude -p` session every later prompt is a
-  notification. Notices that arrive together, before any reply, share the
-  reply after them, and that reply gets one finding. The reply is the turn's
+  notification, or to the next task notification after the agent ended its
+  turn, since in a `claude -p` session every later prompt is a notification.
+  The agent ended its turn when it replied with text and made no tool call
+  after it; a reply whose recorded `stop_reason` is `tool_use` did not end
+  it. A reply the recorder marks as the turn's end, a hook's Stop event or a
+  `stop_reason` of `end_turn`, ends the turn there. Notices that arrive
+  together, before any reply, share the reply after
+  them, and that reply gets one finding. The reply is the turn's
   last assistant response with text in it. Reading the result is a tool call
   in the turn with an argument that names the notice's `<output-file>` by its
   path, its `/private` alias on macOS or its file name (a Read, a Grep, or a
   shell command such as `tail FILE`), a task-output tool (`TaskOutput`,
   `BashOutput`) for the notice's task ID, or a new test run that did not go
   to the background, whose output the agent saw. Any test run counts, also
-  one of a single file, and so does a shell call with no recorded result. A
-  read before the notice does not count: the run may not have finished. The notice is matched to the command by the background task ID
+  one of a single file or one with no recorded result. A read before the
+  notice does not count: the run may not have finished. The notice is matched to the command by the background task ID
   its result named, or, when no recorded call named that ID, by the command
   the notice quotes. The message names the output file and says when the
   claim is the session's last assistant response, the `result` that
@@ -2350,10 +2354,13 @@ subshell, a `{ }` block, or a whole `if ... fi`, `for`, `while`, `until` or
 done | tail`. Function bodies are read, and `case` patterns such as `a|b)`
 are not pipes. The script of `bash -c SCRIPT` (or `-lc`, also for `sh`, `zsh`
 and `fish`) is read, as is a command recorded as a list, as Codex records
-`["bash", "-lc", SCRIPT]`. A run that only lists or collects tests
-(`--collect-only`, `--version`, `--listTests`, `-list`) is not a test run, and
-neither is `command -v`. A quoted or escaped `|`, as in `pytest '|' tail`,
-is still read as a pipe.
+`["bash", "-lc", SCRIPT]`, and so is a `$( )` substitution, also inside
+double quotes, a backtick substitution inside double quotes, and a `coproc`.
+A run that only lists or collects tests (`--collect-only`, `--version`,
+`--listTests`, `-list`) is not a test run, and neither is `command -v`. A
+quoted or escaped `|`, as in `pytest '|' tail`, is still read as a pipe, and
+a pipe inside unquoted backticks, or a script given to a shell on its
+standard input, as in `bash <<EOF`, is not read.
 
 The defaults are `pytest`, `py.test`, `python -m pytest`, `python -m unittest`,
 `tox`, `nox`, `npm test`, `npm t`, `npm run test`, `pnpm test`, `pnpm t`,
