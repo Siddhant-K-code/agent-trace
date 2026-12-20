@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import time
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout
@@ -24,7 +25,9 @@ from agent_trace.masked_exit import (
     rule_masked_exit_code,
     rule_unread_pass_claim,
     runner_words,
+    runs_tests,
 )
+from agent_trace.compaction import _behavior_metrics
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
 
@@ -191,16 +194,96 @@ class TestMaskedRun(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIsNone(self.check(command))
 
+    def test_groups_and_compound_commands(self):
+        for command, runner, last in [
+            ("(cd sub && python -m pytest -q 2>&1) | tail -5", "python -m pytest", "tail"),
+            ("{ pytest -q; } | tail", "pytest", "tail"),
+            ("{ pytest -q; echo done; } 2>&1 | tail -3", "pytest", "tail"),
+            ("for f in tests/*.py; do python -m pytest $f | tail -1; done", "python -m pytest", "tail"),
+            ("if pytest | tail; then echo ok; fi", "pytest", "tail"),
+            ("while true; do pytest | tail; done", "pytest", "tail"),
+            ("! pytest | tail", "pytest", "tail"),
+            ("pytest |(tail)", "pytest", ""),
+            ("pytest >| out.txt | tail", "pytest", "tail"),
+            ("out=$(pytest | tail -1); echo $out", "pytest", "tail"),
+            ("(pytest | tail) && echo ok", "pytest", "tail"),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.check(command), MaskedRun(runner, last))
+        for command in ["pytest >| out.txt", "(pytest) && echo ok", "(cd sub && pytest -q)",
+                        "{ pytest; } > log", "echo $(pytest) > x"]:
+            with self.subTest(command=command):
+                self.assertIsNone(self.check(command))
+
+    def test_guards_must_turn_pipefail_on(self):
+        for command in [
+            "python -m pytest -q 2>&1 | tail -5 # pipefail not set",
+            "pytest tests/test_pipefail_cases.py | tail",
+            "git log --grep pipefail; pytest | tail",
+            "set +o pipefail; pytest | tail",
+            "cat <<EOF > notes\nset -o pipefail\nEOF\npytest | tail",
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.check(command))
+        for command in [
+            "set -o pipefail && pytest | tail",
+            "set -e -u -o pipefail\npytest | tail",
+            "setopt PIPE_FAIL; pytest | tail",
+            "bash -o pipefail -c 'pytest | tail'",
+            'pytest | tail; echo "${PIPESTATUS[0]}"',
+            "pytest | tail; test $pipestatus[1] = 0",
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNone(self.check(command))
+
+    def test_more_wrappers_paths_and_options(self):
+        for command in [
+            "./.venv/bin/pytest | tail",
+            "./venv/bin/python -m pytest | tail",
+            "./node_modules/.bin/jest | tail",
+            "python -u -m pytest | tail",
+            "python -X dev -m pytest | tail",
+            "env -u CI pytest | tail",
+            "uv run --with pytest-cov pytest | tail",
+            "npx --yes jest | tail",
+            "sudo -E pytest | tail",
+            "nohup pytest | tail",
+            "stdbuf -oL pytest | tail",
+            "xvfb-run -a npm test | tail",
+            "make -C web test | tail",
+            "npm --prefix web test | tail",
+            "npm t | tail",
+            "cargo +nightly test | tail",
+            "fish -c 'pytest | tail'",
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.check(command))
+
+    def test_commands_that_run_no_tests(self):
+        for command in ["pytest --collect-only | wc -l", "pytest --co -q | tail",
+                        "pytest --version | head", "jest --listTests | wc -l",
+                        "go test -list . | head"]:
+            with self.subTest(command=command):
+                self.assertIsNone(self.check(command))
+
+    def test_runs_tests(self):
+        self.assertTrue(runs_tests("set -o pipefail; pytest | tail", RUNNERS))
+        self.assertTrue(runs_tests("cd x && (npm test)", RUNNERS))
+        self.assertFalse(runs_tests("ruff check src | tail", RUNNERS))
+
     def test_shell_script_is_read(self):
         self.assertEqual(self.check("bash -lc 'pytest -q | tail -5'").runner, "pytest")
         self.assertIsNone(self.check("bash -o pipefail -c 'pytest | tail'"))
         self.assertIsNone(self.check("bash -c 'pytest -q'"))
 
     def test_list_command_gives_its_script(self):
-        call = _ev(EventType.TOOL_CALL, tool_name="shell",
-                   arguments={"command": ["bash", "-lc", "pytest -q | tail -5"]})
-        self.assertEqual(call_command(call), "pytest -q | tail -5")
-        self.assertEqual(rule_masked_exit_code([call], _cfg("masked-exit-code"))[0].line_start, 1)
+        for key in ("command", "cmd"):
+            with self.subTest(key=key):
+                call = _ev(EventType.TOOL_CALL, tool_name="shell",
+                           arguments={key: ["bash", "-lc", "pytest -q | tail -5"]})
+                self.assertEqual(call_command(call), "pytest -q | tail -5")
+                finding, = rule_masked_exit_code([call], _cfg("masked-exit-code"))
+                self.assertEqual(finding.line_start, 1)
 
     def test_last_command_name_is_plain_or_left_out(self):
         self.assertEqual(self.check("pytest | $PAGER").last, "")
@@ -210,6 +293,19 @@ class TestMaskedRun(unittest.TestCase):
         self.assertEqual(masked_run("./run-tests.sh | tail", runners).runner, "./run-tests.sh")
         self.assertEqual(masked_run("python3 -m nose2 | tail", runners).runner, "python -m nose2")
         self.assertIsNone(masked_run("pytest | tail", runners))
+
+    def test_configured_path_matches_that_path(self):
+        runners = runner_words({"runners": ["scripts/test.sh"]})
+        for command in ["scripts/test.sh | tail", "./scripts/test.sh | tail",
+                        "/work/repo/scripts/test.sh | tail", "bash scripts/test.sh | tail"]:
+            with self.subTest(command=command):
+                found = masked_run(command, runners)
+                if command.startswith("bash "):
+                    self.assertIsNone(found)  # bash is the command, not the script
+                else:
+                    self.assertEqual(found.runner, "scripts/test.sh")
+        self.assertIsNone(masked_run("other/test.sh | tail", runners))
+        self.assertIsNone(masked_run("test.sh | tail", runners))
 
     def test_invalid_runners_raise(self):
         for value in ["pytest", [""], [1], None, {"pytest": True}]:
@@ -236,6 +332,14 @@ class TestBackgroundAndNotices(unittest.TestCase):
         self.assertEqual(background_task_id(_ev(
             EventType.TOOL_RESULT, result='{"backgroundTaskId":"bad id;rm"}')), "")
 
+    def test_a_foreground_run_that_prints_the_key_is_not_background(self):
+        printed = json.dumps({"stdout": '{"backgroundTaskId": "x1"}\n3 passed', "stderr": ""})
+        self.assertEqual(background_task_id(_result("x", printed)), "")
+        cut = '{"stdout":"' + "." * 990 + '","backgroundTaskId":"x1"... (truncated)'
+        self.assertEqual(background_task_id(_result("x", cut)), "")
+        legacy = str({"stdout": "", "backgroundTaskId": "py1"})
+        self.assertEqual(background_task_id(_result("x", legacy)), "py1")
+
     def test_notices(self):
         found = notices("text " + _notice() + "\n" + _notice(task="t2", code=1))
         self.assertEqual(len(found), 2)
@@ -244,6 +348,12 @@ class TestBackgroundAndNotices(unittest.TestCase):
         self.assertTrue(found[0].exit_zero)
         self.assertFalse(found[1].exit_zero)
         self.assertEqual(notices("no notice here"), [])
+
+    def test_notice_parsing_is_linear_and_bounded(self):
+        started = time.monotonic()
+        self.assertEqual(notices("<task-notification>" * 8000), [])
+        self.assertEqual(len(notices(_notice() * 150)), 100)
+        self.assertLess(time.monotonic() - started, 2.0)
 
     def test_reads_output(self):
         notice = notices(_notice())[0]
@@ -275,6 +385,16 @@ class TestClaimsPass(unittest.TestCase):
             "Fixed the failing parser test. All 5600 tests passed.",
             "No regressions: the suite passed.",
             "- pytest: exit status 0",
+            "All tests pass.",
+            "All tests pass now.",
+            "Fixed the 3 failing tests. All 5600 tests passed.",
+            "Fixed 2 type errors; the full suite passed (exit code 0).",
+            "All tests passed. I did not review the docs changes.",
+            "Done. Full suite: exit code 0. I didn't open a PR.",
+            "The full test suite is green.",
+            "Done, the suite completed cleanly.",
+            "All tests passed (previously 3 tests failed).",
+            "Previously 3 tests failed; now all tests pass.",
         ]:
             with self.subTest(text=text):
                 self.assertTrue(claims_pass(text))
@@ -290,11 +410,27 @@ class TestClaimsPass(unittest.TestCase):
             "Summary of the change: the parser now accepts empty input.",
             "I haven't checked the output yet.",
             "The tests are not passing yet.",
+            "Let me check whether the tests passed.",
+            "I'll rerun the suite to make sure everything passes.",
+            "Now let me confirm the suite succeeded by reading the output.",
+            "test_parser failed. All other tests passed.",
+            "FAILED tests/test_parser.py::test_empty - AssertionError. 5599 passed.",
+            "The parser now handles it when you pass an empty list.",
+            "The command passed type checking but the tests broke.",
             "",
             None,
         ]:
             with self.subTest(text=text):
                 self.assertFalse(claims_pass(text))
+
+
+class TestClaimsPassIsLinear(unittest.TestCase):
+    def test_long_whitespace_runs(self):
+        started = time.monotonic()
+        for text in ["failed" + " " * 160_000 + "0", "1" + " " * 160_000 + "x",
+                     "fixed " * 30_000 + "passed.", "test" * 50_000 + " failed"]:
+            claims_pass(text)
+        self.assertLess(time.monotonic() - started, 5.0)
 
 
 class TestRuleMaskedExitCode(unittest.TestCase):
@@ -414,6 +550,62 @@ class TestRuleUnreadPassClaim(unittest.TestCase):
                                      command="Run the dev server"))
         self.assertEqual(self.rule(events), [])
 
+    def test_narration_before_a_read_is_not_the_reply(self):
+        # An import records each text block as its own response, so narration
+        # comes before the read it introduces.
+        events = _issue_session(claim="The run finished. Let me check whether the tests passed.")
+        events[61:61] = [
+            _read(OUTPUT, "after"),
+            _result("after", "3 failed, 5597 passed", tool="Read"),
+            _say("3 tests failed: test_a, test_b and test_c."),
+        ]
+        self.assertEqual(self.rule(events), [])
+
+    def test_a_read_after_the_last_text_in_the_turn_counts(self):
+        events = _issue_session(claim="The run finished with exit code 0. Let me read the output.")
+        events[61:61] = [_read(OUTPUT, "after"), _result("after", "3 failed", tool="Read")]
+        self.assertEqual(self.rule(events), [])
+
+    def test_reply_is_the_last_text_before_the_next_prompt(self):
+        usage = _ev(EventType.ASSISTANT_RESPONSE, input_tokens=12, output_tokens=3)
+        events = _issue_session(claim="Checking git status.")
+        events[61:61] = [_bash("git status", "gs"), _result("gs", "clean"), usage,
+                         _say("All 5600 tests passed (exit code 0)."), usage]
+        finding, = self.rule(events)
+        self.assertEqual(finding.line_start, 65)
+        self.assertIn("last assistant response", finding.message)
+
+    def test_the_next_user_prompt_ends_the_turn(self):
+        events = _issue_session()
+        events[60] = _prompt("Now run ruff.")
+        events[61:61] = [_say("Ruff passed.")]
+        self.assertEqual(self.rule(events), [])
+
+    def test_a_foreground_rerun_after_the_notice_counts(self):
+        for command in ["set -o pipefail; python3 -m pytest -q 2>&1 | tail -5",
+                        "python3 -m pytest -q 2>&1 | tail -5"]:
+            with self.subTest(command=command):
+                events = _issue_session(claim="All 5600 tests passed.")
+                events[60:60] = [_bash(command, "rerun"), _result("rerun", '{"stdout":"5600 passed"}')]
+                self.assertEqual(self.rule(events), [])
+        events = _issue_session(claim="All 5600 tests passed.")
+        events[60:60] = [_bash(COMMAND, "rerun"), _background("rerun", task="again1")]
+        self.assertEqual(len(self.rule(events)), 1)
+
+    def test_task_id_of_an_unmasked_call_does_not_fall_back(self):
+        events = _issue_session()
+        events[54] = _bash("python3 -m pytest -q > /tmp/out.txt 2>&1", "call-55")
+        self.assertEqual(self.rule(events), [])
+
+    def test_untrusted_notice_text_is_inert_and_short(self):
+        events = _issue_session()
+        path = "/tmp/\x1b[2J" + "a" * 500 + ".output"
+        events[59] = _prompt(_notice(output=path))
+        finding, = self.rule(events)
+        self.assertNotIn("\x1b", finding.message)
+        self.assertIn("\\x1b", finding.message)
+        self.assertLess(len(finding.message), 700)
+
     def test_runs_even_when_masked_exit_code_is_off(self):
         store, sid = _store(self, _issue_session())
         config = {k: dict(v) for k, v in DEFAULT_CONFIG.items()}
@@ -443,6 +635,27 @@ class TestLintIntegration(unittest.TestCase):
             config = _load_config(str(path))
         rules = {f.rule for f in lint_session(store, sid, config).findings}
         self.assertFalse(rules & {"masked-exit-code", "unread-pass-claim"})
+
+    def test_runners_from_a_config_file(self):
+        events = _filler() + [_bash("./scripts/test.sh | tail -5", "t1")]
+        store, sid = _store(self, events)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lint.json"
+            path.write_text(json.dumps({"masked-exit-code": {"runners": ["scripts/test.sh"]}}))
+            config = _load_config(str(path))
+        self.assertEqual(config["masked-exit-code"]["runners"], ["scripts/test.sh"])
+        report = lint_session(store, sid, config)
+        self.assertEqual([f.line_start for f in report.findings if f.rule == "masked-exit-code"],
+                         [55])
+        self.assertEqual(
+            [f for f in lint_session(store, sid).findings if f.rule == "masked-exit-code"], [])
+
+    def test_compaction_behavior_diff_leaves_the_rules_out(self):
+        metrics = _behavior_metrics(_issue_session(), 3, 5)
+        compared = {rule for rule, _ in metrics.lint_violations}
+        self.assertNotIn("masked-exit-code", compared)
+        self.assertNotIn("unread-pass-claim", compared)
+        self.assertIn("no-output", compared)
 
     def test_bad_runners_config_is_a_rule_error(self):
         store, sid = _store(self, _issue_session())
