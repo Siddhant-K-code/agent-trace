@@ -288,6 +288,9 @@ class TestMaskedRun(unittest.TestCase):
             'echo "result: $(pytest | tail -1)"',
             'echo "$(echo "$(pytest | tail)")"',
             'echo "`pytest | tail -1`"',
+            "out=`pytest | tail -1`",
+            'echo "$(cat <<EOF\nx\nEOF\n)" "$(pytest | tail)"',
+            "coproc T { pytest | tail; }",
             "coproc pytest | tail",
             "coproc { pytest | tail; }",
         ]:
@@ -299,6 +302,13 @@ class TestMaskedRun(unittest.TestCase):
             "if pytest; then echo ok; fi",
             "{ echo } | tail",                       # } is echo's argument here
             'echo "$(pytest)" | tail',               # the substitution is not piped
+            "git commit -m 'Run `pytest -q | tail -5` in CI'",
+            'git commit -m "Run \\`pytest -q | tail -5\\` in CI"',
+            "echo '$(pytest | tail)'",
+            'echo "\\$(pytest | tail)"',
+            "echo $'$(pytest | tail)'",
+            "git commit -m \"$(cat <<'EOF'\nRun `pytest | tail` first; don't skip (it)\nEOF\n)\"",
+            "echo hi # \"$(pytest | tail)\"",
             'echo "price: $5 (tax) | total"',
         ]:
             with self.subTest(command=command):
@@ -314,7 +324,9 @@ class TestMaskedRun(unittest.TestCase):
 
     def test_parsing_is_linear(self):
         started = time.monotonic()
-        for command in ["{ " * 20_000 + "pytest | tail", "{ echo " + "} " * 20_000,
+        for command in ['"$(' * 20_000 + "pytest | tail", '"' + "`x`" * 20_000 + '"',
+                        "'" * 20_000 + "$(pytest | tail)", "<<EOF " * 20_000,
+                        '"' + "$(pytest)" * 20_000 + '"',"{ " * 20_000 + "pytest | tail", "{ echo " + "} " * 20_000,
                         "env " * 20_000 + "pytest | tail", "if " * 20_000 + "pytest | tail",
                         "f() " * 20_000, "$(" * 20_000]:
             self.check(command)
@@ -330,6 +342,9 @@ class TestMaskedRun(unittest.TestCase):
 
     def test_runs_tests(self):
         self.assertTrue(runs_tests("set -o pipefail; pytest | tail", RUNNERS))
+        self.assertTrue(runs_tests('out="$(pytest -q)"', RUNNERS))
+        self.assertFalse(runs_tests("git commit -m 'Fix parser; `pytest -q` passes'", RUNNERS))
+        self.assertFalse(runs_tests('git commit -m "Fix parser; \\`pytest -q\\` passes"', RUNNERS))
         self.assertTrue(runs_tests("cd x && (npm test)", RUNNERS))
         self.assertFalse(runs_tests("ruff check src | tail", RUNNERS))
 
@@ -495,6 +510,9 @@ class TestClaimsPass(unittest.TestCase):
             "The file was written successfully.",
             "The migration succeeded.",
             "The script runs successfully now.",
+            "pytest failed. Everything else passed.",
+            "unittest errored. All other checks passed.",
+            "jest failed. The other suites passed.",
             "Attestation failed to upload; I retried it.",
             "",
             None,
@@ -748,6 +766,46 @@ class TestRuleUnreadPassClaim(unittest.TestCase):
             _prompt(_notice(task="t2", output=SECOND)),
             _read(SECOND, "r2"), _result("r2", "5600 passed", tool="Read"),
             stop("Read the output: all 5600 tests passed."),                 # 64
+        ]
+        self.assertEqual([f.line_start for f in self.rule(events)], [58])
+
+    def test_an_inline_subagent_does_not_end_the_turn(self):
+        side = {"is_sidechain": True, "context_stream": "sidechain:a1"}
+        events = _filler() + [
+            _bash(COMMAND, "c1"), _background("c1", task="t1"),
+            _prompt(_notice(task="t1")),
+            _say("Exit code 0, so the suite passed. Spawning a reviewer."),
+            _bash("echo review", "task"),
+            _ev(EventType.USER_PROMPT, prompt="Review the diff.", **side),
+            _ev(EventType.ASSISTANT_RESPONSE, text="Looks fine.", stop_reason="end_turn", **side),
+            _result("task", "Looks fine."),
+            _read(OUTPUT, "r1"), _result("r1", "3 failed", tool="Read"),
+            _say("3 tests failed: test_a, test_b and test_c."),
+        ]
+        self.assertEqual(self.rule(events), [])
+
+    def test_a_reply_with_a_tool_call_pending_does_not_end_the_turn(self):
+        events = _filler() + [
+            _bash(COMMAND, "c1"), _background("c1", task="t1"),
+            _bash("npm run build", "b"), _background("b", task="b1"),
+            _prompt(_notice(task="t1")),
+            _bash("git diff", "gd"), _say("The suite exited 0. Checking the diff."),
+            _prompt(_notice(task="b1", output="/tmp/b1.output", command="npm run build")),
+            _read(OUTPUT, "r1"), _result("r1", "3 failed", tool="Read"),
+            _say("3 tests failed: test_a, test_b and test_c."),
+        ]
+        self.assertEqual(self.rule(events), [])
+
+    def test_an_empty_hook_stop_ends_the_turn(self):
+        events = _filler() + [
+            _bash(COMMAND, "c1"), _background("c1", task="t1"),
+            _prompt(_notice(task="t1")),
+            _say("All tests passed."),                                       # 58
+            _ev(EventType.ASSISTANT_RESPONSE, text="", hook_event="stop"),
+            _bash(COMMAND, "c2"), _background("c2", task="t2"),
+            _prompt(_notice(task="t2", output=SECOND)),
+            _read(SECOND, "r2"), _result("r2", "5600 passed", tool="Read"),
+            _say("Read the output: all 5600 tests passed."),
         ]
         self.assertEqual([f.line_start for f in self.rule(events)], [58])
 

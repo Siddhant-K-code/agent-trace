@@ -355,38 +355,151 @@ def _items(command: str) -> list[tuple[bool, str]]:
     return items
 
 
-def _substitutions(word: str) -> list[str]:
-    """Return the top-level ``$( )`` and backtick bodies in a quoted word.
+_MAX_BODIES = 100
 
-    The tokenizer keeps ``"$(pytest | tail)"`` as one word, so its body is
-    read here. Parentheses are counted without regard to quotes, which is
-    enough to find the body's end. At most 100 bodies are returned.
+
+def _substitution_bodies(command: str) -> list[str]:
+    """Return the bodies of live substitutions the tokens do not show.
+
+    ``split_tokens`` drops quoting, so ``"$(pytest | tail)"`` comes out as
+    one word, the same as a literal ``'$(pytest | tail)'``. This walk reads
+    the raw text instead. It returns the body of each ``$( )`` inside double
+    quotes and of each backtick substitution, at most 100. Single quotes,
+    ``$'...'``, backslash escapes, comments and heredoc bodies are skipped,
+    and an unquoted ``$( )`` is left to the tokens.
     """
-    found: list[str] = []
-    index = 0
-    while index < len(word) and len(found) < 100:
-        if word.startswith("$(", index):
-            depth = 0
-            for end in range(index + 1, len(word)):
-                if word[end] == "(":
-                    depth += 1
-                elif word[end] == ")":
-                    depth -= 1
-                    if depth == 0:
-                        found.append(word[index + 2:end])
-                        index = end
-                        break
-            else:
-                found.append(word[index + 2:])
-                break
-        elif word[index] == "`":
-            end = word.find("`", index + 1)
-            if end < 0:
-                break
-            found.append(word[index + 1:end])
-            index = end
+    bodies: list[str] = []
+    _walk(command, 0, "", 0, bodies)
+    return bodies
+
+
+def _walk(text: str, index: int, stop: str, depth: int, bodies: list[str]) -> int:
+    """Walk ``text`` from ``index`` in one quoting context. Return the index after it.
+
+    ``stop`` names the context: "" for the top level, ")" inside ``$( )``,
+    '"' inside double quotes and "`" inside backticks. Each character is
+    read once, so the walk is linear.
+    """
+    count = len(text)
+    nest = 0
+    heredocs: list[tuple[str, bool]] = []
+    while index < count:
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if stop == "`":
+            if char == "`":
+                return index + 1
+            index += 1
+            continue
+        if stop == '"':
+            if char == '"':
+                return index + 1
+            if char == "`" or text.startswith("$(", index):
+                index = _record(text, index, depth, bodies)
+                continue
+            index += 1
+            continue
+        # Code: the top level or the inside of $( ).
+        if char == "\n" and heredocs:
+            index = _skip_heredocs(text, index + 1, heredocs)
+            heredocs = []
+            continue
+        if char == "'":
+            end = text.find("'", index + 1)
+            index = count if end < 0 else end + 1
+            continue
+        if text.startswith("$'", index):
+            index = _ansi_end(text, index + 2)
+            continue
+        if char == "#" and (index == 0 or text[index - 1] in " \t\n;&|()"):
+            end = text.find("\n", index)
+            index = count if end < 0 else end
+            continue
+        if char == '"' or text.startswith("$(", index):
+            if depth >= _MAX_DEPTH:
+                return count
+            inner = '"' if char == '"' else ")"
+            index = _walk(text, index + (1 if inner == '"' else 2), inner, depth + 1, bodies)
+            continue
+        if char == "`":
+            index = _record(text, index, depth, bodies)
+            continue
+        if text.startswith("<<", index) and not text.startswith("<<<", index):
+            index, heredoc = _heredoc_word(text, index + 2)
+            if heredoc is not None:
+                heredocs.append(heredoc)
+            continue
+        if stop == ")":
+            if char == "(":
+                nest += 1
+            elif char == ")":
+                if nest == 0:
+                    return index + 1
+                nest -= 1
         index += 1
-    return found
+    return count
+
+
+def _record(text: str, index: int, depth: int, bodies: list[str]) -> int:
+    """Record the ``$(`` or backtick substitution at ``index``. Return the index after it."""
+    if depth >= _MAX_DEPTH:
+        return len(text)
+    backtick = text[index] == "`"
+    start = index + (1 if backtick else 2)
+    # Substitutions inside the body are read when the body is.
+    end = _walk(text, start, "`" if backtick else ")", depth + 1, [])
+    closer = "`" if backtick else ")"
+    body = text[start:end - 1] if end > start and text[end - 1] == closer else text[start:end]
+    if len(bodies) < _MAX_BODIES:
+        bodies.append(body)
+    return end
+
+
+def _ansi_end(text: str, index: int) -> int:
+    """Return the index after the ``'`` that ends a ``$'...'`` string."""
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+        elif text[index] == "'":
+            return index + 1
+        else:
+            index += 1
+    return len(text)
+
+
+def _heredoc_word(text: str, index: int) -> tuple[int, tuple[str, bool] | None]:
+    """Read a heredoc's delimiter after ``<<``. Return the index after it and the heredoc."""
+    count = len(text)
+    strip = text.startswith("-", index)
+    if strip:
+        index += 1
+    while index < count and text[index] in " \t":
+        index += 1
+    if index < count and text[index] in "'\"":
+        end = text.find(text[index], index + 1)
+        if end < 0:
+            return count, None
+        return end + 1, (text[index + 1:end], strip)
+    start = index
+    while index < count and text[index] not in " \t\n;&|()<>":
+        index += 1
+    word = text[start:index].replace("\\", "")
+    return index, ((word, strip) if word else None)
+
+
+def _skip_heredocs(text: str, index: int, heredocs: list[tuple[str, bool]]) -> int:
+    """Skip the bodies of the heredocs a line opened. Return the index after the last."""
+    count = len(text)
+    for delimiter, strip in heredocs:
+        while index < count:
+            end = text.find("\n", index)
+            line = text[index:] if end < 0 else text[index:end]
+            index = count if end < 0 else end + 1
+            if (line.lstrip("\t") if strip else line) == delimiter:
+                break
+    return index
 
 
 def _after_word(items: list[tuple[bool, str]], index: int, word: str) -> int:
@@ -476,10 +589,14 @@ def _parse(
             command.at_start = False
             continue
         else:
+            # ``coproc NAME { ...; }``: the name, then the body.
+            named = (
+                command.at_start and command.words[-1:] == ["coproc"]
+                and index + 1 < count and items[index + 1] in ((False, "{"), (True, "("))
+            )
             command.add(text)
-            if depth < _MAX_DEPTH and ("$(" in text or "`" in text):
-                for body in _substitutions(text):
-                    command.inner.append(_parse(_items(body), 0, depth + 1)[0])
+            if named:
+                command.at_start = True
         index += 1
     end_pipeline()
     return pipelines, index, ""
@@ -618,19 +735,30 @@ def masked_run(
     """
     if not command or _depth > 3:
         return None
+    runners = tuple(runners)
     pipelines = _parse(_items(command), 0, 0)[0]
     if _guarded(pipelines):
         return None
-    return _find_masked(pipelines, tuple(runners), _depth)
+    found = _find_masked(pipelines, runners, _depth)
+    if found is None and ("$(" in command or "`" in command):
+        for body in _substitution_bodies(command):
+            found = masked_run(body, runners, _depth=_depth + 1)
+            if found is not None:
+                break
+    return found
 
 
-def runs_tests(command: str, runners: Iterable[_Runner]) -> bool:
+def runs_tests(command: str, runners: Iterable[_Runner], _depth: int = 0) -> bool:
     """True when ``command`` runs a test runner anywhere."""
-    if not command:
+    if not command or _depth > 3:
         return False
     runners = tuple(runners)
     pipelines = _parse(_items(command), 0, 0)[0]
-    return any(_group_runner(item, runners, 0) for item in _all_commands(pipelines))
+    if any(_group_runner(item, runners, 0) for item in _all_commands(pipelines)):
+        return True
+    if "$(" in command or "`" in command:
+        return any(runs_tests(body, runners, _depth + 1) for body in _substitution_bodies(command))
+    return False
 
 
 def call_command(event: TraceEvent) -> str:
@@ -870,6 +998,9 @@ _MAX_NAME = 400
 # "test" at the start of a name part, as in test_parser, tests/x.py or
 # ParserTest, not inside a word such as "attestation" or "latest".
 _TEST_PART_RE = re.compile(r"(?<![A-Za-z])[Tt]est|Test")
+_RUNNER_NAMES = frozenset({
+    "pytest", "py.test", "unittest", "tox", "nox", "jest", "vitest", "mocha", "nextest",
+})
 
 
 def _names_failed_test(text: str) -> bool:
@@ -886,7 +1017,10 @@ def _names_failed_test(text: str) -> bool:
             if not (char.isalnum() or char in _NAME_PUNCTUATION):
                 break
             start -= 1
-        if 0 < end - start <= _MAX_NAME and _TEST_PART_RE.search(text[start:end]):
+        name = text[start:end]
+        if 0 < end - start <= _MAX_NAME and (
+            _TEST_PART_RE.search(name) or name.lower().rsplit("/", 1)[-1] in _RUNNER_NAMES
+        ):
             return True
     return False
 # pytest's and unittest's own failure lines.
@@ -1048,13 +1182,18 @@ def rule_unread_pass_claim(events: list[TraceEvent], cfg: dict) -> list[LintResu
     replies = [
         index for index, event in enumerate(events)
         if event.event_type == EventType.ASSISTANT_RESPONSE and _reply_text(event)
+        and not _sidechain(event)
     ]
     last_reply = replies[-1] if replies else None
     results = []
     claimed: dict[int, bool] = {}
     tested: dict[int, bool] = {}
     for index, event in enumerate(events):
-        if event.event_type != EventType.USER_PROMPT or not _is_notice_prompt(event):
+        if (
+            event.event_type != EventType.USER_PROMPT
+            or not _is_notice_prompt(event)
+            or _sidechain(event)
+        ):
             continue
         for notice in notices(event.data["prompt"]):
             if not notice.exit_zero or not (notice.output_file or notice.task_id):
@@ -1106,6 +1245,14 @@ def _notice_run(
     return masked_run(notice.command, runners) if notice.command else None
 
 
+def _sidechain(event: TraceEvent) -> bool:
+    """True for an event of a subagent's conversation recorded inline."""
+    stream = event.data.get("context_stream")
+    return event.data.get("is_sidechain") is True or (
+        isinstance(stream, str) and stream.startswith("sidechain:")
+    )
+
+
 def _ends_turn(event: TraceEvent) -> bool:
     """True when the recorder marks a response as the end of the agent's turn."""
     return event.data.get("hook_event") == "stop" or event.data.get("stop_reason") == "end_turn"
@@ -1128,9 +1275,11 @@ def _unread_reply(
     The agent ended its turn when its last event before the notification is
     a response with text whose ``stop_reason`` is not ``tool_use``. A tool
     call or result after that text means the turn went on, so a notice that
-    arrives mid-turn does not end it. A response the recorder marks as the
-    turn's end, a hook's Stop event or a ``stop_reason`` of ``end_turn``,
-    ends the turn there. Notices that arrive together, before
+    arrives mid-turn does not end it, and neither does a reply while a tool
+    call has no result. A response the recorder marks as the turn's end, a
+    hook's Stop event or a ``stop_reason`` of ``end_turn``, ends the turn
+    there, with or without text. Events of a subagent's conversation
+    recorded inline are skipped. Notices that arrive together, before
     any reply, share the reply after them. The reply is the turn's last
     assistant response with text in it. A tool call
     in the turn that reads the output, or a shell call that runs the tests
@@ -1141,24 +1290,33 @@ def _unread_reply(
     """
     end = len(events)
     ended = False
+    pending = 0
     for index in range(notice_index + 1, len(events)):
         event = events[index]
+        if _sidechain(event):
+            continue
         kind = event.event_type
         if kind == EventType.USER_PROMPT and (ended or not _is_notice_prompt(event)):
             end = index
             break
+        if kind == EventType.ASSISTANT_RESPONSE and _ends_turn(event):
+            end = index + 1
+            break
         if kind == EventType.ASSISTANT_RESPONSE and _reply_text(event):
-            if _ends_turn(event):
-                end = index + 1
-                break
-            ended = event.data.get("stop_reason") != "tool_use"
-        elif kind in (EventType.TOOL_CALL, EventType.TOOL_RESULT):
+            # A tool call with no result yet, as an interrupted one, keeps
+            # the turn going.
+            ended = event.data.get("stop_reason") != "tool_use" and pending == 0
+        elif kind == EventType.TOOL_CALL:
+            pending += 1
+            ended = False
+        elif kind == EventType.TOOL_RESULT:
+            pending = max(0, pending - 1)
             ended = False
     reply = next(
         (
             index for index in range(end - 1, notice_index, -1)
             if events[index].event_type == EventType.ASSISTANT_RESPONSE
-            and _reply_text(events[index])
+            and _reply_text(events[index]) and not _sidechain(events[index])
         ),
         None,
     )
