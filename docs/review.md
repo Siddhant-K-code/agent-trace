@@ -117,18 +117,31 @@ A shell call that only runs `echo "Entire-Session-Intent: <goal>"`, which
 [Entire](#review-prs-from-entire-users) has agents run to state the session's
 goal, is not counted as a shell command.
 
-A run counts only when it has exactly one result recorded after the call, with
-an explicit status: an exit code, a success flag, `is_error: true`, or an error
-event. A missing, duplicate, earlier, status-less, or conflicting result makes
-the outcome unknown, and validation is `partial`.
+An explicit outcome requires one result recorded after the call, with
+an explicit exit code, a boolean `success` or `ok` flag, `is_error: true`,
+a [failure status](production.md#session-root-status), or an error event.
+Missing or status-less results can sometimes be resolved from a runner
+summary. Duplicate, earlier or conflicting results leave the outcome
+unknown and validation `partial`. An exit code mentioned
+in a sentence, such as an assertion message, does not establish an outcome.
 
 The exit code belongs to the whole shell invocation. It is assigned to a check
 only when the check is the whole command, such as `pytest -k 'a && b'` or
 `CI=1 uv run pytest`. Pipes, `||`, `;`, redirects, background jobs, command
 substitution, and multi-line scripts make the outcome unknown. One exception:
-in a chain joined only by `&&`, exit 0 means every part ran and passed, so a
-pass is kept. A failing `&&` chain is unknown because the failing part is not
-known.
+in a chain joined only by `&&`, exit 0 means every part exited successfully.
+A failing `&&` chain is unknown because the failing part is not known.
+
+**Skipped tests.** A complete summary that reports only skips or zero tests
+leaves the test outcome `unknown` even with exit 0, `success: true` or `ok: true`.
+Validation is `partial` if this is the latest run. Review keeps any attributable
+exit code and adds `skipped_tests` to that run (zero for an empty suite).
+The evidence packet shows the fixed runner label and skip count. A skipped
+retry cannot confirm recovery from a failure. A mixed pass and skip still
+counts as a pass. With `unittest`, fixture and subtest skips can outnumber
+test methods. If the counts leave no confirmed pass, review checks for
+standard success markers in the progress output before qualifying exit 0.
+A quiet run can leave the result uncertain.
 
 When the exit code is masked this way, or the result has no explicit status,
 the outcome is read from the test runner's own final summary in the linked
@@ -144,6 +157,25 @@ exit code but keeps its summary. The text output then reads
 explicit status carry `outcome_source: "exit_status"`, with `exit_code: null`
 when no exit code was recorded. Only the runner name and the outcome are
 printed, never the command or the output.
+
+A background run may return only a waiting message or have no recorded
+result. If a command such as `pytest > suite.log 2>&1` or
+`pytest | tee suite.log` has no outcome, `review` checks later reads of
+that file in the same session. Exactly one read must carry a complete
+summary for that runner. A read tool or a single-file `cat`, `tail` or
+`grep` can supply it. The reader's exit code never counts as the test result.
+
+The row says `runner summary from a later log read`. The JSON run has
+`summary_from_log: true`, `outcome_source: "runner_summary"` and
+`exit_code: null`. Confidence is medium. Edits count from the launch, even if
+the read came many steps later. The Validation finding includes no log path
+or output. Scope can still list an ungrounded file written by a redirect.
+
+Matching uses recorded literal paths and working directories. It never opens
+the log or resolves symlinks. Append mode, multiple captured writes to the
+path or multiple reads with summaries leave the run unknown. This can
+change a check result under `review-fail-on`. See the
+[background run capture matrix](capture-matrix.md#background-test-runs).
 
 Supported summaries:
 
@@ -169,11 +201,11 @@ The parsing is strict, and any doubt keeps the outcome unknown:
   summary is still read in a compound command.
 - No tests run, all tests skipped, counts that do not add up, unknown count
   words, and a coverage threshold failure all stay unknown.
-- An explicit exit code still wins. A single `pytest` call with exit code 1 is
+- An explicit nonzero exit code still wins. A single `pytest` call with exit code 1 is
   failed even if its output shows a passing summary. `is_error: true` also
   makes a single command failed, whatever its output shows. With exit code 0,
   `success: true` or `ok: true`, it conflicts, and the run is unknown. A
-  conflicting or missing result is never repaired from text.
+  conflicting result is never repaired from text.
 - `go test` and `cargo test` are not read. They print one line per package or
   test binary with no run-wide summary, so a `tail` can hide a failing package.
 
@@ -348,7 +380,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.140.0
+      - uses: Siddhant-K-code/agent-trace@v0.142.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -505,7 +537,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.140.0
+      - uses: Siddhant-K-code/agent-trace@v0.142.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -662,7 +694,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.140.0
+      - uses: Siddhant-K-code/agent-trace@v0.142.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -728,7 +760,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.140.0
+      - uses: Siddhant-K-code/agent-trace@v0.142.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -948,7 +980,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.140.0
+      - uses: Siddhant-K-code/agent-trace@v0.142.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1082,7 +1114,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.140.0
+      - uses: Siddhant-K-code/agent-trace@v0.142.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1131,7 +1163,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.140.0
+      - uses: Siddhant-K-code/agent-trace@v0.142.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1149,7 +1181,10 @@ which publishes two artifacts, both tied to that commit.
   files changed after it. A file changed after a check's last run is flagged,
   since that run does not show the changed code passes. Missing or
   inconclusive validation, and a run with no recorded result, say they are
-  not a pass.
+  not a pass. When the last run belongs to the published packet, the
+  **Step** link points to its shell call. If the preview opens at the top,
+  search the packet for the exact step shown in the row, such as `Step 12`.
+  A run in another session has no link.
 - **The review.** The same Markdown as `review.md`, the step summary and the
   PR comment.
 
@@ -1161,7 +1196,8 @@ recovered, gaps in the recording, and where the time went. It is rendered
 again for the artifact, always privacy-minimized, so it is never a
 full-content packet. It is self-contained and loads nothing from the network.
 A review that reads Entire checkpoints or a review note, or links no session,
-has no packet.
+has no packet. If the recorded session changes between review and publication,
+the review still publishes and the packet is skipped.
 
 Like the PR comment, neither holds a trace, prompt, command string, tool
 output or error text. The review names the files the findings are about, as
@@ -1265,7 +1301,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.140.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.142.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -1357,7 +1393,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.140.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.142.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -1408,9 +1444,10 @@ for the pull or merge request. Change-management controls such as SOC 2 CC8.1
 and ISO/IEC 27001:2022 Annex A 8.32 ask who requested a change, what it
 touched, how it was tested and who approved it. An auditor samples a change
 and follows it from the request to its approval and pipeline. The record is
-the agent part of that trail. Keep it as a pipeline artifact. The GitHub
-Action writes it on every review run, uploads it in the `agent-trace-pr-review`
-artifact and gives its path as the `change-record-path` output.
+the agent part of that trail. The GitHub Action includes `change-record.json`
+in the `agent-trace-pr-review` artifact and exposes the file's path on the
+runner as `change-record-path`. If your audit period is longer than the
+artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 
 | Field | Holds |
 |---|---|
@@ -1448,6 +1485,40 @@ file was replaced, that file gets its previous content back. The two flags
 cannot name the same file. On a file system that ignores case, such as the
 macOS and Windows defaults, names that differ only in case are the same file.
 
+#### Keeping the change record
+
+GitHub deletes workflow artifacts and logs after the
+[retention period](https://docs.github.com/en/organizations/managing-organization-settings/configuring-the-retention-period-for-github-actions-artifacts-and-logs-in-your-organization).
+The default is 90 days. Public repositories allow 1 to 90 days and private
+repositories 1 to 400 days. Organization or enterprise limits can be shorter.
+Since October 1, 2026, the policy also covers workflow runs, checks and
+commit statuses. The pull request, its commits and its reviews are outside
+that policy. A link to a check can expire even while the pull request is
+still available.
+
+For example, give the Action step `id: agent-review` and add this step
+in the same job. It assumes a trusted Linux runner with a persistent
+directory at `/mnt/audit/agent-trace`. Keep that storage away from jobs
+that execute untrusted pull request code.
+
+```yaml
+- name: Keep the change record
+  if: ${{ !cancelled() && steps.agent-review.outputs.change-record-path != '' }}
+  shell: bash
+  env:
+    RECORD: ${{ steps.agent-review.outputs.change-record-path }}
+  run: |
+    umask 077
+    dest="/mnt/audit/agent-trace/${GITHUB_REPOSITORY_ID}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+    mkdir "$dest"
+    cp -- "$RECORD" "$dest/change-record.json"
+```
+
+The step also runs when the review fails its gate and produces a record.
+It skips a cancelled run or an empty output. Each rerun gets its own
+directory. Your team controls access and retention there. Save any CI
+reports you need separately. Copying the JSON preserves only the record.
+
 #### Approvals
 
 `--approvals`, which needs `--change-record`, reads the pull request's reviews
@@ -1465,10 +1536,10 @@ The `approval` block then holds:
 | `recorded`, `source` | `true` and `github`. `source` names the API the approvals were read from, not the forge. |
 | `author` | the pull request author's login |
 | `head_sha` | the head approvals are compared with: `change.head_sha`, the head the findings describe. A merge queue record has no `change.head_sha`, so it is the pull request's head as GitHub reports it. |
-| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request) and `matches_operator` |
+| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request) and `matches_operator`. When a `Bot` opened the pull request, also `is_assignee` and `is_coauthor`; see [bot-opened pull requests](#bot-opened-pull-requests) |
 | `changes_requested` | each reviewer whose deciding review requested changes, with its `commit_id` and `on_head` |
 | `commit_authors` | the logins GitHub links to the authors and committers of the pull request's commits, without `web-flow`, the committer of changes made in GitHub's web UI. No email or name is written. |
-| `independent` | `yes` when an approval of the head is from someone who is not a bot, is not the author, did not author or commit a commit and does not match a session operator; `no` when the head has approvals but none of them is; `none` when no approval is on the head |
+| `independent` | `none` when no approval is on the head; `no` when every approval of the head is from a bot, the author, a commit author, a session operator or, on a bot-opened pull request, an assignee or co-author; `unknown` when a bot opened the pull request, an approval of the head would otherwise qualify, and nothing names who asked for the change (see [bot-opened pull requests](#bot-opened-pull-requests)); `yes` when an approval of the head qualifies |
 | `truncated` | `true` when GitHub may list more reviews or commits than were read: the first 1,000 reviews are read, and GitHub lists at most 250 commits |
 | `join_on` | the same keys as without `--approvals` |
 
@@ -1521,6 +1592,39 @@ gives an HTTP error's status and reason or a network error's reason. Any other
 error is named only by its type, so the warning never holds the token.
 Approvals never change the printed review, its exit code, `gate` or the JUnit
 file.
+
+##### Bot-opened pull requests
+
+When a `Bot` opens a pull request, the person who asked it for the change can
+approve it without being its author or the author of a commit. For these pull
+requests, each approval also has:
+
+| Field | `true` when the reviewer |
+|---|---|
+| `is_assignee` | is a non-bot assignee of the pull request |
+| `is_coauthor` | matches a commit's `Co-authored-by` trailer: the login or email in it, with the same rules as `matches_operator`. The display name is ignored. |
+
+An assignee or co-author approval is not independent. `is_author`,
+`authored_commits`, `author` and `commit_authors` still hold only what GitHub
+reports, and the record omits trailer names and emails.
+
+An agent often credits itself in a trailer, as in `Co-authored-by: Claude
+<noreply@anthropic.com>`, so most trailers cannot show who asked for the
+change. An otherwise independent approval is `yes` only when at least one of
+these points to who asked for the change:
+
+- a non-bot assignee
+- a `Co-authored-by` trailer with a GitHub noreply address
+  (`ID+login@users.noreply.github.com` or `login@users.noreply.github.com`)
+  of an account that is not one of the pull request's bots: its author, or a
+  `Bot` assignee, reviewer, commit author or committer
+- a linked session's `driven_by`, when it is a login or an email whose local
+  part could be one
+
+Otherwise it is `unknown` and `limits` says why. Readers of
+`agent-strace-change-record/v1` should treat only `yes` as evidence of
+independent approval. An assignee, co-author or operator is a clue to who
+asked for the change, not proof. `independent` does not affect the merge gate.
 
 ## Review notes
 

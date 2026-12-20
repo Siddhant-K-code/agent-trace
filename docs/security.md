@@ -69,6 +69,15 @@ For capture without prompts, responses, or tool input and output, use `agent-str
 
 Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files, Codex rollouts and Claude Code Action execution files. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
 
+### Local gh-aw firewall grades
+
+[`import --grade-firewall`](gh-aw.md#grade-firewall-evidence-locally) reads
+the original gh-aw session in memory without creating a trace or sending
+telemetry. It computes aggregate results from the recorded evidence. It
+ignores embedded grader messages and never executes workflow code. Keep the
+input file private. Counts in the report can reveal request volume, and
+file integrity checks alone cannot authenticate the producer.
+
 ### Copilot transcript enrichment
 
 [`agent-strace import --enrich`](commands.md#enriching-a-copilot-hook-session) adds token usage and missing tool outcomes from a Copilot `events.jsonl` to the session its hooks captured. By default it adds metadata only: models, token counts, message IDs and tool outcomes without their text. Two options are **content-bearing**: they store the model's response text and tool outcome text, which can quote prompts, files and command output. Leave them off where prompts and responses must not be stored.
@@ -162,8 +171,10 @@ Run `agent-strace share <session-id> --dry-run` to review the selected
 disclosure boundary without values.
 
 Minimized packets replace event, parent, and annotation identifiers with
-packet-local references. Annotation labels and notes marked `--shareable` are
-included verbatim and should be reviewed before sharing.
+packet-local references. Recognized checks show a fixed runner label such as
+`pytest`, the check kind and its outcome. These labels omit command text,
+arguments, paths, test names and output. Annotation labels and notes marked
+`--shareable` are included verbatim and should be reviewed before sharing.
 
 Full replay content requires `--include-content`:
 

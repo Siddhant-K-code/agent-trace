@@ -255,8 +255,9 @@ def _mtime(path: Path) -> float:
 
 
 def default_copilot_dir() -> str:
-    """Copilot's config directory: ``$COPILOT_HOME`` when set, else ``~/.copilot``."""
-    return os.environ.get("COPILOT_HOME", "").strip() or "~/.copilot"
+    """Use a nonblank ``$COPILOT_HOME`` verbatim for both setup and discovery."""
+    home = os.environ.get("COPILOT_HOME", "")
+    return home if home.strip() else "~/.copilot"
 
 
 def discover_copilot_sessions(copilot_dir: str) -> list[Path]:

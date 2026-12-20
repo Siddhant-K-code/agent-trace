@@ -59,6 +59,24 @@ def _report(events, health=None, sessions=("s1",)):
 
 
 class TestInsights(unittest.TestCase):
+    def test_model_error_cannot_be_cleared_by_an_exit_code(self):
+        events = [
+            _event(EventType.LLM_REQUEST, 1, "m"),
+            _event(EventType.ERROR, 2, "e", parent_id="m", exit_code=0, error="SECRET-ERROR"),
+        ]
+        markdown = render_markdown(_report(events))
+        self.assertIn("1 error recorded", markdown)
+        self.assertNotIn("No failures recorded", markdown)
+        self.assertNotIn("SECRET-ERROR", markdown)
+
+    def test_copilot_footer_supplies_only_the_exit_code(self):
+        events = _events()
+        events[8].data = {"result": "SECRET-ERROR\n<shellId: 0 completed with exit code 7>"}
+        markdown = render_markdown(_report(events))
+        self.assertIn("| 7 | **Still failing** |", markdown)
+        self.assertNotIn("SECRET-ERROR", markdown)
+        self.assertNotIn("shellId", markdown)
+
     def test_no_trace_content_reaches_the_markdown(self):
         markdown = render_markdown(_report(_events()))
         for secret in SECRETS:
@@ -71,7 +89,7 @@ class TestInsights(unittest.TestCase):
         lead, _ = insight_lines({"s1": (SessionMeta(), _events())}, ["s1"], [_health()])
         self.assertEqual(lead, [
             "**At a glance.** Claude Code session, 31 s. 2 turns. 3 tool calls. "
-            "1 step still failing at the end.", "",
+            "1 step still failing at the end. Outcome not recorded for 1 step.", "",
         ])
 
     def test_a_failure_a_later_try_fixed_shows_as_recovered(self):
@@ -162,7 +180,7 @@ class TestInsights(unittest.TestCase):
     def test_an_error_on_its_own_is_listed_as_an_error(self):
         events = _events(fail_last=False) + [_event(EventType.ERROR, 32, "x1", message="SECRET-ERROR")]
         markdown = render_markdown(_report(events))
-        self.assertIn("<summary>⚠️ What failed, then recovered: 1 step, 1 error recorded</summary>", markdown)
+        self.assertIn("<summary>❌ What failed: 1 error recorded, 1 recovered</summary>", markdown)
         self.assertIn("| `Error` | 2 | ", markdown)
         self.assertIn("| Error recorded |", markdown)
         self.assertNotIn("SECRET-ERROR", markdown)
@@ -171,6 +189,15 @@ class TestInsights(unittest.TestCase):
         events = _events()[:3] + [_event(EventType.ERROR, 4, "x1", message="SECRET-ERROR")]
         markdown = render_markdown(_report(events))
         self.assertIn("<summary>❌ What failed: 1 error recorded</summary>", markdown)
+        self.assertIn("| Error recorded |", markdown)
+
+    def test_source_events_cannot_claim_a_minimized_operation_or_outcome(self):
+        events = _events()[:4]
+        events[2].data.update(content_omitted=True, operation_ref="same", tool_use_id="A")
+        events[3].data.update(content_omitted=True, operation_ref="same", tool_use_id="B",
+                              outcome="succeeded")
+        markdown = render_markdown(_report(events))
+        self.assertIn("1 error recorded. Outcome not recorded for 1 step.", markdown)
         self.assertIn("| Error recorded |", markdown)
 
     def test_findings_table_marks_status_and_folds_sources(self):

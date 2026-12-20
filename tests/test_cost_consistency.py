@@ -57,21 +57,22 @@ from agent_trace.tenancy import enumerate_trace_stores
 
 try:
     from test_capture_matrix_fixtures import (
-        FIXTURES,
+        CODEX_0_167_FIXTURE,
         load_fixture,
         matcher_applies,
         registered_hooks,
     )
 except ImportError:  # pragma: no cover - package-style test discovery
     from tests.test_capture_matrix_fixtures import (
-        FIXTURES,
+        CODEX_0_167_FIXTURE,
         load_fixture,
         matcher_applies,
         registered_hooks,
     )
 
 
-# `agent-strace cost <session>` for the three fixture sessions.
+# These exact costs and the dataset cutoff below belong to the synthetic
+# token counts in the 0.167 recording. New capture runs use different counts.
 FIXTURE_COSTS = (0.0035202, 0.0037002, 0.0100380)
 
 
@@ -95,7 +96,7 @@ class TestCostSurfacesMatchCostCommand(unittest.TestCase):
         trace_dir = str(cls.tmp / ".agent-traces")
         os.environ["AGENT_TRACE_DIR"] = trace_dir
         registered = registered_hooks("codex")
-        for scenario in load_fixture(FIXTURES["codex"])["scenarios"].values():
+        for scenario in load_fixture(CODEX_0_167_FIXTURE)["scenarios"].values():
             for hook in scenario["hooks"]:
                 event, payload = hook["event"], hook["payload"]
                 if event not in registered or not matcher_applies(

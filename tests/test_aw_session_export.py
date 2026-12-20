@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -31,6 +32,7 @@ from agent_trace.jsonl_import import import_jsonl
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
 
+EXTERNAL_PRODUCER = Path(__file__).parent / "fixtures" / "aw_session" / "uas-external-producer.jsonl"
 T0 = 1797393700.0  # 2026-12-16T04:01:40Z
 
 
@@ -362,6 +364,170 @@ class TestRoundTrip(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+    def _round_trip(self, source):
+        store = TraceStore(str(self.tmp / "traces"), use_workspace_env=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            sid = import_jsonl(str(source), store=store)
+        raw, _ = session_to_aw_session(store.load_events(sid), store.load_meta(sid))
+        self.assertEqual(verify(raw).state, VALID)
+        return raw
+
+    def _with_second_request(self, **usage):
+        # A second request makes the two token grades sensitive to the input count.
+        header, first = _records(EXTERNAL_PRODUCER.read_bytes())[:2]
+        second = {
+            "type": "usage.report",
+            "data": {"provider": "anthropic", "usage": {
+                "inputTokens": 3, "outputTokens": 10, **usage,
+            }},
+            "provenance": {**first["provenance"], "index": 1},
+        }
+        source = self.tmp / "aw_session.jsonl"
+        source.write_bytes(b"".join(canonical_json(r).encode() + b"\n" for r in (header, first, second)))
+        return source
+
+    def test_upstream_external_producer(self):
+        records = _records(self._round_trip(EXTERNAL_PRODUCER))
+        usage = next(r["data"] for r in records if r["type"] == "usage.report")
+        self.assertEqual(usage["usage"], {
+            "inputTokens": 120, "inputTokensIncludeCache": True,
+            "outputTokens": 24, "totalTokens": 144,
+        })
+        self.assertEqual(usage["durationMs"], 480)
+        start, complete = [r["data"] for r in records if r["type"].startswith("tool.execution_")]
+        self.assertEqual(start["toolCallId"], complete["toolCallId"])
+        self.assertIs(complete["success"], False)
+        self.assertEqual(complete["error"], "File not found")
+
+    def test_request_without_usage_is_still_a_request(self):
+        raw = self._round_trip(EXTERNAL_PRODUCER.with_name("codex_engine.jsonl"))
+        reports = [r["data"] for r in _records(raw) if r["type"] == "usage.report"
+                   and r["provenance"]["phase"] == "agent"]
+        self.assertEqual([r["requestId"] for r in reports], ["r-1", "r-2", "r-3"])
+        self.assertEqual(reports[-1]["usage"], {})
+        self.assertNotIn("durationMs", reports[-1])
+        source = self._with_second_request()
+        rows = _records(source.read_bytes())
+        del rows[-1]["data"]["usage"]
+        source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        reports = [r["data"] for r in _records(self._round_trip(source)) if r["type"] == "usage.report"]
+        self.assertEqual([r["usage"].get("inputTokens") for r in reports], [120, None])
+
+    def test_legacy_missing_usage_and_invalid_flag(self):
+        events = [TraceEvent(EventType.ASSISTANT_RESPONSE, T0, data={
+            "source_type": "firewall.token_usage", **extra,
+        }) for extra in [
+            {"http_status": 503},
+            {"native_usage": {"inputTokens": 10, "outputTokens": 1, "inputTokensIncludeCache": 1}},
+        ]]
+        raw, _ = session_to_aw_session(events)
+        reports = [r["data"]["usage"] for r in _records(raw) if r["type"] == "usage.report"]
+        self.assertEqual(reports, [{}, {"outputTokens": 1}])
+
+    def test_detection_firewall_does_not_hide_main_agent_reports(self):
+        source = self._with_second_request(inputTokensIncludeCache=True)
+        detection = {"type": "firewall.token_usage", "data": {"usage": {"outputTokens": 7}},
+                     "provenance": {"component": "firewall", "phase": "detection",
+                                    "path": "detection/usage.jsonl", "index": 0}}
+        source.write_bytes(source.read_bytes() + canonical_json(detection).encode() + b"\n")
+        out = _records(self._round_trip(source))
+        phases = [r["provenance"]["phase"] for r in out if r["type"] == "usage.report"]
+        self.assertEqual(phases, ["agent", "agent", "detection"])
+
+    def test_cache_observations_survive_round_trip(self):
+        read = {"cacheReadInputTokens": 25589}
+        write = {"cacheCreationInputTokens": 689}
+        split = {"inputTokensIncludeCache": False}
+        inclusive = {"inputTokensIncludeCache": True}
+        zeros = {"cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
+        base = {"inputTokens": 3, "outputTokens": 10}
+        cases = [
+            ({**split, **read}, {**base, **split, **read}),
+            ({**split, **write}, {**base, **split, **write}),
+            ({"cacheReadInputTokens": 0}, {**base, "cacheReadInputTokens": 0}),
+            ({}, base),
+            ({**split, **zeros}, {**base, **inclusive, **zeros, "totalTokens": 13}),
+            (inclusive, {**base, **inclusive, "totalTokens": 13}),
+            ({**read, **write}, {**base, **inclusive, **read, **write,
+                                 "inputTokens": 26281, "totalTokens": 26291}),
+            ({**read, **write, "overflowedTokens": ["cacheReadInputTokens"]}, {**base, **write}),
+            ({**read, **write, "overflowedTokens": ["cacheCreationInputTokens"]}, {**base, **read}),
+            ({**read, **write, "cacheReadTokens": 5, "overflowedTokens": ["cacheReadInputTokens"]},
+             {**base, **write}),
+            ({**read, **write, "overflowedTokens": "cacheReadInputTokens"}, {"outputTokens": 10}),
+            ({"overflowedTokens": ["inputTokens", "outputTokens"]}, {}),
+            ({**read, "cacheCreationInputTokens": 2**53}, {**base, **read}),
+            ({**read, "cacheCreationInputTokens": 2**53 - 1},
+             {**base, **read, "cacheCreationInputTokens": 2**53 - 1}),
+            ({**read, **write, "inputTokensIncludeCache": "false"},
+             {"outputTokens": 10, **read, **write}),
+            ({"cacheReadInputTokens": None, "cacheReadTokens": 9, **write}, {**base, **write}),
+            ({"inputTokens": 3.0, "input_tokens": 7, "input_tokens_include_cache": True,
+              **read, **write, **split},
+             {**base, **inclusive, **read, **write, "inputTokens": 26281, "totalTokens": 26291}),
+        ]
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                raw = self._round_trip(self._with_second_request(**fields))
+                first, second = [r["data"] for r in _records(raw) if r["type"] == "usage.report"]
+                self.assertEqual(first["usage"]["totalTokens"], 144)
+                self.assertEqual(second["provider"], "anthropic")
+                self.assertEqual(second["usage"], expected)
+
+    def test_older_import_uses_original_counts_instead_of_stale_cost(self):
+        event = TraceEvent(EventType.ASSISTANT_RESPONSE, T0, data={
+            "source_type": "firewall.token_usage", "provider": "anthropic",
+            "native_usage": {"inputTokens": 3, "cacheReadInputTokens": 25589,
+                             "cacheCreationInputTokens": 689, "extra": 42},
+            "usage": {"input_tokens": 0, "cache_read_input_tokens": 25589,
+                      "cache_creation_input_tokens": 689},
+        })
+        raw, _ = session_to_aw_session([event])
+        report, = [r["data"] for r in _records(raw) if r["type"] == "usage.report"]
+        self.assertEqual(report["usage"], {
+            "inputTokens": 26281, "inputTokensIncludeCache": True,
+            "cacheReadInputTokens": 25589, "cacheCreationInputTokens": 689,
+        })
+
+    @unittest.skipUnless(os.environ.get("GH_AW_BIN"), "set GH_AW_BIN to the gh-aw v1.4.15 binary")
+    def test_gh_aw_v1_4_15_grades(self):
+        binary = Path(os.environ["GH_AW_BIN"]).resolve()
+        version = subprocess.check_output([binary, "version"], cwd=self.tmp, timeout=30)
+        self.assertEqual(version.split()[-1], b"v1.4.15")
+        (self.tmp / "grade.md").write_text(
+            "---\non: workflow_dispatch\ngraders:\n  tool-result-coverage: {}\n---\n# Grade\n",
+            encoding="utf-8",
+        )
+
+        def grade(name, raw):
+            result = json.loads(subprocess.check_output(
+                [binary, "graders", "run", "grade.md", name], input=raw, cwd=self.tmp, timeout=30,
+            ))
+            return result["status"], result["value"]
+
+        exported = self._round_trip(EXTERNAL_PRODUCER)
+        for name in ("tool-success-rate", "tool-failure-count", "tool-result-coverage"):
+            with self.subTest(grader=name):
+                self.assertEqual(grade(name, exported), grade(name, EXTERNAL_PRODUCER.read_bytes()))
+
+        failed = EXTERNAL_PRODUCER.with_name("codex_engine.jsonl")
+        exported = self._round_trip(failed)
+        for name in ("context-growth", "working-set-rebuild-factor", "execution-step-count", "execution-duration"):
+            with self.subTest(grader=name, request="503"):
+                self.assertEqual(grade(name, exported), grade(name, failed.read_bytes()))
+
+        for write, status in [(689, "pass"), (0, "pass"), (None, "unavailable")]:
+            fields = {"cacheReadInputTokens": 25589}
+            if write is not None:
+                fields["cacheCreationInputTokens"] = write
+            source = self._with_second_request(**fields)
+            exported = self._round_trip(source)
+            for name in ("context-growth", "working-set-rebuild-factor"):
+                with self.subTest(write=write, grader=name):
+                    original = grade(name, source.read_bytes())
+                    self.assertEqual(original[0], status)
+                    self.assertEqual(grade(name, exported), original)
+
     def test_gh_aw_file_survives_import_and_export(self):
         header = {"type": "session.format", "data": {"version": 1}, "provenance": {
             "component": "collector", "phase": "conclusion",
@@ -391,12 +557,7 @@ class TestRoundTrip(unittest.TestCase):
         prefix = b"".join(canonical_json(r).encode() + b"\n" for r in records)
         source = self.tmp / "aw_session.jsonl"
         source.write_bytes(prefix + checkpoint_line(prefix, len(records)))
-        store = TraceStore(str(self.tmp / "traces"), use_workspace_env=False)
-        with contextlib.redirect_stderr(io.StringIO()):
-            sid = import_jsonl(str(source), store=store)
-        raw, _ = session_to_aw_session(store.load_events(sid), store.load_meta(sid))
-        self.assertEqual(verify(raw).state, VALID)
-        out = _records(raw)
+        out = _records(self._round_trip(source))
         complete = next(r for r in out if r["type"] == "tool.execution_complete")
         self.assertEqual(complete["data"], {
             "toolCallId": "t1", "toolName": "Bash", "output": "a.py", "success": True,
@@ -404,7 +565,8 @@ class TestRoundTrip(unittest.TestCase):
         })
         usage = [r for r in out if r["type"] == "usage.report"]
         self.assertEqual([r["provenance"]["phase"] for r in usage], ["agent", "detection"])
-        self.assertEqual(usage[0]["data"]["usage"]["inputTokens"], 10)
+        self.assertEqual([r["data"]["usage"] for r in usage],
+                         [r["data"]["usage"] for r in records if r["type"] == "usage.report"])
         self.assertEqual(usage[0]["data"]["durationMs"], 900)
 
 

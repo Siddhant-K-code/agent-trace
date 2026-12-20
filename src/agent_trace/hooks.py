@@ -1149,8 +1149,16 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
     _clear_run_start(session_id)
 
 
+def _codex_review_only(provider: str, input_data: dict) -> bool:
+    """A Codex action preview has no execution or PostToolUse result."""
+    return provider == "codex" and input_data.get("review_only") is True
+
+
 def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
     """Handle PreToolUse hook event. Logs tool_call and tracks pending calls."""
+    if _codex_review_only(provider, input_data):
+        return
+
     store = _get_store()
     session_id = _resolve_session_id(input_data, provider=provider)
     if not session_id:
@@ -1247,6 +1255,11 @@ def handle_stop(input_data: dict, provider: str = "claude") -> None:
         "hook_event": "stop",
         "provider": provider,
     }
+    # Claude Code can identify the response model only after SessionStart.
+    # Its context_window_size is capacity, not recorded token usage.
+    model = input_data.get("model")
+    if provider == "claude" and isinstance(model, str) and model.strip():
+        event_data["model"] = model.strip()
     for key in (
         "turn_id",
         "permission_mode",
@@ -2066,6 +2079,10 @@ def hook_main(args: list[str]) -> None:
     }
     event = aliases.get(rest[0], rest[0])
     input_data = _normalise_payload(_read_stdin(), provider, event)
+    # Discard a preview before the duplicate backstop can claim the real
+    # call's tool_use_id or create state for a user-scope hook.
+    if event == "pre-tool" and _codex_review_only(provider, input_data):
+        return
 
     handlers = {
         "session-start": lambda d: handle_session_start(d, provider=provider),

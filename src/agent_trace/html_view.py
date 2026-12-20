@@ -33,7 +33,8 @@ from .event_data import (
 )
 from .explain import build_phases
 from .models import EventType, TraceEvent, usable_count, usable_number
-from .session_outcome import BehaviorSummary, _result_failed, behavior_analysis
+from .runner_summary import SUMMARY_RUNNERS, NoPass
+from .session_outcome import BehaviorSummary, behavior_analysis, tool_outcome, tool_result_status
 
 
 def esc(value: object) -> str:
@@ -170,6 +171,8 @@ def event_summary(event: TraceEvent) -> str:
         return str(d.get("text", ""))[:120]
     if et == EventType.ERROR:
         if d.get("content_omitted"):
+            if d.get("outcome") == "unknown":
+                return "outcome unknown; details omitted"
             return "failure recorded; details omitted"
         return str(d.get("message", d.get("error", "error")))[:120]
     if et == EventType.LLM_REQUEST:
@@ -262,7 +265,7 @@ _EFFECT_BRIEF = {
     "network": "Made a network request",
     "browser": "Used the browser",
 }
-_OUTCOMES = ("succeeded", "failed")
+_OUTCOMES = ("succeeded", "failed", "unknown")
 
 
 @dataclass
@@ -278,6 +281,8 @@ class Step:
     duration: float | None
     events: tuple[int, ...]
     outcome: str = ""
+    skipped_tests: dict[str, int] = field(default_factory=dict)
+    exited_zero: bool = False
     retry: bool = False
     recovery: bool = False
     tokens: int | None = None
@@ -291,6 +296,10 @@ class Step:
     # True for a tool call, with or without its result. A result that could
     # not be paired, or an error event, is a step but not a call.
     call: bool = False
+    # One-based position in the trace explorer, counting paired events once.
+    check_number: int = 0
+    check_failed: bool = False
+    check_conflict: bool = False
 
 
 @dataclass
@@ -344,6 +353,19 @@ class SessionView:
         return [step for turn in self.turns for step in turn.steps]
 
     @property
+    def unknown_steps(self) -> int:
+        return sum(step.outcome in ("unknown", "no result") for step in self.steps)
+
+    @property
+    def runner_failure(self) -> bool:
+        """Runner failed even though the shell did not report a failure."""
+        return any(step.check_failed and step.outcome != "failed" for step in self.steps)
+
+    @property
+    def unpaired_failures(self) -> int:
+        return sum(step.outcome == "failed" and not step.call for step in self.steps)
+
+    @property
     def duration(self) -> float:
         if self.recorded_seconds is not None:
             return self.recorded_seconds
@@ -379,6 +401,44 @@ def _duration(event: TraceEvent, end: TraceEvent | None) -> float | None:
         return max(end.timestamp - event.timestamp, 0.0)
     ms = usable_number(duration_ms_of(event))
     return ms / 1000 if ms is not None else None
+
+
+def _conflicting_status(call: TraceEvent, result: TraceEvent) -> bool:
+    from .session_outcome import tool_result_status
+    from .session_paths import is_shell_call
+
+    return is_shell_call(call) and tool_result_status(result)[2] == "conflicting status"
+
+
+def _packet_checks(data: dict) -> list[dict[str, str]]:
+    """Validate even a caller-supplied minimized packet before displaying it."""
+    checks = data.get("checks")
+    if not data.get("content_omitted") or not isinstance(checks, list):
+        return []
+    from .reviewability import _VALIDATION_PREFIXES
+
+    known = {(label, kind) for _, label, kind in _VALIDATION_PREFIXES}
+    return [
+        item for item in checks
+        if isinstance(item, dict) and isinstance(item.get("label"), str)
+        and isinstance(item.get("kind"), str) and (item["label"], item["kind"]) in known
+        and item.get("outcome") in ("passed", "failed", "unknown")
+    ]
+
+
+def _check_brief(checks: list[dict[str, str]]) -> str:
+    parts = []
+    for check in checks:
+        kind = "Test run" if check["kind"] == "test" else "Check"
+        outcome = check["outcome"]
+        if check.get("outcome_source") == "runner_summary":
+            outcome += " from runner summary"
+        elif check.get("outcome_source") == "no_exit_status":
+            outcome = "exit status not recorded"
+        elif outcome == "unknown":
+            outcome = "outcome unknown"
+        parts.append(f"{kind}: {check['label']} ({outcome})")
+    return " · ".join(parts)
 
 
 def _label(event: TraceEvent) -> tuple[str, str, bool]:
@@ -458,24 +518,24 @@ def failure_reason(data: Mapping[str, Any]) -> str:
 
 
 def _pair_operations(events: Sequence[TraceEvent], taken: set[int]) -> dict[int, int]:
-    """Pair outcomes the correlation left alone by their ``operation_ref``.
-
-    A privacy-minimized packet keeps ``operation_ref`` on a call and its
-    outcome but drops ``tool_use_id``, the only link some imports have. An
-    outcome pairs with the latest earlier unpaired call of the same ref.
-    """
-    open_calls: dict[str, list[int]] = {}
-    pairs: dict[int, int] = {}
+    """Read old minimized packets only when a ref identifies a unique pair."""
+    calls: dict[str, list[int]] = {}
+    outcomes: dict[str, list[int]] = {}
     for index, event in enumerate(events):
         ref = event.data.get("operation_ref")
-        if not isinstance(ref, str) or not ref or index in taken:
+        if not isinstance(ref, str) or not ref or not event.data.get("content_omitted"):
             continue
         if event.event_type == EventType.TOOL_CALL:
-            open_calls.setdefault(ref, []).append(index)
+            calls.setdefault(ref, []).append(index)
         elif event.event_type in (EventType.TOOL_RESULT, EventType.ERROR):
-            waiting = open_calls.get(ref)
-            if waiting:
-                pairs[waiting.pop()] = index
+            outcomes.setdefault(ref, []).append(index)
+    pairs: dict[int, int] = {}
+    for ref, indices in calls.items():
+        if len(indices) != 1 or len(outcomes.get(ref, ())) != 1:
+            continue
+        call, end = indices[0], outcomes[ref][0]
+        if call < end and call not in taken and end not in taken and not parent_id_of(events[end]):
+            pairs[call] = end
     return pairs
 
 
@@ -539,9 +599,10 @@ def build_view(
             partner[call] = index
             status_of[call] = status
     taken = set(partner) | set(partner.values())
-    for call, outcome in _pair_operations(events, taken).items():
-        partner[call] = outcome
-        taken.update((call, outcome))
+    if not content:
+        for call, outcome in _pair_operations(events, taken).items():
+            partner[call] = outcome
+            taken.update((call, outcome))
     for pairs in (_pair_models(events), _pair_subagents(events)):
         for start, end in pairs.items():
             if start not in taken and end not in taken:
@@ -598,35 +659,42 @@ def build_view(
                 step.outcome = "no result"
             else:
                 recorded = end.data.get("outcome")
-                if recorded in _OUTCOMES:
+                if not content and end.data.get("content_omitted") and recorded in _OUTCOMES:
                     step.outcome = recorded
                 elif index in status_of:
                     step.outcome = status_of[index]
-                elif end.event_type == EventType.ERROR or _result_failed(end):
-                    step.outcome = "failed"
                 else:
-                    step.outcome = "succeeded"
+                    step.outcome = tool_outcome(end, event)
+                if step.outcome == "unknown":
+                    counts = analysis.skipped_tests.get(end_index, {})
+                    if not content and end.data.get("content_omitted"):
+                        counts = end.data.get("skipped_tests", {})
+                    if isinstance(counts, dict):
+                        step.skipped_tests = {
+                            label: n for label, n in counts.items()
+                            if label in SUMMARY_RUNNERS and type(n) is int and 0 <= n < 10**15
+                        }
+                    if step.skipped_tests:
+                        step.exited_zero = tool_result_status(end)[1] == 0
             state = analysis.calls.get(index)
-            retry, recovery = data.get("retry"), data.get("recovery_attempt")
+            minimized = data if not content and data.get("content_omitted") else {}
+            retry, recovery = minimized.get("retry"), minimized.get("recovery_attempt")
             step.retry = retry if isinstance(retry, bool) else bool(state and state.retry)
             step.recovery = (
                 recovery if isinstance(recovery, bool) else bool(state and state.recovery_attempt)
             )
-            ref = data.get("operation_ref")
+            ref = minimized.get("operation_ref")
             step.ref = ref if isinstance(ref, str) and ref else (state.ref if state else "")
             if step.outcome == "failed" and end is not None:
                 step.reason = failure_reason(end.data)
-        elif event.event_type == EventType.TOOL_RESULT:
+        elif event.event_type in (EventType.TOOL_RESULT, EventType.ERROR):
             recorded = data.get("outcome")
             step.outcome = (
-                recorded if recorded in _OUTCOMES
-                else "failed" if _result_failed(event) else "succeeded"
+                recorded if not content and data.get("content_omitted") and recorded in _OUTCOMES
+                else tool_outcome(event)
             )
             if step.outcome == "failed":
                 step.reason = failure_reason(data)
-        elif event.event_type == EventType.ERROR:
-            step.outcome = "failed"
-            step.reason = failure_reason(data)
         elif step.kind == "model":
             step.tokens = (_tokens(end.data) if end is not None else None) or _tokens(data)
         turn = turn_of_event[index]
@@ -646,6 +714,15 @@ def build_view(
     succeeded_last: dict[str, int] = {}
     ordered = [step for turn in turns for step in turn.steps]
     for position, step in enumerate(ordered):
+        if content and step.call and step.outcome == "unknown" and len(step.events) == 2:
+            step.check_conflict = _conflicting_status(events[step.events[0]], events[step.events[1]])
+        if step.call and not content:
+            checks = _packet_checks(events[step.events[0]].data)
+            if checks:
+                step.check_number = position + 1
+                step.check_failed = any(check["outcome"] == "failed" for check in checks)
+                step.check_conflict = any(check.get("outcome_source") == "conflict" for check in checks)
+                step.brief = f"Step {step.check_number} · {_check_brief(checks)}"
         if step.ref and step.outcome == "succeeded":
             succeeded_last[step.ref] = position
     for position, step in enumerate(ordered):
@@ -689,19 +766,26 @@ def agent_title(name: str) -> str:
 
 
 def session_tagline(view: SessionView) -> str:
-    """Three short sentences on the session, for the cover."""
+    """Summarize the session, including gaps in tool outcome evidence."""
     turns = sum(1 for turn in view.turns if turn.prompted)
     tools = sum(1 for step in view.steps if step.call)
     behavior = view.behavior
     failed = behavior.failed_operation_count
     if behavior.unresolved_failed_operation_count:
         closing = f"{plural(behavior.unresolved_failed_operation_count, 'step')} still failing at the end."
+    elif errors := view.unpaired_failures:
+        closing = f"{plural(errors, 'error')} recorded."
+    elif view.runner_failure:
+        closing = "A runner reported a failure."
     elif failed:
         closing = f"{plural(failed, 'step')} failed, then recovered."
-    elif behavior.failure_event_count:
-        closing = f"{plural(behavior.failure_event_count, 'error')} recorded."
     else:
         closing = "No failures recorded."
+    skipped = sum(bool(step.skipped_tests) for step in view.steps)
+    if skipped:
+        closing += f" {plural(skipped, 'step')} with skipped or empty tests and no confirmed pass."
+    if unknown := view.unknown_steps - skipped:
+        closing += f" Outcome not recorded for {plural(unknown, 'step')}."
     lead = f"{plural(turns, 'turn')}." if turns else "No prompts recorded."
     return f"{lead} {plural(tools, 'tool call')}. {closing}"
 
@@ -710,8 +794,14 @@ def status_pill(view: SessionView) -> tuple[str, str]:
     behavior = view.behavior
     if behavior.unresolved_failed_operation_count:
         return f"Failed: {plural(behavior.unresolved_failed_operation_count, 'step')} still failing", "brick"
-    if behavior.failure_event_count and not behavior.recovered_operation_count:
+    if view.unpaired_failures:
         return "Failed", "brick"
+    if view.runner_failure:
+        return "Runner failure recorded", "line"
+    if view.unknown_steps:
+        if behavior.failed_operation_count:
+            return "Outcome unknown", "line"
+        return "No failures recorded", "line"
     if behavior.failed_operation_count:
         return "Recovered from failures", "sun"
     return "No failures", "green"
@@ -763,9 +853,7 @@ def render_failures(view: SessionView) -> str:
         f'<p class="fl-more">And {plural(len(failed) - len(shown), "more failed step")} in the trace.</p>'
         if len(failed) > len(shown) else ""
     )
-    # Errors not tied to a call are failures too, unless a failed call was
-    # fixed later, which the pill reports as a recovery.
-    if still or not recovered:
+    if still or errors:
         tone, title = "brick", "What failed, and why."
     else:
         tone, title = "sun", "What failed, then recovered."
@@ -1112,12 +1200,12 @@ def _failure_card(view: SessionView) -> str:
     if unresolved:
         tone = "brick"
         title = f"{plural(unresolved, 'step')} still failing at the end."
+    elif error_count := view.unpaired_failures:
+        tone = "brick"
+        title = f"{plural(error_count, 'error')} recorded."
     elif failed:
         tone = "butter"
         title = f"{plural(failed, 'step')} failed, then recovered."
-    elif behavior.failure_event_count:
-        tone = "butter"
-        title = f"{plural(behavior.failure_event_count, 'error')} recorded."
     else:
         tone = "plain"
         title = "No failed steps recorded."
@@ -1234,10 +1322,22 @@ def render_checks(view: SessionView, health: Health | None = None) -> str:
 def step_facts(view: SessionView, step: Step) -> list[tuple[str, str]]:
     """Short facts on *step* for its detail panel, as (text, tone)."""
     facts: list[tuple[str, str]] = []
-    if step.outcome == "failed":
-        facts.append(("Failed", "failed"))
+    if step.check_number:
+        facts.append((step.brief, ""))
+    if step.check_conflict:
+        facts.append(("Conflicting exit status", "warn"))
+    elif step.outcome == "failed":
+        facts.append(("Shell failed" if step.check_number else "Failed", "failed"))
     elif step.outcome == "succeeded":
-        facts.append(("Succeeded", "ok"))
+        facts.append(("Shell succeeded" if step.check_number else "Succeeded", "" if step.check_number else "ok"))
+    elif step.outcome == "unknown":
+        if step.skipped_tests:
+            if step.exited_zero:
+                facts.append(("Command exited 0", ""))
+            for label, n in step.skipped_tests.items():
+                facts.append((f"{label}: {NoPass(n).describe()}", "warn"))
+        else:
+            facts.append(("Exit status not recorded", ""))
     elif step.outcome == "no result":
         facts.append(("No result recorded", "warn"))
     if step.recovery:
@@ -1279,10 +1379,10 @@ def _row(view: SessionView, turn: Turn, step: Step, lazy: bool) -> str:
     brief_cls = "row-brief code" if step.code else "row-brief"
     # A lazy page builds each panel from EVENTS, so its rows carry what the
     # panel shows besides the events.
-    extra = ""
+    extra = f' data-check-step="{step.check_number}"' if step.check_number else ""
     if lazy:
         facts = json.dumps(step_facts(view, step), ensure_ascii=False)
-        extra = (
+        extra += (
             f' data-i="{step.events[0]}" data-ev="{",".join(str(i) for i in step.events)}"'
             f' data-kicker="{esc(_kicker(step))}" data-facts="{esc(facts)}"'
         )
@@ -1493,6 +1593,7 @@ def render_notice(content: bool) -> str:
     return (
         '<div class="notice notice-safe" role="note"><b>Privacy-minimized packet.</b> '
         "Content-rich values are omitted: prompts, responses, commands, paths and tool values. "
+        "Fixed check labels show the runner, kind and outcome without arguments or targets. "
         "Only annotations explicitly marked shareable are included.</div>"
     )
 
@@ -1679,6 +1780,7 @@ code{font:13px var(--code)}
 .row.is-selected{background:var(--pale);box-shadow:inset 4px 0 0 var(--river)}
 .row-name{font-weight:700;white-space:nowrap}
 .row-brief{color:var(--muted);font-size:13.5px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.row[data-check-step] .row-brief{white-space:normal;overflow-wrap:anywhere}
 .row-brief.code{font:12.5px var(--code)}
 .bar{grid-column:2/-1;position:relative;height:4px;border-radius:2px;background:var(--mist)}
 .bar i{position:absolute;top:0;bottom:0;min-width:3px;border-radius:2px;background:var(--river)}
@@ -1937,9 +2039,13 @@ function initExplorer(opts) {
   }
   function apply() {
     var q = search ? search.value.trim().toLowerCase() : '';
+    var step = /^step\s+(\d+)$/.exec(q);
+    var exact = step && rows.some(function (row) { return row.dataset.checkStep === step[1]; });
     var shown = 0;
     rows.forEach(function (row) {
-      var ok = !!active[row.dataset.kind] && (!q || textOf(row).indexOf(q) !== -1);
+      var matches = exact ? row.dataset.checkStep === step[1]
+        : !q || textOf(row).indexOf(q) !== -1;
+      var ok = !!active[row.dataset.kind] && matches;
       row.parentElement.classList.toggle('is-filtered', !ok);
       if (ok) shown++;
     });

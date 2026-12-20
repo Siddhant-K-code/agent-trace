@@ -14,6 +14,7 @@ from agent_trace.html_view import (
     failure_reason,
     fmt_duration,
     page,
+    render_checks,
     render_failures,
     render_glance,
     render_health_pill,
@@ -22,6 +23,7 @@ from agent_trace.html_view import (
     render_status,
     render_trace,
     session_tagline,
+    status_pill,
 )
 from agent_trace.models import EventType, TraceEvent
 
@@ -57,6 +59,51 @@ class TestBuildView(unittest.TestCase):
         self.assertEqual((step.name, step.brief, step.code), ("Bash", "pytest -q", True))
         self.assertEqual((step.outcome, step.duration, step.events), ("succeeded", 2.5, (2, 3)))
         self.assertEqual(view.step_of_event["r1"], step.key)
+        self.assertEqual(status_pill(view), ("No failures", "green"))
+
+    def test_malformed_and_unknown_check_labels_are_ignored(self):
+        for checks in ({"label": "fake"}, [None], [{"label": [], "kind": "test"}],
+                       [{"label": PAYLOAD, "kind": "test", "outcome": "passed"}],
+                       [{"label": "pytest", "kind": "test", "outcome": PAYLOAD}]):
+            events = _session()
+            events[2].data.update(content_omitted=True, checks=checks)
+            view = build_view(events, content=False)
+            self.assertFalse(any(step.check_number for step in view.steps))
+
+    def test_unknown_result_is_neutral_in_replay_and_packet(self):
+        for data, content in (({"result": "FAILED (failures=1)"}, True),
+                              ({"content_omitted": True, "outcome": "unknown", "exit_code": 0}, False)):
+            with self.subTest(content=content):
+                view = build_view(_session(data), content=content)
+                step = next(s for s in view.steps if s.call)
+                self.assertEqual(step.outcome, "unknown")
+                self.assertIn("Exit status not recorded", render_panel(view, step))
+                self.assertIn("Exit status not recorded", render_trace(view, lazy=True))
+                self.assertIn("No failures recorded. Outcome not recorded for 1 step.", session_tagline(view))
+                self.assertEqual(status_pill(view), ("No failures recorded", "line"))
+
+    def test_missing_result_and_unpaired_unknown_result_count_as_separate_steps(self):
+        events = _session()
+        events[3].parent_id = "missing"
+        events[3].data = {"result": "ok"}
+        view = build_view(events, content=True)
+        self.assertEqual([s.outcome for s in view.steps if s.outcome], ["no result", "unknown"])
+        self.assertIn("Outcome not recorded for 2 steps.", session_tagline(view))
+        self.assertEqual(status_pill(view), ("No failures recorded", "line"))
+
+    def test_uncertain_retry_leaves_the_previous_failure_visible(self):
+        events = _session({"exit_code": 1}) + [
+            _event(EventType.TOOL_CALL, 7, "c2", tool_name="Bash",
+                   arguments={"command": "pytest -q", "description": "Run the tests"}),
+            _event(EventType.TOOL_RESULT, 8, "r2", parent_id="c2", result="ok"),
+        ]
+        view = build_view(events, content=True)
+        first, retry = [step for step in view.steps if step.call]
+        self.assertFalse(first.recovered)
+        self.assertTrue(retry.recovery)
+        self.assertEqual(retry.outcome, "unknown")
+        self.assertEqual(status_pill(view)[1], "brick")
+        self.assertNotIn("then succeeded", render_failures(view))
 
     def test_a_failed_result_fails_the_step(self):
         view = build_view(_session({"result": "1 failed", "exit_code": 1}), content=True)
@@ -140,10 +187,25 @@ class TestBuildView(unittest.TestCase):
             _event(EventType.TOOL_RESULT, 8, "r2", parent_id="c2", result="ok", exit_code=0),
             _event(EventType.ERROR, 9, "x1", message="hook crashed"),
         ]
-        block = render_failures(build_view(events, content=True))
-        self.assertIn("What failed, then recovered.", block)
+        view = build_view(events, content=True)
+        block = render_failures(view)
+        self.assertIn("What failed, and why.", block)
+        self.assertIn("1 error recorded.", session_tagline(view))
+        self.assertIn("1 error recorded.", render_checks(view))
+        self.assertEqual(status_pill(view), ("Failed", "brick"))
         self.assertIn("<b>Error</b> recorded an error in turn 1", block)
         self.assertIn("then succeeded on a later try.", block)
+
+    def test_recovery_and_an_unknown_step_do_not_claim_a_known_session_outcome(self):
+        events = _session({"exit_code": 1}) + [
+            _event(EventType.TOOL_CALL, 7, "c2", **_session()[2].data),
+            _event(EventType.TOOL_RESULT, 8, "r2", parent_id="c2", exit_code=0),
+            _event(EventType.TOOL_CALL, 9, "c3", **_session()[2].data),
+            _event(EventType.TOOL_RESULT, 10, "r3", parent_id="c3", result="ok"),
+        ]
+        view = build_view(events, content=True)
+        self.assertEqual(status_pill(view), ("Outcome unknown", "line"))
+        self.assertIn("1 step failed, then recovered. Outcome not recorded for 1 step.", session_tagline(view))
 
     def test_a_result_with_no_call_is_not_a_tool_call(self):
         events = [
