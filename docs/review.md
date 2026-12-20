@@ -1609,7 +1609,8 @@ runs a file from the checkout, such as a build or a test, runs it with that
 token. That includes `issue_comment` and `workflow_run`, whose runs name no
 pull request head repository, so the Action cannot tell that they are a
 fork's. The Action's own Python and pip calls do not import modules from the
-checkout, unless the job puts the checkout on `PYTHONPATH`. GitHub also
+checkout, unless the job puts the checkout on `PYTHONPATH`: an empty entry, as
+in `PYTHONPATH=/opt/lib:`, names the working directory. GitHub also
 [blocks `pull_request_target` by default](https://github.blog/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/)
 in affected public repositories since December 2, 2026, unless an Actions
 event policy allows it.

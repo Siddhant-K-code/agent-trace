@@ -51,8 +51,35 @@ PIP = "pip|install|--disable-pip-version-check|"
 # A call to python, python3, python3.12 or /usr/bin/python3 with an option.
 PYTHON_CALL_RE = re.compile(r"(?<![\w.-])(?:[^\s\"'=(]*/)?python[0-9.]*\s+(?P<flags>-\S*)")
 # A word that could start Python another way: quoted, through a variable such
-# as $PYTHON, as py -3, or with its options on the next line.
-PYTHON_WORD_RE = re.compile(r"(?i)(?<![\w.-])py(?:thon[0-9.]*)?(?![\w-])")
+# as $PYTHON_BIN, as py -3, or with its options on the next line.
+PYTHON_WORD_RE = re.compile(r"(?i)(?<![\w.-])py(?:thon)?[0-9.]*(?![a-z0-9-])")
+# A run: key in action.yml, also as a list item, and its value.
+RUN_RE = re.compile(r"(?P<lead>\s*(?:-\s+)?)run:(?:\s+(?P<value>.*))?")
+# The one-line run: value of a step that runs one of the Action's scripts.
+SCRIPT_RUN_RE = re.compile(r'bash "\$GITHUB_ACTION_PATH/scripts/[\w.-]+\.sh"( [a-z]+)?')
+
+
+def run_steps(action: str) -> tuple[list[str], list[str]]:
+    """Return the lines of action.yml's multi-line run: values, and its one-line values."""
+    blocks: list[str] = []
+    single: list[str] = []
+    indent = None
+    for line in action.splitlines():
+        if indent is not None:
+            if not line.strip() or len(line) - len(line.lstrip()) > indent:
+                blocks.append(line)
+                continue
+            indent = None
+        match = RUN_RE.fullmatch(line)
+        if not match:
+            continue
+        value = (match.group("value") or "").strip()
+        if value in ("", "|", "|-", "|+", ">", ">-", ">+"):
+            # A block or plain multi-line scalar: lines deeper than the key.
+            indent = len(match.group("lead"))
+        else:
+            single.append(value)
+    return blocks, single
 # The lines that take the working directory off sys.path.
 DROP_CWD = 'import sys\nif sys.path and sys.path[0] == "":\n    del sys.path[0]'
 
@@ -231,9 +258,13 @@ class TestInstallScript(unittest.TestCase):
         script = SCRIPT.read_text(encoding="utf-8")
         start = script.index("DROP_CWD='")
         end = script.index("\n}\n", script.index("report() {")) + 3
+        # --help stops before install's checks, such as PEP 668's. A usage
+        # error exits 2, through runpy too.
+        checks = ("pip_install --help || exit 9\n"
+                  "pip_install --no-such-option\n[ $? -eq 2 ] || exit 8\n"
+                  "report test\n")
         result = subprocess.run(
-            # --help stops before install's checks, such as PEP 668's.
-            ["bash", "-c", script[start:end] + "pip_install --help || exit 9\nreport test\n"],
+            ["bash", "-c", script[start:end] + checks],
             cwd=work, env={"PATH": f"{real}{os.pathsep}{os.environ.get('PATH', '')}"},
             capture_output=True, text=True, timeout=60,
         )
@@ -266,18 +297,11 @@ class TestActionPython(unittest.TestCase):
                                  "resolve-inputs.sh", "team-debt.sh"])
         sources = {name: (ROOT / "scripts" / name).read_text(encoding="utf-8").splitlines()
                    for name in names}
-        inline: list[str] = []
-        indent = None
-        for line in action.splitlines():
-            if indent is not None and (not line.strip() or len(line) - len(line.lstrip()) > indent):
-                inline.append(line)
-                continue
-            indent = None
-            if re.fullmatch(r"\s*run: \|", line):
-                indent = len(line) - len(line.lstrip())
-            elif re.match(r"\s*run: ", line):
-                self.assertRegex(line, r'^\s*run: bash "\$GITHUB_ACTION_PATH/scripts/[\w.-]+\.sh"'
-                                       r"( [a-z]+)?$")
+        inline, single = run_steps(action)
+        for value in single:
+            with self.subTest(run=value):
+                self.assertIsNotNone(SCRIPT_RUN_RE.fullmatch(value), value)
+        self.assertEqual(len(single), 6)
         self.assertGreater(len(inline), 10)
         sources["action.yml"] = inline
         return sources
@@ -316,7 +340,41 @@ class TestActionPython(unittest.TestCase):
                              if not any(a <= word.start() < b for a, b in spans)]
                     if stray:
                         self.assertRegex(line, r"^\s*echo ", line)
+                        self.assertNotRegex(line, r"\$\(|`", line)
         self.assertEqual(calls, 13)
+
+    def test_the_guard_reads_every_run_form(self):
+        action = textwrap.dedent("""\
+            runs:
+              steps:
+                - run: python3 -c 'import json'
+                - run: |
+                    python3 -c 'import json'
+                - name: Plain
+                  run:
+                    python3 -c 'import json'
+                - name: Folded
+                  run: >-
+                    python3 -c 'import json'
+                - name: Script
+                  run: bash "$GITHUB_ACTION_PATH/scripts/pr-evidence.sh" check
+                  pre-run: python3 -c 'import json'
+            """)
+        blocks, single = run_steps(action)
+        self.assertEqual([line.strip() for line in blocks], ["python3 -c 'import json'"] * 3)
+        self.assertEqual(single, ["python3 -c 'import json'",
+                                  'bash "$GITHUB_ACTION_PATH/scripts/pr-evidence.sh" check'])
+        self.assertIsNone(SCRIPT_RUN_RE.fullmatch(single[0]))
+
+    def test_the_word_sweep_names(self):
+        for word in ('"$PYTHON_BIN" -c', '"$py3" -c', "python_cmd -c", "py -3 -c",
+                     '"python3" -c', "python3 \\", "$PYTHON -c", "python3.12"):
+            with self.subTest(word=word):
+                self.assertIsNotNone(PYTHON_WORD_RE.search(word))
+        for text in ("PYTHONPATH=src", "PYTHONSAFEPATH", "foo.py", "runpy", "happy",
+                     "pyproject.toml", "mypy"):
+            with self.subTest(text=text):
+                self.assertIsNone(PYTHON_WORD_RE.search(text))
 
 
 class TestActionWiring(unittest.TestCase):

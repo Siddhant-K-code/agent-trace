@@ -12,9 +12,9 @@ def plant_modules(directory: Path, marker: Path) -> None:
     that imports from its working directory fails.
     """
     body = f"open({str(marker)!r}, 'a').write(__name__ + '\\n')\nraise SystemExit(97)\n"
-    for name in ("json", "re", "math", "datetime", "runpy"):
+    for name in ("json", "re", "math", "datetime", "runpy", "typing"):
         (directory / f"{name}.py").write_text(body, encoding="utf-8")
-    for name in ("agent_trace", "pip"):
+    for name in ("agent_trace", "pip", "importlib"):
         package = directory / name
         package.mkdir()
         (package / "__init__.py").write_text(body, encoding="utf-8")
