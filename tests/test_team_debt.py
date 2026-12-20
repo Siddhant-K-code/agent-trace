@@ -256,8 +256,6 @@ class TestTeamDebt(_EntireRepo):
         self.assertNotIn("::error::", result.stdout)
         self.assertEqual(self.outputs()["cognitive-debt-status"], "unknown")
         self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
-        # The empty directory window_bounds ran in is gone.
-        self.assertEqual(list((self.tmp / "scratch").iterdir()), [])
 
     def test_window_with_too_many_commits_skips_the_import(self):
         stream = "".join(

@@ -74,27 +74,21 @@ check_fetch_mode() {
   esac
 }
 
-# Run "$@" from a new empty directory. The working directory is the
-# repository checkout, and Python puts it first on sys.path for -c, -m and a
-# script on stdin, so a module there, such as a pip/ or agent_trace/, would be
-# imported in place of the real one. -I would also keep it off, but it
-# ignores PYTHONPATH and the user site directory, where pip installs when
-# site-packages is not writable.
-in_empty_dir() {
-  local empty status=0
-  empty="$(mktemp -d)" || return 1
-  (cd "$empty" && "$@") || status=$?
-  rm -rf -- "$empty"
-  return "$status"
-}
-
 # Print the window start and end as ISO 8601 UTC times on one line. The
 # window is read with the parser cognitive-debt uses for --since. Exits 3
 # when it is not a time before now.
+#
+# The script's first lines take the working directory, the checkout, off
+# sys.path, where Python puts it first for a script on stdin, so a math.py or
+# agent_trace/ there is not imported. Modules Python loads at startup are
+# loaded before it is added. -I would also keep it off, but it ignores
+# PYTHONPATH and the user site directory.
 window_bounds() {
-  in_empty_dir python3 - "$window" <<'PY'
-import math
+  python3 - "$window" <<'PY'
 import sys
+if sys.path and sys.path[0] == "":
+    del sys.path[0]
+import math
 import time
 from datetime import datetime, timezone
 

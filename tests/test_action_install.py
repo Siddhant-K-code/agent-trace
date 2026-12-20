@@ -6,9 +6,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 
 try:
@@ -19,16 +21,15 @@ except ImportError:  # pragma: no cover - run as a package module
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "scripts" / "install-agent-strace.sh"
 
-# Stands in for python on PATH. Logs each pip call, fails the first
-# SHIM_PIN_FAILURES exact-pin installs, and answers the version query. With
-# SHIM_CWD set, it also logs its working directory and how many entries it has.
+# Stands in for python on PATH. Logs each pip call, which the script makes as
+# python -c CODE that runs pip with runpy, fails the first SHIM_PIN_FAILURES
+# exact-pin installs, and answers the version query.
 PYTHON_SHIM = """#!/bin/sh
-if [ -n "${SHIM_CWD:-}" ]; then
-  echo "$(pwd -P)|$(ls -A | wc -l | tr -d ' ')" >> "$SHIM_CWD"
-fi
 if [ "$1" = "-c" ]; then
-  echo "${SHIM_VERSION:-1.2.3}"
-  exit 0
+  case "$2" in
+    *run_module*) shift 2; set -- pip "$@" ;;
+    *) echo "${SHIM_VERSION:-1.2.3}"; exit 0 ;;
+  esac
 fi
 (IFS='|'; echo "$*") >> "$SHIM_LOG"
 case "$*" in
@@ -45,10 +46,15 @@ esac
 exit 0
 """
 
-PIP = "-m|pip|install|--disable-pip-version-check|"
+PIP = "pip|install|--disable-pip-version-check|"
 
-# A call to python or python3 with an option, as in python3 -c, -m or -.
-PYTHON_CALL_RE = re.compile(r"(?<![\w./-])python3?\s+(?P<flags>-\S*)")
+# A call to python, python3, python3.12 or /usr/bin/python3 with an option.
+PYTHON_CALL_RE = re.compile(r"(?<![\w.-])(?:[^\s\"'=(]*/)?python[0-9.]*\s+(?P<flags>-\S*)")
+# A word that could start Python another way: quoted, through a variable such
+# as $PYTHON, as py -3, or with its options on the next line.
+PYTHON_WORD_RE = re.compile(r"(?i)(?<![\w.-])py(?:thon[0-9.]*)?(?![\w-])")
+# The lines that take the working directory off sys.path.
+DROP_CWD = 'import sys\nif sys.path and sys.path[0] == "":\n    del sys.path[0]'
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
@@ -82,12 +88,10 @@ class TestInstallScript(unittest.TestCase):
         (path / "pyproject.toml").write_text('[project]\nname = "agent-strace"\n')
         return path
 
-    def run_script(self, action_path: Path | str, cwd: Path | None = None,
-                   **env: str) -> subprocess.CompletedProcess:
+    def run_script(self, action_path: Path | str, **env: str) -> subprocess.CompletedProcess:
         full_env = dict(self.env, ACTION_PATH=str(action_path), **env)
         return subprocess.run(
-            ["bash", str(SCRIPT)], cwd=cwd, env=full_env, capture_output=True, text=True,
-            timeout=60,
+            ["bash", str(SCRIPT)], env=full_env, capture_output=True, text=True, timeout=60,
         )
 
     def pip_calls(self) -> list[str]:
@@ -213,27 +217,30 @@ class TestInstallScript(unittest.TestCase):
         self.assertIn("::warning::agent-strace==0.108.1 is not on PyPI yet", result.stdout)
         self.assertIn("installed from the Action checkout (Action ref v0.108.1)", result.stdout)
 
-    def test_python_runs_from_an_empty_directory(self):
+    @unittest.skipUnless(find_spec("pip"), "pip is required")
+    def test_pip_and_the_version_query_skip_modules_in_the_checkout(self):
         # uses: ./ runs in the checkout, which could hold a pip/ of its own.
-        path = self.checkout(None)
-        plant_modules(path, self.tmp / "imported.log")
-        cwd_log = self.tmp / "cwd.log"
-        result = self.run_script(path, cwd=path, SHIM_CWD=str(cwd_log), TMPDIR=str(self.tmp))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.pip_calls(), [PIP + str(path)])
-        rows = [line.rsplit("|", 1) for line in cwd_log.read_text().splitlines()]
-        self.assertEqual(len(rows), 2)  # the install and the version query
-        for directory, entries in rows:
-            self.assertNotEqual(Path(directory), path.resolve())
-            self.assertEqual(entries, "0")
-            self.assertFalse(Path(directory).exists())
-        self.assertIn("agent-strace 1.2.3 installed", result.stdout)
-
-    def test_relative_action_path_is_installed_by_its_absolute_path(self):
-        path = self.checkout(None)
-        result = self.run_script(path.name, cwd=path.parent)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.pip_calls(), [PIP + str(path.resolve())])
+        work = self.tmp / "checkout"
+        work.mkdir()
+        marker = self.tmp / "imported.log"
+        plant_modules(work, marker)
+        real = self.tmp / "real"
+        real.mkdir()
+        (real / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        (real / "python").chmod(0o755)
+        script = SCRIPT.read_text(encoding="utf-8")
+        start = script.index("DROP_CWD='")
+        end = script.index("\n}\n", script.index("report() {")) + 3
+        result = subprocess.run(
+            # --help stops before install's checks, such as PEP 668's.
+            ["bash", "-c", script[start:end] + "pip_install --help || exit 9\nreport test\n"],
+            cwd=work, env={"PATH": f"{real}{os.pathsep}{os.environ.get('PATH', '')}"},
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(" -m pip install [options]", result.stdout)
+        self.assertIn("installed from test", result.stdout)
+        self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
 
     def test_missing_action_path_fails(self):
         result = self.run_script("")
@@ -251,27 +258,64 @@ class TestInstallScript(unittest.TestCase):
 class TestActionPython(unittest.TestCase):
     """No Python call the Action makes imports modules from the checkout."""
 
-    def test_every_python_call_is_isolated(self):
+    def sources(self) -> dict[str, list[str]]:
+        """The shell the Action runs: each script, and action.yml's run: | blocks."""
         action = (ROOT / "action.yml").read_text(encoding="utf-8")
         names = sorted(set(re.findall(r"\$GITHUB_ACTION_PATH/scripts/([\w.-]+\.sh)", action)))
         self.assertEqual(names, ["install-agent-strace.sh", "pr-evidence.sh",
                                  "resolve-inputs.sh", "team-debt.sh"])
+        sources = {name: (ROOT / "scripts" / name).read_text(encoding="utf-8").splitlines()
+                   for name in names}
+        inline: list[str] = []
+        indent = None
+        for line in action.splitlines():
+            if indent is not None and (not line.strip() or len(line) - len(line.lstrip()) > indent):
+                inline.append(line)
+                continue
+            indent = None
+            if re.fullmatch(r"\s*run: \|", line):
+                indent = len(line) - len(line.lstrip())
+            elif re.match(r"\s*run: ", line):
+                self.assertRegex(line, r'^\s*run: bash "\$GITHUB_ACTION_PATH/scripts/[\w.-]+\.sh"'
+                                       r"( [a-z]+)?$")
+        self.assertGreater(len(inline), 10)
+        sources["action.yml"] = inline
+        return sources
+
+    def test_every_python_call_is_isolated(self):
         calls = 0
-        for name in ["action.yml", *names]:
-            path = ROOT / name if name == "action.yml" else ROOT / "scripts" / name
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if line.lstrip().startswith("#"):
+        for name, lines in self.sources().items():
+            text = "\n".join(lines)
+            for number, line in enumerate(lines, 1):
+                if line.lstrip().startswith("#") or line == "PY":
                     continue
+                spans = []
                 for match in PYTHON_CALL_RE.finditer(line):
                     calls += 1
+                    spans.append(match.span())
+                    flags, rest = match.group("flags"), line[match.end():].strip()
                     with self.subTest(file=name, line=number):
-                        # -I, or a call from an empty directory, which keeps
-                        # PYTHONPATH and the user site directory.
-                        self.assertTrue(
-                            match.group("flags") == "-I"
-                            or line[:match.start()].rstrip().endswith("in_empty_dir"),
-                            line,
-                        )
+                        if flags == "-I":
+                            continue
+                        # Without -I, the code must start by taking the
+                        # working directory off sys.path: as $DROP_CWD for
+                        # -c, or as the first lines of a script on stdin.
+                        if flags == "-c":
+                            self.assertEqual(rest, '"$DROP_CWD', line)
+                            self.assertIn(f"\nDROP_CWD='{DROP_CWD}'\n", f"\n{text}\n")
+                        else:
+                            self.assertEqual(flags, "-", line)
+                            self.assertRegex(rest, r"<<'PY'$")
+                            self.assertEqual("\n".join(lines[number:number + 3]), DROP_CWD)
+                with self.subTest(file=name, line=number, words=True):
+                    # Any other python or py word is a call the regex cannot
+                    # read, unless the line prints a message.
+                    # A heredoc's PY delimiter is not a call.
+                    words = PYTHON_WORD_RE.finditer(line.replace("<<'PY'", ""))
+                    stray = [word.group() for word in words
+                             if not any(a <= word.start() < b for a, b in spans)]
+                    if stray:
+                        self.assertRegex(line, r"^\s*echo ", line)
         self.assertEqual(calls, 13)
 
 

@@ -19,9 +19,11 @@ from pathlib import Path
 
 try:
     from _no_telemetry import without_telemetry
+    from _planted_modules import plant_modules
     from test_reviewability import BRANCH, _SHIM, _good_session
 except ImportError:  # pragma: no cover - package-style test discovery
     from tests._no_telemetry import without_telemetry
+    from tests._planted_modules import plant_modules
     from tests.test_reviewability import BRANCH, _SHIM, _good_session
 
 from agent_trace.store import TraceStore
@@ -224,6 +226,15 @@ class TestAttestScript(unittest.TestCase):
         self.assertNotIn(BRANCH, text)
         self.assertNotIn("auth.py", text)
         self.assertNotIn("detail", text)
+
+    def test_the_writer_skips_modules_in_the_checkout(self):
+        _good_session(self.store)
+        marker = Path(self.tmp.name) / "imported.log"
+        plant_modules(self.work, marker)
+        checked = self.run_script(REVIEW_ATTEST="true")
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertTrue(Path(self.outputs()["attest-predicate-path"]).is_file())
+        self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
 
     def test_a_failing_record_is_signed_too(self):
         checked = self.run_script(REVIEW_ATTEST="true", REVIEW_FAIL_ON="inconclusive",

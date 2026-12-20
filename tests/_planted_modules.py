@@ -12,7 +12,7 @@ def plant_modules(directory: Path, marker: Path) -> None:
     that imports from its working directory fails.
     """
     body = f"open({str(marker)!r}, 'a').write(__name__ + '\\n')\nraise SystemExit(97)\n"
-    for name in ("json", "re", "math", "datetime"):
+    for name in ("json", "re", "math", "datetime", "runpy"):
         (directory / f"{name}.py").write_text(body, encoding="utf-8")
     for name in ("agent_trace", "pip"):
         package = directory / name

@@ -2689,6 +2689,17 @@ class TestActionScript(unittest.TestCase):
         self.assertIn("the merge group's commits are not in this clone", result.stdout)
         self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
 
+    def test_no_session_checks_skip_modules_in_the_checkout(self):
+        # With no session, the comment step asks four more python3 helpers
+        # whether anything else shows an agent.
+        marker = Path(self.tmp.name) / "imported.log"
+        plant_modules(self.work, marker)
+        checked = self.check_comment()
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertIn("No agent-trace sessions found and no external signal shows "
+                      "agent involvement; skipping PR comment.", checked.stdout)
+        self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
+
     def test_full_flow_with_spaces_and_unknown_cognitive_status(self):
         _good_session(self.store)
         prepared = self.run_script("prepare")
