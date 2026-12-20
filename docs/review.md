@@ -1104,6 +1104,7 @@ linked sessions the review names the session the packet covers.
 | `cognitive-debt-badge.json` | `agent-trace-pr-evidence` | `cognitive-debt --session SESSION --format badge` |
 | `review.json`, `review.md` | `agent-trace-pr-review` | `review --format json` and `--format markdown` |
 | `review.junit.xml`, `change-record.json` | `agent-trace-pr-review` | The `--format json` run, with `--junit FILE --change-record FILE`. Both are written when the review exits `0` or `1`, and neither when it exits `2`. See [gate merges on any forge](#gate-merges-on-any-forge) and [change record](#change-record). |
+| `change-record.sigstore.json` | `agent-trace-pr-review` | With `review-attest`, the Sigstore bundle of the record's attestation. See [sign the change record](#sign-the-change-record). |
 
 The review table links the evidence packet only when the upload returned a URL.
 Otherwise it says the file is local and not uploaded, or not generated. A
@@ -1447,6 +1448,96 @@ refused before either is written, and if a rename still fails after the other
 file was replaced, that file gets its previous content back. The two flags
 cannot name the same file. On a file system that ignores case, such as the
 macOS and Windows defaults, names that differ only in case are the same file.
+
+#### Sign the change record
+
+`integrity.record_sha256` shows that the record is consistent, not who wrote
+it: anyone who edits the record can compute the digest again. Set
+`review-attest: "true"` to sign the record with
+[`actions/attest`](https://github.com/actions/attest) after the check writes
+it. An auditor who gets the file later can then check that it is the file a
+workflow run in this repository wrote, unchanged:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+  attestations: write
+
+# ...
+      - uses: Siddhant-K-code/agent-trace@v0.140.0
+        with:
+          review-attest: "true"
+```
+
+```bash
+gh attestation verify change-record.json --repo OWNER/REPO \
+  --predicate-type https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1 \
+  --signer-workflow OWNER/REPO/.github/workflows/agent-review.yml
+```
+
+The attestation is a custom
+[in-toto](https://github.com/in-toto/attestation/tree/main/spec/v1)
+statement. Its subject is `change-record.json` and its SHA-256 digest, the
+digest of the file's bytes, which `gh attestation verify` compares with the
+file you give it. Its predicate type is
+`https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1`,
+an identifier that does not need to resolve. The `/v1` changes if the
+predicate's fields change. The predicate holds:
+
+| Field | Holds |
+|---|---|
+| `record` | the record's `schema` and its `integrity.record_sha256` |
+| `change` | `forge`, `ci`, `repository`, `id`, `url`, `head_sha`, `event` and `pipeline_url` from the record's `change` |
+| `gate` | `result` and `exit_code` from the record's `gate` |
+| `generated_by` | the `tool` and `version` that wrote the record |
+
+The subject digest binds the whole file, so the predicate repeats nothing
+else from it: no session, operator, file path or finding text. On a public
+repository the attestation is public. It is signed with the public-good
+Sigstore instance, and anyone can fetch it from the GitHub API by the file's
+digest. The record itself stays in the `agent-trace-pr-review` artifact.
+
+The Action passes `predicate-type`, `subject-path` and `predicate-path` to
+`actions/attest` v4.2.2, pinned by commit, with the workflow token. Give the
+job `id-token: write`, to request the OIDC token Sigstore signs with, and
+`attestations: write`, to store the attestation. `artifact-metadata: write`
+is not needed: `actions/attest` uses it only for the storage record it writes
+when it pushes to a container registry, which this step does not do. Per the
+[`actions/attest` README](https://github.com/actions/attest#actionsattest),
+attestations work in public repositories on all current GitHub plans, need
+GitHub Enterprise Cloud for private and internal repositories, and are not
+supported on GitHub Enterprise Server.
+
+The step runs whenever the check wrote a record, also when the check fails,
+so a failing record is signed too. A pull request from a fork is skipped with
+a notice, except on `pull_request_target`: its token cannot request an OIDC
+token. A failed attestation, such as one without the permissions above,
+fails the step. It never changes `review-result`, `review-passed` or the
+record. The `change-record-attestation-url` and `change-record-attestation-id`
+outputs name the attestation. The step also copies the Sigstore bundle next
+to the record as `change-record.sigstore.json` and uploads it in
+`agent-trace-pr-review`, with its path in `change-record-bundle-path`. Keep
+the record and the bundle together: GitHub's docs do not say how long it
+keeps attestations, and an admin of the repository can delete them. With the
+bundle, `gh attestation verify change-record.json --bundle
+change-record.sigstore.json --repo OWNER/REPO --predicate-type ...` verifies
+the record without fetching the attestation from GitHub.
+
+What a valid attestation shows: the file is unchanged since a workflow run in
+`OWNER/REPO` signed it, and which workflow file, ref and commit that run
+used. `gh attestation verify` reads those from the signing certificate, which
+the workflow cannot change. It does not show that the review in the record is
+right. The predicate, like the record, is what that run wrote, and on
+`pull_request` runs from a branch of the repository the workflow file comes
+from the pull request's branch, so whoever can push to it can change what the
+run writes. Check the signer workflow with `--signer-workflow`.
+`--source-ref refs/heads/main` accepts only runs that used the workflow file
+from `main`, such as `push` runs on `main` and `pull_request_target` runs,
+which use the base branch's workflow file. See
+[`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify)
+for the flags.
 
 #### Approvals
 
