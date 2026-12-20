@@ -58,7 +58,10 @@ checked during release validation.
 ### Release order
 
 1. Update all core version sources and release notes in one pull request.
-2. Run the Python suite.
+2. Run the Python suite. When `action.yml` or `scripts/pr-evidence.sh`
+   changed since the last release, check that the latest `Action attest` run
+   on `main` passed: it signs a change record with `review-attest` and
+   verifies it.
 3. Run `python scripts/check_capture_matrix_freshness.py`. A stale capture
    matrix entry does not block the release: re-verify it first, or release
    knowing that the entry describes an older provider release. See

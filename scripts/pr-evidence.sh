@@ -4,8 +4,11 @@
 #   pr-evidence.sh prepare  writes the evidence packet and cognitive debt files
 #   pr-evidence.sh check    writes review.json, review.md, a JUnit report and a
 #                           change record, posts one PR comment, optionally
-#                           publishes review.md to the PR's Artifacts tab, and
-#                           exits with the check result
+#                           publishes review.md to the PR's Artifacts tab and
+#                           writes the predicate for the change record
+#                           attestation, and exits with the check result
+#   pr-evidence.sh bundle   copies the attestation bundle next to the change
+#                           record
 #
 # Inputs come from environment variables only. Values are passed to
 # agent-strace as single arguments and are never evaluated by the shell.
@@ -53,6 +56,12 @@
 #                            to the head commit; false (default). An artifact
 #                            that is not published is a warning and never
 #                            changes the result (check)
+#   REVIEW_ATTEST            true to write change-record.predicate.json, the
+#                            predicate the Action's actions/attest step signs
+#                            with change-record.json as the subject; false
+#                            (default). Forks are skipped (check)
+#   ATTEST_BUNDLE            path of the Sigstore bundle actions/attest wrote
+#                            (bundle)
 #   PR_HEAD_REPOSITORY       head repository of the pull request
 #   PR_BASE_REPOSITORY       repository running the workflow
 
@@ -69,6 +78,7 @@ strict_mode="${REVIEW_STRICT_LINKS:-false}"
 ci_mode="${REVIEW_CI_CHECKS:-false}"
 approvals_mode="${REVIEW_APPROVALS:-false}"
 artifact_mode="${PUBLISH_PR_ARTIFACT:-false}"
+attest_mode="${REVIEW_ATTEST:-false}"
 fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"
 notes_ref="refs/notes/agent-strace"
 git_ai_ref="refs/notes/ai"
@@ -90,6 +100,8 @@ review_json="$dir/review.json"
 review_md="$dir/review.md"
 review_junit="$dir/review.junit.xml"
 change_record="$dir/change-record.json"
+attest_predicate="$dir/change-record.predicate.json"
+attest_bundle="$dir/change-record.sigstore.json"
 
 emit() {
   case "$2" in
@@ -280,6 +292,131 @@ check_artifact_mode() {
       exit 2
       ;;
   esac
+}
+
+check_attest_mode() {
+  case "$attest_mode" in
+    true | false) ;;
+    *)
+      echo "::error::review-attest must be true or false."
+      exit 2
+      ;;
+  esac
+}
+
+# Succeed when this run can sign the change record. A pull request from a
+# fork gets a notice instead, on every event: a pull_request run cannot
+# request an OIDC token, and a pull_request_target run that checked out the
+# fork's code would run that code before the record is signed, under this
+# repository's identity. A pull request whose head repository is unknown, as
+# after its fork was deleted, is treated as a fork.
+attest_wanted() {
+  local head_repo="${PR_HEAD_REPOSITORY:-}"
+  [ "$attest_mode" = "true" ] || return 1
+  if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
+    echo "::notice::Skipping the change record attestation for a pull request from a fork."
+    return 1
+  fi
+  if [ -z "$head_repo" ]; then
+    case "${GITHUB_EVENT_NAME:-}" in
+      pull_request | pull_request_target | pull_request_review | pull_request_review_comment)
+        echo "::notice::Skipping the change record attestation because the pull request's head repository is unknown, as after its fork was deleted."
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+# Write the attestation predicate for change record $1 to $2: the record's
+# schema and digest, what it covers, and the gate's result, threshold,
+# failing finding names and whether the cognitive debt or disclosure check
+# failed it. Each value is checked against its known form, so a record that
+# holds anything else gets no predicate. The subject digest
+# binds the whole file, so the predicate repeats no session, operator, path
+# or finding text: on a public repository the attestation is public.
+write_attest_predicate() {
+  # -I: no module is imported from the working directory, the checkout.
+  python3 -I -c '
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        record = json.load(handle)
+    if record["schema"] != "agent-strace-change-record/v1":
+        raise ValueError("schema")
+    digest = record["integrity"]["record_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("digest")
+    change = record.get("change") or {}
+    gate = record.get("gate") or {}
+    tool = record.get("generated_by") or {}
+    threshold = gate.get("threshold") or {}
+    if not all(isinstance(part, dict) for part in (change, gate, tool, threshold)):
+        raise ValueError("section")
+    name = re.compile(r"[a-z_]{1,32}")
+    forms = {
+        "forge": r"[a-z_-]{1,32}",
+        "ci": r"[a-z_-]{1,32}",
+        "repository": r"[A-Za-z0-9._-]{1,100}(?:/[A-Za-z0-9._-]{1,100}){1,5}",
+        "id": r"[0-9]{1,20}",
+        "url": r"https://[!-~]{1,500}",
+        "head_sha": r"[0-9a-f]{40}|[0-9a-f]{64}",
+        "event": r"[a-z_]{1,64}",
+        "pipeline_url": r"https://[!-~]{1,500}",
+    }
+    def form(value, pattern):
+        if value is not None and not (isinstance(value, str) and re.fullmatch(pattern, value)):
+            raise ValueError("form")
+        return value
+    covered = {key: form(change.get(key), pattern) for key, pattern in forms.items()}
+    made_by = {
+        "tool": form(tool.get("tool"), r"[a-z_-]{1,32}"),
+        "version": form(tool.get("version"), r"[0-9A-Za-z.+-]{1,64}"),
+    }
+    def names(value):
+        if not isinstance(value, list) or len(value) > 20 or not all(
+            isinstance(item, str) and name.fullmatch(item) for item in value
+        ):
+            raise ValueError("names")
+        return value
+    def word(value):
+        if value is not None and not (isinstance(value, str) and name.fullmatch(value)):
+            raise ValueError("word")
+        return value
+    def fails(section):
+        value = ((gate.get(section) or {}) if section == "disclosure"
+                 else ((gate.get("artifacts") or {}).get("cognitive_debt") or {})).get("fails_check")
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("fails_check")
+        return value
+    exit_code = gate.get("exit_code")
+    if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+        raise ValueError("exit_code")
+    checked = {
+        "result": word(gate.get("result")),
+        "review_result": word(gate.get("review_result")),
+        "exit_code": exit_code,
+        "failing": names(gate.get("failing")),
+        "threshold": {
+            "fail_on": names(threshold.get("fail_on")),
+            "min_confidence": word(threshold.get("min_confidence")),
+            "findings": names(threshold.get("findings")),
+        },
+        "cognitive_debt_fails": fails("cognitive_debt"),
+        "disclosure_fails": fails("disclosure"),
+    }
+except Exception:
+    sys.exit(1)
+predicate = {
+    "record": {"schema": record["schema"], "record_sha256": digest},
+    "change": covered,
+    "gate": checked,
+    "generated_by": made_by,
+}
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    json.dump(predicate, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+' "$1" "$2"
 }
 
 # Succeed when this run can publish the review to the pull request's
@@ -728,6 +865,7 @@ check() {
   check_ci_mode
   check_approvals_mode
   check_artifact_mode
+  check_attest_mode
   check_fetch_mode
   merge_group_commits notice
   mkdir -p "$dir" || exit 2
@@ -799,7 +937,7 @@ check() {
 
   # The JSON run alone writes the gate files, so they hold the same review.
   # A run that exits 2 writes neither, so nothing is left from an earlier run.
-  rm -f "$review_junit" "$change_record"
+  rm -f "$review_junit" "$change_record" "$attest_predicate" "$attest_bundle"
   gate_args=(--junit "$review_junit" --change-record "$change_record")
   # --approvals needs --change-record, so only this run reads the approvals.
   if [ "$approvals_mode" = "true" ]; then
@@ -823,6 +961,20 @@ check() {
     agent-strace --trace-dir "$trace_dir" review --format markdown "${args[@]}" > "$review_md" || true
   fi
 
+  # The Action's actions/attest step signs the record with this predicate.
+  # A predicate that cannot be written fails the step at the end, like a
+  # failed attestation, but changes neither review-result nor the comment.
+  attest_failed=false
+  if [ "$attest_mode" = "true" ] && [ ! -s "$change_record" ]; then
+    echo "::notice::review-attest is true, but the review wrote no change record, so nothing is attested."
+  elif [ -s "$change_record" ] && attest_wanted; then
+    if ! write_attest_predicate "$change_record" "$attest_predicate"; then
+      rm -f "$attest_predicate"
+      echo "::error::The change record could not be read or holds an unexpected value, so it is not attested."
+      attest_failed=true
+    fi
+  fi
+
   case "$status" in
     0) result=pass ;;
     1) result=fail ;;
@@ -839,6 +991,9 @@ check() {
   fi
   if [ -s "$change_record" ]; then
     emit change-record-path "$change_record"
+    if [ -s "$attest_predicate" ]; then
+      emit attest-predicate-path "$attest_predicate"
+    fi
   fi
   if [ -s "$review_md" ]; then
     emit review-markdown-path "$review_md"
@@ -897,14 +1052,35 @@ check() {
   else
     emit passed false
   fi
+  if [ "$status" -eq 0 ] && [ "$attest_failed" = "true" ]; then
+    exit 2
+  fi
   exit "$status"
+}
+
+# Copy the Sigstore bundle actions/attest wrote next to the change record, so
+# the review artifact holds both and the record can be verified with
+# gh attestation verify --bundle after GitHub no longer serves the attestation.
+bundle() {
+  local source="${ATTEST_BUNDLE:-}"
+  if [ -z "$source" ] || [ ! -s "$source" ]; then
+    echo "::warning::actions/attest named no bundle file, so the review artifact has no change-record.sigstore.json."
+    return 0
+  fi
+  mkdir -p "$dir" || exit 2
+  if cp "$source" "$attest_bundle"; then
+    emit change-record-bundle-path "$attest_bundle"
+  else
+    echo "::warning::The attestation bundle could not be copied next to the change record."
+  fi
 }
 
 case "$mode" in
   prepare) prepare ;;
   check) check ;;
+  bundle) bundle ;;
   *)
-    echo "usage: pr-evidence.sh prepare|check" >&2
+    echo "usage: pr-evidence.sh prepare|check|bundle" >&2
     exit 2
     ;;
 esac
