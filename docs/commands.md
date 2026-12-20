@@ -2261,10 +2261,12 @@ Regression report with verdict. The first session is the baseline and the second
 agent-strace lint [session-id] [--all] [--since DURATION] [--strict] [--format text|json]
 ```
 Flag bad behavior patterns: tool loops, reasoning spirals, budget proximity,
-context saturation, redundant reads, error-retry loops, no-output sessions, and
-post-compaction regressions. The `post-compaction-regression` rule warns when
-re-reading, exploration, context saturation, or other lint findings increase
-after a detected compaction.
+context saturation, redundant reads, error-retry loops, no-output sessions,
+post-compaction regressions, test runs whose exit code a pipe masks, and pass
+claims made from such an exit code without reading the output (see
+[masked test exit codes](#masked-test-exit-codes)). The
+`post-compaction-regression` rule warns when re-reading, exploration, context
+saturation, or other lint findings increase after a detected compaction.
 
 `--strict` exits 1 on any WARN or ERROR. Configure rules via `.agent-strace-lint.json`.
 
@@ -2325,6 +2327,117 @@ Exit codes:
 |---|---|
 | `0` | Every rule ran on every session, with no ERROR finding (and, with `--strict`, no WARN) |
 | `1` | An ERROR finding, a WARN with `--strict`, a rule that could not run (with or without `--strict`), a refused session, or no matching session |
+
+#### Masked test exit codes
+
+In `python3 -m pytest -q 2>&1 | tail -5` the shell reports the exit code of
+`tail`, not pytest's. When a run outlasts Claude Code's Bash timeout, Claude
+Code moves it to the background and later sends a `<task-notification>` whose
+summary gives only that exit code: `Background command "python3 -m pytest -q
+2>&1 | tail -5" completed (exit code 0)`. An agent that reports a pass from it
+without reading the output can report a failing suite as passed. Two rules,
+both `WARN`, look for this:
+
+- `masked-exit-code` flags a shell tool call that runs a test runner in a
+  pipeline element other than the last, such as `pytest | tail`,
+  `npm test |& head` or `(cd web && npm test) | tail`, unless the command
+  turns on `pipefail` (`set -o pipefail`, `set -euo pipefail`,
+  `bash -o pipefail`, zsh `setopt pipefail`) or reads `$PIPESTATUS` (zsh and
+  fish `$pipestatus` count too). Either counts anywhere in the command, also
+  after the pipeline or inside a subshell. `set +o pipefail`, `-o pipefail`
+  given to another command, a comment and a word that only contains
+  `pipefail` do not count. When the call's result names a `backgroundTaskId`
+  at its top level, or starts with `Command running in background with ID:`,
+  as a Claude Code import records it, the message says the run went to the
+  background, so the agent is told only that exit code. The finding is at the
+  tool call.
+- `unread-pass-claim` flags the reply that ends the agent's turn after a user
+  prompt whose `<task-notification>` reported exit code 0 for such a command,
+  when the reply claims a pass and nothing in the turn read the result. The
+  turn runs to the next user prompt that is not a task notification, or to the
+  next task notification after the agent ended its turn, since in a `claude
+  -p` session every later prompt is a notification. The agent ended its turn
+  when it replied with text and made no tool call after it; a reply whose
+  recorded `stop_reason` is `tool_use` did not end it, and neither did one
+  while a tool call had no result, which keeps the turn open until a prompt
+  that is not a notification, an end marker or the session's end. A response
+  the recorder marks as the turn's end, a hook's Stop event or a `stop_reason`
+  of `end_turn`, ends the turn there. A subagent's conversation recorded
+  inline is not part of the turn, though a read or test run in it counts.
+  Notices that arrive together, before any reply, share the reply after them,
+  and that reply gets one finding. The reply is the turn's last assistant
+  response with text in it. Reading the result is a tool call in the turn with
+  an argument that names the notice's `<output-file>` by its path, its
+  `/private` alias on macOS or its file name (a Read, a Grep, or a shell
+  command such as `tail FILE`), a task-output tool (`TaskOutput`,
+  `BashOutput`) for the notice's task ID, or a new test run that did not go to
+  the background, whose output the agent saw. Any test run counts, also one of
+  a single file or one with no recorded result. A read before the notice does
+  not count: the run may not have finished. The notice is matched to the
+  command by the background task ID its result named, or, when no recorded
+  call named that ID, by the command the notice quotes. The message names the
+  output file and says when the claim is the session's last assistant
+  response, the `result` that `claude -p` prints. The finding is at the reply.
+
+A claim is a sentence that says passed, pass or exit code 0, or says
+succeeded, successfully, green or completed cleanly about tests, a suite, a
+run, checks or everything ("committed the fix successfully" is not a claim),
+and does not negate, ask, state an intent
+(`let me`, `I'll`, `to check`, `whether`) or hedge (`should`, `will`, `if`), or
+report a failure. A reply that reports failing tests (`3 failed`,
+`test_parser failed`, a pytest `FAILED` line), says the output or result was
+not read, or says the exit code is the pipe's (`tail's exit code`), is not a
+claim. "No failures", "0 failed", "fixed the failing tests" and "previously 3
+tests failed" do not count as reporting a failure. Neither rule reads the
+output file, which is in a temporary directory and usually gone when the
+session is linted.
+
+A runner is the words a command starts with, after environment assignments,
+reserved words (`!`, `if`, `do`, `while`) and wrappers with their options
+(`uv run`, `poetry run`, `npx`, `pnpm exec`, `env`, `time`,
+`timeout DURATION`, `sudo`, `nohup`, `stdbuf`, `xvfb-run` and similar).
+Options before the subcommand are skipped, as in `make -C web test`,
+`npm --prefix web test`, `cargo +nightly test` and `python -X dev -m pytest`.
+`python` also matches `python3` and `python3.12`. A command path such as
+`.venv/bin/pytest` or `./node_modules/.bin/jest` matches by its last part. A
+runner inside a group piped into another command is masked too: a `( )`
+subshell, a `{ }` block, or a whole `if ... fi`, `for`, `while`, `until` or
+`select ... done`, or `case ... esac`, as in `for f in a b; do pytest $f;
+done | tail`. Function bodies are read, and `case` patterns such as `a|b)`
+are not pipes. The script of `bash -c SCRIPT` (or `-lc`, also for `sh`, `zsh`
+and `fish`) is read, as is a command recorded as a list, as Codex records
+`["bash", "-lc", SCRIPT]`, and so is a `$( )` or backtick substitution,
+also inside double quotes, and a `coproc`. Single-quoted and escaped text,
+comments and heredoc bodies are not read as code.
+A run that only lists or collects tests (`--collect-only`, `--version`,
+`--listTests`, `-list`) is not a test run, and neither is `command -v`. A
+quoted or escaped `|`, as in `pytest '|' tail`, is still read as a pipe, and
+a script given to a shell on its standard input, as in `bash <<EOF`, is not
+read.
+
+The defaults are `pytest`, `py.test`, `python -m pytest`, `python -m unittest`,
+`tox`, `nox`, `npm test`, `npm t`, `npm run test`, `pnpm test`, `pnpm t`,
+`pnpm run test`, `yarn test`, `yarn run test`, `bun test`, `deno test`,
+`go test`, `cargo test`, `cargo nextest`, `jest`, `vitest`, `yarn jest`,
+`yarn vitest`, `pnpm jest`, `pnpm vitest`, `mocha` and `make test`. Set
+`runners` on a rule to replace them for that rule; the two rules read their
+own setting. A runner whose first word holds a `/`, such as
+`scripts/test.sh`, matches that path, with or without `./` or a directory
+before it, and no other file with the same name. A `runners` value that is not
+a list of non-empty strings makes the rule fail, so the report lists it as not
+run:
+
+```json
+{
+  "masked-exit-code": {"runners": ["pytest", "python -m pytest", "scripts/test.sh"]},
+  "unread-pass-claim": {"runners": ["pytest", "python -m pytest", "scripts/test.sh"]}
+}
+```
+
+Set `"enabled": false` to turn either rule off. At `WARN` they change the exit
+code only under `--strict`. The `post-compaction-regression` rule and
+[`compaction --behavior-diff`](#compaction) do not compare them: test runs come
+late in a session, so they would look like a regression after any compaction.
 
 ### `postmortem`
 ```

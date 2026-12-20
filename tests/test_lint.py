@@ -516,6 +516,8 @@ class TestContextSaturationWindow(unittest.TestCase):
         config["post-compaction-regression"]["enabled"] = False
         without_rule = {k: dict(v) for k, v in config.items()}
         without_rule["context-saturation"]["enabled"] = False
+        # unread-pass-claim reads assistant_response data too.
+        without_rule["unread-pass-claim"]["enabled"] = False
         for event_type in MODEL_EVENT_TYPES:
             with self.subTest(event_type=event_type.value):
                 bad = TraceEvent(
