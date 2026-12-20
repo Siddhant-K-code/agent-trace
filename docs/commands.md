@@ -2310,9 +2310,11 @@ both `WARN`, look for this:
   -p` session every later prompt is a notification. The agent ended its turn
   when it replied with text and made no tool call after it; a reply whose
   recorded `stop_reason` is `tool_use` did not end it, and neither did one
-  while a tool call had no result. A response the recorder marks as the turn's
-  end, a hook's Stop event or a `stop_reason` of `end_turn`, ends the turn
-  there. A subagent's conversation recorded inline is not part of the turn.
+  while a tool call had no result, which keeps the turn open until a prompt
+  that is not a notification, an end marker or the session's end. A response
+  the recorder marks as the turn's end, a hook's Stop event or a `stop_reason`
+  of `end_turn`, ends the turn there. A subagent's conversation recorded
+  inline is not part of the turn, though a read or test run in it counts.
   Notices that arrive together, before any reply, share the reply after them,
   and that reply gets one finding. The reply is the turn's last assistant
   response with text in it. Reading the result is a tool call in the turn with

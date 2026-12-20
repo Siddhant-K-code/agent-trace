@@ -290,6 +290,12 @@ class TestMaskedRun(unittest.TestCase):
             'echo "`pytest | tail -1`"',
             "out=`pytest | tail -1`",
             'echo "$(cat <<EOF\nx\nEOF\n)" "$(pytest | tail)"',
+            'jq . <<< "$(pytest -q | tail -1)"',
+            'grep x <<< "$y"\necho "$(pytest | tail)"',
+            "grep x <<< '$y'\necho \"$(pytest | tail)\"",
+            '((x=1<<2))\necho "$(pytest | tail)"',
+            'let x=1<<2\necho "$(pytest | tail)"',
+            "cat <<'EOF'\r\nbody\r\nEOF\r\necho \"$(pytest | tail)\"",
             "coproc T { pytest | tail; }",
             "coproc pytest | tail",
             "coproc { pytest | tail; }",
@@ -345,6 +351,7 @@ class TestMaskedRun(unittest.TestCase):
         self.assertTrue(runs_tests('out="$(pytest -q)"', RUNNERS))
         self.assertFalse(runs_tests("git commit -m 'Fix parser; `pytest -q` passes'", RUNNERS))
         self.assertFalse(runs_tests('git commit -m "Fix parser; \\`pytest -q\\` passes"', RUNNERS))
+        self.assertTrue(runs_tests('grep -q ok <<< "$s"\nout="$(python -m pytest -q 2>&1)"', RUNNERS))
         self.assertTrue(runs_tests("cd x && (npm test)", RUNNERS))
         self.assertFalse(runs_tests("ruff check src | tail", RUNNERS))
 
@@ -793,6 +800,22 @@ class TestRuleUnreadPassClaim(unittest.TestCase):
             _prompt(_notice(task="b1", output="/tmp/b1.output", command="npm run build")),
             _read(OUTPUT, "r1"), _result("r1", "3 failed", tool="Read"),
             _say("3 tests failed: test_a, test_b and test_c."),
+        ]
+        self.assertEqual(self.rule(events), [])
+
+    def test_a_tool_call_with_no_result_keeps_the_turn_open(self):
+        # The trade-off of not ending a turn while a call is pending, as an
+        # interrupted one: when a call's result is missing from the record,
+        # the turn runs on past later notices, so this claim is missed.
+        events = _filler() + [
+            _bash(COMMAND, "c1"), _background("c1", task="t1"),
+            _bash("npm run build", "b"), _background("b", task="b1"),
+            _prompt(_notice(task="t1")),
+            _bash("git diff", "gd"),
+            _say("Exit code 0: all tests passed."),
+            _prompt(_notice(task="b1", output="/tmp/b1.output", command="npm run build")),
+            _read("/tmp/b1.output", "rb"), _result("rb", "built", tool="Read"),
+            _say("The build is done."),
         ]
         self.assertEqual(self.rule(events), [])
 

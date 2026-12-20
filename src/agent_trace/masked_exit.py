@@ -426,7 +426,11 @@ def _walk(text: str, index: int, stop: str, depth: int, bodies: list[str]) -> in
         if char == "`":
             index = _record(text, index, depth, bodies)
             continue
-        if text.startswith("<<", index) and not text.startswith("<<<", index):
+        if text.startswith("<<<", index):
+            # A herestring: its word follows on the same line, no body.
+            index += 3
+            continue
+        if text.startswith("<<", index):
             index, heredoc = _heredoc_word(text, index + 2)
             if heredoc is not None:
                 heredocs.append(heredoc)
@@ -482,6 +486,9 @@ def _heredoc_word(text: str, index: int) -> tuple[int, tuple[str, bool] | None]:
         if end < 0:
             return count, None
         return end + 1, (text[index + 1:end], strip)
+    if index >= count or not (text[index].isalpha() or text[index] in "_\\"):
+        # Not a delimiter word: ``1<<2`` in ``(( ))`` or ``let`` shifts.
+        return index, None
     start = index
     while index < count and text[index] not in " \t\n;&|()<>":
         index += 1
@@ -497,7 +504,8 @@ def _skip_heredocs(text: str, index: int, heredocs: list[tuple[str, bool]]) -> i
             end = text.find("\n", index)
             line = text[index:] if end < 0 else text[index:end]
             index = count if end < 0 else end + 1
-            if (line.lstrip("\t") if strip else line) == delimiter:
+            line = line.rstrip("\r")
+            if (line.lstrip("\t") if strip else line) == delimiter.rstrip("\r"):
                 break
     return index
 
@@ -1276,7 +1284,8 @@ def _unread_reply(
     a response with text whose ``stop_reason`` is not ``tool_use``. A tool
     call or result after that text means the turn went on, so a notice that
     arrives mid-turn does not end it, and neither does a reply while a tool
-    call has no result. A response the recorder marks as the turn's end, a
+    call has no result, which keeps the turn open until a prompt that is not
+    a notice, an end marker or the session's end. A response the recorder marks as the turn's end, a
     hook's Stop event or a ``stop_reason`` of ``end_turn``, ends the turn
     there, with or without text. Events of a subagent's conversation
     recorded inline are skipped. Notices that arrive together, before
