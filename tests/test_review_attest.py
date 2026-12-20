@@ -29,7 +29,9 @@ from agent_trace.store import TraceStore
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "pr-evidence.sh"
 PREDICATE_TYPE = "https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1"
-ATTEST_PIN = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2"
+# Any v4 release pinned by commit, so a Dependabot bump within v4 passes. A
+# new major needs the docs' permission and privacy statements checked again.
+ATTEST_PIN_RE = r"actions/attest@[0-9a-f]{40} # v4\.\d+\.\d+"
 PREDICATE_KEYS = {"record", "change", "gate", "generated_by"}
 CHANGE_KEYS = {"forge", "ci", "repository", "id", "url", "head_sha", "event", "pipeline_url"}
 
@@ -68,11 +70,11 @@ class TestActionWiring(unittest.TestCase):
         )
         step = self.steps["Attest change record"]
         self.assertIn("      id: attest\n", step)
-        self.assertIn(f"      uses: {ATTEST_PIN}\n", step)
-        # A failing check still has a record to sign; a cancelled run signs nothing.
+        self.assertRegex(step, rf"\n      uses: {ATTEST_PIN_RE}\n")
+        # A failing check still has a record to sign; a cancelled run signs
+        # nothing. The check emits the predicate path only with a record.
         self.assertIn("if: ${{ !cancelled() && steps.resolve.outputs.review == 'true' "
-                      "&& steps.review.outputs.attest-predicate-path != '' "
-                      "&& steps.review.outputs.change-record-path != '' }}", step)
+                      "&& steps.review.outputs.attest-predicate-path != '' }}", step)
         self.assertNotIn("continue-on-error", step)
         self.assertIn("subject-path: ${{ steps.review.outputs.change-record-path }}", step)
         self.assertIn(f"predicate-type: {PREDICATE_TYPE}\n", step)
@@ -110,7 +112,8 @@ class TestActionWiring(unittest.TestCase):
         commands = (ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
         self.assertIn("#### Sign the change record", review)
         self.assertIn(PREDICATE_TYPE, review)
-        self.assertIn("v4.2.2", review)
+        self.assertIn("`actions/attest` v4, pinned by commit", review)
+        self.assertIn("A job with\n`id-token: write` must not run code from a fork.", review)
         for name in ("review-attest", "change-record-attestation-url",
                      "change-record-attestation-id", "change-record-bundle-path"):
             with self.subTest(name=name):
@@ -200,7 +203,15 @@ class TestAttestScript(unittest.TestCase):
         self.assertEqual(predicate["change"], {key: record["change"][key] for key in CHANGE_KEYS})
         self.assertEqual(predicate["change"]["id"], "7")
         self.assertEqual(predicate["change"]["repository"], "octo/demo")
-        self.assertEqual(predicate["gate"], {"result": "pass", "exit_code": 0})
+        self.assertEqual(predicate["gate"], {
+            "result": "pass",
+            "review_result": "pass",
+            "exit_code": 0,
+            "failing": [],
+            "threshold": {key: record["gate"]["threshold"][key]
+                          for key in ("fail_on", "min_confidence", "findings")},
+        })
+        self.assertNotIn("source", predicate["gate"]["threshold"])
         self.assertEqual(predicate["generated_by"]["tool"], "agent-strace")
         self.assertEqual(predicate["generated_by"]["version"], record["generated_by"]["version"])
         # No session, branch, path or finding text from the record.
@@ -216,19 +227,65 @@ class TestAttestScript(unittest.TestCase):
         out = self.outputs()
         self.assertEqual(out["review-result"], "fail")
         predicate = json.loads(Path(out["attest-predicate-path"]).read_text(encoding="utf-8"))
-        self.assertEqual(predicate["gate"], {"result": "fail", "exit_code": 1})
+        record = json.loads(Path(out["change-record-path"]).read_text(encoding="utf-8"))
+        gate = predicate["gate"]
+        self.assertEqual((gate["result"], gate["review_result"], gate["exit_code"]),
+                         ("fail", "fail", 1))
+        self.assertTrue(gate["failing"])
+        self.assertEqual(gate["failing"], record["gate"]["failing"])
+        self.assertEqual(gate["threshold"]["fail_on"], ["inconclusive"])
+        self.assertEqual(gate["threshold"]["min_confidence"], "low")
 
-    def test_forks_are_skipped_except_on_pull_request_target(self):
+    def test_forks_are_skipped_on_every_event(self):
         _good_session(self.store)
-        fork = self.run_script(REVIEW_ATTEST="true", PR_HEAD_REPOSITORY="someone/demo")
-        self.assertEqual(fork.returncode, 0, fork.stdout + fork.stderr)
-        self.assertIn("::notice::Skipping the change record attestation for a fork", fork.stdout)
+        for event in ("pull_request", "pull_request_target", "pull_request_review"):
+            with self.subTest(event=event):
+                fork = self.run_script(REVIEW_ATTEST="true", PR_HEAD_REPOSITORY="someone/demo",
+                                       GITHUB_EVENT_NAME=event)
+                self.assertEqual(fork.returncode, 0, fork.stdout + fork.stderr)
+                self.assertIn("::notice::Skipping the change record attestation for a pull "
+                              "request from a fork.", fork.stdout)
+                self.assertNotIn("attest-predicate-path", self.outputs())
+                self.assertIn("change-record-path", self.outputs())
+
+    def test_an_unknown_head_repository_is_treated_as_a_fork(self):
+        _good_session(self.store)
+        deleted = self.run_script(REVIEW_ATTEST="true", PR_HEAD_REPOSITORY="",
+                                  GITHUB_EVENT_NAME="pull_request_target")
+        self.assertEqual(deleted.returncode, 0, deleted.stdout + deleted.stderr)
+        self.assertIn("head repository is unknown", deleted.stdout)
         self.assertNotIn("attest-predicate-path", self.outputs())
-        self.assertIn("change-record-path", self.outputs())
-        target = self.run_script(REVIEW_ATTEST="true", PR_HEAD_REPOSITORY="someone/demo",
-                                 GITHUB_EVENT_NAME="pull_request_target")
-        self.assertEqual(target.returncode, 0, target.stdout + target.stderr)
+        # An event with no pull request has no head repository to compare.
+        pushed = self.run_script(REVIEW_ATTEST="true", PR_HEAD_REPOSITORY="",
+                                 GITHUB_EVENT_NAME="workflow_dispatch")
+        self.assertNotIn("head repository is unknown", pushed.stdout)
         self.assertIn("attest-predicate-path", self.outputs())
+
+    def test_a_predicate_that_cannot_be_written_keeps_the_review_result(self):
+        _good_session(self.store)
+        shim = Path(self.tmp.name) / "bin" / "python3"
+        shim.write_text(
+            "#!/bin/bash\n"
+            'case "$*" in *record_sha256*) exit 1 ;; esac\n'
+            f'exec "{sys.executable}" "$@"\n'
+        )
+        shim.chmod(0o755)
+        checked = self.run_script(REVIEW_ATTEST="true")
+        self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
+        self.assertIn("::error::The change record could not be read, so it is not attested.",
+                      checked.stdout)
+        out = self.outputs()
+        self.assertEqual(out["review-result"], "pass")
+        self.assertEqual(out["passed"], "true")
+        self.assertIn("change-record-path", out)
+        self.assertNotIn("attest-predicate-path", out)
+        # A failing review keeps its own exit code. No session links, so
+        # every finding is inconclusive.
+        empty = Path(self.tmp.name) / "no-traces"
+        failing = self.run_script(REVIEW_ATTEST="true", REVIEW_FAIL_ON="inconclusive",
+                                  REVIEW_MIN_CONFIDENCE="low", AGENT_TRACE_DIR=str(empty))
+        self.assertEqual(failing.returncode, 1, failing.stdout + failing.stderr)
+        self.assertEqual(self.outputs()["review-result"], "fail")
 
     def test_a_stale_predicate_is_removed(self):
         _good_session(self.store)

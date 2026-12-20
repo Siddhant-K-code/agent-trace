@@ -305,25 +305,37 @@ check_attest_mode() {
 }
 
 # Succeed when this run can sign the change record. A pull request from a
-# fork runs with a read-only token and no id-token permission, except on
-# pull_request_target, so it gets a notice instead.
+# fork gets a notice instead, on every event: a pull_request run cannot
+# request an OIDC token, and a pull_request_target run that checked out the
+# fork's code would run that code before the record is signed, under this
+# repository's identity. A pull request whose head repository is unknown, as
+# after its fork was deleted, is treated as a fork.
 attest_wanted() {
   local head_repo="${PR_HEAD_REPOSITORY:-}"
   [ "$attest_mode" = "true" ] || return 1
-  if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ] \
-    && [ "${GITHUB_EVENT_NAME:-}" != "pull_request_target" ]; then
-    echo "::notice::Skipping the change record attestation for a fork because its pull_request token cannot request an OIDC token."
+  if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
+    echo "::notice::Skipping the change record attestation for a pull request from a fork."
     return 1
+  fi
+  if [ -z "$head_repo" ]; then
+    case "${GITHUB_EVENT_NAME:-}" in
+      pull_request | pull_request_target | pull_request_review | pull_request_review_comment)
+        echo "::notice::Skipping the change record attestation because the pull request's head repository is unknown, as after its fork was deleted."
+        return 1
+        ;;
+    esac
   fi
   return 0
 }
 
 # Write the attestation predicate for change record $1 to $2: the record's
-# schema and digest, what it covers and the gate result. The subject digest
+# schema and digest, what it covers, and the gate's result, threshold and
+# failing finding names. The subject digest
 # binds the whole file, so the predicate repeats no session, operator, path
 # or finding text: on a public repository the attestation is public.
 write_attest_predicate() {
-  python3 -c '
+  # -I: no module is imported from the working directory, the checkout.
+  python3 -I -c '
 import json, re, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as handle:
@@ -342,7 +354,16 @@ keys = ("forge", "ci", "repository", "id", "url", "head_sha", "event", "pipeline
 predicate = {
     "record": {"schema": record["schema"], "record_sha256": digest},
     "change": {key: change.get(key) for key in keys},
-    "gate": {"result": gate.get("result"), "exit_code": gate.get("exit_code")},
+    "gate": {
+        "result": gate.get("result"),
+        "review_result": gate.get("review_result"),
+        "exit_code": gate.get("exit_code"),
+        "failing": gate.get("failing"),
+        "threshold": {
+            key: (gate.get("threshold") or {}).get(key)
+            for key in ("fail_on", "min_confidence", "findings")
+        },
+    },
     "generated_by": {"tool": tool.get("tool"), "version": tool.get("version")},
 }
 with open(sys.argv[2], "w", encoding="utf-8") as handle:
@@ -894,13 +915,16 @@ check() {
   fi
 
   # The Action's actions/attest step signs the record with this predicate.
+  # A predicate that cannot be written fails the step at the end, like a
+  # failed attestation, but changes neither review-result nor the comment.
+  attest_failed=false
   if [ "$attest_mode" = "true" ] && [ ! -s "$change_record" ]; then
     echo "::notice::review-attest is true, but the review wrote no change record, so nothing is attested."
   elif [ -s "$change_record" ] && attest_wanted; then
     if ! write_attest_predicate "$change_record" "$attest_predicate"; then
       rm -f "$attest_predicate"
       echo "::error::The change record could not be read, so it is not attested."
-      status=2
+      attest_failed=true
     fi
   fi
 
@@ -980,6 +1004,9 @@ check() {
     emit passed true
   else
     emit passed false
+  fi
+  if [ "$status" -eq 0 ] && [ "$attest_failed" = "true" ]; then
+    exit 2
   fi
   exit "$status"
 }

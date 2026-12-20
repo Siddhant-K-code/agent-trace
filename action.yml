@@ -82,7 +82,7 @@ inputs:
     description: true also reads the GitHub pull request's reviews and commits into the change record's approval block, with whether someone other than the author, the commit authors and the session operators approved its head. Give the job pull-requests read permission. Approvals usually come after the pull request opens, so a pull_request run usually records none; run it on merge_group, or on pull_request_review with types submitted. It never changes the check result. true or false.
     default: "false"
   review-attest:
-    description: true also signs change-record.json with actions/attest, after the check writes it, as a custom attestation of predicate type https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1. The subject is the record file; the predicate holds only the record's schema and digest, the change it covers and the gate result. Verify with gh attestation verify change-record.json --repo OWNER/REPO --predicate-type https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1. Give the job id-token write and attestations write permissions. Attestations work in public repositories on all current GitHub plans, need GitHub Enterprise Cloud for private and internal repositories, and are not supported on GitHub Enterprise Server. On a public repository the attestation is public. Forks are skipped with a notice, except on pull_request_target. A failed attestation fails the step and never changes review-result. true or false.
+    description: true also signs change-record.json with actions/attest, after the check writes it, as a custom attestation of predicate type https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1. The subject is the record file; the predicate holds only the record's schema and digest, the change it covers and the gate's result, threshold and failing finding names. Verify with gh attestation verify change-record.json --repo OWNER/REPO --predicate-type https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1. Give the job id-token write and attestations write permissions. Attestations work in public repositories on all current GitHub plans, need GitHub Enterprise Cloud for private and internal repositories, and are not supported on GitHub Enterprise Server. On a public repository the attestation is public. Pull requests from forks are skipped with a notice on every event. A failed attestation fails the step, and so the job, and never changes review-result. true or false.
     default: "false"
   publish-pr-artifact:
     description: true also publishes the review Markdown (review.md) to the pull request's Artifacts tab, a GitHub public preview, as the artifact agent-trace review tied to the head commit the run reviewed. It shows the commit, the recorded checks with their last result and the files changed after them, and the review. Next to it, the HTML artifact agent-trace evidence packet is the interactive, privacy-minimized evidence packet of the first linked session, rendered again so it is never a full-content packet. Neither holds a prompt, command string or tool output. When the pull request's head moved on before the run published, it publishes nothing, so a late run never looks like it covers a newer push. Give the job pull-requests write permission. Runs on pull_request, pull_request_target, pull_request_review and pull_request_review_comment events; forks are skipped. A report that is not published is a warning and never changes the check result. The PR comment and the workflow artifacts are unchanged. true or false.
@@ -332,11 +332,11 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/scripts/pr-evidence.sh" check
 
     # The check step writes the predicate only with review-attest, a change
-    # record, and a run that can request an OIDC token. It runs when the
+    # record, and a pull request that is not from a fork. It runs when the
     # check fails too, so a failing record is signed as well.
     - name: Attest change record
       id: attest
-      if: ${{ !cancelled() && steps.resolve.outputs.review == 'true' && steps.review.outputs.attest-predicate-path != '' && steps.review.outputs.change-record-path != '' }}
+      if: ${{ !cancelled() && steps.resolve.outputs.review == 'true' && steps.review.outputs.attest-predicate-path != '' }}
       uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
       with:
         subject-path: ${{ steps.review.outputs.change-record-path }}
