@@ -1500,14 +1500,15 @@ predicate's fields change. The predicate holds:
 |---|---|
 | `record` | the record's `schema` and its `integrity.record_sha256` |
 | `change` | `forge`, `ci`, `repository`, `id`, `url`, `head_sha`, `event` and `pipeline_url` from the record's `change` |
-| `gate` | `result`, `review_result`, `exit_code` and `failing` from the record's `gate`; `fail_on`, `min_confidence` and `findings` from its `threshold`; and `cognitive_debt_fails` and `disclosure_fails`, the `fails_check` of its cognitive debt and disclosure checks, or `null` when the check did not run |
+| `gate` | `result`, `review_result`, `exit_code` and `failing` from the record's `gate`; `fail_on`, `min_confidence` and `findings` from its `threshold`; and `cognitive_debt_fails` and `disclosure_fails`, the `fails_check` of its cognitive debt and disclosure checks: `false` when the check ran and did not fail the gate (a report never fails it), `null` when it was off |
 | `generated_by` | the `tool` and `version` that wrote the record |
 
 `gate.failing` and `gate.threshold.findings` hold finding names, such as
 `validation` or `scope`. With `cognitive_debt_fails` and `disclosure_fails`,
 a policy that reads only the attestation can tell why the gate gave its
-result. Each value is checked against its known form before it is written:
-a record with anything else in these fields is not attested. The subject digest binds the whole file, so
+result. Every value in the predicate is checked against its known form
+before it is written, such as a 40-character commit SHA, an `https://` URL
+or a finding name: a record with anything else is not attested. The subject digest binds the whole file, so
 the predicate repeats nothing else from it: no session, operator, file path or
 finding text. On a public repository the attestation is public. It is signed
 with the public-good Sigstore instance, and anyone can fetch it from the

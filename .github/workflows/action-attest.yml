@@ -23,13 +23,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   attest:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+      # The OIDC token Sigstore signs with.
       id-token: write
+      # Storing the attestation on GitHub.
       attestations: write
 
     steps:
@@ -50,6 +56,7 @@ jobs:
           RECORD: ${{ steps.review.outputs.change-record-path }}
           BUNDLE: ${{ steps.review.outputs.change-record-bundle-path }}
           ATTESTATION_URL: ${{ steps.review.outputs.change-record-attestation-url }}
+          ARTIFACTS_DIR: ${{ steps.review.outputs.artifacts-dir }}
           PREDICATE_TYPE: https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1
           SIGNER: ${{ github.repository }}/.github/workflows/action-attest.yml
         run: |
@@ -63,16 +70,22 @@ jobs:
             --predicate-type "$PREDICATE_TYPE" --signer-workflow "$SIGNER" --format json > "$verified"
           gh attestation verify "$RECORD" --repo "$GITHUB_REPOSITORY" \
             --predicate-type "$PREDICATE_TYPE" --signer-workflow "$SIGNER"
-          python3 -I - "$RECORD" "$verified" <<'PY'
+          python3 -I - "$RECORD" "$verified" "$ARTIFACTS_DIR/change-record.predicate.json" <<'PY'
           import json
+          import os
           import sys
 
-          with open(sys.argv[1], encoding="utf-8") as handle:
-              record = json.load(handle)
-          with open(sys.argv[2], encoding="utf-8") as handle:
-              verified = json.load(handle)
+          def load(path):
+              with open(path, encoding="utf-8") as handle:
+                  return json.load(handle)
+
+          record, verified, written = (load(path) for path in sys.argv[1:4])
           predicate = verified[0]["verificationResult"]["statement"]["predicate"]
-          assert predicate["record"]["record_sha256"] == record["integrity"]["record_sha256"], predicate
-          assert predicate["gate"]["result"] == record["gate"]["result"], predicate
+          # The signed predicate is the one the check wrote, for this run.
+          assert predicate == written, (predicate, written)
+          assert predicate["record"]["record_sha256"] == record["integrity"]["record_sha256"]
+          assert predicate["gate"]["result"] == record["gate"]["result"]
+          assert predicate["change"]["head_sha"] == os.environ["GITHUB_SHA"], predicate
+          assert predicate["change"]["event"] == os.environ["GITHUB_EVENT_NAME"], predicate
           print(json.dumps(predicate, indent=2, sort_keys=True))
           PY

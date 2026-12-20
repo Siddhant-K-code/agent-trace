@@ -269,13 +269,36 @@ class TestAttestScript(unittest.TestCase):
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
         self.assertTrue(predicate.exists())
-        for field, value in [("failing", ["someone@example.com"]),
-                             ("failing", "validation"),
-                             ("exit_code", "0"),
-                             ("review_result", "Pass by Jane")]:
-            with self.subTest(field=field, value=value):
+        def threshold(key, value):
+            return ("gate", "threshold", key, value)
+        for path in [("gate", "failing", ["someone@example.com"]),
+                     ("gate", "failing", "validation"),
+                     ("gate", "failing", ["scope"] * 21),
+                     ("gate", "exit_code", "0"),
+                     ("gate", "exit_code", True),
+                     ("gate", "review_result", "Pass by Jane"),
+                     threshold("fail_on", ["Missing"]),
+                     threshold("min_confidence", "jane@example.com"),
+                     threshold("findings", None),
+                     ("gate", "disclosure", {"fails_check": "yes"}),
+                     ("gate", "artifacts", {"cognitive_debt": {"fails_check": 1}}),
+                     ("change", "id", {"name": "Jane Doe"}),
+                     ("change", "url", "mailto:jane.doe@example.com"),
+                     ("change", "head_sha", "not a sha"),
+                     ("change", "repository", "octo demo"),
+                     ("generated_by", "version", "1" * 1400),
+                     ("change", None, ["not", "a", "dict"])]:
+            *keys, value = path
+            with self.subTest(path=keys, value=str(value)[:40]):
                 changed = json.loads(json.dumps(record))
-                changed["gate"][field] = value
+                target = changed
+                for key in keys[:-1]:
+                    target = target[key]
+                if keys[-1] is None:
+                    changed[keys[0]] = value
+                else:
+                    target[keys[-1]] = value
+                predicate.unlink(missing_ok=True)
                 bad = self.out_dir / "bad-record.json"
                 bad.write_text(json.dumps(changed), encoding="utf-8")
                 written = subprocess.run(
@@ -283,6 +306,8 @@ class TestAttestScript(unittest.TestCase):
                     capture_output=True, text=True, timeout=60,
                 )
                 self.assertEqual(written.returncode, 1, written.stdout + written.stderr)
+                self.assertFalse(predicate.exists())
+                self.assertNotIn("Traceback", written.stderr)
 
     def test_forks_are_skipped_on_every_event(self):
         _good_session(self.store)
@@ -324,7 +349,8 @@ class TestAttestScript(unittest.TestCase):
         calls = [json.loads(line) for line in
                  (Path(self.tmp.name) / "calls.log").read_text().splitlines()]
         self.assertTrue(any("pr-comment" in call for call in calls), calls)
-        self.assertIn("::error::The change record could not be read, so it is not attested.",
+        self.assertIn("::error::The change record could not be read or holds an unexpected "
+                      "value, so it is not attested.",
                       checked.stdout)
         out = self.outputs()
         self.assertEqual(out["review-result"], "pass")

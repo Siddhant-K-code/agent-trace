@@ -331,8 +331,8 @@ attest_wanted() {
 # Write the attestation predicate for change record $1 to $2: the record's
 # schema and digest, what it covers, and the gate's result, threshold,
 # failing finding names and whether the cognitive debt or disclosure check
-# failed it. Each gate value is checked against its known form, so a record
-# that holds anything else gets no predicate. The subject digest
+# failed it. Each value is checked against its known form, so a record that
+# holds anything else gets no predicate. The subject digest
 # binds the whole file, so the predicate repeats no session, operator, path
 # or finding text: on a public repository the attestation is public.
 write_attest_predicate() {
@@ -351,7 +351,28 @@ try:
     gate = record.get("gate") or {}
     tool = record.get("generated_by") or {}
     threshold = gate.get("threshold") or {}
+    if not all(isinstance(part, dict) for part in (change, gate, tool, threshold)):
+        raise ValueError("section")
     name = re.compile(r"[a-z_]{1,32}")
+    forms = {
+        "forge": r"[a-z_-]{1,32}",
+        "ci": r"[a-z_-]{1,32}",
+        "repository": r"[A-Za-z0-9._-]{1,100}(?:/[A-Za-z0-9._-]{1,100}){1,5}",
+        "id": r"[0-9]{1,20}",
+        "url": r"https://[!-~]{1,500}",
+        "head_sha": r"[0-9a-f]{40}|[0-9a-f]{64}",
+        "event": r"[a-z_]{1,64}",
+        "pipeline_url": r"https://[!-~]{1,500}",
+    }
+    def form(value, pattern):
+        if value is not None and not (isinstance(value, str) and re.fullmatch(pattern, value)):
+            raise ValueError("form")
+        return value
+    covered = {key: form(change.get(key), pattern) for key, pattern in forms.items()}
+    made_by = {
+        "tool": form(tool.get("tool"), r"[a-z_-]{1,32}"),
+        "version": form(tool.get("version"), r"[0-9A-Za-z.+-]{1,64}"),
+    }
     def names(value):
         if not isinstance(value, list) or len(value) > 20 or not all(
             isinstance(item, str) and name.fullmatch(item) for item in value
@@ -386,12 +407,11 @@ try:
     }
 except Exception:
     sys.exit(1)
-keys = ("forge", "ci", "repository", "id", "url", "head_sha", "event", "pipeline_url")
 predicate = {
     "record": {"schema": record["schema"], "record_sha256": digest},
-    "change": {key: change.get(key) for key in keys},
+    "change": covered,
     "gate": checked,
-    "generated_by": {"tool": tool.get("tool"), "version": tool.get("version")},
+    "generated_by": made_by,
 }
 with open(sys.argv[2], "w", encoding="utf-8") as handle:
     json.dump(predicate, handle, indent=2, sort_keys=True)
@@ -950,7 +970,7 @@ check() {
   elif [ -s "$change_record" ] && attest_wanted; then
     if ! write_attest_predicate "$change_record" "$attest_predicate"; then
       rm -f "$attest_predicate"
-      echo "::error::The change record could not be read, so it is not attested."
+      echo "::error::The change record could not be read or holds an unexpected value, so it is not attested."
       attest_failed=true
     fi
   fi
