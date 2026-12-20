@@ -2212,8 +2212,9 @@ Regression report with verdict. The first session is the baseline and the second
 agent-strace lint [session-id] [--all] [--since DURATION] [--strict] [--format text|json]
 ```
 Flag bad behavior patterns: tool loops, reasoning spirals, budget proximity,
-context saturation, redundant reads, error-retry loops, no-output sessions, and
-post-compaction regressions. The `post-compaction-regression` rule warns when
+context saturation, redundant reads, error-retry loops, no-output sessions,
+post-compaction regressions, test runs whose exit code a pipe masks, and pass
+claims made from such an exit code without reading the output. The `post-compaction-regression` rule warns when
 re-reading, exploration, context saturation, or other lint findings increase
 after a detected compaction.
 
@@ -2240,6 +2241,68 @@ one where the sum reaches `threshold`. The limit is then that of the first
 model event that names a model or records a limit, and the finding shows the
 tokens with `~`. Earlier versions always used the estimate, against 200,000
 tokens.
+
+#### Masked test exit codes
+
+In `python3 -m pytest -q 2>&1 | tail -5` the shell reports the exit code of
+`tail`, not pytest's. When a run outlasts Claude Code's Bash timeout, Claude
+Code moves it to the background and later sends a `<task-notification>` whose
+summary gives only that exit code: `Background command "python3 -m pytest -q
+2>&1 | tail -5" completed (exit code 0)`. An agent that reports a pass from it
+without reading the output can report a failing suite as passed. Two rules,
+both `WARN`, look for this:
+
+- `masked-exit-code` flags a shell tool call that runs a test runner in a
+  pipeline segment other than the last, such as `pytest | tail` or
+  `npm test |& head`, when the command has no `pipefail` or `PIPESTATUS`
+  (zsh and fish `pipestatus` count too). When the call's result names a
+  `backgroundTaskId`, the message says the run went to the background, so
+  the agent is told only that exit code. The finding is at the tool call.
+- `unread-pass-claim` flags an assistant response that claims a pass after a
+  user prompt whose `<task-notification>` reported exit code 0 for such a
+  command, when no tool call between the notice and the response reads the
+  notice's `<output-file>`. A read is a tool call with an argument that names
+  the file by its path, its `/private` alias on macOS or its file name (a
+  Read, a Grep, or a shell command such as `tail FILE`), or a task-output
+  tool (`TaskOutput`, `BashOutput`) for the notice's task ID. A read before
+  the notice does not count: the run may not have finished. The notice is
+  matched to the command by the background task ID its result named, or by
+  the command the notice quotes. Only the first assistant response after the
+  notice is checked. The message names the output file and says when the
+  claim is the session's last assistant response, the `result` that
+  `claude -p` prints. The finding is at the response.
+
+A claim is a sentence that says passed, succeeded, successfully, or exit code
+0, and does not negate, hedge (`should`, `will`, `if`) or report a failure. A
+reply that reports failing tests, says the output was not read, or says the
+exit code is the pipe's (`tail's exit code`), is not a claim. "No failures"
+and "0 failed" do not count as reporting a failure. Neither rule reads the
+output file, which is in a temporary directory and usually gone when the
+session is linted.
+
+A runner is the words a command starts with, after environment assignments
+and a wrapper (`uv run`, `poetry run`, `npx`, `pnpm exec`, `env`, `time`,
+`timeout DURATION` and similar). `python` also matches `python3` and
+`python3.12`, a path such as `.venv/bin/pytest` matches by its last part, and
+the script of `bash -c SCRIPT` (or `-lc`) is read too, as is a command
+recorded as a list, as Codex records `["bash", "-lc", SCRIPT]`. The defaults
+are `pytest`, `py.test`, `python -m pytest`, `python -m unittest`, `tox`,
+`nox`, `npm test`, `npm run test`, `pnpm test`, `pnpm run test`, `yarn test`,
+`yarn run test`, `bun test`, `deno test`, `go test`, `cargo test`,
+`cargo nextest`, `jest`, `vitest`, `mocha` and `make test`. Set `runners` on a
+rule to replace them for that rule; the two rules read their own setting. A
+`runners` value that is not a list of non-empty strings makes the rule fail,
+so the report lists it as not run:
+
+```json
+{
+  "masked-exit-code": {"runners": ["pytest", "python -m pytest", "./scripts/test.sh"]},
+  "unread-pass-claim": {"runners": ["pytest", "python -m pytest", "./scripts/test.sh"]}
+}
+```
+
+Set `"enabled": false` to turn either rule off. At `WARN` they change the exit
+code only under `--strict`.
 
 `lint` refuses a session in which an event the enabled rules read has data
 that is not a JSON object, with the same `Error: session event data must be

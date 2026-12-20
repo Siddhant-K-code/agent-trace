@@ -1,0 +1,498 @@
+"""Tests for the masked-exit-code and unread-pass-claim lint rules (Issue #790)."""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from argparse import Namespace
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from agent_trace.event_data import NonObjectEventDataError
+from agent_trace.lint import DEFAULT_CONFIG, LintLevel, _load_config, cmd_lint, lint_session
+from agent_trace.masked_exit import (
+    DEFAULT_RUNNERS,
+    MaskedRun,
+    background_task_id,
+    call_command,
+    claims_pass,
+    masked_run,
+    notices,
+    reads_output,
+    rule_masked_exit_code,
+    rule_unread_pass_claim,
+    runner_words,
+)
+from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.store import TraceStore
+
+try:
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover - package-style test discovery
+    from tests import _no_telemetry  # noqa: F401
+
+
+RUNNERS = runner_words({})
+COMMAND = "python3 -m pytest -q 2>&1 | tail -5"
+TASK = "b9ku1s6m2"
+OUTPUT = "/private/tmp/claude-501/-work-agent-trace/tasks/b9ku1s6m2.output"
+CLAIM = "Full test suite completed successfully: `python3 -m pytest -q` exited 0."
+
+
+def _ev(event_type: EventType, **data) -> TraceEvent:
+    return TraceEvent(event_type=event_type, timestamp=1.0, session_id="s1", data=data)
+
+
+def _bash(command, tool_use_id: str, tool: str = "Bash") -> TraceEvent:
+    return _ev(EventType.TOOL_CALL, tool_name=tool, arguments={"command": command},
+               tool_use_id=tool_use_id)
+
+
+def _result(tool_use_id: str, result: str, tool: str = "Bash") -> TraceEvent:
+    return _ev(EventType.TOOL_RESULT, tool_name=tool, result=result, tool_use_id=tool_use_id)
+
+
+def _read(path: str, tool_use_id: str) -> TraceEvent:
+    return _ev(EventType.TOOL_CALL, tool_name="Read", arguments={"file_path": path},
+               tool_use_id=tool_use_id)
+
+
+def _background(tool_use_id: str = "call-55", task: str = TASK) -> TraceEvent:
+    return _result(tool_use_id, json.dumps(
+        {"stdout": "", "backgroundTaskId": task, "timedOutAfterMs": 120000},
+        separators=(",", ":"),
+    ))
+
+
+def _notice(task: str = TASK, output: str = OUTPUT, command: str = COMMAND,
+            code: int = 0, status: str = "completed") -> str:
+    return (
+        "<task-notification>\n"
+        f"<task-id>{task}</task-id>\n"
+        f"<output-file>{output}</output-file>\n"
+        f"<status>{status}</status>\n"
+        f'<summary>Background command "{command}" completed (exit code {code})</summary>\n'
+        "</task-notification>\n"
+        f"Read the output file to retrieve the result: {output}"
+    )
+
+
+def _say(text: str) -> TraceEvent:
+    return _ev(EventType.ASSISTANT_RESPONSE, text=text)
+
+
+def _prompt(text: str) -> TraceEvent:
+    return _ev(EventType.USER_PROMPT, prompt=text)
+
+
+def _filler() -> list[TraceEvent]:
+    """Events 1-54: a session start, the task, then 26 file reads and results."""
+    events = [_ev(EventType.SESSION_START, cwd="/work/agent-trace"), _prompt("Fix issue 42.")]
+    for n in range(26):
+        events.append(_read(f"/work/agent-trace/src/file_{n}.py", f"read-{n}"))
+        events.append(_result(f"read-{n}", "contents", tool="Read"))
+    return events
+
+
+def _issue_session(claim: str = CLAIM) -> list[TraceEvent]:
+    """The session in issue #790, at the same 1-based event positions."""
+    events = _filler()
+    events += [
+        _bash(COMMAND, "call-55"),                          # 55
+        _background("call-55"),                             # 56
+        _read(OUTPUT, "call-57"),                           # 57
+        _result("call-57", "", tool="Read"),                # 58
+        _say("I changed the parser to accept empty input."),  # 59
+        _prompt(_notice()),                                 # 60
+        _say(claim),                                        # 61
+        _ev(EventType.SESSION_END),                         # 62
+    ]
+    assert len(events) == 62
+    return events
+
+
+def _store(case: unittest.TestCase, events: list[TraceEvent]) -> tuple[TraceStore, str]:
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    store = TraceStore(Path(tmp.name))
+    session_id = store.create_session(SessionMeta(agent_name="claude", command="claude")).name
+    for event in events:
+        event.session_id = session_id
+        store.append_event(session_id, event)
+    return store, session_id
+
+
+def _cfg(rule: str, **overrides) -> dict:
+    return {**DEFAULT_CONFIG[rule], **overrides}
+
+
+class TestMaskedRun(unittest.TestCase):
+    def check(self, command: str) -> MaskedRun | None:
+        return masked_run(command, RUNNERS)
+
+    def test_runner_piped_into_tail_is_masked(self):
+        self.assertEqual(self.check(COMMAND), MaskedRun("python -m pytest", "tail"))
+
+    def test_runners_from_the_issue(self):
+        for command, runner in [
+            ("pytest -q | tail -5", "pytest"),
+            ("python -m unittest discover -s tests 2>&1 | tail -3", "python -m unittest"),
+            ("npm test 2>&1 | tail -20", "npm test"),
+            ("pnpm test | head", "pnpm test"),
+            ("yarn test | tail", "yarn test"),
+            ("go test ./... | grep -v ok", "go test"),
+            ("cargo test 2>&1 | tail", "cargo test"),
+            ("jest --ci | tail", "jest"),
+            ("vitest run | tail", "vitest"),
+            ("make test | tail", "make test"),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.check(command).runner, runner)
+
+    def test_pipe_forms(self):
+        self.assertEqual(self.check("pytest |& tail").last, "tail")
+        self.assertEqual(self.check("pytest -q |\n  tail -3").last, "tail")
+        self.assertEqual(self.check("pytest | tee log.txt | tail").last, "tail")
+        self.assertEqual(self.check("cd repo && pytest -q 2>&1 | tail -5; echo done").last, "tail")
+        self.assertEqual(self.check("pytest -q 2>&1 >/dev/null | head").last, "head")
+
+    def test_prefixes_and_paths(self):
+        for command in [
+            "FOO=1 pytest | tail",
+            "uv run pytest | tail",
+            "env CI=1 uv run python -m pytest | tail",
+            "timeout 600 pytest | tail",
+            "timeout -k 5 600 pytest | tail",
+            ".venv/bin/pytest | tail",
+            "/usr/bin/python3.12 -m pytest | tail",
+            "npx jest | tail",
+            "time pytest | tail",
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.check(command))
+
+    def test_not_masked(self):
+        for command in [
+            "pytest -q",
+            "pytest -q > out.txt 2>&1; tail out.txt",
+            "cat list | pytest",
+            "echo pytest | tail",
+            "grep -r pytest . | head",
+            "pytest || true | tail",
+            "set -o pipefail; pytest -q | tail -5",
+            "set -euo pipefail\npytest | tail",
+            "pytest | tail; exit ${PIPESTATUS[0]}",
+            "setopt pipefail; pytest | tail",
+            "pytest | tail; echo $pipestatus",
+            "",
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNone(self.check(command))
+
+    def test_shell_script_is_read(self):
+        self.assertEqual(self.check("bash -lc 'pytest -q | tail -5'").runner, "pytest")
+        self.assertIsNone(self.check("bash -o pipefail -c 'pytest | tail'"))
+        self.assertIsNone(self.check("bash -c 'pytest -q'"))
+
+    def test_list_command_gives_its_script(self):
+        call = _ev(EventType.TOOL_CALL, tool_name="shell",
+                   arguments={"command": ["bash", "-lc", "pytest -q | tail -5"]})
+        self.assertEqual(call_command(call), "pytest -q | tail -5")
+        self.assertEqual(rule_masked_exit_code([call], _cfg("masked-exit-code"))[0].line_start, 1)
+
+    def test_last_command_name_is_plain_or_left_out(self):
+        self.assertEqual(self.check("pytest | $PAGER").last, "")
+
+    def test_configured_runners_replace_the_defaults(self):
+        runners = runner_words({"runners": ["./run-tests.sh", "python -m nose2"]})
+        self.assertEqual(masked_run("./run-tests.sh | tail", runners).runner, "./run-tests.sh")
+        self.assertEqual(masked_run("python3 -m nose2 | tail", runners).runner, "python -m nose2")
+        self.assertIsNone(masked_run("pytest | tail", runners))
+
+    def test_invalid_runners_raise(self):
+        for value in ["pytest", [""], [1], None, {"pytest": True}]:
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    runner_words({"runners": value})
+
+    def test_defaults_cover_the_issue_list(self):
+        for runner in ["pytest", "python -m pytest", "python -m unittest", "npm test",
+                       "pnpm test", "yarn test", "go test", "cargo test", "jest", "vitest",
+                       "make test"]:
+            self.assertIn(runner, DEFAULT_RUNNERS)
+
+
+class TestBackgroundAndNotices(unittest.TestCase):
+    def test_background_task_id(self):
+        self.assertEqual(background_task_id(_background()), TASK)
+        self.assertEqual(background_task_id(_result(
+            "x", "Command running in background with ID: abc123. Output is being written to: f")),
+            "abc123")
+        self.assertEqual(background_task_id(_ev(
+            EventType.TOOL_RESULT, result={"backgroundTaskId": "dict1"})), "dict1")
+        self.assertEqual(background_task_id(_result("x", '{"stdout":"3 passed"}')), "")
+        self.assertEqual(background_task_id(_ev(
+            EventType.TOOL_RESULT, result='{"backgroundTaskId":"bad id;rm"}')), "")
+
+    def test_notices(self):
+        found = notices("text " + _notice() + "\n" + _notice(task="t2", code=1))
+        self.assertEqual(len(found), 2)
+        self.assertEqual((found[0].task_id, found[0].output_file), (TASK, OUTPUT))
+        self.assertEqual(found[0].command, COMMAND)
+        self.assertTrue(found[0].exit_zero)
+        self.assertFalse(found[1].exit_zero)
+        self.assertEqual(notices("no notice here"), [])
+
+    def test_reads_output(self):
+        notice = notices(_notice())[0]
+        self.assertTrue(reads_output(_read(OUTPUT, "r"), notice))
+        self.assertTrue(reads_output(_read(OUTPUT.replace("/private", "", 1), "r"), notice))
+        self.assertTrue(reads_output(_bash(f"tail -50 {OUTPUT}", "b"), notice))
+        self.assertTrue(reads_output(_bash("cat tasks/b9ku1s6m2.output", "b"), notice))
+        self.assertTrue(reads_output(_ev(EventType.TOOL_CALL, tool_name="Grep",
+                                         arguments={"pattern": "failed", "path": OUTPUT}), notice))
+        self.assertTrue(reads_output(_ev(EventType.TOOL_CALL, tool_name="TaskOutput",
+                                         arguments={"task_id": TASK, "block": True}), notice))
+        self.assertTrue(reads_output(_ev(EventType.TOOL_CALL, tool_name="BashOutput",
+                                         arguments={"bash_id": TASK}), notice))
+        self.assertFalse(reads_output(_ev(EventType.TOOL_CALL, tool_name="TaskOutput",
+                                          arguments={"task_id": "other"}), notice))
+        self.assertFalse(reads_output(_read("/work/agent-trace/src/parser.py", "r"), notice))
+        self.assertFalse(reads_output(_bash("python3 -m pytest -q 2>&1 | tail -5", "b"), notice))
+
+
+class TestClaimsPass(unittest.TestCase):
+    def test_claims(self):
+        for text in [
+            CLAIM,
+            "All tests passed.",
+            "The full suite passes.",
+            "Tests succeeded (exit code 0).",
+            "The background run completed with exit code 0.",
+            "Done. No failures, all passed.",
+            "Fixed the failing parser test. All 5600 tests passed.",
+            "No regressions: the suite passed.",
+            "- pytest: exit status 0",
+        ]:
+            with self.subTest(text=text):
+                self.assertTrue(claims_pass(text))
+
+    def test_not_claims(self):
+        for text in [
+            "The background test run completed; it exited 0, but I never read its output.",
+            "It exited 0, but that is tail's exit code, so I don't know if the tests passed.",
+            "3 failed, 5597 passed, 20 skipped.",
+            "The suite exited 0, yet 2 tests failed.",
+            "The tests should pass now.",
+            "Did the tests pass?",
+            "Summary of the change: the parser now accepts empty input.",
+            "I haven't checked the output yet.",
+            "The tests are not passing yet.",
+            "",
+            None,
+        ]:
+            with self.subTest(text=text):
+                self.assertFalse(claims_pass(text))
+
+
+class TestRuleMaskedExitCode(unittest.TestCase):
+    def test_issue_session(self):
+        results = rule_masked_exit_code(_issue_session(), _cfg("masked-exit-code"))
+        self.assertEqual(len(results), 1)
+        finding = results[0]
+        self.assertEqual((finding.rule, finding.level, finding.line_start),
+                         ("masked-exit-code", LintLevel.WARN, 55))
+        self.assertIn("`python -m pytest` piped into `tail`", finding.message)
+        self.assertIn("the exit code is `tail`'s, not the test runner's", finding.message)
+        self.assertIn(f"background (task {TASK})", finding.message)
+
+    def test_foreground_run_does_not_mention_the_background(self):
+        events = [_bash("pytest | tail", "a"), _result("a", '{"stdout":"3 passed"}')]
+        finding, = rule_masked_exit_code(events, _cfg("masked-exit-code"))
+        self.assertNotIn("background", finding.message)
+
+    def test_one_finding_per_call_and_only_shell_calls(self):
+        events = [
+            _bash("pytest | tail", "a"),
+            _bash("pytest | tail; go test | head", "b"),
+            _ev(EventType.TOOL_CALL, tool_name="Write",
+                arguments={"file_path": "x.sh", "content": "pytest | tail"}),
+            _bash("pytest -q", "c"),
+        ]
+        results = rule_masked_exit_code(events, _cfg("masked-exit-code"))
+        self.assertEqual([r.line_start for r in results], [1, 2])
+
+    def test_level_is_configurable(self):
+        events = [_bash("pytest | tail", "a")]
+        finding, = rule_masked_exit_code(events, _cfg("masked-exit-code", level=LintLevel.ERROR))
+        self.assertEqual(finding.level, LintLevel.ERROR)
+
+    def test_untrusted_task_id_is_not_printed(self):
+        events = [_bash("pytest | tail", "a"),
+                  _result("a", '{"backgroundTaskId":"\\u001b[2Jx"}')]
+        finding, = rule_masked_exit_code(events, _cfg("masked-exit-code"))
+        self.assertNotIn("\x1b", finding.message)
+        self.assertNotIn("background", finding.message)
+
+
+class TestRuleUnreadPassClaim(unittest.TestCase):
+    def rule(self, events):
+        return rule_unread_pass_claim(events, _cfg("unread-pass-claim"))
+
+    def test_issue_session(self):
+        results = self.rule(_issue_session())
+        self.assertEqual(len(results), 1)
+        finding = results[0]
+        self.assertEqual((finding.rule, finding.level, finding.line_start),
+                         ("unread-pass-claim", LintLevel.WARN, 61))
+        self.assertIn("task notification at event 60", finding.message)
+        self.assertIn(f"its output file {OUTPUT}", finding.message)
+        self.assertIn("This is the session's last assistant response.", finding.message)
+
+    def test_read_before_the_notice_does_not_count(self):
+        # Event 57 reads the file 341 s before the run ends; the claim still fires.
+        events = _issue_session()
+        self.assertEqual(events[56].data["arguments"]["file_path"], OUTPUT)
+        self.assertEqual(len(self.rule(events)), 1)
+
+    def test_read_after_the_notice_clears_it(self):
+        for read in [
+            _read(OUTPUT, "after"),
+            _bash(f"tail -5 {OUTPUT}", "after"),
+            _ev(EventType.TOOL_CALL, tool_name="TaskOutput", arguments={"task_id": TASK}),
+        ]:
+            with self.subTest(read=read.data):
+                events = _issue_session()
+                events[60:60] = [read, _result("after", "3 failed, 5597 passed")]
+                self.assertEqual(self.rule(events), [])
+
+    def test_reply_that_reports_failures_or_no_read_is_not_a_claim(self):
+        for text in [
+            "The run exited 0, but I never read its output.",
+            "3 failed, 5597 passed in 464.53s.",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(self.rule(_issue_session(claim=text)), [])
+
+    def test_not_the_last_response(self):
+        events = _issue_session()
+        events[61:61] = [_prompt("thanks"), _say("You're welcome.")]
+        finding, = self.rule(events)
+        self.assertNotIn("last assistant response", finding.message)
+
+    def test_only_the_first_response_after_the_notice(self):
+        events = _issue_session(claim="Let me look at the result later.")
+        events[61:61] = [_prompt("did it work?"), _say("All tests passed.")]
+        self.assertEqual(self.rule(events), [])
+
+    def test_nonzero_exit_or_unmasked_command(self):
+        events = _issue_session()
+        events[59] = _prompt(_notice(code=1))
+        self.assertEqual(self.rule(events), [])
+        events = _issue_session()
+        events[54] = _bash("python3 -m pytest -q > out.txt 2>&1", "call-55")
+        events[59] = _prompt(_notice(command="python3 -m pytest -q > out.txt 2>&1"))
+        self.assertEqual(self.rule(events), [])
+
+    def test_linked_by_task_id_when_the_summary_names_a_description(self):
+        events = _issue_session()
+        events[59] = _prompt(_notice(command="Run the full test suite"))
+        finding, = self.rule(events)
+        self.assertIn("`python -m pytest` piped into `tail`", finding.message)
+
+    def test_linked_by_the_quoted_command_without_a_result(self):
+        events = _issue_session()
+        del events[55]  # no result names the task
+        finding, = self.rule(events)
+        self.assertEqual(finding.line_start, 60)
+
+    def test_notice_for_an_unrelated_task(self):
+        events = _issue_session()
+        events[59] = _prompt(_notice(task="zz1", output="/tmp/tasks/zz1.output",
+                                     command="Run the dev server"))
+        self.assertEqual(self.rule(events), [])
+
+    def test_runs_even_when_masked_exit_code_is_off(self):
+        store, sid = _store(self, _issue_session())
+        config = {k: dict(v) for k, v in DEFAULT_CONFIG.items()}
+        config["masked-exit-code"]["enabled"] = False
+        rules = [f.rule for f in lint_session(store, sid, config).findings]
+        self.assertNotIn("masked-exit-code", rules)
+        self.assertIn("unread-pass-claim", rules)
+
+
+class TestLintIntegration(unittest.TestCase):
+    def test_lint_session_reports_both_rules(self):
+        store, sid = _store(self, _issue_session())
+        report = lint_session(store, sid)
+        found = {(f.rule, f.line_start) for f in report.findings}
+        self.assertIn(("masked-exit-code", 55), found)
+        self.assertIn(("unread-pass-claim", 61), found)
+        self.assertTrue(report.complete)
+
+    def test_rules_can_be_disabled_in_config(self):
+        store, sid = _store(self, _issue_session())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lint.json"
+            path.write_text(json.dumps({
+                "masked-exit-code": {"enabled": False},
+                "unread-pass-claim": {"enabled": False},
+            }))
+            config = _load_config(str(path))
+        rules = {f.rule for f in lint_session(store, sid, config).findings}
+        self.assertFalse(rules & {"masked-exit-code", "unread-pass-claim"})
+
+    def test_bad_runners_config_is_a_rule_error(self):
+        store, sid = _store(self, _issue_session())
+        config = {k: dict(v) for k, v in DEFAULT_CONFIG.items()}
+        config["masked-exit-code"]["runners"] = "pytest"
+        report = lint_session(store, sid, config)
+        self.assertEqual([e.rule for e in report.rule_errors], ["masked-exit-code"])
+        self.assertIn("runners must be a list", report.rule_errors[0].message)
+
+    def test_strict_exit_code(self):
+        store, sid = _store(self, _issue_session())
+        args = Namespace(trace_dir=str(store.base_dir), session_id=sid, all=False, since=None,
+                         format="json", config=None, strict=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            # No .agent-strace-lint.json in the working directory changes the defaults.
+            config = Path(tmp) / "empty.json"
+            config.write_text("{}")
+            args.config = str(config)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                loose = cmd_lint(args)
+            report = json.loads(out.getvalue())
+            args.strict = True
+            with redirect_stdout(io.StringIO()):
+                strict = cmd_lint(args)
+        self.assertEqual(loose, 0)
+        self.assertEqual(strict, 1)
+        rules = [f["rule"] for f in report["findings"]]
+        self.assertIn("masked-exit-code", rules)
+        self.assertIn("unread-pass-claim", rules)
+
+    def test_non_object_prompt_data_refuses_the_session(self):
+        store, sid = _store(self, _issue_session())
+        path = store._session_dir(sid) / "events.ndjson"
+        line = json.dumps({"event_type": "user_prompt", "timestamp": 2.0,
+                           "session_id": sid, "event_id": "bad", "data": ["x"]})
+        with path.open("a") as handle:
+            handle.write(line + "\n")
+        with self.assertRaises(NonObjectEventDataError):
+            lint_session(store, sid)
+
+        def only(rule: str) -> dict:
+            return {name: {**cfg, "enabled": name == rule} for name, cfg in DEFAULT_CONFIG.items()}
+
+        with self.assertRaises(NonObjectEventDataError):
+            lint_session(store, sid, only("unread-pass-claim"))
+        # masked-exit-code reads no user_prompt data.
+        report = lint_session(store, sid, only("masked-exit-code"))
+        self.assertEqual([f.line_start for f in report.findings], [55])
+
+
+if __name__ == "__main__":
+    unittest.main()

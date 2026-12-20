@@ -2,7 +2,8 @@
 
 Analyses a session's event stream and flags known bad patterns — tool loops,
 reasoning spirals, budget proximity, context saturation, redundant reads,
-error-retry loops, and no-output sessions.
+error-retry loops, no-output sessions, test runs whose exit code a pipe masks,
+and pass claims made on such an exit code without reading the output.
 
 Each rule is a pure function:
     rule(events: list[TraceEvent], config: dict) -> list[LintResult]
@@ -29,6 +30,7 @@ from .event_data import (
 )
 from .explain import PHASE_DATA_EVENT_TYPES
 from .inert import inert
+from .masked_exit import DEFAULT_RUNNERS, rule_masked_exit_code, rule_unread_pass_claim
 from .models import EventType, TraceEvent, usable_number, usable_time
 from .session_outcome import final_session_end_index
 from .store import RefusedSessionError, TraceStore
@@ -130,6 +132,17 @@ DEFAULT_CONFIG: dict = {
     "no-output": {
         "enabled": True,
         "level": LintLevel.WARN,
+    },
+    "masked-exit-code": {
+        "enabled": True,
+        "level": LintLevel.WARN,
+        # Commands that start a test run; a list of strings replaces them.
+        "runners": DEFAULT_RUNNERS,
+    },
+    "unread-pass-claim": {
+        "enabled": True,
+        "level": LintLevel.WARN,
+        "runners": DEFAULT_RUNNERS,
     },
 }
 
@@ -494,6 +507,8 @@ _RULES: dict[str, Callable[[list[TraceEvent], dict], list[LintResult]]] = {
     "redundant-read": _rule_redundant_read,
     "error-retry-loop": _rule_error_retry_loop,
     "no-output": _rule_no_output,
+    "masked-exit-code": rule_masked_exit_code,
+    "unread-pass-claim": rule_unread_pass_claim,
 }
 
 # Event types whose data each rule reads keys from; None means every event.
@@ -514,6 +529,13 @@ _RULE_DATA_EVENT_TYPES: dict[str, frozenset[EventType] | None] = {
     "redundant-read": frozenset({EventType.TOOL_CALL, EventType.FILE_READ}),
     "error-retry-loop": frozenset({EventType.TOOL_CALL, EventType.TOOL_RESULT}),
     "no-output": frozenset({EventType.TOOL_CALL}),
+    # Shell calls, and the results and errors that correlation links to them.
+    "masked-exit-code": frozenset({EventType.TOOL_CALL, EventType.TOOL_RESULT, EventType.ERROR}),
+    # The same, plus the task notifications in user prompts and the replies.
+    "unread-pass-claim": frozenset({
+        EventType.TOOL_CALL, EventType.TOOL_RESULT, EventType.ERROR,
+        EventType.USER_PROMPT, EventType.ASSISTANT_RESPONSE,
+    }),
 }
 
 
