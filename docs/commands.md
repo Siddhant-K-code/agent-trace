@@ -2294,30 +2294,39 @@ both `WARN`, look for this:
   `npm test |& head` or `(cd web && npm test) | tail`, unless the command
   turns on `pipefail` (`set -o pipefail`, `set -euo pipefail`,
   `bash -o pipefail`, zsh `setopt pipefail`) or reads `$PIPESTATUS` (zsh and
-  fish `$pipestatus` count too). `set +o pipefail`, a comment and a word that
-  only contains `pipefail` do not count. When the call's result names a
-  `backgroundTaskId` at its top level, the message says the run went to the
+  fish `$pipestatus` count too). Either counts anywhere in the command, also
+  after the pipeline or inside a subshell. `set +o pipefail`, `-o pipefail`
+  given to another command, a comment and a word that only contains
+  `pipefail` do not count. When the call's result names a `backgroundTaskId`
+  at its top level, or starts with `Command running in background with ID:`,
+  as a Claude Code import records it, the message says the run went to the
   background, so the agent is told only that exit code. The finding is at the
   tool call.
 - `unread-pass-claim` flags the reply that ends the agent's turn after a
   user prompt whose `<task-notification>` reported exit code 0 for such a
   command, when the reply claims a pass and nothing in the turn read the
   result. The turn runs to the next user prompt that is not a task
-  notification, and its reply is the last assistant response with text in
-  it. Reading the result is a tool call with an argument that names the
-  notice's `<output-file>` by its path, its `/private` alias on macOS or its
-  file name (a Read, a Grep, or a shell command such as `tail FILE`), a
-  task-output tool (`TaskOutput`, `BashOutput`) for the notice's task ID, or
-  a new test run that did not go to the background, whose output the agent
-  saw. A read before the notice does not count: the run may not have
-  finished. The notice is matched to the command by the background task ID
+  notification, or to the next task notification once the agent replied
+  with text, since in a `claude -p` session every later prompt is a
+  notification. Notices that arrive together, before any reply, share the
+  reply after them, and that reply gets one finding. The reply is the turn's
+  last assistant response with text in it. Reading the result is a tool call
+  in the turn with an argument that names the notice's `<output-file>` by its
+  path, its `/private` alias on macOS or its file name (a Read, a Grep, or a
+  shell command such as `tail FILE`), a task-output tool (`TaskOutput`,
+  `BashOutput`) for the notice's task ID, or a new test run that did not go
+  to the background, whose output the agent saw. Any test run counts, also
+  one of a single file, and so does a shell call with no recorded result. A
+  read before the notice does not count: the run may not have finished. The notice is matched to the command by the background task ID
   its result named, or, when no recorded call named that ID, by the command
   the notice quotes. The message names the output file and says when the
   claim is the session's last assistant response, the `result` that
   `claude -p` prints. The finding is at the reply.
 
-A claim is a sentence that says passed, pass, succeeded, successfully, green,
-completed cleanly or exit code 0, and does not negate, ask, state an intent
+A claim is a sentence that says passed, pass or exit code 0, or says
+succeeded, successfully, green or completed cleanly about tests, a suite, a
+run, checks or everything ("committed the fix successfully" is not a claim),
+and does not negate, ask, state an intent
 (`let me`, `I'll`, `to check`, `whether`) or hedge (`should`, `will`, `if`), or
 report a failure. A reply that reports failing tests (`3 failed`,
 `test_parser failed`, a pytest `FAILED` line), says the output or result was
@@ -2335,11 +2344,16 @@ Options before the subcommand are skipped, as in `make -C web test`,
 `npm --prefix web test`, `cargo +nightly test` and `python -X dev -m pytest`.
 `python` also matches `python3` and `python3.12`. A command path such as
 `.venv/bin/pytest` or `./node_modules/.bin/jest` matches by its last part. A
-runner inside a `( )` or `{ }` group piped into another command is masked
-too. The script of `bash -c SCRIPT` (or `-lc`, also for `sh`, `zsh` and
-`fish`) is read, as is a command recorded as a list, as Codex records
+runner inside a group piped into another command is masked too: a `( )`
+subshell, a `{ }` block, or a whole `if ... fi`, `for`, `while`, `until` or
+`select ... done`, or `case ... esac`, as in `for f in a b; do pytest $f;
+done | tail`. Function bodies are read, and `case` patterns such as `a|b)`
+are not pipes. The script of `bash -c SCRIPT` (or `-lc`, also for `sh`, `zsh`
+and `fish`) is read, as is a command recorded as a list, as Codex records
 `["bash", "-lc", SCRIPT]`. A run that only lists or collects tests
-(`--collect-only`, `--version`, `--listTests`, `-list`) is not a test run.
+(`--collect-only`, `--version`, `--listTests`, `-list`) is not a test run, and
+neither is `command -v`. A quoted or escaped `|`, as in `pytest '|' tail`,
+is still read as a pipe.
 
 The defaults are `pytest`, `py.test`, `python -m pytest`, `python -m unittest`,
 `tox`, `nox`, `npm test`, `npm t`, `npm run test`, `pnpm test`, `pnpm t`,

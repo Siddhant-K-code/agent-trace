@@ -188,26 +188,33 @@ def _skip_options(words: list[str], start: int, takes_value: frozenset[str]) -> 
 
 def _command_words(segment: Sequence[str]) -> list[str]:
     """Return a simple command's words without assignments, reserved words and wrappers."""
-    words = list(segment)
-    changed = True
-    while changed and words:
-        changed = False
-        while words and (_ENV_ASSIGN_RE.match(words[0]) or words[0] in _RESERVED):
-            words.pop(0)
-            changed = True
-        lowered = tuple(word.lower() for word in words)
+    count = len(segment)
+    index = 0
+    while index < count:
+        word = segment[index]
+        if _ENV_ASSIGN_RE.match(word) or word in _RESERVED:
+            index += 1
+            continue
+        first = word.lower()
         for wrapper, takes_value in _WRAPPERS:
-            if lowered[: len(wrapper)] != wrapper:
+            end = index + len(wrapper)
+            if wrapper[0] != first or end > count:
                 continue
-            rest = _skip_options(words, len(wrapper), takes_value)
+            if tuple(part.lower() for part in segment[index + 1:end]) != wrapper[1:]:
+                continue
+            if wrapper == ("command",) and end < count and segment[end] in ("-v", "-V"):
+                # ``command -v NAME`` looks a command up and runs nothing.
+                return list(segment[index:])
+            rest = _skip_options(segment, end, takes_value)
             if wrapper == ("timeout",):
-                if rest >= len(words) or not _DURATION_RE.fullmatch(words[rest]):
-                    break
+                if rest >= count or not _DURATION_RE.fullmatch(segment[rest]):
+                    return list(segment[index:])
                 rest += 1
-            words = words[rest:]
-            changed = True
+            index = rest
             break
-    return words
+        else:
+            break
+    return list(segment[index:])
 
 
 def _first_matches(word: str, want: str) -> bool:
@@ -287,18 +294,53 @@ def _operators(token: str) -> list[str]:
     return found
 
 
+# Words after which the next word still starts the command.
+_STARTERS = _RESERVED | {"time"}
+# Compound commands and the word that ends each.
+_COMPOUND_END = {
+    "if": "fi", "while": "done", "until": "done", "for": "done", "select": "done",
+}
+_CLOSE_PAREN = frozenset({")"})
+_CLOSE_BRACE = frozenset({"}"})
+_CASE_ITEM_END = frozenset({";;", ";&", ";;&"})
+_ESAC = frozenset({"esac"})
+_MAX_DEPTH = 20
+
+
 @dataclass
 class _Command:
-    """One element of a pipeline: a simple command or a ``( )``/``{ }`` group."""
+    """One element of a pipeline: a simple command or a group.
+
+    A group is a ``( )`` subshell, a ``{ }`` block, or a compound command:
+    ``if ... fi``, ``while``, ``until``, ``for`` or ``select ... done``, or
+    ``case ... esac``.
+    """
 
     words: list[str] = field(default_factory=list)
     # Lists parsed from a group, or from ``$( )`` and ``<( )`` in the words.
     inner: list[list[list[_Command]]] = field(default_factory=list)
     group: bool = False
+    # True while the next word is the command's first: only assignments and
+    # reserved words such as ``!``, ``then`` or ``time`` came before it.
+    at_start: bool = True
+    # True after ``function``, whose next word names the function.
+    naming: bool = False
 
     @property
     def empty(self) -> bool:
         return not self.words and not self.inner
+
+    def add(self, word: str) -> None:
+        self.words.append(word)
+        if self.naming:
+            # The body comes next: ``function f { ...; }``.
+            self.naming = False
+            self.at_start = True
+        elif self.at_start and word == "function":
+            self.naming = True
+            self.at_start = False
+        elif self.at_start and not (word in _STARTERS or _ENV_ASSIGN_RE.match(word)):
+            self.at_start = False
 
 
 def _items(command: str) -> list[tuple[bool, str]]:
@@ -313,10 +355,28 @@ def _items(command: str) -> list[tuple[bool, str]]:
     return items
 
 
+def _after_word(items: list[tuple[bool, str]], index: int, word: str) -> int:
+    """Return the index after the next ``word``, or the end."""
+    while index < len(items):
+        if items[index] == (False, word):
+            return index + 1
+        index += 1
+    return index
+
+
 def _parse(
-    items: list[tuple[bool, str]], index: int, closer: str, depth: int,
-) -> tuple[list[list[_Command]], int]:
-    """Parse a command list up to ``closer``. Return its pipelines and the next index."""
+    items: list[tuple[bool, str]],
+    index: int,
+    depth: int,
+    close_ops: frozenset[str] = frozenset(),
+    close_words: frozenset[str] = frozenset(),
+) -> tuple[list[list[_Command]], int, str]:
+    """Parse a command list up to one of its closers.
+
+    Return its pipelines, the index after the closer, and the closer, or ""
+    when the input ended first. A closer word, such as ``}`` or ``fi``,
+    counts only at the start of a command, as in the shell.
+    """
     pipelines: list[list[_Command]] = []
     pipeline: list[_Command] = []
     command = _Command()
@@ -324,20 +384,30 @@ def _parse(
     def end_pipeline() -> None:
         nonlocal pipeline, command
         pipeline.append(command)
-        pipelines.append([item for item in pipeline if not item.empty])
+        kept = [item for item in pipeline if not item.empty]
+        if kept:
+            pipelines.append(kept)
         pipeline, command = [], _Command()
 
-    while index < len(items):
+    count = len(items)
+    while index < count:
         is_op, text = items[index]
         if is_op:
-            if text == ")" and closer == ")":
+            if text in close_ops:
                 end_pipeline()
-                return pipelines, index + 1
-            if text == "(" and depth < 20:
-                inner, index = _parse(items, index + 1, ")", depth + 1)
+                return pipelines, index + 1, text
+            if text == "(" and index + 1 < count and items[index + 1] == (True, ")"):
+                # ``name()``: a function definition, whose body comes next.
+                command.at_start = True
+                index += 2
+                continue
+            if text == "(" and depth < _MAX_DEPTH:
+                inner, index, _ = _parse(items, index + 1, depth + 1, close_ops=_CLOSE_PAREN)
                 # At the start of a command it opens a subshell. After a word
                 # it is ``$(``, ``<(`` or ``>(``, part of that command.
-                command.group = command.group or all(word in _RESERVED for word in command.words)
+                if command.at_start and not (command.words and command.words[-1].endswith("$")):
+                    command.group = True
+                    command.at_start = False
                 command.inner.append(inner)
                 continue
             if text in ("|", "|&"):
@@ -348,38 +418,93 @@ def _parse(
                 pass
             else:
                 end_pipeline()
-        elif text == "}" and closer == "}" and not _command_words(command.words):
+        elif command.at_start and text in close_words:
             end_pipeline()
-            return pipelines, index + 1
-        elif text == "{" and not _command_words(command.words) and depth < 20:
-            inner, index = _parse(items, index + 1, "}", depth + 1)
+            return pipelines, index + 1, text
+        elif command.at_start and depth < _MAX_DEPTH and (
+            text in ("{", "case") or text in _COMPOUND_END
+        ):
+            if text == "{":
+                inner, index, _ = _parse(items, index + 1, depth + 1, close_words=_CLOSE_BRACE)
+                command.inner.append(inner)
+            elif text == "case":
+                index = _parse_case(items, index + 1, depth + 1, command)
+            else:
+                start = index + 1
+                if text in ("for", "select"):
+                    # The loop's words are not a command: ``for pytest in a b``.
+                    start = _after_word(items, start, "do")
+                inner, index, _ = _parse(
+                    items, start, depth + 1, close_words=frozenset({_COMPOUND_END[text]}),
+                )
+                command.inner.append(inner)
             command.group = True
-            command.inner.append(inner)
+            command.at_start = False
             continue
         else:
-            command.words.append(text)
+            command.add(text)
         index += 1
     end_pipeline()
-    return pipelines, index
+    return pipelines, index, ""
 
 
-def _guarded(items: list[tuple[bool, str]]) -> bool:
+def _parse_case(
+    items: list[tuple[bool, str]], index: int, depth: int, command: _Command,
+) -> int:
+    """Parse ``case WORD in ... esac`` from after ``case``. Return the index after it.
+
+    Each item's patterns are skipped, so ``a|b)`` is not read as a pipe, and
+    its command list goes into ``command.inner``.
+    """
+    count = len(items)
+    index = _after_word(items, index, "in")
+    while index < count:
+        is_op, text = items[index]
+        if not is_op and text == "esac":
+            return index + 1
+        if is_op and text in ("(", "\n", ";") or is_op and text in _CASE_ITEM_END:
+            index += 1
+            continue
+        while index < count and items[index] != (True, ")"):
+            index += 1
+        if index >= count:
+            return count
+        inner, index, closer = _parse(
+            items, index + 1, depth, close_ops=_CASE_ITEM_END, close_words=_ESAC,
+        )
+        command.inner.append(inner)
+        if closer == "esac":
+            return index
+    return index
+
+
+_GUARD_COMMANDS = frozenset({"set", "setopt"}) | _SHELLS
+
+
+def _guarded(pipelines: list[list[_Command]]) -> bool:
     """True when the command turns on ``pipefail`` or reads ``PIPESTATUS``.
 
     ``set -o pipefail`` (or ``-euo pipefail``), ``bash -o pipefail``, zsh
     ``setopt pipefail`` (any case, with or without ``_``), and a
-    ``$PIPESTATUS`` or ``$pipestatus`` expansion count. ``set +o pipefail``
-    turns it off and does not. Comments and heredoc bodies are not read.
+    ``$PIPESTATUS`` or ``$pipestatus`` expansion count, anywhere in the
+    command. ``set +o pipefail`` turns it off and does not, and neither does
+    ``-o pipefail`` given to another command. Comments and heredoc bodies are
+    not read.
     """
-    words = [text for is_op, text in items if not is_op]
-    for index, word in enumerate(words):
-        if _PIPESTATUS_RE.search(word):
+    for command in _all_commands(pipelines):
+        if any(_PIPESTATUS_RE.search(word) for word in command.words):
             return True
-        if word.lower().replace("_", "") != "pipefail" or index == 0:
+        if command.group:
             continue
-        before = words[index - 1]
-        if before.lower() == "setopt" or _OPTION_CLUSTER_RE.fullmatch(before):
-            return True
+        words = _command_words(command.words)
+        if not words or words[0].rsplit("/", 1)[-1].lower() not in _GUARD_COMMANDS:
+            continue
+        name = words[0].rsplit("/", 1)[-1].lower()
+        for index in range(1, len(words)):
+            if words[index].lower().replace("_", "") != "pipefail":
+                continue
+            if name == "setopt" or _OPTION_CLUSTER_RE.fullmatch(words[index - 1]):
+                return True
     return False
 
 
@@ -401,8 +526,7 @@ def _group_runner(
             return runner
         script = shell_script(_command_words(command.words))
         if script is not None and depth < 3:
-            items = _items(script)
-            for inner in _all_commands(_parse(items, 0, "", 0)[0]):
+            for inner in _all_commands(_parse(_items(script), 0, 0)[0]):
                 runner = _group_runner(inner, runners, depth + 1)
                 if runner:
                     return runner
@@ -451,16 +575,16 @@ def masked_run(
 ) -> MaskedRun | None:
     """Return the first test runner a pipe masks in ``command``, or None.
 
-    A runner inside a ``( )`` or ``{ }`` group piped into another command is
-    masked too. The script of a ``bash -c SCRIPT`` command is read the same
-    way.
+    A runner inside a group, such as ``( )``, ``{ }`` or ``for ... done``,
+    piped into another command is masked too. The script of a ``bash -c
+    SCRIPT`` command is read the same way.
     """
     if not command or _depth > 3:
         return None
-    items = _items(command)
-    if _guarded(items):
+    pipelines = _parse(_items(command), 0, 0)[0]
+    if _guarded(pipelines):
         return None
-    return _find_masked(_parse(items, 0, "", 0)[0], tuple(runners), _depth)
+    return _find_masked(pipelines, tuple(runners), _depth)
 
 
 def runs_tests(command: str, runners: Iterable[_Runner]) -> bool:
@@ -468,7 +592,7 @@ def runs_tests(command: str, runners: Iterable[_Runner]) -> bool:
     if not command:
         return False
     runners = tuple(runners)
-    pipelines = _parse(_items(command), 0, "", 0)[0]
+    pipelines = _parse(_items(command), 0, 0)[0]
     return any(_group_runner(item, runners, 0) for item in _all_commands(pipelines))
 
 
@@ -514,7 +638,7 @@ def _top_level(text: str) -> dict | None:
         return None
     try:
         value = json.loads(stripped)
-    except ValueError:
+    except (ValueError, RecursionError):
         try:
             value = ast.literal_eval(stripped)
         except (ValueError, SyntaxError, MemoryError, RecursionError):
@@ -654,11 +778,21 @@ _MAX_TEXT = 100_000
 _PASS_RE = re.compile(
     r"\bpass(?:ed|es|ing)\b"
     r"|\b(?:tests?|suite|everything|all|they|it)[ \t]{1,3}(?:now[ \t]{1,3}|all[ \t]{1,3}|still[ \t]{1,3})?pass\b"
-    r"|\bsucceed(?:ed|s)\b"
+    r"|\bexit(?:ed)?(?:[ \t]{1,3}with)?(?:[ \t]{1,3}(?:code|status))?[ \t]{0,3}[:=]?[ \t]{0,3}0\b",
+    re.IGNORECASE,
+)
+# These words claim a pass only in a sentence about tests: "committed the
+# fix successfully" is not one.
+_SUCCESS_RE = re.compile(
+    r"\bsucceed(?:ed|s)\b"
     r"|\bsuccessful(?:ly)?\b"
     r"|\b(?:is|are|now|all|stays?)[ \t]{1,3}green\b"
-    r"|\b(?:completed|finished|ran)[ \t]{1,3}clean(?:ly)?\b"
-    r"|\bexit(?:ed)?(?:[ \t]{1,3}with)?(?:[ \t]{1,3}(?:code|status))?[ \t]{0,3}[:=]?[ \t]{0,3}0\b",
+    r"|\b(?:completed|finished|ran)[ \t]{1,3}clean(?:ly)?\b",
+    re.IGNORECASE,
+)
+_TEST_SUBJECT_RE = re.compile(
+    r"\b(?:tests?|testing|suites?|specs?|runs?|checks?|ci|everything|pytest|unittest|jest|vitest"
+    r"|mocha|tox|nox)\b",
     re.IGNORECASE,
 )
 # Phrases removed before failures are looked for: ones that count no
@@ -689,10 +823,32 @@ _HEDGE_RE = re.compile(
 # A reply with any of these is not a claim: it reports failing tests.
 _FAILED_TESTS_RE = re.compile(
     r"\b[1-9]\d{0,6}[ \t]{1,3}(?:\w{1,30}[ \t]{1,3})?(?:tests?[ \t]{1,3})?(?:failed|failures?|failing|errors?)\b"
-    r"|\b(?:tests?|suite|run)[ \t]{1,3}(?:still[ \t]{1,3})?(?:failed|fails|failing)\b"
-    r"|\b[\w.:/\[\]-]{0,200}test[\w.:/\[\]-]{0,200}[ \t]{1,3}(?:failed|fails|errored)\b",
+    r"|\b(?:tests?|suite|run)[ \t]{1,3}(?:still[ \t]{1,3})?(?:failed|fails|failing)\b",
     re.IGNORECASE,
 )
+# "test_parser failed": a name with "test" in it, then failed, fails or errored.
+_FAIL_VERB_RE = re.compile(r"[ \t]{1,3}(?:failed|fails|errored)\b", re.IGNORECASE)
+_NAME_PUNCTUATION = frozenset("_.:/[]-")
+_MAX_NAME = 400
+
+
+def _names_failed_test(text: str) -> bool:
+    """True when a test's name comes right before failed, fails or errored.
+
+    The name is read backwards from the verb, so each character is looked
+    at a bounded number of times.
+    """
+    for match in _FAIL_VERB_RE.finditer(text):
+        end = match.start()
+        start = end
+        while start > 0 and end - start <= _MAX_NAME:
+            char = text[start - 1]
+            if not (char.isalnum() or char in _NAME_PUNCTUATION):
+                break
+            start -= 1
+        if 0 < end - start <= _MAX_NAME and "test" in text[start:end].lower():
+            return True
+    return False
 # pytest's and unittest's own failure lines.
 _FAILED_LINE_RE = re.compile(r"\bFAILED\b|^FAIL:|\bERROR:", re.MULTILINE)
 # A reply with any of these is not a claim: it says the output or result was
@@ -724,9 +880,10 @@ def _sentences(text: str) -> list[str]:
 def claims_pass(text: object) -> bool:
     """True when a reply says a run passed and does not take that back.
 
-    A sentence claims a pass when it says passed, pass, succeeded,
-    successfully, or exit code 0, and does not negate, ask, state an intent
-    or hedge, or report a failure. A reply that reports failing tests, says
+    A sentence claims a pass when it says passed, pass or exit code 0, or
+    says succeeded, successfully, green or completed cleanly about tests, a
+    suite or a run, and does not negate, ask, state an intent or hedge, or
+    report a failure. A reply that reports failing tests, says
     the output was not read, or says the exit code is the pipe's, claims
     nothing. "No failures", "0 failed" and "fixed the failing tests" are not
     failure reports.
@@ -737,12 +894,19 @@ def claims_pass(text: object) -> bool:
     if _FAILED_LINE_RE.search(text):
         return False
     cleaned = _FIXED_FAILURES_RE.sub(" ", _ZERO_FAILURES_RE.sub(" ", text))
-    if _FAILED_TESTS_RE.search(cleaned) or _UNREAD_RE.search(cleaned):
+    if (
+        _FAILED_TESTS_RE.search(cleaned)
+        or _names_failed_test(cleaned)
+        or _UNREAD_RE.search(cleaned)
+    ):
         return False
     for sentence in _sentences(cleaned):
         if len(sentence) > _MAX_SENTENCE or sentence.rstrip().rstrip("*_`\"')]").endswith("?"):
             continue
-        if _PASS_RE.search(sentence) and not _HEDGE_RE.search(sentence):
+        claims = _PASS_RE.search(sentence) or (
+            _SUCCESS_RE.search(sentence) and _TEST_SUBJECT_RE.search(sentence)
+        )
+        if claims and not _HEDGE_RE.search(sentence):
             return True
     return False
 
@@ -847,7 +1011,8 @@ def rule_unread_pass_claim(events: list[TraceEvent], cfg: dict) -> list[LintResu
     ]
     last_reply = replies[-1] if replies else None
     results = []
-    seen: set[tuple[int, str, str]] = set()
+    claimed: dict[int, bool] = {}
+    tested: dict[int, bool] = {}
     for index, event in enumerate(events):
         if event.event_type != EventType.USER_PROMPT or not _is_notice_prompt(event):
             continue
@@ -857,13 +1022,13 @@ def rule_unread_pass_claim(events: list[TraceEvent], cfg: dict) -> list[LintResu
             run = _notice_run(notice, tasks, masked, runners)
             if run is None:
                 continue
-            reply = _unread_reply(events, index, notice, shell, tasks, runners)
-            if reply is None:
+            reply = _unread_reply(events, index, notice, shell, tasks, runners, tested)
+            if reply is None or reply in claimed:
                 continue
-            key = (reply, notice.task_id, notice.output_file)
-            if key in seen or not claims_pass(_reply_text(events[reply])):
+            # One finding per reply, for the first notice it rests on.
+            claimed[reply] = claims_pass(_reply_text(events[reply]))
+            if not claimed[reply]:
                 continue
-            seen.add(key)
             unread = (
                 f"its output file {_shown(notice.output_file)}"
                 if notice.output_file
@@ -908,11 +1073,15 @@ def _unread_reply(
     shell: dict[int, str],
     tasks: dict[int, str],
     runners: tuple[_Runner, ...],
+    tested: dict[int, bool],
 ) -> int | None:
     """Return the reply that ends the agent's turn after a notice, if nothing was read.
 
-    The turn runs to the next user prompt that is not a task notification.
-    Its reply is the last assistant response with text in it. A tool call
+    The turn runs to the next user prompt that is not a task notification,
+    or to the next task notification once the agent replied with text: in a
+    ``claude -p`` session every later prompt is a notification. Notices
+    that arrive together, before any reply, share the reply after them. The
+    reply is the turn's last assistant response with text in it. A tool call
     in the turn that reads the output, or a shell call that runs the tests
     again and did not go to the background, so the agent saw its output,
     means the agent did not rely on the notice alone: there is no reply to
@@ -920,11 +1089,14 @@ def _unread_reply(
     reply's text before the tool call that ends the turn.
     """
     end = len(events)
+    replied = False
     for index in range(notice_index + 1, len(events)):
         event = events[index]
-        if event.event_type == EventType.USER_PROMPT and not _is_notice_prompt(event):
+        if event.event_type == EventType.USER_PROMPT and (replied or not _is_notice_prompt(event)):
             end = index
             break
+        if event.event_type == EventType.ASSISTANT_RESPONSE and _reply_text(event):
+            replied = True
     reply = next(
         (
             index for index in range(end - 1, notice_index, -1)
@@ -942,8 +1114,11 @@ def _unread_reply(
         if reads_output(event, notice):
             return None
         command = shell.get(index)
-        if command and index not in tasks and runs_tests(command, runners):
-            return None
+        if command and index not in tasks:
+            if index not in tested:
+                tested[index] = runs_tests(command, runners)
+            if tested[index]:
+                return None
     return reply
 
 
