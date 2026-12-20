@@ -1,5 +1,7 @@
 # agent-trace
 
+<img align="right" src="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/agent-trace-mascot.png" alt="AgentTrace robot mascot with blue eyes and a verification check" width="112">
+
 [![PyPI](https://img.shields.io/pypi/v/agent-strace)](https://pypi.org/project/agent-strace/)
 [![Python](https://img.shields.io/pypi/pyversions/agent-strace)](https://pypi.org/project/agent-strace/)
 [![CI](https://github.com/Siddhant-K-code/agent-trace/actions/workflows/test.yml/badge.svg)](https://github.com/Siddhant-K-code/agent-trace/actions/workflows/test.yml)
