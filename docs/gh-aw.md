@@ -48,10 +48,10 @@ For a Claude-engine run (the skipped list is shortened here):
 
 ```
 Imported session claude-run-0001
-  8 tool calls, 14 LLM requests, 354149 tokens
+  8 tool calls, 14 LLM requests, 354166 tokens
   39 events
   Checkpoint verified: sha256 a3632efd898f…, 721 records
-  Skipped 666 records not imported: firewall.event 483, firewall.http_access 80, github_api.rate_limit 46, session.info 17, …
+  Skipped 663 records not imported: firewall.event 483, firewall.http_access 80, github_api.rate_limit 46, session.info 17, …
   gh-aw graders: 70 results (53 unavailable, 17 pass)
   Safe outputs: noop success
   Replay with: agent-strace replay claude-run-0001
@@ -87,6 +87,95 @@ them. A file rebuilt from a raw log, such as Copilot's
 `agent-stdio.log`, can have no `toolCallId` and no times. Its tool calls and
 results then stay unpaired (see [Tool calls](#tool-calls)), and their times are
 inferred (see [Times](#times)).
+
+## Grade firewall evidence locally
+
+To check the two firewall grades without saving the run, give the original
+file from the workflow artifact directly to the command. Use `-` to read
+the original bytes from standard input.
+
+```bash
+agent-strace import --grade-firewall usage/aw_session.jsonl
+agent-strace import --grade-firewall - --format json < usage/aw_session.jsonl
+```
+
+On [run 49714745813](https://github.com/github/gh-aw/actions/runs/49714745813)
+the text report reads
+
+```text
+Local firewall grades (gh-aw v1.4.15 rules, v3)
+  Token accounting coverage   100.00% (12/12 requests)
+  Network denials             0 (21 allowed, 26 ignored)
+```
+
+AgentTrace calculates both measurements in memory using the
+[gh-aw v1.4.15 rules](https://github.com/github/gh-aw/blob/v1.4.15/pkg/cli/graders_native_firewall.go).
+It reads the agent phase of the two protected firewall sources before any
+import transformations. It excludes detection records and ignores embedded
+grades and workflow thresholds. No gh-aw installation is needed.
+
+- `token-accounting-coverage` is the fraction of distinct recorded proxy
+  request IDs with valid base input and output counts. A recorded zero counts.
+  A request missing a count stays in the denominator. An unknown or masked ID
+  or conflicting counts for the same ID make coverage unavailable.
+- `network-denial-count` counts explicit `TCP_DENIED` decisions by source
+  index in one audit stream. A remote HTTP 403 alone proves nothing about
+  enforcement. An observed allow can establish zero denials. A stream
+  containing only `NONE` or `NONE_NONE` cannot.
+
+The local check requires a valid [checkpoint](#the-checkpoint) and the
+original collector inventory even when gh-aw can grade a file without
+them. A missing checkpoint or inventory makes both results unavailable.
+Each stream must match its declared counts and indexes. Conflicting rows
+or a warning for a source or its directory invalidate the affected
+measurement. The check accounts for warnings persisted in source records
+as well as those reported by the collector. A masked or missing warning
+path, a gap or duplicate in the collector indexes, or an inconsistent
+warning count prevents both measurements. Use a trusted
+artifact. A checkpoint and a recounted inventory can both be regenerated
+after records are removed.
+
+`--format json` returns `gh_aw_reference`, `implementation_version`,
+`checkpoint` (`valid` or `absent`) and `recomputed` keyed by grader ID.
+A measured result has `status: pass`,
+`value` and aggregate `counts`. The status means the measurement was
+available, even if the count of denials is positive. For an unavailable
+measurement, `value` is null and `reason` is a fixed code. A normal import
+separately retains the run's [recorded grades](#grades-and-run-outcome).
+
+| Unavailable reason | Meaning |
+| --- | --- |
+| `missing_checkpoint` | No checkpoint was present. |
+| `missing_inventory` | The collector summary is absent. |
+| `invalid_inventory` | Collector indexes, source declarations or warning counts are inconsistent. |
+| `unscoped_warning` | A warning cannot be safely attributed to a path. |
+| `source_warning` | A warning affects the proxy source or its directory. |
+| `inconsistent_source` | A proxy record has an unexpected type or an invalid source index. |
+| `conflicting_coordinate` | Different proxy records claim one source index. |
+| `incomplete_source` | The proxy stream has fewer distinct records than declared. |
+| `no_records` | No protected proxy records were available. |
+| `missing_request_id` | A request ID is missing, ambiguous or masked. |
+| `conflicting_request_counts` | Base token counts disagree for a repeated request ID. |
+| `inconsistent_capture` | An audit warning, conflicting index or inventory mismatch prevents a reliable count. |
+| `missing_access` | No protected audit records were available. |
+| `malformed_audit` | An audit record has an unexpected type. |
+| `multiple_streams` | More than one audit stream contains access records. |
+| `unrecognized_decision` | An audit decision is missing or unknown. |
+| `no_decisions` | All audit records were ignored. |
+
+This mode always requires the collector inventory. Conflicting audit
+records therefore report `inconsistent_capture` before any decision is
+evaluated, as in gh-aw v1.4.15 when an inventory is present.
+
+An unreadable file (`unreadable_input`), failed checkpoint verification
+(`invalid_checkpoint`), wrong header (`invalid_header`), newer session or checkpoint version
+(`unsupported_version`) or invalid event (`malformed_record`) exits 1.
+The command prints a fixed error on stderr and no report.
+
+This mode skips the trace store and telemetry. It prints no request IDs,
+token amounts, hosts, URLs, per-request times or source text. Aggregate
+counts can still reveal activity levels. The command leaves the original
+file and the contents of `export --format aw-session` unchanged.
 
 ## The header
 
@@ -201,18 +290,21 @@ from output the import cut at 2,000 characters.
 Each `firewall.token_usage` record is one model request. Its usage is stored
 on an `assistant_response` with `model`, `provider` and the `requestId` as
 `message_id`; a record that repeats a `requestId` is skipped. A `usage.report`
-without a `requestId` is skipped when the file has firewall records, because
+without a `requestId` is skipped when the same phase has firewall usage, because
 it would count the same request twice. `cost` prices these recorded tokens,
 and `export --format otlp|otlp-genai` turns each into a `chat {model}` span
 with its token counts and `gen_ai.response.id`. The span's start is inferred
 (`agent.strace.timing` `inferred`), as for
 [imported transcripts](production.md#model-responses-imported-from-a-transcript).
 
-Cache reads and writes stay separate. Whether `inputTokens` already includes
-them follows the record's `inputTokensIncludeCache`. When the record does not
-say, gh-aw's rule applies: Anthropic, OpenAI, Azure OpenAI and GitHub Copilot
-counts include cache reads but not writes, and other providers include
-neither. No token is counted twice.
+Cache reads and writes stay separate. When `inputTokensIncludeCache` is
+`true`, `inputTokens` already includes both. When it is `false`, add both.
+If the flag is absent, agent-strace follows
+[gh-aw v1.4.15](https://github.com/github/gh-aw/blob/v1.4.15/actions/setup/js/input_token_accounting.cjs).
+Anthropic reports uncached input, so 3 input tokens, 25,589 cache reads and
+689 cache writes give 26,281 input tokens in total. OpenAI, Azure OpenAI,
+GitHub Copilot and requests without a provider already include reads. Other
+providers follow the Anthropic rule.
 
 A request that failed (HTTP status 400 or more) is kept with `status: failed`
 and `http_status`. Without usage it gets no `chat` span. Usage records with
@@ -282,7 +374,7 @@ Records with no stored form are counted in the import output and in
 `session_end` `skipped_records`; no placeholder events are written. They
 include `assistant.reasoning`, `engine.heartbeat`, `firewall.model_routing`,
 `firewall.event`, `firewall.http_access`, `otel.span` (exporting them would
-duplicate agent-strace's own spans), harness attempts and retries, MCP
+duplicate agent-strace's own spans), unsupported harness records, MCP
 gateway, guardrail and inventory records, `safe_output.request`,
 `session.result` from a subagent or another phase, and a `session.format`
 record after the header. Lines that are not JSON objects are counted as
@@ -304,7 +396,8 @@ it, one grader per run, with no network access:
 ```bash
 agent-strace export <session-id> --format aw-session -o aw_session.jsonl
 printf -- '---\non: workflow_dispatch\ngraders:\n  tool-result-coverage: {}\n---\n# Grade local sessions\n' > grade.md
-for grader in tool-success-rate tool-failure-count loops execution-step-count execution-duration tool-result-coverage; do
+for grader in tool-success-rate tool-failure-count loops execution-step-count execution-duration \
+              tool-result-coverage context-growth working-set-rebuild-factor; do
   gh aw graders run grade.md "$grader" < aw_session.jsonl
 done
 ```
@@ -314,6 +407,9 @@ graders are enabled without listing them; list others under `graders:`, as
 `tool-result-coverage` is here for gh-aw v1.4.8, which does not enable it by
 default. It prints one JSON result per grader, with `status` `pass`, `fail`
 or `unavailable`.
+
+gh-aw v1.4.8 skips checkpoint verification. Versions v1.4.13 and v1.4.15
+refuse files with invalid checkpoints.
 
 For a session captured by hooks that see tool calls but not model requests,
 export prints:
@@ -345,9 +441,9 @@ bytes and breaks the checkpoint, so use `-o` there.
 
 The file starts with the `session.format` header and ends with a
 `session.checkpoint` over the bytes before it. Each record is RFC 8785
-canonical JSON on one line. Each event record has `component: agent`,
-`phase: agent`, the path `agent-strace/events.ndjson` and a dense `index`, so
-gh-aw counts it as the main agent's work. An event imported from a gh-aw file
+canonical JSON on one line. Events from the local trace have `component: agent`,
+the path `agent-strace/events.ndjson` and a dense `index` within each phase.
+The default phase is `agent`. An event imported from a gh-aw file
 keeps its phase, such as `detection`, which the graders leave out. A
 subagent's events in the session carry its `agentId`; a subagent recorded as
 its own session, as the OpenCode and Copilot hooks record them, is not
@@ -363,9 +459,37 @@ Nothing is invented:
   `llm_response` is its own. A message ID the store redacted is not used to
   match requests or as `requestId`. `durationMs` is written only when the
   request's duration was recorded.
-- `inputTokens` is the whole input, cache reads and writes included, with
-  `inputTokensIncludeCache: true`. The cache counters are written only when
-  the provider recorded them.
+- When the whole input is known, `inputTokens` includes cache reads and
+  writes and `inputTokensIncludeCache` is `true`. If an imported gh-aw
+  request lacks a required cache count, export keeps the original input,
+  any recorded flag and the available counters. It leaves out `totalTokens`.
+  A recorded zero stays zero. A counter marked in `overflowedTokens` stays
+  unknown. If every counter overflowed or a request returned no usage,
+  the request stays in the file with an empty usage object so the graders
+  can see the gap.
+
+Re-export uses the original counters in `native_usage` when available, even
+for older gh-aw imports. It leaves stored session totals and costs unchanged.
+
+New gh-aw imports can also preserve two observations on `session_end` for
+regrading. Neither adds tool calls or model requests to the trace.
+
+- For up to 5,000 recognized main-agent event kinds, the import keeps the
+  sequence of names. For example, it can keep the position of
+  `assistant.reasoning` without its text. The export adds a `trajectory.ir`
+  record when its events would otherwise give a different sequence. This
+  includes an observed empty sequence. An existing IR must contain only
+  densely indexed event kinds. Richer IR with references or objectives is
+  omitted, so gh-aw may grade the exported events differently.
+- The export keeps a supported main-agent `harness.retry` manifest and
+  matching `harness.attempt` records under their own harness source. An
+  absent, conflicting or partial history cannot establish zero retries.
+  Detection retries are excluded. Free-form diagnostics are discarded.
+
+These observations apply to the unchanged import. Editing, filtering or
+combining traces can invalidate them. Older stores need a fresh import
+of the original file in a separate store to recover them. The check for
+edits does not authenticate the producer.
 
 A record that RFC 8785 cannot represent, such as one holding an infinite
 number or an integer too large for a JSON number, is left out and counted. A
@@ -380,33 +504,28 @@ writes anonymized JSON only and is refused with `--format aw-session`.
 
 ### What gh-aw's graders return
 
-These results come from gh-aw v1.4.8 and v1.4.13 on exported files. On a
-session whose model requests recorded token usage and durations,
-`tool-success-rate`, `tool-failure-count`, `retries`, `loops`,
-`trajectory-efficiency`, `execution-step-count`, `execution-duration`,
-`working-set-rebuild-factor`, `context-growth`, `artifact-production`,
-`event-entropy-rate`, `lempel-ziv-trajectory-complexity` and
-`tool-result-coverage` return values. The rest are `unavailable`: they need
-evidence only a gh-aw run has, such as the firewall's request records,
-harness retries or declared objectives.
+The [gh-aw v1.4.15 graders](https://github.com/github/gh-aw/blob/v1.4.15/docs/src/content/docs/specs/graders-specification.md#default-tool-and-token-evidence)
+use implementation version 3. Regrade both files with the same version
+when comparing results. Some graders need data only a gh-aw run has, such
+as the firewall's request records or declared objectives.
 
 - Without recorded token usage, as with hooks that see tool calls but not
   model requests, `execution-step-count`, `execution-duration`,
   `working-set-rebuild-factor` and `context-growth` are `unavailable`. So is
   `execution-duration` when any request recorded no duration.
-- A grader with nothing to measure can still return a number: with no tool
-  calls, `tool-success-rate` is `1`. Read it beside `tool-result-coverage`
-  and `execution-step-count`.
-- `context-growth` and `working-set-rebuild-factor` read `inputTokens` as
-  written. agent-strace writes the whole input, so on a Claude session they
-  measure the whole context. gh-aw's own Claude runs record only the uncached
-  input there, so the two are not comparable.
-- gh-aw v1.4.8, the latest stable release, enables 10 default graders and does
-  not check the checkpoint. v1.4.9 and later enable 70 and refuse a file whose
-  checkpoint does not verify.
+- `context-growth` and `working-set-rebuild-factor` use the whole input.
+  Both return `unavailable` if a main-agent request lacks a required cache
+  count, even when `cost` can price the known tokens.
+- With no tool calls, `tool-success-rate` and `trajectory-efficiency` return
+  `unavailable` in v1.4.15. Both returned `1` in v1.4.13.
+  `tool-failure-count` and `loops` return zero in both versions.
 
-The output passes gh-aw's `validate_session.cjs unified` validator. A gh-aw
-run imported and exported again got the same `tool-success-rate`,
-`tool-failure-count`, `trajectory-efficiency`, `execution-step-count`,
-`execution-duration` and `tool-result-coverage` from v1.4.13 as gh-aw
-recorded for the run.
+On [Claude run 49714745813](https://github.com/github/gh-aw/actions/runs/49714745813),
+the original and the re-export had the same 310,303 input tokens across 12
+main-agent requests. The graders exclude two detection requests. With
+v1.4.15, 68 of 70 graders matched in status and value. Fifteen numeric
+results matched, including `event-entropy-rate`,
+`lempel-ziv-trajectory-complexity`, `retry-duration-overhead` and
+`repeated-failure-signature-count`. Another 53 were unavailable on both
+files. The export omits protected firewall records, so
+`token-accounting-coverage` and `network-denial-count` became unavailable.

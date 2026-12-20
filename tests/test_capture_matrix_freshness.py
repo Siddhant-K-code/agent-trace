@@ -109,6 +109,16 @@ class TestAssessEntry(unittest.TestCase):
         self.assertEqual(self.assess(entry, today=date(2026, 11, 21)).status, "fresh")
         self.assertEqual(self.assess(entry, today=date(2026, 11, 22)).status, "stale")
 
+    def test_last_representable_stale_date(self):
+        entry = verified(last_verified="9999-12-30")
+        result = self.assess(entry, today=date.max, max_age_days=0)
+        self.assertEqual(result.status, "stale")
+        self.assertEqual(result.stale_from, "9999-12-31")
+        result = self.assess(entry, today=date.max, max_age_days=1)
+        self.assertEqual(result.status, "fresh")
+        self.assertIsNone(result.stale_from)
+        self.assertNotIn("None", result.message)
+
     def test_unverified_entry_is_informational(self):
         result = self.assess(unverified())
 
@@ -293,6 +303,19 @@ class TestMain(unittest.TestCase):
 
         self.assertEqual(code, 1)
         self.assertIn("stale after 7 days", out)
+
+    def test_max_age_beyond_date_range_still_reports_fresh(self):
+        path = self.write_matrix(verified())
+        for days in ("9999999", "9999999999"):
+            with self.subTest(days=days):
+                code, out, err = self.run_main(
+                    "--matrix", str(path), "--today", "2026-11-09", "--max-age-days", days,
+                    "--format", "json", "--check",
+                )
+                self.assertEqual(code, 0, err)
+                (entry,) = json.loads(out)["entries"]
+                self.assertEqual(entry["status"], "fresh")
+                self.assertIsNone(entry["stale_from"])
 
     def test_json_output(self):
         path = self.write_matrix(

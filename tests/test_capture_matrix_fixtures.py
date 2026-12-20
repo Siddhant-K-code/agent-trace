@@ -1,7 +1,7 @@
 """Replay recorded provider hook payloads and check them against the capture matrix.
 
 Each fixture in ``tests/fixtures/capture_matrix/`` is a sanitized recording of
-a real headless CLI run with agent-strace hooks installed. Hook names, event
+a real CLI run with agent-strace hooks installed. Hook names, event
 order, payload keys and value types are as the provider emitted them; ids,
 paths, prompts, tool output, model names and timestamps are synthetic.
 
@@ -41,20 +41,19 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = ROOT / "tests" / "fixtures" / "capture_matrix"
 REFERENCE = "tests/test_capture_matrix_fixtures.py"
 FIXTURES = {
-    "claude": "claude-2.1.325.json",
-    "copilot": "copilot-1.0.107.json",
-    "codex": "codex-0.167.0-alpha.3.2.json",
+    "claude": "claude-2.1.353.json",
+    "copilot": "copilot-1.0.129.json",
+    "codex": "codex-0.179.0.json",
 }
 COPILOT_1_0_103_FIXTURE = "copilot-1.0.103-0.json"
 LEGACY_COPILOT_FIXTURE = "copilot-1.0.94-3.json"
+CODEX_0_167_FIXTURE = "codex-0.167.0-alpha.3.2.json"
 LEGACY_CODEX_FIXTURE = "codex-0.163.0-alpha.11.json"
-# Copilot hooks that fired in the 1.0.107 recording but that setup does not register.
-UNREGISTERED_COPILOT_HOOKS = {"userPromptTransformed", "permissionRequest", "notification"}
 # Codex hooks that fired in the recording but that setup does not register.
 UNREGISTERED_CODEX_HOOKS = {"PreModelRequest"}
 # Codex hooks that releases before 0.164.0 do not have.
 MODEL_REQUEST_CODEX_HOOKS = {"PostModelRequest"}
-# Claude Code hooks that fired in the 2.1.325 recording but that setup does not register.
+# Claude Code hooks that fired in both recordings but that setup does not register.
 UNREGISTERED_CLAUDE_HOOKS = {
     "PostToolBatch", "MessageDisplay", "PermissionRequest", "SubagentStart", "SubagentStop",
 }
@@ -288,8 +287,10 @@ class _CopilotChecks(_ReplayChecks):
 
 
 class TestCopilotFixture(_CopilotChecks, unittest.TestCase):
-    """Copilot CLI 1.0.107: tool hooks carry toolCallId, so results pair by
-    call ID. The rest of the hook shape matches 1.0.103-0."""
+    """Copilot CLI with toolCallId. Explicit denial need not send notification."""
+
+    denied_tool = "bash"
+    denial_hooks = ["userPromptTransformed", "permissionRequest"]
 
     def test_cognitive_debt_counts_the_edit_tool_line(self):
         self.assertEqual(self.written_lines("tool"), {"/workspace/project/notes.txt": 1})
@@ -304,8 +305,8 @@ class TestCopilotFixture(_CopilotChecks, unittest.TestCase):
         self.assertEqual(self.entry["events_before_start"], ["user_prompt"])
         self.assert_main_session_boundaries(self.fixture["scenarios"])
 
-    def test_prompt_hook_starts_before_the_session_start_hook_can_finish(self):
-        # Every 1.0.107 payload put sessionStart first, but userPromptSubmitted
+    def test_prompt_follows_session_start_within_a_tenth_of_a_second(self):
+        # Both recordings put sessionStart first, but userPromptSubmitted
         # followed within tens of milliseconds and Copilot did not wait for the
         # sessionStart hook to exit. The two hook processes race, so a live
         # trace can still begin with user_prompt; the entry keeps declaring it.
@@ -314,6 +315,7 @@ class TestCopilotFixture(_CopilotChecks, unittest.TestCase):
             prompt = self.hook_payloads(scenario, "userPromptSubmitted")[0]
             with self.subTest(scenario=scenario):
                 self.assertEqual(prompt["sessionId"], start["sessionId"])
+                self.assertGreaterEqual(prompt["timestamp"], start["timestamp"])
                 self.assertLess(prompt["timestamp"] - start["timestamp"], 100)
 
     def test_tool_results_pair_by_call_id(self):
@@ -397,12 +399,12 @@ class TestCopilotFixture(_CopilotChecks, unittest.TestCase):
 
     def test_denied_tool_leaves_an_unpaired_call(self):
         store, skipped = self.replay("permission_denied")
-        self.assertEqual(skipped, ["userPromptTransformed", "permissionRequest", "notification"])
+        self.assertEqual(skipped, self.denial_hooks)
         (main,), _ = self.main_and_child(store)
         events = store.load_events(main.session_id)
         kinds = [e.event_type for e in events]
         (call,) = [e for e in events if e.event_type == EventType.TOOL_CALL]
-        self.assertEqual(call.data["tool_name"], "create")
+        self.assertEqual(call.data["tool_name"], self.denied_tool)
         self.assertTrue(call.data["tool_use_id"])
         self.assertNotIn(EventType.TOOL_RESULT, kinds)
         self.assertNotIn(EventType.ERROR, kinds)
@@ -415,7 +417,7 @@ class TestCopilotFixture(_CopilotChecks, unittest.TestCase):
             for scenario in self.fixture["scenarios"].values()
             for hook in scenario["hooks"]
         }
-        self.assertEqual(fired - registered, UNREGISTERED_COPILOT_HOOKS)
+        self.assertEqual(fired - registered, set(self.denial_hooks))
         # userPromptTransformed follows every userPromptSubmitted, parent and
         # child, with the prompt and the text sent to the model.
         for scenario in self.fixture["scenarios"]:
@@ -471,6 +473,19 @@ class TestCopilotFixture(_CopilotChecks, unittest.TestCase):
             self.codes(report, "observed"),
             ["missing_session_start", "missing_session_end"],
         )
+
+
+class TestCopilot107Fixture(TestCopilotFixture):
+    """A denied file creation at a permission prompt also fired notification."""
+
+    fixture_name = "copilot-1.0.107.json"
+    denied_tool = "create"
+    denial_hooks = ["userPromptTransformed", "permissionRequest", "notification"]
+
+    def test_entry_is_verified_by_this_fixture(self):
+        self.assertEqual(self.fixture["provider"], self.provider)
+        self.assertEqual(self.fixture["tested_version"], "1.0.107")
+        self.assertNotEqual(self.entry["tested_version"], self.fixture["tested_version"])
 
 
 class TestCopilot103Fixture(_CopilotChecks, unittest.TestCase):
@@ -678,7 +693,7 @@ class TestCopilotLegacyFixture(TestCopilot103Fixture):
         self.assertEqual(child.depth, 1)
 
 
-class TestCodexFixture(_ReplayChecks, unittest.TestCase):
+class _CodexChecks(_ReplayChecks):
     provider = "codex"
     subagent_scenarios = ("subagent",)
     start_before_wait_scenario = "subagent"
@@ -779,6 +794,8 @@ class TestCodexFixture(_ReplayChecks, unittest.TestCase):
                         self.assertEqual(event.data[key], usage[key])
                     self.assertEqual(event.data["model"], payload["model"])
                     self.assertEqual(event.data["turn_id"], payload["turn_id"])
+                    for key in ("request_id", "thread_id", "response_id"):
+                        self.assertNotIn(key, event.data)
                     self.assertEqual(event.data["status"], "completed")
                     self.assertNotIn("error", event.data)
                     self.assertEqual(event.data.get("agent_id"), payload.get("agent_id"))
@@ -1038,7 +1055,43 @@ class TestCodexFixture(_ReplayChecks, unittest.TestCase):
                 self.assertNotIn("agent_id", spawn)
                 self.assertEqual(set(json.loads(spawn["tool_response"])), {"task_name"})
 
-class TestCodexLegacyFixture(TestCodexFixture):
+class TestCodexFixture(_CodexChecks, unittest.TestCase):
+    def test_recorded_pre_and_post_model_hooks_share_the_request_identity(self):
+        for scenario, recording in self.fixture["scenarios"].items():
+            with self.subTest(scenario=scenario):
+                pending = {}
+                for hook in recording["hooks"]:
+                    payload = hook["payload"]
+                    if hook["event"] == "PreModelRequest":
+                        self.assertNotIn(payload["request_id"], pending)
+                        pending[payload["request_id"]] = payload
+                    elif hook["event"] == "PostModelRequest":
+                        request = pending.pop(payload["request_id"])
+                        for field in ("thread_id", "turn_id", "kind", "attempt_number"):
+                            self.assertEqual(request[field], payload[field])
+                        self.assertEqual(payload["thread_id"], payload.get("agent_id", payload["session_id"]))
+                        self.assertTrue(payload["response_id"])
+                self.assertFalse(pending)
+
+    def test_failed_shell_command_can_finish_before_the_first_model_hook_result(self):
+        hooks = self.fixture["scenarios"]["tool_failure"]["hooks"]
+        order = [hook["event"] for hook in hooks]
+        self.assertLess(order.index("PostToolUse"), order.index("PostModelRequest"))
+        result = hooks[order.index("PostToolUse")]["payload"]
+        self.assertEqual(result["tool_response"], "")
+        self.assertNotIn("exit_code", result)
+
+
+class TestCodex167Fixture(_CodexChecks, unittest.TestCase):
+    fixture_name = CODEX_0_167_FIXTURE
+
+    def test_entry_is_verified_by_this_fixture(self):
+        self.assertEqual(self.fixture["provider"], self.provider)
+        self.assertEqual(self.fixture["tested_version"], "0.167.0-alpha.3.2")
+        self.assertNotEqual(self.entry["tested_version"], self.fixture["tested_version"])
+
+
+class TestCodexLegacyFixture(_CodexChecks, unittest.TestCase):
     """codex-cli 0.163.0-alpha.11: two subagent runs whose SubagentStart and
     wait_agent PreToolUse arrived in different orders, and no recording of the
     model-request hooks. The hooks must keep handling these payloads."""
@@ -1101,12 +1154,13 @@ class TestCodexLegacyFixture(TestCodexFixture):
 
 
 class TestClaudeFixture(_ReplayChecks, unittest.TestCase):
-    """Claude Code 2.1.325: every claude -p run is one session, a subagent's
+    """Claude Code 2.1.353: every claude -p run is one session, a subagent's
     hooks arrive under the parent session_id, and PostToolUseFailure carries
     its text in a top-level error field."""
 
     provider = "claude"
     agent_id_pattern = SYNTHETIC_CLAUDE_AGENT_ID
+    stop_has_model = True
 
     def test_cognitive_debt_counts_the_edit_tool_line(self):
         self.assertEqual(self.written_lines("tool"), {"/workspace/project/notes.txt": 1})
@@ -1181,7 +1235,7 @@ class TestClaudeFixture(_ReplayChecks, unittest.TestCase):
             ],
         )
 
-    def test_stop_records_the_response_but_no_model_or_tokens(self):
+    def test_stop_preserves_response_model_when_present_without_inventing_usage(self):
         for scenario in self.fixture["scenarios"]:
             (stop,) = self.hook_payloads(scenario, "Stop")
             store, _ = self.replay(scenario)
@@ -1192,6 +1246,15 @@ class TestClaudeFixture(_ReplayChecks, unittest.TestCase):
                 self.assertEqual(response.data["hook_event"], "stop")
                 self.assertEqual(response.data["text"], stop["last_assistant_message"])
                 self.assertEqual(events[0].data["model"], "")
+                if self.stop_has_model:
+                    self.assertTrue(stop["model"])
+                    self.assertGreater(stop["context_window"]["context_window_size"], 0)
+                    self.assertEqual(response.data["model"], stop["model"])
+                else:
+                    self.assertNotIn("model", stop)
+                    self.assertNotIn("model", response.data)
+                self.assertNotIn("token_usage", response.data)
+                self.assertNotIn("total_tokens", response.data)
                 self.assertEqual(meta.total_tokens, 0)
 
     def test_tool_results_pair_by_tool_use_id(self):
@@ -1311,6 +1374,18 @@ class TestClaudeFixture(_ReplayChecks, unittest.TestCase):
         (subagent,) = in_session_subagents(events)
         self.assertEqual(subagent.agent_id, agent_id)
         self.assertEqual(self.codes(self.health(store, meta.session_id), "observed"), [])
+
+
+class TestClaude325Fixture(TestClaudeFixture):
+    """Earlier Stop payloads did not report a response model."""
+
+    fixture_name = "claude-2.1.325.json"
+    stop_has_model = False
+
+    def test_entry_is_verified_by_this_fixture(self):
+        self.assertEqual(self.fixture["provider"], self.provider)
+        self.assertEqual(self.fixture["tested_version"], "2.1.325")
+        self.assertNotEqual(self.entry["tested_version"], self.fixture["tested_version"])
 
 
 if __name__ == "__main__":

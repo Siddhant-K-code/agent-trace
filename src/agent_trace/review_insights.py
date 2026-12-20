@@ -31,6 +31,8 @@ from .html_view import (
 )
 from .models import SessionMeta, TraceEvent
 from .pr_comment import _duration, _safe_code_text
+from .session_outcome import tool_result_status
+from .session_paths import is_shell_call
 
 _MAX_SESSIONS = 3
 _MAX_TURNS = 30
@@ -102,7 +104,9 @@ def _sessions(
         meta, events = entry
         if not events or not _usable(events):
             continue
-        view = build_view(events, content=False)
+        # These are source events, so do not trust minimized packet fields
+        # such as outcome or operation_ref. Markdown selects safe fields below.
+        view = build_view(events, content=True)
         # The same length the session details block shows.
         seconds = _duration(meta, events)
         if seconds > 0:
@@ -120,10 +124,11 @@ def _turn_number(view: SessionView, step: Step) -> str:
 
 
 def _exit_code(view: SessionView, step: Step) -> str:
-    code = view.events[step.events[-1]].data.get("exit_code")
-    if isinstance(code, int) and not isinstance(code, bool):
-        return str(code)
-    return _NOT_RECORDED
+    _, code, _ = tool_result_status(
+        view.events[step.events[-1]],
+        read_exit_text=step.call and is_shell_call(view.events[step.events[0]]),
+    )
+    return str(code) if code is not None else _NOT_RECORDED
 
 
 def _details(summary: str, body: list[str]) -> list[str]:
@@ -169,11 +174,13 @@ def _failures(sessions: list[_Session]) -> list[str]:
         summary = f"❌ What failed: {plural(len(still), 'step')} still failing"
         if recovered:
             extra.append(f"{len(recovered)} recovered")
-    elif recovered:
-        summary = f"⚠️ What failed, then recovered: {plural(len(recovered), 'step')}"
-    else:
+    elif errors:
         summary = f"❌ What failed: {plural(len(errors), 'error')} recorded"
-    if errors and (still or recovered):
+        if recovered:
+            extra.append(f"{len(recovered)} recovered")
+    else:
+        summary = f"⚠️ What failed, then recovered: {plural(len(recovered), 'step')}"
+    if errors and still:
         extra.append(plural(len(errors), "error") + " recorded")
     if extra:
         summary += ", " + ", ".join(extra)

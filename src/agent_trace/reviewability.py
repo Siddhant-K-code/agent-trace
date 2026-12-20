@@ -68,6 +68,8 @@ from .entire_signature import (
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
+    event_paths,
+    is_edit,
     is_redacted,
     require_object_event_data,
     require_usable_timestamps,
@@ -123,6 +125,8 @@ from .pr_comment import (
     select_sessions_with_link,
     session_file_activity,
 )
+from .runner_log import RunnerLogs, logged_segment
+from .shell_split import write_targets
 from .session_paths import (
     command_text as _command_text,
     is_shell_call as _is_shell_call,
@@ -130,8 +134,14 @@ from .session_paths import (
     session_cwd as _session_cwd,
     shell_writes as _shell_writes,
 )
-from .runner_summary import SUMMARY_RUNNERS, summary_outcome
-from .shell_split import is_operator, split_tokens
+from .runner_summary import NoPass, summary_evidence
+from .session_outcome import tool_result_status as _result_status
+from .validation_commands import (
+    _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
+    ShellShape as _ShellShape,
+    segment_label as _segment_label,
+    shell_shape as _shell_shape,
+)
 from .stated_purpose import describes_test, is_intent_marker, session_goal
 from .store import TraceStore, validate_stored_id
 
@@ -188,82 +198,9 @@ EVIDENCE_STATES = ("linked", "weak", "none")
 # share writes the HTML-escaped session ID into the packet title. A stored ID
 # may be a legacy one, with spaces, Unicode, or more than 128 characters.
 _PACKET_TITLE_RE = re.compile(rb"<title>agent-trace: ([^<\r\n]{1,2048})</title>")
-_EXIT_CODE_RE = re.compile(r"exit(?:ed with)?[ _]code['\"]?\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
-_SUBSTITUTION_RE = re.compile(r"\$\(|`|<\(|>\(")
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PERMISSION_MODE_RE = re.compile(r"^[A-Za-z][A-Za-z_-]{0,31}$")
 _PATH_PREVIEW = 5
 _SESSION_PREVIEW = 10
-
-# Each entry is (token prefix, label, kind). The label is a fixed string, so
-# the report never repeats a recorded command.
-_VALIDATION_PREFIXES: tuple[tuple[tuple[str, ...], str, str], ...] = (
-    (("pytest",), "pytest", "test"),
-    (("py.test",), "pytest", "test"),
-    (("python", "-m", "pytest"), "pytest", "test"),
-    (("python3", "-m", "pytest"), "pytest", "test"),
-    (("python", "-m", "unittest"), "unittest", "test"),
-    (("python3", "-m", "unittest"), "unittest", "test"),
-    (("tox",), "tox", "test"),
-    (("nox",), "nox", "test"),
-    (("go", "test"), "go test", "test"),
-    (("cargo", "test"), "cargo test", "test"),
-    (("cargo", "nextest"), "cargo nextest", "test"),
-    (("npm", "test"), "npm test", "test"),
-    (("npm", "run", "test"), "npm test", "test"),
-    (("pnpm", "test"), "pnpm test", "test"),
-    (("pnpm", "run", "test"), "pnpm test", "test"),
-    (("yarn", "test"), "yarn test", "test"),
-    (("yarn", "run", "test"), "yarn test", "test"),
-    (("bun", "test"), "bun test", "test"),
-    (("deno", "test"), "deno test", "test"),
-    (("jest",), "jest", "test"),
-    (("vitest",), "vitest", "test"),
-    (("mocha",), "mocha", "test"),
-    (("rspec",), "rspec", "test"),
-    (("phpunit",), "phpunit", "test"),
-    (("mvn", "test"), "mvn test", "test"),
-    (("mvn", "verify"), "mvn verify", "test"),
-    (("gradle", "test"), "gradle test", "test"),
-    (("./gradlew", "test"), "gradle test", "test"),
-    (("dotnet", "test"), "dotnet test", "test"),
-    (("swift", "test"), "swift test", "test"),
-    (("mix", "test"), "mix test", "test"),
-    (("make", "test"), "make test", "test"),
-    (("ruff",), "ruff", "check"),
-    (("flake8",), "flake8", "check"),
-    (("pylint",), "pylint", "check"),
-    (("mypy",), "mypy", "check"),
-    (("pyright",), "pyright", "check"),
-    (("black", "--check"), "black --check", "check"),
-    (("eslint",), "eslint", "check"),
-    (("tsc",), "tsc", "check"),
-    (("prettier", "--check"), "prettier --check", "check"),
-    (("golangci-lint",), "golangci-lint", "check"),
-    (("go", "vet"), "go vet", "check"),
-    (("go", "build"), "go build", "check"),
-    (("cargo", "clippy"), "cargo clippy", "check"),
-    (("cargo", "check"), "cargo check", "check"),
-    (("cargo", "build"), "cargo build", "check"),
-    (("npm", "run", "lint"), "npm run lint", "check"),
-    (("npm", "run", "typecheck"), "npm run typecheck", "check"),
-    (("npm", "run", "build"), "npm run build", "check"),
-    (("pnpm", "lint"), "pnpm lint", "check"),
-    (("pnpm", "run", "lint"), "pnpm lint", "check"),
-    (("pnpm", "build"), "pnpm build", "check"),
-    (("pnpm", "run", "build"), "pnpm build", "check"),
-    (("yarn", "lint"), "yarn lint", "check"),
-    (("yarn", "build"), "yarn build", "check"),
-    (("make", "lint"), "make lint", "check"),
-    (("make", "check"), "make check", "check"),
-    (("shellcheck",), "shellcheck", "check"),
-    (("dotnet", "build"), "dotnet build", "check"),
-)
-_WRAPPERS: tuple[tuple[str, ...], ...] = (
-    ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("hatch", "run"),
-    ("bundle", "exec"), ("npx",), ("bunx",), ("pnpm", "exec"), ("yarn", "exec"),
-)
-
 
 class ReviewConfigError(ValueError):
     """The review threshold in a flag or config file is not valid."""
@@ -279,6 +216,11 @@ class Finding:
     source: str
     detail: str
     facts: dict[str, Any] = field(default_factory=dict)
+    # Session and source call index for the last run of each check. These
+    # positions only apply to the assessed snapshot, never the public JSON.
+    check_calls: Mapping[str, tuple[str, int]] = field(
+        default_factory=dict, repr=False, compare=False,
+    )
 
     @property
     def label(self) -> str:
@@ -911,89 +853,6 @@ def _prompt_text(event: TraceEvent) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _strip_prefixes(tokens: Sequence[str]) -> list[str]:
-    tokens = list(tokens)
-    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
-        tokens.pop(0)
-    changed = True
-    while changed and tokens:
-        changed = False
-        for wrapper in _WRAPPERS:
-            if tuple(token.lower() for token in tokens[: len(wrapper)]) == wrapper:
-                tokens = tokens[len(wrapper):]
-                changed = True
-                break
-    return tokens
-
-
-@dataclass(frozen=True)
-class _ShellShape:
-    """Quote-aware command segments and the operators between them."""
-
-    segments: tuple[tuple[str, ...], ...]
-    operators: tuple[str, ...]
-    exact: bool
-
-    @property
-    def single(self) -> bool:
-        return self.exact and len(self.segments) == 1 and not self.operators
-
-    @property
-    def and_chain(self) -> bool:
-        return (
-            self.exact
-            and len(self.segments) == len(self.operators) + 1
-            and all(op == "&&" for op in self.operators)
-        )
-
-
-def _shell_shape(command: str) -> _ShellShape:
-    """Split a command into segments for classification.
-
-    Newlines separate commands, and heredoc bodies and comments are skipped,
-    so a test run on the last line of a script is found and file contents are
-    never read as commands. A multi-line command, one that does not tokenize,
-    or one with command substitution is never exact: its exit status is not
-    assigned to any one segment.
-    """
-    text = command.strip()
-    if not text:
-        return _ShellShape((), (), True)
-    tokens, parsed = split_tokens(text)
-    segments: list[tuple[str, ...]] = []
-    operators: list[str] = []
-    current: list[str] = []
-    for token in tokens:
-        if is_operator(token):
-            operators.append(token)
-            if current:
-                segments.append(tuple(current))
-                current = []
-        else:
-            current.append(token)
-    if current:
-        segments.append(tuple(current))
-    exact = (
-        parsed
-        and "\n" not in text
-        and "\r" not in text
-        and not _SUBSTITUTION_RE.search(text)
-    )
-    return _ShellShape(tuple(segments), tuple(operators), exact)
-
-
-def _segment_label(segment: Sequence[str]) -> tuple[str, str] | None:
-    tokens = [token.lower() for token in _strip_prefixes(segment)]
-    if not tokens:
-        return None
-    if "/" in tokens[0] and not tokens[0].startswith("./"):
-        tokens[0] = tokens[0].rsplit("/", 1)[-1]
-    for prefix, label, kind in _VALIDATION_PREFIXES:
-        if tuple(tokens[: len(prefix)]) == prefix:
-            return label, kind
-    return None
-
-
 def classify_validation(command: str) -> list[tuple[str, str]]:
     """Return ``(label, kind)`` for each known test or check in a command."""
     found: list[tuple[str, str]] = []
@@ -1002,47 +861,6 @@ def classify_validation(command: str) -> list[tuple[str, str]]:
         if label and label not in found:
             found.append(label)
     return found
-
-
-def _result_status(event: TraceEvent) -> tuple[str, int | None, str]:
-    """Read one terminal outcome. Return ``(outcome, exit_code, reason)``.
-
-    Only explicit signals count: an exit code, a boolean ``success`` or ``ok``,
-    ``is_error: true``, or an ERROR event. No signal, or signals that disagree,
-    is ``unknown``. Only JSON true counts for ``is_error``. Any other value
-    gives no signal, so ``is_error: false`` is not a pass.
-    """
-    data = event.data
-    codes: set[int] = set()
-    value = data.get("exit_code")
-    if isinstance(value, int) and not isinstance(value, bool):
-        codes.add(value)
-    elif isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
-        codes.add(int(value.strip()))
-    for key in ("result", "error"):
-        text = data.get(key)
-        if isinstance(text, str):
-            codes.update(int(match) for match in _EXIT_CODE_RE.findall(text))
-    passed = any(code == 0 for code in codes)
-    failed = (
-        any(code != 0 for code in codes)
-        or event.event_type == EventType.ERROR
-        or data.get("is_error") is True
-    )
-    for key in ("success", "ok"):
-        flag = data.get(key)
-        if flag is True:
-            passed = True
-        elif flag is False:
-            failed = True
-    if len(codes) > 1 or (passed and failed):
-        return "unknown", None, "conflicting status"
-    code = next(iter(codes)) if codes else None
-    if failed:
-        return "failed", code, ""
-    if passed:
-        return "passed", code, ""
-    return "unknown", None, "no exit status"
 
 
 _CORRELATION_REASONS = {
@@ -1074,7 +892,9 @@ def _call_outcomes(
     for call_index, state in correlation.call_outcomes.items():
         result_index = result_for_call.get(call_index)
         if state in ("recorded_result", "recorded_error") and result_index is not None:
-            outcomes[call_index] = _result_status(events[result_index])
+            outcomes[call_index] = _result_status(
+                events[result_index], read_exit_text=_is_shell_call(events[call_index]),
+            )
             results[call_index] = result_index
         else:
             outcomes[call_index] = (
@@ -1091,13 +911,10 @@ def runner_summaries(command: str, result: TraceEvent | None) -> dict[str, str]:
     mapping as the Validation finding.
     """
     labels = [label for label, _ in filter(None, map(_segment_label, _shell_shape(command).segments))]
-    found: dict[str, str] = {}
-    for label in dict.fromkeys(labels):
-        if label in SUMMARY_RUNNERS and labels.count(label) == 1:
-            outcome = summary_outcome(label, result)
-            if outcome is not None:
-                found[label] = outcome
-    return found
+    return {
+        label: summary for label, summary in summary_evidence(labels, result).items()
+        if isinstance(summary, str)
+    }
 
 
 def _attribute(
@@ -1292,10 +1109,36 @@ def assess_validation(sessions: Sequence[_Session], ci: CIResult | None = None) 
     :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
     """
     finding, runs, claim, tool_calls = _validation(sessions)
-    return apply_crosscheck(
+    finding = apply_crosscheck(
         finding, runs, claim, tool_calls=tool_calls, ci=ci,
         described_test=_described_test(sessions),
     )
+    # Runs are ordered by completion, which can differ from call order.
+    return replace(finding, check_calls={
+        run["label"]: (run["session_id"], run["call_index"]) for run in runs
+    })
+
+
+def packet_checks(
+    meta: SessionMeta, events: Sequence[TraceEvent],
+) -> dict[int, list[dict[str, str]]]:
+    """Project review's fixed check labels and attributed outcomes onto shell calls."""
+    session = _Session(
+        session_id=meta.session_id, link="", meta=meta, events=list(events),
+        provider="", matrix_entry=None,
+    )
+    _, runs, _, _ = _validation([session])
+    checks: dict[int, list[dict[str, str]]] = {}
+    for run in runs:
+        check = {key: run[key] for key in ("label", "kind", "outcome")}
+        if run["outcome_source"] == "runner_summary":
+            check["outcome_source"] = "runner_summary"
+        elif run["reason"] in ("no exit status", "no valid result recorded"):
+            check["outcome_source"] = "no_exit_status"
+        elif run["reason"] == "conflicting status":
+            check["outcome_source"] = "conflict"
+        checks.setdefault(run["call_index"], []).append(check)
+    return checks
 
 
 def _described_test(sessions: Sequence[_Session]) -> bool:
@@ -1321,6 +1164,8 @@ def _validation(
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
         unapplied = _unapplied_patches(session.events)
+        logs = RunnerLogs(cwd)
+        pending: dict[int, tuple[dict[str, Any], int]] = {}
         for index, event in enumerate(session.events):
             # Order writes and runs by when each finished: the linked result,
             # else the event itself. Copilot CLI starts tool calls in parallel
@@ -1338,21 +1183,28 @@ def _validation(
                 # A hooked Codex patch keeps its text in ``command``; it is not a
                 # shell run. A failed or declined patch changed nothing.
                 if index not in unapplied:
-                    writes.extend(
-                        (key, _normalise_path(path, cwd)) for path in _patch_targets(event)
-                    )
+                    paths = _patch_targets(event)
+                    logs.write(index, event, paths)
+                    writes.extend((key, _normalise_path(path, cwd)) for path in paths)
                 continue
             if _is_write(event):
-                writes.append((key, _normalise_path(_path_from_event(event), cwd)))
+                path = _path_from_event(event)
+                logs.write(index, event, event_paths(event) or [path])
+                writes.append((key, _normalise_path(path, cwd)))
+            elif is_edit(event):
+                # Other providers also name targets under filePath or absolute_path.
+                logs.write(index, event, event_paths(event))
             if not _is_shell_call(event):
                 continue
             if is_intent_marker(event):
                 # Stating the goal for Entire is not a command the reviewer
                 # needs counted. It stays in tool_calls.
                 continue
-            writes.extend((key, path) for path in _shell_writes(event, cwd))
-            shell_calls += 1
             command = _command_text(event)
+            paths = write_targets(command)
+            logs.write(index, event, paths)
+            writes.extend((key, _normalise_path(path, cwd)) for path in paths)
+            shell_calls += 1
             shape = _shell_shape(command)
             labels = [label for label in map(_segment_label, shape.segments) if label]
             if not labels:
@@ -1360,31 +1212,56 @@ def _validation(
             outcome, code, reason = _attribute(shape, outcomes.get(
                 index, ("unknown", None, "no valid result recorded"),
             ))
-            summaries: dict[str, str] = {}
-            if outcome == "unknown" and reason in _MASKED_REASONS:
-                result = session.events[results[index]] if index in results else None
-                summaries = runner_summaries(command, result)
+            summaries: dict[str, str | NoPass] = {}
+            if index in results and (outcome == "passed" or reason in _MASKED_REASONS):
+                summaries = summary_evidence([name for name, _ in labels], session.events[results[index]])
             seen: set[tuple[str, str]] = set()
             for label, kind in labels:
                 if (label, kind) in seen:
                     continue
                 seen.add((label, kind))
-                if label in summaries:
-                    run_outcome, run_code, run_reason = summaries[label], None, ""
+                summary = summaries.get(label)
+                if isinstance(summary, NoPass):
+                    # A successful command can still report zero passing tests.
+                    prefix = "exit 0, " if code == 0 else ""
+                    run_outcome, run_code, run_reason = "unknown", code, prefix + summary.describe()
+                    outcome_source = None
+                elif outcome == "unknown" and summary is not None:
+                    run_outcome, run_code, run_reason = summary, None, ""
                     outcome_source = "runner_summary"
                 else:
                     run_outcome, run_code, run_reason = outcome, code, reason
                     outcome_source = None if outcome == "unknown" else "exit_status"
                 runs.append({
+                    "call_index": index,
                     "label": label,
                     "kind": kind,
                     "outcome": run_outcome,
                     "exit_code": run_code,
                     "outcome_source": outcome_source,
                     "reason": run_reason,
+                    **({"skipped_tests": summary.skipped} if isinstance(summary, NoPass) else {}),
                     "session_id": session.session_id,
                     "key": key,
                 })
+                if (
+                    run_outcome == "unknown" and label not in summaries
+                    and reason in {"no exit status", "no valid result recorded"}
+                    and len(labels) == 1 and len(paths) == 1 and shape.exact
+                ):
+                    segment = logged_segment(command, shape.segments, shape.operators)
+                    if _segment_label(segment) == (label, kind):
+                        pending[index] = runs[-1], len(writes) - 1
+
+        runners = {i: run["label"] for i, (run, _) in pending.items()}
+        for index, summary in logs.summaries(session.events, runners, results, outcomes).items():
+            run, write = pending[index]
+            # The acknowledgement and log read may arrive long after launch.
+            # Intervening edits matter, but the run's own redirect is not one.
+            key = (float(session.events[index].timestamp), rank, index)
+            writes[write] = key, writes[write][1]
+            run.update(key=key, outcome=summary, outcome_source="runner_summary",
+                       summary_from_log=True, reason="")
 
     source = "shell tool calls and linked results inside the session (not CI)"
     if not runs:
@@ -1411,14 +1288,18 @@ def _validation(
     facts = {
         "runs": [
             {key: run[key] for key in (
+                *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "session_id",
-            )}
+                "summary_from_log",
+            ) if key in run}
             for run in runs
         ],
         "latest": [
             {key: run[key] for key in (
+                *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "changed_after",
-            )}
+                "summary_from_log",
+            ) if key in run}
             for run in final
         ],
         "shell_commands": shell_calls,
@@ -1428,13 +1309,17 @@ def _validation(
     def describe(run: dict[str, Any]) -> str:
         if run["outcome"] == "unknown":
             return f"{run['label']} outcome unknown ({run['reason']})"
+        if run.get("summary_from_log"):
+            return f"{run['label']} {run['outcome']} (runner summary from a later log read)"
         if run["outcome_source"] == "runner_summary":
             return f"{run['label']} {run['outcome']} (runner summary in output, not exit code)"
         code = "" if run["exit_code"] is None else f", exit {run['exit_code']}"
         return f"{run['label']} {run['outcome']}{code}"
 
-    if any(run["outcome_source"] == "runner_summary" for run in final):
+    if any(run["outcome_source"] == "runner_summary" or "skipped_tests" in run for run in final):
         source += "; runner summary lines in linked output"
+    if any(run.get("summary_from_log") for run in final):
+        source += " including a later log read"
 
     detail = "Last run: " + "; ".join(describe(run) for run in final) + "."
     stale = [run for run in final if run["changed_after"]]

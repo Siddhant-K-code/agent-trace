@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from agent_trace.models import EventType, TraceEvent
-from agent_trace.runner_summary import output_text, parse_summary, summary_outcome
+from agent_trace.runner_summary import output_text, parse_summary, skipped_tests, summary_outcome
 
 RULE = "-" * 70
 UNITTEST_OK = f"..\n{RULE}\nRan 2 tests in 0.000s\n\nOK\n"
@@ -20,6 +20,50 @@ def _result(text: object = None, *, event_type: EventType = EventType.TOOL_RESUL
     if text is not None:
         data["result"] = text
     return TraceEvent(event_type=event_type, timestamp=1.0, data=data, redacted=redacted)
+
+
+class TestSkippedTests(unittest.TestCase):
+    def test_only_complete_empty_or_all_skipped_summaries(self):
+        for runner, text, count in (
+            ("unittest", "Ran 2 tests in 0.01s\nOK (skipped=2)", 2),
+            ("unittest", "Ran 0 tests in 0.01s\nNO TESTS RAN", 0),
+            ("unittest", "Ran 0 tests in 0.01s\nOK", 0),
+            ("unittest", "Ran 0 tests in 0.01s\nOK (skipped=1)", 1),
+            ("unittest", "Ran 1 test in 0.01s\nOK (skipped=2)", 2),
+            ("pytest", "== 2 skipped, 1 warning in 0.01s ==", 2),
+            ("pytest", "no tests ran in 0.01s", 0),
+            ("jest", "Test Suites: 1 skipped, 0 of 1 total\nTests: 2 skipped, 2 total", 2),
+            ("vitest", "Test Files 1 skipped (1)\nTests 3 skipped (3)", 3),
+        ):
+            with self.subTest(runner=runner, text=text):
+                self.assertEqual(skipped_tests(runner, _result(text)), count)
+                self.assertIsNone(summary_outcome(runner, _result(text)))
+                self.assertIsNone(skipped_tests(runner, _result(text + "\n" + text)))
+                self.assertIsNone(skipped_tests(runner, _result(text, truncated=True)))
+                self.assertIsNone(skipped_tests(runner, _result(text, redacted=True)))
+
+    def test_truncated_stream_does_not_qualify_a_different_stream(self):
+        result = _result(stdout="cut...", stderr="1 skipped in 0.01s")
+        self.assertIsNone(skipped_tests("pytest", result))
+
+    def test_other_results_are_not_all_skipped(self):
+        for runner, text in (
+            ("unittest", "Ran 2 tests in 0s\nOK (skipped=1)"),
+            ("unittest", "Ran 2 tests in 0s\nOK (skipped=1, expected failures=1)"),
+            ("unittest", f"s.\n{RULE}\nRan 1 test in 0s\nOK (skipped=1)"),
+            ("unittest", f"test_a (M.A.test_a) ... ok\n\n{RULE}\nRan 1 test in 0s\nOK (skipped=1)"),
+            ("pytest", "1 passed, 1 skipped in 0.03s"),
+            ("pytest", "1 skipped, 1 xfailed in 0.03s"),
+            ("pytest", "1 deselected in 0.03s"),
+            ("pytest", "9" * 5000 + " skipped in 0.03s"),
+            ("pytest", '{"stdout":"1 skipped in 0.1s","truncated":true}'),
+            ("jest", "Test Suites: 1 failed, 1 total\nTests: 2 skipped, 2 total"),
+            ("jest", "Test Suites: 1 passed, 1 total\nTests: 2 skipped, 4 total"),
+            ("vitest", "Test Files 1 skipped (1)\nTests 1 skipped | 1 todo (2)"),
+            ("vitest", "Test Files 1 skipped (1)\nTests 1 skipped (1)\nErrors 1 error"),
+        ):
+            with self.subTest(runner=runner, text=text):
+                self.assertIsNone(skipped_tests(runner, _result(text)))
 
 
 class TestUnittestSummary(unittest.TestCase):

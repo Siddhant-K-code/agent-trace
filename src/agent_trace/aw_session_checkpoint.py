@@ -48,12 +48,21 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 @dataclass(frozen=True)
 class Checkpoint:
-    """The integrity state of one aw_session file."""
+    """The integrity state of one aw_session file.
+
+    A newer checkpoint version is still invalid for this reader. The flag
+    lets callers suggest an upgrade without interpreting the reason text.
+    """
 
     state: str
     reason: str = ""
     digest: str = ""
     event_count: int | None = None
+    newer_version: bool = False
+
+
+class _NewerCheckpoint(ValueError):
+    """The version is too new for the current envelope rules."""
 
 
 class _DuplicateMember(ValueError):
@@ -135,7 +144,7 @@ def _whole(value: object) -> bool:
 
 
 def _envelope_problem(line: bytes) -> tuple[str, str, int | None]:
-    """Return ``(problem, digest, event_count)``; ``problem`` is empty when well formed."""
+    """Return (problem, digest, event_count) or raise _NewerCheckpoint for a future version."""
     try:
         record = _parse(line, strict_members=True)
     except _DuplicateMember as e:
@@ -151,10 +160,13 @@ def _envelope_problem(line: bytes) -> tuple[str, str, int | None]:
     if not _whole(version):
         return "the checkpoint version is not a whole number", "", None
     if version != CHECKPOINT_VERSION:
-        return (
+        reason = (
             f"unsupported checkpoint version {version}; "
             f"this agent-strace verifies version {CHECKPOINT_VERSION}"
-        ), "", None
+        )
+        if version > CHECKPOINT_VERSION:
+            raise _NewerCheckpoint(reason)
+        return reason, "", None
     if set(data) != {"algorithm", "digest", "eventCount", "version"}:
         return (
             "the checkpoint data must have exactly algorithm, digest, eventCount and version"
@@ -241,7 +253,10 @@ def verify(raw: bytes) -> Checkpoint:
         return Checkpoint(INVALID, "content follows the session.checkpoint")
     if not terminated:
         return Checkpoint(INVALID, "the session.checkpoint line does not end with LF")
-    problem, digest, count = _envelope_problem(line)
+    try:
+        problem, digest, count = _envelope_problem(line)
+    except _NewerCheckpoint as exc:
+        return Checkpoint(INVALID, str(exc), newer_version=True)
     if problem:
         return Checkpoint(INVALID, problem)
     messages = 0

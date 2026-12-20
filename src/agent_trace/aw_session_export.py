@@ -21,14 +21,13 @@ and the times it recorded. Nothing is invented (T-UAS-005):
 - a usage record has ``durationMs`` only when the request's duration was
   recorded.
 
-Every exported record has ``component: agent`` and ``phase: agent`` (or the
-phase an imported gh-aw event came from), so gh-aw counts it as the main
-agent's work. Events with no Unified Agent Session form are counted, not
-written.
+An intact gh-aw import can also supply the original agent event sequence
+and main harness records. The latter keep their separate source identity.
 """
 
 from __future__ import annotations
 
+import json
 import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -37,6 +36,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .aw_session_checkpoint import checkpoint_line
+from .aw_session_evidence import export_evidence
+from .aw_session_usage import MAX_SAFE_TOKENS, USAGE_TYPES, UsageCounts, observed_usage
 from .correlation import correlate_tool_events
 from .cost import usage_detail_with_cache
 from .event_data import event_id_of
@@ -199,13 +200,32 @@ def _agent_id(data: Mapping[str, Any]) -> str:
     return ""
 
 
-def _usage(data: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Return the request's recorded usage in the unified camelCase shape, or None.
+def _imported_usage(native: Mapping[str, Any], provider: str) -> dict[str, Any]:
+    """Recompute from the UAS observations, including for older stored imports."""
+    counts = UsageCounts.from_record(observed_usage(native), provider)
+    fields: dict[str, Any] = {}
+    whole = counts.inclusive_input
+    if whole is not None:
+        fields["inputTokens"] = whole
+        fields["inputTokensIncludeCache"] = True
+        if counts.output_tokens is not None and whole + counts.output_tokens <= MAX_SAFE_TOKENS:
+            fields["totalTokens"] = whole + counts.output_tokens
+    elif counts.input_tokens is not None:
+        # Reusing cost's partial sum would turn an unobserved count into zero.
+        fields["inputTokens"] = counts.input_tokens
+        if counts.inclusive is not None:
+            fields["inputTokensIncludeCache"] = counts.inclusive
+    if counts.read is not None:
+        fields["cacheReadInputTokens"] = counts.read
+    if counts.write is not None:
+        fields["cacheCreationInputTokens"] = counts.write
+    if counts.output_tokens is not None:
+        fields["outputTokens"] = counts.output_tokens
+    return fields
 
-    agent-strace's input count already includes cache reads and writes, so
-    the record says ``inputTokensIncludeCache: true`` and readers do not add
-    the cache counters again.
-    """
+
+def _usage(data: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return the request's recorded usage in the unified camelCase shape."""
     usage, has_input, has_output, has_cache = usage_detail_with_cache(data)
     if not (has_input or has_output):
         return None
@@ -259,17 +279,44 @@ def _failed(event: TraceEvent) -> bool:
     )
 
 
+def _order_sources(lines: list[bytes]) -> list[bytes]:
+    """Stable merge for exports with a harness source (gh-aw T-UAS-056).
+
+    Untimed rows use the preceding source clock or its first observed clock
+    for sorting only. Clock regressions never reverse a source's own order.
+    """
+    sources: dict[tuple[str, str, str], list[tuple[int, int | None]]] = {}
+    for index, line in enumerate(lines):
+        row = json.loads(line)
+        prov = row["provenance"]
+        source = (prov["component"], prov["phase"], prov["path"])
+        stamp = row.get("timestamp", prov.get("timestampMs"))
+        if isinstance(stamp, str):  # UTC milliseconds from _iso
+            stamp = round(datetime.fromisoformat(stamp[:-1] + "+00:00").timestamp() * 1000)
+        sources.setdefault(source, []).append((index, stamp))
+    keys = [math.inf] * len(lines)
+    for source_rows in sources.values():
+        anchor = next((t for _, t in source_rows if t is not None), math.inf)
+        for index, stamp in source_rows:
+            if stamp is not None:
+                anchor = max(anchor, stamp)
+            keys[index] = anchor
+    return [lines[i] for i in sorted(range(len(lines)), key=keys.__getitem__)]
+
+
 class _Writer:
     def __init__(self, events: Sequence[TraceEvent], meta: SessionMeta | None) -> None:
         self.events = events
         self.meta = meta
         self.summary = ExportSummary()
         self.lines: list[bytes] = []
-        self.index = 0
+        self.phase_indexes: Counter[str] = Counter()
         correlation = correlate_tool_events(events)
         self.outcome_calls = correlation.outcome_calls
         self.call_ids: dict[int, str] = {}
         self.seen_messages: set[str] = set()
+        self.kinds, self.harness = export_evidence(events)
+        self.agent_kinds: list[str] = []
 
     def header(self) -> None:
         self._line({
@@ -289,6 +336,7 @@ class _Writer:
         return True
 
     def record(self, record_type: str, event: TraceEvent, data: dict[str, Any]) -> bool:
+        phase = _phase(event.data)
         agent_id = _agent_id(event.data)
         if agent_id:
             data["agentId"] = agent_id
@@ -296,8 +344,8 @@ class _Writer:
             "type": record_type,
             "data": data,
             "provenance": {
-                "component": "agent", "phase": _phase(event.data),
-                "path": SOURCE_PATH, "index": self.index,
+                "component": "agent", "phase": phase,
+                "path": SOURCE_PATH, "index": self.phase_indexes[phase],
             },
         }
         timestamp = usable_number(event.timestamp)
@@ -310,7 +358,9 @@ class _Writer:
                 record["timestamp"] = text
         written = self._line(record, record_type)
         if written:
-            self.index += 1
+            if self.kinds is not None and phase == "agent":
+                self.agent_kinds.append(record_type)
+            self.phase_indexes[phase] += 1
         return written
 
     # -- events --------------------------------------------------------------
@@ -356,7 +406,14 @@ class _Writer:
 
     def usage(self, event: TraceEvent) -> bool:
         """Write a ``usage.report`` when ``event`` recorded a request's token usage."""
-        usage = _usage(event.data)
+        native = event.data.get("native_usage")
+        provider = ""
+        if _text(event.data.get("source_type")) in USAGE_TYPES:
+            provider = _text(event.data.get("provider"))
+            # Older stores omitted native_usage on failed requests.
+            usage = _imported_usage(native, provider) if isinstance(native, Mapping) else (_usage(event.data) or {})
+        else:
+            usage = _usage(event.data)
         if usage is None:
             return False
         message_id = _usable_id(event.data.get("message_id"))
@@ -371,8 +428,10 @@ class _Writer:
         model = event_model(event.data)
         if model:
             data["model"] = model
-        # No "provider": agent-strace often records the hook surface under that
-        # key, and the unified field names the model provider.
+        # Only a UAS import supplies the model provider here. Hooks use this
+        # key for the capture surface.
+        if provider:
+            data["provider"] = provider
         if message_id:
             data["requestId"] = message_id
         purpose = _text(event.data.get("purpose"))
@@ -501,6 +560,17 @@ class _Writer:
                 self.session_end(event)
             else:
                 self.summary.skipped[kind.value] += 1
+        if self.harness:
+            for record in self.harness:
+                self._line(record, record["type"])
+            self.lines[1:] = _order_sources(self.lines[1:])
+        if self.kinds is not None and self.kinds != self.agent_kinds:
+            self._line({
+                "type": "trajectory.ir",
+                "data": {"events": [{"index": i, "kind": kind} for i, kind in enumerate(self.kinds)]},
+                "provenance": {"component": "agent", "phase": "agent",
+                               "path": "agent-strace/trajectory.jsonl", "index": 0},
+            }, "trajectory.ir")
         prefix = b"".join(self.lines)
         return prefix + checkpoint_line(prefix, len(self.lines))
 

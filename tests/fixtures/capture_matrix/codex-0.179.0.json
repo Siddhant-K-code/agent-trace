@@ -1,0 +1,760 @@
+{
+  "provider": "codex",
+  "cli": "OpenAI Codex CLI",
+  "tested_version": "0.179.0",
+  "recorded": "2026-12-19",
+  "sanitized": "Recorded through agent-strace setup in a throwaway workspace. Hook order, keys and value types are preserved. Identifiers, text, paths, counts and timestamps are synthetic. Includes recorder-only PreModelRequest events.",
+  "scenarios": {
+    "tool": {
+      "description": "Read a file with a shell command.",
+      "hooks": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "SessionStart",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "turn_id": "d0000002-0000-4000-8000-000000000002",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "UserPromptSubmit",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "prompt": "Synthetic tool prompt."
+          }
+        },
+        {
+          "event": "PreModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000003-0000-4000-8000-000000000003",
+            "attempt_number": 1,
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "thread_id": "d0000001-0000-4000-8000-000000000001",
+            "turn_id": "d0000002-0000-4000-8000-000000000002",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PreModelRequest"
+          }
+        },
+        {
+          "event": "PostModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000003-0000-4000-8000-000000000003",
+            "attempt_number": 1,
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "thread_id": "d0000001-0000-4000-8000-000000000001",
+            "turn_id": "d0000002-0000-4000-8000-000000000002",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PostModelRequest",
+            "status": "completed",
+            "error": null,
+            "token_usage": {
+              "input_tokens": 103,
+              "cached_input_tokens": 20,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 10,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 113
+            },
+            "response_id": "resp_d0000004"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "turn_id": "d0000002-0000-4000-8000-000000000002",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PreToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "cat notes.txt"
+            },
+            "tool_use_id": "call_d0000005"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "turn_id": "d0000002-0000-4000-8000-000000000002",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PostToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "cat notes.txt"
+            },
+            "tool_response": "line-1\n",
+            "tool_use_id": "call_d0000005"
+          }
+        },
+        {
+          "event": "PreModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000006-0000-4000-8000-000000000006",
+            "attempt_number": 1,
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "thread_id": "d0000001-0000-4000-8000-000000000001",
+            "turn_id": "d0000002-0000-4000-8000-000000000002",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PreModelRequest"
+          }
+        },
+        {
+          "event": "PostModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000006-0000-4000-8000-000000000006",
+            "attempt_number": 1,
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "thread_id": "d0000001-0000-4000-8000-000000000001",
+            "turn_id": "d0000002-0000-4000-8000-000000000002",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PostModelRequest",
+            "status": "completed",
+            "error": null,
+            "token_usage": {
+              "input_tokens": 107,
+              "cached_input_tokens": 20,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 10,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 117
+            },
+            "response_id": "resp_d0000007"
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "turn_id": "d0000002-0000-4000-8000-000000000002",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "Stop",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "stop_hook_active": false,
+            "last_assistant_message": "line-1"
+          }
+        },
+        {
+          "event": "SessionEnd",
+          "payload": {
+            "session_id": "d0000001-0000-4000-8000-000000000001",
+            "transcript_path": "/codex-home/sessions/rollout-d0000001-0000-4000-8000-000000000001.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "SessionEnd",
+            "reason": "other"
+          }
+        }
+      ]
+    },
+    "tool_failure": {
+      "description": "Run false, which exits 1 without output.",
+      "hooks": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "SessionStart",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "turn_id": "d0000009-0000-4000-8000-000000000009",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "UserPromptSubmit",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "prompt": "Synthetic tool_failure prompt."
+          }
+        },
+        {
+          "event": "PreModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000010-0000-4000-8000-000000000010",
+            "attempt_number": 1,
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "thread_id": "d0000008-0000-4000-8000-000000000008",
+            "turn_id": "d0000009-0000-4000-8000-000000000009",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PreModelRequest"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "turn_id": "d0000009-0000-4000-8000-000000000009",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PreToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "false"
+            },
+            "tool_use_id": "call_d0000011"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "turn_id": "d0000009-0000-4000-8000-000000000009",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PostToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "false"
+            },
+            "tool_response": "",
+            "tool_use_id": "call_d0000011"
+          }
+        },
+        {
+          "event": "PostModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000010-0000-4000-8000-000000000010",
+            "attempt_number": 1,
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "thread_id": "d0000008-0000-4000-8000-000000000008",
+            "turn_id": "d0000009-0000-4000-8000-000000000009",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PostModelRequest",
+            "status": "completed",
+            "error": null,
+            "token_usage": {
+              "input_tokens": 105,
+              "cached_input_tokens": 20,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 10,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 115
+            },
+            "response_id": "resp_d0000012"
+          }
+        },
+        {
+          "event": "PreModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000013-0000-4000-8000-000000000013",
+            "attempt_number": 1,
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "thread_id": "d0000008-0000-4000-8000-000000000008",
+            "turn_id": "d0000009-0000-4000-8000-000000000009",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PreModelRequest"
+          }
+        },
+        {
+          "event": "PostModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000013-0000-4000-8000-000000000013",
+            "attempt_number": 1,
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "thread_id": "d0000008-0000-4000-8000-000000000008",
+            "turn_id": "d0000009-0000-4000-8000-000000000009",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PostModelRequest",
+            "status": "completed",
+            "error": null,
+            "token_usage": {
+              "input_tokens": 107,
+              "cached_input_tokens": 20,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 10,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 117
+            },
+            "response_id": "resp_d0000014"
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "turn_id": "d0000009-0000-4000-8000-000000000009",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "Stop",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "stop_hook_active": false,
+            "last_assistant_message": "Done."
+          }
+        },
+        {
+          "event": "SessionEnd",
+          "payload": {
+            "session_id": "d0000008-0000-4000-8000-000000000008",
+            "transcript_path": "/codex-home/sessions/rollout-d0000008-0000-4000-8000-000000000008.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "SessionEnd",
+            "reason": "other"
+          }
+        }
+      ]
+    },
+    "subagent": {
+      "description": "Start a subagent to read a file and wait for its response.",
+      "hooks": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "SessionStart",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "UserPromptSubmit",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "prompt": "Synthetic subagent prompt."
+          }
+        },
+        {
+          "event": "PreModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000017-0000-4000-8000-000000000017",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PreModelRequest"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PreToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "collaborationspawn_agent",
+            "tool_input": {
+              "task_name": "reader",
+              "message": "Read notes.txt once."
+            },
+            "tool_use_id": "call_d0000018"
+          }
+        },
+        {
+          "event": "PostModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000017-0000-4000-8000-000000000017",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PostModelRequest",
+            "status": "completed",
+            "error": null,
+            "token_usage": {
+              "input_tokens": 104,
+              "cached_input_tokens": 20,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 10,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 114
+            },
+            "response_id": "resp_d0000019"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PostToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "collaborationspawn_agent",
+            "tool_input": {
+              "task_name": "reader",
+              "message": "Read notes.txt once."
+            },
+            "tool_response": "{\"task_name\":\"/root/reader\"}",
+            "tool_use_id": "call_d0000018"
+          }
+        },
+        {
+          "event": "PreModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000020-0000-4000-8000-000000000020",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PreModelRequest"
+          }
+        },
+        {
+          "event": "SubagentStart",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000021-0000-4000-8000-000000000021",
+            "transcript_path": "/codex-home/sessions/rollout-d0000022-0000-4000-8000-000000000022.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "SubagentStart",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "agent_id": "d0000022-0000-4000-8000-000000000022",
+            "agent_type": "default"
+          }
+        },
+        {
+          "event": "PreModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000023-0000-4000-8000-000000000023",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000022-0000-4000-8000-000000000022",
+            "turn_id": "d0000021-0000-4000-8000-000000000021",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000022-0000-4000-8000-000000000022.jsonl",
+            "model": "synthetic-model",
+            "agent_id": "d0000022-0000-4000-8000-000000000022",
+            "agent_type": "default",
+            "hook_event_name": "PreModelRequest"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PreToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "collaborationwait_agent",
+            "tool_input": {
+              "timeout_ms": 30000
+            },
+            "tool_use_id": "call_d0000024"
+          }
+        },
+        {
+          "event": "PostModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000020-0000-4000-8000-000000000020",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PostModelRequest",
+            "status": "completed",
+            "error": null,
+            "token_usage": {
+              "input_tokens": 110,
+              "cached_input_tokens": 20,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 10,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 120
+            },
+            "response_id": "resp_d0000025"
+          }
+        },
+        {
+          "event": "PostModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000023-0000-4000-8000-000000000023",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000022-0000-4000-8000-000000000022",
+            "turn_id": "d0000021-0000-4000-8000-000000000021",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000022-0000-4000-8000-000000000022.jsonl",
+            "model": "synthetic-model",
+            "agent_id": "d0000022-0000-4000-8000-000000000022",
+            "agent_type": "default",
+            "hook_event_name": "PostModelRequest",
+            "status": "completed",
+            "error": null,
+            "token_usage": {
+              "input_tokens": 111,
+              "cached_input_tokens": 20,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 10,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 121
+            },
+            "response_id": "resp_d0000026"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000021-0000-4000-8000-000000000021",
+            "agent_id": "d0000022-0000-4000-8000-000000000022",
+            "agent_type": "default",
+            "transcript_path": "/codex-home/sessions/rollout-d0000022-0000-4000-8000-000000000022.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PreToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "cat notes.txt"
+            },
+            "tool_use_id": "call_d0000027"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000021-0000-4000-8000-000000000021",
+            "agent_id": "d0000022-0000-4000-8000-000000000022",
+            "agent_type": "default",
+            "transcript_path": "/codex-home/sessions/rollout-d0000022-0000-4000-8000-000000000022.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PostToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "cat notes.txt"
+            },
+            "tool_response": "line-1\n",
+            "tool_use_id": "call_d0000027"
+          }
+        },
+        {
+          "event": "PreModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000028-0000-4000-8000-000000000028",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000022-0000-4000-8000-000000000022",
+            "turn_id": "d0000021-0000-4000-8000-000000000021",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000022-0000-4000-8000-000000000022.jsonl",
+            "model": "synthetic-model",
+            "agent_id": "d0000022-0000-4000-8000-000000000022",
+            "agent_type": "default",
+            "hook_event_name": "PreModelRequest"
+          }
+        },
+        {
+          "event": "PostModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000028-0000-4000-8000-000000000028",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000022-0000-4000-8000-000000000022",
+            "turn_id": "d0000021-0000-4000-8000-000000000021",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000022-0000-4000-8000-000000000022.jsonl",
+            "model": "synthetic-model",
+            "agent_id": "d0000022-0000-4000-8000-000000000022",
+            "agent_type": "default",
+            "hook_event_name": "PostModelRequest",
+            "status": "completed",
+            "error": null,
+            "token_usage": {
+              "input_tokens": 115,
+              "cached_input_tokens": 20,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 10,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 125
+            },
+            "response_id": "resp_d0000029"
+          }
+        },
+        {
+          "event": "SubagentStop",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000021-0000-4000-8000-000000000021",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "agent_transcript_path": "/codex-home/sessions/rollout-d0000022-0000-4000-8000-000000000022.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "SubagentStop",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "stop_hook_active": false,
+            "agent_id": "d0000022-0000-4000-8000-000000000022",
+            "agent_type": "default",
+            "last_assistant_message": "line-1"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PostToolUse",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "tool_name": "collaborationwait_agent",
+            "tool_input": {
+              "timeout_ms": 30000
+            },
+            "tool_response": "{\"message\":\"Wait completed.\",\"timed_out\":false}",
+            "tool_use_id": "call_d0000024"
+          }
+        },
+        {
+          "event": "PreModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000030-0000-4000-8000-000000000030",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PreModelRequest"
+          }
+        },
+        {
+          "event": "PostModelRequest",
+          "payload": {
+            "kind": "sampling",
+            "request_id": "d0000030-0000-4000-8000-000000000030",
+            "attempt_number": 1,
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "thread_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "cwd": "/workspace/project",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "model": "synthetic-model",
+            "hook_event_name": "PostModelRequest",
+            "status": "completed",
+            "error": null,
+            "token_usage": {
+              "input_tokens": 119,
+              "cached_input_tokens": 20,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 10,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 129
+            },
+            "response_id": "resp_d0000031"
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "turn_id": "d0000016-0000-4000-8000-000000000016",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "Stop",
+            "model": "synthetic-model",
+            "permission_mode": "default",
+            "stop_hook_active": false,
+            "last_assistant_message": "line-1"
+          }
+        },
+        {
+          "event": "SessionEnd",
+          "payload": {
+            "session_id": "d0000015-0000-4000-8000-000000000015",
+            "transcript_path": "/codex-home/sessions/rollout-d0000015-0000-4000-8000-000000000015.jsonl",
+            "cwd": "/workspace/project",
+            "hook_event_name": "SessionEnd",
+            "reason": "other"
+          }
+        }
+      ]
+    }
+  }
+}

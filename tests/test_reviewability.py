@@ -627,6 +627,62 @@ class TestValidationOutcomes(_StoreCase):
         validation = self.finding(self.report(b.save()), "validation")
         return validation, validation.facts["latest"][0]
 
+    def test_real_skipped_suite_keeps_exit_zero_without_confirming_a_pass(self):
+        from agent_trace.ci_crosscheck import CIResult
+        from agent_trace.pr_artifact import check_lines
+
+        class Skipped(unittest.TestCase):
+            @unittest.skip("PRIVATE-REASON")
+            def test_body(self):
+                self.fail()
+
+        output = io.StringIO()
+        result = unittest.TextTestRunner(stream=output, verbosity=2).run(Skipped("test_body"))
+        self.assertTrue(result.wasSuccessful())
+        sid = "skip00000001"
+        validation, run = self._validate(sid, "python3 -m unittest discover", {
+            "output": output.getvalue(), "exit_code": int(not result.wasSuccessful()),
+        })
+        self.assertEqual(validation.status, "partial")
+        self.assertEqual((run["outcome"], run["exit_code"], run["outcome_source"]), ("unknown", 0, None))
+        self.assertEqual(validation.facts["runs"][0]["skipped_tests"], 1)
+        self.assertEqual(run["skipped_tests"], 1)
+        self.assertIn("exit 0, 1 skip reported, no pass confirmed", validation.detail)
+        report = build_report(self.store, [LinkedSession(sid, "branch")], Threshold(),
+                              ci=CIResult("passed", sha="a" * 40, ok=1))
+        self.assertIsNone(self.finding(report, "validation").facts["crosscheck"]["outcome"])
+        rows = "\n".join(check_lines(report))
+        self.assertIn("1 skip reported, no pass confirmed", rows)
+        self.assertNotIn("PRIVATE-REASON", rows + json.dumps(report.to_dict()))
+
+    def test_all_skipped_only_qualifies_an_attributable_success_or_masked_status(self):
+        for i, (command, data, outcome, skipped) in enumerate((
+            ("pytest", {"success": True}, "unknown", 2),
+            ("uv run pytest", {"ok": True}, "unknown", 2),
+            ("pytest | tail", {"exit_code": 0}, "unknown", 2),
+            ("pytest", {}, "unknown", 2),
+            ("pytest", {"exit_code": 1}, "failed", None),
+            ("pytest", {"exit_code": 0, "is_error": True}, "unknown", None),
+            ("pytest", {"exit_code": 0, "truncated": True}, "passed", None),
+            ("ruff check", {"exit_code": 0}, "passed", None),
+            ("pytest && pytest", {"exit_code": 0}, "passed", None),
+        )):
+            with self.subTest(command=command, data=data):
+                _, run = self._validate(f"skipcase{i:04}", command, {"output": "2 skipped in 0.1s", **data})
+                self.assertEqual((run["outcome"], run.get("skipped_tests")), (outcome, skipped))
+
+    def test_skip_count_only_on_its_runner_and_latest_run(self):
+        b = _Builder(self.store, "skip00000003")
+        b.prompt()
+        for text in ("1 passed, 2 skipped in 0.1s", "3 skipped in 0.1s"):
+            b.tool("Bash", command="pytest && ruff check", result=text)
+            b.events[-1].data["exit_code"] = 0
+        validation = self.finding(self.report(b.save()), "validation")
+        self.assertEqual(validation.status, "partial")
+        self.assertEqual([r["outcome"] for r in validation.facts["runs"]],
+                         ["passed", "passed", "unknown", "passed"])
+        self.assertEqual([r.get("skipped_tests") for r in validation.facts["latest"]], [3, None])
+
     def test_single_command_owns_exit_code(self):
         validation, run = self._validate("single000001", "pytest -k 'a && b'", {"result": "exit_code: 0"})
         self.assertEqual((validation.status, run["outcome"], run["exit_code"]), ("present", "passed", 0))
@@ -634,6 +690,21 @@ class TestValidationOutcomes(_StoreCase):
         self.assertEqual((run["outcome"], run["exit_code"]), ("failed", 1))
         _, run = self._validate("single000003", "pytest", {"error": "boom"}, failed=True)
         self.assertEqual(run["outcome"], "failed")
+
+    def test_tool_failure_status_agrees_with_the_evidence_packet(self):
+        _, run = self._validate("status000001", "pytest", {"status": "failed"})
+        self.assertEqual(run["outcome"], "failed")
+        _, run = self._validate("status000002", "pytest", {"status": "failed", "exit_code": 0})
+        self.assertEqual(run["outcome"], "unknown")
+
+    def test_a_reference_to_an_exit_code_in_stdout_is_not_a_status(self):
+        for index, text in enumerate((
+            "TestError: expected exit code 0\nFAILED (failures=1)", "exit_code0",
+            "test_foo\nexit code 0\nFAILED (failures=1)",
+        )):
+            with self.subTest(text=text):
+                validation, run = self._validate(f"stdout{index:06d}", "pytest", {"result": text})
+                self.assertEqual((validation.status, run["outcome"]), ("partial", "unknown"))
 
     def test_compound_shell_shapes_are_unknown(self):
         for index, command in enumerate((
@@ -692,6 +763,8 @@ class TestValidationOutcomes(_StoreCase):
             "codes0000001": (({"result": "exit code 0 then exit code 3"},), False,
                              "conflicting status"),
             "errzero00001": (({"error": "exit_code: 0"},), False, "conflicting status"),
+            "jsonflags001": (({"result": '{"exit_code":0,"ok":false}'},), False, "conflicting status"),
+            "jsondupes001": (({"result": '{"exit_code":1,"exit_code":0}'},), False, "conflicting status"),
         }
         for sid, (results, before, reason) in cases.items():
             with self.subTest(sid=sid):

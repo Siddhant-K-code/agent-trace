@@ -168,7 +168,7 @@ it is short plain text; see
 | `--coverage FILE` | Coverage report from the test run: coverage.py JSON, Istanbul `coverage-final.json`, LCOV, Cobertura XML or a Go cover profile, read from the file. Lists the pull request's changed source files (else the files the linked sessions wrote) that the report shows with zero executed lines, in `facts.coverage` of the validation finding. A zero-coverage file makes a `present` validation `partial`. A file the report does not name, or that a report path could name but does not say which, is unknown. A report older than a change to a changed file is `stale` and not compared. A missing or unreadable report prints one warning on stderr and leaves the result unchanged. Cannot be combined with `--publish-note`. See [find changed files no test ran](review.md#find-changed-files-no-test-ran). |
 | `--junit FILE` | Also write the review as JUnit XML, for the test report and merge check of GitLab, Azure Pipelines, Bitbucket Pipelines, Jenkins or any CI that reads JUnit. See [gate merges on any forge](review.md#gate-merges-on-any-forge). |
 | `--change-record FILE` | Also write a JSON change record of the pull or merge request, for change-management evidence. See [change record](review.md#change-record). |
-| `--approvals` | With `--change-record`, read the GitHub pull request's reviews and commits into the record's `approval` block, with whether an approval of the change's head SHA is independent of the author, the commit authors and the session operators. A bot's approval is listed but never independent. Reads `GITHUB_TOKEN` or `GH_TOKEN`. Never changes the gate. See [approvals](review.md#approvals). |
+| `--approvals` | With `--change-record`, read the GitHub pull request's reviews and commits into the record's `approval` block, with whether an approval of the change's head SHA is independent of the author, the commit authors and the session operators. A bot's approval is listed but never independent. On a bot-opened pull request, an assignee's or co-author's approval is not independent either, and `independent` is `unknown` when nothing names who asked for the change; see [bot-opened pull requests](review.md#bot-opened-pull-requests). Reads `GITHUB_TOKEN` or `GH_TOKEN`. Never changes the gate. See [approvals](review.md#approvals). |
 | `--pr-artifact` | Also publish the review to the GitHub pull request's Artifacts tab (public preview), tied to the reviewed commit: the pull request's head in a pull request job, else `HEAD`. The Markdown artifact `agent-trace review` has a header that names the commit, a table of the recorded checks with their last result and the files changed after each, and the review Markdown. The HTML artifact `agent-trace evidence packet` is the privacy-minimized evidence packet of the first linked session in the trace store, rendered again as `share SESSION` writes it, so a full-content packet is never published; the review links it. Reads `GITHUB_TOKEN` or `GH_TOKEN`, the repository from `GITHUB_REPOSITORY` or the `origin` remote, and the pull request from the CI event or the current branch. Reads the pull request first and publishes neither when its head is not the reviewed commit. Refused in a merge queue run. Prints one line on stderr for each artifact: published, with its URL when known; not published, because the head moved on; or could not be published, and why. Never changes the exit code. See [Artifacts tab](review.md#artifacts-tab). |
 
 `--publish-note` prints the push command to stderr. The note holds the
@@ -353,6 +353,42 @@ to move between steps. The page uses the reader's system font and makes no
 network request. The packet's own record (session, mode, evidence source,
 times, counts, status) and its disclosure manifest close the page.
 
+The packet and HTML replay label a tool step `Succeeded` only for exit code
+zero or an explicit `success: true` or `ok: true` without a conflicting
+signal. For shell tools, they also read a top-level `exit_code` from a
+serialized result or an exit line in a shell header or footer. A bare
+zero inside command output cannot establish a pass. Copilot's final
+shell footer also supplies the numeric exit code for the review table.
+Duplicate keys or conflicting status fields in that object leave the
+outcome unknown.
+An assertion mentioning an expected exit code is ordinary output.
+OpenCode can record output without the command's exit status, and Codex
+can report a failing command as a normal tool result. See the
+[capture matrix](capture-matrix.md) for provider gaps.
+
+A result without a reliable status has outcome `unknown` and shows
+`Exit status not recorded`. A call with no result shows `No result recorded`.
+The cover counts both and uses a neutral `No failures recorded` label when
+no failure is known. A conflicting error event still counts as a recorded
+error, but leaves the tool outcome unknown. Retrying the same operation
+counts as a retry even when its outcome is unknown. Only an explicit
+success resolves a failure.
+
+The minimized packet keeps only boolean success flags and numeric exit
+codes from these fields. It drops free text even in a field named `success`.
+Packet-local IDs preserve each call's link to its result. Conflicting tool
+IDs leave the result unpaired, and an unpaired failure stays visible even
+when another step recovered. The [review check](review.md#findings) can
+separately assess an individual test runner from its summary.
+
+Recognized shell calls in a minimized packet include a `checks` list. Each
+entry gives the fixed runner label and kind used by `review`, its outcome,
+and, when relevant, whether a runner summary supplied the result or an exit
+status was missing. Search for a runner such as `unittest` to find every run,
+or use the step number from [Recorded checks](review.md#artifacts-tab).
+The shell and runner outcomes can differ. For example, a pipeline may exit
+successfully while the runner reports a failure.
+
 The packet's `Est. cost` and its estimated cost breakdown appear only when the
 trace records a model name or token usage. Otherwise `Est. cost` says `not
 captured` and no breakdown is shown.
@@ -488,7 +524,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.140.0
+  - uses: Siddhant-K-code/agent-trace@v0.142.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -582,7 +618,8 @@ it. Set `upload-traces` to `true` to upload it on every run, or `false` to
 never upload it.
 With `review`, the evidence packet and cognitive debt files are uploaded as
 `agent-trace-pr-evidence`, and `review.json`, `review.md`, `review.junit.xml`
-and `change-record.json` as `agent-trace-pr-review`. See [review.md](review.md#github-action).
+and `change-record.json` as `agent-trace-pr-review`. See [review.md](review.md#github-action)
+and [keeping the change record after artifacts expire](review.md#keeping-the-change-record).
 
 [Marketplace listing](https://github.com/marketplace/actions/agent-trace-eval)
 
@@ -789,12 +826,20 @@ agent-strace health <session-id> --format json | jq '.reasons[] | select(.kind =
 ### `import`
 ```
 agent-strace import <path.jsonl>
+agent-strace import --grade-firewall <aw_session.jsonl|-> [--format text|json]
 agent-strace import --discover [--claude-dir DIR] [--copilot-dir DIR] [--codex-dir DIR]
 agent-strace import --enrich [--with-text] <events.jsonl>
 agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]
 agent-strace import --claude-action <claude-execution-output.json>
 ```
 Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl`, a Codex rollout or the execution file of a [Claude Code GitHub Action](ci-agents.md#claude-code-github-action) run; see [Claude Code GitHub Action runs](#claude-code-github-action-runs). A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
+
+`--grade-firewall` reads the original gh-aw file or standard input (`-`) and
+prints [aggregate firewall grades](gh-aw.md#grade-firewall-evidence-locally).
+This mode skips import, storage and telemetry. Only this mode accepts
+`--format text` (default) or `--format json`. Exit 0 means a report was
+produced, including unavailable measurements.
+Unreadable or invalid input exits 1. Conflicting import modes exit 2.
 
 `--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
 

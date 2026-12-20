@@ -61,6 +61,8 @@ from .aw_session_checkpoint import (
     VALID,
     verify,
 )
+from .aw_session_evidence import IMPORT_MODE, event_digest, source_evidence
+from .aw_session_usage import USAGE_TYPES, UsageCounts, observed_usage
 from .jsonl_import import (
     _UnreadableLog,
     _redact_text,
@@ -74,7 +76,6 @@ from .redact import redact_data
 from .store import TraceStore
 
 FORMAT_VERSION = 1
-IMPORT_MODE = "aw-session-import"
 HEADER_TYPE = "session.format"
 TEXT_LIMIT = 2000
 # Native provenance strings longer than this are left out, not cut.
@@ -96,12 +97,6 @@ _ISO_TIME = re.compile(
 _FAILED_TOOL_STATUSES = frozenset({
     "error", "failed", "failure", "cancelled", "canceled", "timeout", "timed_out",
 })
-# gh-aw model_costs.cjs: providers whose input count already includes cache
-# reads when the record does not say (inputTokensIncludeCache absent).
-_CACHE_READS_IN_INPUT = frozenset({
-    "", "anthropic", "openai", "azure-openai", "azure_openai", "github-copilot",
-})
-_USAGE_TYPES = frozenset({"firewall.token_usage", "usage.report"})
 # Records read for session metadata only; they are not counted as skipped.
 _METADATA_TYPES = frozenset({
     HEADER_TYPE, "session.collection", "workflow.info", "session.init",
@@ -447,73 +442,25 @@ def _whole_number(value: object) -> int | None:
     return value
 
 
-def _first_count(data: Mapping[str, Any], *keys: str) -> int | None:
-    """Return the first key's count that is an int >= 0; a canonical key wins over its alias."""
-    for key in keys:
-        if key in data:
-            value = data[key]
-            if not isinstance(value, bool) and isinstance(value, int) and value >= 0:
-                return value
-    return None
-
-
 def normalize_usage(usage: Mapping[str, Any], provider: str) -> tuple[dict[str, int], int] | None:
-    """Return ``(usage, whole_input)`` in a shape agent-strace's cost reader knows.
-
-    gh-aw usage carries ``inputTokens``/``outputTokens`` and cache counts
-    under camelCase or snake_case names. Whether the input count already
-    includes the cache follows gh-aw's ``computeInclusiveInputTokens``:
-    ``inputTokensIncludeCache`` when recorded; otherwise providers that bundle
-    cache reads into input (Anthropic, OpenAI, Azure OpenAI and GitHub
-    Copilot) include reads but not writes, and other providers include
-    neither. The result has whole input = input + cache read + cache write,
-    with cache reads and writes kept apart, so no token counts twice.
-    """
-    input_tokens = _first_count(usage, "input_tokens", "inputTokens")
-    output_tokens = _first_count(usage, "output_tokens", "outputTokens")
-    read = _first_count(
-        usage, "cache_read_input_tokens", "cacheReadInputTokens", "cacheReadTokens",
-    )
-    write = _first_count(
-        usage,
-        "cache_creation_input_tokens", "cacheCreationInputTokens", "cacheWriteTokens",
-    )
-    reasoning = _first_count(usage, "reasoning_output_tokens", "reasoningOutputTokens")
-    if input_tokens is None and output_tokens is None:
+    """Return the cost reader's usage mapping and the sum of known input tokens."""
+    counts = UsageCounts.from_record(usage, provider)
+    if counts.input_tokens is None and counts.output_tokens is None:
         return None
-    includes = usage.get("input_tokens_include_cache", usage.get("inputTokensIncludeCache"))
     shaped: dict[str, int] = {}
-    whole_input = 0
-    if input_tokens is not None:
-        if includes is True:
-            shaped["input_tokens"] = input_tokens
-            if read is not None:
-                shaped["cached_input_tokens"] = read
-            if write is not None:
-                shaped["cache_write_input_tokens"] = write
-            whole_input = input_tokens
-        else:
-            base = input_tokens
-            if includes is not False and _normal_provider(provider) in _CACHE_READS_IN_INPUT:
-                base = max(input_tokens - (read or 0), 0)
-            shaped["input_tokens"] = base
-            if read is not None:
-                shaped["cache_read_input_tokens"] = read
-            if write is not None:
-                shaped["cache_creation_input_tokens"] = write
-            whole_input = base + (read or 0) + (write or 0)
-    if output_tokens is not None:
-        shaped["output_tokens"] = output_tokens
-    if reasoning is not None:
-        shaped["reasoning_output_tokens"] = reasoning
-    return shaped, whole_input
-
-
-def _normal_provider(provider: str) -> str:
-    normalized = provider.strip().lower()
-    if normalized in ("github", "copilot", "github_models"):
-        return "github-copilot"
-    return normalized
+    if counts.input_tokens is not None:
+        shaped["input_tokens"] = counts.base_input
+        if counts.read is not None:
+            key = "cached_input_tokens" if counts.inclusive else "cache_read_input_tokens"
+            shaped[key] = counts.read
+        if counts.write is not None:
+            key = "cache_write_input_tokens" if counts.inclusive else "cache_creation_input_tokens"
+            shaped[key] = counts.write
+    if counts.output_tokens is not None:
+        shaped["output_tokens"] = counts.output_tokens
+    if counts.reasoning is not None:
+        shaped["reasoning_output_tokens"] = counts.reasoning
+    return shaped, counts.known_input
 
 
 def _native_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
@@ -736,11 +683,8 @@ class _Builder:
             return
         provider = _text(data.get("provider"))
         raw_usage = data.get("usage")
-        shaped = normalize_usage(raw_usage, provider) if isinstance(raw_usage, Mapping) else None
+        observed = observed_usage(raw_usage) if isinstance(raw_usage, Mapping) else {}
         status = _whole_number(data.get("status"))
-        if shaped is None and (status is None or status < 400):
-            self.skipped[f"{record_type} (no usage)"] += 1
-            return
         if request_id:
             self.request_ids.add(request_id)
         response: dict[str, Any] = {}
@@ -751,10 +695,13 @@ class _Builder:
             response["provider"] = provider
         if request_id:
             response["message_id"] = request_id
+        # A declared request may lack usage entirely. Dropping it would let
+        # gh-aw grade the remaining requests as complete.
+        response["native_usage"] = _native_usage(observed)
+        shaped = normalize_usage(observed, provider)
         if shaped is not None:
             usage, whole_input = shaped
             response["usage"] = usage
-            response["native_usage"] = _native_usage(raw_usage)  # type: ignore[arg-type]
             self.total_tokens += whole_input + usage.get("output_tokens", 0)
         for key, name in (
             ("purpose", "purpose"), ("path", "api_path"), ("xInitiator", "x_initiator"),
@@ -1201,6 +1148,7 @@ def import_aw_session(
     times = _event_times(records, units)
 
     builder = _Builder(store, path)
+    evidence = source_evidence(records) if not unusable else {}
     if unusable:
         builder.skipped["(unreadable line)"] += unusable
 
@@ -1232,7 +1180,10 @@ def import_aw_session(
     model = model or _text(workflow.get("model"))
     session_id = native_id or f"aw-{digest[:16]}"
 
-    has_firewall = any(record.get("type") == "firewall.token_usage" for record in records)
+    firewall_phases = {
+        _text(_provenance(record).get("phase"))
+        for record in records if record.get("type") == "firewall.token_usage"
+    }
     for record, when in zip(records, times):
         record_type = record.get("type")
         data = record.get("data")
@@ -1247,8 +1198,8 @@ def import_aw_session(
             builder.tool_start(record, data, prov, when, scope)
         elif record_type == "tool.execution_complete":
             builder.tool_complete(record, data, prov, when, scope)
-        elif record_type in _USAGE_TYPES:
-            builder.usage(record, data, prov, when, scope, has_firewall)
+        elif record_type in USAGE_TYPES:
+            builder.usage(record, data, prov, when, scope, _text(prov.get("phase")) in firewall_phases)
         elif record_type == "user.message":
             builder.message(EventType.USER_PROMPT, "prompt", record, data, prov, when, scope)
         elif record_type == "assistant.message":
@@ -1269,6 +1220,13 @@ def import_aw_session(
         elif record_type == "agent.execution":
             if _text(prov.get("phase")) in ("", "agent"):
                 builder.agent_execution(data)
+        elif (
+            record_type in ("harness.retry", "harness.attempt") and "harness" in evidence
+            and prov.get("component") == "harness" and prov.get("phase") == "agent"
+        ):
+            continue  # Preserved together in the end event, never as tool calls.
+        elif record_type == "trajectory.ir" and "kinds" in evidence and prov.get("phase") == "agent":
+            continue
         elif record_type in _OUTCOME_SOURCES:
             if _trusted_source(record_type, prov):
                 _OUTCOME_READERS[record_type](builder, data)
@@ -1362,6 +1320,9 @@ def import_aw_session(
     ]
     for event in events:
         event.session_id = session_id
+    if evidence:
+        end_data["aw_evidence"] = evidence
+        end_data["aw_event_digest"] = event_digest(events, redact=store.redact)
 
     if merge:
         store.create_session(meta)

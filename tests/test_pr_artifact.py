@@ -25,6 +25,8 @@ except ImportError:  # pragma: no cover - run as a package module
     from tests._no_telemetry import without_telemetry
 
 from agent_trace.cli import build_parser
+from agent_trace.evidence_packet import build_evidence_packet
+from agent_trace.models import EventType
 from agent_trace.pr_artifact import (
     ARTIFACT_NAME,
     FAILED,
@@ -553,13 +555,121 @@ class TestPublishReview(_StoreCase):
         self.assertEqual(first["payload"]["commit_oid"], SHA_A)
         self.assertIn("⚠️ 1 file, not run again", first["payload"]["body"])
         self.assertEqual(second["payload"]["commit_oid"], SHA_B)
-        self.assertIn("| `pytest` | test | 2 | ✅ passed | 0 | none |", second["payload"]["body"])
+        url = f"https://github.com/{REPO}/pull/{PULL}/artifacts/3"
+        self.assertIn(f"| `pytest` [Step 7]({url}#p-s10) | test | 2 | ✅ passed | 0 | none |",
+                      second["payload"]["body"])
         packet_a, packet_b = github.named(PACKET_NAME)
         self.assertEqual(packet_a["payload"]["commit_oid"], SHA_A)
         self.assertIn("edit0001aaaa", packet_a["payload"]["body"])
         self.assertEqual(packet_b["payload"]["commit_oid"], SHA_B)
         self.assertIn("rerun001aaaa", packet_b["payload"]["body"])
         self.assertIn(NOT_PUBLISHED, err.getvalue().splitlines()[-1])
+
+
+class TestRecordedCheckSteps(_StoreCase):
+    def publish(self, report, *, number=3):
+        github = FakeGitHub(number=number)
+        err = io.StringIO()
+        with self.pr_env():
+            result = publish_review(report, store=self.store, branch=BRANCH, opener=github, out=err)
+        self.assertEqual(result.state, "published", err.getvalue())
+        [review] = github.named(ARTIFACT_NAME)
+        packets = github.named(PACKET_NAME)
+        return (review["payload"]["body"], packets[0]["payload"]["body"] if packets else "",
+                err.getvalue())
+
+    def test_only_review_labels_and_attributed_outcomes_reach_minimized_steps(self):
+        b = _Builder(self.store, "checks01aaaa")
+        call = b.tool("Bash", command="python3 -m unittest test_private --token hunter2",
+                      result="{'stdout': 'private-output', 'exit_code': 0}")
+        call.data["checks"] = [{"label": "forged-name", "kind": "test", "outcome": "passed"}]
+        b.tool("Bash", command="ruff check secret_file.py", result="exit code 1")
+        b.tool("Bash", command="go test ./private", result="private-output")
+        b.tool("Bash", command="pytest | tail -1", result="exit code 0")
+        b.tool("Bash", command="echo pytest", result="exit code 0")
+        sid = b.save()
+        packet = build_evidence_packet(self.store, sid)
+        self.assertEqual(packet.events[1].data["checks"], [
+            {"kind": "test", "label": "unittest", "outcome": "passed"},
+        ])
+        self.assertNotIn("checks", packet.events[9].data)
+        self.assertEqual(self.store.load_events(sid)[1].data, call.data)
+        html = render_packet(self.store, sid)
+        for text in ("Test run: unittest (passed)", "Check: ruff (failed)",
+                     "Test run: go test (exit status not recorded)", "Test run: pytest (outcome unknown)",
+                     "Ran a command", "Fixed check labels"):
+            self.assertIn(text, html)
+        for text in ("python3 -m", "test_private", "hunter2", "private-output", "forged-name",
+                     "secret_file.py", "./private", "tail -1", "Test run: pytest (passed)"):
+            self.assertNotIn(text, html)
+
+    def test_two_checks_share_one_call_and_a_masked_summary_keeps_its_result(self):
+        b = _Builder(self.store, "checks02aaaa")
+        b.tool("Bash", command="ruff check . && mypy .", result="exit code 0")
+        b.tool("Bash", command="pytest | tail -1", result="== 1 failed in 0.1s ==\nexit code 0")
+        body, html, _ = self.publish(self.report(b.save()))
+        self.assertIn("Check: ruff (passed) · Check: mypy (passed)", html)
+        self.assertIn("Test run: pytest (failed from runner summary)", html)
+        self.assertIn("Runner failure recorded", html)
+        self.assertNotIn('pill-green">No failures', html)
+        self.assertNotIn("<dt>Status</dt><dd>OK</dd>", html)
+        self.assertEqual(body.count("[Step 2]("), 2)
+        self.assertEqual(body.count("#p-s1)"), 2)
+        self.assertIn("[Step 3](", body)
+        self.assertIn("#p-s3)", body)
+        self.assertIn('data-check-step="3"', html)
+        self.assertIn("Step 3 · Test run: pytest", html)
+        self.assertIn("search the packet", body)
+
+    def test_conflicting_status_is_not_missing(self):
+        b = _Builder(self.store, "checks07aaaa")
+        b.tool("Bash", command="pytest")
+        b.events[-1].data = {"exit_code": 0, "success": False}
+        html = render_packet(self.store, b.save())
+        self.assertIn("Conflicting exit status", html)
+        self.assertNotIn("Exit status not recorded", html)
+
+    def test_link_follows_completion_order_and_points_at_the_call_panel(self):
+        b = _Builder(self.store, "checks03aaaa")
+        first = b.tool("Bash", command="pytest first", result=None)
+        second = b.tool("Bash", command="pytest second", result=None)
+        b.add(EventType.TOOL_RESULT, parent=second.event_id, exit_code=0)
+        b.add(EventType.TOOL_RESULT, parent=first.event_id, exit_code=1)
+        body, html, _ = self.publish(self.report(b.save()))
+        self.assertIn(f"[Step 2](https://github.com/{REPO}/pull/{PULL}/artifacts/3#p-s1)", body)
+        self.assertIn("| test | 2 | ❌ failed | 1 |", body)
+        panel = html.split('id="p-s1"', 1)[1].split("</section>", 1)[0]
+        self.assertIn("Step 2 · Test run: pytest (failed)", panel)
+        self.assertNotIn("#p-s2)", body)
+
+    def test_latest_run_in_another_session_has_no_link_to_an_older_run(self):
+        a = _Builder(self.store, "checks04aaaa")
+        a.tool("Bash", command="pytest", result="exit code 0")
+        a.tool("Bash", command="ruff", result=None)
+        b = _Builder(self.store, "checks05aaaa", start=2000)
+        b.tool("Bash", command="pytest", result="exit code 0")
+        body, html, _ = self.publish(self.report(a.save(), b.save()))
+        self.assertIn("| `pytest` | test | 2 |", body)
+        self.assertIn("| `ruff` [Step 3](", body)
+        self.assertNotIn("#p-s1)", body)
+        self.assertIn("Step 3 · Check: ruff (exit status not recorded)", html)
+
+    def test_changed_snapshot_does_not_publish_or_link_a_different_packet(self):
+        b = _Builder(self.store, "checks06aaaa")
+        b.tool("Bash", command="pytest", result="exit code 0")
+        report = self.report(b.save(end=False))
+        self.store.append_event(b.session_id, b.prompt("later prompt"))
+        body, html, err = self.publish(report)
+        self.assertIn("session changed after review", err)
+        self.assertEqual(html, "")
+        self.assertIn("| `pytest` | test | 1 |", body)
+        self.assertNotIn("[Step ", body)
+
+    def test_missing_packet_url_leaves_table_unlinked(self):
+        body, html, _ = self.publish(self.report(_edited_after_tests(self.store)), number=None)
+        self.assertIn("Test run: pytest", html)
+        self.assertNotIn("[Step ", body)
+        self.assertNotIn("search the packet", body)
 
 
 class TestReviewFlag(_StoreCase):

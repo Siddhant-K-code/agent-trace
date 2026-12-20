@@ -49,6 +49,15 @@ class TestVectors(unittest.TestCase):
 
 
 class TestVerify(unittest.TestCase):
+    def test_newer_checkpoint_is_distinct_but_never_verified(self):
+        line = checkpoint_line(_HEADER, 1)
+        for version, newer in ((b"0", False), (b"2", True), (b"true", False), (b'2,"version":2', False)):
+            with self.subTest(version=version):
+                result = verify(_HEADER + line.replace(b'"version":1', b'"version":' + version))
+                self.assertEqual(result.state, INVALID)
+                self.assertIs(result.newer_version, newer)
+        self.assertFalse(verify(_HEADER + line).newer_version)
+
     def test_no_checkpoint_is_absent(self):
         self.assertEqual(verify(b"").state, ABSENT)
         self.assertEqual(verify(_HEADER).state, ABSENT)
