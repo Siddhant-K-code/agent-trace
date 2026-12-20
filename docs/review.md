@@ -1479,8 +1479,13 @@ jobs:
 ```bash
 gh attestation verify change-record.json --repo OWNER/REPO \
   --predicate-type https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1 \
-  --cert-identity https://github.com/OWNER/REPO/.github/workflows/agent-review.yml@refs/heads/main
+  --signer-workflow OWNER/REPO/.github/workflows/agent-review.yml
 ```
+
+`--signer-workflow` accepts that workflow file at any ref, so it accepts the
+records of `pull_request` runs, whose workflow file comes from the pull
+request. To accept only runs that used the workflow file from `main`, use
+`--cert-identity` instead; see what a valid attestation shows, below.
 
 The attestation is a custom
 [in-toto](https://github.com/in-toto/attestation/tree/main/spec/v1)
@@ -1495,12 +1500,14 @@ predicate's fields change. The predicate holds:
 |---|---|
 | `record` | the record's `schema` and its `integrity.record_sha256` |
 | `change` | `forge`, `ci`, `repository`, `id`, `url`, `head_sha`, `event` and `pipeline_url` from the record's `change` |
-| `gate` | `result`, `review_result`, `exit_code` and `failing` from the record's `gate`, and `fail_on`, `min_confidence` and `findings` from its `threshold` |
+| `gate` | `result`, `review_result`, `exit_code` and `failing` from the record's `gate`; `fail_on`, `min_confidence` and `findings` from its `threshold`; and `cognitive_debt_fails` and `disclosure_fails`, the `fails_check` of its cognitive debt and disclosure checks, or `null` when the check did not run |
 | `generated_by` | the `tool` and `version` that wrote the record |
 
 `gate.failing` and `gate.threshold.findings` hold finding names, such as
-`validation` or `scope`, so a policy that reads only the attestation can tell
-which threshold gave the result. The subject digest binds the whole file, so
+`validation` or `scope`. With `cognitive_debt_fails` and `disclosure_fails`,
+a policy that reads only the attestation can tell why the gate gave its
+result. Each value is checked against its known form before it is written:
+a record with anything else in these fields is not attested. The subject digest binds the whole file, so
 the predicate repeats nothing else from it: no session, operator, file path or
 finding text. On a public repository the attestation is public. It is signed
 with the public-good Sigstore instance, and anyone can fetch it from the
@@ -1525,7 +1532,11 @@ after its fork was deleted. A `pull_request` run from a fork cannot request
 an OIDC token. A `pull_request_target` run can, and a workflow that checks out
 the fork's code there would run that code before the record is signed, so it
 could sign a record of its own under your repository's identity. A job with
-`id-token: write` must not run code from a fork. GitHub also
+`id-token: write` must not check out a fork's code: the Action's own Python
+and pip calls can import modules from the checkout. That holds on every
+event, also `issue_comment` and `workflow_run`, whose runs name no pull
+request head repository, so the Action cannot tell that they are a fork's.
+GitHub also
 [blocks `pull_request_target` by default](https://github.blog/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/)
 in affected public repositories since December 2, 2026, unless an Actions
 event policy allows it.
@@ -1547,7 +1558,7 @@ outputs name the attestation. The step also copies the Sigstore bundle next
 to the record as `change-record.sigstore.json` and uploads it in
 `agent-trace-pr-review`, with its path in `change-record-bundle-path`. Keep
 the record and the bundle together: GitHub's docs do not say how long it
-keeps attestations, and an admin of the repository can delete them. Workflow
+keeps attestations, and they can be deleted. Workflow
 artifacts expire, after 90 days by default, so download
 `agent-trace-pr-review` and archive the two files before then. With the
 bundle, `gh attestation verify change-record.json --bundle
@@ -1573,9 +1584,9 @@ workflow file signed it, at which ref:
 - `--source-ref` checks the ref the run was for, not where the workflow file
   came from. That differs for a reusable workflow.
 
-On `pull_request` and `pull_request_review` runs the ref is
-`refs/pull/N/merge`, and on `merge_group` runs it is a
-`refs/heads/gh-readonly-queue/...` branch. All three take the workflow file
+On `pull_request`, `pull_request_review` and `pull_request_review_comment`
+runs the ref is `refs/pull/N/merge`, and on `merge_group` runs it is a
+`refs/heads/gh-readonly-queue/...` branch. All four take the workflow file
 from the pull request's changes, so whoever can push to its branch can change
 what the run writes and signs. See
 [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify)

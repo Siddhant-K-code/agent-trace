@@ -329,8 +329,10 @@ attest_wanted() {
 }
 
 # Write the attestation predicate for change record $1 to $2: the record's
-# schema and digest, what it covers, and the gate's result, threshold and
-# failing finding names. The subject digest
+# schema and digest, what it covers, and the gate's result, threshold,
+# failing finding names and whether the cognitive debt or disclosure check
+# failed it. Each gate value is checked against its known form, so a record
+# that holds anything else gets no predicate. The subject digest
 # binds the whole file, so the predicate repeats no session, operator, path
 # or finding text: on a public repository the attestation is public.
 write_attest_predicate() {
@@ -348,22 +350,47 @@ try:
     change = record.get("change") or {}
     gate = record.get("gate") or {}
     tool = record.get("generated_by") or {}
+    threshold = gate.get("threshold") or {}
+    name = re.compile(r"[a-z_]{1,32}")
+    def names(value):
+        if not isinstance(value, list) or len(value) > 20 or not all(
+            isinstance(item, str) and name.fullmatch(item) for item in value
+        ):
+            raise ValueError("names")
+        return value
+    def word(value):
+        if value is not None and not (isinstance(value, str) and name.fullmatch(value)):
+            raise ValueError("word")
+        return value
+    def fails(section):
+        value = ((gate.get(section) or {}) if section == "disclosure"
+                 else ((gate.get("artifacts") or {}).get("cognitive_debt") or {})).get("fails_check")
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("fails_check")
+        return value
+    exit_code = gate.get("exit_code")
+    if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+        raise ValueError("exit_code")
+    checked = {
+        "result": word(gate.get("result")),
+        "review_result": word(gate.get("review_result")),
+        "exit_code": exit_code,
+        "failing": names(gate.get("failing")),
+        "threshold": {
+            "fail_on": names(threshold.get("fail_on")),
+            "min_confidence": word(threshold.get("min_confidence")),
+            "findings": names(threshold.get("findings")),
+        },
+        "cognitive_debt_fails": fails("cognitive_debt"),
+        "disclosure_fails": fails("disclosure"),
+    }
 except Exception:
     sys.exit(1)
 keys = ("forge", "ci", "repository", "id", "url", "head_sha", "event", "pipeline_url")
 predicate = {
     "record": {"schema": record["schema"], "record_sha256": digest},
     "change": {key: change.get(key) for key in keys},
-    "gate": {
-        "result": gate.get("result"),
-        "review_result": gate.get("review_result"),
-        "exit_code": gate.get("exit_code"),
-        "failing": gate.get("failing"),
-        "threshold": {
-            key: (gate.get("threshold") or {}).get(key)
-            for key in ("fail_on", "min_confidence", "findings")
-        },
-    },
+    "gate": checked,
     "generated_by": {"tool": tool.get("tool"), "version": tool.get("version")},
 }
 with open(sys.argv[2], "w", encoding="utf-8") as handle:

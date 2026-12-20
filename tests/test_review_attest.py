@@ -113,13 +113,16 @@ class TestActionWiring(unittest.TestCase):
         self.assertIn("#### Sign the change record", review)
         self.assertIn(PREDICATE_TYPE, review)
         self.assertIn("`actions/attest` v4, pinned by commit", review)
-        self.assertIn("A job with\n`id-token: write` must not run code from a fork.", review)
+        self.assertIn("A job with\n`id-token: write` must not check out a fork's code", review)
         for name in ("review-attest", "change-record-attestation-url",
                      "change-record-attestation-id", "change-record-bundle-path"):
             with self.subTest(name=name):
                 self.assertIn(f"| `{name}` |", commands)
         script = SCRIPT.read_text(encoding="utf-8")
         self.assertIn('"agent-strace-change-record/v1"', script)
+        # The predicate writer imports nothing from the working directory.
+        writer = script.partition("write_attest_predicate() {")[2]
+        self.assertIn("\n  python3 -I -c '", writer.partition("\n}\n")[0])
         self.assertNotIn("—", script)
 
 
@@ -210,6 +213,8 @@ class TestAttestScript(unittest.TestCase):
             "failing": [],
             "threshold": {key: record["gate"]["threshold"][key]
                           for key in ("fail_on", "min_confidence", "findings")},
+            "cognitive_debt_fails": None,
+            "disclosure_fails": None,
         })
         self.assertNotIn("source", predicate["gate"]["threshold"])
         self.assertEqual(predicate["generated_by"]["tool"], "agent-strace")
@@ -235,6 +240,49 @@ class TestAttestScript(unittest.TestCase):
         self.assertEqual(gate["failing"], record["gate"]["failing"])
         self.assertEqual(gate["threshold"]["fail_on"], ["inconclusive"])
         self.assertEqual(gate["threshold"]["min_confidence"], "low")
+
+    def test_the_predicate_names_a_failing_cognitive_debt_check(self):
+        _good_session(self.store)
+        prepared = self.run_script("prepare", COGNITIVE_DEBT_MODE="check",
+                                   SHIM_COGNITIVE_STATUS="above_threshold")
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        checked = self.run_script(REVIEW_ATTEST="true", COGNITIVE_DEBT_MODE="check",
+                                  SHIM_COGNITIVE_STATUS="above_threshold")
+        self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+        gate = json.loads(Path(self.outputs()["attest-predicate-path"]).read_text())["gate"]
+        self.assertEqual((gate["result"], gate["review_result"], gate["failing"]),
+                         ("fail", "pass", []))
+        self.assertIs(gate["cognitive_debt_fails"], True)
+
+    def test_a_record_with_unexpected_gate_values_is_not_attested(self):
+        _good_session(self.store)
+        self.assertEqual(self.run_script(REVIEW_ATTEST="true").returncode, 0)
+        record_path = Path(self.outputs()["change-record-path"])
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        predicate = self.out_dir / "pred.json"
+        # Run the script's own writer on a record changed by hand.
+        script = SCRIPT.read_text(encoding="utf-8")
+        start = script.index("write_attest_predicate() {")
+        end = script.index('\' "$1" "$2"\n}\n', start) + len('\' "$1" "$2"\n}\n')
+        writer = script[start:end] + 'write_attest_predicate "$1" "$2"\n'
+        good = subprocess.run(["bash", "-c", writer, "_", str(record_path), str(predicate)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        self.assertTrue(predicate.exists())
+        for field, value in [("failing", ["someone@example.com"]),
+                             ("failing", "validation"),
+                             ("exit_code", "0"),
+                             ("review_result", "Pass by Jane")]:
+            with self.subTest(field=field, value=value):
+                changed = json.loads(json.dumps(record))
+                changed["gate"][field] = value
+                bad = self.out_dir / "bad-record.json"
+                bad.write_text(json.dumps(changed), encoding="utf-8")
+                written = subprocess.run(
+                    ["bash", "-c", writer, "_", str(bad), str(predicate)],
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(written.returncode, 1, written.stdout + written.stderr)
 
     def test_forks_are_skipped_on_every_event(self):
         _good_session(self.store)
@@ -270,8 +318,12 @@ class TestAttestScript(unittest.TestCase):
             f'exec "{sys.executable}" "$@"\n'
         )
         shim.chmod(0o755)
-        checked = self.run_script(REVIEW_ATTEST="true")
+        checked = self.run_script(REVIEW_ATTEST="true", REVIEW_POST_COMMENT="true",
+                                  SHIM_COMMENT_POSTED="1")
         self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
+        calls = [json.loads(line) for line in
+                 (Path(self.tmp.name) / "calls.log").read_text().splitlines()]
+        self.assertTrue(any("pr-comment" in call for call in calls), calls)
         self.assertIn("::error::The change record could not be read, so it is not attested.",
                       checked.stdout)
         out = self.outputs()

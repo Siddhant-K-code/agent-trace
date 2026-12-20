@@ -1,0 +1,78 @@
+# Signs a change record with the Action's review-attest input from this
+# checkout, then verifies it with gh attestation verify, from the bundle and
+# from the GitHub API. tests/test_review_attest.py checks the wiring in
+# action.yml; only a run shows that actions/attest gets the record and the
+# predicate, and that the bundle it writes verifies the record.
+#
+# Each run writes a public attestation and a public Rekor log entry for this
+# repository: the record's digest, the run's identity and a predicate with no
+# personal data (docs/review.md, "Sign the change record"). So it runs on
+# demand, and on main only when the signing path changes.
+
+name: Action attest
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - action.yml
+      - scripts/pr-evidence.sh
+      - .github/workflows/action-attest.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the Action with review-attest
+        id: review
+        uses: ./
+        with:
+          review-attest: "true"
+
+      - name: Verify the change record
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECORD: ${{ steps.review.outputs.change-record-path }}
+          BUNDLE: ${{ steps.review.outputs.change-record-bundle-path }}
+          ATTESTATION_URL: ${{ steps.review.outputs.change-record-attestation-url }}
+          PREDICATE_TYPE: https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1
+          SIGNER: ${{ github.repository }}/.github/workflows/action-attest.yml
+        run: |
+          set -euo pipefail
+          test -s "$RECORD"
+          test -s "$BUNDLE"
+          test -n "$ATTESTATION_URL"
+          echo "Attestation: $ATTESTATION_URL"
+          verified="$RUNNER_TEMP/verified.json"
+          gh attestation verify "$RECORD" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+            --predicate-type "$PREDICATE_TYPE" --signer-workflow "$SIGNER" --format json > "$verified"
+          gh attestation verify "$RECORD" --repo "$GITHUB_REPOSITORY" \
+            --predicate-type "$PREDICATE_TYPE" --signer-workflow "$SIGNER"
+          python3 -I - "$RECORD" "$verified" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              record = json.load(handle)
+          with open(sys.argv[2], encoding="utf-8") as handle:
+              verified = json.load(handle)
+          predicate = verified[0]["verificationResult"]["statement"]["predicate"]
+          assert predicate["record"]["record_sha256"] == record["integrity"]["record_sha256"], predicate
+          assert predicate["gate"]["result"] == record["gate"]["result"], predicate
+          print(json.dumps(predicate, indent=2, sort_keys=True))
+          PY
