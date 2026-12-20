@@ -77,10 +77,18 @@ check_fetch_mode() {
 # Print the window start and end as ISO 8601 UTC times on one line. The
 # window is read with the parser cognitive-debt uses for --since. Exits 3
 # when it is not a time before now.
+#
+# The script's first lines take the working directory, the checkout, off
+# sys.path, where Python puts it first for a script on stdin, so a math.py or
+# agent_trace/ there is not imported. Modules Python loads at startup are
+# loaded before it is added. -I would also keep it off, but it ignores
+# PYTHONPATH and the user site directory.
 window_bounds() {
   python3 - "$window" <<'PY'
-import math
 import sys
+if sys.path and sys.path[0] == "":
+    del sys.path[0]
+import math
 import time
 from datetime import datetime, timezone
 
@@ -253,7 +261,8 @@ cognitive_debt() {
 
 # Print the top-level status of the cognitive debt JSON $1, or nothing.
 debt_status() {
-  python3 -c '
+  # -I: the working directory is the checkout. Only the standard library is used.
+  python3 -I -c '
 import json, sys
 try:
     status = json.load(open(sys.argv[1], encoding="utf-8")).get("status")

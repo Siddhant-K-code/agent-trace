@@ -54,8 +54,22 @@ if [ -n "$INSTALL_EXTRAS" ]; then
   extras_suffix="[$extras]"
 fi
 
+# Python code that takes the working directory off sys.path. Steps run in the
+# repository checkout, and Python puts the working directory first for -c and
+# a script on stdin, so a pip/ or importlib/ there would be imported in place
+# of the real one. Modules Python loads at startup are loaded before it is
+# added. -I would also keep it off, but it ignores PYTHONPATH and the user
+# site directory, where pip installs when site-packages is not writable.
+DROP_CWD='import sys
+if sys.path and sys.path[0] == "":
+    del sys.path[0]'
+
+# python -m pip install, with the working directory off sys.path.
 pip_install() {
-  python -m pip install --disable-pip-version-check "$@"
+  python -c "$DROP_CWD
+import runpy
+runpy.run_module(\"pip\", run_name=\"__main__\", alter_sys=True)" \
+    install --disable-pip-version-check "$@"
 }
 
 install_pinned() {
@@ -80,7 +94,9 @@ install_checkout() {
 
 report() {
   local source="$1" installed
-  installed="$(python -c 'from importlib.metadata import version; print(version("agent-strace"))' 2>/dev/null || true)"
+  installed="$(python -c "$DROP_CWD
+from importlib.metadata import version
+print(version(\"agent-strace\"))" 2>/dev/null || true)"
   echo "agent-strace ${installed:-unknown} installed from ${source}"
 }
 

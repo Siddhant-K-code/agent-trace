@@ -13,6 +13,7 @@ from pathlib import Path
 
 try:
     from _no_telemetry import without_telemetry
+    from _planted_modules import plant_modules
     from test_entire_checkpoint import (
         CLAUDE_ID,
         LEGACY_B,
@@ -23,6 +24,7 @@ try:
     )
 except ImportError:  # pragma: no cover - run as a package module
     from tests._no_telemetry import without_telemetry
+    from tests._planted_modules import plant_modules
     from tests.test_entire_checkpoint import (
         CLAUDE_ID,
         LEGACY_B,
@@ -242,6 +244,18 @@ class TestTeamDebt(_EntireRepo):
         self.assertEqual(self.calls("import"), [])
         self.assertEqual(self.outputs()["cognitive-debt-status"], "unknown")
         self.assertIn("Commits on the checked-out branch: 0.", self.summary.read_text())
+
+    def test_modules_in_the_checkout_are_not_imported(self):
+        self.publish()
+        marker = self.tmp / "imported.log"
+        plant_modules(self.ci, marker)
+
+        result = self.run_script(COGNITIVE_DEBT_WINDOW="30d")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("::error::", result.stdout)
+        self.assertEqual(self.outputs()["cognitive-debt-status"], "unknown")
+        self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
 
     def test_window_with_too_many_commits_skips_the_import(self):
         stream = "".join(

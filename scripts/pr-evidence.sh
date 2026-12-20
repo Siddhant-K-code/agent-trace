@@ -64,6 +64,10 @@
 #                            (bundle)
 #   PR_HEAD_REPOSITORY       head repository of the pull request
 #   PR_BASE_REPOSITORY       repository running the workflow
+#
+# Every python3 call runs with -I. The working directory is the repository
+# checkout, and without -I Python imports a json.py or re.py from it in place
+# of the standard library's.
 
 set -uo pipefail
 
@@ -141,7 +145,7 @@ check_cognitive_mode() {
 
 # Print the first linked session ID from review JSON on stdin, if it is safe.
 first_session() {
-  python3 -c '
+  python3 -I -c '
 import json, re, sys
 try:
     sid = json.load(sys.stdin)["sessions"][0]["session_id"]
@@ -167,7 +171,7 @@ linked_session() {
 
 # Print "status result" from the cognitive debt block of review JSON.
 cognitive_fields() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     block = json.load(open(sys.argv[1], encoding="utf-8"))["artifacts"]["cognitive_debt"]
@@ -184,7 +188,7 @@ print(status or "-", result)
 # inconclusive signal counts unless it only reports an unreadable or empty
 # commit range or a file that could not be read.
 external_shows_agent() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     shows = json.load(open(sys.argv[1], encoding="utf-8"))["external"]["shows_agent"]
@@ -197,7 +201,7 @@ sys.exit(0 if shows is True else 1)
 # Succeed when the disclosure check in review JSON fails. An agent
 # Signed-off-by fails it with no session and no external signal.
 disclosure_fails() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     fails = json.load(open(sys.argv[1], encoding="utf-8"))["disclosure"]["fails_check"]
@@ -209,7 +213,7 @@ sys.exit(0 if fails is True else 1)
 
 # Print the evidence field of review JSON: linked, weak, or none.
 review_evidence() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     value = json.load(open(sys.argv[1], encoding="utf-8"))["evidence"]
@@ -221,7 +225,7 @@ print(value if value in ("linked", "weak", "none") else "")
 
 # Succeed when review JSON was built from a review note.
 note_used() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     state = json.load(open(sys.argv[1], encoding="utf-8"))["note"]["state"]
@@ -233,7 +237,7 @@ sys.exit(0 if state == "used" else 1)
 
 # Succeed when review JSON was built from Entire checkpoints.
 entire_used() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     sessions = json.load(open(sys.argv[1], encoding="utf-8"))["sessions"]
@@ -336,7 +340,6 @@ attest_wanted() {
 # binds the whole file, so the predicate repeats no session, operator, path
 # or finding text: on a public repository the attestation is public.
 write_attest_predicate() {
-  # -I: no module is imported from the working directory, the checkout.
   python3 -I -c '
 import json, re, sys
 try:
@@ -487,7 +490,7 @@ merge_group_commits() {
   local range prefix=""
   [ -z "${REVIEW_COMMITS:-}" ] && [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ] || return 0
   [ "${1:-}" = "notice" ] && prefix="::notice::"
-  range="$(python3 -c '
+  range="$(python3 -I -c '
 import json, re, sys
 try:
     group = json.load(open(sys.argv[1], encoding="utf-8"))["merge_group"]
