@@ -1,5 +1,7 @@
 # agent-trace
 
+<img align="right" src="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/agent-trace-mascot.png" alt="AgentTrace robot mascot with blue eyes and a verification check" width="112">
+
 [![PyPI](https://img.shields.io/pypi/v/agent-strace)](https://pypi.org/project/agent-strace/)
 [![Python](https://img.shields.io/pypi/pyversions/agent-strace)](https://pypi.org/project/agent-strace/)
 [![CI](https://github.com/Siddhant-K-code/agent-trace/actions/workflows/test.yml/badge.svg)](https://github.com/Siddhant-K-code/agent-trace/actions/workflows/test.yml)
@@ -9,6 +11,7 @@
 [![License](https://img.shields.io/github/license/Siddhant-K-code/agent-trace)](LICENSE)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/agent-strace?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/agent-strace)
 [![Docs](https://img.shields.io/badge/docs-agent--trace-f2633f)](https://siddhant-k-code.github.io/agent-trace/)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fBDMYxYHWh)
 
 **Before you merge an agent's pull request, see what its session did and did not prove.**
 <p>Used by Meta, ByteDance, Zama.ai &amp; more<br><br><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/meta-dark.svg"><img src="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/meta.svg" alt="Meta" height="26"></picture>&emsp;&emsp;&emsp;<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/bytedance-dark.svg"><img src="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/bytedance.svg" alt="ByteDance" height="24"></picture>&emsp;&emsp;&emsp;<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/zama-dark.svg"><img src="https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/main/assets/logos/zama.svg" alt="Zama" height="18"></picture></p>
