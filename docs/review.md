@@ -239,9 +239,12 @@ matching, complete `unittest`, `pytest`, Jest, Vitest or `bun test` summary.
 Only simple invocations with fixed options such as `pytest -q`,
 `pytest tests --cov` or `python3 -m unittest discover -v` qualify.
 Pipelines, failed coverage thresholds, changing selections
-such as `pytest --lf`, recorded `PYTEST_ADDOPTS`, truncated output and
-ambiguous counts are excluded. Unrecorded configuration can still change
-which tests run.
+such as `pytest --lf` or `vitest related`, recorded `PYTEST_ADDOPTS` and
+pytest's `run-last-failure` message are excluded. The comparison accepts
+complete summaries in recorded errors, including imported Codex failures.
+It skips ambiguous counts and truncated output, including hook errors at
+the 500-character cutoff. Unrecorded configuration can still change which
+tests run.
 
 For pytest, Jest, Vitest and Bun, count only passed and failed tests, so a
 failure replaced by a skip can produce a warning. A retry with no passing

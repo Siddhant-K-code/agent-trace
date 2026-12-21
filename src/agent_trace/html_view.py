@@ -729,7 +729,7 @@ def build_view(
                 step.check_failed = any(check["outcome"] == "failed" for check in checks)
                 step.check_conflict = any(check.get("outcome_source") == "conflict" for check in checks)
                 step.brief = f"Step {step.check_number} · {_check_brief(checks)}"
-                if (len(checks) == 1 and checks[0]["label"] in RETRY_RUNNERS
+                if (step.recovery and len(checks) == 1 and checks[0]["label"] in RETRY_RUNNERS
                         and checks[0]["outcome"] == "passed" and step.outcome == "succeeded"):
                     step.retry_warning = retry_notice(checks[0].get("retry_test_counts"))
         if step.ref and step.outcome == "succeeded":

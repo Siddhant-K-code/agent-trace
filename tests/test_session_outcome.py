@@ -37,6 +37,44 @@ def _session(outcomes, command="make test"):
 
 
 class RetryCountTests(unittest.TestCase):
+    def test_only_complete_linked_error_output_qualifies(self):
+        failed = "1 failed, 2 passed in 0.1s"
+        events = _session(["fail", {"result": "2 passed in 0.1s", "exit_code": 0}], "pytest")
+        events[1].data["error"] = failed
+        results = {0: 1, 2: 3}
+        self.assertEqual(retry_test_counts(events, results), {2: {"before": 3, "after": 2}})
+        self.assertEqual(events[1].event_type, EventType.ERROR)
+        for extra in ({"error": failed.ljust(500)}, {"truncated": True}, {"error": failed + "\n..."},
+                      {"error": "[REDACTED]\n" + failed}, {"exit_code": 0}, {"content_omitted": True},
+                      {"result": "another output"}, {"input_truncated": True}):
+            with self.subTest(extra=extra):
+                events[1].data = {"tool_name": "Bash", "error": failed, **extra}
+                self.assertEqual(retry_test_counts(events, results), {})
+
+    def test_ignore_dynamic_selection_even_with_an_unchanged_command(self):
+        # pytest addopts=--lf can skip a whole file without a deselected count.
+        for command, failed, passed in (
+            ("pytest", "1 failed, 1 passed in 0.1s",
+             "run-last-failure: rerun previous 1 failure (skipped 1 file)\n1 passed in 0.1s"),
+            ("npx vitest related src/file.ts --run", "Test Files 1 failed (1)\nTests 1 failed | 1 passed (2)",
+             "Test Files 1 passed (1)\nTests 1 passed (1)"),
+        ):
+            events = _session([{"result": failed, "exit_code": 1}, {"result": passed, "exit_code": 0}], command)
+            self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})
+
+    def test_conflicting_result_owner_does_not_qualify(self):
+        for index in (1, 3):
+            for key, value in (("session_id", "other"), ("tenant_id", "other"),
+                               ("agent_id", "other"), ("tool_name", "Read"), ("context_stream", "other")):
+                events = _session([{"result": "1 failed, 1 passed in 0.1s", "exit_code": 1},
+                                   {"result": "1 passed in 0.1s", "exit_code": 0}], "pytest")
+                if key in ("session_id", "tenant_id"):
+                    setattr(events[index], key, value)
+                else:
+                    events[index].data[key] = value
+                with self.subTest(index=index, key=key):
+                    self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})
+
     def test_pytest_coverage_with_a_failure_replaced_by_a_skip(self):
         # NVIDIA/Model-Optimizer#3034. One named test moved from failed to skipped.
         command = "python -m pytest tests/gpu_megatron --cov"
@@ -82,6 +120,9 @@ class RetryCountTests(unittest.TestCase):
             with self.subTest(command=command):
                 events = _session([{"result": failed, "exit_code": 1}, {"result": passed, "exit_code": 0}], command)
                 self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {2: {"before": 3, "after": 2}})
+                events[3].data["result"] = passed + "\n" + failed.rsplit(" ", 1)[0]
+                self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})
+                events[3].data["result"] = passed
                 for event in events:
                     event.redacted = True
                     self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})

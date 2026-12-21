@@ -16,7 +16,7 @@ import ast
 import json
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from .correlation import correlate_tool_events
@@ -238,10 +238,11 @@ def tool_outcome(event: TraceEvent, call: TraceEvent | None = None) -> str:
 _FIXED_TEST_FLAGS = frozenset({
     "-m", "-s", "-v", "-vv", "-q", "-qq", "--quiet", "--verbose", "--runInBand", "--run",
 })
+_ACTOR = ("context_stream", "agent_id", "source_agent_id", "is_sidechain", "mcp_server_name")
 _RETRY_SCOPE = (
     "tool_name", "arguments", "tool_input", *_COMMAND_KEYS, *_PATH_KEYS, "working_directory",
     "working_dir", "workingDirectory", "directory", "env", "environment", "shell",
-    "context_stream", "agent_id", "source_agent_id", "is_sidechain", "mcp_server_name",
+    *_ACTOR,
 )
 
 
@@ -261,6 +262,8 @@ def _comparable_runner(command: str) -> str | None:
     flags = _FIXED_TEST_FLAGS
     if label[0] == "bun test":
         flags = frozenset({"--pass-with-no-tests"})
+    elif label[0] == "vitest" and any(t in {"related", "watch", "dev"} for t in tokens):
+        return None
     elif label[0] == "pytest":
         # Measuring coverage does not select tests. The summary parser
         # separately excludes a failed coverage threshold.
@@ -268,6 +271,30 @@ def _comparable_runner(command: str) -> str | None:
     if any(token.startswith("-") and token not in flags for token in tokens):
         return None
     return label[0]
+
+
+def _retry_result_matches(call: TraceEvent, result: TraceEvent) -> bool:
+    return (
+        call.session_id == result.session_id and call.tenant_id == result.tenant_id
+        and all(result.data[k] == call.data.get(k) for k in (*_ACTOR, "tool_name") if k in result.data)
+        and not any(result.data.get(k) for k in ("truncated", "input_truncated", "output_truncated", "content_omitted"))
+    )
+
+
+def _retry_failure(event: TraceEvent) -> TraceEvent | None:
+    """Read imported and hooked failures only after the status check.
+
+    Hooks silently cut errors at 500 characters. A complete summary at
+    that boundary could be followed by a second, unrecorded run.
+    """
+    if event.event_type != EventType.ERROR:
+        return event
+    text = event.data.get("error")
+    if not isinstance(text, str) or len(text) == 500 or any(
+        k in event.data for k in ("result", "output", "content_preview", "stdout", "stderr")
+    ):
+        return None
+    return replace(event, event_type=EventType.TOOL_RESULT, data={**event.data, "result": text})
 
 
 def retry_test_counts(
@@ -293,6 +320,8 @@ def retry_test_counts(
         before, after = events[results[first]], events[results[index]]
         prior = events[first]
         if call.session_id != prior.session_id or call.tenant_id != prior.tenant_id:
+            continue
+        if not _retry_result_matches(prior, before) or not _retry_result_matches(call, after):
             continue
         times = [usable_number(e.timestamp) for e in (prior, before, call, after)]
         if None in times or times != sorted(times):
@@ -324,6 +353,9 @@ def retry_test_counts(
         ):
             continue
         if tool_result_status(before)[0] != "failed" or tool_result_status(after)[0] != "passed":
+            continue
+        before = _retry_failure(before)
+        if before is None:
             continue
         initial = comparable_count(runner, before, "failed")
         retry = comparable_count(runner, after, "passed")

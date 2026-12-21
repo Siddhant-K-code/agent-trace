@@ -424,6 +424,25 @@ class TestCodexImport(_Case):
         self.assertEqual(self.of(events, EventType.TOOL_RESULT)[0].data["result"], "found")
         self.assert_reviewable(CODEX_SID)
 
+    def test_failed_command_error_keeps_the_retry_count_in_review(self):
+        from agent_trace.reviewability import packet_checks
+
+        def run(at, code, text):
+            item = dict(type="CommandExecution", command=["bash", "-lc", "pytest -q"], cwd="/work/repo",
+                        status="failed" if code else "completed", exit_code=code, aggregated_output=text)
+            return _cx("event_msg", {"type": "item_completed", "turn_id": "t",
+                                     "item": {"id": f"id{at}", **item}}, at)
+
+        self.imported(self.rollout(
+            run(1, 1, "1 failed, 1 passed in 0.1s"),
+            run(2, 0, "1 passed in 0.1s"),
+        ))
+        events = self.events(CODEX_SID)
+        checks = list(packet_checks(self.store.load_meta(CODEX_SID), events).values())
+        self.assertEqual([row[0]["outcome"] for row in checks], ["failed", "passed"])
+        self.assertEqual(checks[-1][0].get("retry_test_counts"), {"before": 2, "after": 1})
+        self.assertEqual(len(self.of(events, EventType.ERROR)), 1)
+
     def test_script_failed_is_a_failure_only_for_custom_tools(self):
         path = self.rollout(
             _cx("response_item", {"type": "custom_tool_call", "name": "apply_patch",

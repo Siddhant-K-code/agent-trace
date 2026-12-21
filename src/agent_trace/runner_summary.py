@@ -428,11 +428,37 @@ def _bun_count(result: TraceEvent, outcome: str) -> int | None:
     return passed + failed or None
 
 
+_RETRY_FOOTERS = {
+    "pytest": re.compile(
+        r"^(?:=+ )?(?:no tests ran|\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?|reruns?)\b)"
+    ),
+    "unittest": re.compile(r"(?<!\S)Ran \d+ tests? in "),
+    "jest": re.compile(r"^(?:Test Suites|Tests):"),
+    "vitest": re.compile(r"^(?:Test Files|Tests)\s+\d+"),
+}
+
+
+def _single_retry_summary(runner: str, text: str) -> bool:
+    """Exclude dynamic pytest selection and additional unfinished footers."""
+    lines = _lines(text)
+    # A project can enable --lf even when the shell command is plain pytest.
+    if runner == "pytest" and any(line.startswith("run-last-failure:") for line in lines):
+        return False
+    expected = 2 if runner in ("jest", "vitest") else 1
+    marker = _RETRY_FOOTERS[runner]
+    return sum(bool(marker.search(line)) for line in lines) == expected
+
+
 def comparable_count(runner: str, result: TraceEvent, outcome: str) -> int | None:
     """Only compare complete summaries agreeing with the expected outcome."""
     if runner == "bun test":
         return _bun_count(result, outcome)
-    parsed = _linked(runner, result)
+    if runner not in _RETRY_FOOTERS:
+        return None
+    text = _ANSI_RE.sub("", output_text(result) or "")
+    if not _single_retry_summary(runner, text):
+        return None
+    parsed = _parse(runner, text)
     return parsed.count if isinstance(parsed, _Run) and parsed.outcome == outcome else None
 
 
