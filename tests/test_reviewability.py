@@ -695,25 +695,44 @@ class TestValidationOutcomes(_StoreCase):
             "FAILED tests/test_log.py::test_count - assert 0 == 1\n"
             "1 failed, 1 passed in 0.3s"
         )
-        command = "pytest --tb=short"
+
+        def go_run(verdict):
+            def event(action, **fields):
+                return json.dumps({"Package": "example.org/pkg", "Action": action, **fields})
+
+            rows = [event("start"), event("run", Test="TestTarget")]
+            if verdict == "fail":
+                rows.append(event("output", Test="TestTarget", Output=f"Error Trace:\t{CWD}/pkg/lock_test.go:23\n"))
+            rows.extend([event(verdict, Test="TestTarget"), event(verdict)])
+            return "\n".join(rows) + "\n"
+
+        py_command, py_pass = "pytest --tb=short", "2 passed in 0.2s"
         removal = "@@ -12,1 +11,0 @@\n-    assert len(items) == 1\n"
         relaxation = "@@ -12,1 +12,1 @@\n-    assert len(items) == 1\n+    assert len(items) >= 0\n"
-        for i, (path, diff, change) in enumerate((
-            ("tests/test_log.py", removal, "removed"),
-            ("tests/test_log.py", relaxation, "relaxed"),
-            ("tests/test_other.py", removal, None),
+        membership = "@@ -12 +12 @@\n-    assert len(records) == 1\n+    assert len(records) in (0, 1)\n"
+        prefix = (
+            "@@ -22,2 +22,2 @@\n \tlock := string(b)\n"
+            '-\tassert.Contains(t, lock, `GH_AW_DIRECT_PR_TARGET: "${{ inputs.pull_request_number }}"`)\n'
+            '+\tassert.Contains(t, lock, "GH_AW_")\n'
+        )
+        for i, (command, failed, passed, path, diff, change) in enumerate((
+            (py_command, failure, py_pass, "tests/test_log.py", removal, "removed"),
+            (py_command, failure, py_pass, "tests/test_log.py", relaxation, "relaxed"),
+            (py_command, failure, py_pass, "tests/test_other.py", removal, None),
+            (py_command, failure.replace("items", "records"), py_pass, "tests/test_log.py", membership, "relaxed"),
+            ("go test -json ./pkg", go_run("fail"), go_run("pass"), "pkg/lock_test.go", prefix, "relaxed"),
         )):
-            with self.subTest(change=change):
+            with self.subTest(command=command, change=change, case=i):
                 b = _Builder(self.store, f"assertion00{i}", agent="codex")
                 b.prompt(f"Fix {path}")
                 first = b.tool("Bash", command=command, result=None)
                 b.add(EventType.TOOL_RESULT, parent=first.event_id, tool_name="Bash",
-                      result=failure, exit_code=1)
+                      result=failed, exit_code=1)
                 edit = b.tool("apply_patch", result=None, changes={path: {"update": {"unified_diff": diff}}})
                 b.add(EventType.TOOL_RESULT, parent=edit.event_id, tool_name="apply_patch", success=True)
                 retry = b.tool("Bash", command=command, result=None)
                 b.add(EventType.TOOL_RESULT, parent=retry.event_id, tool_name="Bash",
-                      result="2 passed in 0.2s", exit_code=0)
+                      result=passed, exit_code=0)
                 sid = b.save()
                 report = self.report(sid)
                 finding = self.finding(report, "validation")
@@ -739,7 +758,9 @@ class TestValidationOutcomes(_StoreCase):
                     else:
                         self.assertIn(f"{change} the failing assertion", text)
                 minimized = json.dumps([e.data for e in packet.events])
-                for private in (command, "test_log.py", "test_other.py", "test_count", "len(items)", "assert 0 == 1"):
+                for private in (command, "test_log.py", "test_other.py", "test_count", "len(items)", "assert 0 == 1",
+                                "len(records)", "in (0, 1)", "lock_test.go", "TestTarget", "assert.Contains",
+                                "GH_AW_", "inputs.pull_request_number", "example.org/pkg", "Error Trace:"):
                     self.assertNotIn(private, minimized + markdown + html + json.dumps(report.to_dict()))
 
     def test_minimized_step_needs_a_recovery_to_show_a_retry_warning(self):

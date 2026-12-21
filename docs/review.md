@@ -261,8 +261,8 @@ test on the final revision to check the behavior.
 ### A passing retry changed the failing assertion
 
 The same number of tests can pass after a test loses one check. If the
-recorded failure points to an assertion and a completed edit removes that
-line before a passing retry, Validation and the evidence packet say so.
+recorded failure points to an assertion and a completed edit removes or
+relaxes it before a passing retry, Validation and the evidence packet say so.
 The retry keeps its actual outcome. This advisory has no effect on exit
 codes or merge thresholds.
 
@@ -271,16 +271,23 @@ codes or merge thresholds.
   same skip and expected-failure counts. This does not establish that the
   same test ran again. A simple integer comparison can also be flagged
   when the new bound admits the observed value and retains the old range.
-  For example, changing `assert len(items) == 1` to `assert len(items) >= 0`
-  admits the zero that triggered the failure.
-- For `go test -json`, a Testify error trace must point to a removed
-  `assert` or `require` call in a test file. One package must report the
-  same named tests with only the failing top-level test changing to pass.
+  If `assert len(items) == 1` failed with zero items, both `>= 0` and
+  `in (0, 1)` qualify. The membership rule requires the same length
+  expression and exactly the expected and observed integers in either order.
+- For `go test -json`, a Testify error trace must point to the edited
+  `assert` or `require` call. One package must report the same named tests
+  with only the failing top-level test changing to pass. A replacement can
+  relax `assert.Contains(t, text, "READY")` to `assert.Contains(t, text, "READ")`.
+  The new literal must be a nonempty proper substring of the old one. The
+  helper and variable must stay the same, and the hunk must show a nearby
+  string conversion such as `text := string(data)`. This avoids treating
+  changes to map keys or slice elements as weaker substring checks.
 
 Both require the same simple test command in a single session and exactly
 one completed edit with one numbered hunk, such as a Codex file update or
 a Claude Edit result with a structured patch. The original line number
-and path must match. The check reads recorded events only. It never
+and path must match. A relaxation requires a single line replaced in place.
+The check reads recorded events only. It never
 opens a test file, downloads CI logs or executes the patch.
 
 Look for `"assertion_change": "removed"` or `"relaxed"` on the passing

@@ -17,7 +17,7 @@ from .session_paths import normalise_path
 
 _NOTICES = {
     "removed": "An edit removed the failing assertion before this passing retry.",
-    "relaxed": "An edit relaxed the failing assertion's numeric bound before this passing retry.",
+    "relaxed": "An edit relaxed the failing assertion before this passing retry.",
 }
 
 
@@ -93,15 +93,27 @@ def recorded_update(call: TraceEvent, result: TraceEvent, success: bool) -> tupl
     return None
 
 
-_HUNK = re.compile(r"@@ -([0-9]{1,9})(?:,([0-9]{1,9}))? \+[0-9]{1,9}(?:,([0-9]{1,9}))? @@(?: .*)?")
+_HUNK = re.compile(r"@@ -([0-9]{1,9})(?:,([0-9]{1,9}))? \+([0-9]{1,9})(?:,([0-9]{1,9}))? @@(?: .*)?")
 _BOUND = re.compile(r"assert\s+(len\(\w+\)|[A-Za-z_]\w*)\s*(==|<=|>=|<|>)\s*(-?[0-9]{1,15})")
+_LENGTH = r"(0|[1-9][0-9]{0,14})"
+_PAIR = re.compile(rf"assert\s+(len\([A-Za-z_]\w*\))\s+in\s*\(\s*{_LENGTH}\s*,\s*{_LENGTH}\s*\)")
+_CONTAINS = re.compile(
+    r'(assert|require)\.Contains\(t, ([A-Za-z_]\w*), ("[^"\\]+"|`[^`\\]+`)\)', re.ASCII,
+)
 
 
 def _relaxed(before: str, after: str, observed: str) -> bool:
-    """Wider numeric bound, same operand, previously rejected integer now admitted."""
-    old, new = _BOUND.fullmatch(before), _BOUND.fullmatch(after)
+    """Keep every old value and admit the observed failing integer."""
+    old = _BOUND.fullmatch(before)
     value = re.fullmatch(r"assert (-?[0-9]{1,15}) (==|<=|>=|<|>) (-?[0-9]{1,15})", observed)
-    if not old or not new or old[1] != new[1] or not value or old.groups()[1:] != value.groups()[1:]:
+    if not old or not value or old.groups()[1:] != value.groups()[1:]:
+        return False
+    pair = _PAIR.fullmatch(after)
+    if pair:
+        return (old[2] == "==" and old[1] == pair[1] and old[3] != value[1]
+                and {pair[2], pair[3]} == {old[3], value[1]})
+    new = _BOUND.fullmatch(after)
+    if not new or old[1] != new[1]:
         return False
     a, b, actual = int(old[3]), int(new[3]), int(value[1])
     if new[2] in (">", ">="):
@@ -114,6 +126,37 @@ def _relaxed(before: str, after: str, observed: str) -> bool:
         if old[2] == "==":
             return actual != a and upper >= max(a, actual)
         return old[2] in ("<", "<=") and upper >= actual > a - (old[2] == "<")
+    return False
+
+
+def _relaxed_contains(before: str, after: str, context: list[str], indent: str, output: str) -> bool:
+    """A shorter literal is weaker for strings, but not for map keys or slice elements."""
+    old, new = _CONTAINS.fullmatch(before), _CONTAINS.fullmatch(after)
+    if not old or not new or old.groups()[:2] != new.groups()[:2]:
+        return False
+    target, replacement = old[3][1:-1], new[3][1:-1]
+    if not target.isascii() or not target.isprintable() or replacement == target or replacement not in target:
+        return False
+    # Testify may print only the trace location. If the diagnostic is present,
+    # reject a collection, a different needle or an incomplete error.
+    for error in re.findall(r"^[ \t]*Error:[ \t]*(.*)$", output, re.M):
+        if not error.startswith('"') or not error.rstrip().endswith(" does not contain " + json.dumps(target)):
+            return False
+    if any(re.search(r"\bstring\s*(?::=|=)|\b(?:var|func|type)\s+string\b", row) for row in context):
+        return False
+    # Require a visible conversion in this scope. Cross only unchanged blank
+    # lines and simple Contains checks, never a possible rebinding or block.
+    prefix = " " + indent
+    for row in reversed(context):
+        if not row.strip():
+            continue
+        if not row.startswith(prefix):
+            return False
+        statement = row[len(prefix):]
+        if _CONTAINS.fullmatch(statement):
+            continue
+        declaration = re.fullmatch(r"([A-Za-z_]\w*) := string\([A-Za-z_]\w*\)", statement, re.ASCII)
+        return declaration is not None and declaration[1] == old[2]
     return False
 
 
@@ -140,19 +183,26 @@ def _change(diff: str, line: int, assertion: str | None, observed: str = "") -> 
         deletes += row[0] == "-"
         old += row[0] != "+"
         new += row[0] != "-"
-    if not start or not deleted or old != int(header[2] or 1) or new != int(header[3] or 1):
+    if not start or not deleted or old != int(header[2] or 1) or new != int(header[4] or 1):
         return None
     if assertion is not None:
         if deleted != assertion:
             return None
-        if deletes == 1 and added == [position + 1]:
-            left, right = lines[position][1:], lines[position + 1][1:]
-            if (left.partition("assert")[0] == right.partition("assert")[0]
-                    and _relaxed(deleted, right.strip(), observed)):
-                return "relaxed"
     elif not re.fullmatch(r"(?:assert|require)\.[A-Z]\w*\(t, .+\)", deleted):
         return None
-    return None if added else "removed"
+    if not added:
+        return "removed"
+    if deletes != 1 or old != new or int(header[3]) != start or added != [position + 1]:
+        return None
+    left, right = lines[position][1:], lines[position + 1][1:]
+    indent = left[:len(left) - len(left.lstrip())]
+    if right != indent + right.lstrip():
+        return None
+    if assertion is not None:
+        relaxed = _relaxed(deleted, right.strip(), observed)
+    else:
+        relaxed = _relaxed_contains(deleted, right.strip(), lines[1:position], indent, observed)
+    return "relaxed" if relaxed else None
 
 
 def _pytest_change(failed: str, passed: str, path: str, diff: str, cwd: str) -> str | None:
@@ -194,12 +244,13 @@ def _pytest_change(failed: str, passed: str, path: str, diff: str, cwd: str) -> 
     return _change(diff, int(line), source.strip(), observed.strip())
 
 
-def _go_run(text: str, verdict: str) -> tuple[str, dict[str, str], list[tuple[str, str, int]]] | None:
+def _go_run(text: str, verdict: str) -> tuple[str, dict[str, str], list[tuple[str, str, int]], str] | None:
     """One go test -json package, with a terminal verdict for each named run."""
     package = ""
     started: set[str] = set()
     results: dict[str, str] = {}
     traces = []
+    diagnostic: list[str] = []
     complete = False
     for line in text.splitlines():
         event = json.loads(line)
@@ -227,6 +278,9 @@ def _go_run(text: str, verdict: str) -> tuple[str, dict[str, str], list[tuple[st
                 return None
             if match:
                 traces.append((name, match[1], int(match[2])))
+            elif traces and name == traces[-1][0]:
+                # go test -json can split a single Testify message over many events.
+                diagnostic.append(output)
         elif action in ("pass", "fail", "skip"):
             if not name:
                 if action != verdict:
@@ -239,7 +293,7 @@ def _go_run(text: str, verdict: str) -> tuple[str, dict[str, str], list[tuple[st
         elif action not in ("start", "pause", "cont", "bench"):
             return None
     if complete and started == results.keys():
-        return package, results, traces
+        return package, results, traces, "".join(diagnostic)
     return None
 
 
@@ -252,7 +306,7 @@ def _go_change(failed: str, passed: str, path: str, diff: str, cwd: str) -> str 
         return None
     if red[1].get(name) != "fail" or "fail" in green[1].values() or green[1] != {**red[1], name: "pass"}:
         return None
-    return _change(diff, line, None)
+    return _change(diff, line, None, red[3])
 
 
 def check_assertion_change(

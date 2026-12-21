@@ -24,13 +24,14 @@ def _pytest(diff=REMOVE, failed=RED, passed=GREEN, path=PATH):
     return check_assertion_change("pytest", failed, passed, path, diff, "/repo")
 
 
-def _go(outcome, test="TestMap", package="example.com/workflow"):
+def _go(outcome, test="TestMap", package="example.com/workflow", output=()):
     def event(action, **fields):
         return json.dumps({"Package": package, "Action": action, **fields})
 
     rows = [event("start"), event("run", Test=test)]
     if outcome == "fail":
         rows.append(event("output", Test=test, Output="\tError Trace:\t/repo/pkg/map_test.go:664\n"))
+        rows.extend(event("output", Test=test, Output=part) for part in output)
     rows.extend([event(outcome, Test=test), event(outcome)])
     return "\n".join(rows) + "\n"
 
@@ -75,6 +76,68 @@ class TestAssertionChanges(unittest.TestCase):
             f"@@ -78,3 +78,3 @@\n-    {SOURCE}\n     pass\n def test_y():\n+    assert len(debug) >= 0",
         ):
             self.assertIsNone(_pytest(diff))
+
+    def test_length_membership_keeps_expected_and_adds_only_the_observed_failure(self):
+        def change(expr, failed=RED, old=SOURCE):
+            return _pytest(f"@@ -78 +78 @@\n-    {old}\n+    assert {expr}\n", failed)
+
+        for expr in ("len(debug) in (0, 1)", "len(debug) in (1,0)"):
+            self.assertEqual(change(expr), "relaxed")
+        self.assertEqual(change("len(debug) in (1, 12)", RED.replace("assert 0", "assert 12")), "relaxed")
+        for expr in (
+            "len(debug) in (1, 2)", "len(debug) in (0, 2)", "len(debug) in (0, 0)",
+            "len(debug) in (0, 1, 2)", "len(debug) in (False, 1)", "len(debug) in (0, expected)",
+            "len(other) in (0, 1)", "len(debug) not in (0, 1)", "len(debug) in (0, 1) and valid",
+            "1 == len(debug)", "len(debug) == 1, 'expected one'", "len(debug) in (00, 1)",
+        ):
+            with self.subTest(expr=expr):
+                self.assertIsNone(change(expr))
+        for failed in (RED.replace("assert 0", "assert 1"), RED.replace("assert 0 == 1", "assert 0 == 2")):
+            self.assertIsNone(change("len(debug) in (0, 1)", failed))
+        self.assertIsNone(change("len(debug) in (0, 1)", RED.replace("==", ">="), SOURCE.replace("==", ">=")))
+        self.assertIsNone(change("count in (0, 1)", RED.replace("len(debug)", "count"), "assert count == 1"))
+        self.assertIsNone(_pytest(f"@@ -78 +80 @@\n-    {SOURCE}\n+    assert len(debug) in (0, 1)"))
+
+    def test_go_contains_needs_string_context_and_a_strictly_weaker_literal(self):
+        before = 'assert.Contains(t, lock, `GH_AW_DIRECT_PR_TARGET: "value"`)'
+        after = 'assert.Contains(t, lock, "GH_AW_")'
+        context = ('lock := string(b)', '', 'require.Contains(t, lock, "Replay samples")')
+
+        def change(old=before, new=after, prefix=context, line=664, output=()):
+            hunk = [f"@@ -{line-len(prefix)},{len(prefix)+1} +{line-len(prefix)},{len(prefix)+1} @@"]
+            hunk.extend(" \t" + row if row else " " for row in prefix)
+            hunk.extend(("-\t" + old, "+\t" + new))
+            return check_assertion_change("go test", _go("fail", output=output), _go("pass"), "pkg/map_test.go",
+                                          "\n".join(hunk), "/repo")
+
+        self.assertEqual(change(), "relaxed")
+        missing = json.dumps('GH_AW_DIRECT_PR_TARGET: "value"')
+        self.assertEqual(change(output=('\tError: "GH_AW_X" does not ', f'contain {missing}\n')), "relaxed")
+        for error in (f'[]string{{"GH_AW_"}} does not contain {missing}', '"value" does not contain "other"',
+                      '"GH_AW_X" does not contain'):
+            self.assertIsNone(change(output=(f"\tError: {error}\n",)))
+        self.assertEqual(change('require.Contains(t, lock, "outside")',
+                                'require.Contains(t, lock, `side`)', ('lock := string(b)',)), "relaxed")
+        for prefix in ((), ('lock := []string{"GH_AW_"}',), ('lock := read(b)',),
+                       ('string := strings.Fields', 'lock := string(b)'),
+                       ('lock := string(b)', 'if ready {', 'lock := []string{"GH_AW_"}'),
+                       ('lock := string(b)', 'lock = other'), ('    lock := string(b)',)):
+            with self.subTest(prefix=prefix):
+                self.assertIsNone(change(prefix=prefix))
+        for new in (
+            after.replace("lock", "other"), after.replace("assert", "require"),
+            after.replace("GH_AW_", "GH_NO"), after.replace("GH_AW_", ""),
+            after.replace("Contains", "NotContains"), after.replace('"GH_AW_"', 'key'),
+            after.replace('"GH_AW_"', '"GH_" + "AW_"'), 'assert.Contains(t, lock, "GH_AW_", msg)',
+            before.replace("assert", "require"), before[:-1] + ', "missing target")',
+            before, "\t" + after, after + " // changed",
+        ):
+            with self.subTest(new=new):
+                self.assertIsNone(change(new=new))
+        self.assertIsNone(change('assert.Contains(t, lock, "prefix-GH_AW_")',
+                                 'assert.Contains(t, lock, `prefix-GH_AW_`)'))
+        self.assertIsNone(change(r'assert.Contains(t, lock, "\x41BC")', 'assert.Contains(t, lock, "41")'))
+        self.assertIsNone(change(line=665))
 
     def test_go_testify_failure_requires_the_same_uncached_test_and_package(self):
         red, green = _go("fail"), _go("pass")
