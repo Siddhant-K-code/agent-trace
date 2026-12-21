@@ -742,6 +742,22 @@ class TestValidationOutcomes(_StoreCase):
                 for private in (command, "test_log.py", "test_other.py", "test_count", "len(items)", "assert 0 == 1"):
                     self.assertNotIn(private, minimized + markdown + html + json.dumps(report.to_dict()))
 
+    def test_minimized_step_needs_a_recovery_to_show_a_retry_warning(self):
+        from agent_trace.html_view import build_view
+
+        check = {"label": "pytest", "kind": "test", "outcome": "passed",
+                 "retry_test_counts": {"before": 3, "after": 2}}
+        event = TraceEvent(event_type=EventType.TOOL_CALL, event_id="c1", timestamp=1.0, data={
+            "tool_name": "Bash", "content_omitted": True, "checks": [check],
+        })
+        result = TraceEvent(event_type=EventType.TOOL_RESULT, parent_id="c1", timestamp=2.0, data={
+            "tool_name": "Bash", "content_omitted": True, "outcome": "succeeded",
+        })
+        step = build_view([event, result], content=False).steps[0]
+        self.assertEqual(step.check_number, 1)
+        self.assertEqual(step.outcome, "succeeded")
+        self.assertFalse(step.retry_warning)
+
     def test_duplicate_result_never_establishes_retry_counts(self):
         from agent_trace.share import render_html
 

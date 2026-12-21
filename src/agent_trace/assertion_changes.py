@@ -12,7 +12,7 @@ from collections.abc import Mapping
 
 from .event_data import MAX_ARGUMENT_CHARS, event_arguments
 from .models import TraceEvent
-from .runner_summary import _ANSI_RE, _pytest_totals
+from .runner_summary import _ANSI_RE, _pytest_totals, _single_retry_summary
 from .session_paths import normalise_path
 
 _NOTICES = {
@@ -157,6 +157,8 @@ def _change(diff: str, line: int, assertion: str | None, observed: str = "") -> 
 
 def _pytest_change(failed: str, passed: str, path: str, diff: str, cwd: str) -> str | None:
     failed, passed = _ANSI_RE.sub("", failed), _ANSI_RE.sub("", passed)
+    if not all(_single_retry_summary("pytest", text) for text in (failed, passed)):
+        return None
     before, gate1 = _pytest_totals(failed)
     after, gate2 = _pytest_totals(passed)
     if not before or not after or gate1 or gate2:

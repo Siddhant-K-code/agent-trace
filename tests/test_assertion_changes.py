@@ -48,6 +48,7 @@ class TestAssertionChanges(unittest.TestCase):
             {"failed": RED.replace("8321", "8" * 500)}, {"passed": GREEN + "..."},
             {"failed": RED.replace("E   assert", "    assert")},
             {"failed": RED.replace("1 failed", "2 failed")}, {"passed": GREEN.replace("8322", "8321")},
+            {"passed": "run-last-failure: rerun previous 1 failure\n" + GREEN},
             {"passed": GREEN.replace("24 skipped", "23 skipped")},
             {"passed": GREEN + "\nFAIL Required test coverage of 90% not reached."},
             {"failed": "[REDACTED]\n" + RED}, {"passed": GREEN + "\nFAILED another.py::test_x"},

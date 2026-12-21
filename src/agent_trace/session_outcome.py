@@ -265,6 +265,8 @@ def _comparable_runner(command: str) -> str | None:
     flags = _FIXED_TEST_FLAGS
     if label[0] == "bun test":
         flags = frozenset({"--pass-with-no-tests"})
+    elif label[0] == "vitest" and any(t in {"related", "watch", "dev"} for t in tokens):
+        return None
     elif label[0] == "pytest":
         # Measuring coverage does not select tests. The summary parser
         # separately excludes a failed coverage threshold.
@@ -274,8 +276,33 @@ def _comparable_runner(command: str) -> str | None:
     return label[0]
 
 
+def _retry_result_matches(call: TraceEvent, result: TraceEvent) -> bool:
+    return (
+        call.session_id == result.session_id and call.tenant_id == result.tenant_id
+        and all(result.data[k] == call.data.get(k) for k in (*_ACTOR, "tool_name") if k in result.data)
+        and not any(result.data.get(k) for k in ("truncated", "input_truncated", "output_truncated", "content_omitted"))
+    )
+
+
+def _retry_failure(event: TraceEvent) -> TraceEvent | None:
+    """Read imported and hooked failures only after the status check.
+
+    Hooks silently cut errors at 500 characters. A complete summary at
+    that boundary could be followed by a second, unrecorded run.
+    """
+    if event.event_type != EventType.ERROR:
+        return event
+    text = event.data.get("error")
+    if not isinstance(text, str) or len(text) == 500 or any(
+        k in event.data for k in ("result", "output", "content_preview", "stdout", "stderr")
+    ):
+        return None
+    return replace(event, event_type=EventType.TOOL_RESULT, data={**event.data, "result": text})
+
+
 def _assertion_edit(
-    events: Sequence[TraceEvent], results: Mapping[int, int], first: int, retry: int, runner: str, cwd: str,
+    events: Sequence[TraceEvent], results: Mapping[int, int], first: int, retry: int,
+    runner: str, cwd: str, before: TraceEvent,
 ) -> str | None:
     """Require a single confirmed edit entirely between the two commands."""
     edits = [i for i in range(first + 1, results[retry]) if is_edit(events[i])]
@@ -285,15 +312,9 @@ def _assertion_edit(
     call = events[first]
     if any(edit.data.get(k) != call.data.get(k) for k in _ACTOR):
         return None
-    before, after = events[results[first]], events[results[retry]]
-    for outcome, owner in ((before, call), (after, events[retry]), (result, edit)):
-        if any(k in outcome.data and outcome.data[k] != owner.data.get(k) for k in (*_ACTOR, "tool_name")):
-            return None
-    if any(
-        e.session_id != call.session_id or e.tenant_id != call.tenant_id or is_redacted(e)
-        or any(e.data.get(k) for k in ("content_omitted", "truncated", "input_truncated", "output_truncated"))
-        for e in (edit, result, before, after)
-    ):
+    after = events[results[retry]]
+    if (edit.session_id != call.session_id or edit.tenant_id != call.tenant_id
+            or not _retry_result_matches(edit, result) or is_redacted(edit) or is_redacted(result)):
         return None
     times = [usable_number(e.timestamp) for e in (before, edit, result, events[retry])]
     if None in times or times != sorted(times):
@@ -309,13 +330,6 @@ def _assertion_edit(
             for key in ("cwd", "workdir", "working_directory", "working_dir", "workingDirectory", "directory"):
                 if data.get(key) and data[key] != cwd:
                     return None
-    if before.event_type == EventType.ERROR:
-        # Imported failures store output in error. Hook failures cut at 500
-        # characters without a suffix. Never infer a complete run at that boundary.
-        text = before.data.get("error")
-        if not isinstance(text, str) or len(text) == 500:
-            return None
-        before = replace(before, event_type=EventType.TOOL_RESULT, data={"result": text})
     failed, passed = output_text(before), output_text(after)
     if not failed or not passed:
         return None
@@ -346,6 +360,8 @@ def retry_evidence(
         before, after = events[results[first]], events[results[index]]
         prior = events[first]
         if call.session_id != prior.session_id or call.tenant_id != prior.tenant_id:
+            continue
+        if not _retry_result_matches(prior, before) or not _retry_result_matches(call, after):
             continue
         times = [usable_number(e.timestamp) for e in (prior, before, call, after)]
         if None in times or times != sorted(times):
@@ -378,12 +394,15 @@ def retry_evidence(
             continue
         if tool_result_status(before)[0] != "failed" or tool_result_status(after)[0] != "passed":
             continue
+        before = _retry_failure(before)
+        if before is None:
+            continue
         initial = comparable_count(runner, before, "failed")
         retry = comparable_count(runner, after, "passed")
         if initial and retry and retry < initial < 10**15:
             facts[index] = {"retry_test_counts": {"before": initial, "after": retry}}
         elif runner in ("pytest", "go test"):
-            change = _assertion_edit(events, results, first, index, runner, cwd)
+            change = _assertion_edit(events, results, first, index, runner, cwd, before)
             if change:
                 facts[index] = {"assertion_change": change}
     return facts
