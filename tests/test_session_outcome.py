@@ -37,6 +37,21 @@ def _session(outcomes, command="make test"):
 
 
 class RetryCountTests(unittest.TestCase):
+    def test_pytest_coverage_with_a_failure_replaced_by_a_skip(self):
+        # NVIDIA/Model-Optimizer#3034. One named test moved from failed to skipped.
+        command = "python -m pytest tests/gpu_megatron --cov"
+        before = "===== 1 failed, 365 passed, 135 skipped, 188 warnings in 486.34s (0:08:06) ====="
+        after = "========== 365 passed, 136 skipped, 188 warnings in 499.08s (0:08:19) =========="
+
+        def compare(cmd, failed):
+            events = _session([{"result": failed, "exit_code": 1}, {"result": after, "exit_code": 0}], cmd)
+            return retry_test_counts(events, {0: 1, 2: 3})
+
+        self.assertEqual(compare(command, before), {2: {"before": 366, "after": 365}})
+        self.assertEqual(compare(command, "FAIL Required test coverage of 90% not reached.\n" + before), {})
+        self.assertEqual(compare(command + " --lf", before), {})
+        self.assertEqual(compare(command + " --cov-fail-under 90", before), {})
+
     def test_bun_retry_checks_total_and_excludes_skips(self):
         # One package in ParadevAI/Paradev#7794. Bun's "Ran" includes two skips.
         before = " 146 pass\n 2 skip\n 1 fail\n 345 expect() calls\nRan 149 tests across 20 files. [26.81s]"

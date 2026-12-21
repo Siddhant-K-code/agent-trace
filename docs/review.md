@@ -236,8 +236,9 @@ session. Reads and edits through other tools may occur between them. Both
 calls must match in recorded agent, command, tool arguments and working
 directory. Each needs a single linked result with a recorded status and a
 matching, complete `unittest`, `pytest`, Jest, Vitest or `bun test` summary.
-Only simple invocations with fixed options such as `pytest -q` or
-`python3 -m unittest discover -v` qualify. Pipelines, changing selections
+Only simple invocations with fixed options such as `pytest -q`,
+`pytest tests --cov` or `python3 -m unittest discover -v` qualify.
+Pipelines, failed coverage thresholds, changing selections
 such as `pytest --lf`, recorded `PYTEST_ADDOPTS`, truncated output and
 ambiguous counts are excluded. Unrecorded configuration can still change
 which tests run.

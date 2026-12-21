@@ -258,7 +258,13 @@ def _comparable_runner(command: str) -> str | None:
     label = segment_label(tokens)
     if not label or label[0] not in RETRY_RUNNERS:
         return None
-    flags = {"--pass-with-no-tests"} if label[0] == "bun test" else _FIXED_TEST_FLAGS
+    flags = _FIXED_TEST_FLAGS
+    if label[0] == "bun test":
+        flags = frozenset({"--pass-with-no-tests"})
+    elif label[0] == "pytest":
+        # Measuring coverage does not select tests. The summary parser
+        # separately excludes a failed coverage threshold.
+        flags = flags | {"--cov"}
     if any(token.startswith("-") and token not in flags for token in tokens):
         return None
     return label[0]
