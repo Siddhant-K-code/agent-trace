@@ -629,6 +629,92 @@ class TestValidationOutcomes(_StoreCase):
         validation = self.finding(self.report(b.save()), "validation")
         return validation, validation.facts["latest"][0]
 
+    def test_real_retry_with_fewer_tests_is_advisory_only(self):
+        from agent_trace.evidence_packet import build_evidence_packet
+        from agent_trace.pr_artifact import check_lines
+        from agent_trace.share import render_html
+
+        class Squares(unittest.TestCase):
+            fixed = False
+
+            def test_one(self):
+                self.assertEqual(1, 1)
+
+            def test_two(self):
+                self.assertEqual(4 if self.fixed else 2, 4, "PRIVATE-OUTPUT")
+
+        for repair in (False, True):
+            b = _Builder(self.store, f"retry000000{int(repair)}")
+            b.prompt()
+            for attempt in (0, 1):
+                if attempt:
+                    b.tool("Read", file_path="calc.py")
+                    b.tool("Edit", file_path="calc.py")
+                Squares.fixed = bool(attempt and repair)
+                suite = unittest.TestSuite([Squares("test_one")])
+                if not attempt or repair:
+                    suite.addTest(Squares("test_two"))
+                output = io.StringIO()
+                result = unittest.TextTestRunner(stream=output, verbosity=2).run(suite)
+                self.assertEqual(result.wasSuccessful(), bool(attempt))
+                b.tool("Bash", command="python3 -m unittest discover -v",
+                       workdir="/PRIVATE-SCOPE", result=json.dumps({
+                           "output": output.getvalue(), "exit_code": int(not result.wasSuccessful()),
+                       }))
+            sid = b.save()
+            report = self.report(sid)
+            finding = self.finding(report, "validation")
+            self.assertEqual((report.exit_code, finding.status), (0, "present"))
+            runs = finding.facts["runs"]
+            self.assertEqual([r["outcome"] for r in runs], ["failed", "passed"])
+            self.assertNotIn("retry_test_counts", runs[0])
+            counts = None if repair else {"before": 2, "after": 1}
+            self.assertEqual(runs[1].get("retry_test_counts"), counts)
+            self.assertEqual(finding.facts["latest"][0].get("retry_test_counts"), counts)
+            packet = build_evidence_packet(self.store, sid)
+            checks = [e.data["checks"][0] for e in packet.events if "checks" in e.data]
+            self.assertEqual(checks[1].get("retry_test_counts"), counts)
+            self.assertEqual(packet.behavior.recovered_operation_count, 1)
+            notice = "2 tests ran on the failed attempt, 1 on the passing retry."
+            html = render_html(self.store, sid)
+            for text in (finding.detail, render_markdown(report), "\n".join(check_lines(report)),
+                         html, render_html(self.store, sid, include_content=True)):
+                self.assertEqual(notice in text, not repair)
+                self.assertEqual("Check whether the failing assertion still runs." in text, not repair)
+            for secret in ("PRIVATE-SCOPE", "PRIVATE-OUTPUT", "python3 -m unittest"):
+                self.assertNotIn(secret, html + json.dumps(report.to_dict()))
+
+    def test_duplicate_result_never_establishes_retry_counts(self):
+        from agent_trace.share import render_html
+
+        for duplicate in (0, 1):
+            b = _Builder(self.store, f"duplicate00{duplicate}")
+            for attempt, (summary, code) in enumerate((("1 failed, 1 passed", 1), ("1 passed", 0))):
+                call = b.tool("Bash", result=None, command="pytest")
+                for _ in range(2 if duplicate == attempt else 1):
+                    b.add(EventType.TOOL_RESULT, parent=call.event_id, tool_name="Bash",
+                          result=f"{summary} in 0.1s", exit_code=code)
+            sid = b.save()
+            self.assertNotIn("retry_test_counts", json.dumps(self.report(sid).to_dict()))
+            for content in (False, True):
+                self.assertNotIn("on the passing retry", render_html(self.store, sid, include_content=content))
+
+    def test_retry_does_not_cross_sessions_or_replace_later_results(self):
+        first = _Builder(self.store, "first0000001")
+        first.tool("Bash", command="pytest", result="1 failed, 2 passed in 0.1s\nexit code 1")
+        second = _Builder(self.store, "other0000001", start=2000)
+        second.tool("Bash", command="pytest", result="1 passed in 0.1s\nexit code 0")
+        finding = self.finding(self.report(first.save(), second.save()), "validation")
+        self.assertNotIn("retry_test_counts", json.dumps(finding.facts))
+
+        third = _Builder(self.store, "later0000001")
+        for summary, code in (("1 failed, 2 passed", 1), ("1 passed", 0), ("3 passed", 0)):
+            third.tool("Bash", command="pytest", result=f"{summary} in 0.1s\nexit code {code}")
+        finding = self.finding(self.report(third.save()), "validation")
+        self.assertEqual(finding.facts["runs"][1]["retry_test_counts"], {"before": 3, "after": 1})
+        self.assertNotIn("retry_test_counts", finding.facts["latest"][0])
+        self.assertNotIn("retry", finding.detail)
+
     def test_real_skipped_suite_keeps_exit_zero_without_confirming_a_pass(self):
         from agent_trace.ci_crosscheck import CIResult
         from agent_trace.pr_artifact import check_lines

@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from agent_trace.models import EventType, TraceEvent
-from agent_trace.session_outcome import behavior_analysis, recorded_session_status
+from agent_trace.session_outcome import behavior_analysis, recorded_session_status, retry_test_counts
 
 
 def _events(*items: tuple[EventType, dict]) -> list[TraceEvent]:
@@ -34,6 +34,116 @@ def _session(outcomes, command="make test"):
                 data={"tool_name": "Bash", "error": "boom"},
             ))
     return events
+
+
+class RetryCountTests(unittest.TestCase):
+    def test_bun_retry_checks_total_and_excludes_skips(self):
+        # One package in ParadevAI/Paradev#7794. Bun's "Ran" includes two skips.
+        before = " 146 pass\n 2 skip\n 1 fail\n 345 expect() calls\nRan 149 tests across 20 files. [26.81s]"
+        after = " 146 pass\n 2 skip\n 0 fail\n 343 expect() calls\nRan 148 tests across 20 files. [18.78s]"
+
+        def compare(output):
+            events = _session([{"result": before, "exit_code": 1}, {"result": output, "exit_code": 0}],
+                              "bun test --pass-with-no-tests")
+            return retry_test_counts(events, {0: 1, 2: 3})
+
+        self.assertEqual(compare(after), {2: {"before": 147, "after": 146}})
+        self.assertEqual(compare(after + "\nexit code 0"), compare(after))
+        for invalid in (after.replace("148 tests", "147 tests"), after.split("Ran")[0],
+                        after + "\n2 fail", "1 todo\n" + after,
+                        before + "\n" + after, after.replace("0 fail", "1 fail").replace("148", "149"),
+                        "0 pass\n1 skip\n0 fail\nRan 1 test across 1 file. [1.00ms]"):
+            with self.subTest(output=invalid):
+                self.assertEqual(compare(invalid), {})
+
+    def test_complete_runner_totals_only(self):
+        for command, failed, passed in (
+            ("uv run pytest tests -q", "1 failed, 2 passed, 4 warnings in 0.1s", "2 passed in 0.2s"),
+            ("npx jest --runInBand", "Test Suites: 1 failed, 1 total\nTests: 1 failed, 2 passed, 3 total",
+             "Test Suites: 1 passed, 1 total\nTests: 2 passed, 2 total"),
+            ("vitest run", "Test Files 1 failed (1)\nTests 1 failed | 2 passed (3)",
+             "Test Files 1 passed (1)\nTests 2 passed (2)"),
+        ):
+            with self.subTest(command=command):
+                events = _session([{"result": failed, "exit_code": 1}, {"result": passed, "exit_code": 0}], command)
+                self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {2: {"before": 3, "after": 2}})
+                for event in events:
+                    event.redacted = True
+                    self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})
+                    event.redacted = False
+
+    def test_incomparable_or_incomplete_retries(self):
+        failed = "1 failed, 2 passed in 0.1s"
+        passed = "1 passed in 0.1s"
+        outcomes = [{"result": failed, "exit_code": 1}, {"result": passed, "exit_code": 0}]
+        for command in ("pytest --lf", "pytest -x", "pytest -k fast", "pytest -p plugin",
+                        "pytest --shard 1", "pytest | tail", "pytest $SUITE", "pytest && pytest"):
+            with self.subTest(command=command):
+                self.assertEqual(retry_test_counts(_session(outcomes, command), {0: 1, 2: 3}), {})
+        for index, data in (
+            (0, {"command": "pytest tests/other"}), (2, {"cwd": "/other"}),
+            (2, {"agent_id": "worker"}), (0, {"source_agent_id": "other"}),
+            (2, {"input_truncated": True}), (0, {"mcp_server_name": "other"}),
+            (0, {"context_stream": "sidechain:a"}), (2, {"is_sidechain": True}),
+            (0, {"env": {"PYTEST_ADDOPTS": "-k fast"}}), (2, {"environment": {"CI": "true"}}),
+            (2, {"arguments": {"workdir": "/other"}}), (1, {"truncated": True}),
+            (3, {"output_truncated": True}), (1, {"result": failed + "\n" + failed}),
+            (1, {"result": "1 failed, 2 passed"}), (1, {"result": "1 error, 2 passed in 0.1s"}),
+            (1, {"result": "3 passed in 0.1s"}), (3, {"result": "1 failed in 0.1s"}),
+            (3, {"result": "3 passed in 0.1s"}), (3, {"result": "5 passed in 0.1s"}),
+            (3, {"result": "1 passed, 2 deselected in 0.1s"}), (3, {"result": "1 skipped in 0.1s"}),
+            (3, {"result": "no tests ran in 0.1s"}), (3, {"is_error": True}),
+        ):
+            with self.subTest(index=index, data=data):
+                events = _session(outcomes, "pytest")
+                events[index].data.update(data)
+                self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})
+        events = _session(outcomes, "pytest")
+        self.assertEqual(retry_test_counts(events, {2: 3}), {})
+        events[1].timestamp = events[2].timestamp + 1
+        self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})
+        events[1], events[2] = events[2], events[1]
+        self.assertEqual(retry_test_counts(events, {0: 2, 1: 3}), {})
+
+    def test_intervening_shell_changes_scope_but_a_patch_does_not(self):
+        events = _session([
+            {"result": "1 failed, 1 passed in 0.1s", "exit_code": 1},
+            {"result": "1 passed in 0.1s", "exit_code": 0},
+        ], "pytest")
+        events.insert(2, TraceEvent(event_type=EventType.TOOL_CALL, timestamp=1002.5,
+                                    data={"tool_name": "run_shell_command", "command": "cd elsewhere"}))
+        self.assertEqual(retry_test_counts(events, {0: 1, 3: 4}), {})
+        events[2].data = {"tool_name": "apply_patch", "command": "*** Begin Patch\n*** End Patch"}
+        self.assertEqual(retry_test_counts(events, {0: 1, 3: 4}), {3: {"before": 2, "after": 1}})
+
+    def test_same_command_different_agent_or_dynamic_selection(self):
+        events = _session([
+            {"result": "1 failed, 1 passed in 0.1s", "exit_code": 1},
+            {"result": "1 passed in 0.1s", "exit_code": 0},
+        ], "pytest")
+        events[0].data["agent_id"] = "a"
+        events[2].data["agent_id"] = "b"
+        self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})
+        for call in events[::2]:
+            call.data.update(agent_id="a", arguments={"env": {"PYTEST_ADDOPTS": "--lf"}})
+        self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})
+
+    def test_mixed_skips_count_only_passed_and_failed_tests(self):
+        for command, failed, passed in (
+            ("pytest", "1 failed, 353 passed, 55 skipped in 1s", "353 passed, 56 skipped in 1s"),
+            ("jest", "Test Suites: 1 failed, 1 total\nTests: 1 failed, 353 passed, 55 skipped, 409 total",
+             "Test Suites: 1 passed, 1 total\nTests: 353 passed, 56 skipped, 409 total"),
+            ("vitest run", "Test Files 1 failed (1)\nTests 1 failed | 353 passed | 55 skipped (409)",
+             "Test Files 1 passed (1)\nTests 353 passed | 56 skipped (409)"),
+        ):
+            with self.subTest(command=command):
+                events = _session([{"result": failed, "exit_code": 1}, {"result": passed, "exit_code": 0}], command)
+                self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {2: {"before": 354, "after": 353}})
+        events = _session([
+            {"result": "Ran 4 tests in 0.1s\nFAILED (failures=1)", "exit_code": 1},
+            {"result": "Ran 3 tests in 0.1s\nOK (skipped=1)", "exit_code": 0},
+        ], "python3 -m unittest")
+        self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), {})
 
 
 class RecordedSessionStatusTests(unittest.TestCase):

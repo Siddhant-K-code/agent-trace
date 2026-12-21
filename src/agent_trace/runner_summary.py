@@ -28,6 +28,9 @@ from .event_data import is_redacted
 from .models import EventType, TraceEvent
 
 SUMMARY_RUNNERS = frozenset({"unittest", "pytest", "jest", "vitest"})
+# Bun counts qualify for an advisory only. Never infer a command's status
+# from a Bun footer in a pipe or an otherwise unattributed result.
+RETRY_RUNNERS = SUMMARY_RUNNERS | {"bun test"}
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # Ends of a result cut short: the marker the hook recorder appends, and the
@@ -116,6 +119,17 @@ class NoPass:
         return f"{self.skipped} {noun} reported, no pass confirmed"
 
 
+@dataclass(frozen=True)
+class _Run:
+    """A known outcome may still lack a reliable count for comparing retries."""
+
+    outcome: str
+    count: int | None = None
+
+
+_Summary = _Run | NoPass | None
+
+
 # unittest -------------------------------------------------------------------
 
 # Matched across whitespace, so a result recorded with its newlines collapsed
@@ -134,7 +148,7 @@ def _count(value: str) -> int:
     return int(value)
 
 
-def _unittest(text: str) -> str | NoPass | None:
+def _unittest(text: str) -> _Summary:
     if len(_UNITTEST_RAN.findall(text)) != 1:
         return None
     summary = _UNITTEST_SUMMARY.search(text)
@@ -165,10 +179,17 @@ def _unittest(text: str) -> str | NoPass | None:
         return NoPass(counts.get("skipped", 0))
     if word == "NO TESTS RAN" and not total and not counts:
         return NoPass(0)
+    # Skips and failures can be counted per fixture or subtest. Do not
+    # subtract them from a method count or accept an unfinished "(...".
+    comparable = (
+        counts.keys() <= {"failures"} and counts.get("failures", 0) <= total
+        and not text[summary.end():].lstrip().startswith("(")
+    )
+    count = total if comparable else None
     if word == "OK" and bad == 0 and ran_ok > 0:
-        return "passed"
+        return _Run("passed", count)
     if word == "FAILED" and bad > 0:
-        return "failed"
+        return _Run("failed", count)
     return None
 
 
@@ -201,7 +222,7 @@ def _counts(items: list[str], words: dict[str, str]) -> dict[str, int] | None:
     return counts
 
 
-def _pytest(text: str) -> str | NoPass | None:
+def _pytest(text: str) -> _Summary:
     lines = _lines(text)
     matches = [match for match in map(_PYTEST_LINE.match, lines) if match]
     if len(matches) != 1:
@@ -212,12 +233,15 @@ def _pytest(text: str) -> str | NoPass | None:
     counts = _counts(matches[0].group("items").split(", "), _PYTEST_WORDS)
     if counts is None:
         return None
+    count = None
+    if not gated and counts.keys() <= {"passed", "failed", "skipped", "warning"}:
+        count = counts.get("passed", 0) + counts.get("failed", 0)
     if counts.get("failed", 0) or counts.get("error", 0):
-        return "failed"
+        return _Run("failed", count)
     if counts.get("skipped") and not gated and counts.keys() <= {"skipped", "warning", "deselected"}:
         return NoPass(counts["skipped"])
     if counts.get("passed", 0) and not gated:
-        return "passed"
+        return _Run("passed", count)
     return None
 
 
@@ -287,17 +311,26 @@ def _suite_lines(
     return found[names[0]][0], found[names[1]][0]
 
 
-def _suite_outcome(files: dict[str, int], tests: dict[str, int], gated: bool) -> str | NoPass | None:
+def _suite_outcome(files: dict[str, int], tests: dict[str, int], gated: bool) -> _Summary:
+    count = None
+    if (
+        not gated and (files.keys() | tests.keys()) <= {"passed", "failed", "skipped"}
+        and files.get("failed", 0) <= tests.get("failed", 0)
+        and bool(files.get("failed")) == bool(tests.get("failed"))
+        and files.get("passed", 0) <= tests.get("passed", 0)
+        and (files.get("failed") or files.get("passed"))
+    ):
+        count = tests.get("passed", 0) + tests.get("failed", 0)
     if files.get("failed", 0) or tests.get("failed", 0):
-        return "failed"
+        return _Run("failed", count)
     if tests.get("skipped") and not gated and not tests.get("todo") and not tests.get("passed"):
         return NoPass(tests["skipped"])
     if tests.get("passed", 0) and not gated:
-        return "passed"
+        return _Run("passed", count)
     return None
 
 
-def _jest(text: str) -> str | NoPass | None:
+def _jest(text: str) -> _Summary:
     lines = _lines(text)
     parsed = _suite_lines(
         lines, _JEST_LINE, lambda items: [item for item in items.split(", ") if item],
@@ -306,10 +339,16 @@ def _jest(text: str) -> str | NoPass | None:
     if parsed is None:
         return None
     gated = any(_JEST_GATE.search(line) for line in lines)
-    return _suite_outcome(*parsed, gated)
+    run = _suite_outcome(*parsed, gated)
+    if isinstance(run, _Run) and any(
+        (match := _JEST_LINE.match(line)) and match.group("total") is not None for line in lines
+    ):
+        # "1 of 2 total" means the summary only covers a selection of suites.
+        return _Run(run.outcome)
+    return run
 
 
-def _vitest(text: str) -> str | NoPass | None:
+def _vitest(text: str) -> _Summary:
     lines = _lines(text)
     parsed = _suite_lines(
         lines, _VITEST_LINE, lambda items: items.split(" | "), _VITEST_WORDS,
@@ -318,12 +357,12 @@ def _vitest(text: str) -> str | NoPass | None:
     if parsed is None:
         return None
     if any(_VITEST_ERRORS.match(line) for line in lines):
-        return "failed"
+        return _Run("failed")
     gated = any(_VITEST_GATE.search(line) for line in lines)
     return _suite_outcome(*parsed, gated)
 
 
-_PARSERS: dict[str, Callable[[str], str | NoPass | None]] = {
+_PARSERS: dict[str, Callable[[str], _Summary]] = {
     "unittest": _unittest,
     "pytest": _pytest,
     "jest": _jest,
@@ -331,7 +370,7 @@ _PARSERS: dict[str, Callable[[str], str | NoPass | None]] = {
 }
 
 
-def _parse(runner: str, text: str) -> str | NoPass | None:
+def _parse(runner: str, text: str) -> _Summary:
     parser = _PARSERS.get(runner)
     if parser is None or not text:
         return None
@@ -348,15 +387,65 @@ def parse_summary(runner: str, text: str) -> str | None:
     repeated, incomplete, or contradicts itself.
     """
     parsed = _parse(runner, text)
-    return parsed if isinstance(parsed, str) else None
+    return parsed.outcome if isinstance(parsed, _Run) else None
 
 
-def linked_summary(runner: str, result: TraceEvent | None) -> str | NoPass | None:
-    """Read one linked tool result, distinguishing no passes from absent evidence."""
+def _linked(runner: str, result: TraceEvent | None) -> _Summary:
     if runner not in SUMMARY_RUNNERS:
         return None
     text = output_text(result)
     return _parse(runner, text) if text is not None else None
+
+
+def linked_summary(runner: str, result: TraceEvent | None) -> str | NoPass | None:
+    """Read one linked tool result, distinguishing no passes from absent evidence."""
+    parsed = _linked(runner, result)
+    return parsed.outcome if isinstance(parsed, _Run) else parsed
+
+
+_BUN_COUNTS = re.compile(
+    r"^(\d{1,15}) pass\n(?:(\d{1,15}) skip\n)?(\d{1,15}) fail\n"
+    r"(?:\d+ expect\(\) calls?\n)?"
+    r"Ran (\d{1,15}) tests? across [1-9]\d* files?\. \[\d+(?:\.\d+)?(?:ms|s)\]$",
+    re.MULTILINE,
+)
+
+
+def _bun_count(result: TraceEvent, outcome: str) -> int | None:
+    """Bun's 'Ran' includes skips. Require one internally consistent footer."""
+    text = "\n".join(_lines(_ANSI_RE.sub("", output_text(result) or "")))
+    match = _BUN_COUNTS.search(text)
+    if not match:
+        return None
+    # A second (even partial) footer makes this ambiguous. A provider's
+    # trailing exit-status line is fine.
+    outside = text[:match.start()] + "\n" + text[match.end():]
+    if re.search(r"^(?:Ran \d+ tests? across |\d+ (?:pass|skip|fail|todo)$)", outside, re.MULTILINE):
+        return None
+    passed, skipped, failed, total = map(int, match.groups("0"))
+    if passed + skipped + failed != total or bool(failed) != (outcome == "failed"):
+        return None
+    return passed + failed or None
+
+
+def comparable_count(runner: str, result: TraceEvent, outcome: str) -> int | None:
+    """Only compare complete summaries agreeing with the expected outcome."""
+    if runner == "bun test":
+        return _bun_count(result, outcome)
+    parsed = _linked(runner, result)
+    return parsed.count if isinstance(parsed, _Run) and parsed.outcome == outcome else None
+
+
+def retry_notice(counts: object) -> str:
+    """Describe a drop, validating even caller-supplied packet values."""
+    if isinstance(counts, dict):
+        before, after = counts.get("before"), counts.get("after")
+        if type(before) is int and type(after) is int and 0 < after < before < 10**15:
+            return (
+                f"{before} tests ran on the failed attempt, {after} on the passing retry. "
+                "Counts exclude skips. Check whether the failing assertion still runs."
+            )
+    return ""
 
 
 def summary_evidence(labels: list[str], result: TraceEvent | None) -> dict[str, str | NoPass]:
