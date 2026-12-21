@@ -134,8 +134,9 @@ from .session_paths import (
     session_cwd as _session_cwd,
     shell_writes as _shell_writes,
 )
+from .assertion_changes import assertion_notice
 from .runner_summary import NoPass, retry_notice, summary_evidence
-from .session_outcome import retry_test_counts, tool_result_status as _result_status
+from .session_outcome import retry_evidence, tool_result_status as _result_status
 from .validation_commands import (
     _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
     ShellShape as _ShellShape,
@@ -1131,8 +1132,9 @@ def packet_checks(
     checks: dict[int, list[dict[str, Any]]] = {}
     for run in runs:
         check = {key: run[key] for key in ("label", "kind", "outcome")}
-        if "retry_test_counts" in run:
-            check["retry_test_counts"] = run["retry_test_counts"]
+        for key in ("retry_test_counts", "assertion_change"):
+            if key in run:
+                check[key] = run[key]
         if run["outcome_source"] == "runner_summary":
             check["outcome_source"] = "runner_summary"
         elif run["reason"] in ("no exit status", "no valid result recorded"):
@@ -1165,7 +1167,7 @@ def _validation(
     for rank, session in enumerate(_ordered(sessions)):
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
-        drops = retry_test_counts(session.events, results)
+        retries = retry_evidence(session.events, results)
         unapplied = _unapplied_patches(session.events)
         logs = RunnerLogs(cwd)
         pending: dict[int, tuple[dict[str, Any], int]] = {}
@@ -1244,7 +1246,7 @@ def _validation(
                     "outcome_source": outcome_source,
                     "reason": run_reason,
                     **({"skipped_tests": summary.skipped} if isinstance(summary, NoPass) else {}),
-                    **({"retry_test_counts": drops[index]} if index in drops else {}),
+                    **retries.get(index, {}),
                     "session_id": session.session_id,
                     "key": key,
                 })
@@ -1294,7 +1296,7 @@ def _validation(
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "session_id",
-                "summary_from_log", "retry_test_counts",
+                "summary_from_log", "retry_test_counts", "assertion_change",
             ) if key in run}
             for run in runs
         ],
@@ -1302,7 +1304,7 @@ def _validation(
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "changed_after",
-                "summary_from_log", "retry_test_counts",
+                "summary_from_log", "retry_test_counts", "assertion_change",
             ) if key in run}
             for run in final
         ],
@@ -1325,10 +1327,14 @@ def _validation(
         source += "; runner summary lines in linked output"
     if any(run.get("summary_from_log") for run in final):
         source += " including a later log read"
+    if any("assertion_change" in run for run in final):
+        source += "; runner diagnostics and a recorded test edit"
 
     detail = "Last run: " + "; ".join(describe(run) for run in final) + "."
     for run in final:
         if notice := retry_notice(run.get("retry_test_counts")):
+            detail += f" {run['label']}: {notice}"
+        if notice := assertion_notice(run.get("assertion_change")):
             detail += f" {run['label']}: {notice}"
     stale = [run for run in final if run["changed_after"]]
     if stale:

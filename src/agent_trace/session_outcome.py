@@ -16,14 +16,15 @@ import ast
 import json
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
+from .assertion_changes import check_assertion_change, recorded_update
 from .correlation import correlate_tool_events
-from .event_data import MAX_ARGUMENT_CHARS, event_arguments, is_redacted, parent_id_of
+from .event_data import MAX_ARGUMENT_CHARS, event_arguments, is_edit, is_redacted, parent_id_of
 from .models import EventType, TraceEvent, usable_number
-from .runner_summary import RETRY_RUNNERS, NoPass, comparable_count, summary_evidence
-from .session_paths import command_text, is_shell_call
+from .runner_summary import RETRY_RUNNERS, NoPass, comparable_count, output_text, summary_evidence
+from .session_paths import command_text, is_shell_call, session_cwd
 from .validation_commands import segment_label, shell_shape
 
 _COMMAND_KEYS = ("command", "cmd", "argv")
@@ -238,10 +239,11 @@ def tool_outcome(event: TraceEvent, call: TraceEvent | None = None) -> str:
 _FIXED_TEST_FLAGS = frozenset({
     "-m", "-s", "-v", "-vv", "-q", "-qq", "--quiet", "--verbose", "--runInBand", "--run",
 })
+_ACTOR = ("context_stream", "agent_id", "source_agent_id", "is_sidechain", "mcp_server_name")
 _RETRY_SCOPE = (
     "tool_name", "arguments", "tool_input", *_COMMAND_KEYS, *_PATH_KEYS, "working_directory",
     "working_dir", "workingDirectory", "directory", "env", "environment", "shell",
-    "context_stream", "agent_id", "source_agent_id", "is_sidechain", "mcp_server_name",
+    *_ACTOR,
 )
 
 
@@ -249,8 +251,10 @@ def _comparable_runner(command: str) -> str | None:
     """A literal invocation. In particular, --lf and --onlyChanged can
     select different tests even when the command text is identical.
     """
-    if not re.fullmatch(r"[\w./: -]+", command) or "..." in command:
+    if not re.fullmatch(r"[\w./:= -]+", command) or "..." in command:
         return None
+    if re.fullmatch(r"go test -json(?: [\w.][\w./-]*)?", command):
+        return "go test"
     shape = shell_shape(command)
     if not shape.single:
         return None
@@ -264,22 +268,71 @@ def _comparable_runner(command: str) -> str | None:
     elif label[0] == "pytest":
         # Measuring coverage does not select tests. The summary parser
         # separately excludes a failed coverage threshold.
-        flags = flags | {"--cov"}
-    if any(token.startswith("-") and token not in flags for token in tokens):
+        flags = flags | {"--cov", "--tb=short"}
+    if any((token.startswith("-") or "=" in token) and token not in flags for token in tokens):
         return None
     return label[0]
 
 
-def retry_test_counts(
+def _assertion_edit(
+    events: Sequence[TraceEvent], results: Mapping[int, int], first: int, retry: int, runner: str, cwd: str,
+) -> str | None:
+    """Require a single confirmed edit entirely between the two commands."""
+    edits = [i for i in range(first + 1, results[retry]) if is_edit(events[i])]
+    if len(edits) != 1 or not results[first] < edits[0] < results.get(edits[0], -1) < retry:
+        return None
+    edit, result = events[edits[0]], events[results[edits[0]]]
+    call = events[first]
+    if any(edit.data.get(k) != call.data.get(k) for k in _ACTOR):
+        return None
+    before, after = events[results[first]], events[results[retry]]
+    for outcome, owner in ((before, call), (after, events[retry]), (result, edit)):
+        if any(k in outcome.data and outcome.data[k] != owner.data.get(k) for k in (*_ACTOR, "tool_name")):
+            return None
+    if any(
+        e.session_id != call.session_id or e.tenant_id != call.tenant_id or is_redacted(e)
+        or any(e.data.get(k) for k in ("content_omitted", "truncated", "input_truncated", "output_truncated"))
+        for e in (edit, result, before, after)
+    ):
+        return None
+    times = [usable_number(e.timestamp) for e in (before, edit, result, events[retry])]
+    if None in times or times != sorted(times):
+        return None
+    status, _, reason = tool_result_status(result, read_exit_text=False)
+    if result.event_type != EventType.TOOL_RESULT or (status != "passed" and reason != "no exit status"):
+        return None
+    update = recorded_update(edit, result, status == "passed")
+    if not update:
+        return None
+    for event in (call, edit):
+        for data in (event.data, event_arguments(event)):
+            for key in ("cwd", "workdir", "working_directory", "working_dir", "workingDirectory", "directory"):
+                if data.get(key) and data[key] != cwd:
+                    return None
+    if before.event_type == EventType.ERROR:
+        # Imported failures store output in error. Hook failures cut at 500
+        # characters without a suffix. Never infer a complete run at that boundary.
+        text = before.data.get("error")
+        if not isinstance(text, str) or len(text) == 500:
+            return None
+        before = replace(before, event_type=EventType.TOOL_RESULT, data={"result": text})
+    failed, passed = output_text(before), output_text(after)
+    if not failed or not passed:
+        return None
+    return check_assertion_change(runner, failed, passed, *update, cwd)
+
+
+def retry_evidence(
     events: Sequence[TraceEvent], results: Mapping[int, int],
-) -> dict[int, dict[str, int]]:
-    """Index passing retries with fewer tests by call position in one session.
+) -> dict[int, dict[str, Any]]:
+    """Index advisory facts about passing retries by call position.
 
     Results map call to result indices from correlate_tool_events. Compare
     consecutive shell calls only. An intervening command could change
     the working directory or environment. Keep all inputs local.
     """
-    drops: dict[int, dict[str, int]] = {}
+    facts: dict[int, dict[str, Any]] = {}
+    cwd = session_cwd(events)
     previous: int | None = None
     for index, call in enumerate(events):
         if call.event_type in (EventType.SESSION_START, EventType.SESSION_END):
@@ -328,8 +381,20 @@ def retry_test_counts(
         initial = comparable_count(runner, before, "failed")
         retry = comparable_count(runner, after, "passed")
         if initial and retry and retry < initial < 10**15:
-            drops[index] = {"before": initial, "after": retry}
-    return drops
+            facts[index] = {"retry_test_counts": {"before": initial, "after": retry}}
+        elif runner in ("pytest", "go test"):
+            change = _assertion_edit(events, results, first, index, runner, cwd)
+            if change:
+                facts[index] = {"assertion_change": change}
+    return facts
+
+
+def retry_test_counts(
+    events: Sequence[TraceEvent], results: Mapping[int, int],
+) -> dict[int, dict[str, int]]:
+    """Only retries with a comparable drop in test count."""
+    return {i: f["retry_test_counts"] for i, f in retry_evidence(events, results).items()
+            if "retry_test_counts" in f}
 
 
 def _tool_evidence(event: TraceEvent, call: TraceEvent | None) -> tuple[str, dict[str, int]]:
