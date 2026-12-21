@@ -16,13 +16,13 @@ import ast
 import json
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from .correlation import correlate_tool_events
-from .event_data import MAX_ARGUMENT_CHARS, parent_id_of
-from .models import EventType, TraceEvent
-from .runner_summary import NoPass, summary_evidence
+from .event_data import MAX_ARGUMENT_CHARS, event_arguments, is_redacted, parent_id_of
+from .models import EventType, TraceEvent, usable_number
+from .runner_summary import RETRY_RUNNERS, NoPass, comparable_count, summary_evidence
 from .session_paths import command_text, is_shell_call
 from .validation_commands import segment_label, shell_shape
 
@@ -233,6 +233,135 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
 def tool_outcome(event: TraceEvent, call: TraceEvent | None = None) -> str:
     """Classify a tool step without treating the presence of output as a pass."""
     return _tool_evidence(event, call)[0]
+
+
+_FIXED_TEST_FLAGS = frozenset({
+    "-m", "-s", "-v", "-vv", "-q", "-qq", "--quiet", "--verbose", "--runInBand", "--run",
+})
+_ACTOR = ("context_stream", "agent_id", "source_agent_id", "is_sidechain", "mcp_server_name")
+_RETRY_SCOPE = (
+    "tool_name", "arguments", "tool_input", *_COMMAND_KEYS, *_PATH_KEYS, "working_directory",
+    "working_dir", "workingDirectory", "directory", "env", "environment", "shell",
+    *_ACTOR,
+)
+
+
+def _comparable_runner(command: str) -> str | None:
+    """A literal invocation. In particular, --lf and --onlyChanged can
+    select different tests even when the command text is identical.
+    """
+    if not re.fullmatch(r"[\w./: -]+", command) or "..." in command:
+        return None
+    shape = shell_shape(command)
+    if not shape.single:
+        return None
+    tokens = shape.segments[0]
+    label = segment_label(tokens)
+    if not label or label[0] not in RETRY_RUNNERS:
+        return None
+    flags = _FIXED_TEST_FLAGS
+    if label[0] == "bun test":
+        flags = frozenset({"--pass-with-no-tests"})
+    elif label[0] == "vitest" and any(t in {"related", "watch", "dev"} for t in tokens):
+        return None
+    elif label[0] == "pytest":
+        # Measuring coverage does not select tests. The summary parser
+        # separately excludes a failed coverage threshold.
+        flags = flags | {"--cov"}
+    if any(token.startswith("-") and token not in flags for token in tokens):
+        return None
+    return label[0]
+
+
+def _retry_result_matches(call: TraceEvent, result: TraceEvent) -> bool:
+    return (
+        call.session_id == result.session_id and call.tenant_id == result.tenant_id
+        and all(result.data[k] == call.data.get(k) for k in (*_ACTOR, "tool_name") if k in result.data)
+        and not any(result.data.get(k) for k in ("truncated", "input_truncated", "output_truncated", "content_omitted"))
+    )
+
+
+def _retry_failure(event: TraceEvent) -> TraceEvent | None:
+    """Read imported and hooked failures only after the status check.
+
+    Hooks silently cut errors at 500 characters. A complete summary at
+    that boundary could be followed by a second, unrecorded run.
+    """
+    if event.event_type != EventType.ERROR:
+        return event
+    text = event.data.get("error")
+    if not isinstance(text, str) or len(text) == 500 or any(
+        k in event.data for k in ("result", "output", "content_preview", "stdout", "stderr")
+    ):
+        return None
+    return replace(event, event_type=EventType.TOOL_RESULT, data={**event.data, "result": text})
+
+
+def retry_test_counts(
+    events: Sequence[TraceEvent], results: Mapping[int, int],
+) -> dict[int, dict[str, int]]:
+    """Index passing retries with fewer tests by call position in one session.
+
+    Results map call to result indices from correlate_tool_events. Compare
+    consecutive shell calls only. An intervening command could change
+    the working directory or environment. Keep all inputs local.
+    """
+    drops: dict[int, dict[str, int]] = {}
+    previous: int | None = None
+    for index, call in enumerate(events):
+        if call.event_type in (EventType.SESSION_START, EventType.SESSION_END):
+            previous = None
+        # Hooked apply_patch edits also have a command field.
+        if not is_shell_call(call) or str(call.data.get("tool_name")).lower() == "apply_patch":
+            continue
+        first, previous = previous, index
+        if first is None or first not in results or index not in results or results[first] >= index:
+            continue
+        before, after = events[results[first]], events[results[index]]
+        prior = events[first]
+        if call.session_id != prior.session_id or call.tenant_id != prior.tenant_id:
+            continue
+        if not _retry_result_matches(prior, before) or not _retry_result_matches(call, after):
+            continue
+        times = [usable_number(e.timestamp) for e in (prior, before, call, after)]
+        if None in times or times != sorted(times):
+            continue
+        command = command_text(call)
+        if not command or command != command_text(prior):
+            continue
+        args = event_arguments(call)
+        if not isinstance(args.get("command") or args.get("cmd") or call.data.get("command"), str):
+            # Joining argv with spaces can change which tests were selected.
+            continue
+        if any(
+            is_redacted(event) or event.data.get("content_omitted")
+            or event.data.get("truncated") or event.data.get("input_truncated") or event.data.get("output_truncated")
+            for event in (prior, call)
+        ):
+            continue
+        if any(call.data.get(key) != prior.data.get(key) for key in _RETRY_SCOPE):
+            continue
+        runner = _comparable_runner(command)
+        if runner is None:
+            continue
+        # Even identical options can change the selected suite on retry
+        # (for example, PYTEST_ADDOPTS=--lf).
+        if runner == "pytest" and any(
+            env and (not isinstance(env, Mapping) or env.get("PYTEST_ADDOPTS"))
+            for source in (call.data, args)
+            for env in (source.get("env"), source.get("environment"))
+        ):
+            continue
+        if tool_result_status(before)[0] != "failed" or tool_result_status(after)[0] != "passed":
+            continue
+        before = _retry_failure(before)
+        if before is None:
+            continue
+        initial = comparable_count(runner, before, "failed")
+        retry = comparable_count(runner, after, "passed")
+        if initial and retry and retry < initial < 10**15:
+            drops[index] = {"before": initial, "after": retry}
+    return drops
 
 
 def _tool_evidence(event: TraceEvent, call: TraceEvent | None) -> tuple[str, dict[str, int]]:

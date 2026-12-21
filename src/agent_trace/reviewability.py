@@ -134,8 +134,8 @@ from .session_paths import (
     session_cwd as _session_cwd,
     shell_writes as _shell_writes,
 )
-from .runner_summary import NoPass, summary_evidence
-from .session_outcome import tool_result_status as _result_status
+from .runner_summary import NoPass, retry_notice, summary_evidence
+from .session_outcome import retry_test_counts, tool_result_status as _result_status
 from .validation_commands import (
     _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
     ShellShape as _ShellShape,
@@ -1121,16 +1121,18 @@ def assess_validation(sessions: Sequence[_Session], ci: CIResult | None = None) 
 
 def packet_checks(
     meta: SessionMeta, events: Sequence[TraceEvent],
-) -> dict[int, list[dict[str, str]]]:
+) -> dict[int, list[dict[str, Any]]]:
     """Project review's fixed check labels and attributed outcomes onto shell calls."""
     session = _Session(
         session_id=meta.session_id, link="", meta=meta, events=list(events),
         provider="", matrix_entry=None,
     )
     _, runs, _, _ = _validation([session])
-    checks: dict[int, list[dict[str, str]]] = {}
+    checks: dict[int, list[dict[str, Any]]] = {}
     for run in runs:
         check = {key: run[key] for key in ("label", "kind", "outcome")}
+        if "retry_test_counts" in run:
+            check["retry_test_counts"] = run["retry_test_counts"]
         if run["outcome_source"] == "runner_summary":
             check["outcome_source"] = "runner_summary"
         elif run["reason"] in ("no exit status", "no valid result recorded"):
@@ -1163,6 +1165,7 @@ def _validation(
     for rank, session in enumerate(_ordered(sessions)):
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
+        drops = retry_test_counts(session.events, results)
         unapplied = _unapplied_patches(session.events)
         logs = RunnerLogs(cwd)
         pending: dict[int, tuple[dict[str, Any], int]] = {}
@@ -1241,6 +1244,7 @@ def _validation(
                     "outcome_source": outcome_source,
                     "reason": run_reason,
                     **({"skipped_tests": summary.skipped} if isinstance(summary, NoPass) else {}),
+                    **({"retry_test_counts": drops[index]} if index in drops else {}),
                     "session_id": session.session_id,
                     "key": key,
                 })
@@ -1290,7 +1294,7 @@ def _validation(
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "session_id",
-                "summary_from_log",
+                "summary_from_log", "retry_test_counts",
             ) if key in run}
             for run in runs
         ],
@@ -1298,7 +1302,7 @@ def _validation(
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "changed_after",
-                "summary_from_log",
+                "summary_from_log", "retry_test_counts",
             ) if key in run}
             for run in final
         ],
@@ -1316,12 +1320,16 @@ def _validation(
         code = "" if run["exit_code"] is None else f", exit {run['exit_code']}"
         return f"{run['label']} {run['outcome']}{code}"
 
-    if any(run["outcome_source"] == "runner_summary" or "skipped_tests" in run for run in final):
+    if any(run["outcome_source"] == "runner_summary" or "skipped_tests" in run
+           or "retry_test_counts" in run for run in final):
         source += "; runner summary lines in linked output"
     if any(run.get("summary_from_log") for run in final):
         source += " including a later log read"
 
     detail = "Last run: " + "; ".join(describe(run) for run in final) + "."
+    for run in final:
+        if notice := retry_notice(run.get("retry_test_counts")):
+            detail += f" {run['label']}: {notice}"
     stale = [run for run in final if run["changed_after"]]
     if stale:
         detail += " Files changed after the last run of: " + ", ".join(

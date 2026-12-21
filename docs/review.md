@@ -217,6 +217,47 @@ the check owns.
 
 Stewardship counts turns and decisions. It does not rank or score people.
 
+### A passing retry ran fewer tests
+
+When a failed command passes on retry with a smaller test count, Validation
+and the evidence packet add a prompt like this one.
+
+> 2 tests ran on the failed attempt, 1 on the passing retry. Counts exclude
+> skips. Check whether the failing assertion still runs.
+
+The passing run keeps its outcome, confidence and exit code. The comparison
+never changes the merge threshold. In the review JSON, the retry has
+`"retry_test_counts": {"before": 2, "after": 1}` in `facts.runs` and, if
+it is the latest run of that runner, in `facts.latest`. The minimized
+packet keeps those numbers without the command, paths or output.
+
+The comparison requires consecutive, non-overlapping shell calls in one
+session. Reads and edits through other tools may occur between them. Both
+calls must match in recorded agent, command, tool arguments and working
+directory. Each needs a single linked result with a recorded status and a
+matching, complete `unittest`, `pytest`, Jest, Vitest or `bun test` summary.
+Only simple invocations with fixed options such as `pytest -q`,
+`pytest tests --cov` or `python3 -m unittest discover -v` qualify.
+Pipelines, failed coverage thresholds, changing selections
+such as `pytest --lf` or `vitest related`, recorded `PYTEST_ADDOPTS` and
+pytest's `run-last-failure` message are excluded. The comparison accepts
+complete summaries in recorded errors, including imported Codex failures.
+It skips ambiguous counts and truncated output, including hook errors at
+the 500-character cutoff. Unrecorded configuration can still change which
+tests run.
+
+For pytest, Jest, Vitest and Bun, count only passed and failed tests, so a
+failure replaced by a skip can produce a warning. A retry with no passing
+tests cannot supply a comparison. Bun's total includes skips, so the
+comparison checks it against the individual pass, skip and fail counts.
+For `unittest`, compare method counts
+only when neither run reports skips, since fixture and subtest skips
+cannot reliably be subtracted from that count.
+
+Combining assertions in one test can lower the count. Weakening an
+assertion can leave it unchanged. Inspect the diff or rerun the original
+test on the final revision to check the behavior.
+
 ### Check test claims against CI
 
 An agent often ends a session by saying the tests pass. Validation compares
