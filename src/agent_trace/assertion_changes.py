@@ -10,7 +10,7 @@ import json
 import re
 from collections.abc import Mapping
 
-from .event_data import MAX_ARGUMENT_CHARS, event_arguments
+from .event_data import MAX_ARGUMENT_CHARS, event_arguments, is_redacted
 from .models import TraceEvent
 from .runner_summary import _ANSI_RE, _pytest_totals, _single_retry_summary
 from .session_paths import normalise_path
@@ -28,7 +28,31 @@ def assertion_notice(change: object) -> str:
     return ""
 
 
-def recorded_update(call: TraceEvent, result: TraceEvent, success: bool) -> tuple[str, str] | None:
+def codex_assertion_patch(call: TraceEvent) -> tuple[str, list[str]] | None:
+    """Read one unnumbered Codex update. This alone cannot locate an assertion."""
+    command = event_arguments(call).get("command")
+    if (call.data.get("tool_name") != "apply_patch" or not isinstance(command, str)
+            or len(command) > MAX_ARGUMENT_CHARS or is_redacted(call) or "[REDACTED" in command):
+        return None
+    lines = command.splitlines()
+    if (len(lines) < 5 or lines[0] != "*** Begin Patch" or not lines[1].startswith("*** Update File: ")
+            or not re.fullmatch(r"@@(?: .*)?", lines[2]) or lines[-1] != "*** End Patch"):
+        return None
+    path = lines[1].removeprefix("*** Update File: ")
+    if not path.endswith(".py") or any(row and not row.startswith((" ", "-", "+")) for row in lines[3:-1]):
+        return None
+    edits = [row for row in lines[3:-1] if row.startswith(("-", "+"))]
+    if not edits or not edits[0].startswith("-") or not edits[0][1:].lstrip().startswith("assert "):
+        return None
+    if len(edits) > 1 and (len(edits) != 2 or not edits[1].startswith("+")
+                           or lines.index(edits[1]) != lines.index(edits[0]) + 1):
+        return None
+    return path, edits
+
+
+def recorded_update(
+    call: TraceEvent, result: TraceEvent, success: bool, *, codex_line: int | None = None,
+) -> tuple[str, str] | None:
     """Read a single line-numbered update. Bare old/new strings do not locate a line."""
     args = event_arguments(call)
     refused = ("dryRun", "dry_run", "replace_all", "replaceAll", "declined", "is_error", "error",
@@ -53,6 +77,20 @@ def recorded_update(call: TraceEvent, result: TraceEvent, success: bool) -> tupl
                 or response.get("exit_code", 0) != 0):
             return None
     tool = call.data.get("tool_name")
+    if type(codex_line) is int and 0 < codex_line < 10**9:
+        patch = codex_assertion_patch(call)
+        if not patch:
+            return None
+        path, edits = patch
+        header = _CODEX_HEADER.match(text)
+        if not header or header[1] != "0" or text[header.end():].rstrip() != (
+            f"Success. Updated the following files:\nM {path}"
+        ):
+            return None
+        # Only the original line number was retained from the completed
+        # FileChange. Reuse the hook's own before/after text for the matcher.
+        new = str(codex_line) if len(edits) == 2 else f"{codex_line - 1},0"
+        return path, f"@@ -{codex_line} +{new} @@\n" + "\n".join(edits)
     if tool == "apply_patch" and success:
         changes = args.get("changes")
         if isinstance(changes, Mapping) and len(changes) == 1:

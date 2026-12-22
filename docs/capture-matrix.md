@@ -116,7 +116,7 @@ provider's hooks is tracked separately below.
   - A failed shell command can produce a normal `PostToolUse` without an exit code. For `false` the `tool_response` was empty. AgentTrace records a `tool_result`, which alone cannot establish success.
   - Token usage is recorded only on Codex `0.164.0` and later, and only once `PostModelRequest` is trusted. `llm_response` events have no request event, `parent_id` or duration.
   - Shell calls arrive as tool `Bash` with `tool_input.command`; file and command detail depends on those payloads.
-- Transcript: for a run without hooks, [`agent-strace import`](commands.md#copilot-and-codex-transcripts) builds a session from its rollout in `$CODEX_HOME/sessions`. Codex hooks already record response text and token usage, so enrichment is Copilot-only.
+- For a run without hooks, [`agent-strace import`](commands.md#copilot-and-codex-transcripts) builds a session from its rollout in `$CODEX_HOME/sessions`. The local Codex `SessionEnd` hook can also [recover an assertion's line number](security.md#codex-assertion-locations) from a matching completed file change. This requires the rollout at capture time. Remote collectors and metadata-only hooks skip it.
 - Local verification: trust every agent-trace command in `/hooks`, record one
   small session, exit it cleanly, then run
   `agent-strace setup --cli codex --verify --live`.

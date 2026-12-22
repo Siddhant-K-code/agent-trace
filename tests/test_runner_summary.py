@@ -119,6 +119,7 @@ class TestPytestSummary(unittest.TestCase):
             "= 2 passed, 1 skipped, 1 deselected in 1.20s (0:00:01) =": "passed",
             "FAILED tests/test_a.py::test_x - assert 1 == 2\n== 1 failed, 2 passed in 0.31s ==": "failed",
             "== 1 error in 0.10s ==": "failed",
+            "!!! Interrupted: 1 error during collection !!!\n1 error in 0.10s": "failed",
             "== 2 passed, 3 errors in 0.10s ==": "failed",
             "\x1b[32m==== \x1b[1m4 passed\x1b[0m\x1b[32m in 0.02s ====\x1b[0m": "passed",
         }
@@ -135,6 +136,8 @@ class TestPytestSummary(unittest.TestCase):
             "3 passed in 0.1s\n3 passed in 0.1s",
             "== 3 passed, 1 passed in 0.1s ==",
             "== 3 passed, 1 exploded in 0.1s ==",
+            ".\n!!!!!!!! KeyboardInterrupt !!!!!!!!\n1 passed in 0.01s",
+            "INTERNALERROR> RuntimeError: bad\n1 passed in 0.01s",
             "== 3 passed in 0.1s ==\nFAIL Required test coverage of 90% not reached. Total coverage: 80.00%",
         ):
             with self.subTest(text=text):

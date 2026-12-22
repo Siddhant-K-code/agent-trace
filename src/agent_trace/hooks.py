@@ -1125,6 +1125,12 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
             if input_data.get(key) not in (None, ""):
                 event_data[key] = input_data.get(key)
 
+        if provider == "codex" and not _HOOK_METADATA_ONLY.get() and not _get_remote_endpoint():
+            from .codex_patch_lines import codex_patch_lines
+
+            if locations := codex_patch_lines(store, session_id, input_data):
+                event_data["codex_patch_lines"] = locations
+
         _write_event(
             store,
             session_id,

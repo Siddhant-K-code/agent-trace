@@ -227,7 +227,9 @@ def _pytest_totals(text: str) -> tuple[dict[str, int] | None, bool]:
     matches = [match for match in map(_PYTEST_LINE.match, lines) if match]
     if len(matches) != 1:
         return None, False
-    gated = any(_PYTEST_GATE.search(line) for line in lines)
+    # An interrupted run can print a passing subset just before exiting 2.
+    # Retain explicit failures, but never infer a pass or compare these totals.
+    gated = any(_PYTEST_GATE.search(line) or line.startswith(("!!!", "INTERNALERROR>")) for line in lines)
     if matches[0].group("items") == "no tests ran":
         return {}, gated
     return _counts(matches[0].group("items").split(", "), _PYTEST_WORDS), gated

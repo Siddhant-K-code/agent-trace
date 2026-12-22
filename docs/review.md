@@ -289,8 +289,20 @@ Both require the same simple test command in a single session and exactly
 one completed edit with one numbered hunk, such as a Codex file update or
 a Claude Edit result with a structured patch. The original line number
 and path must match. A relaxation requires a single line replaced in place.
-The check reads recorded events only. It never
-opens a test file, downloads CI logs or executes the patch.
+
+Claude Code and Codex can omit a shell exit code. For this pytest advisory,
+a complete, unambiguous final summary can establish the result of a linked
+foreground Bash call. A changed Bash description is allowed when the command
+and all execution options match. The report still attributes that outcome
+to the runner summary. Test-count comparisons still require recorded status.
+
+Claude Code can supply the line through `Edit.structuredPatch`. Codex can
+send an unnumbered `apply_patch`. At session end the [local Codex
+hook](security.md#codex-assertion-locations) can match it to a completed
+file change in that session's rollout. The advisory needs the line number,
+the exact edit and the successful patch receipt. Earlier hook sessions
+without this location remain inconclusive. Review itself reads only recorded
+events. It never opens a test file, downloads CI logs or executes the patch.
 
 Look for `"assertion_change": "removed"` or `"relaxed"` on the passing
 run in `facts.runs` and, when current, `facts.latest`. The minimized
