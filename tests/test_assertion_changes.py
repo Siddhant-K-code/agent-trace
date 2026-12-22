@@ -57,6 +57,15 @@ class TestAssertionChanges(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertIsNone(_pytest(**args))
 
+    def test_pytest_class_and_parameter_ids_still_need_the_exact_failing_frame(self):
+        for node in ("TestLog::test_log", "test_log[empty]", "TestLog::test_log[empty input]"):
+            with self.subTest(node=node):
+                failed = RED.replace("::test_log", "::" + node)
+                self.assertEqual(_pytest(failed=failed), "removed")
+                self.assertIsNone(_pytest(failed=failed.replace("in test_log", "in test_else")))
+                self.assertIsNone(_pytest(failed=failed.replace(".py:78", ".py:79")))
+        self.assertIsNone(_pytest(failed=RED.replace("::test_log", "::test_log[unfinished")))
+
     def test_relaxation_must_admit_the_observed_integer_and_keep_the_original_range(self):
         for old, new, actual, expected in (
             ("== 1", ">= 0", 0, True), ("== 1", ">= 1", 2, True), ("== 1", "<= 1", 0, True),
@@ -178,6 +187,24 @@ class TestAssertionChanges(unittest.TestCase):
         ]
         links = {1: 2, 3: 4, 5: 6}
         self.assertEqual(retry_evidence(events, links), {5: {"assertion_change": "removed"}})
+        for status in ("declined", "pending", "rejected", "canceled", False, ["completed"]):
+            events[4].data["status"] = status
+            self.assertFalse(retry_evidence(events, links))
+        events[4].data["status"] = "completed"
+        for header in (
+            "Exit code: {}\nWall time: 0.1 seconds\nOutput:\n",
+            "Process exited with code {}\nOutput:\n",
+            "Chunk ID: 5a3cf9\nWall time: 0.5 seconds\nProcess exited with code {}\nOriginal token count: 80\nOutput:\n",
+        ):
+            events[2].data["error"] = header.format(1) + _go("fail")
+            events[6].data["result"] = header.format(0) + _go("pass")
+            self.assertEqual(retry_evidence(events, links), {5: {"assertion_change": "removed"}})
+            events[6].data["result"] = header.format(1) + _go("pass")
+            self.assertFalse(retry_evidence(events, links))
+            events[6].data["result"] = header.format(0) + "omitted output\n" + _go("pass")
+            self.assertFalse(retry_evidence(events, links))
+        events[2].data["error"] = _go("fail")
+        events[6].data["result"] = _go("pass")
         for other in ("go test ./...", "go test -json -run", "go test -json ./pkg | tail"):
             events[1].data["command"] = events[5].data["command"] = other
             self.assertFalse(retry_evidence(events, links))
@@ -214,7 +241,7 @@ class TestAssertionChanges(unittest.TestCase):
         for index, fields in (
             (0, {"command": "pytest --lf"}), (1, {"truncated": True}), (1, {"error": RED.ljust(500)}),
             (2, {"agent_id": "second"}), (2, {"content_omitted": True}), (2, {"cwd": "/elsewhere"}),
-            (3, {"declined": True}), (3, {"success": False}), (3, {"tool_name": "Read"}),
+            (3, {"declined": True}), (3, {"status": "pending"}), (3, {"success": False}), (3, {"tool_name": "Read"}),
             (5, {"output_truncated": True}), (5, {"exit_code": 1}),
         ):
             saved = events[index].data

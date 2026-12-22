@@ -319,6 +319,11 @@ def _assertion_edit(
     times = [usable_number(e.timestamp) for e in (before, edit, result, events[retry])]
     if None in times or times != sorted(times):
         return None
+    # A success flag on a pending or declined edit does not establish completion.
+    if "status" in result.data:
+        state = result.data["status"]
+        if not isinstance(state, str) or state.strip().lower() not in _COMPLETED_STATUSES:
+            return None
     status, _, reason = tool_result_status(result, read_exit_text=False)
     if result.event_type != EventType.TOOL_RESULT or (status != "passed" and reason != "no exit status"):
         return None

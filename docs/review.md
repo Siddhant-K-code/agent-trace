@@ -267,6 +267,7 @@ The retry keeps its actual outcome. This advisory has no effect on exit
 codes or merge thresholds.
 
 - For pytest, the traceback must show the file, line and assertion source.
+  The failure summary can include a test class or parameter ID.
   One failed test must become one additional pass in the summary, with the
   same skip and expected-failure counts. This does not establish that the
   same test ran again. A simple integer comparison can also be flagged
@@ -276,7 +277,8 @@ codes or merge thresholds.
   expression and exactly the expected and observed integers in either order.
 - For `go test -json`, a Testify error trace must point to the edited
   `assert` or `require` call. One package must report the same named tests
-  with only the failing top-level test changing to pass. A replacement can
+  with only the failing top-level test changing to pass. A recorded Codex
+  execution header must agree with the package result. A replacement can
   relax `assert.Contains(t, text, "READY")` to `assert.Contains(t, text, "READ")`.
   The new literal must be a nonempty proper substring of the old one. The
   helper and variable must stay the same, and the hunk must show a nearby

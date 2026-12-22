@@ -220,7 +220,10 @@ def _pytest_change(failed: str, passed: str, path: str, diff: str, cwd: str) -> 
     if any(before.get(k) != after.get(k) for k in ("skipped", "xfailed")):
         return None
     # --tb=short shows the original source, then pytest's rewritten failure.
-    nodes = re.findall(r"^FAILED (\S+\.py)::(test\w*)[ \t]*(?:- .*)?$", failed, re.M)
+    # A class and parameter ID appear in the node ID, but not in the traceback function.
+    nodes = re.findall(
+        r"^FAILED (\S+\.py)::(?:\w+::)*(test\w*)(?:\[[^\]\n]*\])?[ \t]*(?:- .*)?$", failed, re.M,
+    )
     frames = re.findall(
         r"^(\S+\.py):([0-9]{1,9}): in (test\w*)\n[ \t]+(assert [^\n]+)\nE[ \t]+(assert [^\n]+)",
         failed, re.M,
@@ -244,8 +247,23 @@ def _pytest_change(failed: str, passed: str, path: str, diff: str, cwd: str) -> 
     return _change(diff, int(line), source.strip(), observed.strip())
 
 
+_WALL_TIME = r"Wall time: [0-9]+(?:\.[0-9]+)? ?(?:seconds?|s)\n"
+_CODEX_HEADER = re.compile(
+    rf"(?:Chunk ID: [0-9a-f]+\n{_WALL_TIME})?"
+    rf"(?:Exit code: |Process exited with code )([01])\n(?:{_WALL_TIME})?"
+    r"(?:Original token count: [0-9]+\n)?Output:\n"
+)
+
+
 def _go_run(text: str, verdict: str) -> tuple[str, dict[str, str], list[tuple[str, str, int]], str] | None:
     """One go test -json package, with a terminal verdict for each named run."""
+    # Imported Codex function calls may retain the execution header. Never skip
+    # arbitrary non-JSON lines or accept a header contradicting the package.
+    header = _CODEX_HEADER.match(text)
+    if header:
+        if (header[1] == "0") != (verdict == "pass"):
+            return None
+        text = text[header.end():]
     package = ""
     started: set[str] = set()
     results: dict[str, str] = {}
