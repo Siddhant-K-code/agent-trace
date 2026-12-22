@@ -630,6 +630,11 @@ and [keeping the change record after artifacts expire](review.md#keeping-the-cha
 ## Capture sessions
 
 ### `setup`
+
+`agent-strace setup --cli codex --verify` reports configured hooks and
+[saved user approvals](setup.md#reading-the-trust-check) separately. Approval
+status is advisory. Use `--verify --live` to inspect a recorded session.
+
 ```
 agent-strace setup [--cli claude|codex|gemini|cursor|copilot|copilot-cloud|opencode|all]
                     [--redact | --no-redact] [--global] [--verify]

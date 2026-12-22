@@ -257,7 +257,7 @@ root when you start Claude Code in a subdirectory or worktree. A
 
 #### Trust the hooks and verify capture
 
-1. Run `agent-strace setup --cli codex --verify` to check the installation. Even if all nine hooks are configured, Codex can still skip some or all of them.
+1. Run `agent-strace setup --cli codex --verify`. Compare **Configured** with **Trusted**. If all nine are configured and only five are trusted, review the four listed hooks. You can skip reinstalling them.
 2. Reload Codex. In the desktop app, open **Settings > Hooks**. In the interactive CLI, run `/hooks`.
 3. For user-level hooks, open **User config**. For the plugin, open its entry. Expand each hook (for example, **Hook 1**) and check **Command**. Enable only the `agent-strace hook` commands you trust. Codex tracks trust separately for each hook. `codex exec` silently skips untrusted commands.
 4. Start a new session in your repository, ask Codex to list the files, then end the session. From the same directory, run `agent-strace setup --cli codex --verify --live`.
@@ -267,6 +267,21 @@ Check that the session ID matches the new run. Look for `Start marker: observed`
 In the app, expanding **PreToolUse** shows the command `agent-strace hook --provider codex pre-tool`. Review the other events the same way.
 
 ![Codex Settings > Hooks showing User config with Hook 1 expanded under PreToolUse and its AgentTrace command enabled](assets/codex-user-hooks.png)
+
+#### Reading the trust check
+
+For example, after updating a five-hook installation, you might see these lines from `--verify`.
+
+```text
+Configured: 9/9 events, redaction: default
+Trusted: 5/9 confirmed and enabled in user config.
+Needs review: SubagentStart, SubagentStop, SessionEnd, PostModelRequest
+```
+
+- **Configured** counts the expected event commands in the installed file. If you see `Configured: 5/9` and `Trusted: 5/5`, four hooks are missing. Follow the [upgrade steps](#upgrading-codex-hooks) to install them.
+- **Trusted** counts enabled user hooks whose current declarations match saved approvals in `config.toml`. Review new or changed commands in Codex. A disabled hook stays off even if you previously trusted it.
+- **Unknown** means the check could not confirm trust. Check the Hooks view directly for plugin installs, custom fields, unrecognized approval data or a Python 3.10 installation reading `config.toml`.
+- **Live capture** requires a recorded session. Even with all nine approvals, an older Codex version can skip events it doesn't support. Run `--verify --live` to see what the selected session actually recorded.
 
 #### Hook file and backup
 
@@ -353,15 +368,11 @@ config layers are **not** checked. On Python 3.10, which has no `tomllib`, a
 minimal built-in reader looks only for these keys and does not validate the
 rest of the file.
 
-**A passing static check does not mean Codex has enabled or trusted these
-hooks, that a provider process ran, or that events were captured.** Its
-output says that hook trust was not checked. When a hook is missing it tells
-you to run `agent-strace setup --cli codex` again and reminds you that Codex
-treats a hook added to `hooks.json` as new. For the plugin, it says how to
-update the plugin instead. [Trust the hooks and verify capture](#trust-the-hooks-and-verify-capture)
-in a new session. Verification invokes only
-the local agent-trace executable with `--version`; it does not execute hooks,
-write config, or start Codex.
+**The [trust check](#reading-the-trust-check) is advisory.** Missing approvals,
+disabled individual hooks and unknown trust leave the static check's exit
+code unchanged. Verification runs only the local `agent-strace --version`
+probe. It never starts Codex, executes a hook, grants trust or writes config.
+[Verify capture](#trust-the-hooks-and-verify-capture) in a new session.
 
 A successful verification prints the installed hooks path (and, for the
 plugin, its name and directory), matching event count,

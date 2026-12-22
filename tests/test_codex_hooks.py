@@ -563,7 +563,8 @@ class TestCodexHomeResolution(unittest.TestCase):
         })
 
         self.assertEqual(status, 0)
-        self.assertIn(f"hooks:      {self.codex_home / 'hooks.json'} (", out)
+        self.assertIn(f"hooks:      {self.codex_home / 'hooks.json'}\n", out)
+        self.assertIn("Configured: 9/9 events", out)
         self.assertIn(f"config:     {self.codex_home / 'config.toml'} (", out)
         self.assertEqual(err.count("Note: ignoring CODEX_CONFIG_DIR"), 1)
 

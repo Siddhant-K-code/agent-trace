@@ -165,16 +165,19 @@ class CodexSetupVerifyTests(unittest.TestCase):
         self.assertIn("codex exec skips untrusted hooks without a warning", text)
         self.assertIn("agent-strace setup --cli codex --verify --live", text)
 
-    def test_verified_output_says_hook_trust_is_not_checked(self):
+    def test_no_saved_approvals_does_not_fail_static_setup(self):
         self._write_config()
         output = io.StringIO()
         with patch("agent_trace.setup_verify.shutil.which", return_value="/bin/agent-strace"), self._probe_ok():
             with contextlib.redirect_stdout(output):
                 self.assertEqual(cmd_setup(_args()), 0)
-        self.assertIn("Not checked: hook trust.", output.getvalue())
+        self.assertIn("Configured: 9/9 events", output.getvalue())
+        self.assertIn("Trusted: 0/9", output.getvalue())
+        self.assertIn("Needs review: SessionStart", output.getvalue())
+        self.assertIn("Live capture: not checked", output.getvalue())
         self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", output.getvalue())
         self.assertIn("agent-strace setup --cli codex --verify --live", output.getvalue())
-        self.assertIn("such as PostModelRequest, need trusting", output.getvalue())
+        self.assertIn("PostModelRequest", output.getvalue())
 
     def test_wrong_event_matcher_or_hook_type_cannot_appear_verified(self):
         for mutation in ("matcher", "type"):
@@ -734,9 +737,11 @@ class CodexPluginTests(unittest.TestCase):
                 self.assertIn(
                     "Codex static hook setup verified.\n"
                     f"plugin:     {_PLUGIN_KEY} ({self.root})\n"
-                    f"hooks:      {self.plugin_hooks} ({events}/{events} events, redaction: default)\n",
+                    f"hooks:      {self.plugin_hooks}\n",
                     out,
                 )
+                self.assertIn(f"Configured: {events}/{events} events, redaction: default", out)
+                self.assertIn("Trusted: unknown (plugin", out)
                 self.assertIn("Trust the plugin hooks after every plugin install or update.", out)
         self.assertFalse(self.hooks_path.exists())
 
@@ -761,6 +766,8 @@ class CodexPluginTests(unittest.TestCase):
             "Setup verification failed: SessionEnd: missing ",
             err,
         )
+        self.assertIn("Configured: 8/9", err)
+        self.assertIn("Trusted: unknown (plugin", err)
         self.assertIn(
             "Update the plugin to add the missing hooks. For a git marketplace, run "
             "`codex plugin marketplace upgrade agent-trace`. For a local marketplace, update its "
@@ -941,7 +948,8 @@ class CodexPluginTests(unittest.TestCase):
         self.assertEqual(plugin.hooks["SessionStart"], agenttrace["SessionStart"] + user["SessionStart"])
         status, out, err = self._run()
         self.assertEqual((status, err), (0, ""))
-        self.assertIn(f"hooks:      {self.plugin_hooks}, {user_hooks} (", out)
+        self.assertIn(f"hooks:      {self.plugin_hooks}, {user_hooks}\n", out)
+        self.assertIn("Configured: 9/9 events", out)
 
     def test_plugin_and_hooks_json_pass_with_a_duplicate_warning(self):
         self._config(_PLUGIN_ON)

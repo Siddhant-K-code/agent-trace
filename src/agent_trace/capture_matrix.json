@@ -60,7 +60,7 @@
       "privacy": "Events pass through agent-trace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
       "known_gaps": [
         "The setup command replaces hooks.json rather than merging; repeated runs retain the first hooks.json.agent-strace.bak snapshot.",
-        "Codex runs command hooks only after they are reviewed and trusted in /hooks; codex exec skips untrusted hooks without a warning. Hooks added by a later setup run must be trusted again.",
+        "Review new or changed hooks in Settings > Hooks in the Codex app or /hooks in the CLI. codex exec skips untrusted hooks without a warning.",
         "SessionEnd reported reason \"other\" in every verified run, so it did not explain why the session ended.",
         "Subagents are not separate sessions: their hooks arrive under the parent session_id with an agent_id. SubagentStart and SubagentStop are recorded as subagent_start and subagent_stop events in the parent trace, and the subagent's tool events carry its agent_id and agent_type, but no event links a subagent to the spawn_agent call that started it.",
         "A failed shell command can arrive as a normal PostToolUse with no exit code and even an empty tool_response. The recorded tool_result alone cannot prove success.",
