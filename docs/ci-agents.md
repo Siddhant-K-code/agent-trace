@@ -43,7 +43,7 @@ jobs:
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           prompt: "Fix the failing tests and push the fix to this branch."
-      - uses: Siddhant-K-code/agent-trace@v0.145.0
+      - uses: Siddhant-K-code/agent-trace@v0.145.1
         if: always()
         with:
           import-claude-action: ${{ steps.claude.outputs.execution_file }}
@@ -95,7 +95,7 @@ jobs:
         with:
           name: claude-execution
           path: claude-execution
-      - uses: Siddhant-K-code/agent-trace@v0.145.0
+      - uses: Siddhant-K-code/agent-trace@v0.145.1
         with:
           import-claude-action: claude-execution/claude-execution-output.json
           review-commits: origin/${{ github.base_ref }}..HEAD
@@ -174,7 +174,7 @@ pass `--ephemeral` in `codex-args`: it stops Codex from writing the rollout.
           pipx install agent-strace
           find "${CODEX_HOME:-$HOME/.codex}/sessions" -name 'rollout-*.jsonl' \
             -exec agent-strace import {} \;
-      - uses: Siddhant-K-code/agent-trace@v0.145.0
+      - uses: Siddhant-K-code/agent-trace@v0.145.1
         if: always()
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
