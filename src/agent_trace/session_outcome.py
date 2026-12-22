@@ -23,7 +23,15 @@ from .assertion_changes import check_assertion_change, recorded_update
 from .correlation import correlate_tool_events
 from .event_data import MAX_ARGUMENT_CHARS, event_arguments, is_edit, is_redacted, parent_id_of
 from .models import EventType, TraceEvent, usable_number
-from .runner_summary import RETRY_RUNNERS, NoPass, comparable_count, output_text, summary_evidence
+from .runner_summary import (
+    RETRY_RUNNERS,
+    _ANSI_RE,
+    NoPass,
+    comparable_count,
+    output_text,
+    parse_summary,
+    summary_evidence,
+)
 from .session_paths import command_text, is_shell_call, session_cwd
 from .validation_commands import segment_label, shell_shape
 
@@ -327,7 +335,22 @@ def _assertion_edit(
     status, _, reason = tool_result_status(result, read_exit_text=False)
     if result.event_type != EventType.TOOL_RESULT or (status != "passed" and reason != "no exit status"):
         return None
-    update = recorded_update(edit, result, status == "passed")
+    line = None
+    if runner == "pytest" and edit.data.get("tool_name") == "apply_patch" and event_arguments(edit).get("command"):
+        # SessionEnd can link an unnumbered Codex hook patch to the native
+        # FileChange. Never follow a path from a stored trace during review.
+        for i in range(results[retry] + 1, len(events)):
+            end = events[i]
+            if end.event_type == EventType.SESSION_START:
+                break
+            if end.event_type == EventType.SESSION_END:
+                locations = end.data.get("codex_patch_lines")
+                if (end.session_id == edit.session_id and end.tenant_id == edit.tenant_id and not is_redacted(end)
+                        and not any(end.data.get(k) for k in ("content_omitted", "truncated", "output_truncated"))
+                        and isinstance(locations, Mapping) and isinstance(edit.event_id, str)):
+                    line = locations.get(edit.event_id)
+                break
+    update = recorded_update(edit, result, status == "passed", codex_line=line)
     if not update:
         return None
     for event in (call, edit):
@@ -341,6 +364,62 @@ def _assertion_edit(
     return check_assertion_change(runner, failed, passed, *update, cwd)
 
 
+def _same_bash_arguments(prior: TraceEvent, call: TraceEvent) -> bool:
+    """Claude Code describes a retry differently even when it runs the same command."""
+    arguments = []
+    for event in (prior, call):
+        args = event.data.get("arguments")
+        if (event.data.get("tool_name") != "Bash" or not isinstance(args, dict)
+                or not isinstance(args.get("command"), str) or not isinstance(args.get("description", ""), str)):
+            return False
+        arguments.append({key: value for key, value in args.items() if key != "description"})
+    return arguments[0] == arguments[1]
+
+
+def _pytest_hook_outcome(event: TraceEvent, status: tuple[str, int | None, str], expected: str) -> bool:
+    """Accept only complete Bash output when either hook omits the exit code."""
+    data = event.data
+    outcome, code, reason = status
+    if outcome != expected and reason != "no exit status":
+        return False
+    if code is not None and code != (1 if expected == "failed" else 0):
+        return False
+    if "exit_code" in data and (code is None or recorded_exit_code(data["exit_code"]) != code):
+        return False
+    text = data.get("result")
+    if event.event_type != EventType.TOOL_RESULT or not isinstance(text, str):
+        return False
+    # Only the hook envelope may lack status. Never reinterpret malformed
+    # status fields, background acknowledgements or a second output channel.
+    allowed = {"result", "tool_name", "tool_use_id", "turn_id", "permission_mode", "exit_code", *_ACTOR}
+    if expected == "failed" and data.get("error") == text:
+        allowed.add("error")  # _retry_failure projected the error as a result.
+    if data.keys() - allowed:
+        return False
+    if text.lstrip().startswith("{"):
+        # Claude Code sends a shell object. Codex sends plain pytest output.
+        obj = _shell_fields(text)
+        if not obj or obj.keys() - {"stdout", "stderr", "interrupted", "isImage", "noOutputExpected"}:
+            return False
+        if (obj.get("interrupted") is not False or obj.get("isImage", False) is not False
+                or obj.get("noOutputExpected", False) is not False or obj.get("stderr") != ""
+                or not isinstance(obj.get("stdout"), str)):
+            return False
+    output = output_text(event)
+    lines = _ANSI_RE.sub("", output or "").rstrip().splitlines()
+    if lines and expected == "failed" and lines[0] == "Exit code 1":
+        lines = lines[1:]
+    if not lines or any(
+        _EXIT_LINE_RE.match(line.strip())
+        or line.strip().lower().startswith(("exit code", "exit_code", "process exited with code"))
+        for line in lines
+    ):
+        return False
+    # The assertion matcher separately verifies a single summary, matching
+    # totals and the exact diagnostic. The summary here must be terminal.
+    return parse_summary("pytest", lines[-1]) == expected
+
+
 def retry_evidence(
     events: Sequence[TraceEvent], results: Mapping[int, int],
 ) -> dict[int, dict[str, Any]]:
@@ -351,11 +430,14 @@ def retry_evidence(
     the working directory or environment. Keep all inputs local.
     """
     facts: dict[int, dict[str, Any]] = {}
-    cwd = session_cwd(events)
+    cwd = ""
     previous: int | None = None
     for index, call in enumerate(events):
         if call.event_type in (EventType.SESSION_START, EventType.SESSION_END):
             previous = None
+            # A resumed session can run the same tests in another checkout.
+            cwd = session_cwd((call,))
+            continue
         # Hooked apply_patch edits also have a command field.
         if not is_shell_call(call) or str(call.data.get("tool_name")).lower() == "apply_patch":
             continue
@@ -384,10 +466,13 @@ def retry_evidence(
             for event in (prior, call)
         ):
             continue
-        if any(call.data.get(key) != prior.data.get(key) for key in _RETRY_SCOPE):
-            continue
         runner = _comparable_runner(command)
         if runner is None:
+            continue
+        differences = {key for key in _RETRY_SCOPE if call.data.get(key) != prior.data.get(key)}
+        if differences and not (
+            runner == "pytest" and differences == {"arguments"} and _same_bash_arguments(prior, call)
+        ):
             continue
         # Even identical options can change the selected suite on retry
         # (for example, PYTEST_ADDOPTS=--lf).
@@ -397,16 +482,25 @@ def retry_evidence(
             for env in (source.get("env"), source.get("environment"))
         ):
             continue
-        if tool_result_status(before)[0] != "failed" or tool_result_status(after)[0] != "passed":
-            continue
+        red, green = tool_result_status(before), tool_result_status(after)
+        explicit = red[0] == "failed" and green[0] == "passed"
         before = _retry_failure(before)
         if before is None:
             continue
-        initial = comparable_count(runner, before, "failed")
-        retry = comparable_count(runner, after, "passed")
-        if initial and retry and retry < initial < 10**15:
-            facts[index] = {"retry_test_counts": {"before": initial, "after": retry}}
-        elif runner in ("pytest", "go test"):
+        if explicit and not differences:
+            initial = comparable_count(runner, before, "failed")
+            retry = comparable_count(runner, after, "passed")
+            if initial and retry and retry < initial < 10**15:
+                facts[index] = {"retry_test_counts": {"before": initial, "after": retry}}
+                continue
+        elif not (
+            runner == "pytest" and call.data.get("tool_name") == "Bash"
+            and not any(source.get("run_in_background") for source in (prior.data, call.data, args))
+            and _pytest_hook_outcome(before, red, "failed")
+            and _pytest_hook_outcome(after, green, "passed")
+        ):
+            continue
+        if runner in ("pytest", "go test"):
             change = _assertion_edit(events, results, first, index, runner, cwd, before)
             if change:
                 facts[index] = {"assertion_change": change}

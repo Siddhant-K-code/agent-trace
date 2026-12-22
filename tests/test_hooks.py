@@ -1270,6 +1270,41 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
         self.hook(["--metadata-only", "post-tool-failure"], {**failure, "session_id": sid, "error": text})
         self.assertEqual(self.last_result(sid).data["error"], "[OMITTED]")
 
+    def test_local_claude_pytest_failure_can_fit_without_the_banner(self):
+        header = (
+            "Exit code 1\n= test session starts =\nplatform linux -- Python 3.13, pytest-9.2.0\n"
+            "rootdir: /" + "repo/" * 70 + "\ncollected 1 item\n\ntest_a.py F    [100%]\n\n"
+            "=== FAILURES ===\n___ test_n ___\n"
+        )
+        diagnostic = (
+            "\n    def test_n():\n>       assert len(rows) == 1\nE       assert 0 == 1\n\n"
+            "test_a.py:7: AssertionError\n=== short test summary info ===\n"
+            "FAILED test_a.py::test_n - assert 0 == 1\n=== 1 failed in 0.02s ==="
+        )
+        text = header + diagnostic
+        self.assertGreater(len(text), 500)
+        failure = {
+            "session_id": self.session_id, "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash", "tool_input": {"command": "pytest"}, "is_interrupt": False, "error": text,
+        }
+        self.hook(["post-tool-failure"], failure)
+        event = self.last_result(self.session_id)
+        self.assertEqual(event.data["error"], "Exit code 1\n[pytest header omitted]\ntest_n\n" + diagnostic)
+        self.assertLess(len(event.data["error"]), 500)
+
+        for override in (
+            {"is_interrupt": True}, {"tool_input": {"command": "cat output"}},
+            {"error": text.replace("collected", "run-last-failure: rerun previous\ncollected")},
+            {"error": text + "\n1 passed in 0.01s"}, {"error": text + "\nunfinished"},
+            {"error": text.replace("0 == 1", "1" * 501)}, {"error": text.replace("FAILED ", "UNKNOWN ")},
+            {"error": text.replace("- assert", "- " + GITHUB_TOKEN)},
+            {"error": text.replace("FAILED ", "INTERNALERROR> error\nFAILED ")},
+        ):
+            with self.subTest(keys=list(override)):
+                payload = {**failure, **override}
+                self.hook(["post-tool-failure"], payload)
+                self.assertEqual(self.last_result(self.session_id).data["error"], payload["error"][:500])
+
     def test_sensitive_key_names_in_tool_output_dict(self):
         output = {"password": "hunter2-Rz2ArIYF", "api_key": "plainbLcOBXlE3A2P"}
         event, err = self.post(output, tool_name="mcp__vault__get_secret")

@@ -1125,6 +1125,12 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
             if input_data.get(key) not in (None, ""):
                 event_data[key] = input_data.get(key)
 
+        if provider == "codex" and not _HOOK_METADATA_ONLY.get() and not _get_remote_endpoint():
+            from .codex_patch_lines import codex_patch_lines
+
+            if locations := codex_patch_lines(store, session_id, input_data):
+                event_data["codex_patch_lines"] = locations
+
         _write_event(
             store,
             session_id,
@@ -1825,6 +1831,19 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
         if redacted_text != output_text:
             output_text = redacted_text
             redacted_before_cut = True
+
+    # Claude's plain pytest banner can consume the entire error preview.
+    # Use only an intact diagnostic after checking the full output for secrets.
+    if (failed and provider == "claude" and tool_name == "Bash" and store_redacts
+            and not metadata_only and not _get_remote_endpoint() and output_was_redacted is False
+            and input_data.get("is_interrupt") is False and isinstance(tool_output, str)
+            and 500 < len(tool_output) <= 64 * 1024 and "[REDACTED" not in tool_output):
+        args = input_data.get("tool_input")
+        command = args.get("command") if isinstance(args, dict) else None
+        if isinstance(command, str) and re.fullmatch(r"(?:python3? -m )?pytest(?: [\w./:-]+)*", command):
+            from .runner_summary import pytest_failure_preview
+
+            output_text = pytest_failure_preview(tool_output) or output_text
 
     check_redaction = store_redacts or metadata_only
     # Pass output_was_redacted so secrets anywhere in large outputs (even past

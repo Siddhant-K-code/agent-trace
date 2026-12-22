@@ -227,7 +227,16 @@ def _pytest_totals(text: str) -> tuple[dict[str, int] | None, bool]:
     matches = [match for match in map(_PYTEST_LINE.match, lines) if match]
     if len(matches) != 1:
         return None, False
-    gated = any(_PYTEST_GATE.search(line) for line in lines)
+    # An interrupted run can print a passing subset just before exiting 2.
+    # Retain explicit failures, but never infer a pass or compare these totals.
+    gated = any(
+        _PYTEST_GATE.search(line) or line.startswith("INTERNALERROR>")
+        or (line.startswith("!!!") and (
+            line.endswith("!!!")
+            or line.lstrip("! ").startswith(("KeyboardInterrupt", "Interrupted:", "_pytest.outcomes.Exit"))
+        ))
+        for line in lines
+    )
     if matches[0].group("items") == "no tests ran":
         return {}, gated
     return _counts(matches[0].group("items").split(", "), _PYTEST_WORDS), gated
@@ -453,6 +462,32 @@ def _single_retry_summary(runner: str, text: str) -> bool:
     expected = 2 if runner in ("jest", "vitest") else 1
     marker = _RETRY_FOOTERS[runner]
     return sum(bool(marker.search(line)) for line in lines) == expected
+
+
+_PYTEST_HEADER = re.compile(
+    r"Exit code 1\n=+ test session starts =+\nplatform [^\n]+\nrootdir: [^\n]+\n"
+    r"(?:configfile: [^\n]+\n)?(?:plugins: [^\n]+\n)?collected \d+ items?\n\n"
+    r"(?:\S+\.py +[.FsxX]+ +\[ *\d+%\]\n)+\n=+ FAILURES =+\n_+ ([\w.]+) _+\n"
+)
+
+
+def pytest_failure_preview(text: str) -> str | None:
+    """Fit one complete failure under the hook limit by dropping only a known header."""
+    header = _PYTEST_HEADER.match(text)
+    if not header or "\r" in text or "\x1b" in text or not _single_retry_summary("pytest", text):
+        return None
+    try:
+        counts, gated = _pytest_totals(text)
+    except ValueError:
+        return None
+    if (not counts or gated or counts.get("failed") != 1 or text.count("\nFAILED ") != 1
+            or not counts.keys() <= {"passed", "failed", "warning", "skipped", "xfailed"}):
+        return None
+    body = text[header.end():]
+    if not _PYTEST_LINE.fullmatch(body.rstrip().split("\n")[-1]) or ": AssertionError\n" not in body:
+        return None
+    preview = f"Exit code 1\n[pytest header omitted]\n{header[1]}\n{body}"
+    return preview if len(preview) < 500 else None
 
 
 def comparable_count(runner: str, result: TraceEvent, outcome: str) -> int | None:

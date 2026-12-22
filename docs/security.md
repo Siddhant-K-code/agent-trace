@@ -78,6 +78,36 @@ ignores embedded grader messages and never executes workflow code. Keep the
 input file private. Counts in the report can reveal request volume, and
 file integrity checks alone cannot authenticate the producer.
 
+### Claude Code pytest errors
+
+A local Claude Code Bash failure can spend the entire 500-character
+preview on pytest setup. With default redaction enabled the hook can
+replace a recognized banner with `[pytest header omitted]` and keep the
+failure and its summary. This can include source lines and values beyond
+the first 500 characters of the original output. Review local errors
+before sharing traces.
+
+This applies only to a single, uninterrupted pytest assertion failure
+whose remaining text fits under 500 characters. The hook checks the
+whole error for secrets first. It skips this step for redacted output,
+errors over 65,536 characters, remote collectors and metadata-only capture.
+
+### Codex assertion locations
+
+By default the local Codex `SessionEnd` hook can recover a missing line
+number for a single Python assertion edit. It checks the hook events for
+an eligible patch before reading the active rollout named by Codex under
+`$CODEX_HOME/sessions/YYYY/MM/DD/` (default `~/.codex/sessions/`).
+It checks the full session ID, working directory, turn, tool call, file
+and changed lines against one completed `FileChange`.
+
+The only additional data saved is a map from existing event IDs to original
+line numbers in `session_end.codex_patch_lines`. The hook copies no rollout
+text into the trace. It skips remote collectors, metadata-only mode,
+missing or ambiguous matches, and files larger than 8 MiB. The minimized
+packet reports only the [assertion change](review.md#a-passing-retry-changed-the-failing-assertion).
+Opening a recorded session for review never follows its transcript path.
+
 ### Copilot transcript enrichment
 
 [`agent-strace import --enrich`](commands.md#enriching-a-copilot-hook-session) adds token usage and missing tool outcomes from a Copilot `events.jsonl` to the session its hooks captured. By default it adds metadata only: models, token counts, message IDs and tool outcomes without their text. Two options are **content-bearing**: they store the model's response text and tool outcome text, which can quote prompts, files and command output. Leave them off where prompts and responses must not be stored.
