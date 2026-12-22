@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .assertion_changes import _HUNK, codex_assertion_patch
+from .event_data import event_id_of
 from .models import EventType
 from .session_paths import normalise_path
 from .store import TraceStore
@@ -67,9 +68,11 @@ def _active_patches(store: TraceStore, session_id: str, cwd: str, filename: str)
                       and event.data.get("transcript_path") == filename and event.data.get("cwd") == cwd)
         if not active or event.event_type != EventType.TOOL_CALL:
             continue
-        if not event.event_id or event.event_id in seen:
+        # Only generated hook IDs may become keys in the session-end event.
+        event_id = event_id_of(event)
+        if not re.fullmatch(r"[0-9a-f]{12}", event_id) or event_id in seen:
             return {}
-        seen.add(event.event_id)
+        seen.add(event_id)
         if event.data.get("tool_name") != "apply_patch":
             continue
         tool_id, turn = event.data.get("tool_use_id"), event.data.get("turn_id")
@@ -77,7 +80,7 @@ def _active_patches(store: TraceStore, session_id: str, cwd: str, filename: str)
         if patch and isinstance(tool_id, str) and tool_id and isinstance(turn, str) and turn:
             if tool_id in calls or len(calls) >= 128:
                 return {}
-            calls[tool_id] = _Patch(event.event_id, turn, *patch)
+            calls[tool_id] = _Patch(event_id, turn, *patch)
     return calls
 
 

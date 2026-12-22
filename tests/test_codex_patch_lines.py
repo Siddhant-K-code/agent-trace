@@ -174,6 +174,21 @@ class TestCodexPatchLines(unittest.TestCase):
         ))
         self.assertEqual(self.lines(), {})
 
+    def test_invalid_hook_id_never_becomes_a_session_end_key(self):
+        self.record()
+        self.write()
+        path = self.store.base_dir / SID / "events.ndjson"
+        original = path.read_text(encoding="utf-8")
+        for invalid in ("arbitrary text", 45):
+            with self.subTest(invalid=invalid):
+                path.write_text(original.replace(json.dumps(CALL), json.dumps(invalid)), encoding="utf-8")
+                self.assertEqual(self.lines(), {})
+        with patch.dict(os.environ, AGENT_TRACE_DIR=str(self.store.base_dir), AGENT_STRACE_ENDPOINT=""):
+            handle_session_end(self.hook, provider="codex")
+        end = self.store.load_events(SID)[-1]
+        self.assertEqual(end.event_type, EventType.SESSION_END)
+        self.assertNotIn("codex_patch_lines", end.data)
+
     def test_wrong_provider(self):
         self.record(provider="claude")
         self.write()

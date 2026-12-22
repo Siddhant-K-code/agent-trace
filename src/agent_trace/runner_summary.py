@@ -229,7 +229,14 @@ def _pytest_totals(text: str) -> tuple[dict[str, int] | None, bool]:
         return None, False
     # An interrupted run can print a passing subset just before exiting 2.
     # Retain explicit failures, but never infer a pass or compare these totals.
-    gated = any(_PYTEST_GATE.search(line) or line.startswith(("!!!", "INTERNALERROR>")) for line in lines)
+    gated = any(
+        _PYTEST_GATE.search(line) or line.startswith("INTERNALERROR>")
+        or (line.startswith("!!!") and (
+            line.endswith("!!!")
+            or line.lstrip("! ").startswith(("KeyboardInterrupt", "Interrupted:", "_pytest.outcomes.Exit"))
+        ))
+        for line in lines
+    )
     if matches[0].group("items") == "no tests ran":
         return {}, gated
     return _counts(matches[0].group("items").split(", "), _PYTEST_WORDS), gated

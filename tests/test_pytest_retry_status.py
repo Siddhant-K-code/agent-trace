@@ -54,6 +54,20 @@ class TestPytestRetryStatus(unittest.TestCase):
                 self.assertEqual(tool_result_status(events[5]), ("unknown", None, "no exit status"))
                 self.assertNotIn("exit_code", events[5].data)
 
+    def test_resume_uses_only_the_current_working_directory(self):
+        boundaries = [
+            TraceEvent(event_type=EventType.SESSION_START, data={"cwd": "/first"}),
+            TraceEvent(event_type=EventType.SESSION_END, data={}),
+            TraceEvent(event_type=EventType.SESSION_START, data={"cwd": "/second"}),
+        ]
+        links = {i + len(boundaries): j + len(boundaries) for i, j in LINKS.items()}
+        for path, expected in (("/first/test_a.py", {}), ("/second/test_a.py", {7: {"assertion_change": "removed"}})):
+            with self.subTest(path=path):
+                events = _events()
+                changes = events[2].data["arguments"]["changes"]
+                changes[path] = changes.pop("test_a.py")
+                self.assertEqual(retry_evidence(boundaries + events, links), expected)
+
     def test_only_bash_description_may_differ(self):
         for extra in ({"timeout": 20}, {"cwd": "/other"}, {"env": {"CI": "true"}},
                       {"command": COMMAND + " -x"}, {"description": {"argv": []}}):
@@ -68,6 +82,7 @@ class TestPytestRetryStatus(unittest.TestCase):
 
     def test_partial_conflicting_and_nonterminal_output_is_silent(self):
         for index, data in (
+            (1, {"result": "\x1b[0m\n"}), (5, {"result": "\x1b[32m \x1b[0m"}),
             (1, {"exit_code": 0}), (1, {"status": "pending"}), (1, {"result": "Exit code 0\n" + RED}),
             (1, {"result": "Exit code oops\n" + RED}), (1, {"exit_code": 130}),
             (1, {"result": RED + "interrupted"}), (1, {"input_truncated": True}),

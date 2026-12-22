@@ -406,10 +406,8 @@ def _pytest_hook_outcome(event: TraceEvent, status: tuple[str, int | None, str],
                 or not isinstance(obj.get("stdout"), str)):
             return False
     output = output_text(event)
-    if not output or not output.strip():
-        return False
-    lines = _ANSI_RE.sub("", output).rstrip().splitlines()
-    if expected == "failed" and lines[0] == "Exit code 1":
+    lines = _ANSI_RE.sub("", output or "").rstrip().splitlines()
+    if lines and expected == "failed" and lines[0] == "Exit code 1":
         lines = lines[1:]
     if not lines or any(
         _EXIT_LINE_RE.match(line.strip())
@@ -432,11 +430,14 @@ def retry_evidence(
     the working directory or environment. Keep all inputs local.
     """
     facts: dict[int, dict[str, Any]] = {}
-    cwd = session_cwd(events)
+    cwd = ""
     previous: int | None = None
     for index, call in enumerate(events):
         if call.event_type in (EventType.SESSION_START, EventType.SESSION_END):
             previous = None
+            # A resumed session can run the same tests in another checkout.
+            cwd = session_cwd((call,))
+            continue
         # Hooked apply_patch edits also have a command field.
         if not is_shell_call(call) or str(call.data.get("tool_name")).lower() == "apply_patch":
             continue

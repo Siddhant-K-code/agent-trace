@@ -115,6 +115,7 @@ class TestPytestSummary(unittest.TestCase):
     def test_pass_and_fail(self):
         cases = {
             "tests/test_a.py ...\n\n===== 3 passed in 0.12s =====\n": "passed",
+            "!!! Important diagnostic\n1 passed in 0.01s": "passed",
             "...\n3 passed, 1 warning in 0.05s\n": "passed",
             "= 2 passed, 1 skipped, 1 deselected in 1.20s (0:00:01) =": "passed",
             "FAILED tests/test_a.py::test_x - assert 1 == 2\n== 1 failed, 2 passed in 0.31s ==": "failed",
@@ -137,6 +138,7 @@ class TestPytestSummary(unittest.TestCase):
             "== 3 passed, 1 passed in 0.1s ==",
             "== 3 passed, 1 exploded in 0.1s ==",
             ".\n!!!!!!!! KeyboardInterrupt !!!!!!!!\n1 passed in 0.01s",
+            "!!!!!!!! Interrupted: stopping here\n1 passed in 0.01s",
             "INTERNALERROR> RuntimeError: bad\n1 passed in 0.01s",
             "== 3 passed in 0.1s ==\nFAIL Required test coverage of 90% not reached. Total coverage: 80.00%",
         ):
