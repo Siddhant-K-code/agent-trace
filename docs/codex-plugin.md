@@ -44,12 +44,15 @@ installs register the same hooks twice.
 
 ### Trust the hooks
 
-Codex runs plugin hooks only after you review and trust them. Start `codex`,
-open `/hooks`, and trust the nine agent-trace commands. In the Codex app, use
-Settings > Hooks. Until then the plugin records nothing, and `codex exec` skips
-untrusted hooks without a warning. Codex 0.164.0 and later tie this trust to
-every file in the plugin. Each agent-strace release changes the plugin's
-version, so trust all agent-trace hooks again after every update.
+Reload Codex. Open **Settings > Hooks** in the desktop app or run `/hooks`
+in the interactive CLI. Review and enable all nine `agent-strace` commands
+from this plugin. Codex trusts each command separately. `codex exec`
+silently skips any that are still untrusted, so you may get an incomplete
+trace or no trace at all.
+
+On Codex 0.164.0 and later, trust depends on every file in the plugin.
+Each release changes the plugin version, so review and trust all its hooks
+again after every plugin update.
 
 For vetted automation, `codex exec --dangerously-bypass-hook-trust` runs the
 hooks without the review.
@@ -110,9 +113,9 @@ agent-strace --version
 
 `codex plugin list` should show `agent-strace@agent-trace` as installed and
 enabled, with a source ending in `plugins/agent-strace-codex`. It does not list
-a project install made with `npx codex-marketplace`. In `/hooks`, the
-agent-trace commands show the plugin as their source. Submit a prompt that
-uses a tool, then inspect the trace:
+a project install made with `npx codex-marketplace`. In the Hooks view, check
+that the commands list the plugin as their source. [Trust the hooks and
+verify capture](setup.md#trust-the-hooks-and-verify-capture), then inspect the trace.
 
 ```bash
 agent-strace list
@@ -142,9 +145,9 @@ codex plugin marketplace upgrade agent-trace
 ```
 
 The marketplace upgrade also refreshes the installed plugin. For a project
-install, run the same `npx codex-marketplace add` command again. Then trust
-the agent-trace hooks again in `/hooks` and start a new Codex session. Until you
-do, the plugin records nothing.
+install, run the same `npx codex-marketplace add` command again. Then
+[trust all the plugin hooks again](#trust-the-hooks) and [verify](#verify)
+a fresh session.
 
 ### Moving from the repository-root install
 
@@ -152,8 +155,7 @@ Before this package existed, `codex plugin marketplace add
 Siddhant-K-code/agent-trace` read `.claude-plugin/marketplace.json` and
 installed the whole repository as a Codex plugin, with Claude Code hooks that
 do not pass `--provider codex`. Run `codex plugin marketplace upgrade
-agent-trace` to switch that install to this package, then trust the new hooks
-in `/hooks`.
+agent-trace` to switch that install to this package, then [trust the new hooks](#trust-the-hooks).
 
 ## Uninstall
 
@@ -208,9 +210,9 @@ Setup does not check project `.codex/hooks.json` files. Remove the agent-trace
 entries from them yourself. Their commands start with
 `agent-strace hook --provider codex`.
 
-To switch to manual hooks, remove the plugin first, then run
-`agent-strace setup --cli codex`. Setup prints the exact `codex plugin remove`
-command. Manual setup is also the way to use `--redact` or `--no-redact`.
+To switch to manual hooks, remove the plugin first, then follow the
+[user-level setup instructions](setup.md#openai-codex-hooks). Manual setup
+also lets you use `--redact` or `--no-redact`.
 
 ## Privacy boundary
 
@@ -241,8 +243,7 @@ See [Security and privacy](security.md) and
 ## Known provider gaps
 
 - The plugin does not bundle Python or the `agent-strace` executable.
-- The plugin records nothing until its hooks are trusted, and each update
-  needs that trust again. See [Trust the hooks](#trust-the-hooks).
+- Each plugin update requires you to [trust the hooks](#trust-the-hooks) again.
 - Capture is limited to hook-visible data. See the
   [capture matrix](capture-matrix.md#openai-codex).
 - OpenAI's plugin directory does not accept plugins with lifecycle hooks.

@@ -107,6 +107,7 @@ class CodexSetupVerifyTests(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(cmd_setup(_args()), 1)
         self.assertIn("Missing Codex hooks config", err.getvalue())
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err.getvalue())
         self.assertFalse(self.hooks_path.exists())
         self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
 
@@ -158,7 +159,11 @@ class CodexSetupVerifyTests(unittest.TestCase):
         self.assertIn("PostModelRequest: missing", text)
         self.assertIn("agent-strace hook --provider codex post-model-request", text)
         self.assertIn("Run agent-strace setup --cli codex to add the missing hooks", text)
-        self.assertIn("trust it in /hooks, or codex exec skips it without a warning", text)
+        self.assertIn("Save any custom hooks first", text)
+        self.assertIn("including --global if used", text)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", text)
+        self.assertIn("codex exec skips untrusted hooks without a warning", text)
+        self.assertIn("agent-strace setup --cli codex --verify --live", text)
 
     def test_verified_output_says_hook_trust_is_not_checked(self):
         self._write_config()
@@ -167,6 +172,8 @@ class CodexSetupVerifyTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 self.assertEqual(cmd_setup(_args()), 0)
         self.assertIn("Not checked: hook trust.", output.getvalue())
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", output.getvalue())
+        self.assertIn("agent-strace setup --cli codex --verify --live", output.getvalue())
         self.assertIn("such as PostModelRequest, need trusting", output.getvalue())
 
     def test_wrong_event_matcher_or_hook_type_cannot_appear_verified(self):
@@ -758,9 +765,12 @@ class CodexPluginTests(unittest.TestCase):
             "Update the plugin to add the missing hooks. For a git marketplace, run "
             "`codex plugin marketplace upgrade agent-trace`. For a local marketplace, update its "
             f"checkout, then run `codex plugin add {_PLUGIN_KEY}`. For an install made with npx "
-            "codex-marketplace, run its add command again. Then trust the new hooks",
+            "codex-marketplace, run its add command again.",
             err,
         )
+        self.assertIn("Review the plugin hooks after every install or update", err)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err)
+        self.assertIn("agent-strace setup --cli codex --verify --live", err)
         self.assertNotIn("Run agent-strace setup --cli codex", err)
         self.assertFalse(self.hooks_path.exists())
 
@@ -1037,6 +1047,9 @@ class CodexPluginTests(unittest.TestCase):
                         "again.\nCheck the plugin hooks with: agent-strace setup --cli codex --verify\n",
                         err,
                     )
+                    self.assertIn("Review the plugin hooks after every install or update", err)
+                    self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err)
+                    self.assertIn("agent-strace setup --cli codex --verify --live", err)
                     self.assertNotIn("--provider codex", out)
                     self.assertNotIn("Codex hook checklist", err)
         # --cli all still sets up the other CLIs.

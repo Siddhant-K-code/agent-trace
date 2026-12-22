@@ -215,6 +215,12 @@ class TestCodexSetup(unittest.TestCase):
         self.assertIn("Wrote OpenAI Codex hooks config", err_text)
         self.assertIn(str(Path(self.tmpdir) / "hooks.json"), err_text)
         self.assertIn("Codex hook checklist", err_text)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err_text)
+        self.assertIn("Review the agent-strace commands and enable only the hooks you trust", err_text)
+        self.assertIn("codex exec skips untrusted hooks without a warning", err_text)
+        self.assertIn("Run a harmless prompt in a new session", err_text)
+        self.assertIn("agent-strace setup --cli codex --verify --live", err_text)
+        self.assertIn("the reported session is the one you just finished", err_text)
         self.assertIn(str(Path(self.tmpdir) / "hooks" / "hooks.json"), err_text)
         self.assertIn("[features].hooks = false", err_text)
         self.assertIn("SessionStart", config["hooks"])
@@ -240,7 +246,7 @@ class TestCodexSetup(unittest.TestCase):
             text = err.getvalue()
             hooks_path = Path(home) / "hooks.json"
             self.assertTrue(hooks_path.exists())
-            self.assertIn(f"Put the JSON at {hooks_path}", text)
+            self.assertIn(f"Codex reads {hooks_path}", text)
             self.assertIn(str(Path(home) / "hooks" / "hooks.json"), text)
             self.assertIn(str(Path(home) / "config.toml"), text)
             self.assertNotIn("~/.codex", text)
@@ -335,15 +341,15 @@ class TestCodexSetup(unittest.TestCase):
         hooks_path.write_text(json.dumps(previous))
 
         text = self._setup_stderr()
-        self.assertIn(
-            "untrusted until reviewed in /hooks: PostModelRequest. "
-            "Until then codex exec skips them without a warning.",
-            text,
-        )
+        self.assertIn("New or changed hooks to review: PostModelRequest.", text)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", text)
+        self.assertIn("codex exec skips untrusted hooks without a warning", text)
 
         text = self._setup_stderr()
-        self.assertNotIn("untrusted until reviewed", text)
+        self.assertNotIn("New or changed hooks to review", text)
         self.assertIn("agent-trace hooks are unchanged since the previous hooks.json", text)
+        self.assertIn("Hooks you already trusted stay trusted", text)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", text)
 
     def test_setup_names_every_hook_whose_command_changed(self):
         hooks_path = Path(self.tmpdir) / "hooks.json"
@@ -352,21 +358,21 @@ class TestCodexSetup(unittest.TestCase):
         )))
         text = self._setup_stderr()
         self.assertIn(
-            "untrusted until reviewed in /hooks: SessionStart, UserPromptSubmit, PreToolUse, "
+            "New or changed hooks to review: SessionStart, UserPromptSubmit, PreToolUse, "
             "PostToolUse, Stop, SubagentStart, SubagentStop, SessionEnd, PostModelRequest.",
             text,
         )
 
     def test_setup_without_a_previous_config_lists_no_changed_hooks(self):
         text = self._setup_stderr()
-        self.assertNotIn("untrusted until reviewed", text)
+        self.assertNotIn("New or changed hooks to review", text)
         self.assertNotIn("unchanged since the previous hooks.json", text)
         self.assertIn("codex exec skips untrusted hooks", text)
 
     def test_setup_over_an_unreadable_config_names_every_hook(self):
         (Path(self.tmpdir) / "hooks.json").write_text("{garbage")
         text = self._setup_stderr()
-        self.assertIn("untrusted until reviewed in /hooks: SessionStart,", text)
+        self.assertIn("New or changed hooks to review: SessionStart,", text)
         self.assertIn("PostModelRequest.", text)
 
     def test_setup_cli_all_outputs_claude_and_codex_sections(self):
@@ -480,7 +486,7 @@ class TestCodexHomeResolution(unittest.TestCase):
             f"may have written {self.legacy_dir / 'hooks.json'}, which Codex does not load",
             err,
         )
-        self.assertIn(f"Put the JSON at {self.default_dir / 'hooks.json'}", err)
+        self.assertIn(f"Codex reads {self.default_dir / 'hooks.json'}", err)
 
     def test_setup_prefers_codex_home_when_both_are_set(self):
         status, _, err = self._run({

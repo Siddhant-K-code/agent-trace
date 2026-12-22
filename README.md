@@ -35,10 +35,16 @@ The project is agent-trace. Its package and command are `agent-strace`, with an 
 
 ```bash
 uv tool install agent-strace
+# For Codex, save any custom hooks first. Setup replaces hooks.json.
 agent-strace setup --cli copilot   # or claude, codex, gemini, cursor
 ```
 
-Restart the agent and do one task on a branch. Then:
+Restart the agent to load the hooks.
+
+> [!IMPORTANT]
+> **Codex users** need to review and enable the `agent-strace` hooks in **Settings > Hooks** in the app or `/hooks` in the terminal. `codex exec` silently skips untrusted hooks. [Verify your first session](docs/setup.md#trust-the-hooks-and-verify-capture).
+
+Do one task on a branch, end the session, then run the following commands.
 
 ```bash
 agent-strace replay   # the latest session, in order
@@ -58,7 +64,7 @@ New here? [Get started](https://siddhant-k-code.github.io/agent-trace/get-starte
 Paste this into Claude Code, Copilot CLI, Codex, Gemini CLI, or Cursor (now Grok Build); it lists the commands before running them:
 
 ```text
-Set up agent-strace (https://github.com/Siddhant-K-code/agent-trace) to record this coding agent's sessions as local traces. First, say which agent you are and list the commands you'll run. Never use sudo or hand-edit config files; if a step fails, stop and show me the error. 1. Install or upgrade the CLI: `uv tool install --upgrade agent-strace` (no uv: use pipx). If `agent-strace --version` fails, run `uv tool update-shell` (or `pipx ensurepath`), since the hooks call it from PATH. 2. Connect only this agent's capture path: Claude Code: `claude plugin marketplace add Siddhant-K-code/agent-trace`, then `claude plugin install agent-strace@agent-trace`. Copilot CLI: `copilot plugin marketplace add Siddhant-K-code/agent-trace`, then `copilot plugin install agent-strace@agent-trace`. Codex: `codex plugin marketplace add Siddhant-K-code/agent-trace`, then `codex plugin add agent-strace@agent-trace`. Gemini CLI: `agent-strace setup --cli gemini`. Cursor or the Grok Build app: `agent-strace setup --cli cursor`. Grok Build terminal UI (grok): add the hooks `agent-strace setup --cli claude` prints to ~/.claude/settings.json. Other agents: stop and point me to the agent-trace docs/setup.md guide. 3. Tell me to restart this agent from a new terminal (in Codex, trust the agent-strace hooks in /hooks), do one task, then run `agent-strace replay` and `agent-strace health`. Traces stay local in .agent-traces/; `agent-strace telemetry disable` turns off anonymous telemetry.
+Set up agent-strace (https://github.com/Siddhant-K-code/agent-trace) to record this coding agent's sessions as local traces. First, say which agent you are and list the commands you'll run. Never use sudo or hand-edit config files; if a step fails, stop and show me the error. 1. Install or upgrade the CLI: `uv tool install --upgrade agent-strace` (no uv: use pipx). If `agent-strace --version` fails, run `uv tool update-shell` (or `pipx ensurepath`), since the hooks call it from PATH. 2. Connect only this agent's capture path: Claude Code: `claude plugin marketplace add Siddhant-K-code/agent-trace`, then `claude plugin install agent-strace@agent-trace`. Copilot CLI: `copilot plugin marketplace add Siddhant-K-code/agent-trace`, then `copilot plugin install agent-strace@agent-trace`. Codex: `codex plugin marketplace add Siddhant-K-code/agent-trace`, then `codex plugin add agent-strace@agent-trace`. Gemini CLI: `agent-strace setup --cli gemini`. Cursor or the Grok Build app: `agent-strace setup --cli cursor`. Grok Build terminal UI (grok): add the hooks `agent-strace setup --cli claude` prints to ~/.claude/settings.json. Other agents: stop and point me to the agent-trace docs/setup.md guide. 3. Tell me to restart this agent from a new terminal (for Codex, remind me to review and enable the agent-strace hooks in Settings > Hooks in the app or /hooks in the terminal), do one task, then run `agent-strace replay` and `agent-strace health`. Traces stay local in .agent-traces/; `agent-strace telemetry disable` turns off anonymous telemetry.
 ```
 
 </details>
@@ -140,7 +146,7 @@ copilot plugin marketplace add Siddhant-K-code/agent-trace && copilot plugin ins
 codex plugin marketplace add Siddhant-K-code/agent-trace && codex plugin add agent-strace@agent-trace
 ```
 
-In Codex, trust the hooks in `/hooks`. Guides: [Claude Code](docs/claude-code-plugin.md) · [Copilot CLI](docs/copilot-plugin.md) · [Codex](docs/codex-plugin.md). Also: an [MCP server](docs/mcp.md) (`agent-strace mcp`), a [VS Code extension](docs/vscode.md), [machine-wide installs](docs/platform-install.md), [Nix packages](https://github.com/sudosubin/agents.nix) of the skill and plugins, and a Python library for your own agent:
+After each Codex plugin install or update, [review and trust its hooks](docs/codex-plugin.md#trust-the-hooks). Guides: [Claude Code](docs/claude-code-plugin.md) · [Copilot CLI](docs/copilot-plugin.md) · [Codex](docs/codex-plugin.md). Also: an [MCP server](docs/mcp.md) (`agent-strace mcp`), a [VS Code extension](docs/vscode.md), [machine-wide installs](docs/platform-install.md), [Nix packages](https://github.com/sudosubin/agents.nix) of the skill and plugins, and a Python library for your own agent:
 
 ```python
 from agent_trace import trace_tool, start_session, end_session
