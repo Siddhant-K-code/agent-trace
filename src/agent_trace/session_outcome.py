@@ -19,11 +19,12 @@ import re
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
+from .assertion_changes import check_assertion_change, recorded_update
 from .correlation import correlate_tool_events
-from .event_data import MAX_ARGUMENT_CHARS, event_arguments, is_redacted, parent_id_of
+from .event_data import MAX_ARGUMENT_CHARS, event_arguments, is_edit, is_redacted, parent_id_of
 from .models import EventType, TraceEvent, usable_number
-from .runner_summary import RETRY_RUNNERS, NoPass, comparable_count, summary_evidence
-from .session_paths import command_text, is_shell_call
+from .runner_summary import RETRY_RUNNERS, NoPass, comparable_count, output_text, summary_evidence
+from .session_paths import command_text, is_shell_call, session_cwd
 from .validation_commands import segment_label, shell_shape
 
 _COMMAND_KEYS = ("command", "cmd", "argv")
@@ -250,8 +251,10 @@ def _comparable_runner(command: str) -> str | None:
     """A literal invocation. In particular, --lf and --onlyChanged can
     select different tests even when the command text is identical.
     """
-    if not re.fullmatch(r"[\w./: -]+", command) or "..." in command:
+    if not re.fullmatch(r"[\w./:= -]+", command) or "..." in command:
         return None
+    if re.fullmatch(r"go test -json(?: [\w.][\w./-]*)?", command):
+        return "go test"
     shape = shell_shape(command)
     if not shape.single:
         return None
@@ -267,8 +270,8 @@ def _comparable_runner(command: str) -> str | None:
     elif label[0] == "pytest":
         # Measuring coverage does not select tests. The summary parser
         # separately excludes a failed coverage threshold.
-        flags = flags | {"--cov"}
-    if any(token.startswith("-") and token not in flags for token in tokens):
+        flags = flags | {"--cov", "--tb=short"}
+    if any((token.startswith("-") or "=" in token) and token not in flags for token in tokens):
         return None
     return label[0]
 
@@ -297,16 +300,58 @@ def _retry_failure(event: TraceEvent) -> TraceEvent | None:
     return replace(event, event_type=EventType.TOOL_RESULT, data={**event.data, "result": text})
 
 
-def retry_test_counts(
+def _assertion_edit(
+    events: Sequence[TraceEvent], results: Mapping[int, int], first: int, retry: int,
+    runner: str, cwd: str, before: TraceEvent,
+) -> str | None:
+    """Require a single confirmed edit entirely between the two commands."""
+    edits = [i for i in range(first + 1, results[retry]) if is_edit(events[i])]
+    if len(edits) != 1 or not results[first] < edits[0] < results.get(edits[0], -1) < retry:
+        return None
+    edit, result = events[edits[0]], events[results[edits[0]]]
+    call = events[first]
+    if any(edit.data.get(k) != call.data.get(k) for k in _ACTOR):
+        return None
+    after = events[results[retry]]
+    if (edit.session_id != call.session_id or edit.tenant_id != call.tenant_id
+            or not _retry_result_matches(edit, result) or is_redacted(edit) or is_redacted(result)):
+        return None
+    times = [usable_number(e.timestamp) for e in (before, edit, result, events[retry])]
+    if None in times or times != sorted(times):
+        return None
+    # A success flag on a pending or declined edit does not establish completion.
+    if "status" in result.data:
+        state = result.data["status"]
+        if not isinstance(state, str) or state.strip().lower() not in _COMPLETED_STATUSES:
+            return None
+    status, _, reason = tool_result_status(result, read_exit_text=False)
+    if result.event_type != EventType.TOOL_RESULT or (status != "passed" and reason != "no exit status"):
+        return None
+    update = recorded_update(edit, result, status == "passed")
+    if not update:
+        return None
+    for event in (call, edit):
+        for data in (event.data, event_arguments(event)):
+            for key in ("cwd", "workdir", "working_directory", "working_dir", "workingDirectory", "directory"):
+                if data.get(key) and data[key] != cwd:
+                    return None
+    failed, passed = output_text(before), output_text(after)
+    if not failed or not passed:
+        return None
+    return check_assertion_change(runner, failed, passed, *update, cwd)
+
+
+def retry_evidence(
     events: Sequence[TraceEvent], results: Mapping[int, int],
-) -> dict[int, dict[str, int]]:
-    """Index passing retries with fewer tests by call position in one session.
+) -> dict[int, dict[str, Any]]:
+    """Index advisory facts about passing retries by call position.
 
     Results map call to result indices from correlate_tool_events. Compare
     consecutive shell calls only. An intervening command could change
     the working directory or environment. Keep all inputs local.
     """
-    drops: dict[int, dict[str, int]] = {}
+    facts: dict[int, dict[str, Any]] = {}
+    cwd = session_cwd(events)
     previous: int | None = None
     for index, call in enumerate(events):
         if call.event_type in (EventType.SESSION_START, EventType.SESSION_END):
@@ -360,8 +405,20 @@ def retry_test_counts(
         initial = comparable_count(runner, before, "failed")
         retry = comparable_count(runner, after, "passed")
         if initial and retry and retry < initial < 10**15:
-            drops[index] = {"before": initial, "after": retry}
-    return drops
+            facts[index] = {"retry_test_counts": {"before": initial, "after": retry}}
+        elif runner in ("pytest", "go test"):
+            change = _assertion_edit(events, results, first, index, runner, cwd, before)
+            if change:
+                facts[index] = {"assertion_change": change}
+    return facts
+
+
+def retry_test_counts(
+    events: Sequence[TraceEvent], results: Mapping[int, int],
+) -> dict[int, dict[str, int]]:
+    """Only retries with a comparable drop in test count."""
+    return {i: f["retry_test_counts"] for i, f in retry_evidence(events, results).items()
+            if "retry_test_counts" in f}
 
 
 def _tool_evidence(event: TraceEvent, call: TraceEvent | None) -> tuple[str, dict[str, int]]:

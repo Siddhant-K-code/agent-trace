@@ -33,9 +33,10 @@ from .event_data import (
 )
 from .explain import build_phases
 from .models import EventType, TraceEvent, usable_count, usable_number
+from .assertion_changes import assertion_notice
 from .runner_summary import RETRY_RUNNERS, SUMMARY_RUNNERS, NoPass, retry_notice
 from .session_outcome import (
-    BehaviorSummary, behavior_analysis, retry_test_counts, tool_outcome, tool_result_status,
+    BehaviorSummary, behavior_analysis, retry_evidence, tool_outcome, tool_result_status,
 )
 
 
@@ -303,6 +304,7 @@ class Step:
     check_failed: bool = False
     check_conflict: bool = False
     retry_warning: str = ""
+    assertion_warning: str = ""
 
 
 @dataclass
@@ -601,7 +603,7 @@ def build_view(
         if call not in partner:
             partner[call] = index
             status_of[call] = status
-    drops = retry_test_counts(events, partner) if content else {}
+    retries = retry_evidence(events, partner) if content else {}
     taken = set(partner) | set(partner.values())
     if not content:
         for call, outcome in _pair_operations(events, taken).items():
@@ -718,8 +720,10 @@ def build_view(
     succeeded_last: dict[str, int] = {}
     ordered = [step for turn in turns for step in turn.steps]
     for position, step in enumerate(ordered):
-        if step.events[0] in drops:
-            step.retry_warning = retry_notice(drops[step.events[0]])
+        if step.events[0] in retries:
+            facts = retries[step.events[0]]
+            step.retry_warning = retry_notice(facts.get("retry_test_counts"))
+            step.assertion_warning = assertion_notice(facts.get("assertion_change"))
         if content and step.call and step.outcome == "unknown" and len(step.events) == 2:
             step.check_conflict = _conflicting_status(events[step.events[0]], events[step.events[1]])
         if step.call and not content:
@@ -729,9 +733,12 @@ def build_view(
                 step.check_failed = any(check["outcome"] == "failed" for check in checks)
                 step.check_conflict = any(check.get("outcome_source") == "conflict" for check in checks)
                 step.brief = f"Step {step.check_number} · {_check_brief(checks)}"
-                if (step.recovery and len(checks) == 1 and checks[0]["label"] in RETRY_RUNNERS
-                        and checks[0]["outcome"] == "passed" and step.outcome == "succeeded"):
-                    step.retry_warning = retry_notice(checks[0].get("retry_test_counts"))
+                if (step.recovery and len(checks) == 1 and checks[0]["outcome"] == "passed"
+                        and step.outcome == "succeeded"):
+                    if checks[0]["label"] in RETRY_RUNNERS:
+                        step.retry_warning = retry_notice(checks[0].get("retry_test_counts"))
+                    if checks[0]["label"] in ("pytest", "go test"):
+                        step.assertion_warning = assertion_notice(checks[0].get("assertion_change"))
         if step.ref and step.outcome == "succeeded":
             succeeded_last[step.ref] = position
     for position, step in enumerate(ordered):
@@ -792,6 +799,8 @@ def session_tagline(view: SessionView) -> str:
         closing = "No failures recorded."
     if any(step.retry_warning for step in view.steps):
         closing += " A passing retry ran fewer tests. Check the retry step."
+    if any(step.assertion_warning for step in view.steps):
+        closing += " A failing assertion changed before a passing retry. Check the retry step."
     skipped = sum(bool(step.skipped_tests) for step in view.steps)
     if skipped:
         closing += f" {plural(skipped, 'step')} with skipped or empty tests and no confirmed pass."
@@ -1357,6 +1366,8 @@ def step_facts(view: SessionView, step: Step) -> list[tuple[str, str]]:
         facts.append(("Retry", "warn"))
     if step.retry_warning:
         facts.append((step.retry_warning, "warn"))
+    if step.assertion_warning:
+        facts.append((step.assertion_warning, "warn"))
     if step.duration is not None:
         facts.append((f"Took {fmt_duration(step.duration)}", ""))
     clock = fmt_clock(view.base_ts + step.start, seconds=True)

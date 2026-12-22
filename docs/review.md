@@ -258,6 +258,47 @@ Combining assertions in one test can lower the count. Weakening an
 assertion can leave it unchanged. Inspect the diff or rerun the original
 test on the final revision to check the behavior.
 
+### A passing retry changed the failing assertion
+
+The same number of tests can pass after a test loses one check. If the
+recorded failure points to an assertion and a completed edit removes or
+relaxes it before a passing retry, Validation and the evidence packet say so.
+The retry keeps its actual outcome. This advisory has no effect on exit
+codes or merge thresholds.
+
+- For pytest, the traceback must show the file, line and assertion source.
+  The failure summary can include a test class or parameter ID.
+  One failed test must become one additional pass in the summary, with the
+  same skip and expected-failure counts. This does not establish that the
+  same test ran again. A simple integer comparison can also be flagged
+  when the new bound admits the observed value and retains the old range.
+  If `assert len(items) == 1` failed with zero items, both `>= 0` and
+  `in (0, 1)` qualify. The membership rule requires the same length
+  expression and exactly the expected and observed integers in either order.
+- For `go test -json`, a Testify error trace must point to the edited
+  `assert` or `require` call. One package must report the same named tests
+  with only the failing top-level test changing to pass. A recorded Codex
+  execution header must agree with the package result. A replacement can
+  relax `assert.Contains(t, text, "READY")` to `assert.Contains(t, text, "READ")`.
+  The new literal must be a nonempty proper substring of the old one. The
+  helper and variable must stay the same, and the hunk must show a nearby
+  string conversion such as `text := string(data)`. This avoids treating
+  changes to map keys or slice elements as weaker substring checks.
+
+Both require the same simple test command in a single session and exactly
+one completed edit with one numbered hunk, such as a Codex file update or
+a Claude Edit result with a structured patch. The original line number
+and path must match. A relaxation requires a single line replaced in place.
+The check reads recorded events only. It never
+opens a test file, downloads CI logs or executes the patch.
+
+Look for `"assertion_change": "removed"` or `"relaxed"` on the passing
+run in `facts.runs` and, when current, `facts.latest`. The minimized
+packet stores the category without paths, names, expressions or values.
+Missing evidence, including truncated output or an edit without line
+numbers, yields no advisory. Silence does not establish that an assertion
+survived. The old assertion may also have been incorrect or covered elsewhere.
+
 ### Check test claims against CI
 
 An agent often ends a session by saying the tests pass. Validation compares

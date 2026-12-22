@@ -424,6 +424,33 @@ class TestCodexImport(_Case):
         self.assertEqual(self.of(events, EventType.TOOL_RESULT)[0].data["result"], "found")
         self.assert_reviewable(CODEX_SID)
 
+    def test_codex_failed_command_and_line_numbered_edit_reach_review(self):
+        from agent_trace.reviewability import packet_checks
+
+        def item(at, **fields):
+            return _cx("event_msg", {"type": "item_completed", "turn_id": "t",
+                                     "item": {"id": f"id{at}", **fields}}, at)
+
+        command = dict(type="CommandExecution", command=["bash", "-lc", "pytest -q"], cwd="/work/repo")
+        failure = (
+            ">       assert len(seen) == 1\nE       assert 0 == 1\nE        +  where 0 = len([])\n\n"
+            "test_log.py:4: AssertionError\nFAILED test_log.py::test_filter - assert 0 == 1\n1 failed in 0.1s"
+        )
+        path = self.rollout(
+            item(1, **command, status="failed", exit_code=1, aggregated_output=failure),
+            item(2, type="FileChange", status="completed", changes=[{
+                "path": "/work/repo/test_log.py", "kind": {"type": "update", "movePath": None},
+                "diff": "@@ -4 +4 @@\n-    assert len(seen) == 1\n+    assert len(seen) >= 0\n",
+            }]),
+            item(3, **command, status="completed", exit_code=0, aggregated_output="1 passed in 0.1s"),
+        )
+        self.imported(path)
+        events = self.events(CODEX_SID)
+        self.assertEqual(len(self.of(events, EventType.ERROR)), 1)
+        checks = list(packet_checks(self.store.load_meta(CODEX_SID), events).values())
+        self.assertEqual(checks[-1][0].get("assertion_change"), "relaxed")
+        self.assertNotIn("test_log.py", json.dumps(checks))
+
     def test_failed_command_error_keeps_the_retry_count_in_review(self):
         from agent_trace.reviewability import packet_checks
 

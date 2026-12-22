@@ -222,17 +222,23 @@ def _counts(items: list[str], words: dict[str, str]) -> dict[str, int] | None:
     return counts
 
 
-def _pytest(text: str) -> _Summary:
+def _pytest_totals(text: str) -> tuple[dict[str, int] | None, bool]:
     lines = _lines(text)
     matches = [match for match in map(_PYTEST_LINE.match, lines) if match]
     if len(matches) != 1:
-        return None
+        return None, False
     gated = any(_PYTEST_GATE.search(line) for line in lines)
     if matches[0].group("items") == "no tests ran":
-        return None if gated else NoPass(0)
-    counts = _counts(matches[0].group("items").split(", "), _PYTEST_WORDS)
+        return {}, gated
+    return _counts(matches[0].group("items").split(", "), _PYTEST_WORDS), gated
+
+
+def _pytest(text: str) -> _Summary:
+    counts, gated = _pytest_totals(text)
     if counts is None:
         return None
+    if not counts:
+        return None if gated else NoPass(0)
     count = None
     if not gated and counts.keys() <= {"passed", "failed", "skipped", "warning"}:
         count = counts.get("passed", 0) + counts.get("failed", 0)
