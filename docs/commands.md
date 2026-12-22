@@ -1471,7 +1471,10 @@ is stored as the whole object, not just its streams, so `interrupted`, an exit
 code and any other field the agent sends are kept. Secrets are redacted in the
 object, field by field, before it is written as JSON. Then a result longer
 than 1000 characters keeps its first 1000 and `... (truncated)`, and an error
-keeps its first 500. Hooks in 0.121.1 and earlier stored an object as a
+normally keeps its first 500. For one [local Claude Code pytest
+failure](security.md#claude-code-pytest-errors), the preview can omit the
+setup banner to fit the failure and summary within that limit.
+Hooks in 0.121.1 and earlier stored an object as a
 Python `repr`, such as
 `{'stdout': 'hi', 'stderr': '', 'interrupted': False, 'isImage': False}`.
 Sessions recorded then keep that text, and readers that look inside a result,

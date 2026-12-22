@@ -296,6 +296,11 @@ foreground Bash call. A changed Bash description is allowed when the command
 and all execution options match. The report still attributes that outcome
 to the runner summary. Test-count comparisons still require recorded status.
 
+Plain pytest can use up an error preview before the traceback starts.
+The [local Claude Code hook](security.md#claude-code-pytest-errors) can
+omit the setup banner when the entire failure fits without it. For
+longer output, try `pytest -q --tb=short` on both runs.
+
 Claude Code can supply the line through `Edit.structuredPatch`. Codex can
 send an unnumbered `apply_patch`. At session end the [local Codex
 hook](security.md#codex-assertion-locations) can match it to a completed

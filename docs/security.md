@@ -78,6 +78,20 @@ ignores embedded grader messages and never executes workflow code. Keep the
 input file private. Counts in the report can reveal request volume, and
 file integrity checks alone cannot authenticate the producer.
 
+### Claude Code pytest errors
+
+A local Claude Code Bash failure can spend the entire 500-character
+preview on pytest setup. With default redaction enabled the hook can
+replace a recognized banner with `[pytest header omitted]` and keep the
+failure and its summary. This can include source lines and values beyond
+the first 500 characters of the original output. Review local errors
+before sharing traces.
+
+This applies only to a single, uninterrupted pytest assertion failure
+whose remaining text fits under 500 characters. The hook checks the
+whole error for secrets first. It skips this step for redacted output,
+errors over 65,536 characters, remote collectors and metadata-only capture.
+
 ### Codex assertion locations
 
 By default the local Codex `SessionEnd` hook can recover a missing line
