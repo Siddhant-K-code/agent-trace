@@ -2711,6 +2711,9 @@ agent-strace eval run [session-id]
 agent-strace eval compare <session-a> <session-b>
 agent-strace eval ci [session-id]
 agent-strace eval dataset auto [--name NAME] [--filter FILTER] [--since Nd] [--label TEXT]
+agent-strace eval dataset add --session ID [--label TEXT] [--dataset FILE]
+agent-strace eval dataset list [--dataset FILE]
+agent-strace eval dataset export [--dataset FILE]
 ```
 Gate the latest or selected session against named, raw-value criteria. The direct
 command exits `1` when a criterion fails or a score regresses beyond the allowed
@@ -2805,6 +2808,19 @@ that match `--filter` (default: `has-errors`) to
 `<trace-dir>/workspaces/<id>/datasets/NAME.jsonl` when `AGENT_STRACE_WORKSPACE`
 is set. `--dataset FILE` writes to a different path.
 `agent-strace optimize --dataset NAME` reads the same file.
+
+`eval dataset add` appends one entry for `--session` and prints
+`Added session ID to dataset FILE` to stderr. `--label` is optional.
+
+`eval dataset list` prints `entry_id`, `session_id` and the label, one entry per line.
+
+`eval dataset export` writes one JSON object per line to stdout, with
+`entry_id`, `session_id`, `label`, `added_at` (Unix seconds) and `scorers`.
+
+`add`, `list` and `export` default to `.agent-traces/datasets/default.jsonl`,
+relative to the current directory. `auto` writes to `<trace-dir>/datasets/NAME.jsonl`.
+The two match only when the trace store is the default `.agent-traces` in the
+current directory and `AGENT_STRACE_WORKSPACE` is not set.
 
 In `eval dataset auto`, `--since` is `N` or `Nd`, such as `7`, `7d` or `0.5d`.
 N is ASCII digits with at most one `.` between digits. `0d` selects nothing.

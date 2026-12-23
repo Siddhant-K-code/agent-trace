@@ -3494,12 +3494,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds_add = dataset_sub.add_parser("add", help="add a session to the dataset")
     p_ds_add.add_argument("--session", required=True, help="session ID to add")
     p_ds_add.add_argument("--label", default="", help="human-readable label")
-    p_ds_add.add_argument("--dataset", default=".agent-traces/datasets/default.jsonl")
+    p_ds_add.add_argument("--dataset", default=".agent-traces/datasets/default.jsonl",
+                          help="dataset file (default: .agent-traces/datasets/default.jsonl)")
     dataset_sub.add_parser("list", help="list dataset entries").add_argument(
-        "--dataset", default=".agent-traces/datasets/default.jsonl"
+        "--dataset", default=".agent-traces/datasets/default.jsonl",
+        help="dataset file (default: .agent-traces/datasets/default.jsonl)"
     )
     p_ds_export = dataset_sub.add_parser("export", help="export dataset to JSONL")
-    p_ds_export.add_argument("--dataset", default=".agent-traces/datasets/default.jsonl")
+    p_ds_export.add_argument("--dataset", default=".agent-traces/datasets/default.jsonl",
+                             help="dataset file (default: .agent-traces/datasets/default.jsonl)")
     p_ds_auto = dataset_sub.add_parser("auto", help="auto-populate dataset from sessions by signal filter")
     p_ds_auto.add_argument("--name", default="default",
                            help="dataset name, written to datasets/NAME.jsonl in the trace "
