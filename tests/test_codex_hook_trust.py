@@ -47,10 +47,10 @@ class TestCodexHookTrust(unittest.TestCase):
         self.args = argparse.Namespace(cli="codex", verify=True, redact=False, no_redact=False)
         self.hooks = _codex_hooks_config(self.args)["hooks"]
 
-    def _verify(self, toml, *, expected_status=0):
+    def _verify(self, toml, *, expected_status=0, invalid_file=False, **extra):
         config = self.home / "config.toml"
         config.write_text(toml, encoding="utf-8")
-        self.path.write_text(json.dumps({"hooks": self.hooks}), encoding="utf-8")
+        self.path.write_text(json.dumps({"hooks": self.hooks, **extra}), encoding="utf-8")
         before = {p: p.read_bytes() for p in self.home.iterdir()}
         output = io.StringIO()
         probe = subprocess.CompletedProcess([], 0, f"agent-strace {__version__}\n", "")
@@ -62,8 +62,13 @@ class TestCodexHookTrust(unittest.TestCase):
             contextlib.redirect_stderr(output),
         ):
             self.assertEqual(cmd_setup(self.args), expected_status)
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], ["/bin/agent-strace", "--version"])
+        if invalid_file:
+            run.assert_not_called()
+            self.assertNotIn("Trusted:", output.getvalue())
+            self.assertNotIn("Configured:", output.getvalue())
+        else:
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["/bin/agent-strace", "--version"])
         self.assertEqual({p: p.read_bytes() for p in self.home.iterdir()}, before)
         self.assertNotIn("sha256:", output.getvalue())
         return output.getvalue()
@@ -74,6 +79,46 @@ class TestCodexHookTrust(unittest.TestCase):
             f'trusted_hash = "sha256:{value}"\n'
             for name, value in list(_HASHES.items())[:count]
         )
+
+    def test_bad_sibling_prevents_a_false_all_trusted_result(self):
+        for field, entry in (
+            ("command", {"type": "command", "command": 123}),
+            ("timeout", {"type": "command", "command": "unrelated-private-command", "timeout": "5"}),
+            ("async", {"type": "command", "command": "unrelated-private-command", "async": None}),
+            ("type", {"command": "unrelated-private-command"}),
+            ("input", {"type": "mcp_tool", "server": "s", "tool": "t", "input": None}),
+            ("input", {"type": "mcp_tool", "server": "s", "tool": "t", "input": {"x": [None]}}),
+        ):
+            with self.subTest(field=field):
+                self.hooks["PreToolUse"][0]["hooks"][1:] = [entry]
+                text = self._verify(self._approvals(), expected_status=1, invalid_file=True)
+                self.assertIn(f"PreToolUse[0].hooks[1].{field}", text)
+                self.assertNotIn("unrelated-private-command", text)
+
+    def test_malformed_user_file_is_diagnosed_before_reporting_trust(self):
+        for extra in ({"note": "ignored?"}, {"description": 1}):
+            text = self._verify(self._approvals(), expected_status=1, invalid_file=True, **extra)
+            self.assertIn("Invalid Codex hooks structure", text)
+        self.hooks["PreToolUse"][0]["hooks"][0]["timeout"] = "5"
+        text = self._verify(self._approvals(), expected_status=1, invalid_file=True)
+        self.assertIn("PreToolUse[0].hooks[0].timeout", text)
+        self.hooks["PreCompact"] = [{"matcher": 123}]
+        self.hooks["PreToolUse"][0]["hooks"][0].pop("timeout")
+        text = self._verify(self._approvals(), expected_status=1, invalid_file=True)
+        self.assertIn("PreCompact[0].matcher", text)
+
+    def test_valid_siblings_and_ignored_matcher_preserve_approvals(self):
+        self.hooks["PostModelRequest"][0]["matcher"] = "ignored"
+        self.hooks["PreToolUse"][0]["hooks"][0]["timeout"] = None
+        self.hooks["PreCompact"] = [{"matcher": None, "hooks": [
+            {"type": "command", "command": "unrelated-private-command", "timeout": 5},
+            {"type": "mcp_tool", "server": "s", "tool": "t", "input": {"foo": True}},
+        ]}]
+        self.hooks["FutureEvent"] = {"different": "format"}
+        text = self._verify(self._approvals(), description="user hooks")
+        self.assertNotIn("unrelated-private-command", text)
+        if setup_verify._tomllib is not None:
+            self.assertIn("Trusted: 9/9", text)
 
     @unittest.skipIf(setup_verify._tomllib is None, "saved approvals require tomllib")
     def test_missing_events_still_fail_even_when_every_installed_hook_is_trusted(self):

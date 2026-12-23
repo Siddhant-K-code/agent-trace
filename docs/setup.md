@@ -345,7 +345,9 @@ files, run `agent-strace setup --cli codex --verify`. It checks that
 `hooks.json` in the directory Codex reads (`$CODEX_HOME`, or `~/.codex` when
 `CODEX_HOME` is unset or empty) is valid and
 contains the generated commands expected by this agent-trace version. Unrelated
-user hooks are allowed. It also verifies that `agent-strace` is on `PATH`
+user hooks are allowed. A malformed command in the same file can prevent
+Codex from loading **all** hooks. If verification names an invalid field,
+fix that entry before checking trust. It also verifies that `agent-strace` is on `PATH`
 and that its `--version` output matches this installation, and returns non-zero
 for missing/stale config, hooks disabled in `config.toml`, a set `CODEX_HOME`
 that is not an existing directory, missing executable or version mismatch.

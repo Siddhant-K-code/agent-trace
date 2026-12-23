@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
-from .codex_hook_trust import saved_hook_status
+from .codex_hook_trust import invalid_hook_field, saved_hook_status
 from .fileutil import split_lf_lines
 
 try:
@@ -26,8 +26,8 @@ _REDACTION_PREFIXES = {
     "AGENT_TRACE_NO_REDACT=1 ": "no-redact",
 }
 _MATCH_ALL = (None, "", "*", ".*")
-# Codex and Claude Code ignore matchers on these events.
-_IGNORED_MATCHER_EVENTS = ("Stop", "UserPromptSubmit")
+# PostModelRequest is Codex-only. Both providers ignore Stop and UserPromptSubmit matchers.
+_IGNORED_MATCHER_EVENTS = ("Stop", "UserPromptSubmit", "PostModelRequest")
 _AGENTTRACE_COMMAND = "agent-strace hook "
 # setup --global marks its hooks with this argument; verification compares them as unmarked.
 _USER_SCOPE_COMMAND = "agent-strace hook --scope user "
@@ -818,8 +818,8 @@ def verify_codex_setup(
 ) -> tuple[bool, list[str]]:
     """Verify the correct event, command, and type exactly once, without writes.
 
-    Only installed agent-trace entries are inspected; arbitrary user hooks and
-    documented Codex fields on handlers remain valid. When config_path is
+    Check the file structure before comparing agent-trace commands. A malformed
+    sibling hook can prevent Codex from loading the file. When config_path is
     given, its [features] table must not disable Codex hooks. When plugins
     holds enabled agent-trace Codex plugins (see find_codex_plugins), the hooks
     of the first one are checked instead of hooks_path, and warnings gets a
@@ -847,10 +847,21 @@ def verify_codex_setup(
             problems.append(f"Cannot read valid Codex hooks JSON at {hooks_path}: {exc}")
             return False, problems
 
-        hooks = installed.get("hooks") if isinstance(installed, dict) else None
-        if not isinstance(hooks, dict):
-            problems.append(f"Invalid Codex hooks structure in {hooks_path}: missing hooks object.")
+        hooks = _codex_hooks_map(installed)
+        if hooks is None or "hooks" not in installed:
+            problems.append(
+                f"Invalid Codex hooks structure in {hooks_path}. Expected a hooks object "
+                "and only an optional description string."
+            )
             return False, problems
+
+    invalid = invalid_hook_field(hooks)
+    if invalid:
+        problems.append(
+            f"Invalid Codex hook field at hooks.{invalid}. Codex can skip the whole file. "
+            "Correct the field and run verification again."
+        )
+        return False, problems
 
     hook_problems, modes, missing = _check_agenttrace_hooks(hooks, expected, "Codex")
     executable_problems, executable = _check_executable(version, "Codex")
