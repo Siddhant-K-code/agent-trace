@@ -656,6 +656,15 @@ class TestProviderKeys(unittest.TestCase):
         self.assert_redacted("HF_TOKEN=" + HF_KEY, "HF_TOKEN=" + marker)
         self.assert_redacted("Bearer " + HF_KEY, "Bearer " + marker)
 
+    def test_pypi_token(self):
+        marker = redaction_marker("pypi-token")
+        for header in ("AgEIcHlwaS5vcmc", "AgENdGVzdC5weXBpLm9yZw"):
+            token = "pypi" + "-" + header + "A1b2_-" * 15
+            with self.subTest(header):
+                self.assert_redacted("TWINE_PASSWORD=" + token, "TWINE_PASSWORD=" + marker)
+        self.assert_redacted("pypi" + "-AgE" + "A1b2_" * 10, marker)
+        self.assert_redacted("-pypi" + "-AgE" + "A1b2_" * 10, "-" + marker)
+
     def test_prefix_inside_a_longer_identifier_is_kept(self):
         cases = (
             "risk_" + "live_" + STRIPE_BODY,
@@ -667,6 +676,8 @@ class TestProviderKeys(unittest.TestCase):
             "x" + "gl" + "pat-" + "Ab_-" * 5,
             "x" + NPM_KEY,
             "a" + HF_KEY,
+            "xpypi" + "-AgE" + "A1b2_" * 10,
+            "pypi-release-notes",
         )
         for text in cases:
             with self.subTest(text):
@@ -683,6 +694,7 @@ class TestProviderKeys(unittest.TestCase):
             "npm 35": NPM_KEY[:-1],
             "npm 37": NPM_KEY + "Z",
             "huggingface 29": HF_KEY[:-3],
+            "pypi 49": "pypi" + "-AgE" + "A1b2_" * 9 + "A1b2",
         }
         for name, text in cases.items():
             with self.subTest(name):
@@ -694,6 +706,7 @@ class TestProviderKeys(unittest.TestCase):
         cases = {
             "google-api-key": "AI" + "za" + "Sy" + "key-" + "A1b2" * 7 + "Q",
             "gitlab-token": "gl" + "pat-" + "sk-" + "A1b2" * 6,
+            "pypi-token": "pypi" + "-AgE" + "key-" + "A1b2" * 15,
         }
         for kind, token in cases.items():
             with self.subTest(kind):
@@ -958,6 +971,7 @@ class TestPatternCost(unittest.TestCase):
             "short npm tokens": ("npm" + "_" + "a" * 35 + "_") * (n // 40),
             "xhf_ words": ("xhf" + "_" + "a" * 29) * (n // 33),
             "hf_ run": ("hf" + "_") * (n // 3),
+            "pypi- run": ("pypi" + "-") * (n // 5),
             "-sk_live_ run": ("-sk_" + "live_") * (n // 9),
             "-sk_org_ run": ("-sk_" + "org_") * (n // 8),
             "short Stripe org keys": (
