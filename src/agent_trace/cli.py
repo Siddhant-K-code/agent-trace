@@ -1929,6 +1929,42 @@ def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) ->
         )
 
 
+def _report_codex_trust(details: dict, out: TextIO, *, plugin: bool, live: bool) -> None:
+    """Report saved approvals separately from static setup and observed events."""
+    out.write(f"Configured: {details['event_count']}/{details['event_total']} events")
+    if not details["event_count"]:
+        out.write("\n")
+        return
+    out.write(f", redaction: {details['redaction']}\n")
+    statuses = details.get("hook_trust")
+    if plugin:
+        out.write("Trusted: unknown (plugin trust also depends on plugin contents).\n")
+        if not details["missing_events"]:
+            out.write("Trust the plugin hooks after every plugin install or update.\n")
+    elif not statuses or all(status == "unknown" for status in statuses.values()):
+        out.write("Trusted: unknown (unable to compare saved user approvals).\n")
+    else:
+        approval_count = sum(1 for status in statuses.values() if status == "trusted")
+        installed_count = details["event_count"]
+        out.write(
+            f"Trusted: {approval_count}/{installed_count} confirmed and enabled in user config.\n"
+        )
+        if approval_count == installed_count:
+            return
+        for status, label in (
+            ("untrusted", "Needs review"),
+            ("modified", "Changed since approval"),
+            ("disabled", "Disabled"),
+            ("unknown", "Unknown trust"),
+        ):
+            events = [event for event, value in statuses.items() if value == status]
+            if events:
+                out.write(f"{label}: {', '.join(events)}\n")
+    # Live verification and missing-hook diagnostics include their own guidance.
+    if not live and not details["missing_events"]:
+        out.write(f"{CODEX_TRUST_GUIDANCE}\n")
+
+
 def _report_codex_hooks(changed: list[str] | None) -> None:
     """Show the same trust and capture steps for regular and global setup."""
     sys.stderr.write("\nCodex hook checklist\n")
@@ -2483,30 +2519,22 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         plugin_files = ", ".join(str(path) for path in plugins[0].hooks_files) if plugins else ""
         if ok:
             if plugins:
-                checked = f"plugin:     {plugins[0].key} ({plugins[0].root})\nhooks:      {plugin_files} "
-                trust = "Trust the plugin hooks after every plugin install or update."
+                checked = f"plugin:     {plugins[0].key} ({plugins[0].root})\nhooks:      {plugin_files}"
             else:
-                checked = f"hooks:      {hooks_path} "
-                trust = (
-                    "Hooks that setup added or changed since your last review, "
-                    "such as PostModelRequest, need trusting."
-                )
+                checked = f"hooks:      {hooks_path}"
             sys.stdout.write(
                 "Codex static hook setup verified.\n"
-                f"{checked}"
-                f"({details['event_count']}/{details['event_total']} events, "
-                f"redaction: {details['redaction']})\n"
+                f"{checked}\n"
                 f"config:     {config_path} ({details['hooks_feature']})\n"
                 f"executable: {details['executable']} ({details['version']})\n"
                 "Not checked: Codex profiles, -c overrides, and project, system, "
                 "or managed config layers.\n"
-                f"Not checked: hook trust. {trust}\n"
-                f"{CODEX_TRUST_GUIDANCE}\n"
-                "This check does not prove that Codex captured an event.\n"
             )
+            _report_codex_trust(details, sys.stdout, plugin=bool(plugins), live=live)
             if live:
                 return _verify_live_capture(args, "codex")
             sys.stdout.write(
+                "Live capture: not checked. Static setup does not prove that Codex recorded a session.\n"
                 "Finish a new session here, then run agent-strace setup --cli codex --verify --live\n"
             )
             return 0
@@ -2516,7 +2544,9 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             )
         for message in messages:
             sys.stderr.write(f"Setup verification failed: {message}\n")
-        if any(": missing " in message for message in messages):
+        if "event_count" in details:
+            _report_codex_trust(details, sys.stderr, plugin=bool(plugins), live=live)
+        if details.get("missing_events"):
             if plugins:
                 key = plugins[0].key
                 sys.stderr.write(
@@ -3079,8 +3109,8 @@ def build_parser() -> argparse.ArgumentParser:
                               "opencode installs an OpenCode plugin; neither is part of all "
                               "without --global")
     p_setup.add_argument("--verify", action="store_true",
-                         help="verify installed hooks without changing files: Codex user-level "
-                              "hooks and the config.toml hooks feature flag, or Claude Code "
+                         help="verify installed hooks without changing files: Codex user or plugin "
+                              "hooks, the hooks feature flag and saved user approvals, or Claude Code "
                               "settings files (requires --cli codex or --cli claude); with "
                               "--global, report which hooks record in this folder for each agent")
     p_setup.add_argument(

@@ -129,6 +129,10 @@ versions are cached, that is `local` if present, else the newest. The output
 names the plugin and the file it checked. The `[features]` hooks flag and the
 `agent-strace` executable are checked as for manual hooks.
 
+The check reports `Trusted: unknown` for the plugin. Codex can tie trust
+to the entire plugin, so a matching command alone cannot confirm approval.
+[Review the plugin hooks in Codex](#trust-the-hooks) after each update.
+
 If the plugin is missing hooks, the check fails and says how to update the
 plugin. If `$CODEX_HOME/hooks.json` also has agent-trace hooks, the check warns
 that every event is recorded twice. The warning alone does not fail the check.

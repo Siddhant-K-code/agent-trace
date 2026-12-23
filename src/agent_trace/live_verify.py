@@ -235,7 +235,6 @@ def format_live_capture_text(result: LiveCaptureVerification, out: TextIO) -> No
         out.write(
             "Model requests: none recorded. PostModelRequest requires Codex 0.164.0 "
             "or later and must be trusted.\n"
-            f"{CODEX_TRUST_GUIDANCE}\n"
         )
 
     observed = [

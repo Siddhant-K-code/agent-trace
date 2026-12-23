@@ -167,6 +167,8 @@ class LiveSetupVerifyTests(unittest.TestCase):
         self.assertEqual((status, err), (0, ""))
         for expected in (
             "Codex static hook setup verified.",
+            "Configured: 9/9",
+            "Trusted: 0/9",
             f"hooks:      {self.hooks_path}",
             "executable: /bin/agent-strace",
             "Capture evidence: observed",
@@ -188,6 +190,7 @@ class LiveSetupVerifyTests(unittest.TestCase):
         for gap in gaps:
             self.assertIn(f"  - {gap}", out)
         self.assertNotIn("claude-newest-session", out)
+        self.assertNotIn("Live capture: not checked", out)
 
     def test_codex_session_without_model_requests_gets_a_trust_note(self):
         self._write_session("codex-no-usage-session", "codex", 100)
@@ -198,7 +201,7 @@ class LiveSetupVerifyTests(unittest.TestCase):
             "or later and must be trusted",
             out,
         )
-        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", out)
+        self.assertEqual(out.count("Settings > Hooks in the Codex app or /hooks in the CLI"), 1)
 
         self._write_session(
             "codex-usage-session",
