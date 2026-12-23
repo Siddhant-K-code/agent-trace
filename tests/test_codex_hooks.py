@@ -290,6 +290,8 @@ class TestCodexSetup(unittest.TestCase):
 
         self.assertTrue(hooks_path.exists())
         self.assertFalse(backup_path.exists())
+        self.assertNotIn("run cp ", err.getvalue())
+        self.assertNotIn(str(backup_path), err.getvalue())
         self.assertIn(
             f"No existing OpenAI Codex hooks config to back up at {hooks_path}",
             err.getvalue(),
@@ -318,6 +320,7 @@ class TestCodexSetup(unittest.TestCase):
             cmd_setup(args)
 
         self.assertEqual(backup_path.read_bytes(), original_bytes)
+        self.assertIn(f"cp {backup_path} {hooks_path}", err.getvalue())
         self.assertIn(
             f"Preserved existing OpenAI Codex hooks backup (not overwritten): {backup_path}",
             err.getvalue(),

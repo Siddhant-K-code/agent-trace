@@ -30,7 +30,8 @@ CODEX_TRUST_GUIDANCE = (
 )
 CODEX_CAPTURE_GUIDANCE = (
     f"{CODEX_TRUST_GUIDANCE}\n"
-    "Run a harmless prompt in a new session, then end it. From the same directory, run\n"
+    "Run a harmless prompt in a new session in your Git repository, then end it.\n"
+    "From the same directory, run\n"
     "  agent-strace setup --cli codex --verify --live\n"
     "Check that the reported session is the one you just finished."
 )
