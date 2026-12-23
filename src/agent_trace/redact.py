@@ -7,7 +7,7 @@ markers such as [REDACTED:api-key].
 Patterns detected:
   - API keys: sk-*, sk-proj-*, sk-svcacct-*, sk-admin-*, sk-None-*,
     sk-ant-*, ghp_*, gho_*, ghu_*, ghs_*, ghr_*, github_pat_*,
-    xox[bpras]-*, AKIA*, key-*, token-*, Bearer *
+    xox[bpras]-*, AKIA*, ASIA*, key-*, token-*, Bearer *
   - Provider keys: Stripe sk_live_*, sk_test_*, rk_live_*, rk_test_*,
     sk_org_*, whsec_* (not the public pk_*), Google AIza*, GitLab glpat-*,
     glptt-*, gldt-*, glrt-*, glcbt-* and the other documented gl*- prefixes,
@@ -386,6 +386,10 @@ SECRET_PATTERNS = [
     SecretPattern(
         "huggingface-token",
         re.compile(r"hf_(?<![A-Za-z0-9_-]hf_)[0-9A-Za-z]{30,}"),
+    ),
+    SecretPattern(
+        "aws-access-key",
+        re.compile(r"ASIA(?<![A-Za-z0-9_-]ASIA)[0-9A-Z]{16}"),
     ),
     SecretPattern("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
     # The lookbehind sits after "sk-" so the regex keeps its literal prefix.

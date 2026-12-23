@@ -43,7 +43,7 @@ Detected patterns:
 |---|---|
 | OpenAI API keys | `sk-proj-*`, `sk-svcacct-*`, `sk-admin-*`, `sk-None-*`, and older `sk-*` keys |
 | GitHub tokens | `ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`, `github_pat_*` |
-| AWS credentials | `AKIA*`, `aws_secret_access_key` |
+| AWS credentials | `AKIA*`, `ASIA*`, `aws_secret_access_key` |
 | Anthropic API keys | `sk-ant-*` |
 | Slack tokens | `xox*` |
 | Stripe keys | Secret and restricted keys `sk_live_*`, `sk_test_*`, `rk_live_*`, `rk_test_*` with 24 or more letters or digits after the prefix. Organization keys `sk_org_*` with 24 or more letters or digits, after an optional short segment such as `live_`. Webhook signing secrets `whsec_*` with 32 or more letters, digits, `+` or `/`, and up to two `=`. Publishable keys (`pk_live_*`, `pk_test_*`) are public and are kept. |
