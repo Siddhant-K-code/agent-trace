@@ -7,7 +7,7 @@ markers such as [REDACTED:api-key].
 Patterns detected:
   - API keys: sk-*, sk-proj-*, sk-svcacct-*, sk-admin-*, sk-None-*,
     sk-ant-*, ghp_*, gho_*, ghu_*, ghs_*, ghr_*, github_pat_*,
-    xox[bpras]-*, AKIA*, key-*, token-*, Bearer *
+    xox[bpras]-*, AKIA*, ASIA*, key-*, token-*, Bearer *
   - Provider keys: Stripe sk_live_*, sk_test_*, rk_live_*, rk_test_*,
     sk_org_*, whsec_* (not the public pk_*), Google AIza*, GitLab glpat-*,
     glptt-*, gldt-*, glrt-*, glcbt-* and the other documented gl*- prefixes,
@@ -344,8 +344,9 @@ SECRET_PATTERNS = [
     # their bodies. Each lookbehind sits after the prefix so the regex keeps
     # its literal prefix. Stripe publishable keys (pk_) are public.
     # A letter, digit or "_" before the prefix stops a match. A "-" stops it
-    # only before the short prefixes AIza, npm_, hf_, hvs., hvb. and hvr.: the longer ones
-    # match after "-", as in x-sk_live_ or a removed diff line.
+    # only before the short prefixes AIza, npm_, hf_, ASIA, hvs., hvb. and
+    # hvr.: the longer ones match after "-", as in x-sk_live_ or a removed
+    # diff line.
     SecretPattern(
         "stripe-key",
         re.compile(r"[rs]k_(?<![A-Za-z0-9_][rs]k_)(?:live|test)_[0-9A-Za-z]{24,}"),
@@ -386,6 +387,10 @@ SECRET_PATTERNS = [
     SecretPattern(
         "huggingface-token",
         re.compile(r"hf_(?<![A-Za-z0-9_-]hf_)[0-9A-Za-z]{30,}"),
+    ),
+    SecretPattern(
+        "aws-access-key",
+        re.compile(r"ASIA(?<![A-Za-z0-9_-]ASIA)[0-9A-Z]{16}"),
     ),
     SecretPattern(
         "vault-token",

@@ -43,7 +43,7 @@ Detected patterns:
 |---|---|
 | OpenAI API keys | `sk-proj-*`, `sk-svcacct-*`, `sk-admin-*`, `sk-None-*`, and older `sk-*` keys |
 | GitHub tokens | `ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`, `github_pat_*` |
-| AWS credentials | `AKIA*`, `aws_secret_access_key` |
+| AWS credentials | `AKIA*`, `ASIA*`, `aws_secret_access_key` |
 | Anthropic API keys | `sk-ant-*` |
 | Slack tokens | `xox*` |
 | Stripe keys | Secret and restricted keys `sk_live_*`, `sk_test_*`, `rk_live_*`, `rk_test_*` with 24 or more letters or digits after the prefix. Organization keys `sk_org_*` with 24 or more letters or digits, after an optional short segment such as `live_`. Webhook signing secrets `whsec_*` with 32 or more letters, digits, `+` or `/`, and up to two `=`. Publishable keys (`pk_live_*`, `pk_test_*`) are public and are kept. |
@@ -64,7 +64,7 @@ Detected patterns:
 
 In the Python decorator, keywords collected by a `**kwargs` parameter are stored as an object, so a key-named keyword such as `password` is redacted. A dict passed as one argument is stored as repr text, so its keys are not matched.
 
-Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token`, `huggingface-token` and `vault-token`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_`, `hf_`, `hvs.`, `hvb.` and `hvr.`, which can appear by chance after a `-` inside other tokens. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
+Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token`, `huggingface-token` and `vault-token`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_`, `hf_`, `ASIA`, `hvs.`, `hvb.` and `hvr.`, which can appear by chance after a `-` inside other tokens. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
 
 For capture without prompts, responses, or tool input and output, use `agent-strace hook --metadata-only`, which `setup --managed` configures. See [Platform-team install](platform-install.md).
 

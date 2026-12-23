@@ -42,6 +42,14 @@ class TestRedactValue(unittest.TestCase):
         result = redact_value("AKIAIOSFODNN7EXAMPLE")
         self.assertEqual(result, redaction_marker("aws-access-key"))
 
+    def test_aws_temporary_key(self):
+        temp_key = "AS" + "IA" + "IOSFODNN7EXAMPLE"
+        self.assertEqual(redact_value(temp_key), redaction_marker("aws-access-key"))
+        self.assertEqual(
+            redact_value("AWS_ACCESS_KEY_ID=" + temp_key),
+            "AWS_ACCESS_KEY_ID=" + redaction_marker("aws-access-key"),
+        )
+
     def test_bearer_token(self):
         result = redact_value("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test")
         self.assertIn(redaction_marker("bearer-token"), result)
@@ -674,6 +682,7 @@ class TestProviderKeys(unittest.TestCase):
             "x" + "gl" + "pat-" + "Ab_-" * 5,
             "x" + NPM_KEY,
             "a" + HF_KEY,
+            "a" + "AS" + "IA" + "IOSFODNN7EXAMPLE",
             "a" + "hv" + "s." + "A1b2_-" * 16,
         )
         for text in cases:
@@ -691,6 +700,7 @@ class TestProviderKeys(unittest.TestCase):
             "npm 35": NPM_KEY[:-1],
             "npm 37": NPM_KEY + "Z",
             "huggingface 29": HF_KEY[:-3],
+            "aws temp 15": "AS" + "IA" + "IOSFODNN7EXAMPL",
             "vault 23": "hv" + "s." + "A1b2" * 5 + "Q23",
         }
         for name, text in cases.items():
@@ -967,6 +977,7 @@ class TestPatternCost(unittest.TestCase):
             "short npm tokens": ("npm" + "_" + "a" * 35 + "_") * (n // 40),
             "xhf_ words": ("xhf" + "_" + "a" * 29) * (n // 33),
             "hf_ run": ("hf" + "_") * (n // 3),
+            "ASIA run": ("AS" + "IA") * (n // 4),
             "vault run": ("hv" + "s.") * (n // 4),
             "-sk_live_ run": ("-sk_" + "live_") * (n // 9),
             "-sk_org_ run": ("-sk_" + "org_") * (n // 8),
