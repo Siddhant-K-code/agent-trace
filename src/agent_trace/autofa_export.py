@@ -37,6 +37,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .correlation import correlate_tool_events
@@ -46,6 +47,10 @@ from .pairing import event_model
 SCHEMA_VERSION = "agent-strace-autofa/0"
 BENCHMARK = "agent-strace"
 LABELS = ("pass", "fail")
+LABEL_SOURCES = ("review",)
+# The side file --label-from review writes when no --output names one. It sits
+# in the current directory then, and updates one entry per problem_id.
+CHECKS_FILENAME = "autofa-checks.json"
 # A str never holds a valid surrogate pair as two code points, so any
 # surrogate code point is a lone one, which UTF-8 cannot encode.
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
@@ -62,6 +67,9 @@ class ExportSummary:
     replaced: Counter[str] = field(default_factory=Counter)
     results_on_calls: int = 0
     label: str | None = None
+    label_from: str | None = None
+    label_reason: str = ""
+    checks_file: str = ""
 
     @property
     def total_steps(self) -> int:
@@ -329,11 +337,103 @@ def session_to_autofa(
     return line.encode("utf-8") + b"\n", summary
 
 
+def integrity_facts(
+    events: Sequence[TraceEvent], meta: SessionMeta | None = None,
+) -> dict[str, Any]:
+    """Return the session's integrity facts that withhold a ``pass`` label.
+
+    The checks that produce them are not built yet: #839 (a retry that weakened
+    the tests) and #850 (whether a pass can be trusted). This is the one
+    function to extend; any fact it returns stops :func:`review_checks` from
+    labelling the row ``pass`` and is recorded in the row's checks.
+    """
+    return {}
+
+
+def review_checks(
+    findings: Sequence[Any], integrity: Mapping[str, Any] | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """Map review findings to an AutoFA label and the row's ``checks`` record.
+
+    Validation ``present`` at ``medium`` or ``high`` confidence is ``pass`` when
+    no integrity fact is present; ``missing`` or ``partial`` is ``fail``; an
+    ``inconclusive`` finding, or a ``present`` one at ``low`` confidence, gives
+    no label and records the reason. ``findings`` are the ``review`` findings
+    (objects with name, status, confidence and detail).
+    """
+    facts = dict(integrity or {})
+    entries: list[dict[str, Any]] = []
+    validation = None
+    for finding in findings:
+        entries.append({
+            "name": finding.name,
+            "status": finding.status,
+            "confidence": finding.confidence,
+        })
+        if finding.name == "validation":
+            validation = finding
+    label: str | None = None
+    reason = ""
+    if validation is None:
+        reason = "review returned no Validation finding"
+    elif validation.status in ("missing", "partial"):
+        label = "fail"
+    elif validation.status == "present":
+        if validation.confidence in ("medium", "high"):
+            if facts:
+                reason = "integrity facts withheld pass: " + ", ".join(sorted(facts))
+            else:
+                label = "pass"
+        else:
+            reason = f"Validation present at {validation.confidence} confidence"
+    else:
+        reason = validation.detail or f"Validation {validation.status}"
+    checks: dict[str, Any] = {
+        "label": label,
+        "findings": entries,
+        "integrity": facts,
+    }
+    if label is None:
+        checks["reason"] = reason
+    return label, checks
+
+
+def checks_path_for(output_path: str) -> str:
+    """Return the side file path for checks: next to --output, else the cwd."""
+    if not output_path:
+        return CHECKS_FILENAME
+    return str(Path(output_path).with_suffix(".checks.json"))
+
+
+def write_checks(path: str | Path, problem_id: str, checks: Mapping[str, Any]) -> None:
+    """Merge one session's checks into the side file, keyed by ``problem_id``."""
+    target = Path(path)
+    existing: dict[str, Any] = {}
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ValueError("existing checks file is not valid JSON") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError("existing checks file must be a JSON object keyed by problem_id")
+        existing = loaded
+    existing[problem_id] = dict(checks)
+    target.write_text(
+        json.dumps(existing, ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
 def summary_lines(summary: ExportSummary) -> str:
     """Return the lines ``export`` prints to stderr after writing the row."""
     total = summary.total_steps
     noun = "step" if total == 1 else "steps"
-    label = summary.label or "none (outcome unknown to AutoFA)"
+    if summary.label is not None:
+        label = summary.label + (f" (from {summary.label_from})" if summary.label_from else "")
+    elif summary.label_from:
+        label = f"none (from {summary.label_from}: {summary.label_reason or 'no label'})"
+    else:
+        label = "none (outcome unknown to AutoFA)"
     lines = f"  1 row, {total} {noun}, label: {label}\n"
     if summary.steps:
         parts = sorted(summary.steps.items(), key=lambda item: (-item[1], item[0]))
@@ -344,11 +444,13 @@ def summary_lines(summary: ExportSummary) -> str:
                 text += f" ({summary.results_on_calls} with their result or error)"
             shown.append(text)
         lines += "  Steps: " + ", ".join(shown) + "\n"
-    if summary.label is None:
+    if summary.label is None and not summary.label_from:
         lines += (
             "  Pass --label pass or --label fail to set is_correct; discovery needs "
             "failed rows\n"
         )
+    if summary.checks_file:
+        lines += f"  Checks: {summary.checks_file} (keyed by problem_id)\n"
     if summary.replaced:
         parts = sorted(summary.replaced.items())
         lines += "  Replaced: " + ", ".join(f"{name} {count}" for name, count in parts) + "\n"
@@ -360,9 +462,15 @@ def summary_lines(summary: ExportSummary) -> str:
 
 __all__ = [
     "BENCHMARK",
+    "CHECKS_FILENAME",
     "ExportSummary",
+    "LABEL_SOURCES",
     "LABELS",
     "SCHEMA_VERSION",
+    "checks_path_for",
+    "integrity_facts",
+    "review_checks",
     "session_to_autofa",
     "summary_lines",
+    "write_checks",
 ]
