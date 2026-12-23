@@ -97,6 +97,23 @@ class TestIsSensitive(unittest.TestCase):
     def test_secrets_yaml_is_sensitive(self):
         self.assertTrue(_is_sensitive("secrets.yaml"))
 
+    def test_absolute_and_uri_sensitive_paths(self):
+        for path in (
+            ".aws/credentials",
+            "/Users/me/.aws/credentials",
+            "/home/me/.ssh/config",
+            "/repo/.github/workflows/release.yml",
+            r"C:\Users\me\.aws\credentials",
+            "file:///Users/me/.aws/credentials",
+            "/repo/.env",
+        ):
+            self.assertTrue(_is_sensitive(path), path)
+        for path in (
+            "/Users/me/notaws/credentials",
+            "/Users/me/x.aws/credentials",
+        ):
+            self.assertFalse(_is_sensitive(path), path)
+
 
 class TestCmdMatches(unittest.TestCase):
     def test_exact(self):
