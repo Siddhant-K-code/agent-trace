@@ -85,8 +85,10 @@ def is_sensitive_path(path: str) -> bool:
     if _glob_match(path, SENSITIVE_PATTERNS):
         return True
     norm_path = path.replace("\\", "/")
+    name = norm_path.rsplit("/", 1)[-1]
     return any(
         fnmatch.fnmatch(norm_path, "*/" + pat.replace("\\", "/"))
-        for pat in SENSITIVE_PATTERNS
         if "/" in pat
+        else fnmatch.fnmatch(name, pat)
+        for pat in SENSITIVE_PATTERNS
     )

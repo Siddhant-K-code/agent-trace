@@ -114,6 +114,22 @@ class TestIsSensitive(unittest.TestCase):
         ):
             self.assertFalse(_is_sensitive(path), path)
 
+    def test_windows_exact_name_sensitive_paths(self):
+        for path in (
+            r"C:\repo\.env.local",
+            r"C:\Users\me\.netrc",
+            r"D:\work\id_rsa",
+            r"C:\repo\secrets.json",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(_is_sensitive(path))
+        for path in (
+            r"C:\repo\notes.env.txt",
+            r"C:\repo\environment.md",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(_is_sensitive(path))
+
 
 class TestCmdMatches(unittest.TestCase):
     def test_exact(self):
