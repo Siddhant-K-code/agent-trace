@@ -82,7 +82,7 @@ def _match_parts(path_parts: list[str], pat_parts: list[str]) -> bool:
 
 def is_sensitive_path(path: str) -> bool:
     """Return True when ``path`` matches a sensitive-file glob pattern."""
-    if _glob_match(path, SENSITIVE_PATTERNS):
+    if _glob_match(path.replace("\\", "/"), SENSITIVE_PATTERNS):
         return True
     norm_path = path.replace("\\", "/")
     return any(

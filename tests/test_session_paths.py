@@ -101,6 +101,15 @@ class TestSessionPaths(unittest.TestCase):
         self.assertEqual(shell_writes(call, cwd), ["out.txt"])
 
 
+class TestSensitivePathsWindowsFix(unittest.TestCase):
+    def test_windows_paths_on_posix(self):
+        from agent_trace.sensitive_paths import is_sensitive_path
+        self.assertTrue(is_sensitive_path(r"C:\repo\.env.local"))
+        self.assertTrue(is_sensitive_path(r"C:\Users\me\.netrc"))
+        self.assertFalse(is_sensitive_path(r"C:\repo\notes.env.txt"))
+        self.assertFalse(is_sensitive_path(r"C:\repo\environment.md"))
+
+
 class TestResolvePath(unittest.TestCase):
     """watch resolves relative paths as text against an absolute session cwd."""
 
