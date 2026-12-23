@@ -41,6 +41,10 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Stewardship | Human turns, interventions after the agent started, approval decisions | `user_prompt` events, approval requests, recorded permission modes |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
 
+Review skips recognized Codex app suggestion prompts when counting captured
+requests and human turns or checking which files the user named. Evidence health
+reports the number skipped.
+
 With `--commits RANGE` or `--otel-logs FILE`, the evidence health finding also
 lists [external evidence](evidence-health.md#external-evidence): Entire
 checkpoints, including a trailer present but not pushed, Copilot cloud agent

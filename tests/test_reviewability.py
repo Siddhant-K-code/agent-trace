@@ -566,6 +566,50 @@ class TestFindings(_StoreCase):
         self.assertEqual(rationale.status, "present")
         self.assertEqual(rationale.facts["redacted_prompts"], 1)
 
+    def test_codex_app_prompts_do_not_count_as_requests_or_turns(self):
+        no_prompt = _Builder(self.store, "codexempty01", agent="codex")
+        expected = self.report(no_prompt.save())
+        templates = (
+            "This is an app-generated request for a suggested next user message.",
+            "# Overview\n \t\nGenerate 0 to 3 hyperpersonalized suggestions",
+        )
+        for index, template in enumerate(templates):
+            with self.subTest(template=index):
+                b = _Builder(self.store, f"codexapp{index:05}", agent="codex")
+                b.prompt(f"{template} {SECRET_PROMPT}", permission_mode="default")
+                report = self.report(b.save())
+
+                for name in ("rationale", "stewardship"):
+                    self.assertEqual(self.finding(report, name), self.finding(expected, name))
+                self.assertEqual(self.finding(report, "stewardship").facts["human_turns"], 0)
+                evidence = self.finding(report, "evidence")
+                self.assertEqual(evidence.facts["app_generated_prompts"], 1)
+                self.assertIn("Skipped 1 app-generated prompt.", evidence.detail)
+                self.assertNotIn(SECRET_PROMPT, json.dumps(report.to_dict()))
+
+    def test_codex_app_prompt_after_tool_does_not_count_or_ground_a_write(self):
+        b = _Builder(self.store, "codexmixed01", agent="codex")
+        b.prompt("Make the requested change.")
+        b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        b.prompt("# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for src/auth.py")
+        report = self.report(b.save())
+
+        self.assertEqual(self.finding(report, "rationale").facts["prompts"], 1)
+        self.assertEqual(self.finding(report, "scope").facts["ungrounded"], ["src/auth.py"])
+        stewardship = self.finding(report, "stewardship")
+        self.assertEqual(stewardship.facts["human_turns"], 1)
+        self.assertEqual(stewardship.facts["interventions"], 0)
+        self.assertEqual(self.finding(report, "evidence").facts["app_generated_prompts"], 1)
+
+    def test_user_prompt_quoting_a_codex_template_still_counts(self):
+        b = _Builder(self.store, "codexquote01", agent="codex")
+        b.prompt("Explain the line: This is an app-generated request for a suggested next user message.")
+        report = self.report(b.save())
+
+        self.assertEqual(self.finding(report, "rationale").status, "present")
+        self.assertEqual(self.finding(report, "stewardship").facts["human_turns"], 1)
+        self.assertEqual(self.finding(report, "evidence").facts["app_generated_prompts"], 0)
+
     def test_single_prompt_is_partial_stewardship_and_approvals_count(self):
         b = _Builder(self.store, "single000001")
         b.prompt()

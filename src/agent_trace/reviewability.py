@@ -854,6 +854,15 @@ def _prompt_text(event: TraceEvent) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _app_generated(event: TraceEvent) -> bool:
+    if event.event_type != EventType.USER_PROMPT:
+        return False
+    text = _prompt_text(event)
+    return text.startswith("This is an app-generated request for a suggested next user message.") or (
+        re.match(r"# Overview\s+Generate 0 to 3 hyperpersonalized suggestions", text) is not None
+    )
+
+
 def classify_validation(command: str) -> list[tuple[str, str]]:
     """Return ``(label, kind)`` for each known test or check in a command."""
     found: list[tuple[str, str]] = []
@@ -964,7 +973,9 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     redacted = 0
     unknown_capture = 0
     for session in roots:
-        events = [e for e in session.events if e.event_type == EventType.USER_PROMPT]
+        events = [
+            e for e in session.events if e.event_type == EventType.USER_PROMPT and not _app_generated(e)
+        ]
         texts = [_prompt_text(e) for e in events]
         prompts += sum(1 for text in texts if text.strip())
         empty += sum(1 for text in texts if not text.strip())
@@ -1016,7 +1027,8 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         activity = session_file_activity(session.events)
         reads = activity.read
         prompts = [
-            _prompt_text(e) for e in session.events if e.event_type == EventType.USER_PROMPT
+            _prompt_text(e) for e in session.events
+            if e.event_type == EventType.USER_PROMPT and not _app_generated(e)
         ]
         explicit.update(activity.explicit_written)
         for event in session.events:
@@ -1363,6 +1375,8 @@ def assess_stewardship(sessions: Sequence[_Session], store: TraceStore) -> Findi
         seen_tool = False
         session_turns = 0
         for event in session.events:
+            if _app_generated(event):
+                continue
             if event.event_type == EventType.TOOL_CALL:
                 seen_tool = True
             elif event.event_type == EventType.USER_PROMPT:
@@ -1481,6 +1495,7 @@ def _assess_evidence(
     redaction = sorted({report.redaction.mode for report in reports})
     links = sorted({session.link for session in sessions})
     providers = sorted({report.result.provider or "unknown" for report in reports})
+    app_generated_prompts = sum(_app_generated(event) for session in sessions for event in session.events)
     facts = {
         "sessions": [
             {
@@ -1499,6 +1514,7 @@ def _assess_evidence(
             for report in reports
         ],
         "link": links,
+        "app_generated_prompts": app_generated_prompts,
     }
     counts = ", ".join(
         f"{statuses.count(status)} {status}"
@@ -1510,6 +1526,8 @@ def _assess_evidence(
         f"Redaction: {', '.join(mode.replace('_', ' ') for mode in redaction)}. "
         f"Linked by: {', '.join(link.replace('_', ' ') for link in links)}."
     )
+    if app_generated_prompts:
+        detail += f" Skipped {_plural(app_generated_prompts, 'app-generated prompt')}."
     source = "agent-strace health, capture matrix, session link"
     weak_link = not set(links) <= _STRONG_LINKS
     if "invalid" in statuses:
