@@ -42,6 +42,8 @@ from .setup_verify import (
     verify_copilot_managed,
 )
 from .live_verify import (
+    CODEX_CAPTURE_GUIDANCE,
+    CODEX_TRUST_GUIDANCE,
     LiveCaptureError,
     format_live_capture_text,
     inspect_live_capture,
@@ -1927,6 +1929,25 @@ def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) ->
         )
 
 
+def _report_codex_hooks(changed: list[str] | None) -> None:
+    """Show the same trust and capture steps for regular and global setup."""
+    sys.stderr.write("\nCodex hook checklist\n")
+    if changed:
+        sys.stderr.write(f"New or changed hooks to review: {', '.join(changed)}.\n")
+    elif changed is not None:
+        sys.stderr.write(
+            "The agent-trace hooks are unchanged since the previous hooks.json. "
+            "Hooks you already trusted stay trusted.\n"
+        )
+    sys.stderr.write(f"{CODEX_CAPTURE_GUIDANCE}\n")
+
+
+_CODEX_PLUGIN_GUIDANCE = (
+    "Review the plugin hooks after every install or update.\n"
+    f"{CODEX_CAPTURE_GUIDANCE}\n"
+)
+
+
 def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -> None:
     """Explain why setup leaves Codex hooks to an enabled agent-trace plugin."""
     hooks_path = _codex_config_dir() / "hooks.json"
@@ -1954,7 +1975,10 @@ def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -
             f"{hooks_path} already has agent-trace hooks, which duplicate the plugin hooks. "
             f"To keep only the plugin, {codex_hooks_cleanup(hooks_path)}\n"
         )
-    sys.stderr.write("Check the plugin hooks with: agent-strace setup --cli codex --verify\n")
+    sys.stderr.write(
+        "Check the plugin hooks with: agent-strace setup --cli codex --verify\n"
+        f"{_CODEX_PLUGIN_GUIDANCE}"
+    )
 
 
 def _copilot_cloud_redact_env(args: argparse.Namespace) -> dict[str, str]:
@@ -2311,13 +2335,7 @@ def _setup_global(args: argparse.Namespace, cli: str) -> int:
         "See what records where with:           agent-strace setup --verify --global\n"
     )
     if "codex" in written:
-        sys.stderr.write(
-            "Codex runs a new or changed hook only after you trust it in /hooks, and codex exec "
-            "skips untrusted hooks without a warning."
-        )
-        if codex_needing_trust:
-            sys.stderr.write(f" Changed here: {', '.join(codex_needing_trust)}.")
-        sys.stderr.write("\n")
+        _report_codex_hooks(codex_needing_trust)
     if "cursor" in written:
         sys.stderr.write(
             "Grok Build's terminal UI (grok) skips Cursor hooks unless cursor_hook_entries = true "
@@ -2482,13 +2500,15 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
                 f"executable: {details['executable']} ({details['version']})\n"
                 "Not checked: Codex profiles, -c overrides, and project, system, "
                 "or managed config layers.\n"
-                "Not checked: hook trust. Codex runs a hook only after it is trusted in /hooks, "
-                f"and codex exec skips untrusted hooks without a warning. {trust}\n"
-                "This does not prove Codex enabled/trusted hooks or captured an event; "
-                "run a local session and inspect its trace to check actual capture.\n"
+                f"Not checked: hook trust. {trust}\n"
+                f"{CODEX_TRUST_GUIDANCE}\n"
+                "This check does not prove that Codex captured an event.\n"
             )
             if live:
                 return _verify_live_capture(args, "codex")
+            sys.stdout.write(
+                "Finish a new session here, then run agent-strace setup --cli codex --verify --live\n"
+            )
             return 0
         if plugins:
             sys.stderr.write(
@@ -2503,15 +2523,18 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
                     "Update the plugin to add the missing hooks. For a git marketplace, run "
                     f"`codex plugin marketplace upgrade {key.rpartition('@')[2]}`. For a local "
                     f"marketplace, update its checkout, then run `codex plugin add {key}`. "
-                    "For an install made with npx codex-marketplace, run its add command again. "
-                    "Then trust the new hooks in /hooks, or codex exec skips them without a warning.\n"
+                    "For an install made with npx codex-marketplace, run its add command again.\n"
+                    f"{_CODEX_PLUGIN_GUIDANCE}"
                 )
             else:
                 sys.stderr.write(
-                    "Run agent-strace setup --cli codex to add the missing hooks. Codex treats "
-                    "a hook added to hooks.json as new: trust it in /hooks, or codex exec skips "
-                    "it without a warning.\n"
+                    "Save any custom hooks first. Setup replaces hooks.json.\n"
+                    "Run agent-strace setup --cli codex to add the missing hooks. "
+                    "Keep your original options, including --global if used.\n"
+                    f"{CODEX_CAPTURE_GUIDANCE}\n"
                 )
+        elif any(message.startswith("Missing Codex hooks config:") for message in messages):
+            sys.stderr.write(f"{CODEX_CAPTURE_GUIDANCE}\n")
         return 1
 
     if cli == "copilot-cloud":
@@ -2583,31 +2606,17 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
 
     if cli in ("codex", "all") and not codex_plugins:
         codex_hooks_path = _codex_config_dir() / "hooks.json"
-        backup_path = codex_hooks_path.with_name(
-            f"{codex_hooks_path.name}.agent-strace.bak"
-        )
-        restore_command = (
-            f"cp {shlex.quote(str(backup_path))} "
-            f"{shlex.quote(str(codex_hooks_path))}"
-        )
+        _report_codex_hooks(codex_needing_trust)
         sys.stderr.write(
-            "\nCodex hook checklist:\n"
-            f"- Put the JSON at {codex_hooks_path} or <repo>/.codex/hooks.json, not {codex_hooks_path.parent / 'hooks' / 'hooks.json'}.\n"
-            f"- Restore the pre-agent-trace config, when backed up, with: {restore_command}\n"
-            f"- In {codex_hooks_path.with_name('config.toml')}, remove [features].hooks = false if present.\n"
-            "- Reload Codex, then review and trust command hooks in the Hooks UI or /hooks. "
-            "Hooks added by a newer agent-strace need trusting again; codex exec skips untrusted hooks.\n"
+            "\nCodex configuration and recovery\n"
+            f"- Codex reads {codex_hooks_path} or <repo>/.codex/hooks.json. "
+            f"It ignores {codex_hooks_path.parent / 'hooks' / 'hooks.json'}.\n"
+            f"- In {codex_hooks_path.with_name('config.toml')}, [features].hooks = false disables hooks.\n"
         )
-        if codex_needing_trust:
+        if backup_path is not None and backup_path.is_file():
             sys.stderr.write(
-                "- New or changed since the previous hooks.json, so untrusted until reviewed in "
-                f"/hooks: {', '.join(codex_needing_trust)}. Until then codex exec skips them "
-                "without a warning.\n"
-            )
-        elif codex_needing_trust is not None:
-            sys.stderr.write(
-                "- agent-trace hooks are unchanged since the previous hooks.json; "
-                "hooks you already trusted stay trusted.\n"
+                f"- To restore a previous backup, run cp {shlex.quote(str(backup_path))} "
+                f"{shlex.quote(str(codex_hooks_path))}\n"
             )
 
     if cli == "gemini":

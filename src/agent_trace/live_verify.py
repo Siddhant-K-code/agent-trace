@@ -23,15 +23,24 @@ _PROVIDER_NAMES = {
     "claude": "Claude Code",
     "codex": "OpenAI Codex",
 }
+CODEX_TRUST_GUIDANCE = (
+    "Reload Codex. Open Settings > Hooks in the Codex app or /hooks in the CLI.\n"
+    "Review the agent-strace commands and enable only the hooks you trust.\n"
+    "codex exec skips untrusted hooks without a warning."
+)
+CODEX_CAPTURE_GUIDANCE = (
+    f"{CODEX_TRUST_GUIDANCE}\n"
+    "Run a harmless prompt in a new session in your Git repository, then end it.\n"
+    "From the same directory, run\n"
+    "  agent-strace setup --cli codex --verify --live\n"
+    "Check that the reported session is the one you just finished."
+)
 _CAPTURE_GUIDANCE = {
     "claude": (
         "Start Claude Code in this project, accept workspace trust, submit a harmless "
         "prompt, exit the session cleanly, then rerun this command."
     ),
-    "codex": (
-        "Open Codex, review and trust the agent-trace commands in /hooks, run a harmless "
-        "local prompt, exit the session cleanly, then rerun this command."
-    ),
+    "codex": CODEX_CAPTURE_GUIDANCE,
 }
 
 
@@ -224,9 +233,9 @@ def format_live_capture_text(result: LiveCaptureVerification, out: TextIO) -> No
     out.write(f"Capture matrix: {entry['name']} ({report.matrix.version})\n")
     if report.provider.provider == "codex" and not report.event_types.get("llm_response"):
         out.write(
-            "Model requests: none recorded. PostModelRequest runs only on Codex 0.164.0 "
-            "or later, and only after it is trusted in /hooks; codex exec skips untrusted "
-            "hooks without a warning.\n"
+            "Model requests: none recorded. PostModelRequest requires Codex 0.164.0 "
+            "or later and must be trusted.\n"
+            f"{CODEX_TRUST_GUIDANCE}\n"
         )
 
     observed = [

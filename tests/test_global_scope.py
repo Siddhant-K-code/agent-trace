@@ -390,6 +390,27 @@ def _commands(node) -> list[str]:
 
 @unittest.skipUnless(GIT, "git is not installed")
 class TestSetupGlobal(_SetupTest):
+    def test_codex_setup_reports_trust_and_capture_steps_on_stderr(self):
+        args = ("--cli", "codex", "--global")
+        code, out, err = self.setup_cmd(*args)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err)
+        self.assertIn("codex exec skips untrusted hooks without a warning", err)
+        self.assertIn("agent-strace setup --cli codex --verify --live", err)
+
+        hooks = self.home / ".codex" / "hooks.json"
+        config = self.read_json(hooks)
+        del config["hooks"]["PostModelRequest"]
+        self.write_json(hooks, config)
+        code, _, err = self.setup_cmd(*args)
+        self.assertEqual(code, 0, err)
+        self.assertIn("New or changed hooks to review: PostModelRequest.", err)
+
+        code, _, err = self.setup_cmd(*args)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Hooks you already trusted stay trusted", err)
+
     def test_writes_marked_hooks_for_every_agent(self):
         self.write_json(self.claude_settings, {
             "model": "opus",

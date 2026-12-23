@@ -26,11 +26,12 @@ agent-strace setup --cli claude --verify
 # After one local session, verify that matching events were recorded
 agent-strace setup --cli claude --verify --live
 
-# Install OpenAI Codex user-level hooks
+# Save custom hooks first. Codex setup replaces hooks.json.
 agent-strace setup --cli codex
 # Check installed Codex config and executable
 agent-strace setup --cli codex --verify
-# After one local session, verify that matching events were recorded
+# Review and enable the commands in Settings > Hooks (app) or /hooks (terminal).
+# Finish a new session in this repository, then check capture.
 agent-strace setup --cli codex --verify --live
 
 # Install Gemini CLI extension hooks
@@ -90,6 +91,8 @@ agent-strace explain  # plain-English summary
 
 `agent-strace setup --global` writes user-level hooks for every agent at once, so each repository you work in is recorded without its own setup. The hooks record only inside git repositories, into that repository's `.agent-traces/`.
 
+**Save any custom Codex hooks first.** Global setup replaces the user-level `hooks.json` file unless the agent-trace Codex plugin is enabled.
+
 ```bash
 agent-strace setup --global              # every agent in the table below
 agent-strace setup --global --cli codex  # one agent
@@ -117,7 +120,7 @@ A global hook does nothing when:
 - The repository or folder is turned off (see below).
 - The repository has its own agent-strace hooks for that agent, in the working directory or any parent up to the repository root: `.claude/settings.json` or `.claude/settings.local.json` (hooks, or the agent-trace plugin enabled), `.codex/hooks.json`, `.gemini/settings.json`, `.cursor/hooks.json`, `.github/hooks/*.json` (including the [Copilot cloud agent](#copilot-cloud-agent) hooks), or an `.opencode/plugins/` file setup wrote. The project copy records and the global copy steps aside.
 
-Codex runs a new or changed user hook only after you trust it in `/hooks`, and `codex exec` skips untrusted hooks without a warning, so open `/hooks` in Codex once after `setup --global`. Setup prints this reminder.
+After `setup --global`, [review and trust new or changed Codex hooks](#trust-the-hooks-and-verify-capture) in **Settings > Hooks** in the app or `/hooks` in the terminal.
 
 A folder counts as inside a git repository when it or a parent holds `.git`. The opt-outs in git config are read with `git`, so without a `git` binary they read as unset. If your home directory is itself a git repository, such as a dotfiles checkout, every folder under it counts as inside one. A project copy counts even when the agent ignores it, for example hooks in a Codex project you have not trusted, so the global copy steps aside there too.
 
@@ -175,9 +178,9 @@ capture-matrix version, and every declared gap from that provider's
 missing or stale setup, no matching session, empty or unreadable evidence, a
 provider mismatch, or `unknown` or `invalid` evidence health.
 
-A pass shows that this installation recorded one reviewable session. It does
-not widen coverage beyond the matrix entry or change that entry's verification
-status.
+A pass means the selected trace contains reviewable evidence. The trace may
+predate this installation. The provider's coverage and verification status
+in the capture matrix stay the same.
 
 The verifier never starts Claude Code, Codex, or a model request. Record a
 small local session yourself, exit it cleanly, then run:
@@ -190,12 +193,10 @@ agent-strace setup --cli codex --verify --live
 agent-strace setup --cli codex --verify --live --session SESSION_ID
 ```
 
-For Claude Code, accept the workspace trust prompt before the representative
-session. For Codex, review and trust every agent-trace command in `/hooks`;
-`codex exec` skips untrusted hooks without a warning. `--verify` does not read
-trust state, so it passes while hooks are untrusted. `--verify --live` notes a
-Codex session that recorded no model requests, the usual sign that
-`PostModelRequest` is untrusted or the Codex release predates it.
+For Claude Code, accept the workspace trust prompt before the session. For
+Codex, [review and enable the hooks](#trust-the-hooks-and-verify-capture) first.
+Check that the selected session is the one you just finished. If the new session
+recorded nothing, the most recent matching trace may be an older one.
 
 ### Claude Code hook verification
 
@@ -254,7 +255,26 @@ root when you start Claude Code in a subdirectory or worktree. A
 
 ### OpenAI Codex hooks
 
-`agent-strace setup --cli codex` writes user-level hooks to `$CODEX_HOME/hooks.json`, or to `~/.codex/hooks.json` when `CODEX_HOME` is unset or empty, and also prints the JSON shown below. This is the directory Codex reads.
+**Save any custom hooks first.** `agent-strace setup --cli codex` replaces the entire `$CODEX_HOME/hooks.json` file (default `~/.codex/hooks.json`). If you use the [Codex plugin](codex-plugin.md), skip this command. Both installation methods require the following trust step.
+
+#### Trust the hooks and verify capture
+
+1. Run `agent-strace setup --cli codex --verify` to check the installation. Even if all nine hooks are configured, Codex can still skip some or all of them.
+2. Reload Codex. In the desktop app, open **Settings > Hooks**. In the interactive CLI, run `/hooks`.
+3. For user-level hooks, open **User config**. For the plugin, open its entry. Expand each hook (for example, **Hook 1**) and check **Command**. Enable only the `agent-strace hook` commands you trust. Codex tracks trust separately for each hook. `codex exec` silently skips untrusted commands.
+4. Start a new session in your repository, ask Codex to list the files, then end the session. From the same directory, run `agent-strace setup --cli codex --verify --live`.
+
+Compare `Session` with the first 16 characters of your Codex session ID. You can also run `agent-strace replay SESSION_ID` with the ID from the report to check the prompt.
+
+Look for `Start marker: observed`, `End marker: observed` and `llm_response`. If an event is missing, check your Codex version and the corresponding hook in the Hooks view. Codex 0.143.0 ignores `SessionEnd`, and `PostModelRequest` requires Codex 0.164.0 or later.
+
+In the app, expanding **PreToolUse** shows the command `agent-strace hook --provider codex pre-tool`. Review the other events the same way.
+
+![Codex Settings > Hooks showing User config with Hook 1 expanded under PreToolUse and its AgentTrace command enabled](assets/codex-user-hooks.png)
+
+#### Hook file and backup
+
+Setup also prints the JSON shown below.
 
 If `$CODEX_HOME/config.toml` enables the [agent-trace Codex plugin](codex-plugin.md), setup does not write `hooks.json`. The plugin already registers these hooks, and Codex would record every event twice. Setup names the plugin and prints the `codex plugin remove` command to run if you want manual hooks instead. While the plugin is enabled, setup does not apply `--redact` or `--no-redact` to Codex and says so. To use either flag, remove the plugin first. `--cli all` does the same. See [Duplicate hook avoidance](codex-plugin.md#duplicate-hook-avoidance).
 
@@ -287,14 +307,23 @@ When `CODEX_HOME` is set, use `cp "$CODEX_HOME/hooks.json.agent-strace.bak" "$CO
 
 Codex sends one JSON object to each command hook on stdin. agent-strace records the common Codex fields (`session_id`, `turn_id`, `tool_use_id`, `tool_name`, `tool_input`, `tool_response`, `prompt`, `last_assistant_message`, and for subagent hooks `agent_id` and `agent_type`) into the same `.agent-traces/` session store used by Claude Code. `SessionEnd` records a `session_end` event; its `timeout` of 3 seconds is the most Codex allows for that hook. A Codex subagent is not a separate session: `SubagentStart` and `SubagentStop` are recorded as `subagent_start` and `subagent_stop` events in the parent's trace, and the subagent's tool calls are recorded there too. `PostModelRequest` records one `llm_response` event per model request with the `model`, `status`, `error`, `turn_id` and `token_usage` Codex sends, attributed to the subagent when it made the request. Codex `0.164.0` and later fire it; older releases ignore it. See the [capture matrix](capture-matrix.md#openai-codex) for details and token semantics.
 
-**Upgrading from an earlier agent-strace:** installs made before `SessionEnd`, `SubagentStart`, `SubagentStop` and `PostModelRequest` were added do not have those hooks, so Codex traces have no `session_end`, subagent or `llm_response` events. Re-run `agent-strace setup --cli codex`; it names the hooks that are new or changed since your previous `hooks.json`. Then trust those hooks in `/hooks`. Codex treats them as new hooks, and `codex exec` skips them without a warning until they are trusted; the hooks you trusted before stay trusted. `agent-strace setup --cli codex --verify` reports the hooks as missing until setup is re-run, but it cannot see trust. After one session, `--verify --live` notes a Codex session with no model requests.
+#### Upgrading Codex hooks
+
+Upgrading the CLI leaves your installed hooks in place.
+
+- **User-level hooks.** Run `agent-strace setup --cli codex --verify`. Older installs may lack `SessionEnd`, `SubagentStart`, `SubagentStop` or `PostModelRequest`. If hooks are missing, save any custom hooks and rerun `agent-strace setup --cli codex` with your original flags, including `--global` if used. Restore any custom entries. Setup lists new or changed commands that need trust. Unchanged commands keep their trust.
+- **Plugin.** [Update the plugin](codex-plugin.md#update) and review all its hooks again.
+
+[Trust the hooks and verify capture](#trust-the-hooks-and-verify-capture) in a new session.
+
+#### Troubleshooting
 
 If Codex does not list the hooks after you create the file:
 
 - Use the root `$CODEX_HOME/hooks.json` file (default `~/.codex/hooks.json`) for user-level hooks, or `<repo>/.codex/hooks.json` for project-level hooks. `$CODEX_HOME/hooks/hooks.json` is for plugin-bundled hooks and is not the normal user config path.
 - Run setup with the same `CODEX_HOME` that Codex sees. Setup resolves the directory from its own environment.
 - Check `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) and remove `[features].hooks = false` (or the legacy `[features].codex_hooks = false`) if present. Hooks are enabled by default unless a user, system, or admin config layer disables them.
-- Reload Codex or press refresh in the Hooks view. Non-managed command hooks must be reviewed and trusted before they run. `codex exec` skips untrusted hooks without a warning, so trust them in an interactive session's `/hooks` view before relying on headless runs.
+- Reload Codex or refresh the Hooks view, then [review and enable the hooks](#trust-the-hooks-and-verify-capture).
 
 To diagnose the installed **Codex user-level** configuration without changing
 files, run `agent-strace setup --cli codex --verify`. It checks that
@@ -333,9 +362,8 @@ hooks, that a provider process ran, or that events were captured.** Its
 output says that hook trust was not checked. When a hook is missing it tells
 you to run `agent-strace setup --cli codex` again and reminds you that Codex
 treats a hook added to `hooks.json` as new. For the plugin, it says how to
-update the plugin instead. Reload
-Codex, review the command hooks in its Hooks UI, run a local test session, then
-use `agent-strace setup --cli codex --verify --live`. Verification invokes only
+update the plugin instead. [Trust the hooks and verify capture](#trust-the-hooks-and-verify-capture)
+in a new session. Verification invokes only
 the local agent-trace executable with `--version`; it does not execute hooks,
 write config, or start Codex.
 

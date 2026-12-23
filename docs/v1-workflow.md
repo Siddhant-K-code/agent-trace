@@ -44,8 +44,8 @@ from optional or experimental surfaces.
    These static checks do not prove that the provider trusted or ran the hooks.
 
 4. **Record a local session.**
-   For Claude Code, accept workspace trust. For Codex, review and trust every
-   agent-trace command in `/hooks`. Run one small local session and exit it
+   For Claude Code, accept workspace trust. For Codex, [review and enable the hooks](setup.md#trust-the-hooks-and-verify-capture)
+   in **Settings > Hooks** in the app or `/hooks` in the terminal. Run one small local session and exit it
    cleanly. Hook-based adapters record normal agent activity after setup. For
    an MCP server, use:
    ```bash

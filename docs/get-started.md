@@ -75,7 +75,10 @@ Pick your agent. Each one gets hooks that record its session events.
     codex plugin add agent-strace@agent-trace
     ```
 
-    Or run `agent-strace setup --cli codex`. Use the plugin or the hooks, not both. Codex asks you to trust the new hooks in `/hooks`.
+    Alternatively, install [user-level hooks](setup.md#openai-codex-hooks) with `agent-strace setup --cli codex`. This replaces `hooks.json`, so save any custom hooks first. Choose one installation method.
+
+    !!! warning "Enable the hooks before your first session"
+        Reload Codex. Open **Settings > Hooks** in the app or `/hooks` in the terminal. Review and trust the `agent-strace` commands. `codex exec` silently skips untrusted hooks. [Check setup and capture](setup.md#trust-the-hooks-and-verify-capture).
 
 === "Gemini CLI"
 
@@ -106,8 +109,9 @@ Other agents, MCP clients and Python code: see [Setup](setup.md).
 
 ## 3. Record a session
 
-1. Restart the agent from a new terminal so it loads the hooks.
+1. Restart the agent if you haven’t already, then start a session in your repository.
 2. Create a branch and ask the agent for one small change.
+3. End the session so the recorder can capture its final events.
 
 ## 4. See what happened
 
@@ -117,10 +121,11 @@ agent-strace health   # what the capture recorded and what it missed
 agent-strace review   # findings for this branch
 ```
 
-For Claude Code and Codex, you can also check that the hooks recorded matching events:
+For Codex or Claude Code, run the matching check from the same directory and confirm it selected the session you just finished.
 
 ```bash
-agent-strace setup --cli claude --verify --live   # or --cli codex
+agent-strace setup --cli codex --verify --live
+agent-strace setup --cli claude --verify --live
 ```
 
 ## Upgrade or remove
@@ -138,6 +143,8 @@ agent-strace setup --cli claude --verify --live   # or --cli codex
     pipx upgrade agent-strace
     pipx uninstall agent-strace
     ```
+
+After upgrading the CLI, [check for missing Codex hooks](setup.md#upgrading-codex-hooks). If you use the [Codex plugin](codex-plugin.md#update), update it and trust its hooks again.
 
 Uninstalling leaves the agent's hooks in place. Remove the plugin, or the hooks file that `setup` wrote, as well.
 
