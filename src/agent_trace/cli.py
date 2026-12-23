@@ -1944,9 +1944,12 @@ def _report_codex_trust(details: dict, out: TextIO, *, plugin: bool, live: bool)
     elif not statuses or all(status == "unknown" for status in statuses.values()):
         out.write("Trusted: unknown (unable to compare saved user approvals).\n")
     else:
-        trusted = sum(status == "trusted" for status in statuses.values())
-        out.write(f"Trusted: {trusted}/{len(statuses)} confirmed and enabled in user config.\n")
-        if trusted == len(statuses):
+        approval_count = sum(1 for status in statuses.values() if status == "trusted")
+        installed_count = details["event_count"]
+        out.write(
+            f"Trusted: {approval_count}/{installed_count} confirmed and enabled in user config.\n"
+        )
+        if approval_count == installed_count:
             return
         for status, label in (
             ("untrusted", "Needs review"),

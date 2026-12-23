@@ -121,6 +121,19 @@ class TestCodexHookTrust(unittest.TestCase):
             self.assertIn("Trusted: 9/9", text)
 
     @unittest.skipIf(setup_verify._tomllib is None, "saved approvals require tomllib")
+    def test_summary_displays_only_counts_and_known_event_names(self):
+        config = (
+            'model = "private-model-value"\n'
+            '[hooks.state."unrelated-private-hook"]\n'
+            'trusted_hash = "private-approval-value"\n'
+        ) + self._approvals(5)
+        text = self._verify(config)
+        self.assertIn("Trusted: 5/9", text)
+        self.assertIn("Needs review: SubagentStart", text)
+        for private_value in ("private-model-value", "unrelated-private-hook", "private-approval-value"):
+            self.assertNotIn(private_value, text)
+
+    @unittest.skipIf(setup_verify._tomllib is None, "saved approvals require tomllib")
     def test_missing_events_still_fail_even_when_every_installed_hook_is_trusted(self):
         for event in ("SessionEnd", "SubagentStart", "SubagentStop", "PostModelRequest"):
             del self.hooks[event]
