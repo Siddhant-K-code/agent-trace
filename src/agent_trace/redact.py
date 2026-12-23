@@ -344,7 +344,7 @@ SECRET_PATTERNS = [
     # their bodies. Each lookbehind sits after the prefix so the regex keeps
     # its literal prefix. Stripe publishable keys (pk_) are public.
     # A letter, digit or "_" before the prefix stops a match. A "-" stops it
-    # only before the short prefixes AIza, npm_ and hf_: the longer ones
+    # only before the short prefixes AIza, npm_, hf_ and ASIA: the longer ones
     # match after "-", as in x-sk_live_ or a removed diff line.
     SecretPattern(
         "stripe-key",
