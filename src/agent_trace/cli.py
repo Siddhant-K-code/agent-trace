@@ -2606,21 +2606,18 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
 
     if cli in ("codex", "all") and not codex_plugins:
         codex_hooks_path = _codex_config_dir() / "hooks.json"
-        backup_path = codex_hooks_path.with_name(
-            f"{codex_hooks_path.name}.agent-strace.bak"
-        )
-        restore_command = (
-            f"cp {shlex.quote(str(backup_path))} "
-            f"{shlex.quote(str(codex_hooks_path))}"
-        )
         _report_codex_hooks(codex_needing_trust)
         sys.stderr.write(
             "\nCodex configuration and recovery\n"
             f"- Codex reads {codex_hooks_path} or <repo>/.codex/hooks.json. "
             f"It ignores {codex_hooks_path.parent / 'hooks' / 'hooks.json'}.\n"
             f"- In {codex_hooks_path.with_name('config.toml')}, [features].hooks = false disables hooks.\n"
-            f"- To restore a previous backup, run {restore_command}\n"
         )
+        if backup_path is not None and backup_path.is_file():
+            sys.stderr.write(
+                f"- To restore a previous backup, run cp {shlex.quote(str(backup_path))} "
+                f"{shlex.quote(str(codex_hooks_path))}\n"
+            )
 
     if cli == "gemini":
         sys.stdout.write(json.dumps(_gemini_hooks_config(args), indent=2) + "\n")

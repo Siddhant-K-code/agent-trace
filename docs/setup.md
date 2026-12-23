@@ -91,6 +91,8 @@ agent-strace explain  # plain-English summary
 
 `agent-strace setup --global` writes user-level hooks for every agent at once, so each repository you work in is recorded without its own setup. The hooks record only inside git repositories, into that repository's `.agent-traces/`.
 
+**Save any custom Codex hooks first.** Global setup replaces the user-level `hooks.json` file unless the agent-trace Codex plugin is enabled.
+
 ```bash
 agent-strace setup --global              # every agent in the table below
 agent-strace setup --global --cli codex  # one agent
@@ -176,9 +178,9 @@ capture-matrix version, and every declared gap from that provider's
 missing or stale setup, no matching session, empty or unreadable evidence, a
 provider mismatch, or `unknown` or `invalid` evidence health.
 
-A pass shows that this installation recorded one reviewable session. It does
-not widen coverage beyond the matrix entry or change that entry's verification
-status.
+A pass means the selected trace contains reviewable evidence. The trace may
+predate this installation. The provider's coverage and verification status
+in the capture matrix stay the same.
 
 The verifier never starts Claude Code, Codex, or a model request. Record a
 small local session yourself, exit it cleanly, then run:
@@ -262,7 +264,9 @@ root when you start Claude Code in a subdirectory or worktree. A
 3. For user-level hooks, open **User config**. For the plugin, open its entry. Expand each hook (for example, **Hook 1**) and check **Command**. Enable only the `agent-strace hook` commands you trust. Codex tracks trust separately for each hook. `codex exec` silently skips untrusted commands.
 4. Start a new session in your repository, ask Codex to list the files, then end the session. From the same directory, run `agent-strace setup --cli codex --verify --live`.
 
-Check that the session ID matches the new run. Look for `Start marker: observed`, `End marker: observed` and, on Codex 0.164.0 or later, `llm_response`. If the end marker or model requests are missing, check `SessionEnd` or `PostModelRequest` in the Hooks view, then try a fresh session.
+Compare `Session` with the first 16 characters of your Codex session ID. You can also run `agent-strace replay SESSION_ID` with the ID from the report to check the prompt.
+
+Look for `Start marker: observed`, `End marker: observed` and `llm_response`. If an event is missing, check your Codex version and the corresponding hook in the Hooks view. Codex 0.143.0 ignores `SessionEnd`, and `PostModelRequest` requires Codex 0.164.0 or later.
 
 In the app, expanding **PreToolUse** shows the command `agent-strace hook --provider codex pre-tool`. Review the other events the same way.
 
