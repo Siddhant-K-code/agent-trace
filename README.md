@@ -168,6 +168,8 @@ Read the docs at **[siddhant-k-code.github.io/agent-trace](https://siddhant-k-co
 
 [Get started](docs/get-started.md) · [Review](docs/review.md) · [Command reference](docs/commands.md) · [Setup](docs/setup.md) · [Capture matrix](docs/capture-matrix.md) · [Action inputs](action.yml)
 
+What's planned is on the [roadmap](https://github.com/users/Siddhant-K-code/projects/2): open features and bugs, ranked by priority.
+
 Run the tests with `python -m unittest discover -s tests -v`.
 
 ## License
@@ -177,4 +179,4 @@ MIT. Use it however you want.
 ---
 
 <!-- mcp-name: io.github.Siddhant-K-code/agent-trace -->
-[Sponsor](https://github.com/sponsors/Siddhant-K-code) · [ADRs](ADRs/) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Share your use case](docs/index.md#share-your-use-case) · [Release guide](docs/releases.md) · [PyPI](https://pypi.org/project/agent-strace/)
+[Sponsor](https://github.com/sponsors/Siddhant-K-code) · [Roadmap](https://github.com/users/Siddhant-K-code/projects/2) · [ADRs](ADRs/) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Share your use case](docs/index.md#share-your-use-case) · [Release guide](docs/releases.md) · [PyPI](https://pypi.org/project/agent-strace/)
