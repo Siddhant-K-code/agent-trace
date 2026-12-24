@@ -8,19 +8,22 @@ this module links them. ``audit`` and ``review`` report each link as
 A write is an edit tool call, a file write event, or a shell redirect or
 ``tee`` target. An edit whose recorded result says it failed is not a write. A
 run is a command form :func:`agent_trace.shell_split.file_steps` reads. Only
-the recorded events are read, never the files.
+the recorded events are read, never the files. An event whose data is not an
+object or whose timestamp is not a time is skipped, so a session with one can
+still be audited.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from .correlation import correlate_tool_events
 from .event_data import event_id_of, is_edit, parent_id_of
-from .models import EventType, TraceEvent
+from .masked_exit import call_command
+from .models import EventType, TraceEvent, usable_time
 from .pr_comment import _is_apply_patch, _patch_refused, _patch_targets, _path_from_event
-from .session_paths import command_text, is_shell_call, normalise_path, session_cwd
+from .session_paths import is_shell_call, normalise_path, session_cwd
 from .shell_split import file_steps
 
 
@@ -65,12 +68,17 @@ def _steps(events: Sequence[TraceEvent], cwd: str) -> Iterator[tuple[int, str, s
             for path in _edited_paths(event):
                 yield index, "write", normalise_path(path, cwd)
         if is_shell_call(event) and not _is_apply_patch(event):
-            for kind, path in file_steps(command_text(event)):
+            for kind, path in file_steps(call_command(event)):
                 yield index, kind, normalise_path(path, cwd)
 
 
 def own_script_runs(events: Sequence[TraceEvent]) -> list[OwnScriptRun]:
     """Return each run of a file the session wrote earlier, in run order."""
+    positions = [
+        position for position, event in enumerate(events)
+        if isinstance(event.data, Mapping) and usable_time(event.timestamp) is not None
+    ]
+    events = [events[position] for position in positions]
     writes: dict[str, list[int]] = {}
     runs: dict[tuple[str, int], OwnScriptRun] = {}
     for index, kind, path in _steps(events, session_cwd(events)):
@@ -80,8 +88,8 @@ def own_script_runs(events: Sequence[TraceEvent]) -> list[OwnScriptRun]:
             first = writes[path][0]
             runs[path, index] = OwnScriptRun(
                 path=path,
-                written_index=first,
-                run_index=index,
+                written_index=positions[first],
+                run_index=positions[index],
                 written_event_id=event_id_of(events[first]),
                 run_event_id=event_id_of(events[index]),
                 changed=len(writes[path]) > 1,

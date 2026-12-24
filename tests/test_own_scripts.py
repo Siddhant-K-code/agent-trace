@@ -1,10 +1,13 @@
 """Tests for linking files a session wrote to the shell calls that ran them."""
 
+import argparse
+import contextlib
 import io
 import tempfile
 import unittest
+from unittest import mock
 
-from agent_trace.audit import audit_session, format_audit
+from agent_trace.audit import audit_session, cmd_audit, format_audit
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.own_scripts import own_script_runs
 from agent_trace.reviewability import (
@@ -57,6 +60,9 @@ class TestFileSteps(unittest.TestCase):
             "python -Xfaulthandler x.py": "x.py",
             ".venv/bin/python x.py": "x.py",
             "node -r ./hook.js x.js": "x.js",
+            "node --env-file .env x.js": "x.js",
+            "node --env-file-if-exists .env x.js": "x.js",
+            "node --env-file=.env x.js": "x.js",
             "./x": "x",
             "FOO=1 ./bin/x": "bin/x",
             "/tmp/x.sh": "/tmp/x.sh",
@@ -97,6 +103,24 @@ class TestOwnScriptRuns(unittest.TestCase):
         self.assertEqual(
             _found(_bash("cat > x.py <<'EOF'\nprint(1)\nEOF\npython x.py")), [("x.py", 1, 1, False)],
         )
+
+    def test_a_command_recorded_as_a_list(self):
+        write = _call("Write", file_path="x.py")
+        for script in ("python x.py", "./x.py"):
+            with self.subTest(script=script):
+                run = _call("exec_command", cmd=["bash", "-lc", script])
+                self.assertEqual(_found(write, run), [("x.py", 1, 2, False)])
+
+    def test_an_event_that_cannot_be_read_is_skipped(self):
+        write, run = _call("Write", file_path="x.sh"), _bash("sh x.sh")
+        for kind in (EventType.TOOL_RESULT, EventType.ERROR, EventType.FILE_WRITE, EventType.SESSION_START):
+            bad = _ev(kind, parent=write.event_id)
+            bad.data = "text"
+            with self.subTest(kind=kind):
+                self.assertEqual(_found(write, bad, run), [("x.sh", 1, 3, False)])
+        untimed = _ev(EventType.TOOL_RESULT, parent=write.event_id)
+        untimed.timestamp = "soon"
+        self.assertEqual(_found(write, untimed, run), [("x.sh", 1, 3, False)])
 
     def test_a_later_write_marks_the_next_run_as_changed(self):
         write, run = _call("Write", file_path="x.sh"), _bash("./x.sh")
@@ -151,6 +175,19 @@ class TestReports(unittest.TestCase):
             f"(written in event #2 {write.event_id}, run in event #3 {run.event_id})", out.getvalue(),
         )
         self.assertNotIn("\x07", out.getvalue())
+
+    def test_audit_still_passes_a_session_with_data_that_is_not_an_object(self):
+        result = _ev(EventType.TOOL_RESULT)
+        result.data = "text"
+        self._save(_start(), _call("Write", file_path="x.sh"), result, _bash("sh x.sh"))
+        args = argparse.Namespace(session_id="s", trace_dir=self.store.base_dir, policy="missing.json")
+        err = io.StringIO()
+        # format_audit writes to the stdout it was defined with.
+        with mock.patch("agent_trace.audit.format_audit") as show, contextlib.redirect_stderr(err):
+            code = cmd_audit(args)
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        runs = show.call_args.args[0].executed_own_scripts
+        self.assertEqual([(run.path, run.written_index, run.run_index) for run in runs], [("x.sh", 1, 3)])
 
     def _review(self):
         return build_report(self.store, [LinkedSession("s", "branch")], Threshold(), branch="b")

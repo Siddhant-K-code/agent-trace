@@ -599,6 +599,7 @@ _SHELL_VALUES = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 _PYTHON_VALUES = frozenset({"-W", "-X"})
 _NODE_VALUES = frozenset({
     "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+    "--env-file", "--env-file-if-exists",
 })
 # Options that run no script file: they only check it, or take the code from
 # the command line, a module name or stdin.

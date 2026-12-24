@@ -287,14 +287,9 @@ def _audit_event(
 # Public API
 # ---------------------------------------------------------------------------
 
-# audit_session reads the data of every event of these types.
-AUDIT_DATA_EVENT_TYPES = frozenset({
-    EventType.SESSION_START,
-    EventType.TOOL_CALL,
-    EventType.TOOL_RESULT,
-    EventType.ERROR,
-    EventType.FILE_WRITE,
-})
+# The policy check reads the data of every event of these types. own_script_runs
+# reads other types too, but skips data that is not an object.
+AUDIT_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL})
 
 
 def audit_session(
