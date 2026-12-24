@@ -120,6 +120,69 @@ class TestInsights(unittest.TestCase):
         self.assertIn("| `Bash` | 2 | 9.0 s |", text)
         self.assertIn("Tools used: `Bash` 2, `Edit` 1.", text)
 
+    def test_template_only_session_counts_zero_turns(self):
+        # A session whose only prompt is a Codex app template should report 0 turns.
+        for index, text in enumerate([
+            "This is an app-generated request for a suggested next user message. extra",
+            "# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for src/x.py",
+        ]):
+            with self.subTest(template=index):
+                events = [
+                    _event(EventType.SESSION_START, 0, "start"),
+                    _event(EventType.USER_PROMPT, 1, "tp1", prompt=text),
+                    _event(EventType.SESSION_END, 12, "end"),
+                ]
+                lead, blocks = insight_lines({"s1": (SessionMeta(), events)}, ["s1"],
+                                             [_health(provider="claude")])
+                lead_text = "\n".join(lead)
+                # Lead sentence should say no prompts were recorded (0 turns).
+                self.assertIn("No prompts recorded.", lead_text)
+                self.assertNotIn("1 turn", lead_text)
+                # At-a-glance summary says 0 turns.
+                self.assertIn("at a glance: 0 turns", "\n".join(blocks))
+
+    def test_one_real_and_one_template_prompt_counts_one_turn(self):
+        # One real prompt plus one app-generated template should count as 1 turn.
+        events = [
+            _event(EventType.SESSION_START, 0, "start"),
+            _event(EventType.USER_PROMPT, 1, "p1", prompt="Fix the bug"),
+            _event(EventType.USER_PROMPT, 5, "tp1",
+                   prompt="This is an app-generated request for a suggested next user message. x"),
+            _event(EventType.SESSION_END, 12, "end"),
+        ]
+        lead, blocks = insight_lines({"s1": (SessionMeta(), events)}, ["s1"],
+                                     [_health(provider="claude")])
+        self.assertIn("1 turn", "\n".join(lead))
+        self.assertIn("at a glance: 1 turn", "\n".join(blocks))
+
+    def test_prompt_quoting_template_still_counts_as_a_turn(self):
+        # A real prompt that quotes a template partway through still counts as a turn.
+        events = [
+            _event(EventType.SESSION_START, 0, "start"),
+            _event(EventType.USER_PROMPT, 1, "p1",
+                   prompt="Explain: This is an app-generated request for a suggested next user message."),
+            _event(EventType.SESSION_END, 12, "end"),
+        ]
+        lead, blocks = insight_lines({"s1": (SessionMeta(), events)}, ["s1"],
+                                     [_health(provider="claude")])
+        self.assertIn("1 turn", "\n".join(lead))
+        self.assertIn("at a glance: 1 turn", "\n".join(blocks))
+
+    def test_html_view_build_view_keeps_template_turns(self):
+        # html_view.build_view on the same events still has the template turn,
+        # so the HTML view is unchanged.
+        from agent_trace.html_view import build_view
+        template_prompt = "This is an app-generated request for a suggested next user message. x"
+        events = [
+            _event(EventType.SESSION_START, 0, "start"),
+            _event(EventType.USER_PROMPT, 1, "p1", prompt="Fix the bug"),
+            _event(EventType.USER_PROMPT, 5, "tp1", prompt=template_prompt),
+            _event(EventType.SESSION_END, 12, "end"),
+        ]
+        view = build_view(events, content=True)
+        prompted = sum(1 for t in view.turns if t.prompted)
+        self.assertEqual(prompted, 2)
+
     def test_more_than_one_session_adds_a_session_column(self):
         report = _report(_events(), sessions=("s1", "s2"))
         markdown = render_markdown(report)

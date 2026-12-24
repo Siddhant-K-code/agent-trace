@@ -68,6 +68,7 @@ from .entire_signature import (
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
+    app_generated_prompt,
     event_paths,
     is_edit,
     is_redacted,
@@ -855,12 +856,7 @@ def _prompt_text(event: TraceEvent) -> str:
 
 
 def _app_generated(event: TraceEvent) -> bool:
-    if event.event_type != EventType.USER_PROMPT:
-        return False
-    text = _prompt_text(event)
-    return text.startswith("This is an app-generated request for a suggested next user message.") or (
-        re.match(r"# Overview\s+Generate 0 to 3 hyperpersonalized suggestions", text) is not None
-    )
+    return app_generated_prompt(event)
 
 
 def classify_validation(command: str) -> list[tuple[str, str]]:
