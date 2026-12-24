@@ -8,8 +8,9 @@ and the event that made it. The files are
 A change is an edit tool call, a file write event, or a shell command form
 :func:`agent_trace.shell_split.changed_paths` reads. A command that removes or
 moves away a whole folder of these files is one change, with the folder as its
-path. An edit whose recorded result says it failed is not a change. Only the recorded events are read, never
-the files. Unreadable events are skipped, as in :mod:`agent_trace.own_scripts`.
+path. An edit whose recorded result says it failed is not a change. Only the
+recorded events are read, never the files. Unreadable events are skipped, as in
+:mod:`agent_trace.own_scripts`.
 """
 
 from __future__ import annotations

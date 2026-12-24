@@ -29,8 +29,8 @@ CAPTURE_CONFIG_FOLDERS: list[str] = sorted({
     "/".join(parts[:end])
     for parts in (pattern.split("/") for pattern in CAPTURE_CONFIG_PATTERNS)
     for end in range(1, len(parts))
-    if not any("*" in part for part in parts[:end])
 } - {".config", ".github"})
+_FOLDER_PARTS = [folder.split("/") for folder in CAPTURE_CONFIG_FOLDERS]
 
 SENSITIVE_PATTERNS: list[str] = [
     ".env", ".env.*", "*.env",
@@ -118,8 +118,16 @@ def is_capture_config_path(path: str) -> bool:
 
 
 def is_capture_config_folder(path: str) -> bool:
-    """Return True if path is a folder that holds files that control capture."""
-    return _matches_at_any_depth(path, CAPTURE_CONFIG_FOLDERS)
+    """Return True if path is a folder that holds files that control capture.
+
+    A ``*`` stands for one name, so a folder below it does not match.
+    """
+    parts = path.replace("\\", "/").split("/")
+    return any(
+        len(parts) >= len(folder)
+        and all(map(fnmatch.fnmatch, parts[-len(folder):], folder))
+        for folder in _FOLDER_PARTS
+    )
 
 
 def _matches_at_any_depth(path: str, patterns: list[str]) -> bool:

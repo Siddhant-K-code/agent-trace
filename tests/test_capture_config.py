@@ -139,6 +139,10 @@ class TestCaptureConfigChanges(unittest.TestCase):
             "mv .github/hooks /tmp/": ".github/hooks",
             "cd ~ && mv $HOME/.cursor /tmp/x": "~/.cursor",
             "rm -rf .opencode/plugins": ".opencode/plugins",
+            "rm -rf ~/.gemini/extensions/agent-strace": "~/.gemini/extensions/agent-strace",
+            "mv ~/.gemini/extensions/agent-strace /tmp/": "~/.gemini/extensions/agent-strace",
+            "rm -rf .gemini/extensions/agent-strace/hooks": ".gemini/extensions/agent-strace/hooks",
+            "rm -rf .gemini/extensions": ".gemini/extensions",
         }.items():
             with self.subTest(command=command):
                 self.assertEqual(_found(_bash(command)), [(path, 1)])
@@ -147,6 +151,7 @@ class TestCaptureConfigChanges(unittest.TestCase):
         for command in (
             "cp -r .claude /tmp/backup", "cp notes.md .claude", "cp -r skills .claude/",
             "rm -rf .claude/skills", "rm .cursor/rules/a.mdc", "rm -rf .gemini/extensions/a/docs",
+            "rm -rf .gemini/extensions/a/hooks/lib", "rm -rf extensions/agent-strace",
             "rm -rf .github", "rm -rf ~/.config", "rm -rf .claude.off", "rm -rf claude",
             f"cp {SETTINGS} {SETTINGS}.bak", "cp .agent-strace.yaml .agent-strace.yaml.bak",
         ):
