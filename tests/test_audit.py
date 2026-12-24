@@ -163,17 +163,26 @@ class TestIsSensitive(unittest.TestCase):
             ".codex/hooks.json",
             ".cursor/hooks.json",
             ".gemini/settings.json",
+            ".gemini/extensions/agent-strace/hooks/hooks.json",
             ".github/hooks/agent-strace.json",
+            ".github/hooks/agent-strace-cloud.sh",
             ".copilot/hooks/agent-strace.json",
+            ".opencode/plugins/agent-trace.js",
+            ".opencode/plugin/agent-trace.js",
+            ".config/opencode/plugins/agent-trace.js",
             ".agent-strace.yaml",
             ".agent-strace.yml",
             ".agent-strace.json",
+            ".agent-strace-lint.json",
             ".agent-strace-policy.json",
+            ".agent-strace-watch.json",
             ".agent-scope.json",
             ".config/agent-trace/settings.json",
         ):
             windows_path = "C:\\Users\\me\\" + path.replace("/", "\\")
-            for spelling in (path, "/home/me/" + path, windows_path):
+            for spelling in (
+                path, "/home/me/" + path, "~/" + path, "file:///home/me/" + path, windows_path,
+            ):
                 with self.subTest(path=spelling):
                     self.assertTrue(_is_sensitive(spelling))
         for path in (
@@ -183,6 +192,10 @@ class TestIsSensitive(unittest.TestCase):
             "config.toml",
             ".codex/prompts/config.md",
             ".github/hooks.md",
+            ".github/hooks/README.md",
+            ".gemini/extensions/agent-strace/gemini-extension.json",
+            ".opencode/commands/plugins.md",
+            ".agent-strace-fixtures/sess1.json",
             "agent-strace.json",
         ):
             for spelling in (path, "/home/me/repo/" + path):

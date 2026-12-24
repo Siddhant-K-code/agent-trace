@@ -29,9 +29,12 @@ SENSITIVE_PATTERNS: list[str] = [
     ".github/workflows/*",
     # Files that control capture and the checks on it.
     ".claude/settings*.json", ".codex/config.toml", ".codex/hooks.json",
-    ".cursor/hooks.json", ".gemini/settings.json",
-    ".github/hooks/*.json", ".copilot/hooks/*.json",
-    ".agent-strace.yaml", ".agent-strace.yml", ".agent-strace*.json",
+    ".cursor/hooks.json",
+    ".gemini/settings.json", ".gemini/extensions/*/hooks/hooks.json",
+    ".github/hooks/*.json", ".github/hooks/agent-strace-cloud.sh", ".copilot/hooks/*.json",
+    ".opencode/plugins/*.js", ".opencode/plugin/*.js", ".config/opencode/plugins/*.js",
+    ".agent-strace.yaml", ".agent-strace.yml", ".agent-strace.json",
+    ".agent-strace-lint.json", ".agent-strace-policy.json", ".agent-strace-watch.json",
     ".agent-scope.json", ".config/agent-trace/settings.json",
     "*.token", "*.password",
 ]
