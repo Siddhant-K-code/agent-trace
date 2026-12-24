@@ -205,6 +205,35 @@ class TestRedactData(unittest.TestCase):
         self.assertEqual(result["AWS_SECRET_ACCESS_KEY"], redaction_marker("sensitive"))
         self.assertEqual(result["AWS_SESSION_TOKEN"], redaction_marker("sensitive"))
 
+    def test_camel_case_key_names(self):
+        for key in (
+            "clientSecret", "ClientSecret", "accessToken", "refreshToken",
+            "authToken", "apiKey", "privateKey", "connectionString",
+            "databaseUrl", "awsSecretAccessKey", "CLIENT-SECRET",
+        ):
+            with self.subTest(key=key):
+                result = redact_data({"input": {key: "hunter2"}})
+                self.assertEqual(result["input"][key], redaction_marker("sensitive"))
+
+    def test_aws_credentials_answer(self):
+        data = {
+            "Credentials": {"Expiration": "2026-12-24T12:00:00Z"},
+            "accessKeyId": "x", "secretAccessKey": "y", "sessionToken": "z",
+            "secret_access_key": "y", "SessionToken": "z",
+        }
+        result = redact_data(data)
+        self.assertEqual(
+            {value for key, value in result.items() if key != "Credentials"},
+            {redaction_marker("sensitive")},
+        )
+
+    def test_similar_key_names_are_kept(self):
+        data = {
+            "maxTokens": "4096", "token_count": "12", "tokenType": "bearer",
+            "secretary": "Ann", "keyId": "7", "sessionId": "abc",
+        }
+        self.assertEqual(redact_data(data), data)
+
     def test_tool_call_with_secrets(self):
         """Simulate a real tool call event data with secrets."""
         data = {

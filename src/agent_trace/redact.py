@@ -15,8 +15,8 @@ Patterns detected:
     glptt-*, gldt-*, glrt-*, glcbt-* and the other documented gl*- prefixes,
     npm_*, Hugging Face hf_*, HashiCorp Vault hvs.*, hvb.*, hvr.*,
     Docker Hub dckr_pat_*, dckr_oat_*, PyPI pypi-*, SendGrid SG.*.*
-  - Values under sensitive key names such as password or api_key, at any
-    depth below the key
+  - Values under sensitive key names such as password, api_key or apiKey, at
+    any depth below the key
   - Connection strings: postgres://, mysql://, mongodb://, redis://, amqp://
   - Private key blocks: any label that ends in PRIVATE KEY, and PGP.
     A block cut before its END line is redacted up to the end of its body.
@@ -38,7 +38,8 @@ REDACTED = "[REDACTED]"
 
 _NO_REDACT_ENV_VARS = ("AGENT_TRACE_NO_REDACT", "AGENT_STRACE_NO_REDACT")
 
-# Keys whose values should always be redacted (case-insensitive)
+# Keys whose values should always be redacted. Case, "_" and "-" do not count,
+# so client_secret also stands for clientSecret and CLIENT-SECRET.
 SENSITIVE_KEYS = {
     "password",
     "passwd",
@@ -62,6 +63,10 @@ SENSITIVE_KEYS = {
     "aws_access_key_id",
     "aws_secret_access_key",
     "aws_session_token",
+    # The names in the AWS SDKs and in the output of aws sts.
+    "access_key_id",
+    "secret_access_key",
+    "session_token",
 }
 
 
@@ -463,10 +468,17 @@ SECRET_PATTERNS = [
 ]
 
 
+def _plain_key(key: str) -> str:
+    """Return a key name without case, "_" and "-"."""
+    return key.lower().strip().replace("-", "").replace("_", "")
+
+
+_PLAIN_SENSITIVE_KEYS = frozenset(map(_plain_key, SENSITIVE_KEYS))
+
+
 def _is_sensitive_key(key: str) -> bool:
     """Check if a key name suggests its value is a secret."""
-    normalized = key.lower().strip().replace("-", "_")
-    return normalized in SENSITIVE_KEYS
+    return _plain_key(key) in _PLAIN_SENSITIVE_KEYS
 
 
 def _contains_secret(value: str) -> bool:
