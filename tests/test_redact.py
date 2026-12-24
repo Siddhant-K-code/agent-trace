@@ -664,6 +664,13 @@ class TestProviderKeys(unittest.TestCase):
         self.assert_redacted("HF_TOKEN=" + HF_KEY, "HF_TOKEN=" + marker)
         self.assert_redacted("Bearer " + HF_KEY, "Bearer " + marker)
 
+    def test_vault_token(self):
+        marker = redaction_marker("vault-token")
+        for prefix, reps in (("s.", 16), ("b.", 24), ("r.", 4)):
+            with self.subTest(prefix):
+                token = "hv" + prefix + "A1b2_-" * reps
+                self.assert_redacted("VAULT_TOKEN=" + token, "VAULT_TOKEN=" + marker)
+
     def test_prefix_inside_a_longer_identifier_is_kept(self):
         cases = (
             "risk_" + "live_" + STRIPE_BODY,
@@ -676,6 +683,7 @@ class TestProviderKeys(unittest.TestCase):
             "x" + NPM_KEY,
             "a" + HF_KEY,
             "a" + "AS" + "IA" + "IOSFODNN7EXAMPLE",
+            "a" + "hv" + "s." + "A1b2_-" * 16,
         )
         for text in cases:
             with self.subTest(text):
@@ -693,6 +701,7 @@ class TestProviderKeys(unittest.TestCase):
             "npm 37": NPM_KEY + "Z",
             "huggingface 29": HF_KEY[:-3],
             "aws temp 15": "AS" + "IA" + "IOSFODNN7EXAMPL",
+            "vault 23": "hv" + "s." + "A1b2" * 5 + "Q23",
         }
         for name, text in cases.items():
             with self.subTest(name):
@@ -969,6 +978,7 @@ class TestPatternCost(unittest.TestCase):
             "xhf_ words": ("xhf" + "_" + "a" * 29) * (n // 33),
             "hf_ run": ("hf" + "_") * (n // 3),
             "ASIA run": ("AS" + "IA") * (n // 4),
+            "vault run": ("hv" + "s.") * (n // 4),
             "-sk_live_ run": ("-sk_" + "live_") * (n // 9),
             "-sk_org_ run": ("-sk_" + "org_") * (n // 8),
             "short Stripe org keys": (
