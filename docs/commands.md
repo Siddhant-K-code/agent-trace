@@ -3714,6 +3714,12 @@ changed the file in between. It does not change the exit code. See
 [Scripts the session wrote and ran](review.md#scripts-the-session-wrote-and-ran)
 for what counts as a write and a run.
 
+`audit` lists each change the session made to a file in the last row of the
+table under `Changed files that control capture`, with the event that made it.
+It does not change the exit code. See
+[Changes to the files that control capture](review.md#changes-to-the-files-that-control-capture)
+for what counts as a change.
+
 `--verify-chain` checks the session's hash chain first, as [`verify`](#verify)
 does. If the chain is not intact, it prints the `verify` message, skips the
 policy audit and exits 1.

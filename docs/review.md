@@ -237,6 +237,23 @@ script and do not count. A script run through another command, such as
 `uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
 result says it failed does not count as a write.
 
+### Changes to the files that control capture
+
+Hooks run from config files the agent can write. When a session changed one of
+them, Evidence health lists the file under `Changed files that control capture`.
+Each change is in `facts.capture_config_changed`: `path`, `session_id` and
+`event_id`. It does not change the status, so no check result changes. The files
+are the agent hooks and agent-strace config that [`audit`](commands.md#audit)
+counts as sensitive, at any depth, so a test fixture with such a name is listed
+too.
+
+A change is an edit tool call or a shell command: a redirect, `tee`, `sed -i`,
+`cp`, `mv` or `rm`. The `cd` and literal-path rules above apply, and a path that
+starts with `~/` or `$HOME/` is read. An edit whose result says it failed does
+not count. Not detected: a change made by a script or another program, such as
+`python` or `git checkout`, and a folder such as `.claude` that is moved or
+removed as a whole.
+
 ### A passing retry ran fewer tests
 
 When a failed command passes on retry with a smaller test count, Validation

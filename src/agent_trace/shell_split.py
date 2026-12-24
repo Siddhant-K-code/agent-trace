@@ -550,6 +550,91 @@ def _tee_files(words: list[str]) -> list[str]:
     return files
 
 
+def _sed_files(words: list[str]) -> list[str]:
+    """Return the files ``sed -i`` edits, or [] without ``-i``."""
+    operands: list[str] = []
+    in_place = script = skip = False
+    options = True
+    for word in words[1:]:
+        if skip:
+            skip = False
+        elif options and word == "--":
+            options = False
+        elif options and word.startswith("--"):
+            name, joined, _ = word.partition("=")
+            in_place = in_place or name == "--in-place"
+            if name in ("--expression", "--file"):
+                script, skip = True, not joined
+        elif options and word.startswith("-") and word != "-":
+            # The rest of a cluster after i, e or f is its value.
+            for index, letter in enumerate(word):
+                if letter in "iI":
+                    in_place = True
+                elif letter in "ef":
+                    script, skip = True, index == len(word) - 1
+                else:
+                    continue
+                break
+        elif word:
+            # BSD sed takes the backup suffix as a word: ``sed -i '' ...``.
+            operands.append(word)
+    if not in_place:
+        return []
+    return operands if script else operands[1:]
+
+
+def _copied_files(words: list[str], moved: bool) -> list[str]:
+    """Return the files ``cp`` writes, or ``mv`` writes and moves away."""
+    operands: list[str] = []
+    folder: str | None = None
+    options = True
+    args = iter(words[1:])
+    for word in args:
+        if options and word == "--":
+            options = False
+        elif options and word in ("-t", "--target-directory"):
+            folder = next(args, "")
+        elif options and word.startswith("--target-directory="):
+            folder = word.partition("=")[2]
+        elif options and word.startswith("-") and word != "-":
+            continue
+        else:
+            operands.append(word)
+    target = ""
+    if folder is None:
+        if len(operands) < 2:
+            return []
+        target = operands.pop()
+        if len(operands) > 1 or target.endswith("/") or target in (".", ".."):
+            folder = target
+    if folder is None:
+        written = [target]
+    else:
+        written = [f"{folder.rstrip('/')}/{posixpath.basename(source)}" for source in operands]
+    return written + operands if moved else written
+
+
+def _changed_in_place(name: str, words: list[str]) -> list[str]:
+    if name == "sed":
+        return _sed_files(words)
+    if name in ("cp", "mv"):
+        return _copied_files(words, name == "mv")
+    return _tee_files(words) if name == "rm" else []
+
+
+_HOME = re.compile(r"^(?:~|\$HOME|\$\{HOME\})/")
+
+
+def _changed_path(word: str, base: str | None) -> str | None:
+    """Resolve like :func:`_resolve`, keeping a home path as ``~/...``."""
+    home = _HOME.match(word)
+    if home:
+        rest = word[home.end():]
+        return None if _UNRESOLVED.search(rest) else "~/" + posixpath.normpath(rest)
+    literal = _literal_path(word)
+    return _resolve(literal, base) if literal else None
+
+
 def _cd_base(words: list[str], base: str | None) -> str | None:
     args = [word for word in words[1:] if word not in ("-P", "-L", "-e", "--")]
     if len(args) != 1:
@@ -643,12 +728,15 @@ def _run_files(words: list[str]) -> list[str]:
     return []
 
 
-def _file_targets(command: str) -> tuple[list[str], list[str], list[tuple[str, str]]]:
-    """Return ``(written, read, steps)`` for :func:`write_targets`,
-    :func:`read_targets` and :func:`file_steps`."""
+def _file_targets(
+    command: str,
+) -> tuple[list[str], list[str], list[tuple[str, str]], list[str]]:
+    """Return ``(written, read, steps, changed)`` for :func:`write_targets`,
+    :func:`read_targets`, :func:`file_steps` and :func:`changed_files`."""
     tokens, parsed = _lex(command)
     if not parsed:
-        return [], [], []
+        return [], [], [], []
+    changed_paths: dict[str, None] = {}
     written: list[str] = []
     read: list[str] = []
     steps: list[tuple[str, str]] = []
@@ -721,6 +809,10 @@ def _file_targets(command: str) -> tuple[list[str], list[str], list[tuple[str, s
             if name == "tee":
                 targets.extend(_tee_files(command_words))
             add("written", targets, at)
+            for word in (*targets, *_changed_in_place(name, command_words)):
+                path = _changed_path(word, at)
+                if path:
+                    changed_paths[path] = None
             sources = list(inputs)
             if name in _READ_COMMANDS:
                 sources.extend(_read_files(name, command_words))
@@ -772,7 +864,7 @@ def _file_targets(command: str) -> tuple[list[str], list[str], list[tuple[str, s
             words.append(token)
         index += 1
     finish("")
-    return written, read, steps
+    return written, read, steps, list(changed_paths)
 
 
 def write_targets(command: str) -> list[str]:
@@ -796,6 +888,20 @@ def write_targets(command: str) -> list[str]:
     Other ways to write files (``sed -i``, ``cp``, interpreters) are not read.
     """
     return _file_targets(command)[0]
+
+
+def changed_files(command: str) -> list[str]:
+    """Return the files a command writes, edits in place, moves or removes.
+
+    Covers the :func:`write_targets` forms, ``sed -i``, ``cp``, ``mv`` (both
+    the new and the old path) and ``rm``. A path under the home directory
+    (``~/``, ``$HOME/`` or ``${HOME}/``) is kept as ``~/...``. Otherwise paths
+    follow the same ``cd`` and literal-word rules as :func:`write_targets`. A
+    copy or move into a folder is read when the folder ends in ``/``, is given
+    with ``-t`` or gets more than one file. What happens inside a folder that is
+    moved or removed as a whole is not read.
+    """
+    return _file_targets(command)[3]
 
 
 def read_targets(command: str) -> list[str]:

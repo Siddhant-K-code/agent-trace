@@ -103,6 +103,7 @@ from .models import (
     usable_object,
     usable_time,
 )
+from .capture_config import capture_config_changes
 from .own_scripts import own_script_runs
 from .read_context import format_read_summary
 from .pr_comment import (
@@ -1571,6 +1572,17 @@ def _assess_evidence(
         "link": links,
         "app_generated_prompts": app_generated_prompts,
     }
+    config_changes = [
+        {
+            "path": _display_path(change.path),
+            "session_id": session.session_id,
+            "event_id": change.event_id,
+        }
+        for session in sessions
+        for change in capture_config_changes(session.events)
+    ]
+    if config_changes:
+        facts["capture_config_changed"] = config_changes
     counts = ", ".join(
         f"{statuses.count(status)} {status}"
         for status in ("healthy", "partial", "unknown", "invalid")
@@ -2080,6 +2092,14 @@ def _own_scripts(finding: Finding) -> list[str]:
     return list(dict.fromkeys(str(run["path"]) for run in runs))
 
 
+_CONFIG_CHANGED = "Changed files that control capture"
+
+
+def _config_changed(finding: Finding) -> list[str]:
+    changes = finding.facts.get("capture_config_changed") or []
+    return list(dict.fromkeys(str(change["path"]) for change in changes))
+
+
 _NOT_CAPTURED = "Agent lines from external attribution, not written in a linked session"
 
 
@@ -2294,6 +2314,11 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  {_OWN_SCRIPTS}: {', '.join(inert(path) for path in shown)}{more}\n")
+        paths = _config_changed(finding)
+        if paths:
+            shown = paths[:_PATH_PREVIEW]
+            more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
+            w(f"  {_CONFIG_CHANGED}: {', '.join(inert(path) for path in shown)}{more}\n")
         paths = _not_captured_paths(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -2475,6 +2500,11 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_OWN_SCRIPTS}: {shown}{more}"
+        paths = _config_changed(finding)
+        if paths:
+            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
+            detail += f" {_CONFIG_CHANGED}: {shown}{more}"
         paths = _not_captured_paths(finding)
         if paths:
             # These paths come from files a fork can write; keep them in one table cell.

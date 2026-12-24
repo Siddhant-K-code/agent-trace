@@ -51,8 +51,19 @@ def _edited_paths(event: TraceEvent) -> list[str]:
     return [path] if path else []
 
 
-def _steps(events: Sequence[TraceEvent], cwd: str) -> Iterator[tuple[int, str, str]]:
-    """Yield ``(event index, "write" or "run", path)`` in the recorded order."""
+def readable_events(events: Sequence[TraceEvent]) -> list[int]:
+    """Return the positions of the events with object data and a usable time."""
+    return [
+        position for position, event in enumerate(events)
+        if isinstance(event.data, Mapping) and usable_time(event.timestamp) is not None
+    ]
+
+
+def edits_by_event(events: Sequence[TraceEvent]) -> dict[int, list[str]]:
+    """Return the paths each edit call or file write event wrote, by index.
+
+    An edit whose recorded result says it failed is left out.
+    """
     refused = {
         call for result, call in correlate_tool_events(events).outcome_calls.items()
         if _patch_refused(events[result])
@@ -61,12 +72,21 @@ def _steps(events: Sequence[TraceEvent], cwd: str) -> Iterator[tuple[int, str, s
         event_id_of(event) for event in events
         if event.event_type == EventType.TOOL_CALL and is_edit(event)
     } - {""}
+    edits: dict[int, list[str]] = {}
     for index, event in enumerate(events):
         # A file write event under an edit call is that same write again.
         repeated = event.event_type == EventType.FILE_WRITE and parent_id_of(event) in calls
         if index not in refused and not repeated:
-            for path in _edited_paths(event):
-                yield index, "write", normalise_path(path, cwd)
+            edits[index] = _edited_paths(event)
+    return edits
+
+
+def _steps(events: Sequence[TraceEvent], cwd: str) -> Iterator[tuple[int, str, str]]:
+    """Yield ``(event index, "write" or "run", path)`` in the recorded order."""
+    edits = edits_by_event(events)
+    for index, event in enumerate(events):
+        for path in edits.get(index, ()):
+            yield index, "write", normalise_path(path, cwd)
         if is_shell_call(event) and not _is_apply_patch(event):
             for kind, path in file_steps(call_command(event)):
                 yield index, kind, normalise_path(path, cwd)
@@ -74,10 +94,7 @@ def _steps(events: Sequence[TraceEvent], cwd: str) -> Iterator[tuple[int, str, s
 
 def own_script_runs(events: Sequence[TraceEvent]) -> list[OwnScriptRun]:
     """Return each run of a file the session wrote earlier, in run order."""
-    positions = [
-        position for position, event in enumerate(events)
-        if isinstance(event.data, Mapping) and usable_time(event.timestamp) is not None
-    ]
+    positions = readable_events(events)
     events = [events[position] for position in positions]
     writes: dict[str, list[int]] = {}
     runs: dict[tuple[str, int], OwnScriptRun] = {}
@@ -97,4 +114,4 @@ def own_script_runs(events: Sequence[TraceEvent]) -> list[OwnScriptRun]:
     return list(runs.values())
 
 
-__all__ = ["OwnScriptRun", "own_script_runs"]
+__all__ = ["OwnScriptRun", "edits_by_event", "own_script_runs", "readable_events"]

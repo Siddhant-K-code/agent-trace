@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TextIO
 
+from .capture_config import CaptureConfigChange, capture_config_changes
 from .event_data import edited_paths, object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType, TraceEvent
@@ -103,6 +104,8 @@ class AuditReport:
     policy_loaded: bool
     # Files the session wrote and later ran. Not a policy violation.
     executed_own_scripts: list[OwnScriptRun] = field(default_factory=list)
+    # Changes to the files that control capture. Not a policy violation.
+    capture_config_changed: list[CaptureConfigChange] = field(default_factory=list)
 
     @property
     def allowed(self) -> list[AuditEntry]:
@@ -379,7 +382,8 @@ def _audit_event(
 # ---------------------------------------------------------------------------
 
 # The policy check reads the data of every event of these types. own_script_runs
-# reads other types too, but skips data that is not an object.
+# and capture_config_changes read other types too, but skip data that is not an
+# object.
 AUDIT_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL})
 
 
@@ -408,6 +412,7 @@ def audit_session(
         entries=entries,
         policy_loaded=policy is not None,
         executed_own_scripts=own_script_runs(events),
+        capture_config_changed=capture_config_changes(events),
     )
 
 
@@ -455,6 +460,13 @@ def format_audit(report: AuditReport, out: TextIO = sys.stdout) -> None:
             w(f"  {inert(e.action)}  (event #{e.event_index})\n")
         w("\n")
 
+    if report.capture_config_changed:
+        w(f"⚙️  Changed files that control capture ({len(report.capture_config_changed)}):\n")
+        for change in report.capture_config_changed:
+            w(f"  {inert(change.path)}  "
+              f"(event #{change.event_index + 1} {inert(change.event_id)})\n")
+        w("\n")
+
     if report.executed_own_scripts:
         w(f"📜 Ran a script this session wrote ({len(report.executed_own_scripts)}):\n")
         for run in report.executed_own_scripts:
@@ -464,7 +476,7 @@ def format_audit(report: AuditReport, out: TextIO = sys.stdout) -> None:
               f"run in event #{run.run_index + 1} {inert(run.run_event_id)}{changed})\n")
         w("\n")
 
-    if not report.denied and not report.sensitive_accesses:
+    if not (report.denied or report.sensitive_accesses or report.capture_config_changed):
         w("No violations found.\n\n")
 
 

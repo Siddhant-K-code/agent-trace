@@ -12,6 +12,18 @@ from pathlib import Path
 # Sensitive file patterns (auto-flagged regardless of policy)
 # ---------------------------------------------------------------------------
 
+# Files that control capture and the checks on it.
+CAPTURE_CONFIG_PATTERNS: list[str] = [
+    ".claude/settings*.json", ".codex/config.toml", ".codex/hooks.json",
+    ".cursor/hooks.json",
+    ".gemini/settings.json", ".gemini/extensions/*/hooks/hooks.json",
+    ".github/hooks/*.json", ".github/hooks/agent-strace-cloud.sh", ".copilot/hooks/*.json",
+    ".opencode/plugins/*.js", ".opencode/plugin/*.js", ".config/opencode/plugins/*.js",
+    ".agent-strace.yaml", ".agent-strace.yml", ".agent-strace.json",
+    ".agent-strace-lint.json", ".agent-strace-policy.json", ".agent-strace-watch.json",
+    ".agent-scope.json", ".config/agent-trace/settings.json",
+]
+
 SENSITIVE_PATTERNS: list[str] = [
     ".env", ".env.*", "*.env",
     "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
@@ -27,15 +39,7 @@ SENSITIVE_PATTERNS: list[str] = [
     ".git-credentials", ".config/gh/hosts.yml",
     ".vault-token", "*.tfstate", "*.tfstate.backup",
     ".github/workflows/*",
-    # Files that control capture and the checks on it.
-    ".claude/settings*.json", ".codex/config.toml", ".codex/hooks.json",
-    ".cursor/hooks.json",
-    ".gemini/settings.json", ".gemini/extensions/*/hooks/hooks.json",
-    ".github/hooks/*.json", ".github/hooks/agent-strace-cloud.sh", ".copilot/hooks/*.json",
-    ".opencode/plugins/*.js", ".opencode/plugin/*.js", ".config/opencode/plugins/*.js",
-    ".agent-strace.yaml", ".agent-strace.yml", ".agent-strace.json",
-    ".agent-strace-lint.json", ".agent-strace-policy.json", ".agent-strace-watch.json",
-    ".agent-scope.json", ".config/agent-trace/settings.json",
+    *CAPTURE_CONFIG_PATTERNS,
     "*.token", "*.password",
 ]
 
@@ -97,7 +101,16 @@ def _match_parts(path_parts: list[str], pat_parts: list[str]) -> bool:
 
 def is_sensitive_path(path: str) -> bool:
     """Return True when ``path`` matches a sensitive-file glob pattern."""
-    if _glob_match(path, SENSITIVE_PATTERNS):
+    return _matches_at_any_depth(path, SENSITIVE_PATTERNS)
+
+
+def is_capture_config_path(path: str) -> bool:
+    """Return True when ``path`` is a file that controls capture."""
+    return _matches_at_any_depth(path, CAPTURE_CONFIG_PATTERNS)
+
+
+def _matches_at_any_depth(path: str, patterns: list[str]) -> bool:
+    if _glob_match(path, patterns):
         return True
     norm_path = path.replace("\\", "/")
     name = norm_path.rsplit("/", 1)[-1]
@@ -105,5 +118,5 @@ def is_sensitive_path(path: str) -> bool:
         fnmatch.fnmatch(norm_path, "*/" + pat.replace("\\", "/"))
         if "/" in pat
         else fnmatch.fnmatch(name, pat)
-        for pat in SENSITIVE_PATTERNS
+        for pat in patterns
     )
