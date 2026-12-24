@@ -1,6 +1,5 @@
 """Tests for policy suggestion (issue #19)."""
 
-import glob
 import io
 import json
 import os
@@ -310,10 +309,75 @@ class TestPolicyGenerateShowsTraceTextAsText(unittest.TestCase):
             _tool("bash", command=WORD),
             _tool("bash", command=f"curl https://{WORD}/x"),
         ]))
-        self.assertEqual(policy["files"]["read"]["allow"], [_escapes.PAYLOAD])
-        self.assertEqual(policy["files"]["write"]["allow"], [_escapes.PAYLOAD])
-        self.assertEqual(policy["commands"]["allow"], [WORD, "curl *"])
-        self.assertEqual(policy["network"]["allow"], [glob.escape(WORD)])
+        # The escape codes stay as they are. Only the glob character "[" is
+        # written as "[[]", so each entry matches only itself.
+        payload, word = _escapes.PAYLOAD.replace("[", "[[]"), WORD.replace("[", "[[]")
+        self.assertEqual(policy["files"]["read"]["allow"], [payload])
+        self.assertEqual(policy["files"]["write"]["allow"], [payload])
+        self.assertEqual(policy["commands"]["allow"], [word, "curl *"])
+        self.assertEqual(policy["network"]["allow"], [word])
+
+
+class TestGeneratedPolicyMatchesOnlyWhatTheSessionsTouched(unittest.TestCase):
+    """audit reads each policy entry with fnmatch, so policy generate writes a
+    "*", "?" or "[" from a trace as a literal."""
+
+    def _policy(self, events):
+        store, sid = _make_store_with_session(events)
+        return store, sid, render_policy_json(suggest_policy(store, [sid]))
+
+    def _denied(self, policy, events, store=None, sid=None):
+        """Return the calls that audit denies in a session against *policy*."""
+        if store is None:
+            store, sid = _make_store_with_session(events)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, ".agent-scope.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(policy, f)
+            return audit_session(store, sid, path).denied
+
+    def test_paths_with_glob_characters_allow_the_session_itself(self):
+        store, sid, policy = self._policy([
+            _tool("read", file_path="pages/[id].tsx"),
+            _tool("glob", pattern="src/*.py"),
+            _tool("write", file_path="app/[slug]/page.tsx"),
+        ])
+        self.assertEqual(policy["files"]["read"]["allow"], ["pages/[[]id].tsx", "src/[*].py"])
+        self.assertEqual(policy["files"]["write"]["allow"], ["app/[[]slug]/page.tsx"])
+        self.assertEqual(self._denied(policy, None, store, sid), [])
+        for other in ("pages/i.tsx", "pages/d.tsx", "src/secret.py", ".env"):
+            with self.subTest(other):
+                self.assertEqual(len(self._denied(policy, [_tool("read", file_path=other)])), 1)
+
+    def test_hosts_and_commands_from_a_trace_allow_nothing_else(self):
+        _, _, policy = self._policy([
+            _tool("bash", command="curl 'https://*.github.com/'"),
+            _tool("bash", command="curl 'https://[a-z]*.com/'"),
+            _tool("bash", command="* --version"),
+            _tool("bash", command="?"),
+        ])
+        self.assertIn("[*] *", policy["commands"]["allow"])
+        self.assertIn("[?]", policy["commands"]["allow"])
+        for command in ("curl https://api.github.com/x", "curl https://evil.com/x", "rm -rf /", "x"):
+            with self.subTest(command):
+                self.assertEqual(len(self._denied(policy, [_tool("bash", command=command)])), 1)
+
+    def test_a_shared_directory_still_becomes_a_recursive_pattern(self):
+        _, _, policy = self._policy(
+            [_tool("read", file_path=f"src/{name}.py") for name in "abc"]
+            + [_tool("read", file_path=f"[id]/{name}.tsx") for name in "abc"]
+        )
+        self.assertEqual(policy["files"]["read"]["allow"], ["[[]id]/**", "src/**"])
+        for path, denied in (("[id]/d.tsx", 0), ("src/pkg/d.py", 0), ("i/d.tsx", 1)):
+            with self.subTest(path):
+                self.assertEqual(len(self._denied(policy, [_tool("read", file_path=path)])), denied)
+
+    def test_patterns_that_did_not_come_from_a_trace_are_kept(self):
+        policy = render_policy_json(_suggestion(
+            file_read_patterns=["docs/*.md"], cmd_patterns=["git *"],
+        ))
+        self.assertEqual(policy["files"]["read"]["allow"], ["docs/*.md"])
+        self.assertEqual(policy["commands"]["allow"], ["git *"])
 
 
 if __name__ == "__main__":
