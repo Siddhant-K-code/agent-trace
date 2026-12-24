@@ -289,20 +289,26 @@ class TestRedactData(unittest.TestCase):
 
     def test_aws_credentials_answer(self):
         data = {
-            "Credentials": {"Expiration": "2026-12-24T12:00:00Z"},
+            "Expiration": "2026-12-24T12:00:00Z",
             "accessKeyId": "x", "secretAccessKey": "y", "sessionToken": "z",
             "secret_access_key": "y", "SessionToken": "z",
         }
         result = redact_data(data)
-        self.assertEqual(
-            {value for key, value in result.items() if key != "Credentials"},
-            {redaction_marker("sensitive")},
-        )
+        self.assertEqual(result.pop("Expiration"), "2026-12-24T12:00:00Z")
+        self.assertEqual(set(result.values()), {redaction_marker("sensitive")})
+
+    def test_api_key_header_and_passphrase(self):
+        for key in ("x-api-key", "X-Api-Key", "X-API-KEY", "passphrase", "Passphrase"):
+            with self.subTest(key=key):
+                result = redact_data({"headers": {key: "hunter2", "Accept": "*/*"}})
+                self.assertEqual(
+                    result["headers"], {key: redaction_marker("sensitive"), "Accept": "*/*"}
+                )
 
     def test_similar_key_names_are_kept(self):
         data = {
             "maxTokens": "4096", "token_count": "12", "tokenType": "bearer",
-            "secretary": "Ann", "keyId": "7", "sessionId": "abc",
+            "secretary": "Ann", "keyId": "7", "x-api-key-id": "7", "sessionId": "abc",
         }
         self.assertEqual(redact_data(data), data)
 
