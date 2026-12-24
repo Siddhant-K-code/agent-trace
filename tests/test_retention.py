@@ -89,6 +89,27 @@ class TestParseSimpleYaml(unittest.TestCase):
         result = _parse_simple_yaml("max_size_mb: 500.5\n")
         self.assertAlmostEqual(result["max_size_mb"], 500.5)
 
+    def test_trailing_comments(self):
+        text = (
+            "retention:  # applied by the nightly job\n"
+            "  max_age_days: 30  # one month\n"
+            "  max_sessions:  # no limit\n"
+            '  log_path: "logs/a #1.log"  # quoted\n'
+            "  on_delete: silent\t# no log\n"
+        )
+        self.assertEqual(_parse_simple_yaml(text), {"retention": {
+            "max_age_days": 30,
+            "max_sessions": None,
+            "log_path": "logs/a #1.log",
+            "on_delete": "silent",
+        }})
+
+    def test_hash_inside_a_value_is_kept(self):
+        self.assertEqual(
+            _parse_simple_yaml("log_path: logs/#retention.log\n"),
+            {"log_path": "logs/#retention.log"},
+        )
+
 
 # ---------------------------------------------------------------------------
 # RetentionConfig
@@ -421,6 +442,21 @@ class TestCmdRetentionClean(unittest.TestCase):
         rc = cmd_retention_clean(args, out=out)
         self.assertEqual(rc, 0)
         self.assertIn("Nothing to delete", out.getvalue())
+
+    def test_clean_reads_a_config_with_comments(self):
+        store, tmpdir = _make_store()
+        old = _add_session(store, age_days=40)
+        recent = _add_session(store, age_days=5)
+        config = Path(tmpdir) / "config.yaml"
+        config.write_text(
+            "retention:  # keep a month\n  max_age_days: 30  # days\n", encoding="utf-8"
+        )
+        args = self._make_args(store)
+        args.config = str(config)
+        out = io.StringIO()
+        self.assertEqual(cmd_retention_clean(args, out=out), 0)
+        self.assertFalse(store._session_dir(old.session_id).exists())
+        self.assertTrue(store._session_dir(recent.session_id).exists())
 
 
 # ---------------------------------------------------------------------------

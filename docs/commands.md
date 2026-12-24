@@ -1478,10 +1478,12 @@ agent's field names and order, for example
 is stored as the whole object, not just its streams, so `interrupted`, an exit
 code and any other field the agent sends are kept. Secrets are redacted in the
 object, field by field, before it is written as JSON. Then a result longer
-than 1000 characters keeps its first 1000 and `... (truncated)`, and an error
-normally keeps its first 500. For one [local Claude Code pytest
-failure](security.md#claude-code-pytest-errors), the preview can omit the
-setup banner to fit the failure and summary within that limit.
+than 1000 characters, or an error longer than 500, is cut to exactly that
+length. The cut keeps the start and the end of the output, joined by
+`... (N characters cut) ...` and closed with `... (truncated)`, so the
+summary line a test runner prints last is kept. For one [local Claude Code
+pytest failure](security.md#claude-code-pytest-errors), the preview can omit
+the setup banner to fit the failure and summary within that limit.
 Hooks in 0.121.1 and earlier stored an object as a
 Python `repr`, such as
 `{'stdout': 'hi', 'stderr': '', 'interrupted': False, 'isImage': False}`.
@@ -3704,6 +3706,7 @@ These files count as sensitive, at any depth:
 | Cloud and infrastructure | `.aws/credentials`, `.aws/config`, `.config/gcloud/*`, `application_default_credentials.json`, `.kube/config`, `.docker/config.json`, `.vault-token`, `*.tfstate`, `*.tfstate.backup` |
 | Git and package registries | `.git-credentials`, `.config/gh/hosts.yml`, `.netrc`, `.npmrc`, `.pypirc` |
 | CI | `.github/workflows/*` |
+| Agent hooks and agent-strace config | `.claude/settings*.json`, `.codex/config.toml`, `.codex/hooks.json`, `.cursor/hooks.json`, `.gemini/settings.json`, `.gemini/extensions/*/hooks/hooks.json`, `.github/hooks/*.json`, `.github/hooks/agent-strace-cloud.sh`, `.copilot/hooks/*.json`, `.opencode/plugins/*.js`, `.opencode/plugin/*.js`, `.config/opencode/plugins/*.js`, `.agent-strace.yaml`, `.agent-strace.yml`, `.agent-strace.json`, `.agent-strace-lint.json`, `.agent-strace-policy.json`, `.agent-strace-watch.json`, `.agent-scope.json`, `.config/agent-trace/settings.json` |
 
 `audit` also lists the scripts the session wrote and then ran, with the event
 that first wrote the file, the event that ran it, and whether another write

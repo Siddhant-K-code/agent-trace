@@ -25,7 +25,7 @@ See [Product telemetry](telemetry.md) for the complete schemas and controls.
 
 ## Secret redaction
 
-Strips API keys, tokens, and credentials before they hit disk. The original data is never stored. Redaction is enabled by default for all trace writes. A hook redacts a tool's output before it cuts the output to 1000 characters, or to 500 for a failed call. Output sent as an object is redacted field by field, then written as JSON and cut. `agent-strace import` also redacts each prompt, response and tool result before it cuts them to their stored length, so a secret that crosses the cut is still removed.
+Strips API keys, tokens, and credentials before they hit disk. The original data is never stored. Redaction is enabled by default for all trace writes. A hook redacts a tool's output before it cuts the output to 1000 characters, or to 500 for a failed call. The cut keeps the start and the end of the output, so stored text can include values printed at the end. Output sent as an object is redacted field by field, then written as JSON and cut. `agent-strace import` also redacts each prompt, response and tool result before it cuts them to their stored length, so a secret that crosses the cut is still removed.
 
 ```bash
 # Default: redact before writing traces
@@ -84,7 +84,7 @@ file integrity checks alone cannot authenticate the producer.
 
 ### Claude Code pytest errors
 
-A local Claude Code Bash failure can spend the entire 500-character
+A local Claude Code Bash failure can spend most of the 500-character
 preview on pytest setup. With default redaction enabled the hook can
 replace a recognized banner with `[pytest header omitted]` and keep the
 failure and its summary. This can include source lines and values beyond

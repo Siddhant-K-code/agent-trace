@@ -1777,15 +1777,35 @@ def _tool_output_text(tool_output: object) -> str:
 def _cut_tool_output(tool_output: object, failed: bool) -> str:
     """Return tool output as a result event stores it.
 
-    The output is text from :func:`_tool_output_text`. A failure keeps the
-    first 500 characters. A result longer than 1000 characters keeps the
-    first 1000 and a truncation suffix.
+    The output is text from :func:`_tool_output_text`. A failure keeps at
+    most 500 characters of it, a result at most 1000. Output within the
+    limit is stored unchanged. Longer output keeps its head and its tail
+    (60/40 split), joined by a cut-count marker and closed with the usual
+    ``... (truncated)`` suffix, so the final summary line a test runner
+    prints survives the cut while readers that distrust truncated output
+    still recognise it as truncated.
     """
-    if failed:
-        return _tool_output_text(tool_output)[:500] if tool_output else "tool call failed"
+    if failed and not tool_output:
+        return "tool call failed"
     output_str = _tool_output_text(tool_output)
-    if len(output_str) > 1000:
-        output_str = output_str[:1000] + "... (truncated)"
+    limit = 500 if failed else 1000
+    if len(output_str) > limit:
+        suffix = "... (truncated)"
+        budget = limit - len(suffix)
+        cut = len(output_str) - budget
+        for _ in range(3):
+            marker = f"... ({cut} characters cut) ..."
+            keep = max(0, budget - len(marker))
+            new_cut = len(output_str) - keep
+            if new_cut == cut:
+                break
+            cut = new_cut
+        marker = f"... ({cut} characters cut) ..."
+        keep = max(0, budget - len(marker))
+        head_len = keep * 3 // 5
+        tail_len = keep - head_len
+        tail = output_str[-tail_len:] if tail_len else ""
+        output_str = f"{output_str[:head_len]}{marker}{tail}{suffix}"
     return output_str
 
 

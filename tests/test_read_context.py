@@ -152,9 +152,10 @@ class TestReadContextHooks(_HookTestBase):
         events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
         self.assertEqual(len(events), 1)
         data = events[0].data
-        # Raw result prefix still preserved and truncated at 1000 chars.
+        # Raw result head and tail are preserved within the 1000-char budget.
         self.assertTrue(data["result"].endswith("... (truncated)"))
-        self.assertEqual(len(data["result"]), 1000 + len("... (truncated)"))
+        self.assertIn("characters cut", data["result"])
+        self.assertEqual(len(data["result"]), 1000)
         # Read metadata reflects the full pre-truncation content and provider range.
         read = data["read"]
         self.assertEqual(read["path"], "src/app.py")

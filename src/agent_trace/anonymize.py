@@ -98,6 +98,14 @@ def _build_builtin_rules() -> list[AnonymizationRule]:
             description="home directory paths",
         ))
 
+    # Email addresses. Before the hostname and username rules: an address that
+    # already holds <user> or <hostname> no longer matches.
+    rules.append(AnonymizationRule(
+        pattern=_EMAIL_RE,
+        replacement="<email>",
+        description="email addresses",
+    ))
+
     # Hostname
     hostname = _get_hostname()
     if hostname:
@@ -116,13 +124,6 @@ def _build_builtin_rules() -> list[AnonymizationRule]:
             replacement="<user>",
             description="username",
         ))
-
-    # Email addresses
-    rules.append(AnonymizationRule(
-        pattern=_EMAIL_RE,
-        replacement="<email>",
-        description="email addresses",
-    ))
 
     return rules
 
