@@ -8,6 +8,7 @@ covers exactly the files read/written and commands run. The output is a valid
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import sys
 from dataclasses import dataclass
@@ -222,7 +223,8 @@ def render_policy_json(suggestion: PolicySuggestion) -> dict:
     if suggestion.network_hosts:
         policy["network"] = {
             "deny_all": True,
-            "allow": sorted(set(suggestion.network_hosts)),
+            # Allow rules are patterns, and a host from a trace is not one.
+            "allow": sorted({glob.escape(host) for host in suggestion.network_hosts}),
         }
 
     return policy

@@ -1,5 +1,6 @@
 """Tests for policy suggestion (issue #19)."""
 
+import glob
 import io
 import json
 import os
@@ -9,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from agent_trace.audit import audit_session
+from agent_trace.audit import Policy, _url_allowed, audit_session
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.policy import (
     PolicySuggestion,
@@ -149,6 +150,20 @@ class TestObserveSession(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as f:
             json.dump(policy, f)
         self.assertEqual(audit_session(store, sid, policy_path=path).denied, [])
+
+    def test_a_host_with_a_glob_becomes_no_pattern(self):
+        store, sid = _make_store_with_session([
+            TraceEvent(
+                event_type=EventType.TOOL_CALL,
+                data={"tool_name": "Bash", "arguments": {"command": command}},
+            )
+            for command in ("curl 'https://*.github.com/'", "curl 'https://[a-z]*.com/'", "curl 'http://[::1]/'")
+        ])
+        allow = render_policy_json(suggest_policy(store, [sid]))["network"]["allow"]
+        policy = Policy(network_deny_all=True, network_allow=allow)
+        self.assertFalse(_url_allowed("api.github.com", policy))
+        self.assertFalse(_url_allowed("evil.com", policy))
+        self.assertTrue(_url_allowed("[::1]", policy))
 
 
 class TestSuggestPolicy(unittest.TestCase):
@@ -298,7 +313,7 @@ class TestPolicyGenerateShowsTraceTextAsText(unittest.TestCase):
         self.assertEqual(policy["files"]["read"]["allow"], [_escapes.PAYLOAD])
         self.assertEqual(policy["files"]["write"]["allow"], [_escapes.PAYLOAD])
         self.assertEqual(policy["commands"]["allow"], [WORD, "curl *"])
-        self.assertEqual(policy["network"]["allow"], [WORD])
+        self.assertEqual(policy["network"]["allow"], [glob.escape(WORD)])
 
 
 if __name__ == "__main__":

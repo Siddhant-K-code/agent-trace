@@ -14,6 +14,7 @@ from agent_trace.audit import (
     _glob_match,
     _extract_urls,
     _is_sensitive,
+    _url_allowed,
     audit_session,
     format_audit,
     verify_chain,
@@ -355,8 +356,12 @@ class TestNetworkAccessCheck(unittest.TestCase):
             "curl https://api.example.com/x",
             'curl "https://api.example.com"',
             "curl 'https://api.example.com'",
-            "curl https://api.example.com?page=1",
+            "curl https://api.example.com/?page=1",
+            "curl https://api.example.com/v[1-3]/*",
             "curl https://api.example.com#top",
+            "curl https:/api.example.com/x",
+            "curl HTTPS://api.example.com/x",
+            "curl --url=Http:/api.example.com",
             "curl https://api.example.com:8443",
             "curl https://api.example.com; ls",
             "curl https://api.example.com|jq .",
@@ -368,12 +373,12 @@ class TestNetworkAccessCheck(unittest.TestCase):
             "sh -c 'curl https://api.example.com; ls'",
             "git clone https://me:pw@api.example.com/a/b",
             "git clone https://me@api.example.com/a/b",
-            "git clone https://[REDACTED:basic-auth]@api.example.com/a/b",
             "curl https://localhost:pw@api.example.com/",
         ):
             with self.subTest(command=command):
                 self.assertEqual(_extract_urls(command), ["api.example.com"])
         self.assertEqual(_extract_urls("curl http://[::1]:8080/x"), ["[::1]"])
+        self.assertEqual(_extract_urls("sed -i 's/http:/https:/g' a.txt"), [])
 
     def test_no_other_host_passes_as_an_allowed_one(self):
         policy_path = _write_policy({
@@ -403,6 +408,17 @@ class TestNetworkAccessCheck(unittest.TestCase):
             'echo "$(curl "https://api.github.com;@evil.com")"',
             "curl https://api.github.com:80@evil.com",
             "curl https:///evil.com",
+            "curl https:/evil.com",
+            "curl HTTPS://evil.com",
+            # A glob, which can be the name of a file such as "https:/evil.com#@api.github.com".
+            "curl https://*@api.github.com/",
+            "curl https://me:*@api.github.com/",
+            "curl https://api.github.com?evil.com/",
+            "curl https://evil.com[!a]@api.github.com/",
+            "curl https://*.github.com/",
+            "bash -c 'curl https://*@api.github.com/'",
+            # The password that was redacted can have been a glob.
+            "curl https://[REDACTED:basic-auth]@api.github.com/",
         )
         events = [
             _make_event(EventType.TOOL_CALL, float(i), "sess1",
@@ -422,6 +438,19 @@ class TestNetworkAccessCheck(unittest.TestCase):
             _extract_urls("git clone https://me:s3cret@api.example.com$X/a"),
             ["me:@api.example.com$X"],
         )
+        self.assertEqual(_extract_urls("curl https://me:s3*@api.example.com/"), ["me:*@api.example.com"])
+
+    def test_the_text_of_a_glob_as_a_rule_does_not_allow_it(self):
+        for command in (
+            "curl https://*.github.com/",
+            "curl https://me:*@api.github.com/",
+            "curl https://api.github.com?evil.com/",
+            "curl https://evil.com[!a]@api.github.com/",
+        ):
+            with self.subTest(command=command):
+                hosts = _extract_urls(command)
+                policy = Policy(network_deny_all=True, network_allow=hosts)
+                self.assertEqual([_url_allowed(host, policy) for host in hosts], [False])
 
 
 class TestGrepGlobPolicy(unittest.TestCase):
