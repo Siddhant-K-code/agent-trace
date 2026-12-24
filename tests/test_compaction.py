@@ -634,6 +634,18 @@ class ContextAndBehaviorDiffTests(unittest.TestCase):
         self.assertIn("No compaction events detected", output.getvalue())
 
 
+class ToolLoopCountTests(unittest.TestCase):
+    def test_results_between_calls_do_not_break_the_run(self):
+        events = [
+            TraceEvent(event_type=kind, session_id="s1", data={"tool_name": "Bash"})
+            for _ in range(5)
+            for kind in (EventType.TOOL_CALL, EventType.TOOL_RESULT)
+        ]
+        metrics = _behavior_metrics(events, 3, 5)
+        self.assertEqual(metrics.tool_loop_violations, 1)
+        self.assertEqual(dict(metrics.lint_violations)["tool-loop"], 1)
+
+
 class CheckpointTests(unittest.TestCase):
     def setUp(self):
         self.events = [

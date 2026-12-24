@@ -611,10 +611,15 @@ def context_diff_for_compaction(
 
 
 def _tool_loop_count(events: list[TraceEvent], threshold: int) -> int:
+    # Imported here to keep module imports acyclic.
+    from .lint import TOOL_OUTCOME_EVENT_TYPES
+
     count = 0
     run_tool = ""
     run_length = 0
     for event in events + [TraceEvent(event_type=EventType.SESSION_END)]:
+        if event.event_type in TOOL_OUTCOME_EVENT_TYPES:
+            continue
         if event.event_type == EventType.TOOL_CALL:
             tool = str(event.data.get("tool_name", ""))
             if tool and tool == run_tool:

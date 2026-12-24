@@ -123,6 +123,26 @@ class TestRuleToolLoop(unittest.TestCase):
         results = _rule_tool_loop(events, self._cfg(threshold=5))
         self.assertEqual(results, [])
 
+    def test_results_between_calls_do_not_break_the_run(self):
+        events = [_llm_request()] + [_tool_call("Bash"), _tool_result()] * 5
+        results = _rule_tool_loop(events, self._cfg(threshold=5))
+        self.assertEqual(len(results), 1)
+        self.assertIn("'Bash' called 5 times", results[0].message)
+        self.assertEqual((results[0].line_start, results[0].line_end), (2, 10))
+
+    def test_errors_between_calls_do_not_break_the_run(self):
+        events = [_tool_call("Bash"), _error()] * 5
+        results = _rule_tool_loop(events, self._cfg(threshold=5))
+        self.assertEqual(len(results), 1)
+
+    def test_different_tool_after_results_breaks_the_run(self):
+        events = (
+            [_tool_call("Bash"), _tool_result()] * 4
+            + [_tool_call("Read"), _tool_result()]
+            + [_tool_call("Bash"), _tool_result()] * 4
+        )
+        self.assertEqual(_rule_tool_loop(events, self._cfg(threshold=5)), [])
+
     def test_line_numbers_set(self):
         events = [_tool_call("Bash")] * 6
         results = _rule_tool_loop(events, self._cfg(threshold=5))

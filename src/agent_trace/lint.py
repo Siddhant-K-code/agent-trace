@@ -154,65 +154,57 @@ _WRITE_TOOLS = {"write", "edit", "create", "str_replace", "str_replace_based_edi
 # Rules
 # ---------------------------------------------------------------------------
 
+# Events that a recorder writes for a call that has started. They sit between
+# two calls in a row, so they do not end a tool-loop run.
+TOOL_OUTCOME_EVENT_TYPES = frozenset({EventType.TOOL_RESULT, EventType.ERROR})
+
+
 def _rule_tool_loop(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
-    """Same tool called N+ times consecutively."""
+    """Same tool called N+ times consecutively.
+
+    The results and errors of the calls do not end a run. Any other event does.
+    """
     threshold = cfg.get("threshold", 5)
     level = cfg.get("level", LintLevel.WARN)
     results: list[LintResult] = []
 
     run_tool: str | None = None
     run_start = 0
+    run_last = 0
     run_len = 0
 
+    def end_run() -> None:
+        if run_len >= threshold:
+            results.append(LintResult(
+                rule="tool-loop",
+                level=level,
+                message=(
+                    f"{run_tool!r} called {run_len} times consecutively "
+                    f"(events {run_start + 1}–{run_last + 1}). Possible loop."
+                ),
+                line_start=run_start + 1,
+                line_end=run_last + 1,
+            ))
+
     for i, ev in enumerate(events):
+        if ev.event_type in TOOL_OUTCOME_EVENT_TYPES:
+            continue
         if ev.event_type != EventType.TOOL_CALL:
-            if run_len >= threshold:
-                results.append(LintResult(
-                    rule="tool-loop",
-                    level=level,
-                    message=(
-                        f"{run_tool!r} called {run_len} times consecutively "
-                        f"(events {run_start + 1}–{run_start + run_len}). Possible loop."
-                    ),
-                    line_start=run_start + 1,
-                    line_end=run_start + run_len,
-                ))
+            end_run()
             run_tool = None
             run_len = 0
             continue
 
         tool = str_field(ev.data, "tool_name", "")
-        if tool == run_tool:
-            run_len += 1
-        else:
-            if run_len >= threshold:
-                results.append(LintResult(
-                    rule="tool-loop",
-                    level=level,
-                    message=(
-                        f"{run_tool!r} called {run_len} times consecutively "
-                        f"(events {run_start + 1}–{run_start + run_len}). Possible loop."
-                    ),
-                    line_start=run_start + 1,
-                    line_end=run_start + run_len,
-                ))
+        if tool != run_tool:
+            end_run()
             run_tool = tool
             run_start = i
-            run_len = 1
+            run_len = 0
+        run_last = i
+        run_len += 1
 
-    # flush trailing run
-    if run_len >= threshold:
-        results.append(LintResult(
-            rule="tool-loop",
-            level=level,
-            message=(
-                f"{run_tool!r} called {run_len} times consecutively "
-                f"(events {run_start + 1}–{run_start + run_len}). Possible loop."
-            ),
-            line_start=run_start + 1,
-            line_end=run_start + run_len,
-        ))
-
+    end_run()
     return results
 
 

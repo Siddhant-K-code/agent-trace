@@ -2330,6 +2330,10 @@ saturation, or other lint findings increase after a detected compaction.
 
 `--strict` exits 1 on any WARN or ERROR. Configure rules via `.agent-strace-lint.json`.
 
+`tool-loop` fires when the same tool is called `threshold` (default 5) or more
+times in a row. The results and errors of those calls do not end the run; any
+other event does. Earlier versions also ended it at each result.
+
 `budget-proximity` compares the session's `agent-strace cost` total, at the
 default model, with the `budget_dollars` or `max_cost_dollars` in its
 `session_start` event, and fires at `threshold` (default 0.90) of the budget.
