@@ -141,12 +141,16 @@ def _cmd_matches(cmd: str, patterns: list[str]) -> bool:
     return False
 
 
-_URL_RE = re.compile(r"https?://([^/\s]+)")
+# The host of a URL in a shell command: after a user name and password, before a
+# port, and without the quote or shell operator that ends the URL.
+_URL_HOST_RE = re.compile(
+    r"https?://(?:[^/?#\s\"'`]*@)?(\[[0-9A-Fa-f:.]+\]|[^/?#\s\"'`;|&<>()\\:@]+)"
+)
 
 
 def _extract_urls(text: str) -> list[str]:
-    # Strip port from host (e.g. "localhost:8080" → "localhost")
-    return [host.split(":")[0] for host in _URL_RE.findall(text)]
+    """Return the host of each http or https URL in ``text``, without a port."""
+    return _URL_HOST_RE.findall(text)
 
 
 def _url_allowed(host: str, policy: Policy) -> bool:

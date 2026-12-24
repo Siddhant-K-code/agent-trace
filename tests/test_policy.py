@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from agent_trace.audit import audit_session
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.policy import (
     PolicySuggestion,
@@ -134,6 +135,21 @@ class TestObserveSession(unittest.TestCase):
         obs = observe_session(store, sid)
         self.assertIn("api.example.com", obs["network_hosts"])
 
+    def test_audit_allows_the_hosts_of_the_generated_policy(self):
+        store, sid = _make_store_with_session([
+            TraceEvent(
+                event_type=EventType.TOOL_CALL,
+                data={"tool_name": "Bash", "arguments": {"command": command}},
+            )
+            for command in ('curl "https://api.example.com"', "curl https://example.org|jq .")
+        ])
+        policy = render_policy_json(suggest_policy(store, [sid]))
+        self.assertEqual(policy["network"]["allow"], ["api.example.com", "example.org"])
+        path = os.path.join(tempfile.mkdtemp(), "policy.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(policy, f)
+        self.assertEqual(audit_session(store, sid, policy_path=path).denied, [])
+
 
 class TestSuggestPolicy(unittest.TestCase):
     def test_suggest_produces_report(self):
@@ -166,11 +182,11 @@ class TestSuggestPolicy(unittest.TestCase):
         self.assertIn("allow", policy["commands"])
 
 
-# A payload with no whitespace and no slash, for a value that cannot hold
-# them: a command pattern keeps only the first word of a command, and a host
-# ends at whitespace or a slash.
-WORD = "A\x1b]52;c;aWQK\x07B\x1b[2KC\x9bD\u202eE"
-WORD_TEXT = r"A\x1b]52;c;aWQK\x07B\x1b[2KC\x9bD\u202eE"
+# A payload with no whitespace, slash or semicolon, for a value that cannot
+# hold them: a command pattern keeps only the first word of a command, and a
+# host ends at whitespace, a slash or a semicolon.
+WORD = "A\x1b]52,c,aWQK\x07B\x1b[2KC\x9bD\u202eE"
+WORD_TEXT = r"A\x1b]52,c,aWQK\x07B\x1b[2KC\x9bD\u202eE"
 WORD_PLAIN = "café✓日本語😀"
 
 

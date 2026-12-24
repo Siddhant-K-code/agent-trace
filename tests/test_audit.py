@@ -12,6 +12,7 @@ from agent_trace.audit import (
     Policy,
     _cmd_matches,
     _glob_match,
+    _extract_urls,
     _is_sensitive,
     audit_session,
     format_audit,
@@ -349,6 +350,29 @@ class TestNetworkAccessCheck(unittest.TestCase):
         self.assertEqual(net_entries[0].verdict, "allowed")
         tmp2.cleanup()
 
+    def test_host_of_each_way_to_write_a_url(self):
+        for command in (
+            "curl https://api.example.com/x",
+            'curl "https://api.example.com"',
+            "curl 'https://api.example.com'",
+            "curl https://api.example.com?page=1",
+            "curl https://api.example.com#top",
+            "curl https://api.example.com:8443",
+            "curl https://api.example.com; ls",
+            "curl https://api.example.com|jq .",
+            "curl https://api.example.com&&ls",
+            "(curl https://api.example.com)",
+            "x=`curl https://api.example.com`",
+            "curl https://api.example.com\\\n  -s",
+            "git clone https://me:pw@api.example.com/a/b",
+            "git clone https://me@api.example.com/a/b",
+            "git clone https://[REDACTED:basic-auth]@api.example.com/a/b",
+            "curl https://localhost:pw@api.example.com/",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_extract_urls(command), ["api.example.com"])
+        self.assertEqual(_extract_urls("curl http://[::1]:8080/x"), ["[::1]"])
+
 
 class TestGrepGlobPolicy(unittest.TestCase):
     def setUp(self):
@@ -494,9 +518,9 @@ class TestFullAuditReport(unittest.TestCase):
         tmp2.cleanup()
 
 
-# A payload with no whitespace and no slash, for a URL host.
-WORD = "A\x1b]52;c;aWQK\x07B\x1b[2KC\x9bD\u202eE"
-WORD_TEXT = r"A\x1b]52;c;aWQK\x07B\x1b[2KC\x9bD\u202eE"
+# A payload with no whitespace, slash or semicolon, for a URL host.
+WORD = "A\x1b]52,c,aWQK\x07B\x1b[2KC\x9bD\u202eE"
+WORD_TEXT = r"A\x1b]52,c,aWQK\x07B\x1b[2KC\x9bD\u202eE"
 
 
 def _tool(tool_name: str, **arguments) -> TraceEvent:

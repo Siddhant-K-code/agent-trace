@@ -607,8 +607,9 @@ class TestPolicyReportsShowTraceTextAsText(unittest.TestCase):
              "Write " + payload, "Tool: " + payload],
         )
 
-        # A URL host ends at whitespace, so this host is the payload without it.
-        host = payload.replace("\r", "").replace("\n", "")
+        # A URL host ends at whitespace or a semicolon, so this host is the
+        # payload without them.
+        host = payload.replace("\r", "").replace("\n", "").replace(";", ",")
         data = self.run_json(
             cmd_policy_diff,
             trace_dir=self.history([_tool("Bash", command=f"curl https://{host}/x")]),

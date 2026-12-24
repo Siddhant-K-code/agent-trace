@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
+from .audit import _extract_urls
 from .event_data import edited_paths, is_edit, object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType
@@ -106,16 +107,6 @@ def _collapse_commands(cmds: list[str]) -> list[str]:
 # Observation pass
 # ---------------------------------------------------------------------------
 
-def _extract_url_host(cmd: str) -> list[str]:
-    """Extract hostnames from URLs in a shell command."""
-    import re
-    hosts = []
-    for m in re.finditer(r"https?://([^/\s\"']+)", cmd):
-        host = m.group(1).split(":")[0]
-        hosts.append(host)
-    return hosts
-
-
 # observe_session reads the data of every event of these types.
 POLICY_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL})
 
@@ -155,7 +146,7 @@ def observe_session(store: TraceStore, session_id: str) -> dict:
             cmd = str(args.get("command", "")).strip()
             if cmd:
                 commands.append(cmd)
-                network_hosts.extend(_extract_url_host(cmd))
+                network_hosts.extend(_extract_urls(cmd))
 
     return {
         "files_read": files_read,
