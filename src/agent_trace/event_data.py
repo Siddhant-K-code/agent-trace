@@ -121,6 +121,10 @@ FILE_EVENT_PATH_KEYS = ("path", "file_path", "uri")
 # Editor tools that only read the file when their command is "view".
 VIEW_COMMAND_TOOLS = frozenset({"str_replace_editor", "str_replace_based_edit_tool"})
 
+# Set by hooks on a check's call and result: the state of the code it ran on.
+# See code_state.py.
+CODE_STATE_KEY = "code_state"
+
 _PATCH_PATH_LINE = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.*)$", re.MULTILINE,
 )
@@ -158,6 +162,17 @@ def str_list_field(data: Mapping[str, Any], key: str, default: Any = None) -> An
     if value is None or not all(isinstance(item, str) for item in value):
         return default
     return value
+
+
+def without_code_state(data: Any) -> Any:
+    """Return *data* without ``code_state``, for shared copies and text scans.
+
+    It holds file paths and content hashes, which stay in the local trace, and
+    it is not something the agent said or read.
+    """
+    if not isinstance(data, Mapping) or CODE_STATE_KEY not in data:
+        return data
+    return {key: value for key, value in data.items() if key != CODE_STATE_KEY}
 
 
 def event_id_of(event: TraceEvent) -> str:

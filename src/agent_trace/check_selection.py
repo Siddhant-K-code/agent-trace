@@ -25,7 +25,10 @@ from .validation_commands import segment_label, strip_prefixes
 
 RUNNERS = frozenset({"pytest", "unittest"})
 
-_DIRECTORY_KEYS = ("workdir", "cwd", "working_directory", "working_dir", "workingDirectory", "directory")
+# ``dir_path`` is Gemini CLI's.
+DIRECTORY_KEYS = (
+    "workdir", "cwd", "working_directory", "working_dir", "workingDirectory", "directory", "dir_path",
+)
 
 # Options that change output or when a run stops, never which tests it selects.
 _PLAIN_FLAGS = {
@@ -125,7 +128,7 @@ class SelectionReader:
         """Return ``{runner label: selection}`` for the runs that are understood."""
         arguments = event_arguments(event)
         given = next((
-            value for source in (arguments, event.data) for key in _DIRECTORY_KEYS
+            value for source in (arguments, event.data) for key in DIRECTORY_KEYS
             if isinstance(value := source.get(key), str) and value.strip()
         ), None)
         start = directory = self._here

@@ -43,6 +43,7 @@ from .event_data import (
     require_usable_session_times,
     require_usable_timestamps,
     str_field,
+    without_code_state,
 )
 from .fileutil import split_lf_lines
 from .inert import inert
@@ -163,7 +164,7 @@ def _line_hashes(lines: list[str]) -> list[str]:
 
 
 def _summarise(value: Any, limit: int = 240) -> str:
-    text = json.dumps(value, sort_keys=True, default=str)
+    text = json.dumps(without_code_state(value), sort_keys=True, default=str)
     return text[:limit] + ("..." if len(text) > limit else "")
 
 
@@ -533,8 +534,8 @@ def _eu_ai_act_session_record(
     errors = [event for event in events if event.event_type == EventType.ERROR]
     context_resets = [
         event for event in events
-        if "context" in json.dumps(event.data, default=str).lower()
-        and "reset" in json.dumps(event.data, default=str).lower()
+        if "context" in json.dumps(without_code_state(event.data), default=str).lower()
+        and "reset" in json.dumps(without_code_state(event.data), default=str).lower()
     ]
 
     article_12 = {

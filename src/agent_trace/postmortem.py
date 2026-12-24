@@ -22,6 +22,7 @@ from .event_data import (
     require_object_event_data,
     require_usable_timestamps,
     str_field,
+    without_code_state,
 )
 from .explain import explain_session
 from .inert import inert
@@ -242,7 +243,7 @@ def _event_text(events: list[TraceEvent], limit: int = 20) -> str:
     chunks = []
     for event in events[-limit:]:
         chunks.append(event.event_type.value)
-        chunks.append(json.dumps(event.data, sort_keys=True, default=str))
+        chunks.append(json.dumps(without_code_state(event.data), sort_keys=True, default=str))
     return "\n".join(chunks).lower()
 
 

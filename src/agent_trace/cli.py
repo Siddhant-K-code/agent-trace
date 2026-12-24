@@ -3,7 +3,7 @@
 Usage:
     agent-strace record [--no-redact] -- <server-command> [args...]
     agent-strace record-http [--no-redact] --url <remote-url> [--port <local-port>] [--ca-file <file>] [--allow-host <name>]
-    agent-strace setup [--no-redact] [--global]
+    agent-strace setup [--no-redact] [--code-state] [--global]
     agent-strace hook <event>
     agent-strace replay [session-id]
     agent-strace list
@@ -50,7 +50,7 @@ from .live_verify import (
     live_capture_failure_diagnostic,
 )
 from .entry import HOOK_PROVIDERS, HOOK_SCOPES
-from .hooks import METADATA_ONLY_FLAG, hook_main
+from .hooks import CODE_STATE_FLAG, METADATA_ONLY_FLAG, hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
 from .mcp_server import cmd_mcp
@@ -1316,6 +1316,11 @@ def _hook_command_prefix(args: argparse.Namespace, provider: str = "claude") -> 
     return f"{redact_env}agent-strace hook {scope_arg}{provider_arg}".rstrip()
 
 
+def _code_state_arg(args: argparse.Namespace) -> str:
+    """Return the ``setup --code-state`` argument of the hook that runs before a tool."""
+    return f" {CODE_STATE_FLAG}" if getattr(args, "code_state", False) else ""
+
+
 def _claude_hooks_config(args: argparse.Namespace) -> dict:
     cmd_prefix = _hook_command_prefix(args, provider="claude")
     config = {
@@ -1325,7 +1330,7 @@ def _claude_hooks_config(args: argparse.Namespace) -> dict:
             }],
             "PreToolUse": [{
                 "matcher": "",
-                "hooks": [{"type": "command", "command": f"{cmd_prefix} pre-tool"}],
+                "hooks": [{"type": "command", "command": f"{cmd_prefix}{_code_state_arg(args)} pre-tool"}],
             }],
             "PostToolUse": [{
                 "matcher": "",
@@ -1455,7 +1460,7 @@ def _codex_hooks_config(args: argparse.Namespace) -> dict:
                 "matcher": ".*",
                 "hooks": [{
                     "type": "command",
-                    "command": f"{cmd_prefix} pre-tool",
+                    "command": f"{cmd_prefix}{_code_state_arg(args)} pre-tool",
                 }],
             }],
             "PostToolUse": [{
@@ -1520,7 +1525,7 @@ def _copilot_hooks_config(args: argparse.Namespace) -> dict:
             }],
             "preToolUse": [{
                 "type": "command",
-                "command": f"{cmd_prefix} pre-tool",
+                "command": f"{cmd_prefix}{_code_state_arg(args)} pre-tool",
                 "timeoutSec": 10,
             }],
             "postToolUse": [{
@@ -1584,7 +1589,7 @@ def _gemini_hooks_config(args: argparse.Namespace) -> dict:
                 "hooks": [{
                     "name": "agent-strace-tool-call",
                     "type": "command",
-                    "command": f"{cmd_prefix} pre-tool",
+                    "command": f"{cmd_prefix}{_code_state_arg(args)} pre-tool",
                     "timeout": 5000,
                 }],
             }],
@@ -1634,7 +1639,7 @@ def _cursor_hooks_config(args: argparse.Namespace) -> dict:
             }],
             "beforeShellExecution": [{
                 "type": "command",
-                "command": f"{cmd_prefix} before-shell-execution",
+                "command": f"{cmd_prefix}{_code_state_arg(args)} before-shell-execution",
             }],
             "afterShellExecution": [{
                 "type": "command",
@@ -1887,6 +1892,8 @@ def _install_opencode(args: argparse.Namespace, hook_args: tuple[str, ...] = ())
     from . import opencode_setup
 
     executable = opencode_setup.find_executable()
+    if getattr(args, "code_state", False):
+        hook_args += (CODE_STATE_FLAG,)
     try:
         result = opencode_setup.install_plugin(_redact_setting(args), executable, hook_args=hook_args)
     except OSError as exc:
@@ -1930,11 +1937,11 @@ def _setup_opencode(args: argparse.Namespace) -> int:
     return 0
 
 
-def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tuple[str, str]:
-    """Return the redaction flag note and the re-run command for a plugin report.
+def _skipped_plugin_flags(args: argparse.Namespace, cli: str, product: str) -> tuple[str, str]:
+    """Return a note about unused flags and the re-run command for a plugin report.
 
-    The plugin hooks never get --redact or --no-redact. The note says so, and is
-    empty without either flag. The re-run command keeps the flag.
+    The plugin hooks never get --redact, --no-redact or --code-state. The note
+    says so, and is empty without any of them. The re-run command keeps them.
     """
     redact = _redact_setting(args)
     flag = "" if redact is None else "--redact" if redact else "--no-redact"
@@ -1944,6 +1951,12 @@ def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tu
             f"Did not apply {flag} to {product}. The plugin hooks use the default, "
             "which redacts secrets.\n"
         )
+    if getattr(args, "code_state", False):
+        note += (
+            f"Did not apply {CODE_STATE_FLAG} to {product}. The plugin hooks do not record "
+            "code state.\n"
+        )
+        flag = f"{flag} {CODE_STATE_FLAG}".strip()
     scope = " --global" if getattr(args, "global_config", False) else ""
     return note, f"agent-strace setup{scope} --cli {cli} {flag}".rstrip()
 
@@ -1951,7 +1964,7 @@ def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tu
 def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) -> None:
     """Explain why setup leaves Copilot CLI hooks to an installed plugin."""
     user_hooks = _copilot_config_dir() / "hooks" / "agent-strace.json"
-    redact_note, rerun = _skipped_redact_flag(args, "copilot", "Copilot CLI")
+    flag_note, rerun = _skipped_plugin_flags(args, "copilot", "Copilot CLI")
     for plugin_dir in plugin_dirs:
         sys.stderr.write(
             f"Found the agent-trace Copilot CLI plugin at {plugin_dir}; it already registers "
@@ -1959,7 +1972,7 @@ def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) ->
         )
     sys.stderr.write(
         f"Did not write {user_hooks}: Copilot CLI would run both and record every event twice.\n"
-        f"{redact_note}"
+        f"{flag_note}"
         "To use user-level hooks instead, run `copilot plugin uninstall agent-strace`, "
         f"then run `{rerun}` again.\n"
     )
@@ -2028,7 +2041,7 @@ _CODEX_PLUGIN_GUIDANCE = (
 def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -> None:
     """Explain why setup leaves Codex hooks to an enabled agent-trace plugin."""
     hooks_path = _codex_config_dir() / "hooks.json"
-    redact_note, rerun = _skipped_redact_flag(args, "codex", "Codex")
+    flag_note, rerun = _skipped_plugin_flags(args, "codex", "Codex")
     for plugin in plugins:
         sys.stderr.write(
             f"Found the agent-trace Codex plugin {plugin.key} at {plugin.root}. "
@@ -2036,7 +2049,7 @@ def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -
         )
     sys.stderr.write(
         f"Did not write {hooks_path}: Codex would run both and record every event twice.\n"
-        f"{redact_note}"
+        f"{flag_note}"
     )
     sys.stderr.write(
         f"To use {hooks_path} instead, run {codex_plugin_remove_commands(plugins)}, "
@@ -2067,6 +2080,12 @@ def _copilot_cloud_redact_env(args: argparse.Namespace) -> dict[str, str]:
 
 
 def _setup_copilot_cloud(args: argparse.Namespace) -> int:
+    if getattr(args, "code_state", False):
+        sys.stderr.write(
+            f"setup --cli copilot-cloud sends events to a collector; {CODE_STATE_FLAG} records "
+            "only in a local trace.\n"
+        )
+        return 2
     from .copilot_cloud import (
         SETUP_STEPS_RELATIVE_PATH,
         find_repo_root,
@@ -2185,6 +2204,11 @@ def _setup_managed(args: argparse.Namespace, cli: str, verify: bool, live: bool)
         return 2
     if getattr(args, "no_redact", False):
         sys.stderr.write("setup --managed always redacts; --no-redact is not allowed.\n")
+        return 2
+    if getattr(args, "code_state", False):
+        sys.stderr.write(
+            f"setup --managed records metadata only; {CODE_STATE_FLAG} is not allowed.\n"
+        )
         return 2
     if live and cli != "claude":
         sys.stderr.write("setup --managed --verify --live supports only --cli claude.\n")
@@ -3113,6 +3137,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="record event types, timing, IDs and tool names only; omit prompts, responses, "
              "tool input and output, errors, paths and diffs; always redact secrets",
     )
+    p_hook.add_argument(
+        CODE_STATE_FLAG,
+        dest="code_state",
+        action="store_true",
+        help="with pre-tool, record the git state of the code before and after each test or check "
+             "(written by setup --code-state)",
+    )
     # Written by `setup --global`; the hook then applies the global-scope rules.
     p_hook.add_argument("--scope", choices=list(HOOK_SCOPES), help=argparse.SUPPRESS)
     p_hook.add_argument("event", nargs="?", help="hook event: session-start, session-end, pre-tool, post-tool, post-tool-failure")
@@ -3129,6 +3160,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-redact",
         action="store_true",
         help="disable automatic secret redaction in generated hooks",
+    )
+    p_setup.add_argument(
+        CODE_STATE_FLAG,
+        dest="code_state",
+        action="store_true",
+        help="also record which code each test or check ran on: the HEAD commit, the git tree of "
+             "the working files, and the path and blob ID of each changed file; runs git before "
+             "and after each check, for up to 1 second each time; stays in the local trace",
     )
     p_setup.add_argument(
         "--global",
@@ -4868,6 +4907,8 @@ def main() -> None:
             hook_args += ["--scope", args.scope]
         if getattr(args, "metadata_only", False):
             hook_args.append(METADATA_ONLY_FLAG)
+        if getattr(args, "code_state", False):
+            hook_args.append(CODE_STATE_FLAG)
         if args.event:
             hook_args.append(args.event)
         hook_main(hook_args)

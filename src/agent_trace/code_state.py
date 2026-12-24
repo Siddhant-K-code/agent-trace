@@ -1,0 +1,438 @@
+"""Record which code a test or check ran on.
+
+With ``agent-strace setup --code-state``, the pre-tool hook records the state
+of the git working tree before a shell call that runs a check, and the
+post-tool hook records it again when the call ends. The state is stored as ``code_state`` in
+the event's data::
+
+    {"version": 1, "base": <HEAD commit>, "tree": <tree ID of the working tree>,
+     "files": [{"path": "src/a.py", "mode": "100644", "blob": <blob ID>},
+               {"path": "old.py", "deleted": true},
+               {"path": ".env.local", "omitted": "sensitive"}],
+     "duration_ms": 63}
+
+``files`` lists what differs from ``base``, untracked files included. The
+result leaves ``files`` out when its ``tree`` is the same as the call's. When
+there is no state to record, ``unavailable`` holds one of ``REASONS`` instead.
+
+Git computes every ID, so line endings and clean filters apply as they do in a
+commit. It works on a copy of the index and writes new tree objects to a
+temporary directory, so the index, the objects and the refs of the repository
+stay as they are. No file content is copied or stored.
+
+A capture runs on the agent's critical path. It never raises, and it gives up
+after ``TIME_LIMIT`` seconds.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Sequence
+
+from .check_selection import DIRECTORY_KEYS
+from .global_scope import git_root
+from .models import EventType, TraceEvent
+from .sensitive_paths import is_sensitive_path
+from .session_paths import command_text, is_shell_call
+from .shell_split import is_literal_word, simple_commands
+from .validation_commands import segment_label, shell_shape, strip_prefixes
+
+VERSION = 1
+TIME_LIMIT = 1.0  # seconds, for one whole capture
+MAX_FILES = 1000
+
+TIMEOUT = "timeout"
+GIT_ERROR = "git_error"
+NOT_A_REPOSITORY = "not_a_repository"
+UNSUPPORTED = "unsupported"
+TOO_MANY_FILES = "too_many_files"
+REASONS = (TIMEOUT, GIT_ERROR, NOT_A_REPOSITORY, UNSUPPORTED, TOO_MANY_FILES)
+
+# OpenCode's plugin queues its hooks without waiting for them, so the state
+# could be read after the check started.
+_UNORDERED_PROVIDERS = frozenset({"opencode"})
+_BACKGROUND_KEYS = ("run_in_background", "is_background")
+_CHANGES_DIRECTORY = re.compile(r"\b(?:cd|pushd|popd)\b")
+# A lone "&" in an operator such as "&", "&)" or "&\n", not in "&&", ">&", "&>" or "|&".
+_BACKGROUND = re.compile(r"(?<![&|<>])&(?![&>])")
+# Git commands that can put other code in the working tree.
+_GIT_SWAPS = frozenset({
+    "am", "apply", "checkout", "cherry-pick", "merge", "pull", "rebase", "reset", "restore", "revert",
+    "stash", "switch",
+})
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
+_LIST_ENDS = ("", ";", "\n", "&")
+
+# Variables that point git at another repository, index or object database.
+_REPOSITORY_ENV = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX",
+    "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+})
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# ``ls-files -s -v`` lines that hide a change from git: a submodule, or a file
+# marked skip-worktree (as in a sparse checkout) or assume-unchanged.
+_HIDDEN_ENTRY = re.compile(rb"^(?:[a-zS] |. 160000 )", re.MULTILINE)
+_KILL_WAIT = 0.2
+
+
+class _Unavailable(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+# ---------------------------------------------------------------------------
+# Around a check
+# ---------------------------------------------------------------------------
+
+def before_check(
+    tool_name: str, tool_input: Any, *, cwd: str | None, trace_dir: str | Path, provider: str,
+) -> tuple[dict[str, Any], dict[str, str] | None] | None:
+    """Return the state before a tool call, or None when it runs no check.
+
+    The second item is what :func:`after_check` needs to record the result
+    side. It is None when there is no state to compare that side with.
+    """
+    event = TraceEvent(EventType.TOOL_CALL, data={"tool_name": tool_name, "arguments": tool_input})
+    if not is_shell_call(event):
+        return None
+    try:
+        directories = _check_directories(event, cwd)
+    except Exception:
+        directories = [None]
+    if not directories:
+        return None
+    directory = directories[0]
+    if directory is None or len(directories) > 1 or provider in _UNORDERED_PROVIDERS:
+        return _unavailable(UNSUPPORTED, 0), None
+    state = capture(directory, trace_dir)
+    if "tree" not in state:
+        return state, None
+    return state, {"directory": directory, "tree": state["tree"]}
+
+
+def after_check(before: Any, trace_dir: str | Path) -> dict[str, Any] | None:
+    """Return the state after the check that :func:`before_check` described."""
+    if not isinstance(before, dict) or not isinstance(before.get("directory"), str):
+        return None
+    state = capture(before["directory"], trace_dir)
+    if state.get("tree") == before.get("tree"):
+        state.pop("files", None)
+    return state
+
+
+def _check_directories(event: TraceEvent, cwd: str | None) -> list[str | None]:
+    """Return each directory the command runs a check in.
+
+    None stands for one that is not certain, or for a check that is still
+    running when its result arrives. The list is empty without a check.
+    """
+    command = command_text(event)
+    shape = shell_shape(command)
+    if not any(map(segment_label, shape.segments)):
+        return []
+    arguments = event.data["arguments"] if isinstance(event.data["arguments"], dict) else {}
+    if any(arguments.get(key) is True for key in _BACKGROUND_KEYS):
+        return [None]
+    # Two of them, as in "git stash && pytest && git stash pop", can run the
+    # check on code that neither state holds.
+    if sum(map(_swaps_code, shape.segments)) > 1:
+        return [None]
+    given = next((
+        value for key in DIRECTORY_KEYS
+        if isinstance(value := arguments.get(key), str) and value.strip()
+    ), "")
+    directory: str | None = os.path.join(cwd or os.getcwd(), given.strip())
+    commands = simple_commands(command)
+    if commands is None:
+        background = any(map(_BACKGROUND.search, shape.operators))
+        elsewhere = any(_names_other_repository(words, directory) for words in shape.segments if segment_label(words))
+        return [None if background or elsewhere or _CHANGES_DIRECTORY.search(command) else directory]
+    found: list[str | None] = []
+    previous = ""
+    conditional = False  # the directory holds only while every "&&" before it succeeded
+    for index, (words, separator) in enumerate(commands):
+        # "&" puts the whole "a && b" list before it in the background.
+        background = next((end for _, end in commands[index:] if end in _LIST_ENDS), "") == "&"
+        if words[0] == "cd":
+            certain = (
+                len(words) == 2 and is_literal_word(words[1]) and not background
+                and previous in (*_LIST_ENDS, "&&") and separator in ("&&", ";", "\n", "")
+                and (directory is not None or os.path.isabs(words[1]))
+            )
+            directory = os.path.normpath(os.path.join(directory or "", words[1])) if certain else None
+            # A "cd" that fails leaves the shell where it was.
+            if directory is not None and not os.path.isdir(directory):
+                directory = None
+            conditional = conditional or previous == "&&"
+        elif words[0] in ("pushd", "popd"):
+            directory = None
+        elif segment_label(words):
+            here = None if (
+                background or directory is None or _names_other_repository(words, directory)
+            ) else os.path.normpath(directory)
+            if here not in found:
+                found.append(here)
+        if conditional and separator not in ("&&", "|", "|&"):
+            directory, conditional = None, False
+        previous = separator
+    return found
+
+
+def _swaps_code(segment: Sequence[str]) -> bool:
+    words = list(strip_prefixes(segment))
+    if not words or words[0].rsplit("/", 1)[-1] != "git":
+        return False
+    index = 1
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in _GIT_VALUE_OPTIONS else 1
+    return index < len(words) and words[index] in _GIT_SWAPS
+
+
+def _names_other_repository(segment: Sequence[str], directory: str) -> bool:
+    """Return True for a check of another repository, such as ``go test -C ../other``."""
+    root = git_root(Path(os.path.realpath(directory)))
+    for word in strip_prefixes(segment)[1:]:
+        path = word.rpartition("=")[2]
+        if "/" in path or path == "..":
+            other = git_root(Path(os.path.realpath(os.path.join(directory, path))))
+            if other is not None and other != root:
+                return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# One capture
+# ---------------------------------------------------------------------------
+
+def capture(directory: str | Path, trace_dir: str | Path) -> dict[str, Any]:
+    """Return the state of the working tree that holds *directory*.
+
+    Changes under *trace_dir* are left out: each capture is itself written
+    there.
+    """
+    started = time.monotonic()
+    try:
+        state = _capture(Path(directory), Path(trace_dir), started + TIME_LIMIT)
+    except _Unavailable as exc:
+        return _unavailable(exc.reason, _elapsed_ms(started))
+    except (Exception, KeyboardInterrupt):  # an interrupt must not lose the event
+        return _unavailable(GIT_ERROR, _elapsed_ms(started))
+    return {"version": VERSION, **state, "duration_ms": _elapsed_ms(started)}
+
+
+def _unavailable(reason: str, duration_ms: int) -> dict[str, Any]:
+    return {"version": VERSION, "unavailable": reason, "duration_ms": duration_ms}
+
+
+def _elapsed_ms(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
+
+
+def _capture(directory: Path, trace_dir: Path, deadline: float) -> dict[str, Any]:
+    if not directory.is_dir():  # a parent could be in another repository
+        raise _Unavailable(UNSUPPORTED)
+    found = git_root(Path(os.path.realpath(directory)))
+    if found is None:
+        raise _Unavailable(NOT_A_REPOSITORY)
+    with tempfile.TemporaryDirectory(prefix="agent-strace-", ignore_cleanup_errors=True) as temporary:
+        git = _Git(str(found), Path(temporary), deadline)
+        root, base = git.open()
+        traces = _inside(root, trace_dir)
+        if _HIDDEN_ENTRY.search(git.run("ls-files", "-s", "-v")):
+            raise _Unavailable(UNSUPPORTED)
+
+        paths, deleted, staged_traces = _changes(git.run(
+            "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all",
+        ), traces)
+        if len(paths) + len(deleted) > MAX_FILES:
+            raise _Unavailable(TOO_MANY_FILES)
+        if staged_traces:
+            git.run("update-index", "-z", "--index-info", stdin=b"".join(staged_traces))
+        if deleted:
+            # First, and without looking at the disk: a symlink or a file can
+            # stand where the directory of a deleted file was.
+            git.run("update-index", "--force-remove", "-z", "--stdin", stdin=b"\0".join(deleted) + b"\0")
+        files: list[dict[str, Any]] = []
+        if paths:
+            # --info-only computes the IDs without storing any content.
+            git.run(
+                "update-index", "--info-only", "--add", "--remove", "--replace", "-z", "--stdin",
+                stdin=b"\0".join(paths) + b"\0",
+            )
+        if paths or deleted:
+            files = _file_entries(git.run(
+                "diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", base,
+            ))
+        tree = _object_id(git.run("write-tree", "--missing-ok").strip())
+    return {"base": base, "tree": tree, "files": files}
+
+
+def _object_id(value: bytes) -> str:
+    text = value.decode("ascii", "replace")
+    if _OBJECT_ID.fullmatch(text) is None:
+        raise _Unavailable(GIT_ERROR)
+    return text
+
+
+def _inside(root: str, trace_dir: Path) -> bytes:
+    """Return the trace directory relative to the root, or b"" when outside."""
+    try:
+        relative = os.path.relpath(os.path.realpath(trace_dir), os.path.realpath(root))
+    except ValueError:  # another Windows drive
+        return b""
+    relative = relative.replace(os.sep, "/")
+    if relative == ".":
+        raise _Unavailable(UNSUPPORTED)
+    return b"" if relative.split("/")[0] == ".." else os.fsencode(relative)
+
+
+def _is_under(path: bytes, directory: bytes) -> bool:
+    return bool(directory) and (path == directory or path.startswith(directory + b"/"))
+
+
+def _changes(status: bytes, traces: bytes) -> tuple[list[bytes], list[bytes], list[bytes]]:
+    """Read ``status --porcelain=v2 -z --no-renames`` output.
+
+    Returns the changed paths, the paths deleted from the working tree, and
+    the ``--index-info`` lines that put trace files back as they are in HEAD.
+    """
+    paths, deleted, staged_traces = [], [], []
+    for record in status.split(b"\0"):
+        if record.startswith((b"1 ", b"u ")):
+            # In a conflict, stage 2 is the file in HEAD.
+            fields = record.split(b" ", 8 if record.startswith(b"1") else 10)
+            mode, blob = (fields[3], fields[6]) if len(fields) == 9 else (fields[4], fields[8])
+            path = fields[-1]
+            if _is_under(path, traces):
+                staged_traces.append(mode + b" " + blob + b"\t" + path + b"\0")
+            elif len(fields) == 9 and fields[1].endswith(b"D"):
+                deleted.append(path)
+            else:
+                paths.append(path)
+        elif record.startswith(b"? ") and not record.endswith(b"/") and not _is_under(record[2:], traces):
+            # A trailing "/" is another repository inside this one. Its files
+            # are not part of this one.
+            paths.append(record[2:])
+    return paths, deleted, staged_traces
+
+
+def _file_entries(raw: bytes) -> list[dict[str, Any]]:
+    """Read ``diff-index --raw -z`` output into the stored ``files`` list."""
+    files: list[dict[str, Any]] = []
+    fields = raw.split(b"\0")
+    for header, name in zip(fields[::2], fields[1::2]):
+        _, mode, _, blob, status = header.split(b" ")
+        path = name.decode("utf-8", "surrogateescape")
+        if is_sensitive_path(path):
+            files.append({"path": path, "omitted": "sensitive"})
+        elif status == b"D":
+            files.append({"path": path, "deleted": True})
+        else:
+            files.append({"path": path, "mode": mode.decode("ascii"), "blob": _object_id(blob)})
+    return files
+
+
+class _Git:
+    """Run git on a temporary index, until the deadline."""
+
+    def __init__(self, directory: str, temporary: Path, deadline: float) -> None:
+        self._directory = directory
+        self._temporary = temporary
+        self._deadline = deadline
+        hooks = temporary / "hooks"
+        hooks.mkdir()
+        self._options = (
+            "-c", f"core.hooksPath={hooks}",
+            "-c", "core.fsmonitor=false",
+            # A split index would write its shared part to the repository.
+            "-c", "core.splitIndex=false",
+            # A partial clone must not download missing objects.
+            "-c", "protocol.allow=never",
+        )
+        self._env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV}
+        self._env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+
+    def open(self) -> tuple[str, str]:
+        """Copy the index and return the repository's root and HEAD commit."""
+        lines = self.run(
+            "rev-parse", "--show-toplevel", "--git-path", "index", "--git-path", "objects",
+        ).decode("utf-8", "surrogateescape").splitlines()
+        if len(lines) != 3:
+            raise _Unavailable(UNSUPPORTED)
+        root, index, objects = lines
+        try:
+            base = _object_id(self.run("rev-parse", "--verify", "--quiet", "HEAD^{commit}").strip())
+        except _Unavailable as exc:
+            # A repository without a commit has nothing to compare with.
+            raise _Unavailable(UNSUPPORTED if exc.reason == GIT_ERROR else exc.reason) from None
+        if not os.path.samefile(root, self._directory):  # core.worktree
+            raise _Unavailable(UNSUPPORTED)
+        self._directory = root
+        copied = self._temporary / "index"
+        try:
+            # copy2 keeps the index's time. Git uses it to tell which entries
+            # may have changed in the same second as the index was written.
+            shutil.copy2(os.path.join(root, index), copied)
+        except FileNotFoundError:
+            pass
+        database = self._temporary / "objects"
+        (database / "info").mkdir(parents=True)
+        (database / "info" / "alternates").write_bytes(
+            os.fsencode(os.path.abspath(os.path.join(root, objects))) + b"\n"
+        )
+        self._env.update(GIT_INDEX_FILE=str(copied), GIT_OBJECT_DIRECTORY=str(database))
+        return root, base
+
+    def run(self, *args: str, stdin: bytes | None = None) -> bytes:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise _Unavailable(TIMEOUT)
+        process = subprocess.Popen(
+            ["git", "-C", self._directory, *self._options, *args],
+            stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=self._env,
+            start_new_session=os.name == "posix",
+        )
+        try:
+            output, _ = process.communicate(stdin, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _kill_group(process)
+            raise _Unavailable(TIMEOUT) from None
+        except BaseException:
+            _kill_group(process)
+            raise
+        if process.returncode != 0:
+            raise _Unavailable(GIT_ERROR)
+        return output
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    """Kill git and its children, such as a clean filter that holds the pipe."""
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIME_LIMIT, check=False,
+            )
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        process.kill()
+    try:
+        process.communicate(timeout=_KILL_WAIT)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+__all__ = ["MAX_FILES", "REASONS", "TIME_LIMIT", "VERSION", "after_check", "before_check", "capture"]

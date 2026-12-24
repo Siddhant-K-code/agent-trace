@@ -162,6 +162,54 @@ If the settings file cannot be read or is not valid, global hooks record nothing
 
 `--scope user` makes a global command differ from every other agent-strace hook, so an agent that loads a global hook and another copy for itself, such as a plugin installed later or managed hooks, runs both. When a global hook sees an event that a hook without `--scope user` recorded in the same store in the last 5 seconds, it drops its own copy. It matches on the provider, session ID, hook event and the tool call ID, or else the turn ID, tool name and a hash of the prompt or tool input. The store keeps only these hashes and their times, in `.recent-hook-events.json`. Agents start both copies at once, so when a hook without `--scope user` for the same agent has recorded in that store in the last hour, a global hook waits up to half a second for it. A global hook on its own never drops an event, so two identical commands in one turn are both recorded, and two hooks without `--scope user` are never deduplicated. The first events in a new trace store can still be recorded twice, and the Grok Build desktop app's Claude Code and Cursor copies record under different provider names, so they are not matched. Keep one copy to be sure.
 
+### Code state around checks
+
+A recorded test run shows that the tests passed, not which code they ran on. `--code-state` records that too. It is off by default, and `review` does not use it yet.
+
+```bash
+agent-strace setup --code-state                # Claude Code
+agent-strace setup --cli codex --code-state    # or another agent
+agent-strace setup --global --code-state       # every agent
+```
+
+When a shell call runs a test or check that `review` recognizes, such as `pytest`, `npm test` or `ruff`, the hook before the call records `code_state` on the `tool_call`:
+
+```json
+"code_state": {
+  "version": 1,
+  "base": "<HEAD commit ID>",
+  "tree": "<tree ID of the working files>",
+  "files": [
+    {"path": "src/price.py", "mode": "100644", "blob": "<blob ID>"},
+    {"path": "src/old.py", "deleted": true},
+    {"path": ".env.local", "omitted": "sensitive"}
+  ],
+  "duration_ms": 71
+}
+```
+
+- `files` lists what differs from `base`, including untracked files that git does not ignore. No file content is stored. Files on the [sensitive list](commands.md#audit) have no blob ID.
+- The hook after the call records the same object on its `tool_result` or `error`, so a file that changed during the run is visible. It leaves `files` out when `tree` is the same as before the call. It records nothing when the call has no `tree`.
+- The first state is from before the whole shell call. For `sed -i s/1/2/ price.py && pytest`, only the second one shows the edited file.
+- Git computes the IDs, so line endings and clean filters apply as they do in a commit. It uses a temporary copy of the index, with git hooks turned off. Your index, commits and files are not changed. A clean filter can write its own files, as it does when you run `git status`; Git LFS does.
+- Changes in the trace directory and in other repositories inside this one are left out.
+
+When there is no state to record, `unavailable` holds the reason in place of `base`, `tree` and `files`:
+
+| `unavailable` | Meaning |
+|---|---|
+| `timeout` | The capture took longer than 1 second. Git is stopped and the check runs as usual |
+| `not_a_repository` | The check ran outside a git repository |
+| `too_many_files` | More than 1,000 files differ from `base` |
+| `unsupported` | The repository has no commit, has submodules, is a sparse checkout, sets `core.worktree`, or has files marked assume-unchanged; the check runs in the background; its directory is missing or not certain, as in `cd $DIR && pytest`; it names a path in another repository, as in `go test -C ../other`; the same command swaps the code and back, as in `git stash && pytest && git stash pop`; or the agent is OpenCode, whose hooks can run after the check starts |
+| `git_error` | Git is missing or failed |
+
+Each check pays for two captures, so the agent waits up to about 2 seconds longer. `duration_ms` shows the time each one took.
+
+The state stays in the local trace. It is not captured with `--metadata-only` or when `AGENT_STRACE_ENDPOINT` sends events to a collector, and `share`, HTML replays, `export --anonymize`, and OTLP and EU AI Act exports leave it out. Outputs that show the stored events include it: `export --format json`, `ndjson` and `csv`, `inspect`, and the MCP server. A blob ID is a hash of the file, so anyone who has it can check a guess at the content.
+
+The state does not show ignored files, installed packages or the environment, or a file that changed during the run and changed back.
+
 ### Live capture verification
 
 `agent-strace setup --cli PROVIDER --verify --live` is the supported path from

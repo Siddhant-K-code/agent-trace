@@ -65,7 +65,8 @@ jobs:
     # identity through OpenProcess and GetProcessTimes, and the session
     # seal), and `optimize --apply` reading and writing its target as UTF-8
     # under cp1252, and `export --output` writing its file as UTF-8 with the
-    # csv module's own line endings, which the Linux jobs never run
+    # csv module's own line endings, and the git capture behind
+    # `setup --code-state`, which the Linux jobs never run
     # natively. Only these tests run here: the full suite does not yet pass
     # on Windows (POSIX signals and file modes, CRLF in CLI and report
     # output, cp1252 stdout).
@@ -113,6 +114,7 @@ jobs:
           tests.test_agent_transcript_import
           tests.test_entire_checkpoint
           tests.test_global_scope
+          tests.test_code_state
         env:
           PYTHONPATH: src
           # Redirected stdout defaults to cp1252, which cannot print the

@@ -696,7 +696,35 @@ class TestContentDigests(unittest.TestCase):
         ):
             with self.subTest(event_type=event_type, data=str(data)[:40]):
                 self.assertEqual(pop_content_digests(event_type, data), (data, None))
-        self.assertEqual(restore_content_digests(["x"], (None, self.OUTPUT)), ["x"])
+        self.assertEqual(restore_content_digests(["x"], (None, self.OUTPUT, None)), ["x"])
+
+    def test_code_state_ids_survive_and_other_values_do_not(self):
+        sha1, sha256 = "a" * 40, "b" * 64
+        for event_type in (EventType.TOOL_CALL, EventType.TOOL_RESULT, EventType.ERROR):
+            with self.subTest(event_type=event_type):
+                state = {
+                    "version": 1, "base": sha1, "tree": sha256, "other": sha1,
+                    "files": [{"path": "a.py", "deleted": True}, {"path": f"x/{sha1}", "mode": "100644", "blob": sha1}],
+                }
+                data = {"tool_name": "Bash", "code_state": state}
+                original = json.dumps(data)
+                clean, saved = pop_content_digests(event_type, data)
+                self.assertEqual(json.dumps(data), original)  # the input is not changed
+                kept = restore_content_digests(redact_data(clean), saved)["code_state"]
+                self.assertEqual((kept["base"], kept["tree"], kept["files"][1]["blob"]), (sha1, sha256, sha1))
+                self.assertEqual(kept["files"][0], {"path": "a.py", "deleted": True})
+                self.assertNotIn(sha1, kept["other"] + kept["files"][1]["path"])
+
+    def test_only_full_length_ids_under_code_state_are_kept(self):
+        for event_type, data in (
+            (EventType.TOOL_CALL, {"code_state": {"base": "A" * 40, "tree": "a" * 41}}),
+            (EventType.TOOL_CALL, {"code_state": {"files": [{"blob": "a" * 63}, "a" * 40, {"blob": ["a" * 40]}]}}),
+            (EventType.TOOL_CALL, {"arguments": {"code_state": {"tree": "a" * 40}}}),
+            (EventType.TOOL_CALL, {"code_state": "a" * 40}),
+            (EventType.USER_PROMPT, {"code_state": {"tree": "a" * 40}}),
+        ):
+            with self.subTest(event_type=event_type, data=str(data)[:60]):
+                self.assertEqual(pop_content_digests(event_type, data), (data, None))
 
 
 if __name__ == "__main__":

@@ -80,12 +80,14 @@ class TestParseHookArgv(unittest.TestCase):
         self.assertEqual(list(provider.choices), list(entry.HOOK_PROVIDERS))
         self.assertEqual(provider.default, "claude")
         self.assertEqual(entry._METADATA_ONLY_FLAG, hooks.METADATA_ONLY_FLAG)
+        self.assertEqual(entry._CODE_STATE_FLAG, hooks.CODE_STATE_FLAG)
 
     def test_fast_path_knows_every_hook_option(self):
         # A new `hook` option must be added to entry.parse_hook_argv too, or
         # hooks that use it silently lose the fast path.
         options = {opt for action in _hook_subparser()._actions for opt in action.option_strings}
-        self.assertEqual(options, {"-h", "--help", "--provider", "--scope", hooks.METADATA_ONLY_FLAG})
+        self.assertEqual(options, {"-h", "--help", "--provider", "--scope", hooks.METADATA_ONLY_FLAG,
+                                   hooks.CODE_STATE_FLAG})
 
     def test_accepted_forms(self):
         cases = {
@@ -100,6 +102,8 @@ class TestParseHookArgv(unittest.TestCase):
             ("hook", "--provider", "copilot", "--metadata-only", "preToolUse"):
                 ["--provider", "copilot", "--metadata-only", "preToolUse"],
             ("hook", "stop", "--metadata-only", "--metadata-only"): ["--provider", "claude", "--metadata-only", "stop"],
+            ("hook", "--code-state", "--provider=codex", "--metadata-only", "pre-tool"):
+                ["--provider", "codex", "--metadata-only", "--code-state", "pre-tool"],
             ("hook", "--scope", "user", "pre-tool"): ["--provider", "claude", "--scope", "user", "pre-tool"],
             ("hook", "--provider", "codex", "--scope=user", "--metadata-only", "Stop"):
                 ["--provider", "codex", "--scope", "user", "--metadata-only", "Stop"],
