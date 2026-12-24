@@ -3795,6 +3795,13 @@ form remains an alias for `policy generate`.
 | `--show-uncovered` | List calls that did not match an explicit rule |
 | `--format text\|json` | Human-readable or machine-readable output |
 
+`generate` writes each path, command name and host from the traces as a
+literal. `audit` reads every entry as a glob, so a `*`, `?` or `[` is written
+as `[*]`, `[?]` or `[[]`. A file such as `pages/[id].tsx` is then allowed as
+itself, and a host such as `*.example.com` from a command allows no
+subdomain. When 3 or more files sit under one top-level directory, they still
+become `dir/**`, and a command seen with arguments becomes `name *`.
+
 Backtesting is read-only and uses the same matching semantics as `audit`; it
 never enforces a policy or contacts a remote service.
 
