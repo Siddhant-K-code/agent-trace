@@ -46,6 +46,7 @@ from .coverage_report import (
     is_code_path,
     read_coverage,
 )
+from .check_selection import SelectionReader, ran_no_tests, uncovered_failures
 from .cognitive_debt import _remote_identity
 from .disclosure_check import (
     CONFIG_KEYS as DISCLOSURE_KEYS,
@@ -1182,6 +1183,7 @@ def _validation(
         retries = retry_evidence(session.events, results)
         unapplied = _unapplied_patches(session.events)
         logs = RunnerLogs(cwd)
+        selections = SelectionReader(session.session_id, cwd)
         pending: dict[int, tuple[dict[str, Any], int]] = {}
         for index, event in enumerate(session.events):
             # Order writes and runs by when each finished: the linked result,
@@ -1189,6 +1191,8 @@ def _validation(
             # batches, so an edit can start after a test run yet finish first.
             done = results.get(index, index)
             key = (float(session.events[done].timestamp), rank, done)
+            if event.event_type == EventType.SESSION_START:
+                selections.start(event)
             if event.event_type == EventType.TOOL_CALL:
                 tool_calls += 1
             if event.event_type == EventType.ASSISTANT_RESPONSE and isinstance(event.data, dict):
@@ -1222,6 +1226,7 @@ def _validation(
             logs.write(index, event, paths)
             writes.extend((key, _normalise_path(path, cwd)) for path in paths)
             shell_calls += 1
+            selected = selections.read(event, command)
             shape = _shell_shape(command)
             labels = [label for label in map(_segment_label, shape.segments) if label]
             if not labels:
@@ -1261,6 +1266,10 @@ def _validation(
                     **retries.get(index, {}),
                     "session_id": session.session_id,
                     "key": key,
+                    # Which tests ran. Compared here, never reported.
+                    "selection": None if run_outcome == "failed" and ran_no_tests(
+                        label, run_code, session.events[results[index]] if index in results else None,
+                    ) else selected.get(label),
                 })
                 if (
                     run_outcome == "unknown" and label not in summaries
@@ -1323,6 +1332,9 @@ def _validation(
         "shell_commands": shell_calls,
         "writes_after_last_run": sum(1 for key, _ in writes if key > last_key),
     }
+    unresolved = uncovered_failures(runs)
+    if unresolved:
+        facts["unresolved_failures"] = unresolved
 
     def describe(run: dict[str, Any]) -> str:
         if run["outcome"] == "unknown":
@@ -1348,12 +1360,14 @@ def _validation(
             detail += f" {run['label']}: {notice}"
         if notice := assertion_notice(run.get("assertion_change")):
             detail += f" {run['label']}: {notice}"
+    for label in sorted({failure["label"] for failure in unresolved}):
+        detail += f" An earlier {label} failure was not rerun by a later passing run."
     stale = [run for run in final if run["changed_after"]]
     if stale:
         detail += " Files changed after the last run of: " + ", ".join(
             f"{run['label']} ({_plural(run['changed_after'], 'file')})" for run in stale
         ) + "."
-    if all(run["outcome"] == "passed" for run in final) and not stale:
+    if all(run["outcome"] == "passed" for run in final) and not stale and not unresolved:
         exact = all(run["exit_code"] is not None for run in final)
         finding = Finding(
             "validation", "present", "high" if exact else "medium", source, detail, facts,
