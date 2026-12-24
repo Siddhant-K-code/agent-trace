@@ -141,21 +141,112 @@ def _cmd_matches(cmd: str, patterns: list[str]) -> bool:
     return False
 
 
-_URL_RE = re.compile(r"https?://([^/\s]+)")
+# One piece of a shell word: single-quoted, double-quoted, escaped or plain text.
+# Then what separates words, and a quote or backslash that has no partner.
+_SHELL_PIECE_RE = re.compile(
+    r"""'([^']*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|\\(.)|([^\s;|&<>()'"\\]+)|([\s;|&<>()]+)|(.)""",
+    re.DOTALL | re.ASCII,
+)
+# Syntax that _shell_words does not follow, with comments and "$(...)".
+_SHELL_UNFOLLOWED_RE = re.compile(r"`|\$[{'\"]|<<")
+
+# curl accepts one to three slashes, and the scheme in any case. The second part
+# leaves out "sed 's/http:/https:/g'", which has no URL.
+_URL_START_RE = re.compile(r"https?://{1,2}|(?<![/|#])https?:/", re.ASCII | re.IGNORECASE)
+_RAW_HOST_RE = re.compile(r"[^/\s]*", re.ASCII)
+_AUTHORITY_RE = re.compile(r"[^/?#\s]*", re.ASCII)
+_UNQUOTED_RE = re.compile(r"[^;|&<>()]*")
+# Text the shell or curl can still turn into something else.
+_UNRESOLVED_RE = re.compile(r"""["'`\\${}*?]""")
+_HOST_PORT_RE = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[^\[\]:]+)(?::[0-9]*)?")
+
+
+def _shell_words(command: str) -> list[str]:
+    """Split ``command`` into words and remove the quotes, as a shell does.
+
+    Return the command itself as the only word if it holds syntax that this
+    function does not follow. Its quotes then stay in the text.
+    """
+    if _SHELL_UNFOLLOWED_RE.search(command):
+        return [command]
+    words: list[str] = []
+    word: list[str] = []
+    for piece in _SHELL_PIECE_RE.finditer(command):
+        single, double, escaped, plain, separator, unclosed = piece.groups()
+        comment = plain and plain.startswith("#") and not word
+        if unclosed or comment or (double and "$(" in double):
+            return [command]
+        if separator:
+            words.append("".join(word))
+            word = []
+        elif double is not None:
+            word.append(re.sub(r"\\(?:\n|([\"\\$`]))", r"\1", double))
+        elif escaped != "\n":  # A backslash before a line break joins the lines.
+            word.append(single or escaped or plain or "")
+    words.append("".join(word))
+    return words
+
+
+def _has_glob(raw: str) -> bool:
+    """Return whether the shell can replace this text of a URL with a file name.
+
+    Brackets after the user name are left to _HOST_PORT_RE, for ``[::1]``. The
+    marker of a redacted password counts too: the password may have held a glob.
+    """
+    return "*" in raw or "?" in raw or "[" in raw.rpartition("@")[0]
+
+
+def _authority_host(authority: str) -> str | None:
+    """Return the host of ``user:password@host:port``, or None if it is not certain."""
+    if _UNRESOLVED_RE.search(authority):
+        return None
+    match = _HOST_PORT_RE.fullmatch(authority.rpartition("@")[2])
+    return match.group(1) if match else None
 
 
 def _extract_urls(text: str) -> list[str]:
-    # Strip port from host (e.g. "localhost:8080" → "localhost")
-    return [host.split(":")[0] for host in _URL_RE.findall(text)]
+    """Return the host of each http or https URL in a shell command, without a port.
+
+    A URL whose host is not certain gives its raw text without the password, which
+    no allow rule matches by accident. A shell operator ends a URL, but not inside quotes. If
+    that makes a difference, both hosts are returned and both must be allowed.
+    """
+    hosts: list[str] = []
+    for word in _shell_words(text):
+        for start in _URL_START_RE.finditer(word):
+            raw = _RAW_HOST_RE.match(word, start.end()).group()
+            if not raw:
+                continue
+            glob = _has_glob(raw)
+            user, at, host = raw.rpartition("@")
+            if ":" in user and user != "[REDACTED:basic-auth]":
+                # "*" keeps a password with a glob apart from one without.
+                raw = user.partition(":")[0] + ":" + "*" * glob + at + host
+            if glob:
+                hosts.append(raw)
+                continue
+            quoted = _AUTHORITY_RE.match(word, start.end()).group()
+            unquoted = _UNQUOTED_RE.match(quoted).group()
+            hosts.append(_authority_host(unquoted) or raw)
+            rest = quoted[len(unquoted):]
+            if rest and (start.start() == 0 or re.search(r"[@.]", rest) or _UNRESOLVED_RE.search(rest)):
+                hosts.append(_authority_host(quoted) or raw)
+    return hosts
+
+
+def _host_matches(host: str, allowed: str) -> bool:
+    if allowed == "*":
+        return True
+    if _authority_host(host) == host:
+        return host == allowed or fnmatch.fnmatch(host, allowed)
+    # Raw text of an uncertain host: no pattern matches it, and a glob never passes.
+    return host == allowed and not _has_glob(host)
 
 
 def _url_allowed(host: str, policy: Policy) -> bool:
     if not policy.network_deny_all:
         return True
-    return any(
-        fnmatch.fnmatch(host, allowed) or host == allowed
-        for allowed in policy.network_allow
-    )
+    return any(_host_matches(host, allowed) for allowed in policy.network_allow)
 
 
 # ---------------------------------------------------------------------------

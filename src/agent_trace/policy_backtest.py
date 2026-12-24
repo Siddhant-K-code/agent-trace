@@ -9,7 +9,6 @@ and returns structured reports suitable for terminal or JSON output.
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import sys
 import time
@@ -25,6 +24,7 @@ from .audit import (
     _cmd_matches,
     _extract_urls,
     _glob_match,
+    _host_matches,
 )
 from .event_data import edited_paths, event_id_of, is_edit
 from .inert import inert
@@ -356,7 +356,7 @@ def _first_command_rule(
 
 def _first_network_allow_rule(host: str, policy: Policy) -> str | None:
     for index, pattern in enumerate(policy.network_allow):
-        if host == pattern or fnmatch.fnmatch(host, pattern):
+        if _host_matches(host, pattern):
             return _rule_key("network", "allow", index)
     return None
 
