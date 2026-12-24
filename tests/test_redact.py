@@ -204,6 +204,77 @@ class TestUrlParameters(unittest.TestCase):
                 self.assertFalse(_contains_secret(text))
 
 
+class TestHeaderOptions(unittest.TestCase):
+    MARKER = redaction_marker("sensitive")
+
+    def assert_redacted(self, command, value):
+        redacted = redact_value(command)
+        self.assertEqual(redacted, command.replace(value, self.MARKER))
+        self.assertTrue(_contains_secret(command))
+        self.assertFalse(_contains_secret(redacted))
+
+    def test_sensitive_headers(self):
+        for command in (
+            'curl -H "x-api-key: hunter2" https://a.example',
+            "curl -H 'X-API-Key: hunter2' https://a.example",
+            'curl -H "x-api-key:hunter2" https://a.example',
+            'curl -H"x-api-key: hunter2" https://a.example',
+            'curl -sSH "x-api-key: hunter2" https://a.example',
+            "curl -H x-api-key:hunter2 https://a.example",
+            'curl --header "x-api-key: hunter2" https://a.example',
+            "wget --header='x-api-key: hunter2' https://a.example",
+            'curl -H "Accept: */*" -H "x-api-key: hunter2" https://a.example',
+            "sh -c 'curl -H x-api-key:hunter2'",
+            'sh -c "curl -H \\"x-api-key: hunter2\\" https://a.example"',
+            '{"cmd": "sh -c \\"curl -H \\\\\\"x-api-key: hunter2\\\\\\" u\\""}',
+            # Cut before the last quote, or at the end of a line.
+            'curl -H "x-api-key: hunter2',
+            'curl -H "x-api-key: hunter2\nnext line',
+            "curl -H x-api-key:hunter2 \\\n  https://a.example",
+        ):
+            with self.subTest(command=command):
+                self.assert_redacted(command, "hunter2")
+
+    def test_the_whole_value_is_redacted(self):
+        for value in ("Basic dXNlcjpwYXNz", "my key", "it's", 'a\\"b', "a$b", "$A$B", "x $KEY y"):
+            with self.subTest(value=value):
+                self.assert_redacted(f'curl -H "Authorization: {value}" u', value)
+
+    def test_each_header_is_redacted(self):
+        self.assertEqual(
+            redact_value("curl -H 'token: a1' -H 'Accept: b2' -H 'secret: c3'"),
+            f"curl -H 'token: {self.MARKER}' -H 'Accept: b2' -H 'secret: {self.MARKER}'",
+        )
+
+    def test_a_token_with_its_own_pattern_keeps_its_marker(self):
+        token = "ghp" + "_" + "A" * 36
+        for header, want in (
+            (f"Authorization: token {token}", f"Authorization: token {redaction_marker('github-token')}"),
+            ("Authorization: Bearer abc.def", f"Authorization: {redaction_marker('bearer-token')}"),
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(redact_value(f'curl -H "{header}" u'), f'curl -H "{want}" u')
+
+    def test_other_text_is_kept(self):
+        for text in (
+            'curl -H "x-api-key: $API_KEY" https://a.example',
+            'curl -H "Authorization: Bearer ${TOKEN}" https://a.example',
+            'curl -H "x-api-key: $env:API_KEY" https://a.example',
+            "curl -H 'x-api-key: '\"$API_KEY\"",
+            'curl -H "Content-Type: application/json" https://a.example',
+            'curl -H "x-api-key-id: 12" https://a.example',
+            'curl -H "x-api-key;" https://a.example',
+            'curl -H "x-api-key:" https://a.example',
+            "The x-api-key: header holds the key.",
+            "docker -H tcp://10.0.0.1:2375 ps",
+            "grep -H password: config.yml",
+            "x-H token:abc",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(redact_value(text), text)
+                self.assertFalse(_contains_secret(text))
+
+
 class TestRedactData(unittest.TestCase):
     def test_redact_by_key_name(self):
         data = {"username": "alice", "password": "secret123"}
@@ -1204,6 +1275,15 @@ class TestPatternCost(unittest.TestCase):
             "open URL braces with {": "://h" + ";a={b{{{" * (n // 8),
             "open braces of other URL parameters": "://h" + ";a={" * (n // 4),
             "escaped URL separators": "://" + "\\u0026a" * (n // 7),
+            "header options": '-H "token: ' * (n // 11),
+            "header options with values": '-H "token: a" ' * (n // 14),
+            "header options without a value": '-H "token:' * (n // 10),
+            "header option with a long value": '-H "token: ' + "a" * n,
+            "header option with spaces": '-H "token:' + " " * n,
+            "header option with backslashes": '-H "token: ' + "\\" * n,
+            "option letters": "-" + "aaaaaaaaH" * (n // 9),
+            "option starts": "-aaaaaaaa " * (n // 10),
+            "option spaces": "-H " + " " * n,
             "short Docker tokens": ("-dckr" + "_pat_" + "a" * 26 + " ") * (n // 37),
         }
         for name, text in shapes.items():
@@ -1224,6 +1304,9 @@ class TestPatternCost(unittest.TestCase):
             "spaced words": self.BEGIN + "\n" + "a " * 160_000,
             "blank lines, then END": "\n" * 320_000 + self.END,
             "spaced words, then END": "a " * 160_000 + "\n" + self.END,
+            "header value": '-H "token: ' + "a" * 320_000,
+            "header value with backslashes": '-H "token: ' + "\\" * 320_000,
+            "header value without quotes": "-H token:" + "a" * 320_000,
         }
         for name, text in shapes.items():
             with self.subTest(name):

@@ -60,6 +60,7 @@ Detected patterns:
 | Connection strings | `postgres://`, `mysql://`, `mongodb://`, `redis://`, `amqp://` |
 | Basic-auth URLs | `https://user:pass@example.com`, and a password without a user name as in `rediss://:pass@example.com` |
 | URL parameters | In a URL with `://`, the value of a query, fragment or `;` parameter with one of the key names below, such as `?api_key=*`, `#access_token=*` or `jdbc:sqlserver://host;password=*`. A path without a scheme, as in `GET /api?token=*`, is not matched. |
+| Headers in commands | The value of a `-H` or `--header` option whose header has one of the key names below, such as `curl -H "x-api-key: *"`. A shell variable, as in `"Authorization: Bearer $TOKEN"`, is kept. |
 | `key-` values | `key-` followed by 16 or more letters or digits |
 | `token-` values | `token-` followed by 16 or more letters or digits |
 | Key-named values | A string value under one of these keys: `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `api-key`, `x-api-key`, `access_token`, `refresh_token`, `auth_token`, `authorization`, `credential`, `credentials`, `private_key`, `privatekey`, `passphrase`, `client_secret`, `connection_string`, `database_url`, `db_url`, `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `access_key_id`, `secret_access_key`, `session_token`. Case, `_` and `-` do not count, so `clientSecret` and `CLIENT-SECRET` match `client_secret`. Every string under the key is replaced, at any depth: in a list, in a nested object, or in a list of objects. Numbers, booleans and `null` are kept. |
