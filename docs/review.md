@@ -221,6 +221,22 @@ the check owns.
 
 Stewardship counts turns and decisions. It does not rank or score people.
 
+### Scripts the session wrote and ran
+
+`bash cleanup.sh` does not show what `cleanup.sh` does. When the session wrote
+that file earlier, with an edit tool or a shell redirect, Scope lists it under
+`Written, then run in the session`. Each run is in `facts.executed_own_script`:
+`path`, `session_id`, `written_event_id` for the first write, `run_event_id`,
+and `changed_between`, which is true when another write changed the file between
+the two. It does not change Scope's status, so no check result changes.
+
+A run is `sh`, `bash`, `zsh`, `python`, or `node` with a script file,
+`source FILE`, `. FILE`, or a command with a slash such as `./x`. The `cd` and
+literal-path rules above apply. `bash -n` and `node --check` only check a
+script and do not count. A script run through another command, such as
+`uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
+result says it failed does not count as a write.
+
 ### A passing retry ran fewer tests
 
 When a failed command passes on retry with a smaller test count, Validation
