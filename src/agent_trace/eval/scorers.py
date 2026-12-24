@@ -446,6 +446,7 @@ def score_files_scoped(
         return ScoreResult("files_scoped", 1.0, threshold, True, "no path restrictions")
 
     violations: list[str] = []
+    total_ops = 0
     for event in events:
         if event.event_type != EventType.TOOL_CALL:
             continue
@@ -456,21 +457,14 @@ def score_files_scoped(
         path = str(args.get("file_path") or args.get("path") or "")
         if not path:
             continue
+        total_ops += 1
         if not any(path.startswith(allowed) for allowed in allowed_paths):
             violations.append(path)
 
     if not violations:
         return ScoreResult("files_scoped", 1.0, threshold, True, "all files within allowed paths")
 
-    # Count total scoped file ops to compute a meaningful ratio
-    total_ops = sum(
-        1 for e in events
-        if e.event_type == EventType.TOOL_CALL
-        and str_field(e.data, "tool_name", "").lower() in ("read", "write", "edit", "view", "create")
-        and object_field(e.data, "arguments", {}).get("file_path")
-        or object_field(e.data, "arguments", {}).get("path")
-    )
-    score = max(0.0, 1.0 - len(violations) / max(1, total_ops))
+    score = 1.0 - len(violations) / total_ops
     reason = f"{len(violations)} file(s) outside allowed paths: {', '.join(violations[:3])}"
     return ScoreResult("files_scoped", score, threshold, score >= threshold, reason)
 
