@@ -688,6 +688,14 @@ class TestProviderKeys(unittest.TestCase):
         self.assert_redacted("//registry.npmjs.org/:_authToken=" + NPM_KEY,
                              "//registry.npmjs.org/:_authToken=" + redaction_marker("npm-token"))
 
+    def test_docker_token(self):
+        marker = redaction_marker("docker-token")
+        pat = "dckr" + "_pat_" + "A1b2_-" * 4 + "xyz"
+        oat = "dckr" + "_oat_" + "A1b2" * 8
+        self.assert_redacted("docker login -u me -p " + pat, "docker login -u me -p " + marker)
+        self.assert_redacted("DOCKER_TOKEN=" + oat, "DOCKER_TOKEN=" + marker)
+        self.assert_redacted("-" + pat, "-" + marker)
+
     def test_huggingface_token(self):
         marker = redaction_marker("huggingface-token")
         self.assert_redacted("HF_TOKEN=" + HF_KEY, "HF_TOKEN=" + marker)
@@ -710,6 +718,8 @@ class TestProviderKeys(unittest.TestCase):
             "x" + GOOGLE_KEY,
             "x" + "gl" + "pat-" + "Ab_-" * 5,
             "x" + NPM_KEY,
+            "x" + "dckr" + "_pat_" + "A1b2_-" * 4 + "xyz",
+            "x" + "dckr" + "_oat_" + "A1b2" * 8,
             "a" + HF_KEY,
             "a" + "AS" + "IA" + "IOSFODNN7EXAMPLE",
             "a" + "hv" + "s." + "A1b2_-" * 16,
@@ -731,6 +741,10 @@ class TestProviderKeys(unittest.TestCase):
             "gitlab 19": "gl" + "pat-" + "Ab_-" * 4 + "Q23",
             "npm 35": NPM_KEY[:-1],
             "npm 37": NPM_KEY + "Z",
+            "docker pat 26": "dckr" + "_pat_" + "A1b2_-" * 4 + "xy",
+            "docker pat 28": "dckr" + "_pat_" + "A1b2_-" * 4 + "xyzZ",
+            "docker oat 31": "dckr" + "_oat_" + "A1b2" * 7 + "A1b",
+            "docker oat 33": "dckr" + "_oat_" + "A1b2" * 8 + "Z",
             "huggingface 29": HF_KEY[:-3],
             "aws temp 15": "AS" + "IA" + "IOSFODNN7EXAMPL",
             "vault 23": "hv" + "s." + "A1b2" * 5 + "Q23",
@@ -1032,6 +1046,8 @@ class TestPatternCost(unittest.TestCase):
             "xoxe.xapp- run": ("xoxe" + ".xapp-") * (n // 10),
             "short Slack app tokens": ("xapp" + "-1-" + "a" * 19 + " ") * (n // 27),
             "GitLab JWT headers": ("-gl" + "cbt-eyJ" + "a" * 10 + ".") * (n // 21),
+            "dckr_pat_ run": ("dckr" + "_pat_") * (n // 9),
+            "short Docker tokens": ("-dckr" + "_pat_" + "a" * 26 + " ") * (n // 37),
         }
         for name, text in shapes.items():
             with self.subTest(name):
