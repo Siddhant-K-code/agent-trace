@@ -3704,6 +3704,7 @@ These files count as sensitive, at any depth:
 | Cloud and infrastructure | `.aws/credentials`, `.aws/config`, `.config/gcloud/*`, `application_default_credentials.json`, `.kube/config`, `.docker/config.json`, `.vault-token`, `*.tfstate`, `*.tfstate.backup` |
 | Git and package registries | `.git-credentials`, `.config/gh/hosts.yml`, `.netrc`, `.npmrc`, `.pypirc` |
 | CI | `.github/workflows/*` |
+| Agent hooks and agent-strace config | `.claude/settings*.json`, `.codex/config.toml`, `.codex/hooks.json`, `.cursor/hooks.json`, `.gemini/settings.json`, `.gemini/extensions/*/hooks/hooks.json`, `.github/hooks/*.json`, `.github/hooks/agent-strace-cloud.sh`, `.copilot/hooks/*.json`, `.opencode/plugins/*.js`, `.opencode/plugin/*.js`, `.config/opencode/plugins/*.js`, `.agent-strace.yaml`, `.agent-strace.yml`, `.agent-strace.json`, `.agent-strace-lint.json`, `.agent-strace-policy.json`, `.agent-strace-watch.json`, `.agent-scope.json`, `.config/agent-trace/settings.json` |
 
 `audit` also lists the scripts the session wrote and then ran, with the event
 that first wrote the file, the event that ran it, and whether another write
