@@ -52,6 +52,7 @@ Detected patterns:
 | npm tokens | `npm_` followed by exactly 36 letters or digits |
 | Hugging Face tokens | `hf_` followed by 30 or more letters or digits. Organization tokens (`api_org_*`) are not matched, because Hugging Face does not document their format. |
 | HashiCorp Vault tokens | Service (`hvs.`), batch (`hvb.`), and recovery (`hvr.`) tokens followed by 24 or more `[A-Za-z0-9_-]` characters. Legacy `s.`, `b.`, and `r.` prefixes are not matched. |
+| SendGrid API keys | `SG.` followed by 22 `[A-Za-z0-9_-]` characters, `.`, and 43 `[A-Za-z0-9_-]` characters. |
 | JWTs | Three base64 segments separated by `.` |
 | Bearer tokens | `Bearer\s+[a-zA-Z0-9\-._~+/]+=*` |
 | Connection strings | `postgres://`, `mysql://`, `mongodb://`, `redis://`, `amqp://` |
@@ -64,7 +65,7 @@ Detected patterns:
 
 In the Python decorator, keywords collected by a `**kwargs` parameter are stored as an object, so a key-named keyword such as `password` is redacted. A dict passed as one argument is stored as repr text, so its keys are not matched.
 
-Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token`, `huggingface-token` and `vault-token`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_`, `hf_`, `ASIA`, `hvs.`, `hvb.` and `hvr.`, which can appear by chance after a `-` inside other tokens. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
+Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token`, `huggingface-token`, `vault-token` and `sendgrid-key`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_`, `hf_`, `ASIA`, `hvs.`, `hvb.`, `hvr.` and `SG.`, which can appear by chance after a `-` inside other tokens. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
 
 For capture without prompts, responses, or tool input and output, use `agent-strace hook --metadata-only`, which `setup --managed` configures. See [Platform-team install](platform-install.md).
 

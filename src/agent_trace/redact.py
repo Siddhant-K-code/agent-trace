@@ -11,7 +11,8 @@ Patterns detected:
   - Provider keys: Stripe sk_live_*, sk_test_*, rk_live_*, rk_test_*,
     sk_org_*, whsec_* (not the public pk_*), Google AIza*, GitLab glpat-*,
     glptt-*, gldt-*, glrt-*, glcbt-* and the other documented gl*- prefixes,
-    npm_*, Hugging Face hf_*, HashiCorp Vault hvs.*, hvb.*, hvr.*
+    npm_*, Hugging Face hf_*, HashiCorp Vault hvs.*, hvb.*, hvr.*,
+    SendGrid SG.*.*
   - Values under sensitive key names such as password or api_key, at any
     depth below the key
   - Connection strings: postgres://, mysql://, mongodb://, redis://, amqp://
@@ -395,6 +396,13 @@ SECRET_PATTERNS = [
     SecretPattern(
         "vault-token",
         re.compile(r"hv(?<![A-Za-z0-9_-]hv)[sbr]\.[A-Za-z0-9_-]{24,}"),
+    ),
+    SecretPattern(
+        "sendgrid-key",
+        re.compile(
+            r"SG(?<![A-Za-z0-9_-]SG)\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"
+        ),
+        literal="SG.",
     ),
     SecretPattern("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
     # The lookbehind sits after "sk-" so the regex keeps its literal prefix.
