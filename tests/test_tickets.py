@@ -121,6 +121,39 @@ class TestSessionTickets(TicketCase):
         self.assertEqual(self.start("pay-1,PAY-2", "resume").tickets, _env("PAY-1", "PAY-2"))
         self.assertEqual(self.start("PAY-3", "compact").tickets, _env("PAY-1", "PAY-2", "PAY-3"))
 
+    def test_a_resume_keeps_the_first_ids(self):
+        first = [f"PAY-{n}" for n in range(MAX_TICKETS - 1)]
+        self.start(",".join(first))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            tickets = self.start("REQ-1,REQ-2,REQ-3", "resume").tickets
+        self.assertEqual(tickets, _env(*first, "REQ-1"))
+        self.assertIn(f"kept the first {MAX_TICKETS} of {MAX_TICKETS + 2} IDs", err.getvalue())
+
+    def test_a_resume_does_not_add_a_redacted_id_again(self):
+        secret = "ghp_" + "a1B2" * 9
+        self.start("PAY-1")
+        for _ in range(3):
+            meta = self.start(f"PAY-1,{secret}", "resume")
+        self.assertEqual(meta.tickets, _env("PAY-1", "[REDACTED:github-token]"))
+        self.assertTrue(meta.redacted)
+
+    def test_a_resume_compares_raw_ids_without_redaction(self):
+        os.environ["AGENT_STRACE_NO_REDACT"] = "1"
+        self.addCleanup(os.environ.pop, "AGENT_STRACE_NO_REDACT", None)
+        ids = ["ghp_" + "a1B2" * 9, "ghp_" + "c3D4" * 9]
+        self.start(ids[0])
+        self.assertEqual(self.start(",".join(ids), "resume").tickets, _env(*ids))
+
+    def test_a_meta_whose_tickets_are_empty_can_be_changed(self):
+        self.start(None)
+        path = self.dir / NATIVE_ID[:16] / "meta.json"
+        for value in (None, 0, "", False, []):
+            with self.subTest(value):
+                path.write_text(json.dumps({**json.loads(path.read_text()), "tickets": value}))
+                self.assertNotIn("tickets", json.loads(self.meta().to_json()))
+                self.assertEqual(self.start("PAY-1", "resume").tickets, _env("PAY-1"))
+
     def test_a_session_without_tickets_is_written_as_before(self):
         # Evidence digests cover the text of meta.json.
         self.start(None)

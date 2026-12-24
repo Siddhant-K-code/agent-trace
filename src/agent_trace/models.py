@@ -464,7 +464,7 @@ class SessionMeta:
         d = {k: v for k, v in d.items() if v is not None and v != "" and v != 0}
         # Evidence digests cover this text, so a session without tickets has
         # the text it had before the field existed.
-        if d["tickets"] == []:
+        if d.get("tickets") == []:
             del d["tickets"]
         return json.dumps(_with_unknown_fields(self, d), indent=2)
 

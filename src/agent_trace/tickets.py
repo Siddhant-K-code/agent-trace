@@ -37,19 +37,15 @@ def env_tickets() -> list[dict[str, str]]:
             f"agent-strace: {TICKET_ENV}: skipped {skipped} ID(s) longer than "
             f"{MAX_TICKET_CHARS} characters or with control characters\n"
         )
-    tickets = merge_tickets([], [{"id": i, "source": "env"} for i in usable])
-    if len(tickets) > MAX_TICKETS:
-        sys.stderr.write(
-            f"agent-strace: {TICKET_ENV}: kept the first {MAX_TICKETS} of {len(tickets)} IDs\n"
-        )
-    return tickets[:MAX_TICKETS]
+    return merge_tickets([], [{"id": i, "source": "env"} for i in usable])
 
 
 def merge_tickets(tickets: Any, new: Iterable[dict[str, str]]) -> list[dict[str, str]]:
     """Return *tickets* followed by the *new* ones it does not name yet.
 
     *tickets* can come from a ``meta.json``, so entries that are not tickets
-    are dropped.
+    are dropped. The first MAX_TICKETS are kept, with a line on stderr when
+    there are more.
     """
     merged = _usable(tickets)
     seen = {ticket["id"].casefold() for ticket in merged}
@@ -57,7 +53,11 @@ def merge_tickets(tickets: Any, new: Iterable[dict[str, str]]) -> list[dict[str,
         if ticket["id"].casefold() not in seen:
             seen.add(ticket["id"].casefold())
             merged.append(ticket)
-    return merged
+    if len(merged) > MAX_TICKETS:
+        sys.stderr.write(
+            f"agent-strace: {TICKET_ENV}: kept the first {MAX_TICKETS} of {len(merged)} IDs\n"
+        )
+    return merged[:MAX_TICKETS]
 
 
 def names_ticket(tickets: Any, ticket_id: str) -> bool:

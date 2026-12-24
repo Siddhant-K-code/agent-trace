@@ -604,6 +604,18 @@ _REFUSED_FIELDS = [
     ("depth bool", '"depth": true', "depth must be a non-negative integer"),
     ("ended_at text", '"ended_at": "soon"', "ended_at must be a number"),
     ("attribution text", '"attribution": "me"', "attribution must be an object"),
+    (
+        "tickets text", '"tickets": "PAY-1"',
+        "tickets must be a list of objects with a string id",
+    ),
+    (
+        "tickets numbers", '"tickets": [1, 2]',
+        "tickets must be a list of objects with a string id",
+    ),
+    (
+        "tickets without an id", '"tickets": [{"source": "env"}]',
+        "tickets must be a list of objects with a string id",
+    ),
     ("started_at text", '"started_at": "x"', "started_at must be a number"),
     ("started_at bool", '"started_at": true', "started_at must be a number"),
     ("started_at NaN", '"started_at": NaN', "non-finite JSON number 'NaN' is not allowed"),

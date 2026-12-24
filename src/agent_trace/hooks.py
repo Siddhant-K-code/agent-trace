@@ -1021,7 +1021,9 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     # resume and compact continue the session already recorded under this ID:
     # keep its metadata (started_at, counters) instead of overwriting it.
     if is_continuation_source(source) and session_id:
-        started_tickets = meta.tickets
+        # The store redacts what it writes, so a redacted ID it already has
+        # only matches the new one after the same redaction.
+        started_tickets = redact_data(meta.tickets) if store.redact else meta.tickets
 
         def _resume(existing_meta: SessionMeta) -> None:
             existing_meta.ended_at = None
