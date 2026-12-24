@@ -3,11 +3,13 @@
 A passing run can pass because a test was marked skip or a line gained a
 ``# type: ignore``. This module reads only recorded edits (the path and
 unified diff :func:`agent_trace.assertion_changes.recorded_update` already
-accepts) and reports, for every marker on an added line, just the file,
-line, kind and marker: never the code itself. Context and removed lines
-are not additions, so a marker that was already there or was removed is
-never reported. Edits without a recorded diff and line numbers are
-ignored rather than guessed at.
+accepts) and reports, for every net new marker on an added line, just the
+file, line, kind and marker: never the code itself. Context lines are not
+additions, and a marker on a removed line cancels one added with the same
+label in the same diff, so a marker that was already there or moved is
+never reported. Prose files (``.md``, ``.mdx``, ``.rst``, ``.txt``) are
+skipped. Edits without a recorded diff and line numbers are ignored
+rather than guessed at.
 
 Language patterns live in the single :data:`MARKER_PATTERNS` table, so a
 new marker is one entry. A suppression matches ``check`` runs and a skip
@@ -17,10 +19,12 @@ matches ``test`` runs in the Validation finding.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .assertion_changes import _HUNK, recorded_update
+from .coverage_report import is_test_path
 from .event_data import MAX_ARGUMENT_CHARS, is_edit, is_redacted
 from .models import EventType, TraceEvent
 from .session_paths import normalise_path
@@ -37,22 +41,27 @@ MARKER_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("suppression", "@ts-nocheck", re.compile(r"@ts-nocheck\b")),
     ("suppression", "eslint-disable", re.compile(r"eslint-disable\b")),
     ("suppression", "//nolint", re.compile(r"//\s*nolint\b")),
-    ("suppression", "#[allow(...)]", re.compile(r"#\[\s*allow\s*\(")),
+    ("suppression", "#[allow(...)]", re.compile(r"#!?\[\s*allow\s*\(")),
     ("suppression", "@SuppressWarnings", re.compile(r"@SuppressWarnings\b")),
     ("skip", "pytest.mark.skip", re.compile(r"pytest\.mark\.skip\b")),
     ("skip", "skipif", re.compile(r"\bskipif\b")),
     ("skip", "xfail", re.compile(r"\bxfail\b")),
-    ("skip", "unittest.skip", re.compile(r"\bunittest\.skip(?:If)?\b")),
+    ("skip", "unittest.skip", re.compile(r"\bunittest\.skip(?:If|Unless)?\b")),
     ("skip", ".skip(", re.compile(r"\.skip\s*\(")),
     ("skip", ".only(", re.compile(r"\.only\s*\(")),
     ("skip", "xit(", re.compile(r"\bxit\s*\(")),
     ("skip", "@Disabled", re.compile(r"@Disabled\b")),
-    ("skip", "t.Skip(", re.compile(r"\bt\.Skip\s*\(")),
+    ("skip", "t.Skip(", re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")),
+    ("skip", "self.skipTest(", re.compile(r"\bself\.skipTest\s*\(")),
 )
 
 # Generic skip spellings a specific marker on the same line already covers:
 # ``pytest.mark.skip(`` also contains ``.skip(``.
 _SPECIFIC_SKIPS = frozenset({"pytest.mark.skip", "skipif", "xfail", "unittest.skip"})
+# Generic spellings limited to test-looking paths: non-test code also calls
+# ``iter().skip(1)`` and ``Model.objects.only("id")``.
+_TEST_ONLY_SKIPS = frozenset({".skip(", ".only("})
+_PROSE_SUFFIXES = (".md", ".mdx", ".rst", ".txt")
 
 
 def markers_in_line(text: str) -> list[tuple[str, str]]:
@@ -67,17 +76,31 @@ def markers_in_line(text: str) -> list[tuple[str, str]]:
     return found
 
 
+def _markers_for(path: str, text: str) -> list[tuple[str, str]]:
+    """Markers on *text* that count in *path*: generic skips need a test file."""
+    found = markers_in_line(text)
+    if is_test_path(path):
+        return found
+    return [item for item in found if item[1] not in _TEST_ONLY_SKIPS]
+
+
 def added_markers(path: str, diff: str) -> list[dict[str, Any]]:
-    """Return one fact per marker on an added (``+``) line of one unified diff.
+    """Return one fact per net new marker on an added (``+``) line of one unified diff.
 
     Each fact is ``{"file", "line", "kind", "marker"}`` with the new-side
-    line number; no code text is copied. Context, removed and malformed
-    lines contribute nothing, and a diff that does not parse as complete
-    hunks yields no facts rather than a guess.
+    line number; no code text is copied. A marker on a removed (``-``) line
+    cancels one added with the same marker in the same diff, so an edited
+    or moved line that keeps its marker adds nothing. Context and malformed
+    lines contribute nothing, prose files are skipped, and a diff that does
+    not parse as complete hunks yields no facts rather than a guess.
     """
-    if not path or len(diff) > MAX_ARGUMENT_CHARS or "[REDACTED" in diff:
+    if (
+        not path or len(diff) > MAX_ARGUMENT_CHARS or "[REDACTED" in diff
+        or path.lower().endswith(_PROSE_SUFFIXES)
+    ):
         return []
     facts: list[dict[str, Any]] = []
+    removed: Counter[str] = Counter()
     new_line: int | None = None
     new_left = old_left = 0
     for row in diff.splitlines():
@@ -96,19 +119,26 @@ def added_markers(path: str, diff: str) -> list[dict[str, Any]]:
         if not row or row[0] not in " +-":
             return []
         if row[0] == "+":
-            for kind, marker in markers_in_line(row[1:]):
+            for kind, marker in _markers_for(path, row[1:]):
                 facts.append({
                     "file": path, "line": new_line, "kind": kind, "marker": marker,
                 })
             new_line += 1
             new_left -= 1
         elif row[0] == "-":
+            removed.update(marker for _, marker in _markers_for(path, row[1:]))
             old_left -= 1
         else:
             new_line += 1
             new_left -= 1
             old_left -= 1
-    return facts
+    kept: list[dict[str, Any]] = []
+    for fact in facts:
+        if removed[fact["marker"]]:
+            removed[fact["marker"]] -= 1
+        else:
+            kept.append(fact)
+    return kept
 
 
 def suppression_evidence(
@@ -145,8 +175,9 @@ def suppression_evidence(
         ):
             continue
         # The gate above already kept failed and unconfirmed results out;
-        # an Edit result normally records no exit status at all.
-        update = recorded_update(event, result, True)
+        # an Edit result normally records no exit status at all, and the
+        # apply_patch branch needs a passed outcome like session_outcome.
+        update = recorded_update(event, result, status == "passed")
         if not update:
             continue
         path, diff = update

@@ -487,6 +487,48 @@ class TestFindings(_StoreCase):
         self.assertEqual(validation.status, "present")
         self.assertNotIn("suppressions", validation.facts)
 
+    def test_suppression_ignores_failing_run_in_another_session(self):
+        a = _Builder(self.store, "suppsess0001", start=1000)
+        a.prompt()
+        a.tool("Bash", failed=True, command="pytest")
+        a.save()
+        b = _Builder(self.store, "suppsess0002", start=2000)
+        b.prompt()
+        self._recorded_edit(
+            b, "tests/test_thing.py",
+            old="def test_thing():",
+            new="@pytest.mark.skip(reason=\"x\")\ndef test_thing():",
+            lines=["+@pytest.mark.skip(reason=\"x\")", " def test_thing():"],
+            start=10,
+        )
+        b.tool("Bash", result="exit_code: 0", command="pytest")
+        b.save()
+        validation = self.finding(self.report("suppsess0001", "suppsess0002"), "validation")
+        self.assertEqual(validation.status, "present")
+        self.assertEqual(len(validation.facts["suppressions"]), 1)
+        self.assertIsNone(validation.facts["suppressions"][0]["after_run"])
+        self.assertNotIn("after a failing", validation.detail)
+
+    def test_suppression_detail_caps_preview_at_path_preview(self):
+        b = _Builder(self.store, "suppcap00001")
+        b.prompt()
+        b.tool("Bash", failed=True, command="ruff check src")
+        lines = [f"+x{i} = compute()  # noqa" for i in range(7)]
+        self._recorded_edit(
+            b, "src/auth.py",
+            old="pass",
+            new="\n".join(line[1:] for line in lines),
+            lines=lines,
+            start=10,
+        )
+        b.tool("Bash", result="exit_code: 0", command="ruff check src")
+        validation = self.finding(self.report(b.save()), "validation")
+        self.assertEqual(validation.status, "partial")
+        self.assertEqual(len(validation.facts["suppressions"]), 7)
+        self.assertIn("7 suppressions or skips added after a failing run:", validation.detail)
+        self.assertIn("+2 more", validation.detail)
+        self.assertNotIn("src/auth.py:16", validation.detail)
+
     def test_status_less_result_is_unknown_and_success_flag_is_medium(self):
         b = _Builder(self.store, "nocode000001")
         b.prompt()

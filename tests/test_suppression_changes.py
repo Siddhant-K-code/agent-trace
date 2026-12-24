@@ -66,11 +66,20 @@ class TestMarkerTable(unittest.TestCase):
             ("skip", "xit("): "xit(\"x\", fn)",
             ("skip", "@Disabled"): "@Disabled(\"x\")",
             ("skip", "t.Skip("): "t.Skip(\"x\")",
+            ("skip", "self.skipTest("): "self.skipTest(\"x\")",
         }
         table = {(kind, marker) for kind, marker, _ in MARKER_PATTERNS}
         self.assertEqual(table, set(samples))
         for expected, line in samples.items():
             with self.subTest(expected=expected):
+                self.assertIn(expected, markers_in_line(line))
+        for expected, line in (
+            (("suppression", "#[allow(...)]"), "#![allow(dead_code)]"),
+            (("skip", "unittest.skip"), "@unittest.skipUnless(cond, \"x\")"),
+            (("skip", "t.Skip("), "t.Skipf(\"x\")"),
+            (("skip", "t.Skip("), "t.SkipNow()"),
+        ):
+            with self.subTest(variant=line):
                 self.assertIn(expected, markers_in_line(line))
 
     def test_specific_skip_is_not_also_reported_as_generic(self):
@@ -123,15 +132,67 @@ class TestAddedMarkers(unittest.TestCase):
         self.assertEqual(added_markers(PATH, "@@ -1 +1 @@\nnot-a-diff-line"), [])
         self.assertEqual(added_markers(PATH, "no hunks at all"), [])
 
+    def test_modified_and_moved_lines_keeping_marker_are_ignored(self):
+        modified = (
+            "@@ -10,1 +10,1 @@\n"
+            "-foo(a,b)  # noqa: E501\n"
+            "+foo(a, b)  # noqa: E501\n"
+        )
+        self.assertEqual(added_markers(PATH, modified), [])
+        moved = (
+            "@@ -2,2 +2,1 @@\n"
+            "-foo()  # noqa\n"
+            " keep()\n"
+            "@@ -20,1 +19,2 @@\n"
+            " other()\n"
+            "+foo()  # noqa\n"
+        )
+        self.assertEqual(added_markers(PATH, moved), [])
+        net_new = (
+            "@@ -10,1 +10,2 @@\n"
+            "-foo(a,b)  # noqa\n"
+            "+foo(a, b)  # noqa\n"
+            "+bar()  # noqa\n"
+        )
+        self.assertEqual(added_markers(PATH, net_new), [
+            {"file": PATH, "line": 11, "kind": "suppression", "marker": "# noqa"},
+        ])
+
+    def test_prose_and_non_test_generic_skips_are_ignored(self):
+        prose_diff = (
+            "@@ -1,0 +1,2 @@\n"
+            "+Example: `# noqa` and `@pytest.mark.skip`\n"
+            "+And `t.Skip(msg)`\n"
+        )
+        for prose_path in ("docs/review.md", "README.mdx", "doc.rst", "notes.txt"):
+            with self.subTest(path=prose_path):
+                self.assertEqual(added_markers(prose_path, prose_diff), [])
+        code_diff = (
+            "@@ -1,0 +1,2 @@\n"
+            "+items.iter().skip(1)\n"
+            "+Model.objects.only(\"id\")\n"
+        )
+        self.assertEqual(added_markers("src/app.py", code_diff), [])
+        self.assertEqual(
+            [fact["marker"] for fact in added_markers("tests/app.test.ts", code_diff)],
+            [".skip(", ".only("],
+        )
+
 
 class TestSuppressionEvidence(unittest.TestCase):
     def test_apply_patch_and_edit_additions_are_found(self):
         diff = "@@ -10,1 +10,2 @@\n context\n+x()  # noqa\n"
-        events, results, outcomes = _edit_events(diff)
+        events, results, _ = _edit_events(diff)
+        passed = {0: ("passed", 0, "")}
         self.assertEqual(
-            suppression_evidence(events, results, outcomes, "/repo"),
+            suppression_evidence(events, results, passed, "/repo"),
             [(0, {"file": "src/auth.py", "line": 11, "kind": "suppression",
                   "marker": "# noqa"})],
+        )
+        # apply_patch without a passed outcome (no exit status) is skipped.
+        self.assertEqual(
+            suppression_evidence(events, results, {0: ("unknown", None, "no exit status")}, "/repo"),
+            [],
         )
 
         events, results, outcomes = _edit_events(
