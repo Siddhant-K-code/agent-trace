@@ -596,6 +596,7 @@ def _ensure_session_meta(
         if store._meta_exists(session_id):
             return
         from .attribution import collect_attribution
+        from .tickets import env_tickets
 
         agent_name = _PROVIDER_AGENT.get(provider, "agent-cli")
         meta = SessionMeta(
@@ -606,6 +607,7 @@ def _ensure_session_meta(
                 cwd=_payload_cwd(input_data), hook_provider=provider
             ).to_dict(),
             conversation_id=_native_conversation_id(input_data, session_id),
+            tickets=env_tickets(),
         )
         if store.create_session(meta, if_missing=True) is not None:
             _write_session_meta(meta)
@@ -995,6 +997,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     # Imported here: every hook process loads this module, few start sessions.
     from .attribution import collect_attribution
     from .evidence_health import is_continuation_source
+    from .tickets import env_tickets, merge_tickets
 
     store = _get_store()
     redact = _should_redact()
@@ -1006,6 +1009,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         agent_name=agent_name,
         command=f"{agent_name} ({input_data.get('source', 'startup')})",
         attribution=attr.to_dict(),
+        tickets=env_tickets(),
     )
     # Use Claude Code's session ID as part of our session ID for correlation
     if session_id:
@@ -1017,10 +1021,14 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     # resume and compact continue the session already recorded under this ID:
     # keep its metadata (started_at, counters) instead of overwriting it.
     if is_continuation_source(source) and session_id:
+        started_tickets = meta.tickets
+
         def _resume(existing_meta: SessionMeta) -> None:
             existing_meta.ended_at = None
             if conversation_id and not existing_meta.conversation_id:
                 existing_meta.conversation_id = conversation_id
+            if started_tickets:
+                existing_meta.tickets = merge_tickets(existing_meta.tickets, started_tickets)
 
         try:
             meta = store.mutate_meta(

@@ -624,12 +624,14 @@ class TraceStore:
             "agent_name": meta.agent_name,
             "command": meta.command,
             "attribution": meta.attribution,
+            "tickets": meta.tickets,
         })
         if changed:
             already_redacted = meta.redacted
             meta.agent_name = redacted.get("agent_name", meta.agent_name)
             meta.command = redacted.get("command", meta.command)
             meta.attribution = redacted.get("attribution", meta.attribution)
+            meta.tickets = redacted.get("tickets", meta.tickets)
             meta.redacted = True
             if not already_redacted:
                 self._warn_redacted("session metadata")

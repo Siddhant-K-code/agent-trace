@@ -1200,10 +1200,25 @@ Exit codes:
 
 ### `list`
 ```
-agent-strace list [--tenant ID]
+agent-strace list [--tenant ID] [--ticket ID]
 ```
 List all captured sessions with ID, timestamp, duration, tool calls, and errors.
 `--tenant ID` performs an exact tenant match before listing metadata.
+`--ticket ID` lists the sessions that name the ticket. It compares whole IDs and
+ignores letter case.
+
+To give a session its tickets, set `AGENT_STRACE_TICKET` before the agent
+starts, with a comma between IDs:
+
+```bash
+export AGENT_STRACE_TICKET=PAY-1432,PAY-1440
+agent-strace list --ticket PAY-1432
+```
+
+Hooks, `record` and `record-http` read the variable when a session starts and
+store the IDs as `tickets` in `meta.json`. A resumed session keeps its tickets
+and adds new ones. An ID can have up to 100 characters, and the first 20 IDs are
+kept. An ID is only a join key: nothing checks that the ticket exists.
 
 A `meta.json` written by an older collector can hold a start time or end time
 that is not a usable number, such as text, a list, an object, `true`, `null`,
