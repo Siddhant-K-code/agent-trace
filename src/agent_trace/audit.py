@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TextIO
 
-from .event_data import object_field, require_object_event_data, str_field
+from .event_data import edited_paths, object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType, TraceEvent
 from .sensitive_paths import (  # noqa: F401  re-exported for callers and tests
@@ -198,9 +198,9 @@ def _audit_event(
             ))
 
     # --- File write / edit ---
-    elif tool_name in ("write", "edit", "create"):
-        path = str(args.get("file_path") or args.get("path") or "")
-        if path:
+    # An edit that names no file falls through to the generic entry.
+    elif paths := edited_paths(event):
+        for path in paths:
             sensitive = _is_sensitive(path)
             if policy and (policy.file_write_allow or policy.file_write_deny):
                 if _glob_match(path, policy.file_write_deny):

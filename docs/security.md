@@ -250,7 +250,7 @@ agent-strace audit --policy .agent-scope.json || exit 1
 }
 ```
 
-Glob patterns support `**` as a recursive wildcard. File read policy applies to `Read`, `View`, `Grep`, and `Glob` tool calls. Network policy checks URLs embedded in `Bash` commands.
+Glob patterns support `**` as a recursive wildcard. File read policy applies to `Read`, `View`, `Grep`, and `Glob` tool calls. File write policy applies to every edit tool call, such as `Edit`, `Write`, `MultiEdit`, `NotebookEdit` and `apply_patch`; a patch is checked for each file it names. Network policy checks URLs embedded in `Bash` commands.
 
 ### Auto-generate a policy from traces
 
