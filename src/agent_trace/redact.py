@@ -317,9 +317,10 @@ def _replace_jwt(match: re.Match[str], marker: str) -> str:
 
 # The match starts at the start of the scheme run. The replace function
 # redacts only when a URL scheme can start inside that run: an ASCII letter
-# at a word boundary, or an ASCII letter after "+", "." or "-".
+# at a word boundary, or an ASCII letter after "+", "." or "-". The user name
+# can be empty, as in the rediss://:password@host URLs of Redis.
 _BASIC_AUTH = re.compile(
-    r"(?<![a-zA-Z0-9+.-])([a-zA-Z0-9+.-]+)://[^/\s:@]+:[^/\s@]+@"
+    r"(?<![a-zA-Z0-9+.-])([a-zA-Z0-9+.-]+)://[^/\s:@]*:[^/\s@]+@"
 )
 _WORD_CHAR = re.compile(r"\w")
 _INNER_SCHEME_START = re.compile(r"[+.-][a-zA-Z]")
