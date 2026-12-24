@@ -1790,13 +1790,22 @@ def _cut_tool_output(tool_output: object, failed: bool) -> str:
     output_str = _tool_output_text(tool_output)
     limit = 500 if failed else 1000
     if len(output_str) > limit:
-        head_len = limit * 3 // 5
-        tail_len = limit - head_len
-        cut = len(output_str) - limit
-        output_str = (
-            f"{output_str[:head_len]}... ({cut} characters cut) ..."
-            f"{output_str[-tail_len:]}... (truncated)"
-        )
+        suffix = "... (truncated)"
+        budget = limit - len(suffix)
+        cut = len(output_str) - budget
+        for _ in range(3):
+            marker = f"... ({cut} characters cut) ..."
+            keep = max(0, budget - len(marker))
+            new_cut = len(output_str) - keep
+            if new_cut == cut:
+                break
+            cut = new_cut
+        marker = f"... ({cut} characters cut) ..."
+        keep = max(0, budget - len(marker))
+        head_len = keep * 3 // 5
+        tail_len = keep - head_len
+        tail = output_str[-tail_len:] if tail_len else ""
+        output_str = f"{output_str[:head_len]}{marker}{tail}{suffix}"
     return output_str
 
 

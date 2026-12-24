@@ -1106,8 +1106,20 @@ def _cut(text, limit):
     """The cut _cut_tool_output applies to already-finalised text."""
     if len(text) <= limit:
         return text
-    head = limit * 3 // 5
-    return f"{text[:head]}... ({len(text) - limit} characters cut) ...{text[-(limit - head):]}{SUFFIX}"
+    budget = limit - len(SUFFIX)
+    cut = len(text) - budget
+    for _ in range(3):
+        marker = f"... ({cut} characters cut) ..."
+        keep = max(0, budget - len(marker))
+        new_cut = len(text) - keep
+        if new_cut == cut:
+            break
+        cut = new_cut
+    marker = f"... ({cut} characters cut) ..."
+    keep = max(0, budget - len(marker))
+    head = keep * 3 // 5
+    tail = keep - head
+    return f"{text[:head]}{marker}{text[-tail:] if tail else ''}{SUFFIX}"
 REDACTION_WARNING = "agent-strace: redacted secrets from trace event\n"
 KEY_MARKER = redaction_marker("private-key")
 SENSITIVE = redaction_marker("sensitive")
@@ -1388,6 +1400,27 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
                 self.assertNotIn(GITHUB_TOKEN[:12], event.data[field])
                 self.assert_redacted_once(event, err)
 
+    def test_cut_inside_a_marker_flags_the_event(self):
+        # Either cut can split a marker. No full marker is left for the
+        # store to find, so only the hook's flag marks the event.
+        # For 3-digit cut counts, marker len is 28 and suffix len is 15.
+        for failed, field in ((False, "result"), (True, "error")):
+            limit = 500 if failed else 1000
+            keep = limit - len(SUFFIX) - len("... (500 characters cut) ...")
+            head = keep * 3 // 5
+            tail = keep - head
+            for cut, output, part in (
+                ("head", "x" * (head - 5) + GITHUB_TOKEN + "\n" + "y" * 1000, "[REDA"),
+                ("tail", "y" * 1000 + "\n" + GITHUB_TOKEN + "\n" + "z" * (tail - 8), "-token]"),
+            ):
+                with self.subTest(failed=failed, cut=cut):
+                    event, err = self.post(output, failed=failed)
+                    self.assertEqual(len(event.data[field]), limit)
+                    self.assertIn(part, event.data[field])
+                    self.assertNotIn("[REDACTED", event.data[field])
+                    self.assertNotIn(GITHUB_TOKEN[4:12], event.data[field])
+                    self.assert_redacted_once(event, err)
+
     def test_output_without_a_secret_stores_the_same_event(self):
         for output, failed in (
             ("ok", False),
@@ -1654,11 +1687,18 @@ class TestHooksObjectOutput(unittest.TestCase):
                 text = body + summary + "\n"
                 limit = 500 if failed else 1000
                 cut = _cut_tool_output(text, failed)
+                self.assertEqual(len(cut), limit)
                 self.assertIn(summary, cut)
-                self.assertTrue(cut.startswith(text[: limit * 3 // 5]))
+                self.assertTrue(cut.startswith(text[:200]))
                 self.assertTrue(cut.endswith(SUFFIX))
                 self.assertIn("characters cut", cut)
-                self.assertLess(len(cut), limit + 60)
+
+        # Pin literal outputs so test helper and implementation cannot drift together.
+        self.assertEqual(
+            _cut_tool_output("a" * 600 + "b" * 500 + "c" * 400, False),
+            "a" * 574 + "... (543 characters cut) ..." + "c" * 383 + SUFFIX,
+        )
+        self.assertEqual(len(_cut_tool_output("x" * 501, True)), 500)
 
         # Trailing blank lines after the verdict do not push it out.
         text = body + "3 failed, 1 passed in 0.42s\n\n\n"
@@ -1668,6 +1708,21 @@ class TestHooksObjectOutput(unittest.TestCase):
         # A dict payload keeps the verdict in its tail too.
         response = {"stdout": body + "3 failed, 1 passed in 0.42s\n", "exit_code": 1}
         self.assertIn("3 failed, 1 passed in 0.42s", _cut_tool_output(response, False))
+
+        # Codex exit_code: 1 stores a truncated error with a 40% tail that keeps
+        # the summary, ends with SUFFIX, and is rejected by output_text().
+        codex_resp = {"output": body + "3 failed, 1 passed in 0.42s\n", "exit_code": 1}
+        event, _ = self.record("post-tool", {
+            "tool_name": "Bash",
+            "tool_use_id": "call_codex_cut",
+            "tool_response": codex_resp,
+        }, provider="codex", sid="codexcutsummary1")
+        self.assertEqual(event.event_type, EventType.ERROR)
+        error = event.data["error"]
+        self.assertEqual(len(error), 500)
+        self.assertIn("3 failed, 1 passed in 0.42s", error)
+        self.assertTrue(error.endswith(SUFFIX))
+        self.assertIsNone(output_text(_stored_result(error)))
 
     def test_cut_tool_output_short_and_single_line_output(self):
         for failed in (False, True):
@@ -1681,10 +1736,10 @@ class TestHooksObjectOutput(unittest.TestCase):
         for failed, limit in ((False, 1000), (True, 500)):
             with self.subTest(failed=failed, single_line=True):
                 cut = _cut_tool_output(text, failed)
+                self.assertEqual(len(cut), limit)
                 self.assertTrue(cut.startswith("HEAD"))
                 self.assertTrue(cut.endswith("TAIL" + SUFFIX))
                 self.assertIn("characters cut", cut)
-                self.assertLess(len(cut), limit + 60)
 
     def test_readers_still_parse_results_stored_before_the_fix(self):
         old = str({"stdout": "", "stderr": "Ran 2 tests in 0.0s\n\nOK", "interrupted": False, "isImage": False})
