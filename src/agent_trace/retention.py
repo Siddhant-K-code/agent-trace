@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import TextIO
 
 from .models import SessionMeta, usable_time
+from .reviewability import _strip_yaml_comment
 from .store import TraceStore
 
 
@@ -89,16 +90,17 @@ class RetentionConfig:
 def _parse_simple_yaml(text: str) -> dict:
     """Parse a minimal YAML subset sufficient for retention config.
 
-    Handles: top-level keys with scalar values and one level of nesting.
+    Handles: top-level keys with scalar values, one level of nesting and
+    comments.
     """
     result: dict = {}
     current_section: str | None = None
 
     for raw_line in text.splitlines():
-        line = raw_line.rstrip()
+        line = _strip_yaml_comment(raw_line).rstrip()
         stripped = line.lstrip()
 
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
             continue
 
         indent = len(line) - len(stripped)
