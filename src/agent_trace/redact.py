@@ -347,11 +347,8 @@ def _replace_basic_auth(match: re.Match[str], marker: str) -> str:
 
 
 # SQL Server puts a value with ";", a space or a quote in braces, where "}}" is
-# a "}". The limits, and the end at the next "={", keep the search fast when
-# the last "}" is missing.
-_BRACED = (
-    r"\{[^{}\r\n]{0,128}(?:(?:\}\}|(?<!=)\{)[^{}\r\n]{0,128}){0,8}\}"
-)
+# a "}". The limits keep the search fast when the last "}" is missing.
+_BRACED = r"\{[^{}\r\n]{0,128}(?:(?:\}\}|\{)[^{}\r\n]{0,128}){0,8}\}"
 # A URL after its scheme, up to a space, a quote or an escape. "\u0026" is the
 # "&" in the JSON that Go programs write.
 _URL_REST = re.compile(
