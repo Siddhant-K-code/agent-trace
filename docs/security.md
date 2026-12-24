@@ -45,14 +45,15 @@ Detected patterns:
 | GitHub tokens | `ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`, `github_pat_*` |
 | AWS credentials | `AKIA*`, `ASIA*`, `aws_secret_access_key` |
 | Anthropic API keys | `sk-ant-*` |
-| Slack tokens | `xox*` |
+| Slack tokens | `xoxb-*`, `xoxp-*`, `xoxa-*`, `xoxr-*` and `xoxs-*` with 10 or more letters, digits or `-` after the prefix. App-level `xapp-*`, rotating app-level `xoxe.xapp-*` and refresh `xoxe-*` tokens with a digit, a `-` and 20 or more letters, digits or `-` after the prefix. Workflow tokens `xwfp-*` with 20 or more letters, digits or `-`. |
 | Stripe keys | Secret and restricted keys `sk_live_*`, `sk_test_*`, `rk_live_*`, `rk_test_*` with 24 or more letters or digits after the prefix. Organization keys `sk_org_*` with 24 or more letters or digits, after an optional short segment such as `live_`. Webhook signing secrets `whsec_*` with 32 or more letters, digits, `+` or `/`, and up to two `=`. Publishable keys (`pk_live_*`, `pk_test_*`) are public and are kept. |
 | Google API keys | `AIza` followed by exactly 35 letters, digits, `_` or `-` |
 | GitLab tokens | Tokens with 20 or more characters after a prefix GitLab documents: `glpat-` (personal, project and group access), `glptt-` (pipeline trigger), `gldt-` (deploy), `glrt-` and `glrtr-` (runner authentication), `glrct-` (runner controller), `glcbt-` (CI/CD job, including JWT job tokens), `glft-` (feed), `glimt-` (incoming email), `glagent-` (Kubernetes agent), `gloas-` (OAuth application secret), `glsoat-` (SCIM), `glffct-` (feature flags client) and `glwt-` (workspace). Includes routable and versioned tokens and an instance prefix such as `acme-glrt-*`. Not matched: a custom personal access token prefix, legacy runner registration tokens (`GR1348941*`), and prefixes GitLab does not document, such as `glsat-` and `gliamat-`. |
 | npm tokens | `npm_` followed by exactly 36 letters or digits |
 | Hugging Face tokens | `hf_` followed by 30 or more letters or digits. Organization tokens (`api_org_*`) are not matched, because Hugging Face does not document their format. |
 | HashiCorp Vault tokens | Service (`hvs.`), batch (`hvb.`), and recovery (`hvr.`) tokens followed by 24 or more `[A-Za-z0-9_-]` characters. Legacy `s.`, `b.`, and `r.` prefixes are not matched. |
-| SendGrid API keys | `SG.` followed by 22 `[A-Za-z0-9_-]` characters, `.`, and 43 `[A-Za-z0-9_-]` characters. |
+| Docker Hub tokens | `dckr_pat_` followed by exactly 27 letters, digits, `_` or `-`, and `dckr_oat_` followed by exactly 32 |
+| SendGrid API keys | `SG.` followed by exactly 22 `[A-Za-z0-9_-]` characters, `.`, and exactly 43 `[A-Za-z0-9_-]` characters. |
 | JWTs | Three base64 segments separated by `.` |
 | Bearer tokens | `Bearer\s+[a-zA-Z0-9\-._~+/]+=*` |
 | Connection strings | `postgres://`, `mysql://`, `mongodb://`, `redis://`, `amqp://` |
@@ -65,7 +66,7 @@ Detected patterns:
 
 In the Python decorator, keywords collected by a `**kwargs` parameter are stored as an object, so a key-named keyword such as `password` is redacted. A dict passed as one argument is stored as repr text, so its keys are not matched.
 
-Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token`, `huggingface-token`, `vault-token` and `sendgrid-key`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_`, `hf_`, `ASIA`, `hvs.`, `hvb.`, `hvr.` and `SG.`, which can appear by chance after a `-` inside other tokens. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
+Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token`, `huggingface-token`, `vault-token`, `docker-token` and `sendgrid-key`. Slack tokens use `slack-token`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_`, `hf_`, `ASIA`, `hvs.`, `hvb.`, `hvr.`, `xapp-`, `xwfp-`, `xoxe` and `SG.`, which can appear by chance after a `-` inside other tokens. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
 
 For capture without prompts, responses, or tool input and output, use `agent-strace hook --metadata-only`, which `setup --managed` configures. See [Platform-team install](platform-install.md).
 
@@ -250,7 +251,7 @@ agent-strace audit --policy .agent-scope.json || exit 1
 }
 ```
 
-Glob patterns support `**` as a recursive wildcard. File read policy applies to `Read`, `View`, `Grep`, and `Glob` tool calls. Network policy checks URLs embedded in `Bash` commands.
+Glob patterns support `**` as a recursive wildcard. File read policy applies to `Read`, `View`, `Grep`, and `Glob` tool calls. File write policy applies to every edit tool call, such as `Edit`, `Write`, `MultiEdit`, `NotebookEdit` and `apply_patch`; a patch is checked for each file it names. Network policy checks URLs embedded in `Bash` commands.
 
 ### Auto-generate a policy from traces
 

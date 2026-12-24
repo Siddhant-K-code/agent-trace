@@ -29,10 +29,7 @@ from .entire_checkpoint import EntireCheckpointError
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
-    change_paths,
-    event_paths,
-    patch_paths,
-    tool_arguments,
+    patch_targets as _patch_targets,
     require_object_event_data,
     require_usable_timestamps,
 )
@@ -137,24 +134,6 @@ def _is_apply_patch(event: TraceEvent) -> bool:
         event.event_type == EventType.TOOL_CALL
         and str(event.data.get("tool_name", "")).lower() == "apply_patch"
     )
-
-
-# Arguments that hold ``apply_patch`` text; hooked Codex calls use ``command``.
-_PATCH_TEXT_KEYS = ("command", "input", "patch")
-
-
-def _patch_targets(event: TraceEvent) -> list[str]:
-    """Files an ``apply_patch`` call writes: paths in its patch text (the
-    whole arguments, or a ``command``, ``input`` or ``patch`` argument),
-    path arguments and an imported Codex ``changes`` argument."""
-    paths = event_paths(event, "apply_patch")
-    args = tool_arguments(event)[0]
-    for key in _PATCH_TEXT_KEYS:
-        text = args.get(key)
-        if isinstance(text, str):
-            paths.extend(patch_paths(text))
-    paths.extend(change_paths(args.get("changes")))
-    return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
 
 
 def _patch_refused(result: TraceEvent) -> bool:

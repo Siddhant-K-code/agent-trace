@@ -7,12 +7,14 @@ markers such as [REDACTED:api-key].
 Patterns detected:
   - API keys: sk-*, sk-proj-*, sk-svcacct-*, sk-admin-*, sk-None-*,
     sk-ant-*, ghp_*, gho_*, ghu_*, ghs_*, ghr_*, github_pat_*,
-    xox[bpras]-*, AKIA*, ASIA*, key-*, token-*, Bearer *
+    AKIA*, ASIA*, key-*, token-*, Bearer *
+  - Slack tokens: xoxb-*, xoxp-*, xoxa-*, xoxr-*, xoxs-*, xapp-*, xwfp-*,
+    xoxe.xapp-*, xoxe-*
   - Provider keys: Stripe sk_live_*, sk_test_*, rk_live_*, rk_test_*,
     sk_org_*, whsec_* (not the public pk_*), Google AIza*, GitLab glpat-*,
     glptt-*, gldt-*, glrt-*, glcbt-* and the other documented gl*- prefixes,
     npm_*, Hugging Face hf_*, HashiCorp Vault hvs.*, hvb.*, hvr.*,
-    SendGrid SG.*.*
+    Docker Hub dckr_pat_*, dckr_oat_*, SendGrid SG.*.*
   - Values under sensitive key names such as password or api_key, at any
     depth below the key
   - Connection strings: postgres://, mysql://, mongodb://, redis://, amqp://
@@ -345,9 +347,9 @@ SECRET_PATTERNS = [
     # their bodies. Each lookbehind sits after the prefix so the regex keeps
     # its literal prefix. Stripe publishable keys (pk_) are public.
     # A letter, digit or "_" before the prefix stops a match. A "-" stops it
-    # only before the short prefixes AIza, npm_, hf_, ASIA, hvs., hvb. and
-    # hvr.: the longer ones match after "-", as in x-sk_live_ or a removed
-    # diff line.
+    # only before the short prefixes AIza, npm_, hf_, ASIA, hvs., hvb., hvr.,
+    # xapp-, xwfp-, xoxe and SG.: the longer ones match after "-", as in
+    # x-sk_live_ or a removed diff line.
     SecretPattern(
         "stripe-key",
         re.compile(r"[rs]k_(?<![A-Za-z0-9_][rs]k_)(?:live|test)_[0-9A-Za-z]{24,}"),
@@ -390,12 +392,36 @@ SECRET_PATTERNS = [
         re.compile(r"hf_(?<![A-Za-z0-9_-]hf_)[0-9A-Za-z]{30,}"),
     ),
     SecretPattern(
+        "docker-token",
+        re.compile(
+            r"dckr_(?<![A-Za-z0-9_]dckr_)(?:pat_[A-Za-z0-9_-]{27}|oat_[A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])"
+        ),
+    ),
+    SecretPattern(
         "aws-access-key",
         re.compile(r"ASIA(?<![A-Za-z0-9_-]ASIA)[0-9A-Z]{16}"),
     ),
     SecretPattern(
         "vault-token",
         re.compile(r"hv(?<![A-Za-z0-9_-]hv)[sbr]\.[A-Za-z0-9_-]{24,}"),
+    ),
+    # Slack app-level, workflow, rotating app-level (xoxe.xapp-) and refresh
+    # (xoxe-) tokens. All but the workflow ones need a digit after the prefix,
+    # as in xapp-1-, which keeps names such as xapp-frame-python.
+    # The xoxe pattern runs first, so xapp- does not leave "xoxe." behind.
+    SecretPattern(
+        "slack-token",
+        re.compile(
+            r"xoxe(?<![A-Za-z0-9_-]xoxe)(?:\.xapp)?-[0-9]-[A-Za-z0-9-]{20,}"
+        ),
+    ),
+    SecretPattern(
+        "slack-token",
+        re.compile(r"xapp-(?<![A-Za-z0-9_-]xapp-)[0-9]-[A-Za-z0-9-]{20,}"),
+    ),
+    SecretPattern(
+        "slack-token",
+        re.compile(r"xwfp-(?<![A-Za-z0-9_-]xwfp-)[A-Za-z0-9-]{20,}"),
     ),
     SecretPattern(
         "sendgrid-key",

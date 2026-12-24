@@ -101,6 +101,17 @@ class TestObserveSession(unittest.TestCase):
         obs = observe_session(store, sid)
         self.assertIn("output.txt", obs["files_written"])
 
+    def test_writes_files_with_every_edit_tool(self):
+        store, sid = _make_store_with_session([
+            _tool("MultiEdit", file_path="src/a.py"),
+            _tool("apply_patch", command=(
+                "*** Begin Patch\n*** Add File: src/b.py\n+x\n*** Delete File: src/c.py\n*** End Patch"
+            )),
+        ])
+        self.assertEqual(
+            observe_session(store, sid)["files_written"], ["src/a.py", "src/b.py", "src/c.py"],
+        )
+
     def test_bash_commands(self):
         events = [
             TraceEvent(event_type=EventType.TOOL_CALL, data={

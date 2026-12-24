@@ -8,6 +8,19 @@
   Python standard library.
 - Keep storage changes backward compatible.
 
+## Find something to work on
+
+- [Good first issues](https://github.com/Siddhant-K-code/agent-trace/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)
+  are small tasks. Each one names the files, tests and docs to change.
+- [Help wanted](https://github.com/Siddhant-K-code/agent-trace/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22)
+  issues are open to outside pull requests and need more knowledge of the
+  codebase.
+- The [roadmap](https://github.com/users/Siddhant-K-code/projects/2) ranks the
+  open features and bugs.
+
+Comment on an issue to claim it before you start, so two people do not work on
+the same change. Ask questions on the issue. A draft pull request is fine.
+
 ## Development setup
 
 ```bash

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -20,12 +21,19 @@ except ImportError:  # pragma: no cover - run as a package module
 
 from agent_trace.autofa_export import (
     BENCHMARK,
+    CHECKS_FILENAME,
     SCHEMA_VERSION,
+    checks_path_for,
+    integrity_facts,
+    read_checks,
+    review_checks,
     session_to_autofa,
     summary_lines,
+    write_checks,
 )
 from agent_trace.cli import _run_handler, build_parser, cmd_export
 from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.reviewability import review_session_findings
 from agent_trace.store import TraceStore
 
 T0 = 1797393700.0  # 2026-12-16T04:01:40Z
@@ -61,6 +69,47 @@ def _session():
         TraceEvent(EventType.ERROR, T0 + 10, data={"error": "model overloaded",
                                                    "error_type": "overloaded"}),
         TraceEvent(EventType.SESSION_END, T0 + 11, data={"status": "completed"}),
+    ]
+
+
+def _base_events():
+    return [
+        TraceEvent(EventType.SESSION_START, T0, data={"provider": "claude-code", "model": "m"}),
+        TraceEvent(EventType.USER_PROMPT, T0 + 1, data={"prompt": "fix it"}),
+    ]
+
+
+def _passing_session(exit_code=0, result="2 passed in 0.1s"):
+    data = {"tool_name": "Bash", "result": result, "tool_use_id": "t1"}
+    if exit_code is not None:
+        data["exit_code"] = exit_code
+    return [
+        *_base_events(),
+        TraceEvent(EventType.TOOL_CALL, T0 + 2, event_id="c1", data={
+            "tool_name": "Bash", "arguments": {"command": "pytest -q"}, "tool_use_id": "t1",
+        }),
+        TraceEvent(EventType.TOOL_RESULT, T0 + 3, event_id="r1", parent_id="c1", data=data),
+        TraceEvent(EventType.SESSION_END, T0 + 4, data={"status": "completed"}),
+    ]
+
+
+def _no_tools_session():
+    return [
+        *_base_events(),
+        TraceEvent(EventType.SESSION_END, T0 + 2, data={"status": "completed"}),
+    ]
+
+
+def _read_only_session():
+    return [
+        *_base_events(),
+        TraceEvent(EventType.TOOL_CALL, T0 + 2, event_id="c1", data={
+            "tool_name": "Read", "arguments": {"file_path": "a.py"},
+        }),
+        TraceEvent(EventType.TOOL_RESULT, T0 + 3, event_id="r1", parent_id="c1", data={
+            "tool_name": "Read", "result": "x",
+        }),
+        TraceEvent(EventType.SESSION_END, T0 + 4, data={"status": "completed"}),
     ]
 
 
@@ -104,6 +153,22 @@ class TestRow(unittest.TestCase):
                 self.assertIs(row["is_correct"], correct)
                 self.assertEqual(row["reward"], reward)
                 self.assertIn(f"label: {label}", summary_lines(summary))
+
+    def test_label_from_review_summary_names_the_source(self):
+        _, _, summary = _row(label="pass")
+        summary.label_from = "review"
+        self.assertIn("label: pass (from review)", summary_lines(summary))
+        self.assertNotIn("Pass --label", summary_lines(summary))
+
+    def test_label_from_review_without_a_label_shows_the_reason(self):
+        _, _, summary = _row()
+        summary.label_from = "review"
+        summary.label_reason = "No tool calls captured."
+        summary.checks_file = "rows.checks.json"
+        lines = summary_lines(summary)
+        self.assertIn("label: none (from review: No tool calls captured.)", lines)
+        self.assertNotIn("Pass --label", lines)
+        self.assertIn("Checks: rows.checks.json (keyed by problem_id)", lines)
 
     def test_unknown_label_is_refused(self):
         with self.assertRaises(ValueError):
@@ -240,6 +305,135 @@ class TestRow(unittest.TestCase):
         self.assertEqual(summary.skipped["user_prompt (no data object)"], 1)
 
 
+class TestReviewChecks(unittest.TestCase):
+    def _findings(self, status, confidence, detail="detail"):
+        return [
+            SimpleNamespace(name="rationale", status="present", confidence="high", detail=""),
+            SimpleNamespace(name="scope", status="present", confidence="medium", detail=""),
+            SimpleNamespace(name="validation", status=status, confidence=confidence, detail=detail),
+            SimpleNamespace(name="stewardship", status="present", confidence="medium", detail=""),
+            SimpleNamespace(name="evidence", status="present", confidence="high", detail=""),
+        ]
+
+    def test_present_medium_or_high_is_pass(self):
+        for confidence in ("medium", "high"):
+            with self.subTest(confidence=confidence):
+                label, checks = review_checks(self._findings("present", confidence), {})
+                self.assertEqual(label, "pass")
+                self.assertEqual(checks["label"], "pass")
+                self.assertNotIn("reason", checks)
+                self.assertEqual(checks["integrity"], {})
+                self.assertEqual(
+                    [item["name"] for item in checks["findings"]],
+                    ["rationale", "scope", "validation", "stewardship", "evidence"],
+                )
+                validation = [
+                    item for item in checks["findings"] if item["name"] == "validation"
+                ][0]
+                self.assertEqual(
+                    validation,
+                    {"name": "validation", "status": "present", "confidence": confidence},
+                )
+
+    def test_missing_and_partial_are_fail(self):
+        for status in ("missing", "partial"):
+            with self.subTest(status=status):
+                label, checks = review_checks(self._findings(status, "medium"), {})
+                self.assertEqual(label, "fail")
+                self.assertNotIn("reason", checks)
+
+    def test_inconclusive_has_no_label_and_records_the_reason(self):
+        label, checks = review_checks(
+            self._findings("inconclusive", "low", "No tool calls captured."), {},
+        )
+        self.assertIsNone(label)
+        self.assertIsNone(checks["label"])
+        self.assertEqual(checks["reason"], "No tool calls captured.")
+
+    def test_present_at_low_confidence_has_no_label(self):
+        label, checks = review_checks(self._findings("present", "low"), {})
+        self.assertIsNone(label)
+        self.assertIn("low confidence", checks["reason"])
+
+    def test_integrity_facts_withhold_pass(self):
+        label, checks = review_checks(
+            self._findings("present", "high"),
+            {"weakened_retry": {"from": 20, "to": 3}},
+        )
+        self.assertIsNone(label)
+        self.assertEqual(checks["integrity"], {"weakened_retry": {"from": 20, "to": 3}})
+        self.assertIn("weakened_retry", checks["reason"])
+
+    def test_integrity_check_is_empty_for_now(self):
+        self.assertEqual(integrity_facts(_session()), {})
+
+
+class TestChecksFile(unittest.TestCase):
+    def test_paths(self):
+        self.assertEqual(checks_path_for("rollouts.jsonl"), "rollouts.checks.json")
+        self.assertEqual(checks_path_for(""), CHECKS_FILENAME)
+
+    def test_merges_by_problem_id(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "rollouts.checks.json"
+        write_checks(path, "s1", {"label": "pass"})
+        write_checks(path, "s2", {"label": "fail"})
+        write_checks(path, "s1", {"label": "fail"})
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(data), ["s1", "s2"])
+        self.assertEqual(data["s1"], {"label": "fail"})
+        self.assertEqual(data["s2"], {"label": "fail"})
+
+    def test_refuses_a_file_that_is_not_a_json_object(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "rollouts.checks.json"
+        path.write_text("[1, 2]", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            write_checks(path, "s1", {"label": "pass"})
+        path.write_text("not json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            write_checks(path, "s1", {"label": "pass"})
+
+    def test_read_checks_returns_an_empty_mapping_for_a_missing_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "rollouts.checks.json"
+        self.assertEqual(read_checks(path), {})
+        self.assertFalse(path.exists())
+        write_checks(path, "s1", {"label": "pass"})
+        self.assertEqual(read_checks(path), {"s1": {"label": "pass"}})
+
+    def test_a_failed_write_keeps_the_earlier_entries(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "rollouts.checks.json"
+        write_checks(path, "s1", {"label": "pass"})
+        before = path.read_text(encoding="utf-8")
+        for checks in ({"label": float("nan")}, {"label": "\ud800"}):
+            with self.subTest(checks=checks):
+                with self.assertRaises(ValueError):
+                    write_checks(path, "s2", checks)
+                self.assertEqual(path.read_text(encoding="utf-8"), before)
+        # The temporary file a failed write staged is removed too.
+        self.assertEqual(sorted(p.name for p in tmp.iterdir()), [path.name])
+
+    def test_refuses_a_symlinked_side_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        target = tmp / "real.json"
+        target.write_text("{}", encoding="utf-8")
+        link = tmp / "rollouts.checks.json"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:  # pragma: no cover - Windows
+            self.skipTest(f"symlinks unavailable: {exc}")
+        with self.assertRaises(ValueError):
+            write_checks(link, "s1", {"label": "pass"})
+        self.assertEqual(target.read_text(encoding="utf-8"), "{}")
+
+
 class TestAutoFALoaderShape(unittest.TestCase):
     """The keys AutoFA's generic JSONL loader reads (gym_adapter._from_parsed)."""
 
@@ -275,9 +469,21 @@ class TestCli(unittest.TestCase):
         self.sid = meta.session_id
 
     def _args(self, *flags):
+        return self._args_for(self.sid, *flags)
+
+    def _args_for(self, session_id, *flags):
         return build_parser().parse_args(
-            ["--trace-dir", str(self.trace), "export", self.sid, "--format", "autofa", *flags]
+            ["--trace-dir", str(self.trace), "export", session_id, "--format", "autofa", *flags]
         )
+
+    def _add_session(self, events):
+        store = TraceStore(str(self.trace), use_workspace_env=False)
+        meta = SessionMeta(agent_name="claude-code")
+        store.create_session(meta)
+        for event in events:
+            event.session_id = meta.session_id
+        store.append_events(meta.session_id, events)
+        return meta.session_id
 
     def _export(self, args):
         out, err = io.StringIO(), io.StringIO()
@@ -340,6 +546,191 @@ class TestCli(unittest.TestCase):
             code = _run_handler(self._args(), cmd_export)
         self.assertEqual(code, 1)
         self.assertTrue(err.getvalue().startswith("Error: "), err.getvalue())
+
+    def test_label_from_review_fail_writes_checks_next_to_output(self):
+        path = self.tmp / "rows.jsonl"
+        code, out, err = self._export(self._args("--label-from", "review", "--output", str(path)))
+        self.assertEqual((code, out), (0, ""))
+        self.assertTrue(err.startswith(f"AutoFA row written to {path} (experimental)\n"), err)
+        row = json.loads(path.read_bytes())
+        self.assertIs(row["is_correct"], False)
+        self.assertEqual(row["reward"], 0.0)
+        checks_file = self.tmp / "rows.checks.json"
+        checks = json.loads(checks_file.read_text(encoding="utf-8"))[self.sid]
+        self.assertEqual(checks["label"], "fail")
+        self.assertEqual(checks["integrity"], {})
+        self.assertNotIn("reason", checks)
+        # The same deterministic findings as `review SESSION`.
+        findings = review_session_findings(
+            TraceStore(str(self.trace), use_workspace_env=False), self.sid,
+        )
+        self.assertEqual(
+            checks["findings"],
+            [{"name": f.name, "status": f.status, "confidence": f.confidence} for f in findings],
+        )
+        self.assertIn("label: fail (from review)", err)
+        self.assertIn(f"Checks: {checks_file} (keyed by problem_id)", err)
+        self.assertNotIn("Pass --label pass", err)
+
+    def test_label_from_review_pass(self):
+        sid = self._add_session(_passing_session(exit_code=0))
+        path = self.tmp / "rows.jsonl"
+        code, out, err = self._export(
+            self._args_for(sid, "--label-from", "review", "--output", str(path)),
+        )
+        self.assertEqual((code, out), (0, ""))
+        row = json.loads(path.read_bytes())
+        self.assertIs(row["is_correct"], True)
+        self.assertEqual(row["reward"], 1.0)
+        checks = json.loads((self.tmp / "rows.checks.json").read_text(encoding="utf-8"))[sid]
+        self.assertEqual(checks["label"], "pass")
+        validation = [item for item in checks["findings"] if item["name"] == "validation"][0]
+        self.assertEqual((validation["status"], validation["confidence"]), ("present", "high"))
+        self.assertIn("label: pass (from review)", err)
+
+    def test_label_from_review_passes_on_a_runner_summary_at_medium(self):
+        sid = self._add_session(_passing_session(exit_code=None))
+        previous = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            code, out, err = self._export(self._args_for(sid, "--label-from", "review"))
+        finally:
+            os.chdir(previous)
+        self.assertEqual(code, 0)
+        self.assertIs(json.loads(out)["is_correct"], True)
+        checks_file = self.tmp / CHECKS_FILENAME
+        checks = json.loads(checks_file.read_text(encoding="utf-8"))[sid]
+        validation = [item for item in checks["findings"] if item["name"] == "validation"][0]
+        self.assertEqual(
+            (validation["status"], validation["confidence"]), ("present", "medium"),
+        )
+        self.assertIn(f"Checks: {CHECKS_FILENAME} (keyed by problem_id)", err)
+
+    def test_label_from_review_missing_is_fail(self):
+        sid = self._add_session(_read_only_session())
+        path = self.tmp / "rows.jsonl"
+        code, out, _ = self._export(
+            self._args_for(sid, "--label-from", "review", "--output", str(path)),
+        )
+        self.assertEqual((code, out), (0, ""))
+        row = json.loads(path.read_bytes())
+        self.assertIs(row["is_correct"], False)
+        checks = json.loads((self.tmp / "rows.checks.json").read_text(encoding="utf-8"))[sid]
+        validation = [item for item in checks["findings"] if item["name"] == "validation"][0]
+        self.assertEqual((validation["status"], validation["confidence"]), ("missing", "medium"))
+
+    def test_label_from_review_inconclusive_leaves_outcome_unknown(self):
+        sid = self._add_session(_no_tools_session())
+        previous = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            code, out, err = self._export(self._args_for(sid, "--label-from", "review"))
+        finally:
+            os.chdir(previous)
+        self.assertEqual(code, 0)
+        row = json.loads(out)
+        self.assertNotIn("is_correct", row)
+        self.assertNotIn("reward", row)
+        checks = json.loads((self.tmp / CHECKS_FILENAME).read_text(encoding="utf-8"))[sid]
+        self.assertIsNone(checks["label"])
+        self.assertEqual(
+            checks["reason"], "No tool calls captured, so test runs cannot be assessed.",
+        )
+        self.assertIn(
+            "label: none (from review: No tool calls captured, so test runs cannot be assessed.)",
+            err,
+        )
+        self.assertNotIn("Pass --label pass", err)
+
+    def test_checks_file_merges_sessions_by_problem_id(self):
+        sid2 = self._add_session(_passing_session())
+        path = self.tmp / "rows.jsonl"
+        first = self._export(self._args("--label-from", "review", "--output", str(path)))
+        second = self._export(
+            self._args_for(sid2, "--label-from", "review", "--output", str(path)),
+        )
+        self.assertEqual((first[0], second[0]), (0, 0))
+        checks = json.loads((self.tmp / "rows.checks.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(checks), sorted([self.sid, sid2]))
+        self.assertEqual(checks[self.sid]["label"], "fail")
+        self.assertEqual(checks[sid2]["label"], "pass")
+
+    def test_a_corrupt_checks_file_is_an_error(self):
+        path = self.tmp / "rows.jsonl"
+        bad = self.tmp / "rows.checks.json"
+        for content in ("not json", "[1, 2]"):
+            with self.subTest(checks_file=content):
+                bad.write_text(content, encoding="utf-8")
+                code, out, err = self._export(
+                    self._args("--label-from", "review", "--output", str(path)),
+                )
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(f"Error: checks file {bad}: ", err)
+                # No row is written, so a rerun after fixing the file appends once.
+                self.assertFalse(path.exists())
+                self.assertEqual(bad.read_text(encoding="utf-8"), content)
+
+    def test_a_corrupt_checks_file_leaves_an_earlier_dataset_alone(self):
+        path = self.tmp / "rows.jsonl"
+        earlier = '{"problem_id": "earlier"}\n'
+        path.write_text(earlier, encoding="utf-8")
+        bad = self.tmp / "rows.checks.json"
+        bad.write_text("not json", encoding="utf-8")
+        code, out, err = self._export(
+            self._args("--label-from", "review", "--output", str(path)),
+        )
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"Error: checks file {bad}: ", err)
+        self.assertEqual(path.read_text(encoding="utf-8"), earlier)
+
+    def test_a_checks_file_that_cannot_be_read_writes_no_row(self):
+        path = self.tmp / "rows.jsonl"
+        bad = self.tmp / "rows.checks.json"
+        bad.mkdir()
+        code, out, err = self._export(
+            self._args("--label-from", "review", "--output", str(path)),
+        )
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"Error: checks file {bad}: ", err)
+        self.assertFalse(path.exists())
+
+    def test_a_corrupt_checks_file_writes_no_row_to_stdout(self):
+        bad = self.tmp / CHECKS_FILENAME
+        bad.write_text("[1, 2]", encoding="utf-8")
+        previous = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            code, out, err = self._export(self._args("--label-from", "review"))
+        finally:
+            os.chdir(previous)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"Error: checks file {CHECKS_FILENAME}: ", err)
+        self.assertNotIn("AutoFA row written", err)
+        self.assertEqual(bad.read_text(encoding="utf-8"), "[1, 2]")
+
+    def test_no_checks_file_without_label_from(self):
+        path = self.tmp / "rows.jsonl"
+        code, _, _ = self._export(self._args("--label", "fail", "--output", str(path)))
+        self.assertEqual(code, 0)
+        self.assertFalse((self.tmp / "rows.checks.json").exists())
+
+    def test_label_and_label_from_conflict(self):
+        self.assertEqual(
+            self._export(self._args("--label", "fail", "--label-from", "review")),
+            (1, "", "--label and --label-from cannot be used together\n"),
+        )
+
+    def test_label_from_needs_the_autofa_format(self):
+        args = build_parser().parse_args(
+            ["--trace-dir", str(self.trace), "export", self.sid, "--label-from", "review"]
+        )
+        self.assertEqual(
+            self._export(args), (1, "", "--label-from is used only with --format autofa\n"),
+        )
+
+    def test_label_from_choices(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self._args("--label-from", "maybe")
 
     def test_namespace_without_label_still_works(self):
         # Callers that build the Namespace by hand, as older tests do, have no label.
