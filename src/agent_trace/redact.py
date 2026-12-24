@@ -14,7 +14,7 @@ Patterns detected:
     sk_org_*, whsec_* (not the public pk_*), Google AIza*, GitLab glpat-*,
     glptt-*, gldt-*, glrt-*, glcbt-* and the other documented gl*- prefixes,
     npm_*, Hugging Face hf_*, HashiCorp Vault hvs.*, hvb.*, hvr.*,
-    Docker Hub dckr_pat_*, dckr_oat_*, PyPI pypi-*
+    Docker Hub dckr_pat_*, dckr_oat_*, PyPI pypi-*, SendGrid SG.*.*
   - Values under sensitive key names such as password or api_key, at any
     depth below the key
   - Connection strings: postgres://, mysql://, mongodb://, redis://, amqp://
@@ -349,8 +349,8 @@ SECRET_PATTERNS = [
     # its literal prefix. Stripe publishable keys (pk_) are public.
     # A letter, digit or "_" before the prefix stops a match. A "-" stops it
     # only before the short prefixes AIza, npm_, hf_, ASIA, hvs., hvb., hvr.,
-    # xapp-, xwfp- and xoxe: the longer ones match after "-", as in x-sk_live_
-    # or a removed diff line.
+    # xapp-, xwfp-, xoxe and SG.: the longer ones match after "-", as in
+    # x-sk_live_ or a removed diff line.
     SecretPattern(
         "stripe-key",
         re.compile(r"[rs]k_(?<![A-Za-z0-9_][rs]k_)(?:live|test)_[0-9A-Za-z]{24,}"),
@@ -427,6 +427,13 @@ SECRET_PATTERNS = [
     SecretPattern(
         "pypi-token",
         re.compile(r"pypi-(?<![A-Za-z0-9_]pypi-)AgE[0-9A-Za-z_-]{50,}"),
+    ),
+    SecretPattern(
+        "sendgrid-key",
+        re.compile(
+            r"SG(?<![A-Za-z0-9_-]SG)\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"
+        ),
+        literal="SG.",
     ),
     SecretPattern("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
     # The lookbehind sits after "sk-" so the regex keeps its literal prefix.

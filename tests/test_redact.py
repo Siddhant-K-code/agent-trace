@@ -729,6 +729,13 @@ class TestProviderKeys(unittest.TestCase):
         self.assert_redacted("pypi" + "-AgE" + "A1b2_" * 10, marker)
         self.assert_redacted("-pypi" + "-AgE" + "A1b2_" * 10, "-" + marker)
 
+    def test_sendgrid_key(self):
+        marker = redaction_marker("sendgrid-key")
+        # Construct test token in pieces to avoid triggering secret scanners.
+        token = "SG" + "." + "A1b2_-C3d4_-E5f6_-G7h8" + "." + "aB1_-" * 8 + "xyz"
+        self.assert_redacted("SENDGRID_API_KEY=" + token, "SENDGRID_API_KEY=" + marker)
+        self.assert_redacted("Bearer " + token, "Bearer " + marker)
+
     def test_prefix_inside_a_longer_identifier_is_kept(self):
         cases = (
             "risk_" + "live_" + STRIPE_BODY,
@@ -749,6 +756,8 @@ class TestProviderKeys(unittest.TestCase):
             "a" + SLACK_REFRESH_TOKEN,
             "xpypi" + "-AgE" + "A1b2_" * 10,
             "pypi-release-notes",
+            "a" + "SG" + "." + "A1b2_-C3d4_-E5f6_-G7h8" + "." + "aB1_-" * 8 + "xyz",
+            "x-" + "SG" + "." + "A1b2_-C3d4_-E5f6_-G7h8" + "." + "aB1_-" * 8 + "xyz",
         )
         for text in cases:
             with self.subTest(text):
@@ -775,6 +784,9 @@ class TestProviderKeys(unittest.TestCase):
             "slack workflow 19": "xwfp" + "-" + "Ab12" * 4 + "Q23",
             "slack refresh 19": "xoxe" + "-1-" + "Ab12" * 4 + "Q23",
             "pypi 49": "pypi" + "-AgE" + "A1b2_" * 9 + "A1b2",
+            "sendgrid short id": "SG" + "." + "A" * 21 + "." + "B" * 43,
+            "sendgrid short secret": "SG" + "." + "A" * 22 + "." + "B" * 42,
+            "sendgrid extra char": "SG" + "." + "A" * 22 + "." + "B" * 44,
         }
         for name, text in cases.items():
             with self.subTest(name):
@@ -1054,6 +1066,8 @@ class TestPatternCost(unittest.TestCase):
             "ASIA run": ("AS" + "IA") * (n // 4),
             "vault run": ("hv" + "s.") * (n // 4),
             "pypi- run": ("pypi" + "-") * (n // 5),
+            "sendgrid run": ("SG" + ".") * (n // 3),
+            "short sendgrid keys": ("SG" + "." + "A" * 22 + "." + "B" * 42 + " ") * (n // 70),
             "-sk_live_ run": ("-sk_" + "live_") * (n // 9),
             "-sk_org_ run": ("-sk_" + "org_") * (n // 8),
             "short Stripe org keys": (
