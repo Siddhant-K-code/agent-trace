@@ -295,8 +295,9 @@ def _retry_result_matches(call: TraceEvent, result: TraceEvent) -> bool:
 def _retry_failure(event: TraceEvent) -> TraceEvent | None:
     """Read imported and hooked failures only after the status check.
 
-    Hooks silently cut errors at 500 characters. A complete summary at
-    that boundary could be followed by a second, unrecorded run.
+    Hooks cut errors to exactly 500 characters, keeping the start and the
+    end. A complete summary in a cut error could be followed by a second,
+    unrecorded run.
     """
     if event.event_type != EventType.ERROR:
         return event
