@@ -25,9 +25,8 @@ from .audit import (
     _cmd_matches,
     _extract_urls,
     _glob_match,
-    edited_paths,
 )
-from .event_data import event_id_of, is_edit
+from .event_data import edited_paths, event_id_of, is_edit
 from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_time
 from .store import TraceStore
@@ -451,7 +450,8 @@ def _evaluate_call(
 
     data = event.data
     arguments = data.get("arguments", {})
-    if arguments is not None and not isinstance(arguments, Mapping):
+    # A patch can be stored as plain text, which still names its files.
+    if arguments is not None and not isinstance(arguments, Mapping) and not edited_paths(event):
         tool_name = str(data.get("tool_name", "?"))
         return CallEvaluation(
             session_id=session_id,

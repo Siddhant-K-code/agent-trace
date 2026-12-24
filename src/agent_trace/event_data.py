@@ -42,8 +42,9 @@ Hooks and adapters store a tool call's arguments in ``arguments`` (or
 the patch an ``apply_patch`` call sends. :func:`tool_arguments` reads all
 three, :func:`patch_paths` reads the file paths a patch names, and
 :func:`change_paths` reads those of an imported Codex ``changes`` argument.
-:func:`event_paths` returns the files an event names, and :func:`is_edit`
-says whether the event writes them.
+:func:`event_paths` returns the files an event names, :func:`is_edit` says
+whether the event writes them, and :func:`edited_paths` returns the files it
+writes, including each file of a patch (:func:`patch_targets`).
 
 An event's ``timestamp`` must be a Unix time in seconds. The collector refuses
 one that is not (see :func:`refused_timestamp_warning`), but an older version
@@ -113,6 +114,8 @@ EDIT_TOOLS = frozenset({
 })
 # Argument keys that name a file.
 PATH_KEYS = ("file_path", "path", "absolute_path", "filePath", "target_file", "notebook_path", "uri")
+# Arguments that hold apply_patch text; hooked Codex calls use "command".
+PATCH_TEXT_KEYS = ("command", "input", "patch")
 # FILE_WRITE and FILE_READ events name their file under these keys.
 FILE_EVENT_PATH_KEYS = ("path", "file_path", "uri")
 # Editor tools that only read the file when their command is "view".
@@ -338,6 +341,36 @@ def is_edit(event: TraceEvent, tool_name: str | None = None) -> bool:
     if name in VIEW_COMMAND_TOOLS:
         return not is_editor_view(event, name)
     return name in EDIT_TOOLS or name == "str_replace"
+
+
+def patch_targets(event: TraceEvent) -> list[str]:
+    """Return the files an ``apply_patch`` call writes, in order, once each.
+
+    Reads the paths in its patch text (the whole arguments, or a ``command``,
+    ``input`` or ``patch`` argument), its path arguments and an imported Codex
+    ``changes`` argument.
+    """
+    paths = event_paths(event, "apply_patch")
+    args = tool_arguments(event)[0]
+    for key in PATCH_TEXT_KEYS:
+        text = args.get(key)
+        if isinstance(text, str):
+            paths.extend(patch_paths(text))
+    paths.extend(change_paths(args.get("changes")))
+    return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
+
+
+def edited_paths(event: TraceEvent) -> list[str]:
+    """Return the files an event edits, whichever edit tool it used.
+
+    An ``apply_patch`` call edits every file its patch names. An event
+    :func:`is_edit` does not count, such as a shell command, edits none.
+    """
+    if not is_edit(event):
+        return []
+    if event.event_type == EventType.TOOL_CALL and _call_name(event, None) == "apply_patch":
+        return patch_targets(event)
+    return event_paths(event)
 
 
 class NonObjectEventDataError(ValueError):

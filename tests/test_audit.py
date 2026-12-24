@@ -263,6 +263,9 @@ class TestEveryEditToolIsAFileWrite(unittest.TestCase):
     )
 
     def _entries(self, tool_name, **arguments):
+        return self._entries_for(tool_name, arguments)
+
+    def _entries_for(self, tool_name, arguments):
         store, tmp = _make_store([
             _make_event(EventType.TOOL_CALL, 1.0, "sess1", tool_name=tool_name, arguments=arguments),
         ])
@@ -276,6 +279,24 @@ class TestEveryEditToolIsAFileWrite(unittest.TestCase):
             self._entries("apply_patch", command=self.PATCH),
             [("Write src/a.py", "allowed", False), ("Write .env", "denied", True)],
         )
+
+    def test_a_patch_stored_as_text_is_checked(self):
+        self.assertEqual(
+            self._entries_for("apply_patch", self.PATCH),
+            [("Write src/a.py", "allowed", False), ("Write .env", "denied", True)],
+        )
+
+    def test_both_ends_of_a_move_are_checked(self):
+        patch = "*** Begin Patch\n*** Update File: src/a.py\n*** Move to: .env\n*** End Patch"
+        self.assertEqual(
+            self._entries("apply_patch", command=patch),
+            [("Write src/a.py", "allowed", False), ("Write .env", "denied", True)],
+        )
+
+    def test_an_edit_that_names_no_file_is_still_listed(self):
+        for tool_name in ("apply_patch", "Write"):
+            with self.subTest(tool_name=tool_name):
+                self.assertEqual(self._entries(tool_name), [(f"Tool: {tool_name}", "no_policy", False)])
 
     def test_other_edit_tools_are_checked(self):
         denied = [("Write .env", "denied", True)]

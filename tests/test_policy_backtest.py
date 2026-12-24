@@ -182,6 +182,41 @@ class TestPolicyBacktest(PolicyBacktestTestCase):
         default = next(stats for stats in report.rules if stats.rule.effect == "default")
         self.assertEqual(default.would_allow, 1)
 
+    def test_a_patch_is_attributed_to_one_write_rule(self):
+        def patch(*paths):
+            files = "".join(f"*** Update File: {path}\n@@\n-a\n+b\n" for path in paths)
+            return _tool("apply_patch", command=f"*** Begin Patch\n{files}*** End Patch")
+
+        policy = self.write_policy("patch.json", {
+            "files": {"write": {"allow": ["src/**"], "deny": [".env"]}},
+        })
+        self.add_session("patch-session", NOW, [
+            patch("src/a.py", "src/b.py"), patch("src/a.py", ".env"), patch("src/a.py", "other.py"),
+        ])
+        report = backtest_policy(self.store, policy, days=None, now=NOW)
+        self.assertEqual(
+            [(call.verdict, call.rule_key) for call in report.calls],
+            [("allowed", "files.write.allow.0"), ("denied", "files.write.deny.0"), ("denied", None)],
+        )
+
+    def test_a_patch_stored_as_text_is_checked(self):
+        def patch(path):
+            text = f"*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch"
+            return TraceEvent(
+                event_type=EventType.TOOL_CALL, timestamp=NOW,
+                data={"tool_name": "apply_patch", "arguments": text},
+            )
+
+        policy = self.write_policy("patch.json", {
+            "files": {"write": {"allow": ["src/**"], "deny": [".env"]}},
+        })
+        self.add_session("text-patch", NOW, [patch(".env"), patch("src/a.py")])
+        report = backtest_policy(self.store, policy, days=None, now=NOW)
+        self.assertEqual(
+            [(call.verdict, call.rule_key) for call in report.calls],
+            [("denied", "files.write.deny.0"), ("allowed", "files.write.allow.0")],
+        )
+
     def test_backtest_json_is_machine_readable(self):
         self.add_session("recent", NOW - 1, [_tool("Read", file_path="src/a.py")])
         report = backtest_policy(self.store, self.policy, now=NOW)
@@ -205,23 +240,6 @@ class TestPolicyBacktest(PolicyBacktestTestCase):
 
 
 class TestNetworkBacktest(PolicyBacktestTestCase):
-    def test_a_patch_is_attributed_to_one_write_rule(self):
-        def patch(*paths):
-            files = "".join(f"*** Update File: {path}\n@@\n-a\n+b\n" for path in paths)
-            return _tool("apply_patch", command=f"*** Begin Patch\n{files}*** End Patch")
-
-        policy = self.write_policy("patch.json", {
-            "files": {"write": {"allow": ["src/**"], "deny": [".env"]}},
-        })
-        self.add_session("patch-session", NOW, [
-            patch("src/a.py", "src/b.py"), patch("src/a.py", ".env"), patch("src/a.py", "other.py"),
-        ])
-        report = backtest_policy(self.store, policy, days=None, now=NOW)
-        self.assertEqual(
-            [(call.verdict, call.rule_key) for call in report.calls],
-            [("allowed", "files.write.allow.0"), ("denied", "files.write.deny.0"), ("denied", None)],
-        )
-
     def test_network_rules_are_attributed_once_per_call(self):
         policy = self.write_policy("network.json", {
             "network": {"deny_all": True, "allow": ["localhost"]},

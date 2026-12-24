@@ -14,8 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from .audit import edited_paths
-from .event_data import is_edit, object_field, require_object_event_data, str_field
+from .event_data import edited_paths, is_edit, object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType
 from .store import TraceStore
