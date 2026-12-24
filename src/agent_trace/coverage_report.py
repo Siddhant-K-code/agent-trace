@@ -61,8 +61,8 @@ _CODE_SUFFIXES = frozenset({
 })
 _TEST_DIRS = frozenset({"test", "tests", "__tests__", "spec", "specs", "testdata"})
 _TEST_NAME_RE = re.compile(
-    r"(?:^test_.*\.py$|^conftest\.py$|_test\.(?:py|go|exs?|dart|rb)$|_spec\.rb$"
-    r"|\.(?:test|spec)\.[^.]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|groovy|cs|swift)$)"
+    r"(?:^test_.*\.py$|^conftest\.py$|_test\.(?:py|go|exs?|dart|rb)$|_spec\.(?:rb|[jt]sx?)$"
+    r"|\.(?:test|spec|cy)\.[^.]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|groovy|cs|swift)$)"
 )
 _GO_LINE_RE = re.compile(
     r"^(.+):([0-9]{1,18})\.([0-9]{1,18}),([0-9]{1,18})\.([0-9]{1,18}) ([0-9]{1,18}) ([0-9]{1,18})$"

@@ -158,6 +158,14 @@ class TestAddedMarkers(unittest.TestCase):
             {"file": PATH, "line": 11, "kind": "suppression", "marker": "# noqa"},
         ])
 
+    def test_cypress_spec_reports_added_skip(self):
+        path = "cypress/e2e/login.cy.ts"
+        diff = "@@ -0,0 +1 @@\n+it.skip('logs in', fn)\n"
+        self.assertEqual(added_markers(path, diff), [
+            {"file": path, "line": 1, "kind": "skip", "marker": ".skip("},
+        ])
+        self.assertEqual(added_markers("cypress/support/commands.ts", diff), [])
+
     def test_prose_and_non_test_generic_skips_are_ignored(self):
         prose_diff = (
             "@@ -1,0 +1,2 @@\n"

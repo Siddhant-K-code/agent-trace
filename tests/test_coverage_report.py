@@ -162,6 +162,16 @@ class TestReadCoverage(unittest.TestCase):
 
 
 class TestSourcePaths(unittest.TestCase):
+    def test_cypress_specs_are_tests_but_support_and_config_are_source(self):
+        for ext in ("js", "jsx", "ts", "tsx"):
+            for path in (f"cypress/e2e/login.cy.{ext}", f"cypress/integration/login_spec.{ext}"):
+                with self.subTest(path=path):
+                    self.assertTrue(coverage_report.is_test_path(path))
+                    self.assertFalse(is_source_path(path))
+        for path in ("cypress/support/commands.ts", "cypress.config.ts"):
+            self.assertFalse(coverage_report.is_test_path(path), path)
+            self.assertTrue(is_source_path(path), path)
+
     def test_source_and_test_files(self):
         for path in ("src/a.py", "pkg/server.go", "lib/x.ts", "app/Main.java"):
             self.assertTrue(is_source_path(path), path)

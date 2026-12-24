@@ -605,7 +605,7 @@ The format is read from the file:
   them, they are the files the linked sessions wrote. A source file is a code
   file by its extension that is not a test: a file under `test`, `tests`,
   `__tests__`, `spec`, `specs` or `testdata`, or named like `test_*.py`,
-  `*_test.go`, `*.test.ts`, `*.spec.js` or `FooTest.java`. Type stubs,
+  `*_test.go`, `*.test.ts`, `*.spec.js`, `*.cy.ts`, `*_spec.js` or `FooTest.java`. Type stubs,
   `.d.ts` files and non-code files are not compared.
 - An absolute report path inside this checkout is made relative to its root
   and matches only that file. Other report paths are rooted one way for the
