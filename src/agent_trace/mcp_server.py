@@ -54,6 +54,7 @@ from .reviewability import (
     render_markdown,
     with_coverage,
 )
+from .code_match import with_code_state
 from .coverage_report import read_coverage
 from .skills import build_aggregate_report, build_session_report
 from .models import EventType, TraceEvent, usable_number, usable_time
@@ -842,6 +843,9 @@ def _tool_review(store: TraceStore, args: dict) -> str:
         report = build_report(
             store, linked, threshold, branch=branch, external=external, disclosure=disclosure,
             changed_files=changed,
+        )
+        report = with_code_state(
+            report, rev_range=_text_arg(args, "commits"), trace_dir=store.storage_root,
         )
         coverage_path = _text_arg(args, "coverage")
         if coverage_path:

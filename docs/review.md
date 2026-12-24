@@ -695,6 +695,53 @@ jobs:
           review-ci-checks: "true"
 ```
 
+### Check which code the tests ran on
+
+Tests can pass on code that is not the code under review: someone edits a
+file afterwards, pushes another commit, or commits something else. With
+[`setup --code-state`](setup.md#code-state-around-checks), the hooks record
+the state of the working files around each check. `review` then compares the
+last run of each check with the pull request's head commit:
+
+| `result` | Meaning | Validation |
+|---|---|---|
+| `exact` | The tested code is the code under review | unchanged |
+| `surroundings_changed` | The pull request's files are the ones tested. Other files differ, such as after merging `main` | unchanged |
+| `changed` | A file the pull request changes is not the version that was tested | `present` becomes `partial` |
+| `unknown` | The state is missing or cannot be compared. The detail says why | unchanged |
+
+```text
+Validation       partial       medium
+  Last run: pytest passed, exit 0. price.py in 1a2b3c4 is not the version the last run of pytest tested.
+```
+
+- The head commit is the pull request's head in a pull request job, not the
+  merge commit. In a merge queue it is the head the queue merged; when the
+  queue squashes, a file that differs gives `unknown`. Otherwise it is the end
+  of `--commits`, or `HEAD`.
+- The pull request's files, including deleted ones and ones a later commit put
+  back, come from `--commits` or
+  the pull request job. Without either, the default branch of `origin` stands
+  in for the target branch. When that is not known, only `exact` and
+  `unknown` are reported.
+- A formatter that rewrites a file after the tests also counts as `changed`.
+- A file that changed while the check ran is `unknown`, unless the version
+  under review was there neither before nor after the run.
+- Files in the trace directory are left out.
+- When the commit a state was based on is not in the clone, as after a squash,
+  only the files recorded as changed can be compared. A CI job (`CI=true`)
+  first tries to fetch that commit from `origin` with depth 1, which marks the
+  clone as shallow.
+
+JSON has the answer in `facts.code_state`, with the first 50 changed paths.
+Sensitive files are counted there, not named, and so are changed files outside
+the pull request. When no check has a recorded state, nothing is added.
+
+`exact` does not show that the tests are sufficient, that ignored files,
+installed packages or the environment were the same, or that the recording is
+authentic. It also misses a command that changes a file, runs the tests and
+changes it back, except with git commands such as `git stash`.
+
 ### The agent's stated goal
 
 Entire asks the agent to state the session's goal by running
@@ -2239,7 +2286,9 @@ HEAD in `refs/notes/agent-strace`. The note holds:
 - the five findings, as the PR comment shows them;
 - the session IDs and how they were linked;
 - for each session, the event count, a SHA-256 of the event lines and the
-  hash-chain state.
+  hash-chain state;
+- with [recorded code state](#check-which-code-the-tests-ran-on), how the
+  tested code compared with HEAD, and the pull request files that differ.
 
 It does not hold prompt or tool content. Only sessions named on the command
 line or matched by branch are published. A weak link is refused with exit `2`,
@@ -2275,6 +2324,11 @@ To carry the note to the new commit on `git commit --amend` and `git rebase`,
 run `git config notes.rewriteRef refs/notes/agent-strace`. The report names
 the commit whose note was used and how many of the commits checked the note
 names.
+
+When the note says the tested code was the code in its commit, CI compares
+that commit with the pull request's head. A pull request file that changed
+since makes a `present` validation `partial`. A note without recorded code
+state is used as before.
 
 ### Trust
 
