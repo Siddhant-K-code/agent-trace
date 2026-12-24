@@ -167,7 +167,7 @@ class TestUrlParameters(unittest.TestCase):
 
     def test_value_in_braces(self):
         url = "jdbc:sqlserver://h;user=sa;password={};encrypt=true"
-        for value in ("{ab;cd}", "{my pass}", "{a}};b}", "{a{;b}", "{it's \"x\"}", "{" + "a" * 128 + "}", "{" + "}}" * 8 + "}"):
+        for value in ("{ab;cd}", "{my pass}", "{a}};b}", "{a{;b}", "{ab={cd;ef}", "{it's \"x\"}", "{" + "a" * 128 + "}", "{" + "}}" * 8 + "}"):
             with self.subTest(value=value):
                 self.assertEqual(redact_value(url.format(value)), url.format(self.MARKER))
         # Without the last brace it is a value like any other.
