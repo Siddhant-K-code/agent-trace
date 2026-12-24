@@ -157,6 +157,9 @@ Anonymized by default:
 - OS usernames → `<user>`
 - Email addresses → `<email>`
 
+The rules apply to event data and to the exported session metadata, such as the
+recorded user, host and working directory.
+
 Add custom patterns via `.agent-strace/anonymize.yaml`:
 
 ```yaml

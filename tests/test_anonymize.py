@@ -353,6 +353,56 @@ class TestCmdAnonymizeExport(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertFalse(Path(output).exists())
 
+    def _add_attributed_session(self, store: TraceStore) -> SessionMeta:
+        meta = SessionMeta(
+            command="run --config /home/alice/agent.toml",
+            attribution={
+                "os_user": "alice",
+                "hostname": "alice-laptop",
+                "agent_provider": "claude-code",
+                "git_branch": "main",
+                "working_dir": "/home/alice/project",
+            },
+        )
+        store.create_session(meta)
+        return meta
+
+    def test_anonymizes_session_metadata(self):
+        store, tmpdir = _make_store()
+        meta = self._add_attributed_session(store)
+        output = os.path.join(tmpdir, "anon.json")
+        args = self._make_args(store, meta.session_id, output=output)
+        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"):
+            self.assertEqual(cmd_anonymize_export(args, out=io.StringIO()), 0)
+
+        text = Path(output).read_text()
+        self.assertNotIn("alice", text)
+        exported = json.loads(text)["meta"]
+        self.assertEqual(exported["session_id"], meta.session_id)
+        self.assertEqual(exported["command"], "run --config ~/agent.toml")
+        self.assertEqual(exported["attribution"], {
+            "os_user": "<user>",
+            "hostname": "<hostname>",
+            "agent_provider": "claude-code",
+            "git_branch": "main",
+            "working_dir": "~/project",
+        })
+        # The stored session keeps its metadata.
+        self.assertEqual(
+            store.load_meta(meta.session_id).attribution["os_user"], "alice"
+        )
+
+    def test_dry_run_counts_session_metadata(self):
+        store, _ = _make_store()
+        meta = self._add_attributed_session(store)
+        args = self._make_args(store, meta.session_id, dry_run=True)
+        out = io.StringIO()
+        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"):
+            self.assertEqual(cmd_anonymize_export(args, out=out), 0)
+        self.assertIn("  2 home directory paths", out.getvalue())
+        self.assertIn("  1 username", out.getvalue())
+        self.assertIn("  1 hostname", out.getvalue())
+
     def test_missing_session_returns_error(self):
         store, _ = _make_store()
         import argparse

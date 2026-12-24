@@ -272,6 +272,33 @@ def anonymize_session(
     return anonymized, result
 
 
+def anonymize_meta(
+    store: TraceStore,
+    session_id: str,
+    result: AnonymizationResult,
+    custom_config: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return the session metadata as a dict with every rule applied.
+
+    The recorded attribution names the user and host that ran the session.
+    They are replaced whole, because the export may run on another machine,
+    where the built-in rules look for other names. Replacements are added to
+    *result*. The stored metadata is unchanged.
+    """
+    meta = json.loads(store.load_meta(session_id).to_json())
+    attribution = meta.get("attribution")
+    if isinstance(attribution, dict):
+        for key, marker, description in (
+            ("os_user", "<user>", "username"),
+            ("hostname", "<hostname>", "hostname"),
+        ):
+            if attribution.get(key):
+                attribution[key] = marker
+                result.record(description)
+    rules = _build_builtin_rules() + _load_custom_rules(custom_config)
+    return _anonymize_value(meta, rules, result)
+
+
 # ---------------------------------------------------------------------------
 # CLI handler
 # ---------------------------------------------------------------------------
@@ -299,6 +326,7 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
     dry_run = getattr(args, "dry_run", False)
 
     anonymized_events, result = anonymize_session(store, session_id, custom_config)
+    anonymized_meta = anonymize_meta(store, session_id, result, custom_config)
 
     if dry_run:
         out.write(f"Anonymizing session {session_id[:16]}...\n\n")
@@ -311,11 +339,10 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
         return 0
 
     output_path = getattr(args, "output", "") or f"session-{session_id[:12]}-anon.json"
-    meta = store.load_meta(session_id)
 
     export_data = {
         "session_id": session_id,
-        "meta": json.loads(meta.to_json()),
+        "meta": anonymized_meta,
         "anonymized": True,
         "events": [json.loads(ev.to_json()) for ev in anonymized_events],
     }
