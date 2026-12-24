@@ -155,7 +155,7 @@ class TestReadContextHooks(_HookTestBase):
         # Raw result head and tail are preserved within the 1000-char budget.
         self.assertTrue(data["result"].endswith("... (truncated)"))
         self.assertIn("characters cut", data["result"])
-        self.assertLess(len(data["result"]), 1000 + 60)
+        self.assertEqual(len(data["result"]), 1000)
         # Read metadata reflects the full pre-truncation content and provider range.
         read = data["read"]
         self.assertEqual(read["path"], "src/app.py")
