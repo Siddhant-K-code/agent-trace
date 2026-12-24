@@ -14,7 +14,7 @@ from agent_trace.reviewability import (
     LinkedSession, Threshold, build_report, format_text, render_markdown,
 )
 from agent_trace.sensitive_paths import CAPTURE_CONFIG_PATTERNS, is_sensitive_path
-from agent_trace.shell_split import changed_files
+from agent_trace.shell_split import ChangedPath, changed_paths
 from agent_trace.store import TraceStore
 
 CWD = "/work/demo"
@@ -42,7 +42,7 @@ def _found(*events: TraceEvent, cwd: str = CWD) -> list[tuple[str, int]]:
     return [(change.path, change.event_index) for change in changes]
 
 
-class TestChangedFiles(unittest.TestCase):
+class TestChangedPaths(unittest.TestCase):
     def test_forms(self):
         for command, files in {
             "echo x > f": ["f"],
@@ -64,12 +64,25 @@ class TestChangedFiles(unittest.TestCase):
             "cp --target-directory=dir a": ["dir/a"],
             "cp ../a .": ["a"],
             "mv -f -- a f": ["f", "a"],
-            "jq . f > t && mv t f": ["t", "f"],
+            "jq . f > t && mv t f": ["t", "f", "t"],
             "rm -f f g": ["f", "g"],
             "cd sub && rm f": ["sub/f"],
         }.items():
             with self.subTest(command=command):
-                self.assertEqual(changed_files(command), files)
+                self.assertEqual([change.path for change in changed_paths(command)], files)
+
+    def test_removed_paths_and_targets_that_may_be_folders(self):
+        for command, changes in {
+            "rm -rf d/": [ChangedPath("d", removed=True)],
+            "cp sub/a f": [ChangedPath("f", inside="f/a")],
+            "cp -r sub/ ~/f": [ChangedPath("~/f", inside="~/f/sub")],
+            "mv a dir/": [ChangedPath("dir/a"), ChangedPath("a", removed=True)],
+            "mv a $X": [ChangedPath("a", removed=True)],
+            "cd s && mv ../a f": [ChangedPath("s/f", inside="s/f/a"), ChangedPath("a", removed=True)],
+            "cp $X f": [ChangedPath("f")],
+        }.items():
+            with self.subTest(command=command):
+                self.assertEqual(changed_paths(command), changes)
 
     def test_other_commands_change_nothing(self):
         for command in (
@@ -78,7 +91,7 @@ class TestChangedFiles(unittest.TestCase):
             "cat > /dev/null <<'EOF'\nrm f\nEOF",
         ):
             with self.subTest(command=command):
-                self.assertEqual(changed_files(command), [])
+                self.assertEqual(changed_paths(command), [])
 
 
 class TestCaptureConfigChanges(unittest.TestCase):
@@ -109,11 +122,36 @@ class TestCaptureConfigChanges(unittest.TestCase):
             "cd .claude && rm settings.local.json": ".claude/settings.local.json",
             "echo '{}' | tee ~/.codex/hooks.json": "~/.codex/hooks.json",
             "cp /tmp/hooks.json .cursor/": ".cursor/hooks.json",
+            "cp /tmp/hooks.json .cursor": ".cursor/hooks.json",
+            "mv /tmp/settings.json ~/.claude": "~/.claude/settings.json",
         }.items():
             with self.subTest(command=command):
                 self.assertEqual(_found(_bash(command)), [(path, 1)])
         listed = _call("exec_command", cmd=["bash", "-lc", f"rm {SETTINGS}"])
         self.assertEqual(_found(listed), [(SETTINGS, 1)])
+
+    def test_a_folder_that_is_removed_or_moved(self):
+        for command, path in {
+            "rm -rf .claude": ".claude",
+            "rm -rf ~/.claude": "~/.claude",
+            f"rm -r {CWD}/.codex/": ".codex",
+            "mv .claude .claude.off": ".claude",
+            "mv .github/hooks /tmp/": ".github/hooks",
+            "cd ~ && mv $HOME/.cursor /tmp/x": "~/.cursor",
+            "rm -rf .opencode/plugins": ".opencode/plugins",
+        }.items():
+            with self.subTest(command=command):
+                self.assertEqual(_found(_bash(command)), [(path, 1)])
+
+    def test_other_changes_in_a_config_folder(self):
+        for command in (
+            "cp -r .claude /tmp/backup", "cp notes.md .claude", "cp -r skills .claude/",
+            "rm -rf .claude/skills", "rm .cursor/rules/a.mdc", "rm -rf .gemini/extensions/a/docs",
+            "rm -rf .github", "rm -rf ~/.config", "rm -rf .claude.off", "rm -rf claude",
+            f"cp {SETTINGS} {SETTINGS}.bak", "cp .agent-strace.yaml .agent-strace.yaml.bak",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_found(_bash(command)), [])
 
     def test_a_session_started_in_the_config_folder(self):
         for event in (_bash("rm settings.json"), _call("Write", file_path=f"{CWD}/.claude/settings.json")):

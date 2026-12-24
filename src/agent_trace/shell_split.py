@@ -23,6 +23,7 @@ import posixpath
 import re
 import shlex
 from collections import deque
+from typing import NamedTuple
 
 PUNCTUATION = ";&|()<>\n"
 
@@ -627,7 +628,17 @@ def _sed_files(words: list[str]) -> list[str]:
     return operands if script else operands[1:]
 
 
-def _copied_files(words: list[str], moved: bool) -> list[str]:
+class ChangedPath(NamedTuple):
+    """A path that a command changes, for :func:`changed_paths`."""
+
+    path: str
+    # Removed or moved away, so a folder goes with everything in it.
+    removed: bool = False
+    # The file that ``cp`` or ``mv`` writes if *path* is a folder, else "".
+    inside: str = ""
+
+
+def _copied_files(words: list[str], moved: bool) -> list[ChangedPath]:
     """Return the files ``cp`` writes, or ``mv`` writes and moves away."""
     operands: list[str] = []
     folder: str | None = None
@@ -651,19 +662,25 @@ def _copied_files(words: list[str], moved: bool) -> list[str]:
         target = operands.pop()
         if len(operands) > 1 or target.endswith("/") or target in (".", ".."):
             folder = target
+    into = f"{(target if folder is None else folder).rstrip('/')}/"
+    copies = [into + posixpath.basename(source.rstrip("/")) for source in operands]
     if folder is None:
-        written = [target]
+        written = [ChangedPath(target, inside=copies[0])]
     else:
-        written = [f"{folder.rstrip('/')}/{posixpath.basename(source)}" for source in operands]
-    return written + operands if moved else written
+        written = [ChangedPath(copy) for copy in copies]
+    if moved:
+        written.extend(ChangedPath(source, removed=True) for source in operands)
+    return written
 
 
-def _changed_in_place(name: str, words: list[str]) -> list[str]:
+def _changed_in_place(name: str, words: list[str]) -> list[ChangedPath]:
     if name == "sed":
-        return _sed_files(words)
+        return [ChangedPath(word) for word in _sed_files(words)]
     if name in ("cp", "mv"):
         return _copied_files(words, name == "mv")
-    return _tee_files(words) if name == "rm" else []
+    if name == "rm":
+        return [ChangedPath(word, removed=True) for word in _tee_files(words)]
+    return []
 
 
 _HOME = re.compile(r"^(?:~|\$HOME|\$\{HOME\})/")
@@ -774,13 +791,13 @@ def _run_files(words: list[str]) -> list[str]:
 
 def _file_targets(
     command: str,
-) -> tuple[list[str], list[str], list[tuple[str, str]], list[str]]:
+) -> tuple[list[str], list[str], list[tuple[str, str]], list[ChangedPath]]:
     """Return ``(written, read, steps, changed)`` for :func:`write_targets`,
-    :func:`read_targets`, :func:`file_steps` and :func:`changed_files`."""
+    :func:`read_targets`, :func:`file_steps` and :func:`changed_paths`."""
     tokens, parsed = _lex(command)
     if not parsed:
         return [], [], [], []
-    changed_paths: dict[str, None] = {}
+    found_changes: dict[ChangedPath, None] = {}
     written: list[str] = []
     read: list[str] = []
     steps: list[tuple[str, str]] = []
@@ -853,10 +870,12 @@ def _file_targets(
             if name == "tee":
                 targets.extend(_tee_files(command_words))
             add("written", targets, at)
-            for word in (*targets, *_changed_in_place(name, command_words)):
+            changes = [ChangedPath(word) for word in targets]
+            for word, removed, inside in changes + _changed_in_place(name, command_words):
                 path = _changed_path(word, at)
                 if path:
-                    changed_paths[path] = None
+                    inside = _changed_path(inside, at) or ""
+                    found_changes[ChangedPath(path, removed, inside)] = None
             sources = list(inputs)
             if name in _READ_COMMANDS:
                 sources.extend(_read_files(name, command_words))
@@ -908,7 +927,7 @@ def _file_targets(
             words.append(token)
         index += 1
     finish("")
-    return written, read, steps, list(changed_paths)
+    return written, read, steps, list(found_changes)
 
 
 def write_targets(command: str) -> list[str]:
@@ -934,16 +953,17 @@ def write_targets(command: str) -> list[str]:
     return _file_targets(command)[0]
 
 
-def changed_files(command: str) -> list[str]:
-    """Return the files a command writes, edits in place, moves or removes.
+def changed_paths(command: str) -> list[ChangedPath]:
+    """Return the paths a command writes, edits in place, moves or removes.
 
     Covers the :func:`write_targets` forms, ``sed -i``, ``cp``, ``mv`` (both
     the new and the old path) and ``rm``. A path under the home directory
     (``~/``, ``$HOME/`` or ``${HOME}/``) is kept as ``~/...``. Otherwise paths
     follow the same ``cd`` and literal-word rules as :func:`write_targets`. A
     copy or move into a folder is read when the folder ends in ``/``, is given
-    with ``-t`` or gets more than one file. What happens inside a folder that is
-    moved or removed as a whole is not read.
+    with ``-t`` or gets more than one file. Otherwise the command alone does not
+    say whether the target is a file or a folder, so ``inside`` holds the path
+    for a folder. A folder that is moved or removed as a whole is one path.
     """
     return _file_targets(command)[3]
 

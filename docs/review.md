@@ -264,9 +264,12 @@ too.
 A change is an edit tool call or a shell command: a redirect, `tee`, `sed -i`,
 `cp`, `mv` or `rm`. The `cd` and literal-path rules above apply, and a path that
 starts with `~/` or `$HOME/` is read. An edit whose result says it failed does
-not count. Not detected: a change made by a script or another program, such as
-`python` or `git checkout`, and a folder such as `.claude` that is moved or
-removed as a whole.
+not count. A folder such as `.claude` or `.github/hooks` that is removed or
+moved away as a whole is listed by its own path. The command does not say
+whether the folder held a file that controls capture. Not detected: a change
+made by a script or another program, such as `python` or `git checkout`, a folder
+that is copied or moved into place as a whole, and the removal of a folder
+further up, such as `.github` or `~/.config`, which other tools share.
 
 ### A passing retry ran fewer tests
 
