@@ -287,16 +287,23 @@ def anonymize_meta(
     """
     meta = json.loads(store.load_meta(session_id).to_json())
     attribution = meta.get("attribution")
+    markers: dict[str, str] = {}
     if isinstance(attribution, dict):
         for key, marker, description in (
             ("os_user", "<user>", "username"),
             ("hostname", "<hostname>", "hostname"),
         ):
             if attribution.get(key):
-                attribution[key] = marker
+                # No rule matches None, and the key keeps its place.
+                attribution[key] = None
+                markers[key] = marker
                 result.record(description)
     rules = _build_builtin_rules() + _load_custom_rules(custom_config)
-    return _anonymize_value(meta, rules, result)
+    meta = _anonymize_value(meta, rules, result)
+    # Set the markers after the rules, so no rule matches inside one.
+    if markers:
+        meta["attribution"].update(markers)
+    return meta
 
 
 # ---------------------------------------------------------------------------

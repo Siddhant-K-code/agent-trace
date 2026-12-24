@@ -157,8 +157,11 @@ Anonymized by default:
 - OS usernames → `<user>`
 - Email addresses → `<email>`
 
-The rules apply to event data and to the exported session metadata, such as the
-recorded user, host and working directory.
+The rules also apply to the exported session metadata. The recorded user and
+host in `attribution` are replaced whole. Elsewhere, in events and metadata,
+home paths, user names and hostnames are matched against the machine that runs
+the export, so a session recorded on another machine can keep them, for example
+in `working_dir`.
 
 Add custom patterns via `.agent-strace/anonymize.yaml`:
 

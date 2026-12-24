@@ -372,7 +372,9 @@ class TestCmdAnonymizeExport(unittest.TestCase):
         meta = self._add_attributed_session(store)
         output = os.path.join(tmpdir, "anon.json")
         args = self._make_args(store, meta.session_id, output=output)
-        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"):
+        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"), \
+                patch("agent_trace.anonymize._get_username", return_value="bob"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="bob-desktop"):
             self.assertEqual(cmd_anonymize_export(args, out=io.StringIO()), 0)
 
         text = Path(output).read_text()
@@ -397,9 +399,27 @@ class TestCmdAnonymizeExport(unittest.TestCase):
         meta = self._add_attributed_session(store)
         args = self._make_args(store, meta.session_id, dry_run=True)
         out = io.StringIO()
-        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"):
+        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"), \
+                patch("agent_trace.anonymize._get_username", return_value="bob"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="bob-desktop"):
             self.assertEqual(cmd_anonymize_export(args, out=out), 0)
         self.assertIn("  2 home directory paths", out.getvalue())
+        self.assertIn("  1 username", out.getvalue())
+        self.assertIn("  1 hostname", out.getvalue())
+
+    def test_metadata_markers_are_not_anonymized_again(self):
+        store, tmpdir = _make_store()
+        meta = self._add_attributed_session(store)
+        output = os.path.join(tmpdir, "anon.json")
+        args = self._make_args(store, meta.session_id, output=output)
+        out = io.StringIO()
+        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"), \
+                patch("agent_trace.anonymize._get_username", return_value="user"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="hostname"):
+            self.assertEqual(cmd_anonymize_export(args, out=out), 0)
+        attribution = json.loads(Path(output).read_text())["meta"]["attribution"]
+        self.assertEqual(attribution["os_user"], "<user>")
+        self.assertEqual(attribution["hostname"], "<hostname>")
         self.assertIn("  1 username", out.getvalue())
         self.assertIn("  1 hostname", out.getvalue())
 
