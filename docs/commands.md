@@ -2710,6 +2710,9 @@ agent-strace eval [session-id] [--config FILE] [--baseline FILE]
 agent-strace eval run [session-id]
 agent-strace eval compare <session-a> <session-b>
 agent-strace eval ci [session-id]
+agent-strace eval dataset add --session ID [--label TEXT] [--dataset FILE]
+agent-strace eval dataset list [--dataset FILE]
+agent-strace eval dataset export [--dataset FILE]
 agent-strace eval dataset auto [--name NAME] [--filter FILTER] [--since Nd] [--label TEXT]
 ```
 Gate the latest or selected session against named, raw-value criteria. The direct
@@ -2798,6 +2801,21 @@ saves no `--save-baseline` file and writes no step summary. Earlier versions
 showed such a criterion with no score and failed it. An `equal` or `not_equal`
 criterion with a NaN or infinite baseline failed on every run, and
 `--format json` wrote a bare `NaN` or `Infinity`, which is not JSON.
+
+`eval dataset add` appends one entry for `--session ID` with an optional
+`--label TEXT`. It prints `Added session ID to dataset FILE` to stderr.
+
+`eval dataset list` prints one row per entry to stdout, with the `entry_id`,
+`session_id`, and label if present.
+
+`eval dataset export` writes one JSON object per line to stdout. Each object
+contains `entry_id`, `session_id`, `label`, `added_at` (Unix seconds), and
+`scorers`.
+
+For all three commands, `--dataset FILE` selects the dataset file. The default
+is `.agent-traces/datasets/default.jsonl` relative to the current directory.
+To read or update a dataset created by `auto` in a different location, pass its
+path with `--dataset FILE`.
 
 `eval dataset auto` adds sessions from the last `--since` days (default: `7d`)
 that match `--filter` (default: `has-errors`) to
