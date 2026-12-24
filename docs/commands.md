@@ -1638,10 +1638,11 @@ be dropped; the checks are written to a side file keyed by `problem_id`
 instead: `rollouts.checks.json` next to `--output rollouts.jsonl`, or
 `autofa-checks.json` in the current directory when writing to stdout. Each
 entry holds every review finding's status and confidence, the integrity facts
-(none are recorded yet), and the reason when no label was written. The
-side file is read and updated, so appending more sessions to the same dataset
-adds one entry per `problem_id`. `--label-from` is refused with any other
-format, and with `--label`:
+(none are recorded yet), and the reason when no label was written. The side
+file is read and updated before the row is written, so a side file that is not
+a JSON object stops the export with no row written, and appending more sessions
+to the same dataset adds one entry per `problem_id`. `--label-from` is refused
+with any other format, and with `--label`:
 
 ```
 agent-strace export <session-id> --format autofa --label-from review >> rollouts.jsonl

@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from .correlation import correlate_tool_events
+from .fileutil import write_atomic
 from .models import EventType, SessionMeta, TraceEvent
 from .pairing import event_model
 
@@ -405,22 +406,44 @@ def checks_path_for(output_path: str) -> str:
     return str(Path(output_path).with_suffix(".checks.json"))
 
 
-def write_checks(path: str | Path, problem_id: str, checks: Mapping[str, Any]) -> None:
-    """Merge one session's checks into the side file, keyed by ``problem_id``."""
-    target = Path(path)
-    existing: dict[str, Any] = {}
-    if target.exists():
-        try:
-            loaded = json.loads(target.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            raise ValueError("existing checks file is not valid JSON") from exc
-        if not isinstance(loaded, dict):
-            raise ValueError("existing checks file must be a JSON object keyed by problem_id")
-        existing = loaded
-    existing[problem_id] = dict(checks)
-    target.write_text(
-        json.dumps(existing, ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+def read_checks(path: str | Path) -> dict[str, Any]:
+    """Return the checks side file keyed by ``problem_id``, or ``{}`` if absent.
+
+    Raises ``ValueError`` when the file is not valid JSON or not a JSON object,
+    and ``OSError`` when it cannot be read.
+    """
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    try:
+        loaded = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("existing checks file is not valid JSON") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError("existing checks file must be a JSON object keyed by problem_id")
+    return loaded
+
+
+def write_checks(
+    path: str | Path,
+    problem_id: str,
+    checks: Mapping[str, Any],
+    *,
+    existing: Mapping[str, Any] | None = None,
+) -> None:
+    """Merge one session's checks into the side file, keyed by ``problem_id``.
+
+    *existing* is the mapping :func:`read_checks` returned; the file is read
+    here when it is omitted. The file is replaced atomically, so a failed write
+    leaves the earlier entries in place. A new file gets mode 0600, and a
+    symlinked path is refused.
+    """
+    merged: dict[str, Any] = dict(existing if existing is not None else read_checks(path))
+    merged[problem_id] = dict(checks)
+    write_atomic(
+        path,
+        json.dumps(merged, ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True) + "\n",
     )
 
 
@@ -469,6 +492,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "checks_path_for",
     "integrity_facts",
+    "read_checks",
     "review_checks",
     "session_to_autofa",
     "summary_lines",

@@ -877,6 +877,7 @@ def _export_autofa(
     from .autofa_export import (
         checks_path_for,
         integrity_facts,
+        read_checks,
         review_checks,
         session_to_autofa,
         summary_lines,
@@ -903,6 +904,21 @@ def _export_autofa(
     summary.label_from = label_from
     summary.label_reason = label_reason
     output_path = getattr(args, "output", "") or ""
+    checks_path = ""
+    if checks is not None:
+        # The side file is read, checked and written before the row: a side
+        # file that is invalid or cannot be written must leave nothing in
+        # --output or on stdout, or a rerun after fixing it appends the row
+        # twice to a dataset built with >>. A row write that fails after it
+        # leaves an entry the next run overwrites.
+        checks_path = checks_path_for(output_path)
+        try:
+            existing = read_checks(checks_path)
+            write_checks(checks_path, session_id, checks, existing=existing)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Error: checks file {checks_path}: {exc}\n")
+            return 1
+        summary.checks_file = checks_path
     if output_path:
         try:
             with open(output_path, "wb") as f:
@@ -920,14 +936,6 @@ def _export_autofa(
         else:
             sys.stdout.write(raw.decode("utf-8"))
         sys.stderr.write("AutoFA row written to stdout (experimental)\n")
-    if checks is not None:
-        checks_path = checks_path_for(output_path)
-        try:
-            write_checks(checks_path, session_id, checks)
-        except (OSError, ValueError) as exc:
-            sys.stderr.write(f"Error: checks file {checks_path}: {exc}\n")
-            return 1
-        summary.checks_file = checks_path
     sys.stderr.write(summary_lines(summary))
     return 0
 

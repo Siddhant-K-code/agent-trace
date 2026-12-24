@@ -25,6 +25,7 @@ from agent_trace.autofa_export import (
     SCHEMA_VERSION,
     checks_path_for,
     integrity_facts,
+    read_checks,
     review_checks,
     session_to_autofa,
     summary_lines,
@@ -395,6 +396,43 @@ class TestChecksFile(unittest.TestCase):
         with self.assertRaises(ValueError):
             write_checks(path, "s1", {"label": "pass"})
 
+    def test_read_checks_returns_an_empty_mapping_for_a_missing_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "rollouts.checks.json"
+        self.assertEqual(read_checks(path), {})
+        self.assertFalse(path.exists())
+        write_checks(path, "s1", {"label": "pass"})
+        self.assertEqual(read_checks(path), {"s1": {"label": "pass"}})
+
+    def test_a_failed_write_keeps_the_earlier_entries(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "rollouts.checks.json"
+        write_checks(path, "s1", {"label": "pass"})
+        before = path.read_text(encoding="utf-8")
+        for checks in ({"label": float("nan")}, {"label": "\ud800"}):
+            with self.subTest(checks=checks):
+                with self.assertRaises(ValueError):
+                    write_checks(path, "s2", checks)
+                self.assertEqual(path.read_text(encoding="utf-8"), before)
+        # The temporary file a failed write staged is removed too.
+        self.assertEqual(sorted(p.name for p in tmp.iterdir()), [path.name])
+
+    def test_refuses_a_symlinked_side_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        target = tmp / "real.json"
+        target.write_text("{}", encoding="utf-8")
+        link = tmp / "rollouts.checks.json"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:  # pragma: no cover - Windows
+            self.skipTest(f"symlinks unavailable: {exc}")
+        with self.assertRaises(ValueError):
+            write_checks(link, "s1", {"label": "pass"})
+        self.assertEqual(target.read_text(encoding="utf-8"), "{}")
+
 
 class TestAutoFALoaderShape(unittest.TestCase):
     """The keys AutoFA's generic JSONL loader reads (gym_adapter._from_parsed)."""
@@ -620,13 +658,55 @@ class TestCli(unittest.TestCase):
     def test_a_corrupt_checks_file_is_an_error(self):
         path = self.tmp / "rows.jsonl"
         bad = self.tmp / "rows.checks.json"
+        for content in ("not json", "[1, 2]"):
+            with self.subTest(checks_file=content):
+                bad.write_text(content, encoding="utf-8")
+                code, out, err = self._export(
+                    self._args("--label-from", "review", "--output", str(path)),
+                )
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(f"Error: checks file {bad}: ", err)
+                # No row is written, so a rerun after fixing the file appends once.
+                self.assertFalse(path.exists())
+                self.assertEqual(bad.read_text(encoding="utf-8"), content)
+
+    def test_a_corrupt_checks_file_leaves_an_earlier_dataset_alone(self):
+        path = self.tmp / "rows.jsonl"
+        earlier = '{"problem_id": "earlier"}\n'
+        path.write_text(earlier, encoding="utf-8")
+        bad = self.tmp / "rows.checks.json"
         bad.write_text("not json", encoding="utf-8")
         code, out, err = self._export(
             self._args("--label-from", "review", "--output", str(path)),
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(out, "")
+        self.assertEqual((code, out), (1, ""))
         self.assertIn(f"Error: checks file {bad}: ", err)
+        self.assertEqual(path.read_text(encoding="utf-8"), earlier)
+
+    def test_a_checks_file_that_cannot_be_read_writes_no_row(self):
+        path = self.tmp / "rows.jsonl"
+        bad = self.tmp / "rows.checks.json"
+        bad.mkdir()
+        code, out, err = self._export(
+            self._args("--label-from", "review", "--output", str(path)),
+        )
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"Error: checks file {bad}: ", err)
+        self.assertFalse(path.exists())
+
+    def test_a_corrupt_checks_file_writes_no_row_to_stdout(self):
+        bad = self.tmp / CHECKS_FILENAME
+        bad.write_text("[1, 2]", encoding="utf-8")
+        previous = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            code, out, err = self._export(self._args("--label-from", "review"))
+        finally:
+            os.chdir(previous)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"Error: checks file {CHECKS_FILENAME}: ", err)
+        self.assertNotIn("AutoFA row written", err)
+        self.assertEqual(bad.read_text(encoding="utf-8"), "[1, 2]")
 
     def test_no_checks_file_without_label_from(self):
         path = self.tmp / "rows.jsonl"
