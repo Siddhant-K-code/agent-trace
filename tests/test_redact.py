@@ -132,6 +132,62 @@ class TestRedactValue(unittest.TestCase):
         self.assertNotIn("sk-abc", result)
 
 
+class TestUrlParameters(unittest.TestCase):
+    MARKER = redaction_marker("sensitive")
+
+    def test_sensitive_parameters(self):
+        for text in (
+            "https://api.example.com/v1?api_key={}",
+            "https://api.example.com/v1?user=ann&access_token={}&page=2",
+            "https://example.com/callback#access_token={}&token_type=bearer",
+            "curl 'https://example.com/?token={}' | jq .",
+            '{{"url": "https://example.com/?a=1\\u0026token={}\\u0026b=2"}}',
+            '<a href="https://example.com/?a=1&amp;token={}&amp;b=2">',
+            "postgresql://db/app?user=me&password={}",
+            "jdbc:postgresql://db/app?user=me&password={}&ssl=true",
+            "jdbc:sqlserver://db:1433;user=sa;Password={};encrypt=true",
+            "rediss://db:6379/0?password={}",
+            "https://a.example/?token={0} https://b.example/?a=1&Client-Secret={0}",
+        ):
+            with self.subTest(text=text):
+                secret = text.format("hunter2")
+                self.assertEqual(redact_value(secret), text.format(self.MARKER))
+                self.assertTrue(_contains_secret(secret))
+                self.assertFalse(_contains_secret(text.format(self.MARKER)))
+
+    def test_the_whole_value_is_redacted(self):
+        self.assertEqual(
+            redact_value("https://example.com/?password=a;b#c=d%26)&e=f"),
+            f"https://example.com/?password={self.MARKER}&e=f",
+        )
+
+    def test_a_token_with_its_own_pattern_keeps_its_marker(self):
+        token = "ghp" + "_" + "A" * 36
+        self.assertEqual(
+            redact_value(f"https://example.com/?token={token}&a=1"),
+            f"https://example.com/?token={redaction_marker('github-token')}&a=1",
+        )
+        # Only a part of this one matches a pattern.
+        self.assertEqual(
+            redact_value("https://example.com/?token=XY" + "a1" * 20 + "ZZ"),
+            f"https://example.com/?token={self.MARKER}",
+        )
+
+    def test_other_text_is_kept(self):
+        for text in (
+            "https://example.com/?page_token=abc&tokens=3&secretary=ann",
+            "https://example.com/?token=&password",
+            "https://example.com/token=abc/password",
+            "https://example.com/?q=password",
+            "https://example.com/ ?token=abc",
+            "find?token=abc",
+            "jdbc:sqlserver://db:1433;user=sa;encrypt=true",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(redact_value(text), text)
+                self.assertFalse(_contains_secret(text))
+
+
 class TestRedactData(unittest.TestCase):
     def test_redact_by_key_name(self):
         data = {"username": "alice", "password": "secret123"}
@@ -1087,6 +1143,11 @@ class TestPatternCost(unittest.TestCase):
             "short Slack app tokens": ("xapp" + "-1-" + "a" * 19 + " ") * (n // 27),
             "GitLab JWT headers": ("-gl" + "cbt-eyJ" + "a" * 10 + ".") * (n // 21),
             "dckr_pat_ run": ("dckr" + "_pat_") * (n // 9),
+            "URL parameters": "://" + "?token&token=" * (n // 13),
+            "URL separators": "://" + "?&#;" * (n // 4),
+            "URL starts": "://?a" * (n // 5),
+            "long URL parameter name": "://?" + "a" * n,
+            "escaped URL separators": "://" + "\\u0026a" * (n // 7),
             "short Docker tokens": ("-dckr" + "_pat_" + "a" * 26 + " ") * (n // 37),
         }
         for name, text in shapes.items():
