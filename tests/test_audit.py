@@ -139,6 +139,7 @@ class TestIsSensitive(unittest.TestCase):
             ".git-credentials",
             ".config/gh/hosts.yml",
             ".gnupg/private-keys-v1.d/0A1B.key",
+            ".gnupg/openpgp-revocs.d/0A1B.rev",
             ".gnupg/secring.gpg",
             "id_ecdsa",
             "id_dsa",
@@ -153,6 +154,40 @@ class TestIsSensitive(unittest.TestCase):
             for spelling in (path, "/home/me/" + path, windows_path):
                 with self.subTest(path=spelling):
                     self.assertTrue(_is_sensitive(spelling))
+
+    def test_files_that_control_capture(self):
+        for path in (
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".codex/config.toml",
+            ".codex/hooks.json",
+            ".cursor/hooks.json",
+            ".gemini/settings.json",
+            ".github/hooks/agent-strace.json",
+            ".copilot/hooks/agent-strace.json",
+            ".agent-strace.yaml",
+            ".agent-strace.yml",
+            ".agent-strace.json",
+            ".agent-strace-policy.json",
+            ".agent-scope.json",
+            ".config/agent-trace/settings.json",
+        ):
+            windows_path = "C:\\Users\\me\\" + path.replace("/", "\\")
+            for spelling in (path, "/home/me/" + path, windows_path):
+                with self.subTest(path=spelling):
+                    self.assertTrue(_is_sensitive(spelling))
+        for path in (
+            ".vscode/settings.json",
+            ".claude/commands/settings.md",
+            "src/hooks.json",
+            "config.toml",
+            ".codex/prompts/config.md",
+            ".github/hooks.md",
+            "agent-strace.json",
+        ):
+            for spelling in (path, "/home/me/repo/" + path):
+                with self.subTest(path=spelling):
+                    self.assertFalse(_is_sensitive(spelling))
 
     def test_files_named_like_credential_files(self):
         for path in (
