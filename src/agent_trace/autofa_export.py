@@ -342,10 +342,10 @@ def integrity_facts(
 ) -> dict[str, Any]:
     """Return the session's integrity facts that withhold a ``pass`` label.
 
-    The checks that produce them are not built yet: #839 (a retry that weakened
-    the tests) and #850 (whether a pass can be trusted). This is the one
-    function to extend; any fact it returns stops :func:`review_checks` from
-    labelling the row ``pass`` and is recorded in the row's checks.
+    The checks that produce them are not built yet (a retry that weakened the
+    tests, and whether a pass can be trusted). This is the one function to
+    extend; any fact it returns stops :func:`review_checks` from labelling the
+    row ``pass`` and is recorded in the row's checks.
     """
     return {}
 
