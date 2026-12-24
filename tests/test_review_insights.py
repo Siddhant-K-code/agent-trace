@@ -141,6 +141,21 @@ class TestInsights(unittest.TestCase):
                 # At-a-glance summary says 0 turns.
                 self.assertIn("at a glance: 0 turns", "\n".join(blocks))
 
+    def test_tool_calls_after_a_template_are_kept(self):
+        # Only the template prompt is left out; the tool calls after it still count.
+        events = [
+            _event(EventType.SESSION_START, 0, "start"),
+            _event(EventType.USER_PROMPT, 1, "tp1",
+                   prompt="This is an app-generated request for a suggested next user message. x"),
+            _event(EventType.TOOL_CALL, 2, "c1", tool_name="Bash", arguments={"command": "ls"}),
+            _event(EventType.TOOL_RESULT, 3, "r1", parent_id="c1", duration_ms=100, result="ok", exit_code=0),
+            _event(EventType.SESSION_END, 12, "end"),
+        ]
+        lead, blocks = insight_lines({"s1": (SessionMeta(), events)}, ["s1"],
+                                     [_health(provider="claude")])
+        self.assertIn("No prompts recorded. 1 tool call.", "\n".join(lead))
+        self.assertIn("at a glance: 0 turns, 1 tool call", "\n".join(blocks))
+
     def test_one_real_and_one_template_prompt_counts_one_turn(self):
         # One real prompt plus one app-generated template should count as 1 turn.
         events = [
@@ -179,6 +194,8 @@ class TestInsights(unittest.TestCase):
             _event(EventType.USER_PROMPT, 5, "tp1", prompt=template_prompt),
             _event(EventType.SESSION_END, 12, "end"),
         ]
+        lead, _ = insight_lines({"s1": (SessionMeta(), events)}, ["s1"], [])
+        self.assertIn("1 turn.", "\n".join(lead))
         view = build_view(events, content=True)
         prompted = sum(1 for t in view.turns if t.prompted)
         self.assertEqual(prompted, 2)
