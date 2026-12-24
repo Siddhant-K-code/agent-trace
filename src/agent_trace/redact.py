@@ -14,7 +14,7 @@ Patterns detected:
     sk_org_*, whsec_* (not the public pk_*), Google AIza*, GitLab glpat-*,
     glptt-*, gldt-*, glrt-*, glcbt-* and the other documented gl*- prefixes,
     npm_*, Hugging Face hf_*, HashiCorp Vault hvs.*, hvb.*, hvr.*,
-    Docker Hub dckr_pat_*, dckr_oat_*
+    Docker Hub dckr_pat_*, dckr_oat_*, PyPI pypi-*
   - Values under sensitive key names such as password or api_key, at any
     depth below the key
   - Connection strings: postgres://, mysql://, mongodb://, redis://, amqp://
@@ -422,6 +422,10 @@ SECRET_PATTERNS = [
     SecretPattern(
         "slack-token",
         re.compile(r"xwfp-(?<![A-Za-z0-9_-]xwfp-)[A-Za-z0-9-]{20,}"),
+    ),
+    SecretPattern(
+        "pypi-token",
+        re.compile(r"pypi-(?<![A-Za-z0-9_]pypi-)AgE[0-9A-Za-z_-]{50,}"),
     ),
     SecretPattern("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
     # The lookbehind sits after "sk-" so the regex keeps its literal prefix.
