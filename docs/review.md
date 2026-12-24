@@ -114,10 +114,14 @@ test_billing` fails, then `unittest test_search` passes. Validation is then
 `facts.unresolved_failures` lists the runner `label` and `session_id`. A pass
 of the same or broader tests clears the failure: a run with no targets covers
 the whole suite, a directory covers its files, a file covers its tests, and
-several passes add up. When the runs can't be compared, only the last run
-counts. That is the case when the directory, `-k` or `-m` differs, with
-`--lf`, `--ff`, `PYTEST_ADDOPTS` or any option agent-trace does not know, and
-for other runners. A check that passed before a later file
+several passes add up, and a pass with no `-k` or `-m` is broader than a
+failure with them. When the runs can't be compared, only the last run counts.
+That is the case when the later pass runs in another directory or adds or
+changes `-k` or `-m`, with `--lf`, `--ff`, `PYTEST_ADDOPTS` or any option
+agent-trace does not know, and for other runners. After a bare `pytest` fails,
+a pass on a directory clears it, since `testpaths` may point there. A failed
+run that started no tests never stays open: pytest exit 4 or 5, unittest exit
+5, exit 126 or 127, or no `pytest` module. A check that passed before a later file
 edit in any linked session is reported as `partial`. Runs and edits are ordered
 by when their result was recorded, or by the call when it has no single
 result. GitHub Copilot CLI starts tool calls in parallel batches, so an edit

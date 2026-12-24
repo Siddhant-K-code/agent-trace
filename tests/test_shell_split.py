@@ -11,7 +11,9 @@ from agent_trace.review import is_test_argv, is_test_command
 from agent_trace.shell_split import (
     command_segments,
     is_break,
+    is_literal_word,
     is_operator,
+    simple_commands,
     split_tokens,
     strip_comments,
     read_targets,
@@ -219,6 +221,61 @@ class TestShellSplit(unittest.TestCase):
         self.assertFalse(is_break(">"))
         self.assertTrue(is_break("&&\n"))
         self.assertFalse(is_operator("pytest"))
+
+
+class TestSimpleCommands(unittest.TestCase):
+    def test_words_and_the_separator_after_each_command(self):
+        cases = {
+            "": [],
+            "pytest tests/a.py": [(["pytest", "tests/a.py"], "")],
+            "cd app && pytest; ls": [(["cd", "app"], "&&"), (["pytest"], ";"), (["ls"], "")],
+            "pytest || true": [(["pytest"], "||"), (["true"], "")],
+            "pytest &": [(["pytest"], "&")],
+            "cd app\npytest": [(["cd", "app"], "\n"), (["pytest"], "")],
+            "pytest 'tests/my file.py'": [(["pytest", "tests/my file.py"], "")],
+        }
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(simple_commands(command), expected)
+
+    def test_redirects_and_fd_words_are_dropped(self):
+        cases = {
+            "pytest a.py 2>&1 | tail -3": [(["pytest", "a.py"], "|"), (["tail", "-3"], "")],
+            "pytest a.py > out.txt 2> err.txt": [(["pytest", "a.py"], "")],
+            "pytest < in.txt a.py": [(["pytest", "a.py"], "")],
+            "pytest a.py &> all.txt && ls": [(["pytest", "a.py"], "&&"), (["ls"], "")],
+        }
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(simple_commands(command), expected)
+
+    def test_uncertain_commands_give_none(self):
+        for command in (
+            "(cd app && pytest)",
+            "pytest $(cat targets)",
+            "pytest `cat targets`",
+            "if true; then pytest; fi",
+            "for t in a b; do pytest $t; done",
+            "{ pytest; ls; }",
+            "! pytest",
+            "ls && { pytest; }",
+            "pytest 'tests/a.py",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(simple_commands(command))
+
+    def test_compound_words_are_plain_arguments_after_the_first_word(self):
+        self.assertEqual(simple_commands("echo if done"), [(["echo", "if", "done"], "")])
+
+
+class TestIsLiteralWord(unittest.TestCase):
+    def test_only_words_the_shell_leaves_alone(self):
+        for word in ("tests/a.py", "tests.test_a", "my file.py", "a~b", "@args"):
+            with self.subTest(word=word):
+                self.assertTrue(is_literal_word(word))
+        for word in ("", "-k", "~/a.py", "$DIR/a.py", "`x`", "test_*.py", "test_?.py", "[ab].py", "{a,b}.py"):
+            with self.subTest(word=word):
+                self.assertFalse(is_literal_word(word))
 
 
 class TestIsTestCommand(unittest.TestCase):

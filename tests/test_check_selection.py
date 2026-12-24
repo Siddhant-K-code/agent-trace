@@ -64,6 +64,8 @@ class TestUncoveredFailures(_StoreCase):
             ("pytest tests/a", "pytest tests/ab"),
             ("pytest", "pytest tests/test_a.py"),
             ("pytest tests/test_a.py -k fast", "pytest tests/test_b.py -k fast"),
+            # A pass without the filter is compared by its targets.
+            ("pytest tests/test_a.py -k fast", "pytest tests/test_b.py"),
         ]
         for failed, passed in cases:
             with self.subTest(failed=failed, passed=passed):
