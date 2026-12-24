@@ -106,6 +106,18 @@ class TestRedactValue(unittest.TestCase):
         result = redact_value("https://alice:secret@example.com/path")
         self.assertEqual(result, f"https://{redaction_marker('basic-auth')}@example.com/path")
 
+    def test_url_password_without_user_name(self):
+        marker = redaction_marker("basic-auth")
+        for scheme in ("rediss", "valkey", "amqps", "https"):
+            with self.subTest(scheme=scheme):
+                self.assertEqual(
+                    redact_value(f"{scheme}://:hunter2@example.com:6380/0"),
+                    f"{scheme}://{marker}@example.com:6380/0",
+                )
+        for url in ("http://:8080/a@b", "https://example.com:8080/", "ssh://git@example.com/x"):
+            with self.subTest(url=url):
+                self.assertEqual(redact_value(url), url)
+
     def test_safe_string_unchanged(self):
         result = redact_value("hello world")
         self.assertEqual(result, "hello world")
@@ -688,6 +700,14 @@ class TestProviderKeys(unittest.TestCase):
         self.assert_redacted("//registry.npmjs.org/:_authToken=" + NPM_KEY,
                              "//registry.npmjs.org/:_authToken=" + redaction_marker("npm-token"))
 
+    def test_docker_token(self):
+        marker = redaction_marker("docker-token")
+        pat = "dckr" + "_pat_" + "A1b2_-" * 4 + "xyz"
+        oat = "dckr" + "_oat_" + "A1b2" * 8
+        self.assert_redacted("docker login -u me -p " + pat, "docker login -u me -p " + marker)
+        self.assert_redacted("DOCKER_TOKEN=" + oat, "DOCKER_TOKEN=" + marker)
+        self.assert_redacted("-" + pat, "-" + marker)
+
     def test_huggingface_token(self):
         marker = redaction_marker("huggingface-token")
         self.assert_redacted("HF_TOKEN=" + HF_KEY, "HF_TOKEN=" + marker)
@@ -700,6 +720,15 @@ class TestProviderKeys(unittest.TestCase):
                 token = "hv" + prefix + "A1b2_-" * reps
                 self.assert_redacted("VAULT_TOKEN=" + token, "VAULT_TOKEN=" + marker)
 
+    def test_pypi_token(self):
+        marker = redaction_marker("pypi-token")
+        for header in ("AgEIcHlwaS5vcmc", "AgENdGVzdC5weXBpLm9yZw"):
+            token = "pypi" + "-" + header + "A1b2_-" * 15
+            with self.subTest(header):
+                self.assert_redacted("TWINE_PASSWORD=" + token, "TWINE_PASSWORD=" + marker)
+        self.assert_redacted("pypi" + "-AgE" + "A1b2_" * 10, marker)
+        self.assert_redacted("-pypi" + "-AgE" + "A1b2_" * 10, "-" + marker)
+
     def test_prefix_inside_a_longer_identifier_is_kept(self):
         cases = (
             "risk_" + "live_" + STRIPE_BODY,
@@ -710,12 +739,16 @@ class TestProviderKeys(unittest.TestCase):
             "x" + GOOGLE_KEY,
             "x" + "gl" + "pat-" + "Ab_-" * 5,
             "x" + NPM_KEY,
+            "x" + "dckr" + "_pat_" + "A1b2_-" * 4 + "xyz",
+            "x" + "dckr" + "_oat_" + "A1b2" * 8,
             "a" + HF_KEY,
             "a" + "AS" + "IA" + "IOSFODNN7EXAMPLE",
             "a" + "hv" + "s." + "A1b2_-" * 16,
             "a" + SLACK_WORKFLOW_TOKEN,
             "a" + "xapp" + "-1-" + "Ab12" * 10,
             "a" + SLACK_REFRESH_TOKEN,
+            "xpypi" + "-AgE" + "A1b2_" * 10,
+            "pypi-release-notes",
         )
         for text in cases:
             with self.subTest(text):
@@ -731,12 +764,17 @@ class TestProviderKeys(unittest.TestCase):
             "gitlab 19": "gl" + "pat-" + "Ab_-" * 4 + "Q23",
             "npm 35": NPM_KEY[:-1],
             "npm 37": NPM_KEY + "Z",
+            "docker pat 26": "dckr" + "_pat_" + "A1b2_-" * 4 + "xy",
+            "docker pat 28": "dckr" + "_pat_" + "A1b2_-" * 4 + "xyzZ",
+            "docker oat 31": "dckr" + "_oat_" + "A1b2" * 7 + "A1b",
+            "docker oat 33": "dckr" + "_oat_" + "A1b2" * 8 + "Z",
             "huggingface 29": HF_KEY[:-3],
             "aws temp 15": "AS" + "IA" + "IOSFODNN7EXAMPL",
             "vault 23": "hv" + "s." + "A1b2" * 5 + "Q23",
             "slack app-level 19": "xapp" + "-1-" + "Ab12" * 4 + "Q23",
             "slack workflow 19": "xwfp" + "-" + "Ab12" * 4 + "Q23",
             "slack refresh 19": "xoxe" + "-1-" + "Ab12" * 4 + "Q23",
+            "pypi 49": "pypi" + "-AgE" + "A1b2_" * 9 + "A1b2",
         }
         for name, text in cases.items():
             with self.subTest(name):
@@ -748,6 +786,7 @@ class TestProviderKeys(unittest.TestCase):
         cases = {
             "google-api-key": "AI" + "za" + "Sy" + "key-" + "A1b2" * 7 + "Q",
             "gitlab-token": "gl" + "pat-" + "sk-" + "A1b2" * 6,
+            "pypi-token": "pypi" + "-AgE" + "key-" + "A1b2" * 15,
         }
         for kind, token in cases.items():
             with self.subTest(kind):
@@ -785,7 +824,7 @@ ANY_KEY_LABEL = re.compile(
     r"(?=-----(?:BEGIN|END) (PGP PRIVATE KEY BLOCK|(?:[A-Z0-9]+ ){0,8}PRIVATE KEY)-----)"
 )
 MAIN_JWT = re.compile(r"eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}")
-MAIN_BASIC_AUTH = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+)@")
+MAIN_BASIC_AUTH = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]*:[^/\s@]+)@")
 MAIN_TOKENS = {
     "anthropic-key": [r"sk-ant-[a-zA-Z0-9\-]{20,}"],
     "openai-key": [r"sk-[a-zA-Z0-9]{20,}"],
@@ -1014,6 +1053,7 @@ class TestPatternCost(unittest.TestCase):
             "hf_ run": ("hf" + "_") * (n // 3),
             "ASIA run": ("AS" + "IA") * (n // 4),
             "vault run": ("hv" + "s.") * (n // 4),
+            "pypi- run": ("pypi" + "-") * (n // 5),
             "-sk_live_ run": ("-sk_" + "live_") * (n // 9),
             "-sk_org_ run": ("-sk_" + "org_") * (n // 8),
             "short Stripe org keys": (
@@ -1032,6 +1072,8 @@ class TestPatternCost(unittest.TestCase):
             "xoxe.xapp- run": ("xoxe" + ".xapp-") * (n // 10),
             "short Slack app tokens": ("xapp" + "-1-" + "a" * 19 + " ") * (n // 27),
             "GitLab JWT headers": ("-gl" + "cbt-eyJ" + "a" * 10 + ".") * (n // 21),
+            "dckr_pat_ run": ("dckr" + "_pat_") * (n // 9),
+            "short Docker tokens": ("-dckr" + "_pat_" + "a" * 26 + " ") * (n // 37),
         }
         for name, text in shapes.items():
             with self.subTest(name):

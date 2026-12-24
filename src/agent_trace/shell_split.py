@@ -636,13 +636,66 @@ def _read_files(name: str, words: list[str]) -> list[str]:
     return files
 
 
-def _file_targets(command: str) -> tuple[list[str], list[str]]:
-    """Return ``(written, read)`` paths for :func:`write_targets` and :func:`read_targets`."""
+_SHELLS = frozenset({"sh", "bash", "zsh"})
+_PYTHON = re.compile(r"python[0-9.]*")
+# Options whose value is the next word.
+_SHELL_VALUES = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+_PYTHON_VALUES = frozenset({"-W", "-X"})
+_NODE_VALUES = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+    "--env-file", "--env-file-if-exists",
+})
+# Options that run no script file: they only check it, or take the code from
+# the command line, a module name or stdin.
+_NODE_NO_SCRIPT = frozenset({
+    "-c", "--check", "-e", "--eval", "-p", "--print", "-pe", "-", "-v", "--version", "-h", "--help",
+})
+_NO_SCRIPT = frozenset({"-", "--version", "--help"})
+
+
+def _run_files(words: list[str]) -> list[str]:
+    """Return the script file one simple command runs, if it names one."""
+    if not words:
+        return []
+    name = words[0].rsplit("/", 1)[-1]
+    if name in ("source", "."):
+        return words[1:2]
+    if name in _SHELLS:
+        takes_value, no_script, letters = _SHELL_VALUES, _NO_SCRIPT, "cns"
+    elif _PYTHON.fullmatch(name):
+        takes_value, no_script, letters = _PYTHON_VALUES, _NO_SCRIPT, "cmhV"
+    elif name == "node":
+        takes_value, no_script, letters = _NODE_VALUES, _NODE_NO_SCRIPT, ""
+    else:
+        # Without a slash the shell looks the name up in PATH.
+        return words[:1] if "/" in words[0] else []
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return words[index + 1:index + 2]
+        # ``-euo pipefail``: a cluster of shell options that ends in ``o``.
+        cluster = name in _SHELLS and re.fullmatch(r"[-+][A-Za-z]*[oO]", word)
+        if word in no_script:
+            return []
+        if not word.startswith(("-", "+")):
+            return [word]
+        joined_value = word[:2] in takes_value and not cluster
+        if word[0] == "-" and word[1] != "-" and not joined_value and set(letters) & set(word):
+            return []
+        index += 2 if cluster or word in takes_value else 1
+    return []
+
+
+def _file_targets(command: str) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+    """Return ``(written, read, steps)`` for :func:`write_targets`,
+    :func:`read_targets` and :func:`file_steps`."""
     tokens, parsed = _lex(command)
     if not parsed:
-        return [], []
+        return [], [], []
     written: list[str] = []
     read: list[str] = []
+    steps: list[tuple[str, str]] = []
     base: str | None = ""
     # Open ``(``, ``{``, ``if``, loops and ``case``: [kind, base when opened,
     # whether the compound command was piped into, whether a finished branch
@@ -662,7 +715,9 @@ def _file_targets(command: str) -> tuple[list[str], list[str]]:
         for word in targets:
             literal = _literal_path(word)
             path = _resolve(literal, at) if literal else None
-            if path and path not in seen[kind]:
+            if path and kind != "read":
+                steps.append(("write" if kind == "written" else "run", path))
+            if path and kind != "run" and path not in seen[kind]:
                 seen[kind].add(path)
                 found.append(path)
 
@@ -714,6 +769,7 @@ def _file_targets(command: str) -> tuple[list[str], list[str]]:
             if name in _READ_COMMANDS:
                 sources.extend(_read_files(name, command_words))
             add("read", sources, at)
+            add("run", _run_files(command_words), at)
             if name == "cd" and not (in_pipe or detached):
                 base = _cd_base(command_words, base)
         if first in (";;", ";&", ";;&"):
@@ -760,7 +816,7 @@ def _file_targets(command: str) -> tuple[list[str], list[str]]:
             words.append(token)
         index += 1
     finish("")
-    return written, read
+    return written, read, steps
 
 
 def write_targets(command: str) -> list[str]:
@@ -797,3 +853,18 @@ def read_targets(command: str) -> list[str]:
     ``grep``, ``sed``, ``awk`` and other tools are not read.
     """
     return _file_targets(command)[1]
+
+
+def file_steps(command: str) -> list[tuple[str, str]]:
+    """Return the files a command writes and runs, in order.
+
+    Each step is ``("write", path)`` for a :func:`write_targets` path or
+    ``("run", path)`` for a script file the command runs: ``sh``, ``bash``,
+    ``zsh``, ``python`` or ``node`` with a script operand, ``source FILE``,
+    ``. FILE``, and a command word with a slash such as ``./x``. A file can
+    appear more than once. Paths follow the same ``cd`` and literal-word rules
+    as :func:`write_targets`. ``bash -n`` and ``node --check`` only check a
+    script, so they are not runs. A script run through another command, such
+    as ``uv run x.py`` or ``xargs``, or read from stdin is not detected.
+    """
+    return _file_targets(command)[2]

@@ -15,9 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TextIO
 
-from .event_data import object_field, require_object_event_data, str_field
+from .event_data import edited_paths, object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType, TraceEvent
+from .own_scripts import OwnScriptRun, own_script_runs
 from .sensitive_paths import (  # noqa: F401  re-exported for callers and tests
     SENSITIVE_PATTERNS,
     _glob_match,
@@ -100,6 +101,8 @@ class AuditReport:
     total_tool_calls: int
     entries: list[AuditEntry]
     policy_loaded: bool
+    # Files the session wrote and later ran. Not a policy violation.
+    executed_own_scripts: list[OwnScriptRun] = field(default_factory=list)
 
     @property
     def allowed(self) -> list[AuditEntry]:
@@ -198,9 +201,9 @@ def _audit_event(
             ))
 
     # --- File write / edit ---
-    elif tool_name in ("write", "edit", "create"):
-        path = str(args.get("file_path") or args.get("path") or "")
-        if path:
+    # An edit that names no file falls through to the generic entry.
+    elif paths := edited_paths(event):
+        for path in paths:
             sensitive = _is_sensitive(path)
             if policy and (policy.file_write_allow or policy.file_write_deny):
                 if _glob_match(path, policy.file_write_deny):
@@ -284,7 +287,8 @@ def _audit_event(
 # Public API
 # ---------------------------------------------------------------------------
 
-# audit_session reads the data of every event of these types.
+# The policy check reads the data of every event of these types. own_script_runs
+# reads other types too, but skips data that is not an object.
 AUDIT_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL})
 
 
@@ -312,6 +316,7 @@ def audit_session(
         total_tool_calls=tool_call_count,
         entries=entries,
         policy_loaded=policy is not None,
+        executed_own_scripts=own_script_runs(events),
     )
 
 
@@ -357,6 +362,15 @@ def format_audit(report: AuditReport, out: TextIO = sys.stdout) -> None:
         w(f"🔐 Sensitive files accessed ({len(report.sensitive_accesses)}):\n")
         for e in report.sensitive_accesses:
             w(f"  {inert(e.action)}  (event #{e.event_index})\n")
+        w("\n")
+
+    if report.executed_own_scripts:
+        w(f"📜 Ran a script this session wrote ({len(report.executed_own_scripts)}):\n")
+        for run in report.executed_own_scripts:
+            changed = ", changed in between" if run.changed else ""
+            w(f"  {inert(run.path)}  "
+              f"(written in event #{run.written_index + 1} {inert(run.written_event_id)}, "
+              f"run in event #{run.run_index + 1} {inert(run.run_event_id)}{changed})\n")
         w("\n")
 
     if not report.denied and not report.sensitive_accesses:

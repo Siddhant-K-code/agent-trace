@@ -3695,6 +3695,22 @@ agent-strace audit [session-id] [--policy FILE] [--verify-chain]
 ```
 Check tool calls against a policy file. Flags sensitive file access even without a policy. Exits 1 on violations.
 
+These files count as sensitive, at any depth:
+
+| Kind | Files |
+|---|---|
+| Environment and secrets | `.env`, `.env.*`, `*.env`, `secrets.json`, `secrets.yaml`, `secrets.yml`, `secrets.toml`, `config/secrets*`, `*.token`, `*.password` |
+| Keys and keystores | `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `.ssh/*`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.gnupg/*` |
+| Cloud and infrastructure | `.aws/credentials`, `.aws/config`, `.config/gcloud/*`, `application_default_credentials.json`, `.kube/config`, `.docker/config.json`, `.vault-token`, `*.tfstate`, `*.tfstate.backup` |
+| Git and package registries | `.git-credentials`, `.config/gh/hosts.yml`, `.netrc`, `.npmrc`, `.pypirc` |
+| CI | `.github/workflows/*` |
+
+`audit` also lists the scripts the session wrote and then ran, with the event
+that first wrote the file, the event that ran it, and whether another write
+changed the file in between. It does not change the exit code. See
+[Scripts the session wrote and ran](review.md#scripts-the-session-wrote-and-ran)
+for what counts as a write and a run.
+
 `--verify-chain` checks the session's hash chain first, as [`verify`](#verify)
 does. If the chain is not intact, it prints the `verify` message, skips the
 policy audit and exits 1.

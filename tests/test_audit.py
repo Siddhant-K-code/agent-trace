@@ -130,6 +130,44 @@ class TestIsSensitive(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(_is_sensitive(path))
 
+    def test_credential_files_of_common_tools(self):
+        for path in (
+            ".docker/config.json",
+            ".kube/config",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            ".git-credentials",
+            ".config/gh/hosts.yml",
+            ".gnupg/private-keys-v1.d/0A1B.key",
+            ".gnupg/secring.gpg",
+            "id_ecdsa",
+            "id_dsa",
+            "release.jks",
+            "upload.keystore",
+            "application_default_credentials.json",
+            ".config/gcloud/credentials.db",
+            ".config/gcloud/legacy_credentials/me/adc.json",
+            ".vault-token",
+        ):
+            windows_path = "C:\\Users\\me\\" + path.replace("/", "\\")
+            for spelling in (path, "/home/me/" + path, windows_path):
+                with self.subTest(path=spelling):
+                    self.assertTrue(_is_sensitive(spelling))
+
+    def test_files_named_like_credential_files(self):
+        for path in (
+            "src/keystore.py",
+            "docs/kube/config.md",
+            "terraform/main.tf",
+            "docker/config.json",
+            "kube/config",
+            ".config/gh/config.yml",
+            "docs/id_ecdsa.md",
+        ):
+            for spelling in (path, "/home/me/repo/" + path):
+                with self.subTest(path=spelling):
+                    self.assertFalse(_is_sensitive(spelling))
+
 
 class TestCmdMatches(unittest.TestCase):
     def test_exact(self):
@@ -254,6 +292,67 @@ class TestSensitiveFileDetection(unittest.TestCase):
         report = audit_session(store, "sess1", policy_path="/nonexistent")
         self.assertFalse(report.entries[0].sensitive)
         tmp.cleanup()
+
+
+class TestEveryEditToolIsAFileWrite(unittest.TestCase):
+    PATCH = (
+        "*** Begin Patch\n*** Update File: src/a.py\n@@\n-a\n+b\n"
+        "*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch"
+    )
+
+    def _entries(self, tool_name, **arguments):
+        return self._entries_for(tool_name, arguments)
+
+    def _entries_for(self, tool_name, arguments):
+        store, tmp = _make_store([
+            _make_event(EventType.TOOL_CALL, 1.0, "sess1", tool_name=tool_name, arguments=arguments),
+        ])
+        self.addCleanup(tmp.cleanup)
+        policy = _write_policy({"files": {"write": {"allow": ["src/**"], "deny": [".env"]}}}, tmp.name)
+        report = audit_session(store, "sess1", policy_path=policy)
+        return [(e.action, e.verdict, e.sensitive) for e in report.entries]
+
+    def test_apply_patch_is_checked_for_each_file(self):
+        self.assertEqual(
+            self._entries("apply_patch", command=self.PATCH),
+            [("Write src/a.py", "allowed", False), ("Write .env", "denied", True)],
+        )
+
+    def test_a_patch_stored_as_text_is_checked(self):
+        self.assertEqual(
+            self._entries_for("apply_patch", self.PATCH),
+            [("Write src/a.py", "allowed", False), ("Write .env", "denied", True)],
+        )
+
+    def test_both_ends_of_a_move_are_checked(self):
+        patch = "*** Begin Patch\n*** Update File: src/a.py\n*** Move to: .env\n*** End Patch"
+        self.assertEqual(
+            self._entries("apply_patch", command=patch),
+            [("Write src/a.py", "allowed", False), ("Write .env", "denied", True)],
+        )
+
+    def test_an_edit_that_names_no_file_is_still_listed(self):
+        for tool_name in ("apply_patch", "Write"):
+            with self.subTest(tool_name=tool_name):
+                self.assertEqual(self._entries(tool_name), [(f"Tool: {tool_name}", "no_policy", False)])
+
+    def test_other_edit_tools_are_checked(self):
+        denied = [("Write .env", "denied", True)]
+        self.assertEqual(self._entries("MultiEdit", file_path=".env", edits=[]), denied)
+        self.assertEqual(self._entries("write_file", path=".env"), denied)
+        self.assertEqual(
+            self._entries("str_replace_based_edit_tool", command="create", path=".env"), denied,
+        )
+        self.assertEqual(
+            self._entries("NotebookEdit", notebook_path="src/a.ipynb"),
+            [("Write src/a.ipynb", "allowed", False)],
+        )
+
+    def test_an_editor_view_is_not_a_write(self):
+        self.assertEqual(
+            self._entries("str_replace_based_edit_tool", command="view", path=".env"),
+            [("Tool: str_replace_based_edit_tool", "no_policy", False)],
+        )
 
 
 class TestNetworkAccessCheck(unittest.TestCase):
