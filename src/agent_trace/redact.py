@@ -23,6 +23,8 @@ Patterns detected:
     Body lines that end in an END line with no BEGIN line are redacted too.
     Line numbers from cat -n or Claude Code output may start body lines.
   - Basic-auth URLs, JWTs, and hex strings of 40 or more characters
+  - URL parameters with a sensitive key name, such as ?api_key=* or
+    ;password=* in a JDBC URL
 
 Works on nested dicts and lists. Redacts values, not keys.
 """
@@ -342,6 +344,44 @@ def _replace_basic_auth(match: re.Match[str], marker: str) -> str:
     return match.group(0)
 
 
+# SQL Server puts a value with ";", a space or a quote in braces, where "}}" is
+# a "}". The limits, and the end at the next "={", keep the search fast when
+# the last "}" is missing.
+_BRACED = (
+    r"\{[^{}\r\n]{0,128}(?:(?:\}\}|(?<!=)\{)[^{}\r\n]{0,128}){0,8}\}"
+)
+# A URL after its scheme, up to a space, a quote or an escape. "\u0026" is the
+# "&" in the JSON that Go programs write.
+_URL_REST = re.compile(
+    r"://(?:;[A-Za-z][A-Za-z0-9_-]{0,40}=" + _BRACED + r"|[^\s\"'`<>\\]|\\u0026)+"
+)
+_URL_PARAMETER = re.compile(r"(?:[?&#;]|\\u0026)([A-Za-z][A-Za-z0-9_-]*)=")
+# A value runs up to the separator its parameter came after: "&" in a query or
+# a fragment, ";" in a JDBC URL.
+_QUERY_VALUE = re.compile(r"[^&\\]+")
+_SEMICOLON_VALUE = re.compile(_BRACED + r"[^;&\\]*|[^;&\\]+")
+_MARKER = re.compile(r"\[REDACTED:[a-z-]+\]")
+
+
+def _replace_url_parameters(match: re.Match[str], marker: str) -> str:
+    url = match.group(0)
+    parts: list[str] = []
+    last = pos = 0
+    while parameter := _URL_PARAMETER.search(url, pos):
+        # Go on right after the "=": the value of a parameter that is not
+        # sensitive can hold another one, as in ?next=https://b.example/?token=*.
+        pos = parameter.end()
+        if not _is_sensitive_key(parameter.group(1)):
+            continue
+        values = _SEMICOLON_VALUE if url[parameter.start()] == ";" else _QUERY_VALUE
+        value = values.match(url, pos)
+        if value is None or _MARKER.fullmatch(value.group(0)):
+            continue
+        parts += (url[last:pos], marker)
+        last = pos = value.end()
+    return "".join(parts) + url[last:]
+
+
 # Regex patterns that match secret-looking values. Order matters: each one
 # runs on the output of the one before.
 SECRET_PATTERNS = [
@@ -465,6 +505,10 @@ SECRET_PATTERNS = [
     SecretPattern("token", re.compile(r"token-[a-zA-Z0-9]{16,}")),
     SecretPattern("jwt", _JWT, replace=_replace_jwt),
     SecretPattern("hex-token", re.compile(r"[0-9a-f]{40,}")),
+    # Runs last, so a token with a pattern of its own keeps that marker.
+    SecretPattern(
+        "sensitive", _URL_REST, literal="://", replace=_replace_url_parameters
+    ),
 ]
 
 
