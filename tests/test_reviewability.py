@@ -57,6 +57,7 @@ from agent_trace.reviewability import (
     read_cognitive_debt,
     render_markdown,
     report_by_evidence_order,
+    review_session_findings,
     runner_summaries,
     strict_link_split,
     with_coverage,
@@ -3872,6 +3873,56 @@ class TestPayloadTrace(_StoreCase):
         self.assertEqual(
             scope["facts"]["ungrounded"], ["A\x1b]52;c;aWQK\x07B\x1b[2K C D\x9bE\u202eF"]
         )
+
+
+class TestReviewSessionFindings(_StoreCase):
+    """review_session_findings returns what `review SESSION --format json` grades."""
+
+    def _review_json(self, session_id: str) -> dict:
+        args = build_parser().parse_args(
+            ["--trace-dir", self.tmp.name, "review", session_id, "--format", "json"]
+        )
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()), \
+                patch("agent_trace.reviewability.current_branch", return_value=BRANCH):
+            cmd_review(args)
+        return json.loads(out.getvalue())
+
+    def _assert_same_findings(self, session_id: str) -> None:
+        findings = review_session_findings(self.store, session_id)
+        payload = self._review_json(session_id)
+        self.assertEqual([s["session_id"] for s in payload["sessions"]], [session_id])
+        self.assertEqual([f.name for f in findings], list(FINDINGS))
+        self.assertEqual(
+            [(f.name, f.status, f.confidence) for f in findings],
+            [(f["name"], f["status"], f["confidence"]) for f in payload["findings"]],
+        )
+
+    def test_matches_review_json_for_a_passing_session(self):
+        session_id = _good_session(self.store)
+        self._assert_same_findings(session_id)
+        findings = review_session_findings(self.store, session_id)
+        validation = next(f for f in findings if f.name == "validation")
+        self.assertEqual((validation.status, validation.confidence), ("present", "high"))
+
+    def test_matches_review_json_for_a_session_without_validation(self):
+        b = _Builder(self.store, "read0001aaaa")
+        b.prompt()
+        b.tool("Read", file_path=f"{CWD}/src/auth.py")
+        session_id = b.save()
+        self._assert_same_findings(session_id)
+        findings = review_session_findings(self.store, session_id)
+        validation = next(f for f in findings if f.name == "validation")
+        self.assertEqual(validation.status, "missing")
+
+    def test_matches_review_json_for_a_session_without_tool_calls(self):
+        b = _Builder(self.store, "notool000001")
+        b.prompt()
+        session_id = b.save()
+        self._assert_same_findings(session_id)
+        findings = review_session_findings(self.store, session_id)
+        validation = next(f for f in findings if f.name == "validation")
+        self.assertEqual(validation.status, "inconclusive")
 
 
 if __name__ == "__main__":

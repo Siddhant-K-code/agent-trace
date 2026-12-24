@@ -1992,6 +1992,17 @@ def build_report(
     return report
 
 
+def review_session_findings(store: TraceStore, session_id: str) -> tuple[Finding, ...]:
+    """Return the findings ``review SESSION`` grades for one session.
+
+    The session is linked explicitly, as ``review SESSION`` links it, so the
+    findings are the same deterministic rationale, scope, validation,
+    stewardship and evidence health findings.
+    """
+    report = build_report(store, [LinkedSession(session_id, "explicit")], Threshold())
+    return report.findings
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -3028,6 +3039,7 @@ __all__ = [
     "render_markdown",
     "report_by_evidence_order",
     "report_reads_ci",
+    "review_session_findings",
     "runner_summaries",
     "strict_link_split",
     "threshold_from_args",
