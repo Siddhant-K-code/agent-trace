@@ -173,6 +173,20 @@ class TestBuiltinRules(unittest.TestCase):
         self.assertNotIn(home, out)
         self.assertIn("~/", out)
 
+    def test_email_that_holds_username_or_hostname_replaced(self):
+        with patch("agent_trace.anonymize._get_username", return_value="alice"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="acme"):
+            rules = _build_builtin_rules()
+        for email in ("alice@corp.com", "alice.w@corp.com", "bob@acme.com"):
+            with self.subTest(email=email):
+                result = AnonymizationResult()
+                out = _apply_rules_to_string(f"mail {email} now", rules, result)
+                self.assertEqual(out, "mail <email> now")
+                self.assertEqual(result.rules_applied, {"email addresses": 1})
+        # The username and hostname are still replaced outside an address.
+        out = _apply_rules_to_string("alice on acme", rules, AnonymizationResult())
+        self.assertEqual(out, "<user> on <hostname>")
+
 
 # ---------------------------------------------------------------------------
 # _parse_custom_rules
