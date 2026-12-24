@@ -106,6 +106,18 @@ class TestRedactValue(unittest.TestCase):
         result = redact_value("https://alice:secret@example.com/path")
         self.assertEqual(result, f"https://{redaction_marker('basic-auth')}@example.com/path")
 
+    def test_url_password_without_user_name(self):
+        marker = redaction_marker("basic-auth")
+        for scheme in ("rediss", "valkey", "amqps", "https"):
+            with self.subTest(scheme=scheme):
+                self.assertEqual(
+                    redact_value(f"{scheme}://:hunter2@example.com:6380/0"),
+                    f"{scheme}://{marker}@example.com:6380/0",
+                )
+        for url in ("http://:8080/a@b", "https://example.com:8080/", "ssh://git@example.com/x"):
+            with self.subTest(url=url):
+                self.assertEqual(redact_value(url), url)
+
     def test_safe_string_unchanged(self):
         result = redact_value("hello world")
         self.assertEqual(result, "hello world")
@@ -799,7 +811,7 @@ ANY_KEY_LABEL = re.compile(
     r"(?=-----(?:BEGIN|END) (PGP PRIVATE KEY BLOCK|(?:[A-Z0-9]+ ){0,8}PRIVATE KEY)-----)"
 )
 MAIN_JWT = re.compile(r"eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}")
-MAIN_BASIC_AUTH = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+)@")
+MAIN_BASIC_AUTH = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]*:[^/\s@]+)@")
 MAIN_TOKENS = {
     "anthropic-key": [r"sk-ant-[a-zA-Z0-9\-]{20,}"],
     "openai-key": [r"sk-[a-zA-Z0-9]{20,}"],
