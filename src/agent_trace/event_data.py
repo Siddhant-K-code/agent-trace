@@ -325,6 +325,26 @@ def is_editor_view(event: TraceEvent, tool_name: str | None = None) -> bool:
     )
 
 
+def app_generated_prompt(event: TraceEvent) -> bool:
+    """Return True if *event* is a Codex app-generated USER_PROMPT.
+
+    The Codex app sends two template prompts that are not human turns:
+    a suggested-next-message request and a hyperpersonalized-suggestions
+    request.  A prompt that merely quotes one of those templates is not
+    app-generated: the check requires the template text to start the prompt.
+    """
+    if event.event_type != EventType.USER_PROMPT:
+        return False
+    if not isinstance(event.data, Mapping):
+        return False
+    text = event.data.get("prompt")
+    if not isinstance(text, str):
+        return False
+    return text.startswith(
+        "This is an app-generated request for a suggested next user message."
+    ) or (re.match(r"# Overview\s+Generate 0 to 3 hyperpersonalized suggestions", text) is not None)
+
+
 def is_edit(event: TraceEvent, tool_name: str | None = None) -> bool:
     """Return True if *event* writes, edits, creates or deletes the files it names.
 

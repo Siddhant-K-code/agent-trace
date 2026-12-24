@@ -29,6 +29,7 @@ from .html_view import (
     reason_sentence,
     session_tagline,
 )
+from .event_data import app_generated_prompt
 from .models import SessionMeta, TraceEvent
 from .pr_comment import _duration, _safe_code_text
 from .session_outcome import tool_result_status
@@ -106,8 +107,12 @@ def _sessions(
             continue
         # These are source events, so do not trust minimized packet fields
         # such as outcome or operation_ref. Markdown selects safe fields below.
-        view = build_view(events, content=True)
-        # The same length the session details block shows.
+        # Exclude app-generated prompts so turn counts match Stewardship's
+        # human_turns. The HTML view, replay and share show the full recording.
+        review_events = [e for e in events if not app_generated_prompt(e)]
+        view = build_view(review_events, content=True)
+        # The same length the session details block shows. Use the full event
+        # list so the session duration is not affected by filtering.
         seconds = _duration(meta, events)
         if seconds > 0:
             view.recorded_seconds = seconds
