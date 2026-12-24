@@ -190,10 +190,11 @@ def _shell_words(command: str) -> list[str]:
 def _has_glob(raw: str) -> bool:
     """Return whether the shell can replace this text of a URL with a file name.
 
-    Brackets after the user name are left to _HOST_PORT_RE, for ``[::1]``. The
-    marker of a redacted password counts too: the password may have held a glob.
+    Any bracket counts, also around an IPv6 address: unquoted, ``[::1]`` matches
+    a file named ``1``. The marker of a redacted password counts too: the
+    password may have held a glob.
     """
-    return "*" in raw or "?" in raw or "[" in raw.rpartition("@")[0]
+    return "*" in raw or "?" in raw or "[" in raw
 
 
 def _authority_host(authority: str) -> str | None:
@@ -237,7 +238,7 @@ def _extract_urls(text: str) -> list[str]:
 def _host_matches(host: str, allowed: str) -> bool:
     if allowed == "*":
         return True
-    if _authority_host(host) == host:
+    if _authority_host(host) == host and not _has_glob(host):
         return host == allowed or fnmatch.fnmatch(host, allowed)
     # Raw text of an uncertain host: no pattern matches it, and a glob never passes.
     return host == allowed and not _has_glob(host)

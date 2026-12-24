@@ -463,7 +463,7 @@ class TestNetworkAccessCheck(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertEqual(_extract_urls(command), ["api.example.com"])
-        self.assertEqual(_extract_urls("curl http://[::1]:8080/x"), ["[::1]"])
+        self.assertEqual(_extract_urls("curl http://[::1]:8080/x"), ["[::1]:8080"])
         self.assertEqual(_extract_urls("sed -i 's/http:/https:/g' a.txt"), [])
 
     def test_no_other_host_passes_as_an_allowed_one(self):
@@ -517,6 +517,22 @@ class TestNetworkAccessCheck(unittest.TestCase):
         for i, command in enumerate(commands):
             with self.subTest(command=command):
                 self.assertIn(float(i), denied)
+        tmp2.cleanup()
+
+    def test_an_ipv6_host_passes_no_rule_but_a_wildcard(self):
+        # After "mkdir -p https:/1", bash turns https://[::1]/ into https://1/.
+        events = [
+            _make_event(EventType.TOOL_CALL, 0.0, "sess1",
+                        tool_name="Bash", arguments={"command": "curl https://[::1]/"}),
+        ]
+        store, tmp2 = _make_store(events)
+        for allow, denied in ((["[::1]"], 1), (["[[]::1]"], 1), (["*"], 0)):
+            with self.subTest(allow=allow):
+                policy_path = _write_policy(
+                    {"network": {"deny_all": True, "allow": allow}}, self.tmp.name,
+                )
+                report = audit_session(store, "sess1", policy_path=policy_path)
+                self.assertEqual(len(report.denied), denied)
         tmp2.cleanup()
 
     def test_text_of_an_uncertain_host_has_no_password(self):

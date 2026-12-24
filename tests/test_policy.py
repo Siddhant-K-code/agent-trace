@@ -162,7 +162,8 @@ class TestObserveSession(unittest.TestCase):
         policy = Policy(network_deny_all=True, network_allow=allow)
         self.assertFalse(_url_allowed("api.github.com", policy))
         self.assertFalse(_url_allowed("evil.com", policy))
-        self.assertTrue(_url_allowed("[::1]", policy))
+        # Unquoted, the shell can turn [::1] into a one-character file name.
+        self.assertFalse(_url_allowed("[::1]", policy))
 
 
 class TestSuggestPolicy(unittest.TestCase):
