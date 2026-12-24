@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from .check_selection import uncovered_failures
 from .fileutil import write_atomic
 from .inert import inert
 from .pr_comment import (
@@ -695,7 +696,8 @@ def apply_crosscheck(
     validation does. *described_test* says the agent described a shell
     command as a test run; when no recognized test ran, it lowers a
     ``claimed_not_run`` outcome to low confidence. Only a ``ci_contradicts``
-    outcome changes the status: ``present`` becomes ``partial``. With no
+    outcome changes the status: ``present`` becomes ``partial``. A failure that
+    no later pass covered blocks ``ci_confirms``. With no
     claim, no session outcome and no CI read, the finding comes back
     unchanged.
     """
@@ -723,7 +725,7 @@ def apply_crosscheck(
         )
     elif session is not None:
         outcome = session
-    elif ci is not None and ci.state == "passed" and all_passed:
+    elif ci is not None and ci.state == "passed" and all_passed and not uncovered_failures(runs):
         runs_named = "the last runs in the review note" if noted else "the session's last test runs"
         outcome = ("ci_confirms", "high", f"CI on {ci.sha[:7]} passed, matching {runs_named}.")
     if claim is None and outcome is None and ci is None:

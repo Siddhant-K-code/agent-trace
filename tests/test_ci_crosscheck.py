@@ -647,6 +647,10 @@ def _pytest(b: _Builder, code: int | None) -> None:
         b.tool("Bash", result=f"exit_code: {code}", command="python -m pytest -q")
 
 
+def _suite(b: _Builder, name: str, code: int) -> None:
+    b.tool("Bash", result=f"exit_code: {code}", command=f"python -m unittest {name}")
+
+
 def _edit(b: _Builder) -> None:
     b.prompt("fix the bug in src/parser.py")
     b.tool("Edit", file_path="/work/repo/src/parser.py")
@@ -669,6 +673,16 @@ SEEDED = {
     "ranpass00002": ([_edit, lambda b: _pytest(b, 0)], GREEN, "ci_confirms", "high", "present"),
     "fixpass00001": ([_edit, lambda b: _pytest(b, 1), lambda b: _pytest(b, 0),
                       lambda b: _say(b, "Fixed it; 12 passed.")],
+                     GREEN, "ci_confirms", "high", "present"),
+    # A different suite passed after the failure, so CI does not match the session.
+    "hidden000001": ([_edit, lambda b: _suite(b, "test_billing", 1),
+                      lambda b: _suite(b, "test_search", 0)],
+                     GREEN, None, None, "partial"),
+    "hidden000002": ([_edit, lambda b: _suite(b, "test_billing", 1),
+                      lambda b: _suite(b, "test_search", 0)],
+                     RED, "ci_contradicts", "high", "partial"),
+    "rerun0000001": ([_edit, lambda b: _suite(b, "test_billing", 1),
+                      lambda b: _suite(b, "discover", 0)],
                      GREEN, "ci_confirms", "high", "present"),
     "norun0000001": ([_edit, lambda b: _say(b, "Done. All tests are passing.")],
                      None, "claimed_not_run", "medium", "missing"),

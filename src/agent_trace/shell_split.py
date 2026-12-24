@@ -488,6 +488,50 @@ _ABSOLUTE = re.compile(r"^(?:/|[A-Za-z]:/)")
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
+_COMPOUND_WORDS = frozenset(
+    {"!", "{", "}", "if", "then", "elif", "else", "fi", "for", "select", "while", "until", "do", "done", "case", "esac"}
+)
+
+
+def is_literal_word(word: str) -> bool:
+    """Return True for a word the shell does not expand (no ``$``, glob or ``~``)."""
+    return bool(word) and not word.startswith(("~", "-")) and not any(char in word for char in "$`*?[]{}")
+
+
+def simple_commands(command: str) -> list[tuple[list[str], str]] | None:
+    """Return ``(words, separator after)`` for a list of plain commands.
+
+    Redirects and their fd numbers and targets are left out. Returns None for
+    text that does not tokenize, or that holds a group, a compound command or
+    a command substitution, where the order and directory are not certain.
+    """
+    tokens, parsed = _lex(command.strip())
+    if not parsed or "$(" in command or "`" in command:
+        return None
+    commands: list[tuple[list[str], str]] = []
+    words: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if is_break(token):
+            if any(char in token for char in "()"):
+                return None
+            if words:
+                commands.append((words, token.strip("\n") or "\n"))
+                words = []
+        elif is_operator(token):
+            if index < len(tokens) and not is_operator(tokens[index]):
+                index += 1
+        elif not token.startswith(_FD_MARK):
+            if not words and token in _COMPOUND_WORDS:
+                return None
+            words.append(token)
+    if words:
+        commands.append((words, ""))
+    return commands
+
+
 def _literal_path(word: str) -> str | None:
     if not word or word == "-" or _UNRESOLVED.search(word):
         return None

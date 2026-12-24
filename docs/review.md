@@ -107,7 +107,21 @@ left out when no linked session captured them. See
 [`pr-comment`](commands.md#pr-comment).
 
 Validation uses the last run of each check across all linked sessions. Sessions
-are ordered by start time, then ID. A check that passed before a later file
+are ordered by start time, then ID. For `pytest` and `unittest`, an earlier
+failure also counts when a later pass left out some of its tests: `unittest
+test_billing` fails, then `unittest test_search` passes. Validation is then
+`partial`, the detail says an earlier failure was not rerun, and
+`facts.unresolved_failures` lists the runner `label` and `session_id`. A pass
+of the same or broader tests clears the failure: a run with no targets covers
+the whole suite, a directory covers its files, a file covers its tests, and
+several passes add up, and a pass with no `-k` or `-m` is broader than a
+failure with them. When the runs can't be compared, only the last run counts.
+That is the case when the later pass runs in another directory or adds or
+changes `-k` or `-m`, with `--lf`, `--ff`, `PYTEST_ADDOPTS` or any option
+agent-trace does not know, and for other runners. After a bare `pytest` fails,
+a pass on a directory clears it, since `testpaths` may point there. A failed
+run that started no tests never stays open: pytest exit 4 or 5, unittest exit
+5, exit 126 or 127, or no `pytest` module. A check that passed before a later file
 edit in any linked session is reported as `partial`. Runs and edits are ordered
 by when their result was recorded, or by the call when it has no single
 result. GitHub Copilot CLI starts tool calls in parallel batches, so an edit
@@ -394,7 +408,7 @@ only, not with lint, type or build checks.
 | `claimed_after_failure` | The agent said the tests passed after a test run failed, and no later run of that test passed. | `high` with an exit code, else `medium` |
 | `claimed_not_run` | The agent said the tests passed, and the session ran no test command. | `medium`, or `low` when the agent described a command as a test run |
 | `failed_then_opened` | The session's last run of a test failed, and the agent claimed nothing after it. | `high` with an exit code, else `medium` |
-| `ci_confirms` | With `--ci-checks`: CI passed, and every last test run in the session passed or a review note reports validation `present`. | `high` |
+| `ci_confirms` | With `--ci-checks`: CI passed, and every last test run in the session passed with no earlier failure left open, or a review note reports validation `present`. | `high` |
 
 When several apply, the first in the table wins. Only `ci_contradicts`
 changes the status. The others add a sentence to the detail, such as

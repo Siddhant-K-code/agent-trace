@@ -81,7 +81,7 @@ _WRAPPERS: tuple[tuple[str, ...], ...] = (
 )
 
 
-def _strip_prefixes(tokens: Sequence[str]) -> list[str]:
+def strip_prefixes(tokens: Sequence[str]) -> list[str]:
     tokens = list(tokens)
     while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
         tokens.pop(0)
@@ -153,7 +153,7 @@ def shell_shape(command: str) -> ShellShape:
 
 
 def segment_label(segment: Sequence[str]) -> tuple[str, str] | None:
-    tokens = [token.lower() for token in _strip_prefixes(segment)]
+    tokens = [token.lower() for token in strip_prefixes(segment)]
     if not tokens:
         return None
     if "/" in tokens[0] and not tokens[0].startswith("./"):
