@@ -147,6 +147,10 @@ class TestUrlParameters(unittest.TestCase):
             "jdbc:postgresql://db/app?user=me&password={}&ssl=true",
             "jdbc:sqlserver://db:1433;user=sa;Password={};encrypt=true",
             "rediss://db:6379/0?password={}",
+            # After a parameter that is not sensitive.
+            "https://app.example/cb?x=1#access_token={}",
+            "https://example.com/login?next=https://o.example/?token={}",
+            "https://example.com/p?a=1;password={}",
             "https://a.example/?token={0} https://b.example/?a=1&Client-Secret={0}",
         ):
             with self.subTest(text=text):
@@ -159,6 +163,18 @@ class TestUrlParameters(unittest.TestCase):
         self.assertEqual(
             redact_value("https://example.com/?password=a;b#c=d%26)&e=f"),
             f"https://example.com/?password={self.MARKER}&e=f",
+        )
+
+    def test_value_in_braces(self):
+        url = "jdbc:sqlserver://h;user=sa;password={};encrypt=true"
+        for value in ("{ab;cd}", "{my pass}", "{a}};b}", "{a{;b}", "{it's \"x\"}", "{" + "a" * 128 + "}", "{" + "}}" * 8 + "}"):
+            with self.subTest(value=value):
+                self.assertEqual(redact_value(url.format(value)), url.format(self.MARKER))
+        # Without the last brace it is a value like any other.
+        self.assertEqual(redact_value(url.format("{ab")), url.format(self.MARKER))
+        self.assertEqual(
+            redact_value("jdbc:sqlserver://h;app={my app};password=x y"),
+            f"jdbc:sqlserver://h;app={{my app}};password={self.MARKER} y",
         )
 
     def test_a_token_with_its_own_pattern_keeps_its_marker(self):
@@ -1147,6 +1163,11 @@ class TestPatternCost(unittest.TestCase):
             "URL separators": "://" + "?&#;" * (n // 4),
             "URL starts": "://?a" * (n // 5),
             "long URL parameter name": "://?" + "a" * n,
+            "open URL braces": "://h" + ";password={" * (n // 11),
+            "open URL braces with }}": "://h" + ";a={}}" * (n // 6),
+            "open URL braces with text and }}": "://h" + (";a={" + "b" * 40 + "}}") * (n // 46),
+            "open URL braces with {": "://h" + ";a={b{{{" * (n // 8),
+            "open braces of other URL parameters": "://h" + ";a={" * (n // 4),
             "escaped URL separators": "://" + "\\u0026a" * (n // 7),
             "short Docker tokens": ("-dckr" + "_pat_" + "a" * 26 + " ") * (n // 37),
         }

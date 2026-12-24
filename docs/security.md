@@ -59,7 +59,7 @@ Detected patterns:
 | Bearer tokens | `Bearer\s+[a-zA-Z0-9\-._~+/]+=*` |
 | Connection strings | `postgres://`, `mysql://`, `mongodb://`, `redis://`, `amqp://` |
 | Basic-auth URLs | `https://user:pass@example.com`, and a password without a user name as in `rediss://:pass@example.com` |
-| URL parameters | The value of a query, fragment or JDBC parameter with one of the key names below, such as `?api_key=*`, `#access_token=*` or `jdbc:sqlserver://host;password=*` |
+| URL parameters | In a URL with `://`, the value of a query, fragment or `;` parameter with one of the key names below, such as `?api_key=*`, `#access_token=*` or `jdbc:sqlserver://host;password=*`. A path without a scheme, as in `GET /api?token=*`, is not matched. |
 | `key-` values | `key-` followed by 16 or more letters or digits |
 | `token-` values | `token-` followed by 16 or more letters or digits |
 | Key-named values | A string value under one of these keys: `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `api-key`, `access_token`, `refresh_token`, `auth_token`, `authorization`, `credential`, `credentials`, `private_key`, `privatekey`, `client_secret`, `connection_string`, `database_url`, `db_url`, `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`. Key names match case-insensitively, and `-` counts as `_`. Every string under the key is replaced, at any depth: in a list, in a nested object, or in a list of objects. Numbers, booleans and `null` are kept. |
