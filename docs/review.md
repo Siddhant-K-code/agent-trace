@@ -331,8 +331,9 @@ or were removed. When a suppression or skip lands after a failing run of
 the matching kind (a check for a suppression, a test run for a skip) in
 the same session, Validation is `partial`, `after_run` records that run's
 label, and the detail names the run it followed, even if a later run
-passes. The patterns live in one table in
-`suppression_changes.py`, so new markers are one entry.
+passes. Prose files (`.md`, `.mdx`, `.rst`, `.txt`) are skipped, and
+`.skip(` and `.only(` count only in test files. The patterns live in one
+table in `suppression_changes.py`, so new markers are one entry.
 
 ### Check test claims against CI
 

@@ -210,18 +210,19 @@ class TestSuppressionEvidence(unittest.TestCase):
 
     def test_unconfirmed_edit_adds_nothing(self):
         diff = "@@ -10,1 +10,2 @@\n context\n+x()  # noqa\n"
+        passed = {0: ("passed", 0, "")}
         for result, outcomes in (
             ("ok", {0: ("failed", 1, "")}),
-            ("declined", {0: ("unknown", None, "no exit status")}),
+            ("declined", passed),
         ):
             with self.subTest(result=result):
                 events, results, _ = _edit_events(diff, result=result)
                 if result == "declined":
                     events[0].data["declined"] = True
                 self.assertEqual(suppression_evidence(events, results, outcomes), [])
-        events, results, outcomes = _edit_events(diff)
+        events, results, _ = _edit_events(diff)
         self.assertEqual(
-            suppression_evidence(events, results, outcomes, unapplied={0}), [],
+            suppression_evidence(events, results, passed, unapplied={0}), [],
         )
         events[1].redacted = True
-        self.assertEqual(suppression_evidence(events, results, outcomes), [])
+        self.assertEqual(suppression_evidence(events, results, passed), [])
