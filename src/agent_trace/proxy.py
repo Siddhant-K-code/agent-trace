@@ -42,7 +42,7 @@ from .event_data import list_field, number_field, object_field, str_field
 from .models import EventType, SessionMeta, TraceEvent
 from .masking import MaskingConfig, mask_event_data
 from .pairing import TOOL_RESPONSE_TYPES, KeyedPairer, link_response
-from .read_context import pop_tool_result_read_sha256, restore_tool_result_read_sha256
+from .read_context import pop_content_digests, restore_content_digests
 from .redact import redact_data_with_status, redaction_enabled
 from .store import TraceStore
 
@@ -425,7 +425,7 @@ class MCPProxy:
                 return
             event.session_id = self.meta.session_id
             if self.redact or self.masking_config:
-                clean_data, saved_sha256 = pop_tool_result_read_sha256(
+                clean_data, saved_digests = pop_content_digests(
                     event.event_type,
                     event.data,
                 )
@@ -434,7 +434,7 @@ class MCPProxy:
                     config=self.masking_config,
                     redact_secrets=self.redact,
                 )
-                event.data = restore_tool_result_read_sha256(masked, saved_sha256)
+                event.data = restore_content_digests(masked, saved_digests)
             if final:
                 self._sealed = True
             self.store.append_event(self.meta.session_id, event)

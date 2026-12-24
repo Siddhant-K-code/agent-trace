@@ -52,6 +52,12 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from .capture_settings import (
+    TOOL_ERROR_CHARS,
+    TOOL_OUTPUT_CHARS,
+    ToolOutputLimits,
+    load_tool_output_limits,
+)
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
 from .global_scope import (
@@ -71,9 +77,11 @@ from .models import (
 )
 from .pairing import hook_call_timestamp, link_response, match_hook_tool_call
 from .read_context import (
+    OUTPUT_CHARS_KEY,
+    OUTPUT_SHA256_KEY,
     extract_read_metadata,
-    pop_tool_result_read_sha256,
-    restore_tool_result_read_sha256,
+    pop_content_digests,
+    restore_content_digests,
 )
 from .redact import redact_data, redact_data_with_status, redaction_enabled
 from .store import (
@@ -495,10 +503,10 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
     endpoint = _get_remote_endpoint()
     if endpoint:
         if redaction_enabled() or metadata_only:
-            clean_data, saved_sha256 = pop_tool_result_read_sha256(event.event_type, event.data)
+            clean_data, saved_digests = pop_content_digests(event.event_type, event.data)
             redacted_data, changed = redact_data_with_status(clean_data)
             if changed:
-                event.data = restore_tool_result_read_sha256(redacted_data, saved_sha256)
+                event.data = restore_content_digests(redacted_data, saved_digests)
                 if not event.redacted:
                     sys.stderr.write("agent-strace: redacted secrets from trace event\n")
                 event.redacted = True
@@ -1774,21 +1782,29 @@ def _tool_output_text(tool_output: object) -> str:
         return str(tool_output)
 
 
-def _cut_tool_output(tool_output: object, failed: bool) -> str:
+def _cut_tool_output(tool_output: object, failed: bool, limit: int | None = None) -> str:
     """Return tool output as a result event stores it.
 
-    The output is text from :func:`_tool_output_text`. A failure keeps at
-    most 500 characters of it, a result at most 1000. Output within the
-    limit is stored unchanged. Longer output keeps its head and its tail
-    (60/40 split), joined by a cut-count marker and closed with the usual
-    ``... (truncated)`` suffix, so the final summary line a test runner
-    prints survives the cut while readers that distrust truncated output
-    still recognise it as truncated.
+    The output is text from :func:`_tool_output_text`, cut by
+    :func:`_cut_text`. Without a *limit*, a failure keeps at most 500
+    characters of it, a result at most 1000.
     """
     if failed and not tool_output:
         return "tool call failed"
-    output_str = _tool_output_text(tool_output)
-    limit = 500 if failed else 1000
+    if limit is None:
+        limit = TOOL_ERROR_CHARS if failed else TOOL_OUTPUT_CHARS
+    return _cut_text(_tool_output_text(tool_output), limit)
+
+
+def _cut_text(output_str: str, limit: int) -> str:
+    """Return *output_str* cut to at most *limit* characters.
+
+    Text within the limit is returned unchanged. Longer text keeps its head
+    and its tail (60/40 split), joined by a cut-count marker and closed with
+    the usual ``... (truncated)`` suffix, so the final summary line a test
+    runner prints survives the cut while readers that distrust truncated
+    output still recognise it as truncated.
+    """
     if len(output_str) > limit:
         suffix = "... (truncated)"
         budget = limit - len(suffix)
@@ -1807,6 +1823,22 @@ def _cut_tool_output(tool_output: object, failed: bool) -> str:
         tail = output_str[-tail_len:] if tail_len else ""
         output_str = f"{output_str[:head_len]}{marker}{tail}{suffix}"
     return output_str
+
+
+def _tool_output_limits(input_data: dict) -> ToolOutputLimits:
+    """Return the cut limits that the agent's working directory sets.
+
+    The config is read from the payload ``cwd``, where the store is, or
+    from the hook's own directory. A problem with it is printed, and the
+    default limit is used.
+    """
+    try:
+        limits = load_tool_output_limits(_payload_cwd(input_data) or ".")
+    except Exception:
+        return ToolOutputLimits()
+    for problem in limits.problems:
+        sys.stderr.write(f"agent-strace: {problem}\n")
+    return limits
 
 
 def _redact_tool_output_with_status(tool_output: object) -> tuple[object, bool]:
@@ -1837,7 +1869,12 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
                 or (isinstance(exit_code, int) and exit_code != 0)
             )
 
-    output_text = _cut_tool_output(tool_output, failed)
+    limits = _tool_output_limits(input_data)
+    limit = limits.error if failed else limits.result
+    # The whole output as text: the cut keeps part of it, and a cut event
+    # records its length and digest. None for a failure with no output.
+    full_text = None if failed and not tool_output else _tool_output_text(tool_output)
+    output_text = "tool call failed" if full_text is None else _cut_text(full_text, limit)
     # Redact the whole output before the cut: a key cut in half loses its END
     # line, and once an object is text its key names no longer mark the values
     # to redact. Metadata-only mode drops the content anyway.
@@ -1847,23 +1884,39 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     output_was_redacted: bool | None = None
     if store_redacts and not metadata_only:
         redacted_obj, output_was_redacted = _redact_tool_output_with_status(tool_output)
-        redacted_text = _cut_tool_output(redacted_obj, failed)
-        if redacted_text != output_text:
-            output_text = redacted_text
-            redacted_before_cut = True
+        if full_text is not None:
+            full_text = _tool_output_text(redacted_obj)
+            redacted_text = _cut_text(full_text, limit)
+            if redacted_text != output_text:
+                output_text = redacted_text
+                redacted_before_cut = True
 
     # Claude's plain pytest banner can consume the entire error preview.
     # Use only an intact diagnostic after checking the full output for secrets.
     if (failed and provider == "claude" and tool_name == "Bash" and store_redacts
             and not metadata_only and not _get_remote_endpoint() and output_was_redacted is False
             and input_data.get("is_interrupt") is False and isinstance(tool_output, str)
-            and 500 < len(tool_output) <= 64 * 1024 and "[REDACTED" not in tool_output):
+            and limit < len(tool_output) <= 64 * 1024 and "[REDACTED" not in tool_output):
         args = input_data.get("tool_input")
         command = args.get("command") if isinstance(args, dict) else None
         if isinstance(command, str) and re.fullmatch(r"(?:python3? -m )?pytest(?: [\w./:-]+)*", command):
             from .runner_summary import pytest_failure_preview
 
-            output_text = pytest_failure_preview(tool_output) or output_text
+            preview = pytest_failure_preview(tool_output)
+            if preview and len(preview) <= limit:
+                output_text = preview
+
+    # A cut keeps the length and SHA-256 of the whole output, so a reader can
+    # tell how much is missing and match a copy kept elsewhere. The digest is
+    # of the text this event redacted, so it is left out when content is
+    # dropped (metadata-only) or only the cut text is redacted later.
+    cut_fields: dict[str, Any] = {}
+    if full_text is not None and len(full_text) > limit:
+        cut_fields[OUTPUT_CHARS_KEY] = len(full_text)
+        if not metadata_only and (store_redacts or not redact):
+            cut_fields[OUTPUT_SHA256_KEY] = hashlib.sha256(
+                full_text.encode("utf-8", "surrogatepass"),
+            ).hexdigest()
 
     check_redaction = store_redacts or metadata_only
     # Pass output_was_redacted so secrets anywhere in large outputs (even past
@@ -1885,12 +1938,14 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
         event_data = {
             "tool_name": tool_name,
             "error": output_text,
+            **cut_fields,
         }
     else:
         event_type = EventType.TOOL_RESULT
         event_data = {
             "tool_name": tool_name,
             "result": output_text,
+            **cut_fields,
         }
         if read_meta is not None:
             event_data["read"] = read_meta
@@ -1901,8 +1956,8 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     event_data.update(attribution)
 
     if redact:
-        clean_data, saved_sha256 = pop_tool_result_read_sha256(event_type, event_data)
-        event_data = restore_tool_result_read_sha256(redact_data(clean_data), saved_sha256)
+        clean_data, saved_digests = pop_content_digests(event_type, event_data)
+        event_data = restore_content_digests(redact_data(clean_data), saved_digests)
 
     event = TraceEvent(
         event_type=event_type,

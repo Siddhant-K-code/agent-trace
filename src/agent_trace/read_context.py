@@ -32,35 +32,63 @@ _DIR_LISTING_PREFIXES = (
 )
 
 
-def pop_tool_result_read_sha256(
+# Set by hooks on a tool result or failure whose output was cut: the length,
+# in characters, and the SHA-256 of the whole output as text, after secret
+# redaction.
+OUTPUT_CHARS_KEY = "output_chars"
+OUTPUT_SHA256_KEY = "output_sha256"
+_DIGEST_EVENTS = (EventType.TOOL_RESULT, EventType.ERROR)
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None
+
+
+def pop_content_digests(
     event_type: EventType,
     data: Any,
-) -> tuple[Any, str | None]:
-    """Temporarily detach ``data['read']['sha256']`` on ``TOOL_RESULT`` events.
+) -> tuple[Any, tuple[str | None, str | None] | None]:
+    """Temporarily detach the content digests of an event's data.
 
-    Prevents the hex-token redactor from stripping a validated content digest
-    on a ``tool_result`` event without exempting arbitrary keys named ``read``.
-    Returns ``data`` itself, uncopied, when there is no digest to detach.
+    The hex-token redactor would strip them. They are ``read.sha256`` on a
+    ``tool_result`` event and ``output_sha256`` on a ``tool_result`` or
+    ``error`` event. Only a 64-digit lowercase hex value is detached, so
+    other keys, and other values under these keys, are redacted as usual.
+    Returns ``data`` itself, uncopied, and ``None`` when there is no digest.
     """
-    if event_type != EventType.TOOL_RESULT or not isinstance(data, Mapping):
+    if event_type not in _DIGEST_EVENTS or not isinstance(data, Mapping):
         return data, None
     read_meta = data.get("read")
-    if not isinstance(read_meta, Mapping):
-        return data, None
-    sha256 = read_meta.get("sha256")
-    if not isinstance(sha256, str) or _SHA256_RE.fullmatch(sha256) is None:
+    read_sha256 = None
+    if event_type == EventType.TOOL_RESULT and isinstance(read_meta, Mapping):
+        value = read_meta.get("sha256")
+        read_sha256 = value if _is_sha256(value) else None
+    output_sha256 = data.get(OUTPUT_SHA256_KEY)
+    output_sha256 = output_sha256 if _is_sha256(output_sha256) else None
+    if read_sha256 is None and output_sha256 is None:
         return data, None
     copied = dict(data)
-    new_read = dict(read_meta)
-    del new_read["sha256"]
-    copied["read"] = new_read
-    return copied, sha256
+    if read_sha256 is not None:
+        new_read = dict(read_meta)
+        del new_read["sha256"]
+        copied["read"] = new_read
+    if output_sha256 is not None:
+        del copied[OUTPUT_SHA256_KEY]
+    return copied, (read_sha256, output_sha256)
 
 
-def restore_tool_result_read_sha256(data: Any, sha256: str | None) -> Any:
-    """Restore a previously detached ``data['read']['sha256']`` value."""
-    if sha256 is not None and isinstance(data, dict) and isinstance(data.get("read"), dict):
-        data["read"]["sha256"] = sha256
+def restore_content_digests(
+    data: Any,
+    saved: tuple[str | None, str | None] | None,
+) -> Any:
+    """Restore the digests :func:`pop_content_digests` detached."""
+    if saved is None or not isinstance(data, dict):
+        return data
+    read_sha256, output_sha256 = saved
+    if read_sha256 is not None and isinstance(data.get("read"), dict):
+        data["read"]["sha256"] = read_sha256
+    if output_sha256 is not None:
+        data[OUTPUT_SHA256_KEY] = output_sha256
     return data
 
 
