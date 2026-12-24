@@ -532,6 +532,19 @@ class TestAuthorizationPrivacyAndDetectors(unittest.TestCase):
             self.assertNotIn(str(policy), json.dumps(report))
             self.assertNotIn("danger", json.dumps(provenance))
 
+    def test_retrospective_policy_checks_each_file_of_a_patch(self):
+        long_path = "/".join(["x"] * 2000)
+        for path, decision in (("src/a.py", "would_allow"), (".env", "would_deny"), (long_path, "not_covered")):
+            with self.subTest(decision=decision), tempfile.TemporaryDirectory() as directory:
+                store = _store(directory)
+                _append_call(store, 10, "call", tool_name="apply_patch", arguments={
+                    "changes": {"src/b.py": {"update": {}}, path: {"update": {}}},
+                })
+                policy = Path(directory) / "scope.json"
+                policy.write_text(json.dumps({"files": {"write": {"allow": ["src/**"], "deny": [".env"]}}}))
+                context = _report(store, policy_path=str(policy))["authorization_timeline"][0]["authorization"]
+                self.assertEqual(context["decision"], decision)
+
     def test_policy_complexity_is_bounded_for_rules_and_observed_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             store = _store(directory)

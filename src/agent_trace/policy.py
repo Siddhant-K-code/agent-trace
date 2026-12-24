@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from .event_data import object_field, require_object_event_data, str_field
+from .audit import edited_paths
+from .event_data import is_edit, object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType
 from .store import TraceStore
@@ -148,10 +149,8 @@ def observe_session(store: TraceStore, session_id: str) -> dict:
             if path and not path.startswith("/proc") and not path.startswith("/sys"):
                 files_read.append(path)
 
-        elif name in ("write", "edit", "create"):
-            path = str(args.get("file_path") or args.get("path") or "").strip()
-            if path:
-                files_written.append(path)
+        elif is_edit(event):
+            files_written.extend(path.strip() for path in edited_paths(event) if path.strip())
 
         elif name == "bash":
             cmd = str(args.get("command", "")).strip()

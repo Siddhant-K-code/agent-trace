@@ -15,9 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TextIO
 
-from .event_data import object_field, require_object_event_data, str_field
+from .event_data import event_paths, is_edit, object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType, TraceEvent
+from .pr_comment import _patch_targets
 from .sensitive_paths import (  # noqa: F401  re-exported for callers and tests
     SENSITIVE_PATTERNS,
     _glob_match,
@@ -159,6 +160,19 @@ def _url_allowed(host: str, policy: Policy) -> bool:
 # Per-event audit logic
 # ---------------------------------------------------------------------------
 
+def edited_paths(event: TraceEvent) -> list[str]:
+    """Return the files a tool call edits, whichever edit tool it used.
+
+    An ``apply_patch`` call edits every file its patch names. Shell commands
+    and other tools edit none here.
+    """
+    if not is_edit(event):
+        return []
+    if str_field(event.data, "tool_name", "").lower() == "apply_patch":
+        return _patch_targets(event)
+    return event_paths(event)
+
+
 def _audit_event(
     event: TraceEvent,
     index: int,
@@ -198,9 +212,8 @@ def _audit_event(
             ))
 
     # --- File write / edit ---
-    elif tool_name in ("write", "edit", "create"):
-        path = str(args.get("file_path") or args.get("path") or "")
-        if path:
+    elif is_edit(event):
+        for path in edited_paths(event):
             sensitive = _is_sensitive(path)
             if policy and (policy.file_write_allow or policy.file_write_deny):
                 if _glob_match(path, policy.file_write_deny):

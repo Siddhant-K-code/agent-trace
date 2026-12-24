@@ -256,6 +256,46 @@ class TestSensitiveFileDetection(unittest.TestCase):
         tmp.cleanup()
 
 
+class TestEveryEditToolIsAFileWrite(unittest.TestCase):
+    PATCH = (
+        "*** Begin Patch\n*** Update File: src/a.py\n@@\n-a\n+b\n"
+        "*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch"
+    )
+
+    def _entries(self, tool_name, **arguments):
+        store, tmp = _make_store([
+            _make_event(EventType.TOOL_CALL, 1.0, "sess1", tool_name=tool_name, arguments=arguments),
+        ])
+        self.addCleanup(tmp.cleanup)
+        policy = _write_policy({"files": {"write": {"allow": ["src/**"], "deny": [".env"]}}}, tmp.name)
+        report = audit_session(store, "sess1", policy_path=policy)
+        return [(e.action, e.verdict, e.sensitive) for e in report.entries]
+
+    def test_apply_patch_is_checked_for_each_file(self):
+        self.assertEqual(
+            self._entries("apply_patch", command=self.PATCH),
+            [("Write src/a.py", "allowed", False), ("Write .env", "denied", True)],
+        )
+
+    def test_other_edit_tools_are_checked(self):
+        denied = [("Write .env", "denied", True)]
+        self.assertEqual(self._entries("MultiEdit", file_path=".env", edits=[]), denied)
+        self.assertEqual(self._entries("write_file", path=".env"), denied)
+        self.assertEqual(
+            self._entries("str_replace_based_edit_tool", command="create", path=".env"), denied,
+        )
+        self.assertEqual(
+            self._entries("NotebookEdit", notebook_path="src/a.ipynb"),
+            [("Write src/a.ipynb", "allowed", False)],
+        )
+
+    def test_an_editor_view_is_not_a_write(self):
+        self.assertEqual(
+            self._entries("str_replace_based_edit_tool", command="view", path=".env"),
+            [("Tool: str_replace_based_edit_tool", "no_policy", False)],
+        )
+
+
 class TestNetworkAccessCheck(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
