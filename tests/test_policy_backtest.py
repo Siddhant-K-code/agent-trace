@@ -260,6 +260,19 @@ class TestNetworkBacktest(PolicyBacktestTestCase):
         self.assertEqual(by_label["deny: network *"].would_block, 1)
         self.assertEqual(by_label["default (no rule matched)"].would_allow, 1)
 
+    def test_a_pattern_does_not_allow_a_host_the_shell_can_change(self):
+        policy = self.write_policy("network.json", {
+            "network": {"deny_all": True, "allow": ["*.example.com"]},
+        })
+        self.add_session("network", NOW - 1, [
+            _tool("Bash", command='curl "https://api.example.com"'),
+            _tool("Bash", command="curl https://$X.example.com/"),
+        ])
+
+        report = backtest_policy(self.store, policy, now=NOW)
+
+        self.assertEqual([call.verdict for call in report.calls], ["allowed", "denied"])
+
 
 class TestPolicyDiff(PolicyBacktestTestCase):
     def test_diff_uses_one_snapshot_when_active_session_grows(self):

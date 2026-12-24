@@ -141,25 +141,95 @@ def _cmd_matches(cmd: str, patterns: list[str]) -> bool:
     return False
 
 
-# The host of a URL in a shell command: after a user name and password, before a
-# port, and without the quote or shell operator that ends the URL.
-_URL_HOST_RE = re.compile(
-    r"https?://(?:[^/?#\s\"'`]*@)?(\[[0-9A-Fa-f:.]+\]|[^/?#\s\"'`;|&<>()\\:@]+)"
+# One piece of a shell word: single-quoted, double-quoted, escaped or plain text.
+# Then what separates words, and a quote or backslash that has no partner.
+_SHELL_PIECE_RE = re.compile(
+    r"""'([^']*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|\\(.)|([^\s;|&<>()'"\\]+)|([\s;|&<>()]+)|(.)""",
+    re.DOTALL | re.ASCII,
 )
+# Syntax that _shell_words does not follow, with comments and "$(...)".
+_SHELL_UNFOLLOWED_RE = re.compile(r"`|\$[{'\"]|<<")
+
+# curl also accepts a third slash.
+_URL_START_RE = re.compile(r"https?:///?")
+_RAW_HOST_RE = re.compile(r"[^/\s]*", re.ASCII)
+_AUTHORITY_RE = re.compile(r"[^/?#\s]*", re.ASCII)
+_UNQUOTED_RE = re.compile(r"[^;|&<>()]*")
+# Text the shell or curl can still turn into something else.
+_UNRESOLVED_RE = re.compile(r"""["'`\\${}]""")
+_HOST_PORT_RE = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[^\[\]:]+)(?::[0-9]*)?")
+
+
+def _shell_words(command: str) -> list[str]:
+    """Split ``command`` into words and remove the quotes, as a shell does.
+
+    Return the command itself as the only word if it holds syntax that this
+    function does not follow. Its quotes then stay in the text.
+    """
+    if _SHELL_UNFOLLOWED_RE.search(command):
+        return [command]
+    words: list[str] = []
+    word: list[str] = []
+    for piece in _SHELL_PIECE_RE.finditer(command):
+        single, double, escaped, plain, separator, unclosed = piece.groups()
+        comment = plain and plain.startswith("#") and not word
+        if unclosed or comment or (double and "$(" in double):
+            return [command]
+        if separator:
+            words.append("".join(word))
+            word = []
+        elif double is not None:
+            word.append(re.sub(r"\\(?:\n|([\"\\$`]))", r"\1", double))
+        elif escaped != "\n":  # A backslash before a line break joins the lines.
+            word.append(single or escaped or plain or "")
+    words.append("".join(word))
+    return words
+
+
+def _authority_host(authority: str) -> str | None:
+    """Return the host of ``user:password@host:port``, or None if it is not certain."""
+    if _UNRESOLVED_RE.search(authority):
+        return None
+    match = _HOST_PORT_RE.fullmatch(authority.rpartition("@")[2])
+    return match.group(1) if match else None
 
 
 def _extract_urls(text: str) -> list[str]:
-    """Return the host of each http or https URL in ``text``, without a port."""
-    return _URL_HOST_RE.findall(text)
+    """Return the host of each http or https URL in a shell command, without a port.
+
+    A URL whose host is not certain gives its raw text without the password, which
+    no allow rule matches by accident. A shell operator ends a URL, but not inside quotes. If
+    that makes a difference, both hosts are returned and both must be allowed.
+    """
+    hosts: list[str] = []
+    for word in _shell_words(text):
+        for start in _URL_START_RE.finditer(word):
+            raw = _RAW_HOST_RE.match(word, start.end()).group()
+            if not raw:
+                continue
+            user, at, host = raw.rpartition("@")
+            if ":" in user:
+                raw = user.partition(":")[0] + ":" + at + host
+            quoted = _AUTHORITY_RE.match(word, start.end()).group()
+            unquoted = _UNQUOTED_RE.match(quoted).group()
+            hosts.append(_authority_host(unquoted) or raw)
+            rest = quoted[len(unquoted):]
+            if rest and (start.start() == 0 or re.search(r"[@.]", rest) or _UNRESOLVED_RE.search(rest)):
+                hosts.append(_authority_host(quoted) or raw)
+    return hosts
+
+
+def _host_matches(host: str, allowed: str) -> bool:
+    if host == allowed or allowed == "*":
+        return True
+    # A pattern such as *.example.com must not match the raw text of an uncertain host.
+    return _authority_host(host) == host and fnmatch.fnmatch(host, allowed)
 
 
 def _url_allowed(host: str, policy: Policy) -> bool:
     if not policy.network_deny_all:
         return True
-    return any(
-        fnmatch.fnmatch(host, allowed) or host == allowed
-        for allowed in policy.network_allow
-    )
+    return any(_host_matches(host, allowed) for allowed in policy.network_allow)
 
 
 # ---------------------------------------------------------------------------
