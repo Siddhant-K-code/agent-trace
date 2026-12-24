@@ -151,10 +151,18 @@ def _check_directories(event: TraceEvent, cwd: str | None) -> list[str | None]:
         if isinstance(value := arguments.get(key), str) and value.strip()
     ), "")
     directory: str | None = os.path.join(cwd or os.getcwd(), given.strip())
+    # Splitting drops the backslashes of an unquoted Windows path.
+    if os.sep == "\\" and _names_other_repository(
+        [word.replace('"', "").replace("'", "") for word in command.split() if os.sep in word], directory
+    ):
+        return [None]
     commands = simple_commands(command)
     if commands is None:
         background = any(map(_BACKGROUND.search, shape.operators))
-        elsewhere = any(_names_other_repository(words, directory) for words in shape.segments if segment_label(words))
+        elsewhere = any(
+            _names_other_repository(strip_prefixes(words)[1:], directory)
+            for words in shape.segments if segment_label(words)
+        )
         return [None if background or elsewhere or _CHANGES_DIRECTORY.search(command) else directory]
     found: list[str | None] = []
     previous = ""
@@ -177,7 +185,8 @@ def _check_directories(event: TraceEvent, cwd: str | None) -> list[str | None]:
             directory = None
         elif segment_label(words):
             here = None if (
-                background or directory is None or _names_other_repository(words, directory)
+                background or directory is None
+                or _names_other_repository(strip_prefixes(words)[1:], directory)
             ) else os.path.normpath(directory)
             if here not in found:
                 found.append(here)
@@ -197,12 +206,12 @@ def _swaps_code(segment: Sequence[str]) -> bool:
     return index < len(words) and words[index] in _GIT_SWAPS
 
 
-def _names_other_repository(segment: Sequence[str], directory: str) -> bool:
-    """Return True for a check of another repository, such as ``go test -C ../other``."""
+def _names_other_repository(words: Sequence[str], directory: str) -> bool:
+    """Return True for a path in another repository, as in ``go test -C ../other``."""
     root = git_root(Path(os.path.realpath(directory)))
-    for word in strip_prefixes(segment)[1:]:
+    for word in words:
         path = word.rpartition("=")[2]
-        if "/" in path or path == "..":
+        if "/" in path or os.sep in path or path == "..":
             other = git_root(Path(os.path.realpath(os.path.join(directory, path))))
             if other is not None and other != root:
                 return True

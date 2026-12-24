@@ -423,7 +423,7 @@ class TestCheckDirectories(unittest.TestCase):
     def test_a_path_in_another_repository(self):
         for name in ("one", "one/worktrees/two", "three"):
             os.makedirs(os.path.join(self.root, name, ".git"))
-        other = os.path.join(self.root, "three")
+        other = Path(self.root, "three").as_posix()
         for command, expected in {
             "go test -C ../three ./...": [None],
             f"pytest {other}/tests/test_a.py::test_b": [None],
@@ -432,6 +432,22 @@ class TestCheckDirectories(unittest.TestCase):
             "echo $(date); pytest ../three": [None],
             "pytest tests/test_a.py --basetemp=/tmp/x --junitxml=../report.xml": ["one"],
             f"{other}/.venv/bin/python -m pytest": ["one"],
+        }.items():
+            with self.subTest(command=command):
+                self.assertEqual(self.directories(command, cwd="one"), expected)
+
+    @unittest.skipUnless(os.name == "nt", "backslashes separate Windows paths")
+    def test_a_windows_path_in_another_repository(self):
+        for name in ("one", "three"):
+            os.makedirs(os.path.join(self.root, name, ".git"))
+        other = os.path.join(self.root, "three")
+        for command, expected in {
+            f"pytest {other}\\tests": [None],
+            f'pytest "{other}\\tests"': [None],
+            "pytest ..\\three\\tests\\test_a.py::test_b": [None],
+            "go test -C ..\\three ./...": [None],
+            "cargo test --manifest-path=..\\three\\Cargo.toml": [None],
+            "pytest tests\\test_a.py": ["one"],
         }.items():
             with self.subTest(command=command):
                 self.assertEqual(self.directories(command, cwd="one"), expected)
@@ -528,6 +544,7 @@ class TestHooks(RepoCase):
         self.assertUnavailable("git_error", call.data["code_state"])
         self.assertNotIn("code_state", result.data)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot remove the current directory")
     def test_the_call_is_kept_when_the_directory_is_gone(self):
         with patch.dict(os.environ, {"AGENT_TRACE_DIR": str(self.traces)}), \
                 patch.object(os, "getcwd", side_effect=FileNotFoundError):
