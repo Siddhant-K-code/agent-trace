@@ -209,6 +209,26 @@ class TestScoreFilesScoped(unittest.TestCase):
         result = score_files_scoped(events, allowed_paths=["src/"])
         self.assertAlmostEqual(result.score, 0.5)
 
+    def test_other_tools_with_a_path_do_not_raise_the_score(self):
+        events = self._write_events(["src/ok.py", "/etc/bad"])
+        events += [
+            _make_event(EventType.TOOL_CALL, 2.0 + i, "s1",
+                        tool_name="Grep", arguments={"pattern": "x", "path": "src/"})
+            for i in range(8)
+        ]
+        result = score_files_scoped(events, allowed_paths=["src/"], threshold=0.8)
+        self.assertAlmostEqual(result.score, 0.5)
+        self.assertFalse(result.passed)
+
+    def test_path_argument_counts_as_a_file_operation(self):
+        events = [
+            _make_event(EventType.TOOL_CALL, float(i), "s1",
+                        tool_name="view", arguments={"path": p})
+            for i, p in enumerate(["src/a.py", "src/b.py", "src/c.py", "/etc/bad"])
+        ]
+        result = score_files_scoped(events, allowed_paths=["src/"])
+        self.assertAlmostEqual(result.score, 0.75)
+
     def test_report_passed_failed_are_live(self):
         from agent_trace.eval.runner import EvalReport
         from agent_trace.eval.scorers import ScoreResult
