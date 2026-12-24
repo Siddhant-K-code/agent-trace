@@ -320,6 +320,19 @@ Missing evidence, including truncated output or an edit without line
 numbers, yields no advisory. Silence does not establish that an assertion
 survived. The old assertion may also have been incorrect or covered elsewhere.
 
+### Added suppressions and test skips
+
+A completed edit can also add a lint or type suppression (`# noqa`,
+`# type: ignore`, `@ts-ignore`, `eslint-disable`, and similar) or a test
+skip (`pytest.mark.skip`, `.skip(`, `t.Skip(`, and similar). Validation
+lists each added marker in `facts.suppressions` with its file, line, kind
+and marker, never the code, and ignores markers that were already there
+or were removed. When a suppression or skip lands after a failing run of
+the matching kind (a check for a suppression, a test run for a skip),
+Validation is `partial` and the detail names the run it followed, even
+if a later run passes. The patterns live in one table in
+`suppression_changes.py`, so new markers are one entry.
+
 ### Check test claims against CI
 
 An agent often ends a session by saying the tests pass. Validation compares

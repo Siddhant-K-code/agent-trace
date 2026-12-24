@@ -136,6 +136,7 @@ from .session_paths import (
 )
 from .assertion_changes import assertion_notice
 from .runner_summary import NoPass, retry_notice, summary_evidence
+from .suppression_changes import suppression_evidence
 from .session_outcome import retry_evidence, tool_result_status as _result_status
 from .validation_commands import (
     _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
@@ -1173,6 +1174,9 @@ def _validation(
         return finding, [], None, 0
     runs: list[dict[str, Any]] = []
     writes: list[tuple[tuple[float, int, int], str]] = []
+    # (completion key, fact) for each suppression or skip a recorded edit
+    # adds. Ordered against the runs below; never holds code text.
+    suppressions: list[tuple[tuple[float, int, int], dict[str, Any]]] = []
     claim: Claim | None = None
     shell_calls = 0
     tool_calls = 0
@@ -1181,6 +1185,12 @@ def _validation(
         outcomes, results = _call_outcomes(session.events)
         retries = retry_evidence(session.events, results)
         unapplied = _unapplied_patches(session.events)
+        for edit_index, fact in suppression_evidence(
+            session.events, results, outcomes, cwd, unapplied=unapplied,
+        ):
+            done = results.get(edit_index, edit_index)
+            key = (float(session.events[done].timestamp), rank, done)
+            suppressions.append((key, fact))
         logs = RunnerLogs(cwd)
         pending: dict[int, tuple[dict[str, Any], int]] = {}
         for index, event in enumerate(session.events):
@@ -1282,8 +1292,23 @@ def _validation(
                        summary_from_log=True, reason="")
 
     source = "shell tool calls and linked results inside the session (not CI)"
+    runs.sort(key=lambda item: item["key"])
+    suppressions.sort(key=lambda item: item[0])
+    for key, fact in suppressions:
+        # A suppression matches check runs and a skip matches test runs.
+        # Name the latest failing run of that kind before the edit landed,
+        # so a pass bought by silencing it is visible in the facts.
+        kind = "test" if fact["kind"] == "skip" else "check"
+        earlier = [
+            run for run in runs
+            if run["outcome"] == "failed" and run["kind"] == kind and run["key"] < key
+        ]
+        fact["after_run"] = earlier[-1]["label"] if earlier else None
+
     if not runs:
         facts = {"runs": [], "shell_commands": shell_calls, "writes_after_last_run": 0}
+        if suppressions:
+            facts["suppressions"] = [fact for _, fact in suppressions]
         if tool_calls:
             detail = (
                 f"No known test or check command among "
@@ -1323,6 +1348,8 @@ def _validation(
         "shell_commands": shell_calls,
         "writes_after_last_run": sum(1 for key, _ in writes if key > last_key),
     }
+    if suppressions:
+        facts["suppressions"] = [fact for _, fact in suppressions]
 
     def describe(run: dict[str, Any]) -> str:
         if run["outcome"] == "unknown":
@@ -1341,6 +1368,8 @@ def _validation(
         source += " including a later log read"
     if any("assertion_change" in run for run in final):
         source += "; runner diagnostics and a recorded test edit"
+    if suppressions:
+        source += "; recorded file edits"
 
     detail = "Last run: " + "; ".join(describe(run) for run in final) + "."
     for run in final:
@@ -1353,7 +1382,16 @@ def _validation(
         detail += " Files changed after the last run of: " + ", ".join(
             f"{run['label']} ({_plural(run['changed_after'], 'file')})" for run in stale
         ) + "."
-    if all(run["outcome"] == "passed" for run in final) and not stale:
+    followed = [fact for _, fact in suppressions if fact["after_run"]]
+    if followed:
+        noun = "suppression or skip" if len(followed) == 1 else "suppressions or skips"
+        named = ", ".join(
+            f"{fact['file']}:{fact['line']} ({fact['marker']}) after a failing "
+            f"{fact['after_run']} run"
+            for fact in followed
+        )
+        detail += f" {len(followed)} {noun} added after a failing run: {named}."
+    if all(run["outcome"] == "passed" for run in final) and not stale and not followed:
         exact = all(run["exit_code"] is not None for run in final)
         finding = Finding(
             "validation", "present", "high" if exact else "medium", source, detail, facts,

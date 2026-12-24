@@ -1,0 +1,166 @@
+"""Suppressions and skips recorded edits add. No provider or network access."""
+
+from __future__ import annotations
+
+import json
+import unittest
+
+from agent_trace.models import EventType, TraceEvent
+from agent_trace.suppression_changes import (
+    MARKER_PATTERNS,
+    added_markers,
+    markers_in_line,
+    suppression_evidence,
+)
+
+PATH = "src/auth.py"
+SECRET = "zebra-quartz-77"
+
+
+def _event(kind, **data):
+    return TraceEvent(event_type=EventType(kind), timestamp=1.0, data=data)
+
+
+def _edit_events(diff, *, result=None, tool="apply_patch", path=PATH, old="", new=""):
+    if tool == "apply_patch":
+        call = _event(
+            "tool_call", tool_name="apply_patch",
+            arguments={"changes": {path: {"update": {"unified_diff": diff}}}},
+        )
+        outcome = (call, _event("tool_result", result=result or "ok"))
+    else:
+        response = {
+            "filePath": path, "oldString": old, "newString": new,
+            "structuredPatch": [{
+                "oldStart": 10, "oldLines": 2, "newStart": 10, "newLines": 3,
+                "lines": diff.splitlines()[1:],
+            }],
+        }
+        call = _event(
+            "tool_call", tool_name="Edit",
+            arguments={"file_path": path, "old_string": old, "new_string": new},
+        )
+        outcome = (call, _event("tool_result", result=json.dumps(response)))
+    return [call, outcome[1]], {0: 1}, {0: ("unknown", None, "no exit status")}
+
+
+class TestMarkerTable(unittest.TestCase):
+    def test_every_requested_marker_is_in_the_one_table(self):
+        samples = {
+            ("suppression", "# noqa"): "value = compute()  # noqa",
+            ("suppression", "# type: ignore"): "value = compute()  # type: ignore",
+            ("suppression", "# pyright: ignore"): "value = compute()  # pyright: ignore",
+            ("suppression", "@ts-ignore"): "// @ts-ignore",
+            ("suppression", "@ts-expect-error"): "// @ts-expect-error",
+            ("suppression", "@ts-nocheck"): "// @ts-nocheck",
+            ("suppression", "eslint-disable"): "/* eslint-disable-next-line no-alert */",
+            ("suppression", "//nolint"): "run() //nolint",
+            ("suppression", "#[allow(...)]"): "#[allow(dead_code)]",
+            ("suppression", "@SuppressWarnings"): "@SuppressWarnings(\"unused\")",
+            ("skip", "pytest.mark.skip"): "@pytest.mark.skip(reason=\"x\")",
+            ("skip", "skipif"): "@pytest.mark.skipif(cond, reason=\"x\")",
+            ("skip", "xfail"): "@pytest.mark.xfail(reason=\"x\")",
+            ("skip", "unittest.skip"): "@unittest.skip(\"x\")",
+            ("skip", ".skip("): "it.skip(\"x\", fn)",
+            ("skip", ".only("): "test.only(\"x\", fn)",
+            ("skip", "xit("): "xit(\"x\", fn)",
+            ("skip", "@Disabled"): "@Disabled(\"x\")",
+            ("skip", "t.Skip("): "t.Skip(\"x\")",
+        }
+        table = {(kind, marker) for kind, marker, _ in MARKER_PATTERNS}
+        self.assertEqual(table, set(samples))
+        for expected, line in samples.items():
+            with self.subTest(expected=expected):
+                self.assertIn(expected, markers_in_line(line))
+
+    def test_specific_skip_is_not_also_reported_as_generic(self):
+        self.assertEqual(
+            markers_in_line("@pytest.mark.skip(reason=\"x\")"),
+            [("skip", "pytest.mark.skip")],
+        )
+
+
+class TestAddedMarkers(unittest.TestCase):
+    def test_added_lines_record_file_line_marker_and_no_code(self):
+        diff = (
+            "@@ -10,3 +10,4 @@ def f():\n"
+            "     return compute()\n"
+            f"+    value = compute()  # type: ignore  # {SECRET}\n"
+            "+    other()  # noqa\n"
+            "     return value\n"
+        )
+        facts = added_markers(PATH, diff)
+        self.assertEqual(facts, [
+            {"file": PATH, "line": 11, "kind": "suppression", "marker": "# type: ignore"},
+            {"file": PATH, "line": 12, "kind": "suppression", "marker": "# noqa"},
+        ])
+        self.assertNotIn(SECRET, json.dumps(facts))
+
+    def test_unchanged_and_removed_markers_are_ignored(self):
+        diff = (
+            "@@ -10,3 +10,2 @@ def f():\n"
+            "     value = compute()  # noqa\n"
+            "-    other()  # type: ignore\n"
+            "     return value\n"
+        )
+        self.assertEqual(added_markers(PATH, diff), [])
+
+    def test_line_numbers_follow_each_hunk(self):
+        diff = (
+            "@@ -1,1 +1,2 @@\n"
+            " context\n"
+            "+x()  # noqa\n"
+            "@@ -20,1 +21,2 @@\n"
+            " context\n"
+            "+@pytest.mark.skip(reason=\"x\")\n"
+        )
+        self.assertEqual(
+            [(fact["line"], fact["marker"]) for fact in added_markers(PATH, diff)],
+            [(2, "# noqa"), (22, "pytest.mark.skip")],
+        )
+
+    def test_malformed_diff_yields_no_facts(self):
+        self.assertEqual(added_markers(PATH, "@@ -1 +1 @@\nnot-a-diff-line"), [])
+        self.assertEqual(added_markers(PATH, "no hunks at all"), [])
+
+
+class TestSuppressionEvidence(unittest.TestCase):
+    def test_apply_patch_and_edit_additions_are_found(self):
+        diff = "@@ -10,1 +10,2 @@\n context\n+x()  # noqa\n"
+        events, results, outcomes = _edit_events(diff)
+        self.assertEqual(
+            suppression_evidence(events, results, outcomes, "/repo"),
+            [(0, {"file": "src/auth.py", "line": 11, "kind": "suppression",
+                  "marker": "# noqa"})],
+        )
+
+        events, results, outcomes = _edit_events(
+            "@@ -10,2 +10,3 @@\n+@pytest.mark.skip(reason=\"x\")\n def test_x():\n     pass\n",
+            tool="Edit", path="tests/test_x.py",
+            old="def test_x():\n    pass", new="@pytest.mark.skip(reason=\"x\")\ndef test_x():\n    pass",
+        )
+        found = suppression_evidence(events, results, outcomes, "/repo")
+        self.assertEqual(
+            found,
+            [(0, {"file": "tests/test_x.py", "line": 10, "kind": "skip",
+                  "marker": "pytest.mark.skip"})],
+        )
+        self.assertNotIn("reason", json.dumps(found))
+
+    def test_unconfirmed_edit_adds_nothing(self):
+        diff = "@@ -10,1 +10,2 @@\n context\n+x()  # noqa\n"
+        for result, outcomes in (
+            ("ok", {0: ("failed", 1, "")}),
+            ("declined", {0: ("unknown", None, "no exit status")}),
+        ):
+            with self.subTest(result=result):
+                events, results, _ = _edit_events(diff, result=result)
+                if result == "declined":
+                    events[0].data["declined"] = True
+                self.assertEqual(suppression_evidence(events, results, outcomes), [])
+        events, results, outcomes = _edit_events(diff)
+        self.assertEqual(
+            suppression_evidence(events, results, outcomes, unapplied={0}), [],
+        )
+        events[1].redacted = True
+        self.assertEqual(suppression_evidence(events, results, outcomes), [])
