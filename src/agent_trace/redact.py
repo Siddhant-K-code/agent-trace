@@ -25,6 +25,7 @@ Patterns detected:
   - Basic-auth URLs, JWTs, and hex strings of 40 or more characters
   - URL parameters with a sensitive key name, such as ?api_key=* or
     ;password=* in a JDBC URL
+  - Headers with a sensitive name in a command, such as curl -H "x-api-key: *"
 
 Works on nested dicts and lists. Redacts values, not keys.
 """
@@ -384,6 +385,33 @@ def _replace_url_parameters(match: re.Match[str], marker: str) -> str:
     return "".join(parts) + url[last:]
 
 
+# A header in a command, as in curl -H "Name: value" or wget --header='Name:
+# value'. The value runs up to the quote that opened it, which has backslashes
+# inside another string, or to the next space or quote when there is none. The
+# scan moves one character at a time, so it needs no memory per character.
+_HEADER_END = r"(?(quote)(?P=quote)|[\s\"'])"
+_HEADER_OPTION = re.compile(
+    r"(?P<head>-(?<![\w-]-)(?:[A-Za-z]{0,8}H|-header)(?:=|[ \t]+)?"
+    r"(?P<quote>\\{0,3}[\"'])?(?P<name>[A-Za-z][A-Za-z0-9_-]{0,63}):"
+    r"(?(quote)[ \t]*))"
+    r"(?P<value>(?!\s|" + _HEADER_END + r")[^\r\n]+?)"
+    r"(?=[\r\n]|\Z|(?<!\\)" + _HEADER_END + r")"
+)
+# A shell variable or a marker, after an optional scheme such as "Bearer".
+_NO_HEADER_SECRET = re.compile(
+    r"(?:[A-Za-z]+[ \t]+)?"
+    r"(?:\$(?:env:)?\w+|\$\{\w+\}|" + _MARKER.pattern + r")"
+)
+
+
+def _replace_header_option(match: re.Match[str], marker: str) -> str:
+    if not _is_sensitive_key(match.group("name")) or _NO_HEADER_SECRET.fullmatch(
+        match.group("value")
+    ):
+        return match.group(0)
+    return match.group("head") + marker
+
+
 # Regex patterns that match secret-looking values. Order matters: each one
 # runs on the output of the one before.
 SECRET_PATTERNS = [
@@ -507,10 +535,11 @@ SECRET_PATTERNS = [
     SecretPattern("token", re.compile(r"token-[a-zA-Z0-9]{16,}")),
     SecretPattern("jwt", _JWT, replace=_replace_jwt),
     SecretPattern("hex-token", re.compile(r"[0-9a-f]{40,}")),
-    # Runs last, so a token with a pattern of its own keeps that marker.
+    # These run last, so a token with a pattern of its own keeps that marker.
     SecretPattern(
         "sensitive", _URL_REST, literal="://", replace=_replace_url_parameters
     ),
+    SecretPattern("sensitive", _HEADER_OPTION, replace=_replace_header_option),
 ]
 
 
