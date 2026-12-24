@@ -1638,7 +1638,7 @@ be dropped; the checks are written to a side file keyed by `problem_id`
 instead: `rollouts.checks.json` next to `--output rollouts.jsonl`, or
 `autofa-checks.json` in the current directory when writing to stdout. Each
 entry holds every review finding's status and confidence, the integrity facts
-(empty until #839 and #850 land), and the reason when no label was written. The
+(none are recorded yet), and the reason when no label was written. The
 side file is read and updated, so appending more sessions to the same dataset
 adds one entry per `problem_id`. `--label-from` is refused with any other
 format, and with `--label`:
