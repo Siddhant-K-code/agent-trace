@@ -130,6 +130,44 @@ class TestIsSensitive(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(_is_sensitive(path))
 
+    def test_credential_files_of_common_tools(self):
+        for path in (
+            ".docker/config.json",
+            ".kube/config",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            ".git-credentials",
+            ".config/gh/hosts.yml",
+            ".gnupg/private-keys-v1.d/0A1B.key",
+            ".gnupg/secring.gpg",
+            "id_ecdsa",
+            "id_dsa",
+            "release.jks",
+            "upload.keystore",
+            "application_default_credentials.json",
+            ".config/gcloud/credentials.db",
+            ".config/gcloud/legacy_credentials/me/adc.json",
+            ".vault-token",
+        ):
+            windows_path = "C:\\Users\\me\\" + path.replace("/", "\\")
+            for spelling in (path, "/home/me/" + path, windows_path):
+                with self.subTest(path=spelling):
+                    self.assertTrue(_is_sensitive(spelling))
+
+    def test_files_named_like_credential_files(self):
+        for path in (
+            "src/keystore.py",
+            "docs/kube/config.md",
+            "terraform/main.tf",
+            "docker/config.json",
+            "kube/config",
+            ".config/gh/config.yml",
+            "docs/id_ecdsa.md",
+        ):
+            for spelling in (path, "/home/me/repo/" + path):
+                with self.subTest(path=spelling):
+                    self.assertFalse(_is_sensitive(spelling))
+
 
 class TestCmdMatches(unittest.TestCase):
     def test_exact(self):
