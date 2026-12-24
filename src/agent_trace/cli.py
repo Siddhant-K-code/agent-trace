@@ -50,6 +50,9 @@ from .live_verify import (
     live_capture_failure_diagnostic,
 )
 from .entry import HOOK_PROVIDERS, HOOK_SCOPES
+from .hook_config import claude_config_dir as _claude_config_dir
+from .hook_config import codex_config_dir as _codex_config_dir
+from .hook_config import gemini_config_dir as _gemini_config_dir
 from .hooks import METADATA_ONLY_FLAG, hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
@@ -1349,19 +1352,6 @@ def _claude_hooks_config(args: argparse.Namespace) -> dict:
     return config
 
 
-def _claude_config_dir() -> Path:
-    """Return the directory Claude Code reads user settings from.
-
-    Like Claude Code's path.resolve(CLAUDE_CONFIG_DIR ?? ~/.claude), a set value
-    is used as is, even when empty: no "~" expansion, and a relative value
-    starts from the current directory.
-    """
-    value = os.environ.get("CLAUDE_CONFIG_DIR")
-    if value is None:
-        return Path("~/.claude").expanduser()
-    return Path(os.path.abspath(value))
-
-
 def _claude_settings_target() -> str:
     """Name the user settings file for setup output: the file --verify reads."""
     if os.environ.get("CLAUDE_CONFIG_DIR") is None:
@@ -1689,19 +1679,6 @@ def _gemini_extension_manifest() -> dict:
     }
 
 
-def _gemini_config_dir() -> Path:
-    """Return the .gemini directory that Gemini CLI loads user extensions from.
-
-    Like homedir() in gemini-cli, a non-empty GEMINI_CLI_HOME is used as is:
-    no "~" expansion, and a relative value starts from the current directory.
-    Otherwise the OS home directory is used. Gemini CLI never reads
-    GEMINI_CONFIG_DIR.
-    """
-    cli_home = os.environ.get("GEMINI_CLI_HOME")
-    home = Path(os.path.abspath(cli_home)) if cli_home else Path.home()
-    return home / ".gemini"
-
-
 def _note_ignored_gemini_config_dir(config_dir: Path) -> None:
     """Note a GEMINI_CONFIG_DIR that older agent-strace versions installed under."""
     legacy = os.environ.get("GEMINI_CONFIG_DIR")
@@ -1716,16 +1693,6 @@ def _note_ignored_gemini_config_dir(config_dir: Path) -> None:
             "versions may have installed the extension under "
             f"{legacy_dir / 'extensions' / 'agent-strace'}, which Gemini CLI does not load.\n"
         )
-
-
-def _codex_config_dir() -> Path:
-    """Return the directory Codex reads, as find_codex_home() in openai/codex does.
-
-    Codex uses a non-empty CODEX_HOME verbatim (no "~" expansion), else
-    ~/.codex. It never reads CODEX_CONFIG_DIR.
-    """
-    codex_home = os.environ.get("CODEX_HOME")
-    return Path(codex_home) if codex_home else Path.home() / ".codex"
 
 
 def _codex_dir_problem(config_dir: Path) -> str | None:

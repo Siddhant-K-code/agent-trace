@@ -133,6 +133,7 @@ _METADATA_KEYS = frozenset({
     "model",
     "permission_mode",
     "redaction",
+    "hook_config",
     CAPTURE_MODE_KEY,
     "tool_name",
     "tool_use_id",
@@ -534,6 +535,18 @@ def _redaction_mode(store: TraceStore) -> str:
     else:
         enabled = store.redact
     return REDACTION_ON if enabled else REDACTION_OFF
+
+
+def _add_hook_config(event_data: dict, input_data: dict, provider: str) -> None:
+    """Add the hook settings the session starts with to its ``session_start`` data."""
+    # Imported here: only a session start needs it.
+    from .hook_config import HOOK_CONFIG_KEY, hook_config
+
+    try:
+        event_data[HOOK_CONFIG_KEY] = hook_config(provider, _payload_cwd(input_data))
+    except Exception as exc:
+        # The session start matters more than this field.
+        sys.stderr.write(f"agent-strace: hook config not recorded: {exc}\n")
 
 
 def _write_session_meta(meta: SessionMeta) -> None:
@@ -1059,6 +1072,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
     event_data[REDACTION_MODE_KEY] = _redaction_mode(store)
+    _add_hook_config(event_data, input_data, provider)
     if redact:
         event_data = redact_data(event_data)
 
