@@ -42,6 +42,14 @@ class TestRedactValue(unittest.TestCase):
         result = redact_value("AKIAIOSFODNN7EXAMPLE")
         self.assertEqual(result, redaction_marker("aws-access-key"))
 
+    def test_aws_temporary_key(self):
+        temp_key = "AS" + "IA" + "IOSFODNN7EXAMPLE"
+        self.assertEqual(redact_value(temp_key), redaction_marker("aws-access-key"))
+        self.assertEqual(
+            redact_value("AWS_ACCESS_KEY_ID=" + temp_key),
+            "AWS_ACCESS_KEY_ID=" + redaction_marker("aws-access-key"),
+        )
+
     def test_bearer_token(self):
         result = redact_value("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test")
         self.assertIn(redaction_marker("bearer-token"), result)
@@ -63,6 +71,31 @@ class TestRedactValue(unittest.TestCase):
         # Use a clearly fake token that still matches the xox[bpras]-... pattern
         result = redact_value("xoxb-fake-test-token-value")
         self.assertEqual(result, redaction_marker("slack-token"))
+
+    def test_slack_app_and_rotating_tokens(self):
+        marker = redaction_marker("slack-token")
+        cases = {
+            "app-level": SLACK_APP_TOKEN,
+            "workflow": SLACK_WORKFLOW_TOKEN,
+            "rotating app-level": "xoxe" + ".xapp-1-" + "Ab12" * 10,
+            "refresh": SLACK_REFRESH_TOKEN,
+            # sk-, key- and token- would match inside this body.
+            "generic prefix in the body": SLACK_WORKFLOW_TOKEN + "-key-" + "A1b2" * 5,
+        }
+        for name, token in cases.items():
+            with self.subTest(name):
+                self.assertEqual(redact_value("TOKEN=" + token + "."), "TOKEN=" + marker + ".")
+                self.assertEqual(redact_value("Bearer " + token), "Bearer " + marker)
+                self.assertEqual(redact_data({"output": [token]}), {"output": [marker]})
+
+    def test_names_with_a_slack_prefix_are_kept(self):
+        for text in (
+            "xapp" + "-frame-python-configuration-file",
+            "xapp" + "-1-6c8f9d7b5-x2x4q",
+            "the prefixes are xapp-, xwfp-, xoxe.xapp- and xoxe-.",
+        ):
+            with self.subTest(text):
+                self.assertEqual(redact_value(text), text)
 
     def test_private_key(self):
         key = "-----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY-----"
@@ -489,6 +522,9 @@ GOOGLE_KEY = "AI" + "za" + "Sy" + "B-_c" * 8 + "Q"
 GITLAB_BODY = "Ab_-" * 7
 NPM_KEY = "npm" + "_" + "A1b2" * 9
 HF_KEY = "hf" + "_" + "A1b2" * 8
+SLACK_APP_TOKEN = "xapp" + "-1-A0123456789-1234567890123-" + "a1b2" * 16
+SLACK_WORKFLOW_TOKEN = "xwfp" + "-1-" + "Ab12" * 10
+SLACK_REFRESH_TOKEN = "xoxe" + "-1-" + "Ab12" * 30
 
 
 class TestProviderKeys(unittest.TestCase):
@@ -639,6 +675,7 @@ class TestProviderKeys(unittest.TestCase):
             "Llama-2-7b-" + HF_KEY,
             "x-" + NPM_KEY,
             "-" + GOOGLE_KEY,
+            "x-" + SLACK_WORKFLOW_TOKEN,
             "x-risk_" + "live_" + STRIPE_BODY,
             "x-disk_" + "test_" + STRIPE_BODY,
             "risk-admin-panel-configuration-file",
@@ -651,10 +688,25 @@ class TestProviderKeys(unittest.TestCase):
         self.assert_redacted("//registry.npmjs.org/:_authToken=" + NPM_KEY,
                              "//registry.npmjs.org/:_authToken=" + redaction_marker("npm-token"))
 
+    def test_docker_token(self):
+        marker = redaction_marker("docker-token")
+        pat = "dckr" + "_pat_" + "A1b2_-" * 4 + "xyz"
+        oat = "dckr" + "_oat_" + "A1b2" * 8
+        self.assert_redacted("docker login -u me -p " + pat, "docker login -u me -p " + marker)
+        self.assert_redacted("DOCKER_TOKEN=" + oat, "DOCKER_TOKEN=" + marker)
+        self.assert_redacted("-" + pat, "-" + marker)
+
     def test_huggingface_token(self):
         marker = redaction_marker("huggingface-token")
         self.assert_redacted("HF_TOKEN=" + HF_KEY, "HF_TOKEN=" + marker)
         self.assert_redacted("Bearer " + HF_KEY, "Bearer " + marker)
+
+    def test_vault_token(self):
+        marker = redaction_marker("vault-token")
+        for prefix, reps in (("s.", 16), ("b.", 24), ("r.", 4)):
+            with self.subTest(prefix):
+                token = "hv" + prefix + "A1b2_-" * reps
+                self.assert_redacted("VAULT_TOKEN=" + token, "VAULT_TOKEN=" + marker)
 
     def test_pypi_token(self):
         marker = redaction_marker("pypi-token")
@@ -675,7 +727,14 @@ class TestProviderKeys(unittest.TestCase):
             "x" + GOOGLE_KEY,
             "x" + "gl" + "pat-" + "Ab_-" * 5,
             "x" + NPM_KEY,
+            "x" + "dckr" + "_pat_" + "A1b2_-" * 4 + "xyz",
+            "x" + "dckr" + "_oat_" + "A1b2" * 8,
             "a" + HF_KEY,
+            "a" + "AS" + "IA" + "IOSFODNN7EXAMPLE",
+            "a" + "hv" + "s." + "A1b2_-" * 16,
+            "a" + SLACK_WORKFLOW_TOKEN,
+            "a" + "xapp" + "-1-" + "Ab12" * 10,
+            "a" + SLACK_REFRESH_TOKEN,
             "xpypi" + "-AgE" + "A1b2_" * 10,
             "pypi-release-notes",
         )
@@ -693,7 +752,16 @@ class TestProviderKeys(unittest.TestCase):
             "gitlab 19": "gl" + "pat-" + "Ab_-" * 4 + "Q23",
             "npm 35": NPM_KEY[:-1],
             "npm 37": NPM_KEY + "Z",
+            "docker pat 26": "dckr" + "_pat_" + "A1b2_-" * 4 + "xy",
+            "docker pat 28": "dckr" + "_pat_" + "A1b2_-" * 4 + "xyzZ",
+            "docker oat 31": "dckr" + "_oat_" + "A1b2" * 7 + "A1b",
+            "docker oat 33": "dckr" + "_oat_" + "A1b2" * 8 + "Z",
             "huggingface 29": HF_KEY[:-3],
+            "aws temp 15": "AS" + "IA" + "IOSFODNN7EXAMPL",
+            "vault 23": "hv" + "s." + "A1b2" * 5 + "Q23",
+            "slack app-level 19": "xapp" + "-1-" + "Ab12" * 4 + "Q23",
+            "slack workflow 19": "xwfp" + "-" + "Ab12" * 4 + "Q23",
+            "slack refresh 19": "xoxe" + "-1-" + "Ab12" * 4 + "Q23",
             "pypi 49": "pypi" + "-AgE" + "A1b2_" * 9 + "A1b2",
         }
         for name, text in cases.items():
@@ -971,6 +1039,8 @@ class TestPatternCost(unittest.TestCase):
             "short npm tokens": ("npm" + "_" + "a" * 35 + "_") * (n // 40),
             "xhf_ words": ("xhf" + "_" + "a" * 29) * (n // 33),
             "hf_ run": ("hf" + "_") * (n // 3),
+            "ASIA run": ("AS" + "IA") * (n // 4),
+            "vault run": ("hv" + "s.") * (n // 4),
             "pypi- run": ("pypi" + "-") * (n // 5),
             "-sk_live_ run": ("-sk_" + "live_") * (n // 9),
             "-sk_org_ run": ("-sk_" + "org_") * (n // 8),
@@ -983,7 +1053,15 @@ class TestPatternCost(unittest.TestCase):
             "short GitLab JWTs": (
                 "-gl" + "cbt-eyJ" + "a" * 10 + ".eyJ" + "a" * 10 + "." + "a" * 19 + " "
             ) * (n // 55),
+            "xapp- run": ("xapp" + "-") * (n // 5),
+            "xapp-1- run": (".xapp" + "-1-") * (n // 8),
+            "xwfp- run": ("xwfp" + "-") * (n // 5),
+            "xoxe run": "xoxe" * (n // 4),
+            "xoxe.xapp- run": ("xoxe" + ".xapp-") * (n // 10),
+            "short Slack app tokens": ("xapp" + "-1-" + "a" * 19 + " ") * (n // 27),
             "GitLab JWT headers": ("-gl" + "cbt-eyJ" + "a" * 10 + ".") * (n // 21),
+            "dckr_pat_ run": ("dckr" + "_pat_") * (n // 9),
+            "short Docker tokens": ("-dckr" + "_pat_" + "a" * 26 + " ") * (n // 37),
         }
         for name, text in shapes.items():
             with self.subTest(name):

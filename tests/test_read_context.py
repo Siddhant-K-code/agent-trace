@@ -191,7 +191,14 @@ class TestReadContextHooks(_HookTestBase):
 
     def test_secret_file_paths_omit_sha256_but_keep_range_and_bytes(self) -> None:
         sid = self._start_session("sess-secret-path")
-        for secret_path in (".env", "/repo/.env.local", "/home/user/.ssh/id_rsa", "/etc/ssl/cert.pem"):
+        for secret_path in (
+            ".env",
+            "/repo/.env.local",
+            "/home/user/.ssh/id_rsa",
+            "/etc/ssl/cert.pem",
+            "/home/user/.aws/credentials",
+            "/home/user/.ssh/config",
+        ):
             handle_post_tool(
                 {
                     "session_id": "sess-secret-path",
@@ -202,7 +209,7 @@ class TestReadContextHooks(_HookTestBase):
             )
 
         events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
-        self.assertEqual(len(events), 4)
+        self.assertEqual(len(events), 6)
         for ev in events:
             read = ev.data["read"]
             self.assertNotIn("sha256", read)

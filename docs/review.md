@@ -41,6 +41,10 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Stewardship | Human turns, interventions after the agent started, approval decisions | `user_prompt` events, approval requests, recorded permission modes |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
 
+Review skips recognized Codex app suggestion prompts when counting captured
+requests and human turns or checking which files the user named. Evidence health
+reports the number skipped.
+
 With `--commits RANGE` or `--otel-logs FILE`, the evidence health finding also
 lists [external evidence](evidence-health.md#external-evidence): Entire
 checkpoints, including a trailer present but not pushed, Copilot cloud agent
@@ -216,6 +220,22 @@ can fail a run after its summary is printed. `high` is kept for an exit code
 the check owns.
 
 Stewardship counts turns and decisions. It does not rank or score people.
+
+### Scripts the session wrote and ran
+
+`bash cleanup.sh` does not show what `cleanup.sh` does. When the session wrote
+that file earlier, with an edit tool or a shell redirect, Scope lists it under
+`Written, then run in the session`. Each run is in `facts.executed_own_script`:
+`path`, `session_id`, `written_event_id` for the first write, `run_event_id`,
+and `changed_between`, which is true when another write changed the file between
+the two. It does not change Scope's status, so no check result changes.
+
+A run is `sh`, `bash`, `zsh`, `python`, or `node` with a script file,
+`source FILE`, `. FILE`, or a command with a slash such as `./x`. The `cd` and
+literal-path rules above apply. `bash -n` and `node --check` only check a
+script and do not count. A script run through another command, such as
+`uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
+result says it failed does not count as a write.
 
 ### A passing retry ran fewer tests
 
@@ -479,7 +499,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.146.0
+      - uses: Siddhant-K-code/agent-trace@v0.147.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -636,7 +656,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.146.0
+      - uses: Siddhant-K-code/agent-trace@v0.147.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -793,7 +813,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.146.0
+      - uses: Siddhant-K-code/agent-trace@v0.147.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -859,7 +879,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.146.0
+      - uses: Siddhant-K-code/agent-trace@v0.147.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -1079,7 +1099,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.146.0
+      - uses: Siddhant-K-code/agent-trace@v0.147.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1213,7 +1233,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.146.0
+      - uses: Siddhant-K-code/agent-trace@v0.147.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1263,7 +1283,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.146.0
+      - uses: Siddhant-K-code/agent-trace@v0.147.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1401,7 +1421,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.146.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.147.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -1493,7 +1513,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.146.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.147.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -1641,7 +1661,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.146.0
+      - uses: Siddhant-K-code/agent-trace@v0.147.0
         with:
           review-attest: "true"
 ```

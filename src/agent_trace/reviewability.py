@@ -103,6 +103,7 @@ from .models import (
     usable_object,
     usable_time,
 )
+from .own_scripts import own_script_runs
 from .read_context import format_read_summary
 from .pr_comment import (
     PRCommentError,
@@ -854,6 +855,15 @@ def _prompt_text(event: TraceEvent) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _app_generated(event: TraceEvent) -> bool:
+    if event.event_type != EventType.USER_PROMPT:
+        return False
+    text = _prompt_text(event)
+    return text.startswith("This is an app-generated request for a suggested next user message.") or (
+        re.match(r"# Overview\s+Generate 0 to 3 hyperpersonalized suggestions", text) is not None
+    )
+
+
 def classify_validation(command: str) -> list[tuple[str, str]]:
     """Return ``(label, kind)`` for each known test or check in a command."""
     found: list[tuple[str, str]] = []
@@ -964,7 +974,9 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     redacted = 0
     unknown_capture = 0
     for session in roots:
-        events = [e for e in session.events if e.event_type == EventType.USER_PROMPT]
+        events = [
+            e for e in session.events if e.event_type == EventType.USER_PROMPT and not _app_generated(e)
+        ]
         texts = [_prompt_text(e) for e in events]
         prompts += sum(1 for text in texts if text.strip())
         empty += sum(1 for text in texts if not text.strip())
@@ -1011,12 +1023,24 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
     explicit: set[str] = set()
     read_summaries: list[str] = []
     seen_reads: set[str] = set()
+    own_scripts: list[dict[str, Any]] = []
     for session in sessions:
         cwd = _session_cwd(session.events)
+        own_scripts.extend(
+            {
+                "path": _display_path(run.path),
+                "session_id": session.session_id,
+                "written_event_id": run.written_event_id,
+                "run_event_id": run.run_event_id,
+                "changed_between": run.changed,
+            }
+            for run in own_script_runs(session.events)
+        )
         activity = session_file_activity(session.events)
         reads = activity.read
         prompts = [
-            _prompt_text(e) for e in session.events if e.event_type == EventType.USER_PROMPT
+            _prompt_text(e) for e in session.events
+            if e.event_type == EventType.USER_PROMPT and not _app_generated(e)
         ]
         explicit.update(activity.explicit_written)
         for event in session.events:
@@ -1061,6 +1085,8 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
     }
     if read_summaries:
         facts["reads"] = read_summaries
+    if own_scripts:
+        facts["executed_own_script"] = own_scripts
     # Redirect targets are read from command text, not observed as writes, so
     # they never raise confidence above what explicit write events give.
     confidence = "medium" if explicit else "low"
@@ -1363,6 +1389,8 @@ def assess_stewardship(sessions: Sequence[_Session], store: TraceStore) -> Findi
         seen_tool = False
         session_turns = 0
         for event in session.events:
+            if _app_generated(event):
+                continue
             if event.event_type == EventType.TOOL_CALL:
                 seen_tool = True
             elif event.event_type == EventType.USER_PROMPT:
@@ -1481,6 +1509,7 @@ def _assess_evidence(
     redaction = sorted({report.redaction.mode for report in reports})
     links = sorted({session.link for session in sessions})
     providers = sorted({report.result.provider or "unknown" for report in reports})
+    app_generated_prompts = sum(_app_generated(event) for session in sessions for event in session.events)
     facts = {
         "sessions": [
             {
@@ -1499,6 +1528,7 @@ def _assess_evidence(
             for report in reports
         ],
         "link": links,
+        "app_generated_prompts": app_generated_prompts,
     }
     counts = ", ".join(
         f"{statuses.count(status)} {status}"
@@ -1510,6 +1540,8 @@ def _assess_evidence(
         f"Redaction: {', '.join(mode.replace('_', ' ') for mode in redaction)}. "
         f"Linked by: {', '.join(link.replace('_', ' ') for link in links)}."
     )
+    if app_generated_prompts:
+        detail += f" Skipped {_plural(app_generated_prompts, 'app-generated prompt')}."
     source = "agent-strace health, capture matrix, session link"
     weak_link = not set(links) <= _STRONG_LINKS
     if "invalid" in statuses:
@@ -1974,6 +2006,17 @@ def build_report(
     return report
 
 
+def review_session_findings(store: TraceStore, session_id: str) -> tuple[Finding, ...]:
+    """Return the findings ``review SESSION`` grades for one session.
+
+    The session is linked explicitly, as ``review SESSION`` links it, so the
+    findings are the same deterministic rationale, scope, validation,
+    stewardship and evidence health findings.
+    """
+    report = build_report(store, [LinkedSession(session_id, "explicit")], Threshold())
+    return report.findings
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -1986,6 +2029,14 @@ def _scope_paths(finding: Finding) -> list[str]:
 def _scope_reads(finding: Finding) -> list[str]:
     reads = finding.facts.get("reads") or []
     return [str(entry) for entry in reads]
+
+
+_OWN_SCRIPTS = "Written, then run in the session"
+
+
+def _own_scripts(finding: Finding) -> list[str]:
+    runs = finding.facts.get("executed_own_script") or []
+    return list(dict.fromkeys(str(run["path"]) for run in runs))
 
 
 _NOT_CAPTURED = "Agent lines from external attribution, not written in a linked session"
@@ -2197,6 +2248,11 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = reads[:_PATH_PREVIEW]
             more = f" (+{len(reads) - len(shown)} more)" if len(reads) > len(shown) else ""
             w(f"  Read context: {', '.join(inert(entry) for entry in shown)}{more}\n")
+        paths = _own_scripts(finding)
+        if paths:
+            shown = paths[:_PATH_PREVIEW]
+            more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
+            w(f"  {_OWN_SCRIPTS}: {', '.join(inert(path) for path in shown)}{more}\n")
         paths = _not_captured_paths(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -2373,6 +2429,11 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(entry)}`" for entry in reads[:_PATH_PREVIEW])
             more = f" +{len(reads) - _PATH_PREVIEW} more" if len(reads) > _PATH_PREVIEW else ""
             detail += f" Read context: {shown}{more}"
+        paths = _own_scripts(finding)
+        if paths:
+            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
+            detail += f" {_OWN_SCRIPTS}: {shown}{more}"
         paths = _not_captured_paths(finding)
         if paths:
             # These paths come from files a fork can write; keep them in one table cell.
@@ -3010,6 +3071,7 @@ __all__ = [
     "render_markdown",
     "report_by_evidence_order",
     "report_reads_ci",
+    "review_session_findings",
     "runner_summaries",
     "strict_link_split",
     "threshold_from_args",

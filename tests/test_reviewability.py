@@ -57,6 +57,7 @@ from agent_trace.reviewability import (
     read_cognitive_debt,
     render_markdown,
     report_by_evidence_order,
+    review_session_findings,
     runner_summaries,
     strict_link_split,
     with_coverage,
@@ -565,6 +566,50 @@ class TestFindings(_StoreCase):
         rationale = self.finding(self.report(b.save()), "rationale")
         self.assertEqual(rationale.status, "present")
         self.assertEqual(rationale.facts["redacted_prompts"], 1)
+
+    def test_codex_app_prompts_do_not_count_as_requests_or_turns(self):
+        no_prompt = _Builder(self.store, "codexempty01", agent="codex")
+        expected = self.report(no_prompt.save())
+        templates = (
+            "This is an app-generated request for a suggested next user message.",
+            "# Overview\n \t\nGenerate 0 to 3 hyperpersonalized suggestions",
+        )
+        for index, template in enumerate(templates):
+            with self.subTest(template=index):
+                b = _Builder(self.store, f"codexapp{index:05}", agent="codex")
+                b.prompt(f"{template} {SECRET_PROMPT}", permission_mode="default")
+                report = self.report(b.save())
+
+                for name in ("rationale", "stewardship"):
+                    self.assertEqual(self.finding(report, name), self.finding(expected, name))
+                self.assertEqual(self.finding(report, "stewardship").facts["human_turns"], 0)
+                evidence = self.finding(report, "evidence")
+                self.assertEqual(evidence.facts["app_generated_prompts"], 1)
+                self.assertIn("Skipped 1 app-generated prompt.", evidence.detail)
+                self.assertNotIn(SECRET_PROMPT, json.dumps(report.to_dict()))
+
+    def test_codex_app_prompt_after_tool_does_not_count_or_ground_a_write(self):
+        b = _Builder(self.store, "codexmixed01", agent="codex")
+        b.prompt("Make the requested change.")
+        b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        b.prompt("# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for src/auth.py")
+        report = self.report(b.save())
+
+        self.assertEqual(self.finding(report, "rationale").facts["prompts"], 1)
+        self.assertEqual(self.finding(report, "scope").facts["ungrounded"], ["src/auth.py"])
+        stewardship = self.finding(report, "stewardship")
+        self.assertEqual(stewardship.facts["human_turns"], 1)
+        self.assertEqual(stewardship.facts["interventions"], 0)
+        self.assertEqual(self.finding(report, "evidence").facts["app_generated_prompts"], 1)
+
+    def test_user_prompt_quoting_a_codex_template_still_counts(self):
+        b = _Builder(self.store, "codexquote01", agent="codex")
+        b.prompt("Explain the line: This is an app-generated request for a suggested next user message.")
+        report = self.report(b.save())
+
+        self.assertEqual(self.finding(report, "rationale").status, "present")
+        self.assertEqual(self.finding(report, "stewardship").facts["human_turns"], 1)
+        self.assertEqual(self.finding(report, "evidence").facts["app_generated_prompts"], 0)
 
     def test_single_prompt_is_partial_stewardship_and_approvals_count(self):
         b = _Builder(self.store, "single000001")
@@ -3828,6 +3873,56 @@ class TestPayloadTrace(_StoreCase):
         self.assertEqual(
             scope["facts"]["ungrounded"], ["A\x1b]52;c;aWQK\x07B\x1b[2K C D\x9bE\u202eF"]
         )
+
+
+class TestReviewSessionFindings(_StoreCase):
+    """review_session_findings returns what `review SESSION --format json` grades."""
+
+    def _review_json(self, session_id: str) -> dict:
+        args = build_parser().parse_args(
+            ["--trace-dir", self.tmp.name, "review", session_id, "--format", "json"]
+        )
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()), \
+                patch("agent_trace.reviewability.current_branch", return_value=BRANCH):
+            cmd_review(args)
+        return json.loads(out.getvalue())
+
+    def _assert_same_findings(self, session_id: str) -> None:
+        findings = review_session_findings(self.store, session_id)
+        payload = self._review_json(session_id)
+        self.assertEqual([s["session_id"] for s in payload["sessions"]], [session_id])
+        self.assertEqual([f.name for f in findings], list(FINDINGS))
+        self.assertEqual(
+            [(f.name, f.status, f.confidence) for f in findings],
+            [(f["name"], f["status"], f["confidence"]) for f in payload["findings"]],
+        )
+
+    def test_matches_review_json_for_a_passing_session(self):
+        session_id = _good_session(self.store)
+        self._assert_same_findings(session_id)
+        findings = review_session_findings(self.store, session_id)
+        validation = next(f for f in findings if f.name == "validation")
+        self.assertEqual((validation.status, validation.confidence), ("present", "high"))
+
+    def test_matches_review_json_for_a_session_without_validation(self):
+        b = _Builder(self.store, "read0001aaaa")
+        b.prompt()
+        b.tool("Read", file_path=f"{CWD}/src/auth.py")
+        session_id = b.save()
+        self._assert_same_findings(session_id)
+        findings = review_session_findings(self.store, session_id)
+        validation = next(f for f in findings if f.name == "validation")
+        self.assertEqual(validation.status, "missing")
+
+    def test_matches_review_json_for_a_session_without_tool_calls(self):
+        b = _Builder(self.store, "notool000001")
+        b.prompt()
+        session_id = b.save()
+        self._assert_same_findings(session_id)
+        findings = review_session_findings(self.store, session_id)
+        validation = next(f for f in findings if f.name == "validation")
+        self.assertEqual(validation.status, "inconclusive")
 
 
 if __name__ == "__main__":

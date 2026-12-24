@@ -874,16 +874,51 @@ def _export_autofa(
     args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
 ) -> int:
     """Write the session as one AutoFA trajectory JSONL row, to --output or stdout."""
-    from .autofa_export import session_to_autofa, summary_lines
+    from .autofa_export import (
+        checks_path_for,
+        integrity_facts,
+        read_checks,
+        review_checks,
+        session_to_autofa,
+        summary_lines,
+        write_checks,
+    )
 
     # Tool pairing reads each event's data, so a session with a non-object one
     # is refused in one line, as aw-session refuses it.
     require_object_event_data(events, session_id=session_id)
+    meta = store.load_meta(session_id)
+    label = getattr(args, "label", None)
+    label_from = getattr(args, "label_from", None)
+    checks: dict | None = None
+    label_reason = ""
+    if label_from == "review":
+        from .reviewability import review_session_findings
+
+        findings = review_session_findings(store, session_id)
+        label, checks = review_checks(findings, integrity_facts(events, meta))
+        label_reason = checks.get("reason", "")
     raw, summary = session_to_autofa(
-        events, store.load_meta(session_id), session_id=session_id,
-        label=getattr(args, "label", None),
+        events, meta, session_id=session_id, label=label,
     )
+    summary.label_from = label_from
+    summary.label_reason = label_reason
     output_path = getattr(args, "output", "") or ""
+    checks_path = ""
+    if checks is not None:
+        # The side file is read, checked and written before the row: a side
+        # file that is invalid or cannot be written must leave nothing in
+        # --output or on stdout, or a rerun after fixing it appends the row
+        # twice to a dataset built with >>. A row write that fails after it
+        # leaves an entry the next run overwrites.
+        checks_path = checks_path_for(output_path)
+        try:
+            existing = read_checks(checks_path)
+            write_checks(checks_path, session_id, checks, existing=existing)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Error: checks file {checks_path}: {exc}\n")
+            return 1
+        summary.checks_file = checks_path
     if output_path:
         try:
             with open(output_path, "wb") as f:
@@ -932,6 +967,12 @@ def cmd_export(args: argparse.Namespace) -> int:
         return 1
     if getattr(args, "label", None) is not None and getattr(args, "format", "") != "autofa":
         sys.stderr.write("--label is used only with --format autofa\n")
+        return 1
+    if getattr(args, "label_from", None) is not None and getattr(args, "format", "") != "autofa":
+        sys.stderr.write("--label-from is used only with --format autofa\n")
+        return 1
+    if getattr(args, "label", None) is not None and getattr(args, "label_from", None) is not None:
+        sys.stderr.write("--label and --label-from cannot be used together\n")
         return 1
 
     # Route to Langfuse/OTLP export when --scores, --metrics, or --backend is set
@@ -2985,6 +3026,13 @@ def build_parser() -> argparse.ArgumentParser:
                           help="with --format autofa: the session's outcome, written as is_correct and "
                                "reward (pass is true and 1.0, fail is false and 0.0); without it AutoFA "
                                "treats the outcome as unknown")
+    p_export.add_argument("--label-from", dest="label_from", choices=["review"], default=None,
+                          help="with --format autofa: derive the outcome from the deterministic review "
+                               "findings (Validation present at medium or high confidence is pass, missing "
+                               "or partial is fail, inconclusive leaves the outcome unknown with the reason "
+                               "recorded); a pass means the session's evidence held up, not that the code "
+                               "is right; checks go to a side file keyed by problem_id because AutoFA "
+                               "drops unknown row fields; cannot be combined with --label")
     p_export.add_argument("--endpoint",
                           help="OTLP/HTTP collector base URL for --format otlp, otlp-genai or temporal; "
                                "spans are POSTed to its /v1/traces path (e.g. http://localhost:4318)")
@@ -3491,15 +3539,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_eval_dataset = eval_sub.add_parser("dataset", help="manage eval datasets")
     dataset_sub = p_eval_dataset.add_subparsers(dest="dataset_command")
+    dataset_default = ".agent-traces/datasets/default.jsonl"
+    dataset_help = "dataset file (default: %(default)s)"
     p_ds_add = dataset_sub.add_parser("add", help="add a session to the dataset")
     p_ds_add.add_argument("--session", required=True, help="session ID to add")
     p_ds_add.add_argument("--label", default="", help="human-readable label")
-    p_ds_add.add_argument("--dataset", default=".agent-traces/datasets/default.jsonl")
-    dataset_sub.add_parser("list", help="list dataset entries").add_argument(
-        "--dataset", default=".agent-traces/datasets/default.jsonl"
-    )
+    p_ds_add.add_argument("--dataset", default=dataset_default, help=dataset_help)
+    p_ds_list = dataset_sub.add_parser("list", help="list dataset entries")
+    p_ds_list.add_argument("--dataset", default=dataset_default, help=dataset_help)
     p_ds_export = dataset_sub.add_parser("export", help="export dataset to JSONL")
-    p_ds_export.add_argument("--dataset", default=".agent-traces/datasets/default.jsonl")
+    p_ds_export.add_argument("--dataset", default=dataset_default, help=dataset_help)
     p_ds_auto = dataset_sub.add_parser("auto", help="auto-populate dataset from sessions by signal filter")
     p_ds_auto.add_argument("--name", default="default",
                            help="dataset name, written to datasets/NAME.jsonl in the trace "

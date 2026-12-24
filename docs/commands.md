@@ -524,7 +524,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.146.0
+  - uses: Siddhant-K-code/agent-trace@v0.147.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -1592,7 +1592,8 @@ its comments follow a redirect only to the same scheme, host and port.
 agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|aw-session|autofa]
                     [--endpoint URL] [--header 'NAME: VALUE'] [--service-name NAME]
                     [--protocol http/json|http/protobuf] [--agent-id ID]
-                    [--include-subagents] [--anonymize] [--label pass|fail] [--output FILE]
+                    [--include-subagents] [--anonymize] [--label pass|fail]
+                    [--label-from review] [--output FILE]
 agent-strace export --format eu-ai-act --all [--since DURATION_OR_DATE]
                     [--until DURATION_OR_DATE] [--output FILE]
 agent-strace export [<session-id> | --since Nd] [--scores] [--metrics]
@@ -1624,6 +1625,27 @@ and `--anonymize` with this one. Build a dataset with one line per session:
 
 ```
 agent-strace export <session-id> --format autofa --label fail >> rollouts.jsonl
+```
+
+`--label-from review` derives the outcome from the same deterministic findings
+as [`review`](review.md) on that session instead of a manual label. Validation
+`present` at `medium` or `high` confidence writes `pass` (true and 1.0),
+`missing` or `partial` writes `fail` (false and 0.0), and `inconclusive` leaves
+the outcome unknown, with the reason recorded. A `pass` means the session's own
+evidence held up, not that the code is right. AutoFA's generic JSONL loader
+rebuilds each row from its fixed columns, so a `checks` field on the row would
+be dropped; the checks are written to a side file keyed by `problem_id`
+instead: `rollouts.checks.json` next to `--output rollouts.jsonl`, or
+`autofa-checks.json` in the current directory when writing to stdout. Each
+entry holds every review finding's status and confidence, the integrity facts
+(none are recorded yet), and the reason when no label was written. The side
+file is read and updated before the row is written, so a side file that is not
+a JSON object stops the export with no row written, and appending more sessions
+to the same dataset adds one entry per `problem_id`. `--label-from` is refused
+with any other format, and with `--label`:
+
+```
+agent-strace export <session-id> --format autofa --label-from review >> rollouts.jsonl
 ```
 
 AutoFA's JSONL loader takes the model and benchmark from an
@@ -2710,6 +2732,9 @@ agent-strace eval [session-id] [--config FILE] [--baseline FILE]
 agent-strace eval run [session-id]
 agent-strace eval compare <session-a> <session-b>
 agent-strace eval ci [session-id]
+agent-strace eval dataset add --session ID [--label TEXT] [--dataset FILE]
+agent-strace eval dataset list [--dataset FILE]
+agent-strace eval dataset export [--dataset FILE]
 agent-strace eval dataset auto [--name NAME] [--filter FILTER] [--since Nd] [--label TEXT]
 ```
 Gate the latest or selected session against named, raw-value criteria. The direct
@@ -2798,6 +2823,21 @@ saves no `--save-baseline` file and writes no step summary. Earlier versions
 showed such a criterion with no score and failed it. An `equal` or `not_equal`
 criterion with a NaN or infinite baseline failed on every run, and
 `--format json` wrote a bare `NaN` or `Infinity`, which is not JSON.
+
+`eval dataset add` appends one entry for `--session ID` with an optional
+`--label TEXT`. It prints `Added session ID to dataset FILE` to stderr.
+
+`eval dataset list` prints one row per entry to stdout, with the `entry_id`,
+`session_id`, and label if present.
+
+`eval dataset export` writes one JSON object per line to stdout. Each object
+contains `entry_id`, `session_id`, `label`, `added_at` (Unix seconds), and
+`scorers`.
+
+For all three commands, `--dataset FILE` selects the dataset file. The default
+is `.agent-traces/datasets/default.jsonl` relative to the current directory.
+To read or update a dataset created by `auto` in a different location, pass its
+path with `--dataset FILE`.
 
 `eval dataset auto` adds sessions from the last `--since` days (default: `7d`)
 that match `--filter` (default: `has-errors`) to
@@ -3654,6 +3694,12 @@ character of an ID that `str.isprintable()` rejects as its escape.
 agent-strace audit [session-id] [--policy FILE] [--verify-chain]
 ```
 Check tool calls against a policy file. Flags sensitive file access even without a policy. Exits 1 on violations.
+
+`audit` also lists the scripts the session wrote and then ran, with the event
+that first wrote the file, the event that ran it, and whether another write
+changed the file in between. It does not change the exit code. See
+[Scripts the session wrote and ran](review.md#scripts-the-session-wrote-and-ran)
+for what counts as a write and a run.
 
 `--verify-chain` checks the session's hash chain first, as [`verify`](#verify)
 does. If the chain is not intact, it prints the `verify` message, skips the
