@@ -1484,6 +1484,28 @@ length. The cut keeps the start and the end of the output, joined by
 summary line a test runner prints last is kept. For one [local Claude Code
 pytest failure](security.md#claude-code-pytest-errors), the preview can omit
 the setup banner to fit the failure and summary within that limit.
+
+A cut result or error also records the whole output: its length in
+characters as `output_chars`, and the SHA-256 of its UTF-8 text, after secret
+redaction, as `output_sha256`. For output sent as a string with no secrets in
+it, that is the SHA-256 of the output itself, so a full copy kept elsewhere,
+such as a CI log, can be matched to the event. `hook --metadata-only` records
+`output_chars` but no digest. Output within the limit has neither field.
+
+The `capture` section of `.agent-strace.yaml` (or `.agent-strace.yml` or
+`.agent-strace.json`) in the agent's working directory changes the limits:
+
+```yaml
+capture:
+  tool_output_chars: 4000   # a result; default 1000
+  tool_error_chars: 2000    # an error; default 500
+```
+
+Each is a whole number from 200 to 100000. A number outside that range is
+moved to the nearest bound, and any other value keeps the default; the hook
+prints a line on stderr for either. A larger limit keeps more of each output
+and makes the trace larger. The config file is one of the files that control
+capture, so [`audit`](#audit) reports a session that changes it.
 Hooks in 0.121.1 and earlier stored an object as a
 Python `repr`, such as
 `{'stdout': 'hi', 'stderr': '', 'interrupted': False, 'isImage': False}`.

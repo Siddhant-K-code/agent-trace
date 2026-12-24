@@ -1,0 +1,142 @@
+"""How much of a tool result a hook keeps, from the project config file.
+
+The ``capture`` section of ``.agent-strace.yaml`` (or ``.agent-strace.yml``
+or ``.agent-strace.json``) in the agent's working directory sets the limits::
+
+    capture:
+      tool_output_chars: 1000   # a tool result
+      tool_error_chars: 500     # a failed tool call
+
+Hooks read the file for each tool result, so the reader is small and never
+raises. A missing, unreadable or unparsable file, or a value that is not a
+whole number, leaves the default. A whole number outside ``MIN_CHARS`` to
+``MAX_CHARS`` is moved to the nearest bound, so an edit to the file cannot
+leave too little of the output for a reviewer to read. Each problem is
+returned as a line for the hook to print.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+CONFIG_FILES = (".agent-strace.yaml", ".agent-strace.yml", ".agent-strace.json")
+TOOL_OUTPUT_CHARS = 1000
+TOOL_ERROR_CHARS = 500
+MIN_CHARS = 200
+MAX_CHARS = 100_000
+_MAX_CONFIG_BYTES = 1 << 20
+
+# "capture:" at the top level, plain or quoted, with an optional comment.
+_SECTION = re.compile(r"""(?:capture|"capture"|'capture')[ \t]*:(?:[ \t]+#.*)?""")
+# One "key: value" line in the section. A value ends at a " #" comment.
+_PAIR = re.compile(
+    r"""(?P<quote>["']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P=quote)[ \t]*:"""
+    r"""(?:[ \t]+(?P<value>.*?))?(?:[ \t]+#.*)?"""
+)
+_YAML_NULLS = ("", "~", "null", "Null", "NULL")
+
+
+@dataclass(frozen=True)
+class ToolOutputLimits:
+    """The most characters a hook stores of a tool result and of a failure."""
+
+    result: int = TOOL_OUTPUT_CHARS
+    error: int = TOOL_ERROR_CHARS
+    problems: tuple[str, ...] = field(default=(), compare=False)
+
+
+def load_tool_output_limits(root: str | Path) -> ToolOutputLimits:
+    """Return the limits set in the first config file found in *root*."""
+    for name in CONFIG_FILES:
+        path = Path(root) / name
+        try:
+            if not path.is_file():
+                continue
+            with path.open("rb") as handle:
+                raw = handle.read(_MAX_CONFIG_BYTES + 1)
+        except (OSError, ValueError):
+            return ToolOutputLimits()
+        if len(raw) > _MAX_CONFIG_BYTES:
+            return ToolOutputLimits()
+        try:
+            text = raw.decode("utf-8").removeprefix("\ufeff")
+        except UnicodeDecodeError:
+            return ToolOutputLimits()
+        is_json = name.endswith(".json") or text.lstrip()[:1] == "{"
+        section = _json_section(text) if is_json else _yaml_section(text)
+        return _limits(section, name)
+    return ToolOutputLimits()
+
+
+def _json_section(text: str) -> dict[str, Any]:
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return {}
+    section = data.get("capture") if isinstance(data, dict) else None
+    return section if isinstance(section, dict) else {}
+
+
+def _yaml_section(text: str) -> dict[str, Any]:
+    """Return the ``key: value`` lines of the top-level ``capture`` block.
+
+    Values stay text. Lines indented deeper than the first one in the block
+    belong to a nested value and are skipped.
+    """
+    section: dict[str, Any] = {}
+    inside = False
+    lead: str | None = None
+    for raw_line in re.split(r"\r\n|\r|\n", text):
+        line = raw_line.rstrip(" \t")
+        body = line.lstrip(" \t")
+        if not body or body.startswith("#"):
+            continue
+        indent = line[: len(line) - len(body)]
+        if not indent:
+            inside, lead = bool(_SECTION.fullmatch(body)), None
+            continue
+        if not inside:
+            continue
+        if lead is None:
+            lead = indent
+        if indent != lead:
+            continue
+        pair = _PAIR.fullmatch(body)
+        if pair is not None:
+            section[pair.group("key")] = pair.group("value") or ""
+    return section
+
+
+def _limits(section: dict[str, Any], name: str) -> ToolOutputLimits:
+    problems: list[str] = []
+    result = _chars(section, "tool_output_chars", TOOL_OUTPUT_CHARS, name, problems)
+    error = _chars(section, "tool_error_chars", TOOL_ERROR_CHARS, name, problems)
+    return ToolOutputLimits(result, error, tuple(problems))
+
+
+def _chars(
+    section: dict[str, Any], key: str, default: int, name: str, problems: list[str],
+) -> int:
+    value = section.get(key)
+    if value is None or value in _YAML_NULLS:
+        return default
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value, re.ASCII):
+        # A number this long is far above the limit; int() refuses very long ones.
+        number = int(value) if len(value) <= 9 else MAX_CHARS + 1
+    elif isinstance(value, int) and not isinstance(value, bool):
+        number = value
+    else:
+        problems.append(
+            f"capture.{key} in {name} is not a whole number; using {default}"
+        )
+        return default
+    kept = min(max(number, MIN_CHARS), MAX_CHARS)
+    if kept != number:
+        problems.append(
+            f"capture.{key} in {name} must be from {MIN_CHARS} to {MAX_CHARS}; using {kept}"
+        )
+    return kept

@@ -33,7 +33,7 @@ from .event_data import edited_paths, str_field
 from .fileutil import has_untrusted_symlink
 from .models import EventType, SessionMeta, TraceEvent
 from .correlation import correlate_tool_events
-from .read_context import pop_tool_result_read_sha256
+from .read_context import pop_content_digests
 from .redact import contains_redaction_marker, redact_data
 from .store import TraceStore, resolve_trace_dir
 from .team_report import session_engineer_attribution
@@ -1130,8 +1130,8 @@ def _scan_snapshot(
                 metrics["event_errors"] += 1
                 metrics["error_event_keys"].add((scope_key, event_index))
                 metrics["error_evidence_refs"].append(session_ref)
-            # A read's content hash looks like a hex token to the redactor.
-            signal_data, _ = pop_tool_result_read_sha256(event.event_type, event.data)
+            # Content hashes look like hex tokens to the redactor.
+            signal_data, _ = pop_content_digests(event.event_type, event.data)
             if redact_data(signal_data) != signal_data or contains_redaction_marker(signal_data):
                 metrics["secret_redaction_signals"] += 1
             for group in _EXPLICIT_SIGNAL_NAMES:

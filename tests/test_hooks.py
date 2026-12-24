@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -1126,6 +1127,16 @@ SENSITIVE = redaction_marker("sensitive")
 GITHUB_TOKEN = "ghp_" + "A1b2" * 9
 
 
+def _cut_fields(text, limit):
+    """The length and digest a cut event records of its whole output."""
+    if len(text) <= limit:
+        return {}
+    return {
+        "output_chars": len(text),
+        "output_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    }
+
+
 def _as_json(value):
     """Return tool output an object sent as a hook stores it: compact JSON."""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -1377,7 +1388,10 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
         # cut now keeps would carry its end; redaction before the cut
         # replaces it in both halves.
         event, err = self.post("x" * 1200 + self.KEY)
-        self.assertEqual(event.data, {"tool_name": "Bash", "result": _cut("x" * 1200 + KEY_MARKER + "\n", 1000)})
+        redacted = "x" * 1200 + KEY_MARKER + "\n"
+        self.assertEqual(event.data, {
+            "tool_name": "Bash", "result": _cut(redacted, 1000), **_cut_fields(redacted, 1000),
+        })
         self.assertNotIn(self.KEY[40:80], event.data["result"])
         self.assert_redacted_once(event, err)
 
@@ -1435,8 +1449,9 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
                 text = output if isinstance(output, str) else _as_json(output)
                 if failed:
                     expected = {"tool_name": "Bash", "error": _cut(text, 500) if output else "tool call failed"}
+                    expected.update(_cut_fields(text, 500))
                 else:
-                    expected = {"tool_name": "Bash", "result": _cut(text, 1000)}
+                    expected = {"tool_name": "Bash", "result": _cut(text, 1000), **_cut_fields(text, 1000)}
                 self.assertEqual(event.data, expected)
                 self.assertFalse(event.redacted)
                 self.assertEqual(err, "")
@@ -1444,9 +1459,134 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
     def test_redaction_off_stores_the_raw_cut(self):
         with patch.dict(os.environ, {"AGENT_TRACE_NO_REDACT": "1"}):
             event, err = self.post(self.KEY)
-        self.assertEqual(event.data, {"tool_name": "Bash", "result": _cut(self.KEY, 1000)})
+        self.assertEqual(event.data, {
+            "tool_name": "Bash", "result": _cut(self.KEY, 1000), **_cut_fields(self.KEY, 1000),
+        })
         self.assertFalse(event.redacted)
         self.assertEqual(err, "")
+
+    def test_a_cut_records_the_length_and_digest_of_the_whole_output(self):
+        for failed, field, limit in ((False, "result", 1000), (True, "error", 500)):
+            for size in (limit - 1, limit, limit + 1, 20 * limit):
+                text = ("line of build output\n" * (size // 21 + 1))[:size]
+                with self.subTest(failed=failed, size=size):
+                    event, err = self.post(text, failed=failed)
+                    self.assertEqual(event.data[field], _cut(text, limit))
+                    if size > limit:
+                        self.assertEqual(event.data["output_chars"], size)
+                        self.assertEqual(
+                            event.data["output_sha256"], hashlib.sha256(text.encode()).hexdigest(),
+                        )
+                    else:
+                        self.assertNotIn("output_chars", event.data)
+                        self.assertNotIn("output_sha256", event.data)
+                    self.assertEqual(err, "")
+
+    def test_the_digest_is_of_the_redacted_output(self):
+        # The token sits in the middle, which the cut drops. The digest still
+        # describes the output with the token replaced, and the store's own
+        # redaction pass leaves the digest alone.
+        raw = "x" * 2000 + GITHUB_TOKEN + "\n" + "y" * 2000
+        redacted = "x" * 2000 + redaction_marker("github-token") + "\n" + "y" * 2000
+        event, _ = self.post(raw)
+        self.assertEqual(event.data["result"], _cut(redacted, 1000))
+        self.assertEqual(event.data["output_chars"], len(redacted))
+        self.assertEqual(event.data["output_sha256"], hashlib.sha256(redacted.encode()).hexdigest())
+        self.assertNotIn(GITHUB_TOKEN[4:12], json.dumps(event.data))
+
+        # An object is digested as the compact JSON the cut is taken from.
+        output = {"stdout": "x" * 2000 + GITHUB_TOKEN, "stderr": "", "exit_code": 0}
+        event, _ = self.post(output)
+        text = _as_json({**output, "stdout": "x" * 2000 + redaction_marker("github-token")})
+        self.assertEqual(event.data["result"], _cut(text, 1000))
+        self.assertEqual(event.data["output_sha256"], hashlib.sha256(text.encode()).hexdigest())
+
+    def test_digest_of_text_that_is_not_ascii(self):
+        # A lone surrogate from a JSON escape is hashed as it is, not refused.
+        text = "\u00e9" * 600 + "\ud800" + "z" * 600
+        event, _ = self.post(text)
+        self.assertEqual(event.data["result"], _cut(text, 1000))
+        self.assertEqual(event.data["output_chars"], 1201)
+        self.assertEqual(
+            event.data["output_sha256"],
+            hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(),
+        )
+
+    def test_metadata_only_records_the_length_without_a_digest(self):
+        sid = "metaonlycut00001"
+        self.hook(["--metadata-only", "session-start"], {"session_id": sid, "source": "startup"})
+        text = "build output line\n" * 200
+        self.hook(["--metadata-only", "post-tool"], {"session_id": sid, "tool_name": "Bash", "tool_response": text})
+        data = self.last_result(sid).data
+        self.assertEqual(data["result"], "[OMITTED]")
+        self.assertEqual(data["output_chars"], len(text))
+        self.assertNotIn("output_sha256", data)
+
+    def post_in(self, workspace, output, failed=False):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            handle_post_tool(
+                {"tool_name": "Bash", "tool_response": output, "cwd": workspace}, failed=failed,
+            )
+        return self.last_result(self.session_id), err.getvalue()
+
+    def test_capture_settings_set_the_limits(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        config = Path(workspace.name, ".agent-strace.yaml")
+        config.write_text("capture:\n  tool_output_chars: 3000\n  tool_error_chars: 200\n")
+        text = "collected 40 items\n" + "test_x.py F\n" * 300 + "40 failed in 0.42s\n"
+        for failed, field, limit in ((False, "result", 3000), (True, "error", 200)):
+            with self.subTest(failed=failed):
+                event, err = self.post_in(workspace.name, text, failed=failed)
+                self.assertEqual(event.data[field], _cut(text, limit))
+                self.assertEqual(len(event.data[field]), limit)
+                self.assertIn("40 failed in 0.42s", event.data[field])
+                self.assertEqual(event.data["output_chars"], len(text))
+                self.assertEqual(err, "")
+        event, _ = self.post_in(workspace.name, "x" * 2500)
+        self.assertEqual(event.data, {"tool_name": "Bash", "result": "x" * 2500})
+
+        # Without the payload cwd, the config of another directory is not read.
+        event, _ = self.post("x" * 2500)
+        self.assertEqual(event.data["result"], _cut("x" * 2500, 1000))
+
+        config.write_text("capture:\n  tool_output_chars: lots\n  tool_error_chars: 10\n")
+        event, err = self.post_in(workspace.name, text)
+        self.assertEqual(event.data["result"], _cut(text, 1000))
+        self.assertEqual(err, (
+            "agent-strace: capture.tool_output_chars in .agent-strace.yaml is not a whole number;"
+            " using 1000\n"
+            "agent-strace: capture.tool_error_chars in .agent-strace.yaml must be from 200 to 100000;"
+            " using 200\n"
+        ))
+
+    def test_pytest_preview_fits_the_error_limit(self):
+        text = (
+            "Exit code 1\n= test session starts =\nplatform linux -- Python 3.13, pytest-9.2.0\n"
+            "rootdir: /" + "repo/" * 70 + "\ncollected 1 item\n\ntest_a.py F    [100%]\n\n"
+            "=== FAILURES ===\n___ test_n ___\n"
+            "\n    def test_n():\n>       assert len(rows) == 1\nE       assert 0 == 1\n\n"
+            "test_a.py:7: AssertionError\n=== short test summary info ===\n"
+            "FAILED test_a.py::test_n - assert 0 == 1\n=== 1 failed in 0.02s ==="
+        )
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        config = Path(workspace.name, ".agent-strace.yaml")
+        failure = {
+            "session_id": self.session_id, "hook_event_name": "PostToolUseFailure", "cwd": workspace.name,
+            "tool_name": "Bash", "tool_input": {"command": "pytest"}, "is_interrupt": False, "error": text,
+        }
+        for limit, expect_preview in ((300, True), (200, False), (2000, False)):
+            with self.subTest(limit=limit):
+                config.write_text(f"capture:\n  tool_error_chars: {limit}\n")
+                self.hook(["post-tool-failure"], failure)
+                error = self.last_result(self.session_id).data["error"]
+                self.assertLessEqual(len(error), limit)
+                if expect_preview:
+                    self.assertTrue(error.startswith("Exit code 1\n[pytest header omitted]\ntest_n\n"))
+                else:
+                    self.assertEqual(error, _cut(text, limit))
 
     def test_provider_keys_in_claude_hook_output(self):
         stripe = "sk_" + "live_" + "A1b2" * 6
