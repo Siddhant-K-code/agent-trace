@@ -19,6 +19,13 @@ from pathlib import Path
 from typing import Any
 
 
+# The order also defines which explicit identifier takes precedence in reports.
+EXPLICIT_IDENTITY_FIELDS = (
+    "actor_id", "engineer_id", "user_id", "git_author", "git_author_email",
+)
+ATTRIBUTION_IDENTITY_FIELDS = (*EXPLICIT_IDENTITY_FIELDS, "os_user", "hostname")
+
+
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
@@ -161,6 +168,11 @@ def _detect_git_context(cwd: str | None = None) -> tuple[str, str, str]:
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+def git_branch(cwd: str) -> str:
+    """Return the branch checked out in *cwd*: "HEAD" without one, "" without git."""
+    return _detect_git_context(cwd)[1]
+
 
 # Hook ``--provider`` values mapped to ``Attribution.agent_provider``.
 HOOK_PROVIDERS = {

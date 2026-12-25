@@ -246,6 +246,26 @@ class _LineStarts:
         return 0
 
 
+def _skip_empty_lines(lines: _LineStarts, pos: int) -> int:
+    """Return pos moved up over the empty lines between real breaks above it.
+
+    The two characters before pos are real breaks. An empty line is a blank
+    body line, so the walk would only step over it. A run of them is skipped
+    in one step: 320,000 cost 1 s on CI one at a time.
+    """
+    text, low = lines.text, lines.low
+    end = pos - 1
+    step = 64
+    while True:
+        begin = max(low, end - step)
+        kept = text[begin:end].rstrip("\n")
+        if kept or begin == low:
+            # The first break of the run ends the line above it.
+            return begin + len(kept) + 1
+        end = begin
+        step *= 2
+
+
 def _pem_tail_start(lines: _LineStarts, line_start: int) -> int | None:
     """Return where the body lines above an END line start, or None.
 
@@ -254,7 +274,10 @@ def _pem_tail_start(lines: _LineStarts, line_start: int) -> int | None:
     """
     top = None
     pos = line_start
+    text, low = lines.text, lines.low
     while True:
+        if pos - 2 >= low and text[pos - 1] == "\n" == text[pos - 2]:
+            pos = _skip_empty_lines(lines, pos)
         brk = lines.break_before(pos)
         if not brk:
             return top
@@ -348,18 +371,26 @@ def _replace_basic_auth(match: re.Match[str], marker: str) -> str:
 
 
 # SQL Server puts a value with ";", a space or a quote in braces, where "}}" is
-# a "}". The limits keep the search fast when the last "}" is missing.
+# a "}". The limits keep the search fast when the last "}" is missing. They
+# also put the first "}" of a value at most 1161 characters after its "{".
 _BRACED = r"\{[^{}\r\n]{0,128}(?:(?:\}\}|\{)[^{}\r\n]{0,128}){0,8}\}"
 # A URL after its scheme, up to a space, a quote or an escape. "\u0026" is the
-# "&" in the JSON that Go programs write.
+# "&" in the JSON that Go programs write. The first branch takes the URL
+# characters before the first space, quote, escape or "}" in one step: the
+# lookahead keeps the regex from backing into them. A braced value would start
+# in that run, so with no "}" in the 1161 characters after it, no braced value
+# can end and the run is the whole URL. Otherwise the second branch tries a
+# braced value at each ";name=".
 _URL_REST = re.compile(
-    r"://(?:;[A-Za-z][A-Za-z0-9_-]{0,40}=" + _BRACED + r"|[^\s\"'`<>\\]|\\u0026)+"
+    r"://(?:(?=(?P<run>(?:[^\s\"'`<>\\}]+|\\u0026)+))(?P=run)(?![^}]{0,1160}\})"
+    r"|(?:;[A-Za-z][A-Za-z0-9_-]{0,40}=" + _BRACED + r"|[^\s\"'`<>\\]|\\u0026)+)"
 )
 _URL_PARAMETER = re.compile(r"(?:[?&#;]|\\u0026)([A-Za-z][A-Za-z0-9_-]*)=")
 # A value runs up to the separator its parameter came after: "&" in a query or
 # a fragment, ";" in a JDBC URL.
 _QUERY_VALUE = re.compile(r"[^&\\]+")
-_SEMICOLON_VALUE = re.compile(_BRACED + r"[^;&\\]*|[^;&\\]+")
+_SEMICOLON_PLAIN = re.compile(r"[^;&\\]+")
+_SEMICOLON_VALUE = re.compile(_BRACED + r"[^;&\\]*|" + _SEMICOLON_PLAIN.pattern)
 _MARKER = re.compile(r"\[REDACTED:[a-z-]+\]")
 
 
@@ -367,13 +398,22 @@ def _replace_url_parameters(match: re.Match[str], marker: str) -> str:
     url = match.group(0)
     parts: list[str] = []
     last = pos = 0
+    close = url.find("}")
     while parameter := _URL_PARAMETER.search(url, pos):
         # Go on right after the "=": the value of a parameter that is not
         # sensitive can hold another one, as in ?next=https://b.example/?token=*.
         pos = parameter.end()
         if not _is_sensitive_key(parameter.group(1)):
             continue
-        values = _SEMICOLON_VALUE if url[parameter.start()] == ";" else _QUERY_VALUE
+        values = _QUERY_VALUE
+        if url[parameter.start()] == ";":
+            # close is the first "}" from pos on, or -1. A braced value needs
+            # one at most 1161 characters after its "{", so a value farther
+            # from it is not tried as one.
+            if 0 <= close < pos:
+                close = url.find("}", pos)
+            braced = 0 <= close - pos <= 1161
+            values = _SEMICOLON_VALUE if braced else _SEMICOLON_PLAIN
         value = values.match(url, pos)
         if value is None or _MARKER.fullmatch(value.group(0)):
             continue

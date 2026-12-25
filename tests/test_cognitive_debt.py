@@ -707,6 +707,21 @@ def _init_repo(path, remote=""):
     return str(path)
 
 
+class TestReviewedByTrailers(unittest.TestCase):
+    def test_values_lose_the_spaces_after_them(self):
+        body = "Fix\n\nReviewed-by: Jane <jane@example.com> \t\nreviewed-by:Ann\n  Reviewed-By:   \n"
+        self.assertEqual(cognitive_debt._reviewers(body), ["Jane <jane@example.com>", "Ann", ""])
+
+    def test_a_long_line_is_read_quickly(self):
+        # A lazy value regex took time in the square of the line's length:
+        # 3.3 s for 40,000 spaces on main.
+        body = "Fix\n\nReviewed-by: A" + " " * 1_000_000 + "B\n"
+        start = time.thread_time()
+        (value,) = cognitive_debt._reviewers(body)
+        self.assertLess(time.thread_time() - start, 1.0)
+        self.assertEqual(len(value), 1_000_002)
+
+
 class TestLocalReviewSignals(unittest.TestCase):
     """Only a Reviewed-by trailer naming another person, on the session's
     branch, counts as local review evidence."""

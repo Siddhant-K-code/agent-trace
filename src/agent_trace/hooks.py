@@ -58,6 +58,7 @@ from .capture_settings import (
     ToolOutputLimits,
     load_tool_output_limits,
 )
+from .event_data import app_generated_prompt
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
 from .global_scope import (
@@ -133,6 +134,7 @@ _METADATA_KEYS = frozenset({
     "model",
     "permission_mode",
     "redaction",
+    "hook_config",
     CAPTURE_MODE_KEY,
     "tool_name",
     "tool_use_id",
@@ -536,6 +538,18 @@ def _redaction_mode(store: TraceStore) -> str:
     return REDACTION_ON if enabled else REDACTION_OFF
 
 
+def _add_hook_config(event_data: dict, input_data: dict, provider: str) -> None:
+    """Add the hook settings the session starts with to its ``session_start`` data."""
+    # Imported here: only a session start needs it.
+    from .hook_config import HOOK_CONFIG_KEY, hook_config
+
+    try:
+        event_data[HOOK_CONFIG_KEY] = hook_config(provider, _payload_cwd(input_data))
+    except Exception as exc:
+        # The session start matters more than this field.
+        sys.stderr.write(f"agent-strace: hook config not recorded: {exc}\n")
+
+
 def _write_session_meta(meta: SessionMeta) -> None:
     """Best-effort metadata propagation to a configured remote collector."""
     endpoint = _get_remote_endpoint()
@@ -596,16 +610,17 @@ def _ensure_session_meta(
         if store._meta_exists(session_id):
             return
         from .attribution import collect_attribution
+        from .tickets import start_tickets
 
         agent_name = _PROVIDER_AGENT.get(provider, "agent-cli")
+        attr = collect_attribution(cwd=_payload_cwd(input_data), hook_provider=provider)
         meta = SessionMeta(
             session_id=session_id,
             agent_name=agent_name,
             command=f"{agent_name} ({IMPLICIT_SESSION_SOURCE})",
-            attribution=collect_attribution(
-                cwd=_payload_cwd(input_data), hook_provider=provider
-            ).to_dict(),
+            attribution=attr.to_dict(),
             conversation_id=_native_conversation_id(input_data, session_id),
+            tickets=start_tickets(attr.working_dir, attr.git_branch),
         )
         if store.create_session(meta, if_missing=True) is not None:
             _write_session_meta(meta)
@@ -995,6 +1010,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     # Imported here: every hook process loads this module, few start sessions.
     from .attribution import collect_attribution
     from .evidence_health import is_continuation_source
+    from .tickets import merge_tickets, start_tickets
 
     store = _get_store()
     redact = _should_redact()
@@ -1006,6 +1022,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         agent_name=agent_name,
         command=f"{agent_name} ({input_data.get('source', 'startup')})",
         attribution=attr.to_dict(),
+        tickets=start_tickets(attr.working_dir, attr.git_branch),
     )
     # Use Claude Code's session ID as part of our session ID for correlation
     if session_id:
@@ -1017,10 +1034,16 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     # resume and compact continue the session already recorded under this ID:
     # keep its metadata (started_at, counters) instead of overwriting it.
     if is_continuation_source(source) and session_id:
+        # The store redacts what it writes, so a redacted ID it already has
+        # only matches the new one after the same redaction.
+        started_tickets = redact_data(meta.tickets) if store.redact else meta.tickets
+
         def _resume(existing_meta: SessionMeta) -> None:
             existing_meta.ended_at = None
             if conversation_id and not existing_meta.conversation_id:
                 existing_meta.conversation_id = conversation_id
+            if started_tickets:
+                existing_meta.tickets = merge_tickets(existing_meta.tickets, started_tickets)
 
         try:
             meta = store.mutate_meta(
@@ -1059,6 +1082,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
     event_data[REDACTION_MODE_KEY] = _redaction_mode(store)
+    _add_hook_config(event_data, input_data, provider)
     if redact:
         event_data = redact_data(event_data)
 
@@ -1240,14 +1264,59 @@ def handle_user_prompt(input_data: dict, provider: str = "claude") -> None:
         event_data = redact_data(event_data)
 
     _ensure_session_meta(store, session_id, provider, input_data)
-    _write_event(store, 
-        session_id,
-        TraceEvent(
-            event_type=EventType.USER_PROMPT,
-            session_id=session_id,
-            data=event_data,
-        ),
+    event = TraceEvent(
+        event_type=EventType.USER_PROMPT,
+        session_id=session_id,
+        data=event_data,
     )
+    _write_event(store, session_id, event)
+    _add_prompt_tickets(store, session_id, event, _payload_cwd(input_data) or ".")
+
+
+def _add_prompt_tickets(
+    store: TraceStore, session_id: str, event: TraceEvent, root: str
+) -> None:
+    """Add the tickets that the first prompt of a session names to its metadata.
+
+    *event* is the prompt as it was stored, so an ID is never part of a secret
+    that was redacted. Metadata-only capture keeps nothing of a prompt, and
+    with a remote collector the events that show which prompt is the first are
+    not here.
+    """
+    from .tickets import find_tickets, load_patterns, merge_tickets
+
+    prompt = event.data.get("prompt")
+    if _HOOK_METADATA_ONLY.get() or _get_remote_endpoint() or not isinstance(prompt, str):
+        return
+    patterns = load_patterns(root)
+    if not patterns or not _is_first_prompt(store, session_id, event):
+        return
+    tickets = find_tickets(patterns, prompt, "prompt")
+    if store.redact:
+        tickets = redact_data(tickets)
+    if not tickets:
+        return
+
+    def _add(meta: SessionMeta) -> None:
+        meta.tickets = merge_tickets(meta.tickets, tickets)
+
+    _mutate_meta_or_none(store, session_id, _add)
+
+
+def _is_first_prompt(store: TraceStore, session_id: str, event: TraceEvent) -> bool:
+    """Whether the stored prompt *event* is the first that a person sent."""
+    path = store._session_file(session_id, "events.ndjson", "event stream")
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if f'"{EventType.USER_PROMPT.value}"' not in line:
+                continue
+            try:
+                stored = TraceEvent.from_json(line)
+            except ValueError:
+                return False
+            if stored.event_type == EventType.USER_PROMPT and not app_generated_prompt(stored):
+                return stored.event_id == event.event_id
+    return False
 
 
 def handle_stop(input_data: dict, provider: str = "claude") -> None:
