@@ -367,6 +367,16 @@ class TestMonthAndLocalReport(unittest.TestCase):
         with patch("agent_trace.team_report._git", return_value="legacy@example.com"):
             self.assertEqual(_fallback_author(SessionMeta()), "legacy@example.com")
 
+    def test_explicit_attribution_preserves_field_precedence(self):
+        fields = ("actor_id", "engineer_id", "user_id", "git_author", "git_author_email")
+        for index, field in enumerate(fields):
+            with self.subTest(field=field):
+                attribution = {key: key for key in fields[index:]}
+                self.assertEqual(
+                    session_engineer_attribution(SessionMeta(attribution=attribution)),
+                    (field, "explicit"),
+                )
+
 
 class TestAnomaliesAndFormats(unittest.TestCase):
     @staticmethod
