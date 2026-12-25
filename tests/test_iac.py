@@ -96,6 +96,32 @@ class TestParseYaml(unittest.TestCase):
     def test_inline_comment_stripped(self):
         self.assertEqual(_parse_yaml("foo: bar  # comment\n")["foo"], "bar")
 
+    def test_hash_inside_a_value_is_kept(self):
+        yaml = ("rbac:\n"
+                '  - user: "svc #1"  # quoted\n'
+                "    role: admin  # comment\n"
+                "  - user: svc#2\n"
+                "    role: member\n")
+        self.assertEqual(_parse_yaml(yaml)["rbac"], [
+            {"user": "svc #1", "role": "admin"},
+            {"user": "svc#2", "role": "member"},
+        ])
+
+    def test_list_at_any_indent(self):
+        expected = {
+            "workspaces": [{"name": "prod"}, {"name": "staging"}],
+            "rbac": [{"user": "alice@example.com", "role": "admin"}],
+        }
+        for indent in ("", " ", "  ", "    "):
+            with self.subTest(indent=len(indent)):
+                yaml = ("workspaces:\n"
+                        f"{indent}- name: prod\n"
+                        f"{indent}- name: staging\n"
+                        "rbac:\n"
+                        f"{indent}- user: alice@example.com\n"
+                        f"{indent}  role: admin\n")
+                self.assertEqual(_parse_yaml(yaml), expected)
+
     def test_full_config(self):
         yaml = ("workspaces:\n  - name: prod\n"
                 "identities:\n  - name: billing-agent\n    team: backend\n"
@@ -286,6 +312,17 @@ class TestCLIApply(unittest.TestCase):
                                    "server": "", "auth_key": "", "dir": self._tmp})
         self.assertEqual(rc, 0)
         self.assertIn("+ workspace: prod", out)
+
+    def test_apply_reads_a_list_level_with_its_key(self):
+        cfg_file = Path(self._tmp) / ".agent-strace.yaml"
+        cfg_file.write_text("workspaces:\n- name: prod\n"
+                            "rbac:\n- user: alice@example.com\n  role: admin\n")
+        rc, out = _run(cmd_apply, {"config": str(cfg_file), "dry_run": False,
+                                   "server": "", "auth_key": "", "dir": self._tmp})
+        self.assertEqual(rc, 0)
+        self.assertIn("+2 added", out)
+        self.assertIn("prod", list_workspaces(self._tmp))
+        self.assertEqual(RBACStore(self._tmp).get_role("alice@example.com"), "admin")
 
     def test_apply_dry_run(self):
         cfg_file = Path(self._tmp) / ".agent-strace.yaml"

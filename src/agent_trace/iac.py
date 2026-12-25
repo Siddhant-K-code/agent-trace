@@ -65,6 +65,7 @@ from .http_post import (
     same_origin_opener,
 )
 from .inert import inert
+from .reviewability import _strip_yaml_comment
 from .store import resolve_trace_dir
 from .workspace import create_workspace, list_workspaces
 from .rbac import RBACStore
@@ -80,7 +81,7 @@ def _parse_yaml(text: str) -> dict:
 
     Supports:
     - Top-level keys
-    - List items (- key: value)
+    - List items (- key: value), at any indent, also level with their key
     - Nested key: value pairs under list items
     - String, float, int, bool values
     - Inline comments (#)
@@ -90,16 +91,31 @@ def _parse_yaml(text: str) -> dict:
     result: dict[str, Any] = {}
     current_list: list | None = None
     current_item: dict | None = None
+    # Indent of the current list's dashes, set by its first item.
+    item_indent: int | None = None
 
     for raw_line in text.splitlines():
-        # Strip inline comments
-        line = raw_line.split("#")[0].rstrip()
+        line = _strip_yaml_comment(raw_line).rstrip()
         if not line.strip():
             continue
 
         indent = len(line) - len(line.lstrip())
 
-        if indent == 0:
+        if (
+            current_list is not None
+            and line.lstrip().startswith("- ")
+            and item_indent in (None, indent)
+        ):
+            # List item start
+            item_indent = indent
+            rest = line.lstrip()[2:].strip()
+            if ":" in rest:
+                k, _, v = rest.partition(":")
+                current_item = {k.strip(): _coerce(v.strip())}
+            else:
+                current_item = {}
+            current_list.append(current_item)
+        elif indent == 0:
             # Top-level key
             if ":" in line:
                 k, _, v = line.partition(":")
@@ -113,18 +129,8 @@ def _parse_yaml(text: str) -> dict:
                     current_list = []
                     result[k] = current_list
                     current_item = None
-        elif indent == 2 and line.lstrip().startswith("- "):
-            # List item start
-            rest = line.lstrip()[2:].strip()
-            if current_list is None:
-                continue
-            if ":" in rest:
-                k, _, v = rest.partition(":")
-                current_item = {k.strip(): _coerce(v.strip())}
-            else:
-                current_item = {}
-            current_list.append(current_item)
-        elif indent >= 4 and current_item is not None:
+                    item_indent = None
+        elif current_item is not None and item_indent is not None and indent > item_indent:
             # Nested key under list item
             stripped = line.strip()
             if ":" in stripped:
