@@ -541,6 +541,11 @@ def _provider_value(
     return str(raw or "unknown"), _canonical_provider(raw)
 
 
+def provider_name(meta: SessionMeta, model: str = "") -> str:
+    """Return the ``gen_ai.provider.name`` of a session's model, or ``unknown``."""
+    return _provider_value(meta, model)[1]
+
+
 def model_request_usage(
     request_data: Any,
     response_data: Any,

@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
+from .attribution import ATTRIBUTION_IDENTITY_FIELDS
 from .models import TraceEvent
 from .store import TraceStore
 
@@ -281,20 +282,22 @@ def anonymize_meta(
 ) -> dict[str, Any]:
     """Return the session metadata as a dict with every rule applied.
 
-    The recorded attribution names the user and host that ran the session.
-    They are replaced whole, because the export may run on another machine,
-    where the built-in rules look for other names. Replacements are added to
-    *result*. The stored metadata is unchanged.
+    Recorded identity fields are replaced whole, because the export may run
+    on another machine where the built-in rules look for other names.
+    Replacements are added to *result*. The stored metadata is unchanged.
     """
     meta = json.loads(store.load_meta(session_id).to_json())
     attribution = meta.get("attribution")
     markers: dict[str, str] = {}
     if isinstance(attribution, dict):
-        for key, marker, description in (
-            ("os_user", "<user>", "username"),
-            ("hostname", "<hostname>", "hostname"),
-        ):
+        for key in ATTRIBUTION_IDENTITY_FIELDS:
             if attribution.get(key):
+                if key == "hostname":
+                    marker, description = "<hostname>", "hostname"
+                elif key == "git_author_email":
+                    marker, description = "<email>", "email addresses"
+                else:
+                    marker, description = "<user>", "username"
                 # No rule matches None, and the key keeps its place.
                 attribution[key] = None
                 markers[key] = marker

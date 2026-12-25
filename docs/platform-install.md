@@ -115,6 +115,7 @@ at. It writes nothing. The printed hooks:
 - tool names, tool call IDs, turn IDs, and durations;
 - subagent IDs, types, and names, and parent links;
 - token counts when the provider reports them;
+- the names and digests of the agent's hook config files at session start;
 - the key names of tool input objects (for example `command`), without their
   values.
 

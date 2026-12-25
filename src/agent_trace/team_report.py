@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from io import StringIO
 from typing import TextIO
 
+from .attribution import EXPLICIT_IDENTITY_FIELDS
 from .budget_report import _parse_date
 from .cost import session_cost
 from .event_data import require_object_event_data
@@ -117,13 +118,7 @@ def _working_dir(meta: SessionMeta) -> str:
 def session_engineer_attribution(meta: SessionMeta) -> tuple[str, str]:
     """Return ``(identifier, confidence)`` from persisted attribution only."""
     attr = _meta_attr(meta)
-    explicit = (
-        attr.get("actor_id")
-        or attr.get("engineer_id")
-        or attr.get("user_id")
-        or attr.get("git_author")
-        or attr.get("git_author_email")
-    )
+    explicit = next((attr[field] for field in EXPLICIT_IDENTITY_FIELDS if attr.get(field)), None)
     if explicit:
         return str(explicit), "explicit"
     user = str(attr.get("os_user") or "")

@@ -50,6 +50,9 @@ from .live_verify import (
     live_capture_failure_diagnostic,
 )
 from .entry import HOOK_PROVIDERS, HOOK_SCOPES
+from .hook_config import claude_config_dir as _claude_config_dir
+from .hook_config import codex_config_dir as _codex_config_dir
+from .hook_config import gemini_config_dir as _gemini_config_dir
 from .hooks import METADATA_ONLY_FLAG, hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
@@ -510,6 +513,20 @@ def _export_endpoint_not_used(args: argparse.Namespace) -> str | None:
     return None
 
 
+def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
+    """Return why export would ignore --anonymize, or None.
+
+    --scores, --metrics and --backend send the session as recorded, so the
+    flag is refused there instead of dropped.
+    """
+    if not getattr(args, "anonymize", False):
+        return None
+    for flag in ("scores", "metrics", "backend"):
+        if getattr(args, flag, None):
+            return f"--anonymize is not used with --{flag}; it writes anonymized JSON only"
+    return None
+
+
 def _export_include_subagents_not_used(args: argparse.Namespace) -> str | None:
     """Return why export would ignore --include-subagents, or None."""
     if not getattr(args, "include_subagents", False):
@@ -943,8 +960,43 @@ def _export_autofa(
     return 0
 
 
+def _export_ocsf(
+    args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
+    *, anonymize: bool,
+) -> int:
+    """Write the session as OCSF JSON lines, to --output or stdout."""
+    from .ocsf_export import ocsf_lines, session_to_ocsf
+
+    require_object_event_data(events, session_id=session_id)
+    require_usable_timestamps(events)
+    meta = store.load_meta(session_id)
+    if anonymize:
+        from .anonymize import anonymize_meta, anonymize_session
+
+        config = getattr(args, "anonymize_config", None)
+        events, result = anonymize_session(store, session_id, config)
+        meta = SessionMeta.from_json(json.dumps(anonymize_meta(store, session_id, result, config)))
+    records, summary = session_to_ocsf(
+        events, meta, session_id=session_id, user_name="<user>" if anonymize else "",
+    )
+    text = ocsf_lines(records)
+    output_path = getattr(args, "output", "") or ""
+    if output_path:
+        try:
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(f"OCSF export written to {output_path}\n")
+    else:
+        sys.stdout.write(text)
+    sys.stderr.write(summary.line() + "\n")
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
-    """Export a session to JSON, CSV, OTLP, a gh-aw aw_session file or an AutoFA row."""
+    """Export a session to JSON, CSV, OTLP, OCSF, a gh-aw aw_session file or an AutoFA row."""
     # Check --endpoint, --header, --protocol, --agent-id and the window
     # flags before routing and before anything is read or written, so a bad
     # value costs one line and exit status 1.
@@ -953,6 +1005,10 @@ def cmd_export(args: argparse.Namespace) -> int:
         sys.stderr.write(f"{problem}\n")
         return 1
     problem = _export_include_subagents_not_used(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
+    problem = _export_anonymize_not_used(args)
     if problem:
         sys.stderr.write(f"{problem}\n")
         return 1
@@ -983,7 +1039,11 @@ def cmd_export(args: argparse.Namespace) -> int:
         return cmd_export_scores(args)
 
     # Route to anonymized export when --anonymize is set
-    if getattr(args, "anonymize", False):
+    anonymize = getattr(args, "anonymize", False)
+    anonymize_ocsf = (
+        anonymize and getattr(args, "format", "") == "ocsf" and not getattr(args, "dry_run", False)
+    )
+    if anonymize and not anonymize_ocsf:
         if getattr(args, "format", "") in ("aw-session", "autofa"):
             sys.stderr.write(
                 f"--anonymize is not used with --format {args.format}; "
@@ -1019,6 +1079,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         return _export_aw_session(args, store, session_id, events)
     if args.format == "autofa":
         return _export_autofa(args, store, session_id, events)
+    if args.format == "ocsf":
+        return _export_ocsf(args, store, session_id, events, anonymize=anonymize_ocsf)
 
     if args.format in ("json", "csv", "ndjson"):
         output_path = getattr(args, "output", "") or ""
@@ -1352,19 +1414,6 @@ def _claude_hooks_config(args: argparse.Namespace) -> dict:
     return config
 
 
-def _claude_config_dir() -> Path:
-    """Return the directory Claude Code reads user settings from.
-
-    Like Claude Code's path.resolve(CLAUDE_CONFIG_DIR ?? ~/.claude), a set value
-    is used as is, even when empty: no "~" expansion, and a relative value
-    starts from the current directory.
-    """
-    value = os.environ.get("CLAUDE_CONFIG_DIR")
-    if value is None:
-        return Path("~/.claude").expanduser()
-    return Path(os.path.abspath(value))
-
-
 def _claude_settings_target() -> str:
     """Name the user settings file for setup output: the file --verify reads."""
     if os.environ.get("CLAUDE_CONFIG_DIR") is None:
@@ -1692,19 +1741,6 @@ def _gemini_extension_manifest() -> dict:
     }
 
 
-def _gemini_config_dir() -> Path:
-    """Return the .gemini directory that Gemini CLI loads user extensions from.
-
-    Like homedir() in gemini-cli, a non-empty GEMINI_CLI_HOME is used as is:
-    no "~" expansion, and a relative value starts from the current directory.
-    Otherwise the OS home directory is used. Gemini CLI never reads
-    GEMINI_CONFIG_DIR.
-    """
-    cli_home = os.environ.get("GEMINI_CLI_HOME")
-    home = Path(os.path.abspath(cli_home)) if cli_home else Path.home()
-    return home / ".gemini"
-
-
 def _note_ignored_gemini_config_dir(config_dir: Path) -> None:
     """Note a GEMINI_CONFIG_DIR that older agent-strace versions installed under."""
     legacy = os.environ.get("GEMINI_CONFIG_DIR")
@@ -1719,16 +1755,6 @@ def _note_ignored_gemini_config_dir(config_dir: Path) -> None:
             "versions may have installed the extension under "
             f"{legacy_dir / 'extensions' / 'agent-strace'}, which Gemini CLI does not load.\n"
         )
-
-
-def _codex_config_dir() -> Path:
-    """Return the directory Codex reads, as find_codex_home() in openai/codex does.
-
-    Codex uses a non-empty CODEX_HOME verbatim (no "~" expansion), else
-    ~/.codex. It never reads CODEX_CONFIG_DIR.
-    """
-    codex_home = os.environ.get("CODEX_HOME")
-    return Path(codex_home) if codex_home else Path.home() / ".codex"
 
 
 def _codex_dir_problem(config_dir: Path) -> str | None:
@@ -3021,9 +3047,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = sub.add_parser("export", help="export a session")
     p_export.add_argument("session_id", nargs="?", help="session ID or prefix")
     p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
-                                               "aw-session", "autofa"],
+                                               "ocsf", "aw-session", "autofa"],
                           default="json",
-                          help="output format (temporal preserves an upstream activity parent span; aw-session "
+                          help="output format (temporal preserves an upstream activity parent span; ocsf "
+                               "writes commands, file changes and tool calls as OCSF 1.10.0 JSON lines "
+                               "for a SIEM; aw-session "
                                "writes a gh-aw Unified Agent Session file for gh aw graders run; autofa, "
                                "experimental, writes one row of NVIDIA AutoFA's trajectory JSONL)")
     p_export.add_argument("--label", choices=["pass", "fail"], default=None,
@@ -3090,7 +3118,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
-                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, aw-session and autofa default "
+                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session and autofa default "
                                "to stdout; "
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")

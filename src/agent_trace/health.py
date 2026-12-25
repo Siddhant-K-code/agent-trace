@@ -43,6 +43,14 @@ from .external_evidence import (
     is_checkpoint_id,
     signal_lines,
 )
+from .hook_config import (
+    ADDED,
+    CHANGED,
+    ENTRY_REMOVED,
+    REMOVED,
+    HookConfigReport,
+    hook_config_report,
+)
 from .hooks import (
     IMPLICIT_SESSION_SOURCE,
     REDACTION_MODE_KEY,
@@ -50,6 +58,7 @@ from .hooks import (
     REDACTION_ON,
     _PROVIDER_AGENT,
 )
+from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_text, usable_time
 from .store import (
     AmbiguousSessionPrefixError,
@@ -89,6 +98,12 @@ _SOURCE_LABELS = {
     "hook_metadata": "hook metadata",
     "checkpoint_import": "Entire checkpoint import",
     "action_output_import": "Claude Code Action output import",
+}
+_HOOK_CONFIG_LABELS = {
+    CHANGED: "the hook settings changed",
+    ADDED: "hook settings added",
+    REMOVED: "hook settings removed",
+    ENTRY_REMOVED: "the agent-strace entry is gone",
 }
 _FINALIZED_LABELS = {
     True: "yes",
@@ -428,6 +443,8 @@ class HealthReport:
     external: ExternalEvidence | None = None
     # Set for an Entire session: the signature state of each of its checkpoints.
     checkpoint_signatures: tuple[CheckpointSignature, ...] | None = None
+    # Set when the session's hooks recorded the hook settings they ran from.
+    hook_config: HookConfigReport | None = None
 
     @property
     def exit_code(self) -> int:
@@ -457,6 +474,8 @@ class HealthReport:
             payload["checkpoint_signatures"] = [
                 signature.to_dict() for signature in self.checkpoint_signatures
             ]
+        if self.hook_config is not None:
+            payload["hook_config"] = self.hook_config.to_dict()
         return payload
 
 
@@ -507,6 +526,13 @@ def _redaction_text(redaction: RedactionState) -> str:
     return _REDACTION_LABELS[redaction.mode]
 
 
+def _hook_config_text(hook_config: HookConfigReport) -> str:
+    earlier = hook_config.compared_with
+    if hook_config.changes:
+        return f"changed since session {earlier}" if earlier else "changed during this session"
+    return f"unchanged since session {earlier}" if earlier else "no earlier session to compare with"
+
+
 def format_health_text(report: HealthReport, out: TextIO) -> None:
     result = report.result
     w = out.write
@@ -526,6 +552,10 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
     if redaction.metadata_redacted:
         redacted += ", plus session metadata"
     w(f"Redacted:  {redacted}\n")
+    if report.hook_config is not None:
+        w(f"Hooks:     {_hook_config_text(report.hook_config)}\n")
+        for change in report.hook_config.changes:
+            w(f"  - {inert(change.path)}: {_HOOK_CONFIG_LABELS[change.change]}\n")
 
     observed = [r for r in result.reasons if r.kind == EvidenceHealthReasonKind.OBSERVED]
     limitations = [
@@ -652,6 +682,7 @@ def cmd_health(args: argparse.Namespace) -> int:
             entire_checkpoint_ids(events), getattr(args, "commits", None) or "",
         )
         report = replace(report, checkpoint_signatures=signatures)
+    report = replace(report, hook_config=hook_config_report(store, meta, events))
     if getattr(args, "format", "text") == "json":
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
     else:
