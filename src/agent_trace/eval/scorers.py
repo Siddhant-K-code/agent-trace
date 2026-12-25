@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..cost import estimate_cost
-from ..event_data import object_field, str_field
+from ..event_data import edited_paths, object_field, str_field
 from ..failures import count_session_errors
 from ..http_post import no_redirect_opener, post_error_detail
 from ..models import EventType, TraceEvent, usable_time
@@ -451,15 +451,16 @@ def score_files_scoped(
         if event.event_type != EventType.TOOL_CALL:
             continue
         name = str_field(event.data, "tool_name", "").lower()
-        if name not in ("read", "write", "edit", "view", "create"):
-            continue
-        args = object_field(event.data, "arguments", {}) or {}
-        path = str(args.get("file_path") or args.get("path") or "")
-        if not path:
-            continue
-        total_ops += 1
-        if not any(path.startswith(allowed) for allowed in allowed_paths):
-            violations.append(path)
+        if name in ("read", "view"):
+            args = object_field(event.data, "arguments", {}) or {}
+            path = str(args.get("file_path") or args.get("path") or "")
+            paths = [path] if path else []
+        else:
+            paths = edited_paths(event)
+        for path in paths:
+            total_ops += 1
+            if not any(path.startswith(allowed) for allowed in allowed_paths):
+                violations.append(path)
 
     if not violations:
         return ScoreResult("files_scoped", 1.0, threshold, True, "all files within allowed paths")

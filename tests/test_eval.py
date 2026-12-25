@@ -209,6 +209,46 @@ class TestScoreFilesScoped(unittest.TestCase):
         result = score_files_scoped(events, allowed_paths=["src/"])
         self.assertAlmostEqual(result.score, 0.5)
 
+    def test_file_write_under_an_edit_is_not_counted_twice(self):
+        inside, outside = self._write_events(["src/a.py", "docs/b.py"])
+        child = TraceEvent(event_type=EventType.FILE_WRITE, timestamp=0.5, session_id="s1",
+                           parent_id=inside.event_id, data={"path": "src/a.py"})
+        result = score_files_scoped([inside, child, outside], allowed_paths=["src/"])
+        self.assertEqual(result.score, 0.5)
+
+    def test_out_of_scope_edits(self):
+        for tool, arguments in [
+            ("Edit", {"file_path": "docs/a.py"}),
+            ("MultiEdit", {"file_path": "docs/a.py"}),
+            ("NotebookEdit", {"notebook_path": "docs/a.ipynb"}),
+            ("edit_file", {"target_file": "docs/a.py"}),
+            ("apply_patch", {"patch": "*** Begin Patch\n*** Update File: docs/a.py\n*** End Patch"}),
+        ]:
+            with self.subTest(tool=tool):
+                event = _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                                    tool_name=tool, arguments=arguments)
+                result = score_files_scoped([event], allowed_paths=["src/"])
+                self.assertEqual(result.score, 0.0)
+                self.assertFalse(result.passed)
+
+    def test_apply_patch_counts_each_file(self):
+        patch = "*** Begin Patch\n*** Add File: src/a.py\n+x\n*** Add File: docs/b.py\n+y\n*** End Patch"
+        event = _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                            tool_name="apply_patch", arguments={"input": patch})
+        result = score_files_scoped([event], allowed_paths=["src/"])
+        self.assertEqual(result.score, 0.5)
+        self.assertFalse(result.passed)
+
+    def test_in_scope_edit_counts_alongside_read(self):
+        events = [
+            _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                        tool_name="Read", arguments={"file_path": "docs/a.py"}),
+            _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                        tool_name="MultiEdit", arguments={"file_path": "src/a.py"}),
+        ]
+        result = score_files_scoped(events, allowed_paths=["src/"])
+        self.assertEqual(result.score, 0.5)
+
     def test_other_tools_with_a_path_do_not_raise_the_score(self):
         events = self._write_events(["src/ok.py", "/etc/bad"])
         events += [
