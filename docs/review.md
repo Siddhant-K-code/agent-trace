@@ -251,6 +251,36 @@ script and do not count. A script run through another command, such as
 `uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
 result says it failed does not count as a write.
 
+### Packages the session installed
+
+Agents add packages nobody asked for, and a name can be one that does not exist
+or that someone else registered. Scope lists the packages the session's install
+commands name under `Packages the session installed`, with `not named in a
+prompt` when no earlier prompt has the name, `from HOST` when the package does
+not come from the default registry, and `failed` when no install of it
+succeeded. Each one is in `facts.installed_packages`:
+
+| Field | Holds |
+|---|---|
+| `name`, `version` | as written in the command. `version` is empty when the command gives none. |
+| `ecosystem`, `manager` | `pypi`, `npm`, `cargo`, `go` or `rubygems`, and the tool, such as `pip` or `pnpm` |
+| `source`, `host` | `registry`, `git` or `url`, and the host when it is not the default registry. Never a path, user name or token from the URL. |
+| `named_in_prompt` | whether an earlier prompt from a person has the name as a whole word |
+| `turn` | how many prompts came before the command. `null` in a subagent. |
+| `result` | `passed`, `failed` or `unknown`, for the whole shell call |
+| `session_id`, `event_id` | the shell call |
+
+It does not change Scope's status, so no check result changes.
+
+Read are `pip install`, `uv add`, `uv pip install`, `poetry add`, `pdm add`,
+`pipenv install`, `npm install`, `pnpm add`, `yarn add`, `bun add`,
+`cargo add`, `cargo install`, `go get`, `go install`, `gem install` and
+`bundle add`, with their short forms. Not listed: packages that a file names, as
+in `pip install -r requirements.txt` or `npm ci`, a local path, a dry run, a name
+from a shell variable, one-off runs such as `npx` and `uvx`, and an install made
+by a script. A registry set in a config file is not read either. A prompt that
+uses a package's name as an ordinary word, such as `is`, counts as naming it.
+
 ### Changes to the files that control capture
 
 Hooks run from config files the agent can write. When a session changed one of
