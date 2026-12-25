@@ -177,6 +177,15 @@ class TestUrlParameters(unittest.TestCase):
             f"jdbc:sqlserver://h;app={{my app}};password={self.MARKER} y",
         )
 
+    def test_longest_value_in_braces(self):
+        # Its first "}" is 1161 characters after its "{". The space right
+        # after the "{" ends the plain URL characters as early as it can.
+        chunk = "x;" * 64
+        value = "{ " + chunk[1:] + ("{" + chunk) * 8 + "}"
+        url = "jdbc:sqlserver://h;user=sa;password={};encrypt=true"
+        self.assertEqual(value.index("}"), 1161)
+        self.assertEqual(redact_value(url.format(value)), url.format(self.MARKER))
+
     def test_a_token_with_its_own_pattern_keeps_its_marker(self):
         token = "ghp" + "_" + "A" * 36
         self.assertEqual(
