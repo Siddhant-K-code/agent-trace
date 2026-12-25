@@ -808,17 +808,17 @@ class TestReviewChangeRecordFlag(TestReviewJUnitFlag):
                 self.assertIsNotNone(session["source_trace_sha256"])
                 self.assertTrue(os.path.exists(junit))
 
-    def commit(self, message):
+    def commit(self, message, *argv):
         # The user's own git settings, such as signing or hooks, must not matter.
         env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
         subprocess.run(
             ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
-             "commit", "-q", "--allow-empty", "-m", message],
-            check=True, capture_output=True, env=env,
+             "commit", "-q", "--allow-empty", "-F", "-", *argv],
+            input=message, text=True, check=True, capture_output=True, env=env,
         )
 
     def test_tickets_in_the_commit_subjects(self):
-        subprocess.run(["git", "init", "-q"], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "--template="], check=True, capture_output=True)
         for message in (
             "PAY-1 before the range",
             "PAY-2 first",
@@ -849,6 +849,23 @@ class TestReviewChangeRecordFlag(TestReviewJUnitFlag):
         # Without a linked session, the commits still name their tickets.
         self.store = TraceStore(os.path.join(self.tmp.name, "empty"))
         self.assertEqual([t["id"] for t in tickets(*commits)], ["PAY-2", "REQ-4", "PAY-14", "PAY-3"])
+
+    def test_the_subject_searched_for_tickets(self):
+        subprocess.run(["git", "init", "-q", "--template="], check=True, capture_output=True)
+        with open(".agent-strace.yaml", "w", encoding="utf-8") as handle:
+            handle.write("tickets:\n  patterns: ['PAY-\\d+']\n")
+        ids = [f"PAY-{number}" for number in range(10_000_000, 10_010_000)]
+        self.commit("Before the range")
+        # Like git: blank lines may come first, and a line of spaces ends it.
+        self.commit("\n \nPAY-1 refunds\n \t\nPAY-9 is only in the body", "--cleanup=verbatim")
+        # 1,000 characters hold 76 of the IDs and a part of the next one.
+        self.commit("Fix " + " ".join(ids))
+        path = os.path.join(self.tmp.name, "change.json")
+        code, _, err = self.run_review("--change-record", path, "--commits", "HEAD~2..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        with open(path, encoding="utf-8") as handle:
+            tickets = json.load(handle)["evidence"]["request"]["facts"]["tickets"]
+        self.assertEqual([ticket["id"] for ticket in tickets], ["PAY-1", *ids[:76]])
 
     def test_a_failed_write_leaves_neither_file(self):
         _good_session(self.store)

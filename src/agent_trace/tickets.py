@@ -39,6 +39,7 @@ from .capture_settings import json_section, read_config, yaml_pair, yaml_section
 TICKET_ENV = "AGENT_STRACE_TICKET"
 MAX_TICKETS = 20
 MAX_CHANGE_TICKETS = 100
+MAX_SUBJECT_CHARS = 1000
 MAX_TICKET_CHARS = 100
 MAX_PATTERNS = 20
 MAX_PATTERN_CHARS = 200

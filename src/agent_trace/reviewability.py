@@ -156,6 +156,7 @@ from .stated_purpose import describes_test, is_intent_marker, session_goal
 from .store import TraceStore, validate_stored_id
 from .tickets import (
     MAX_CHANGE_TICKETS,
+    MAX_SUBJECT_CHARS,
     find_tickets,
     load_patterns,
     merge_tickets,
@@ -1026,6 +1027,19 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     return Finding("rationale", "missing", "high", source, detail, facts)
 
 
+def _commit_subject(message: str) -> str:
+    """Return the subject as git does: the first paragraph, on one line.
+
+    A long one is cut. Its author chooses the length, and the time limit of the
+    search does not bound the number of IDs found.
+    """
+    subject = re.split(r"\n[ \t]*\n", message.lstrip(), maxsplit=1)[0].replace("\n", " ")
+    if len(subject) > MAX_SUBJECT_CHARS:
+        # Not inside a word: half of an ID can be the ID of another ticket.
+        subject = subject[: MAX_SUBJECT_CHARS + 1].rpartition(" ")[0]
+    return subject
+
+
 def _with_tickets(
     finding: Finding, tickets: Iterable[Any], external: ExternalEvidence | None
 ) -> Finding:
@@ -1040,10 +1054,7 @@ def _with_tickets(
     patterns = load_patterns(".") if external is not None and external.commits else []
     if patterns:
         commits = read_commits(external.commits) or []
-        # Like git, the subject is the first paragraph, on one line.
-        subjects = [
-            message.partition("\n\n")[0].replace("\n", " ") for *_, message in commits[:MAX_COMMITS]
-        ]
+        subjects = [_commit_subject(message) for *_, message in commits[:MAX_COMMITS]]
         merged += find_tickets(patterns, reversed(subjects), "commit")
     if not merged:
         return finding

@@ -1688,8 +1688,9 @@ not hold them.
 
 `tickets` in the facts of `evidence.request` holds the tickets of all linked
 sessions, each ID once. With `--commits RANGE`, `review` also searches the
-subject of each commit in the range with the `tickets.patterns` of the config
-file in the working directory. An ID found only there has the source `commit`:
+subject of each commit in the range, up to 1,000 characters, with the
+`tickets.patterns` of the config file in the working directory. An ID found only
+there has the source `commit`:
 
 ```json
 "tickets": [
