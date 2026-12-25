@@ -19,10 +19,10 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from .correlation import correlate_tool_events
-from .event_data import event_id_of, is_edit, parent_id_of
+from .event_data import edited_paths, event_id_of, is_edit, parent_id_of
 from .masked_exit import call_command
 from .models import EventType, TraceEvent, usable_time
-from .pr_comment import _is_apply_patch, _patch_refused, _patch_targets, _path_from_event
+from .pr_comment import _is_apply_patch, _patch_refused
 from .session_paths import is_shell_call, normalise_path, session_cwd
 from .shell_split import file_steps
 
@@ -42,13 +42,6 @@ class OwnScriptRun:
     written_event_id: str
     run_event_id: str
     changed: bool
-
-
-def _edited_paths(event: TraceEvent) -> list[str]:
-    if _is_apply_patch(event):
-        return _patch_targets(event)
-    path = _path_from_event(event) if is_edit(event) else ""
-    return [path] if path else []
 
 
 def readable_events(events: Sequence[TraceEvent]) -> list[int]:
@@ -77,7 +70,7 @@ def edits_by_event(events: Sequence[TraceEvent]) -> dict[int, list[str]]:
         # A file write event under an edit call is that same write again.
         repeated = event.event_type == EventType.FILE_WRITE and parent_id_of(event) in calls
         if index not in refused and not repeated:
-            edits[index] = _edited_paths(event)
+            edits[index] = edited_paths(event)
     return edits
 
 
@@ -85,8 +78,9 @@ def _steps(events: Sequence[TraceEvent], cwd: str) -> Iterator[tuple[int, str, s
     """Yield ``(event index, "write" or "run", path)`` in the recorded order."""
     edits = edits_by_event(events)
     for index, event in enumerate(events):
-        for path in edits.get(index, ()):
-            yield index, "write", normalise_path(path, cwd)
+        # One edit can name the same file twice, as a full and a relative path.
+        for path in dict.fromkeys(normalise_path(path, cwd) for path in edits.get(index, ())):
+            yield index, "write", path
         if is_shell_call(event) and not _is_apply_patch(event):
             for kind, path in file_steps(call_command(event)):
                 yield index, kind, normalise_path(path, cwd)
