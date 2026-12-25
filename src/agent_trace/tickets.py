@@ -41,10 +41,11 @@ MAX_PATTERN_CHARS = 200
 MATCH_TIMEOUT = 5.0
 
 _QUOTED = r"""'(?P<single>(?:[^']|'')*)'|"(?P<double>(?:[^"\\]|\\.)*)\""""
-# A value without quotes. In a [list], brackets and commas end it.
+# A value without quotes. In a [list], brackets and commas end it. It is matched
+# with the spaces after it, so a long line takes no more than one pass.
 _PLAIN = r"[^\s'\"\[\]{},#&*!|>%@`?:-]"
-_BLOCK_VALUE = re.compile(rf"(?:{_QUOTED}|(?P<plain>{_PLAIN}(?:(?!\s#).)*?))(?:\s+#.*)?")
-_LIST_VALUE = re.compile(rf"\s*(?:{_QUOTED}|(?P<plain>{_PLAIN}[^\[\]{{}},]*?))\s*(?P<end>[,\]])")
+_BLOCK_VALUE = re.compile(rf"(?:{_QUOTED}|(?P<plain>{_PLAIN}(?:(?!\s#).)*))(?:\s+#.*)?")
+_LIST_VALUE = re.compile(rf"\s*(?:(?:{_QUOTED})\s*|(?P<plain>{_PLAIN}[^\[\]{{}},]*))(?P<end>[,\]])")
 _PATTERNS_KEY = re.compile(r"""(?P<quote>["']?)patterns(?P=quote)[ \t]*:(?:[ \t]+(?P<value>.*))?""")
 
 
@@ -153,7 +154,7 @@ def _unquoted(match: re.Match[str]) -> object:
     if match.group("double") is not None:
         # YAML has no \d in double quotes. It can only mean the pattern's \d.
         return re.sub(r'\\(["\\])', r"\1", match.group("double"))
-    plain = match.group("plain")
+    plain = match.group("plain").rstrip()
     return False if re.search(r":(?:\s|$)", plain) else plain
 
 

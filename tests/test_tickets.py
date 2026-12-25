@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -237,6 +238,17 @@ class TestLoadPatterns(TicketCase):
                     " each in single quotes\n"
                 ))
 
+    def test_a_long_line_is_read_quickly(self):
+        spaces = " " * 200_000
+        start = time.monotonic()
+        for value in (
+            f"A{spaces}B", f"A{spaces}# x", f"[A{spaces}B]", f"[A{spaces}", f"['A'{spaces}B]",
+            f"'A'{spaces}B", f"[{spaces}", f"[]{spaces}B", "'" * 200_001, "[" + "A," * 100_000,
+        ):
+            self.load(f"tickets:\n  patterns: {value}\n")
+        # Took minutes when each space was tried as the end of the value.
+        self.assertLess(time.monotonic() - start, 10)
+
     def test_json(self):
         for text, patterns in {
             r'{"tickets": {"patterns": ["PAY-\\d+", "X"]}}': [r"PAY-\d+", "X"],
@@ -325,7 +337,9 @@ class TestPatternTickets(TicketCase):
             os.environ.pop(name, None)
 
     def git(self, *argv):
-        subprocess.run(["git", *argv], cwd=self.repo, check=True, capture_output=True)
+        # The user's own git settings, such as signing or hooks, must not matter.
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        subprocess.run(["git", *argv], cwd=self.repo, check=True, capture_output=True, env=env)
 
     def begin(self, source="startup"):
         handle_session_start({"session_id": NATIVE_ID, "source": source, "cwd": str(self.repo)})
