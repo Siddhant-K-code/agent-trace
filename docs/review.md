@@ -123,7 +123,10 @@ An intermediate pass alone cannot prove a fix.
 Use pytest verbose or summary lines, Jest or Vitest result lines, or
 `go test -v`. A captured JUnit XML read can also supply names when the command
 specifies a unique XML path (`--junitxml`, `--junit-xml`, or `--outputFile`).
-Review never opens the report on disk. Only printed IDs count. For example,
+Review never opens the report on disk. Compound calls and repeated output
+options still count as possible writers. A mix of XML and console IDs at the
+two endpoints yields `no_rerun`. A pytest setup or teardown `ERROR` counts
+as a failure even when the same test also printed `PASSED`. Only printed IDs count. For example,
 a pytest failures-only summary omits passing tests, so a newly observed ID
 does not prove that the session created the test.
 

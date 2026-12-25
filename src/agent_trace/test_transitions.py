@@ -11,14 +11,15 @@ from .runner_summary import _ANSI_RE
 
 RUNNERS = {"pytest", "go test", "jest", "vitest"}
 _NODE = r"([^\s:]+\.py::\S+)"
-_VERBOSE = re.compile(_NODE + r"\s+(PASSED|FAILED)(?:\s+\[\s*\d+%\])?")
-_SHORT = re.compile(r"(PASSED|FAILED)\s+" + _NODE + r"(?: - .*)?")
+_VERBOSE = re.compile(_NODE + r"\s+(PASSED|FAILED|ERROR)(?:\s+\[\s*\d+%\])?")
+_SHORT = re.compile(r"(PASSED|FAILED|ERROR)\s+" + _NODE + r"(?: - .*)?")
 _GO = re.compile(r"--- (PASS|FAIL): (\S+) \([\d.]+s\)")
-_JS = re.compile(r"([✓✔√×✕✗✖])\s+(.+?)(?:\s+\(?[\d.]+\s*m?s\)?)?")
+_JS = re.compile(r"([✓✔√×✕✗✖])\s+(.+)")
+_JS_TIME = re.compile(r"(?<!\s)\s+\(?[\d.]+\s*m?s\)?$")
 _GROUPS = ("fixed", "still_passing", "broken", "new", "not_rerun")
 
 
-def report_path(words: tuple[str, ...]) -> str | None:
+def report_paths(words: tuple[str, ...]) -> list[str]:
     """Explicit report destinations only, never a guessed default path."""
     paths = []
     for i, word in enumerate(words):
@@ -29,7 +30,7 @@ def report_path(words: tuple[str, ...]) -> str | None:
             if not sep and i + 1 < len(words):
                 path = words[i + 1]
             paths.append(path)
-    return paths[0] if len(paths) == 1 and paths[0].endswith(".xml") else None
+    return paths
 
 
 def _junit(text: str) -> dict[str, bool]:
@@ -63,21 +64,29 @@ def outcomes(label: str, text: str | None) -> dict[str, bool]:
         cases = _junit(text.strip())
     else:
         cases = {}
+        errors = set()
         for line in text.splitlines():
             if len(line) > 2048:
                 continue
             line = _ANSI_RE.sub("", line).strip()
+            error = False
             if label == "pytest" and (m := _VERBOSE.fullmatch(line)):
-                name, passed = m[1], m[2] == "PASSED"
+                name, passed, error = m[1], m[2] == "PASSED", m[2] == "ERROR"
             elif label == "pytest" and (m := _SHORT.fullmatch(line)):
-                name, passed = m[2], m[1] == "PASSED"
+                name, passed, error = m[2], m[1] == "PASSED", m[1] == "ERROR"
             elif label == "go test" and (m := _GO.fullmatch(line)):
                 name, passed = m[2], m[1] == "PASS"
             elif label in ("jest", "vitest") and (m := _JS.fullmatch(line)):
-                name, passed = m[2], m[1] in "✓✔√"
+                name, passed = _JS_TIME.sub("", m[2]), m[1] in "✓✔√"
                 if re.search(r"\(\d+ tests?\b", name):
                     continue
             else:
+                continue
+            # A teardown ERROR supersedes a pass even if -rA repeats it later.
+            if error:
+                errors.add(name)
+            if name in errors:
+                cases[name] = False
                 continue
             if name in cases and (label != "pytest" or cases[name] != passed):
                 return {}

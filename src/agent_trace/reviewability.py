@@ -1206,7 +1206,7 @@ def _validation(
             done = results.get(edit_index, edit_index)
             key = (float(session.events[done].timestamp), rank, done)
             suppressions.append((key, session.session_id, fact))
-        reports: dict[int, str] = {}
+        reports: list[tuple[int, str, bool]] = []
         first_write = len(writes)
         other_edits = []
         named: dict[str, list[tuple[tuple[float, int, int], int]]] = {}
@@ -1258,6 +1258,12 @@ def _validation(
             shell_calls += 1
             selected = selections.read(event, command)
             shape = _shell_shape(command)
+            for segment in shape.segments:
+                runner = _segment_label(segment)
+                if runner and runner[0] in test_transitions.RUNNERS:
+                    destinations = test_transitions.report_paths(segment)
+                    eligible = shape.exact and len(shape.segments) == 1 and len(destinations) == 1
+                    reports.extend((index, path, eligible) for path in destinations if path.endswith(".xml"))
             labels = [label for label in map(_segment_label, shape.segments) if label]
             if not labels:
                 continue
@@ -1275,8 +1281,6 @@ def _validation(
                 if label in test_transitions.RUNNERS:
                     call = index if len(shape.segments) == 1 and shape.exact else -1
                     named.setdefault(label, []).append((key, call))
-                    if call >= 0 and (path := test_transitions.report_path(shape.segments[0])):
-                        reports[index] = path
                 summary = summaries.get(label)
                 if isinstance(summary, NoPass):
                     # A successful command can still report zero passing tests.
@@ -1331,24 +1335,32 @@ def _validation(
         )
         xml = logs.junit_reports(session.events, reports, results, outcomes)
 
-        def read_tests(label: str, call: int) -> dict[str, bool]:
+        def read_tests(label: str, call: int) -> tuple[bool, dict[str, bool]]:
             if call not in results:
-                return {}
-            if call in xml:
-                text = output_text(xml[call])
-                if text and text.lstrip().startswith(("<?xml", "<testsuite")):
-                    return test_transitions.outcomes(label, text)
-            return test_transitions.outcomes(label, output_text(session.events[results[call]]))
+                return False, {}
+            text = output_text(xml.get(call))
+            if not text or not text.lstrip().startswith(("<?xml", "<testsuite")):
+                text = output_text(session.events[results[call]])
+            is_xml = bool(text and text.lstrip().startswith(("<?xml", "<testsuite")))
+            return is_xml, test_transitions.outcomes(label, text)
 
         for label, observations in sorted(named.items()):
             observations.sort()
             start, first = observations[0]
-            baseline = read_tests(label, first) if first_edit is None or start < first_edit else {}
-            final_tests = read_tests(label, observations[-1][1]) if len(observations) > 1 else {}
+            source_xml, baseline = (False, {})
+            if first_edit is None or start < first_edit:
+                source_xml, baseline = read_tests(label, first)
+            final_tests = {}
+            if baseline and len(observations) > 1:
+                final_xml, cases = read_tests(label, observations[-1][1])
+                if final_xml == source_xml:
+                    final_tests = cases
             intermediate: set[str] = set()
             if baseline and final_tests:
                 for _, call in observations[1:-1]:
-                    intermediate.update(baseline.keys() & read_tests(label, call).keys())
+                    intermediate_xml, cases = read_tests(label, call)
+                    if intermediate_xml == source_xml:
+                        intermediate.update(baseline.keys() & cases.keys())
             transitions.append(test_transitions.compare(
                 session.session_id, label, baseline, final_tests, intermediate,
             ))

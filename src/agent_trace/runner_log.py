@@ -168,17 +168,18 @@ class RunnerLogs:
                 self.paths[index] = key
 
     def junit_reports(
-        self, events: Sequence[TraceEvent], reports: Mapping[int, str],
+        self, events: Sequence[TraceEvent], reports: Sequence[tuple[int, str, bool]],
         results: Mapping[int, int], outcomes: Mapping[int, tuple[str, int | None, str]],
     ) -> dict[int, TraceEvent]:
         """Only a single recorded read after a unique completed report writer."""
         if not reports:
             return {}
-        writers = {i: self._path(events[i], path) for i, path in reports.items()}
-        counts = Counter(writers.values())
+        # Ineligible commands can overwrite a report, even within a compound call.
+        writers = [(i, self._path(events[i], path), ok) for i, path, ok in reports]
+        counts = Counter(path for _, path, _ in writers)
         pending = {
-            path: i for i, path in writers.items()
-            if path and counts[path] == 1 and not self.writes[path] and i in results
+            path: i for i, path, eligible in writers
+            if eligible and path and counts[path] == 1 and not self.writes[path] and i in results
             and not is_redacted(events[i]) and not is_redacted(events[results[i]])
         }
         found: dict[int, list[TraceEvent | None]] = defaultdict(list)

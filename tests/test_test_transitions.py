@@ -113,3 +113,49 @@ class TestTransitions(_StoreCase):
                 self.assertEqual(fact["fixed"], ["test_xml"])
             else:
                 self.assertEqual(fact["state"], "no_baseline")
+
+    def test_pytest_setup_and_teardown_errors_override_pass(self):
+        for n, result in enumerate((
+            "test_x.py::test_a ERROR [100%]",
+            "test_x.py::test_a PASSED\ntest_x.py::test_a ERROR",
+            "ERROR test_x.py::test_a - private error",
+            "test_x.py::test_a PASSED\nERROR test_x.py::test_a - private error\nPASSED test_x.py::test_a",
+        )):
+            with self.subTest(n=n):
+                b = _Builder(self.store, f"error{n:07d}")
+                b.tool("Bash", command="pytest -v", result="test_x.py::test_a PASSED")
+                b.tool("Edit", file_path="x.py")
+                b.tool("Bash", command="pytest -rA", result=result + "\nexit_code: 1")
+                fact, = self.finding(self.report(b.save()), "validation").facts["transitions"]
+                self.assertEqual(fact["broken"], ["test_x.py::test_a"])
+
+    def test_other_report_writers_invalidate_earlier_report(self):
+        for n, command in enumerate((
+            "pytest --junitxml=r.xml; echo done",
+            "pytest --junitxml=r.xml --junit-xml=other.xml",
+            "pytest --junitxml=other.xml; pytest --junitxml=r.xml",
+        )):
+            with self.subTest(n=n):
+                b = _Builder(self.store, f"reuse{n:07d}")
+                b.tool("Bash", command="pytest --junitxml=r.xml", result="exit_code: 1")
+                b.tool("Edit", file_path="x.py")
+                b.tool("Bash", command=command, result="exit_code: 0")
+                b.tool("Read", file_path="r.xml", result='<testsuite><testcase name="a"/></testsuite>')
+                fact, = self.finding(self.report(b.save()), "validation").facts["transitions"]
+                self.assertEqual(fact["state"], "no_baseline")
+
+    def test_incompatible_id_sources_do_not_invent_new_tests(self):
+        xml = '<testsuite><testcase classname="test_x" name="test_a"/></testsuite>'
+        verbose = "test_x.py::test_a PASSED"
+        for n, pair in enumerate(((xml, verbose), (verbose, xml))):
+            b = _Builder(self.store, f"mixed{n:07d}")
+            for output in pair:
+                b.tool("Bash", command="pytest -v", result=output)
+            fact, = self.finding(self.report(b.save()), "validation").facts["transitions"]
+            self.assertEqual(fact["state"], "no_rerun")
+
+    def test_javascript_long_padding_and_time_suffix(self):
+        from agent_trace.test_transitions import outcomes
+        output = "✓ name" + " " * 1900 + "end (15 ms)"
+        self.assertEqual(outcomes("jest", output), {})
+        self.assertEqual(outcomes("vitest", "✓ checks 2 items 10ms"), {"checks 2 items": True})
