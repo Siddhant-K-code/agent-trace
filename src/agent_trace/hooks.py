@@ -685,11 +685,19 @@ def _pending_calls_path(provider: str = "claude", state_dir: Path | None = None)
     return (_get_state_dir() if state_dir is None else state_dir) / name
 
 
-def _read_active_session(provider: str = "claude") -> str | None:
-    path = _active_session_path(provider)
-    if path.exists():
+def _read_marker(path: Path) -> str | None:
+    """Return the session ID in a marker, or None when there is no marker.
+
+    Another hook process can remove the file at any moment.
+    """
+    try:
         return path.read_text().strip()
-    return None
+    except FileNotFoundError:
+        return None
+
+
+def _read_active_session(provider: str = "claude") -> str | None:
+    return _read_marker(_active_session_path(provider)) or None
 
 
 def _run_start_path(session_id: str) -> Path:
@@ -769,10 +777,10 @@ def _write_active_session(session_id: str, provider: str = "claude") -> None:
 
 def _clear_active_session(provider: str = "claude") -> None:
     path = _active_session_path(provider)
-    session_id = ""
-    if path.exists():
-        session_id = path.read_text().strip()
-        path.unlink()
+    session_id = _read_marker(path)
+    # A marker that was missing can be there by now, from a new session.
+    if session_id is not None:
+        path.unlink(missing_ok=True)
 
     canonical = _canonical_active_session_path()
     if path == canonical:
@@ -781,15 +789,15 @@ def _clear_active_session(provider: str = "claude") -> None:
         # fallback so stale state cannot survive the completed session.
         if session_id:
             for scoped in canonical.parent.glob(".active-session.*"):
-                if scoped.read_text().strip() == session_id:
-                    scoped.unlink()
+                if _read_marker(scoped) == session_id:
+                    scoped.unlink(missing_ok=True)
         return
 
     if not session_id:
         raw = os.environ.get(_provider_env(provider), "")
         session_id = raw[:16]
-    if canonical.exists() and canonical.read_text().strip() == session_id:
-        canonical.unlink()
+    if canonical.exists() and _read_marker(canonical) == session_id:
+        canonical.unlink(missing_ok=True)
 
 
 def _read_pending_calls(provider: str = "claude", path: Path | None = None) -> dict:
