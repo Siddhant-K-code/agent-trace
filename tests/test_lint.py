@@ -135,6 +135,31 @@ class TestRuleToolLoop(unittest.TestCase):
         results = _rule_tool_loop(events, self._cfg(threshold=5))
         self.assertEqual(len(results), 1)
 
+    def test_parallel_subagents_have_their_own_runs(self):
+        def step(agent):
+            return [
+                _ev(kind, tool_name="Grep", agent_id=agent)
+                for kind in (EventType.TOOL_CALL, EventType.TOOL_RESULT)
+            ]
+
+        events = (step("a") + step("b")) * 3
+        self.assertEqual(_rule_tool_loop(events, self._cfg(threshold=5)), [])
+
+        # Both loop, and the other agent's calls and responses do not hide it.
+        events = (step("a") + [_ev(EventType.LLM_RESPONSE)] + step("b")) * 5
+        results = _rule_tool_loop(events, self._cfg(threshold=5))
+        self.assertEqual(
+            [(r.line_start, r.line_end) for r in results], [(1, 21), (4, 24)]
+        )
+        self.assertTrue(all("'Grep' called 5 times" in r.message for r in results))
+
+    def test_response_of_the_same_subagent_breaks_the_run(self):
+        events = [
+            _ev(EventType.TOOL_CALL, tool_name="Grep", agent_id="a"),
+            _ev(EventType.LLM_RESPONSE, agent_id="a"),
+        ] * 5
+        self.assertEqual(_rule_tool_loop(events, self._cfg(threshold=5)), [])
+
     def test_different_tool_after_results_breaks_the_run(self):
         events = (
             [_tool_call("Bash"), _tool_result()] * 4

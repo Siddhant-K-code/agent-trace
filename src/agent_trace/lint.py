@@ -156,56 +156,56 @@ _WRITE_TOOLS = {"write", "edit", "create", "str_replace", "str_replace_based_edi
 
 # Events that a recorder writes for a call that has started. They sit between
 # two calls in a row, so they do not end a tool-loop run.
-TOOL_OUTCOME_EVENT_TYPES = frozenset({EventType.TOOL_RESULT, EventType.ERROR})
+_TOOL_OUTCOME_EVENT_TYPES = frozenset({EventType.TOOL_RESULT, EventType.ERROR})
+
+
+def tool_runs(events: list[TraceEvent]) -> list[tuple[str, int, int, int]]:
+    """Return the runs of consecutive calls of one tool, in order of their first call.
+
+    Each is ``(tool, first index, last index, number of calls)``. Subagents
+    record in the parent session, and parallel ones interleave, so every
+    ``agent_id`` has its own run. The results and errors of the calls do not
+    end a run. Any other event of the same agent does.
+    """
+    runs: list[tuple[str, int, int, int]] = []
+    current: dict[str, tuple[str, int, int, int]] = {}
+
+    for i, ev in enumerate(events):
+        if ev.event_type in _TOOL_OUTCOME_EVENT_TYPES:
+            continue
+        # Only the data of tool calls is checked to be an object.
+        agent = str_field(ev.data, "agent_id", "") if isinstance(ev.data, dict) else ""
+        run = current.pop(agent, None)
+        if ev.event_type == EventType.TOOL_CALL:
+            tool = str_field(ev.data, "tool_name", "")
+            if run and run[0] == tool:
+                current[agent] = (tool, run[1], i, run[3] + 1)
+                continue
+            current[agent] = (tool, i, i, 1)
+        if run:
+            runs.append(run)
+
+    return sorted(runs + list(current.values()), key=lambda run: run[1])
 
 
 def _rule_tool_loop(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
-    """Same tool called N+ times consecutively.
-
-    The results and errors of the calls do not end a run. Any other event does.
-    """
+    """Same tool called N+ times consecutively by one agent."""
     threshold = cfg.get("threshold", 5)
     level = cfg.get("level", LintLevel.WARN)
-    results: list[LintResult] = []
-
-    run_tool: str | None = None
-    run_start = 0
-    run_last = 0
-    run_len = 0
-
-    def end_run() -> None:
-        if run_len >= threshold:
-            results.append(LintResult(
-                rule="tool-loop",
-                level=level,
-                message=(
-                    f"{run_tool!r} called {run_len} times consecutively "
-                    f"(events {run_start + 1}–{run_last + 1}). Possible loop."
-                ),
-                line_start=run_start + 1,
-                line_end=run_last + 1,
-            ))
-
-    for i, ev in enumerate(events):
-        if ev.event_type in TOOL_OUTCOME_EVENT_TYPES:
-            continue
-        if ev.event_type != EventType.TOOL_CALL:
-            end_run()
-            run_tool = None
-            run_len = 0
-            continue
-
-        tool = str_field(ev.data, "tool_name", "")
-        if tool != run_tool:
-            end_run()
-            run_tool = tool
-            run_start = i
-            run_len = 0
-        run_last = i
-        run_len += 1
-
-    end_run()
-    return results
+    return [
+        LintResult(
+            rule="tool-loop",
+            level=level,
+            message=(
+                f"{tool!r} called {count} times consecutively "
+                f"(events {first + 1}–{last + 1}). Possible loop."
+            ),
+            line_start=first + 1,
+            line_end=last + 1,
+        )
+        for tool, first, last, count in tool_runs(events)
+        if count >= threshold
+    ]
 
 
 def _rule_reasoning_spiral(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
