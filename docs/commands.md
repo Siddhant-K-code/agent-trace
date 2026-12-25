@@ -1898,6 +1898,9 @@ refuses these with one line on stderr and exit 1:
   `eu-ai-act`, or with `--anonymize`, `--scores`, `--metrics` or `--backend`:
   `--include-subagents is not used with --format csv; use --format otlp or
   otlp-genai`, or the flag it is not used with.
+- `--anonymize` with `--scores`, `--metrics` or `--backend`, which send the
+  session as recorded: `--anonymize is not used with --backend; it writes
+  anonymized JSON only`, or the flag it is not used with.
 - `--protocol` without `--endpoint`: `--protocol is used only with --endpoint;
   OTLP files are always JSON`.
 - `grpc`, from `--protocol` or a variable: `--protocol grpc is not supported:

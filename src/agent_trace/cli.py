@@ -510,6 +510,20 @@ def _export_endpoint_not_used(args: argparse.Namespace) -> str | None:
     return None
 
 
+def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
+    """Return why export would ignore --anonymize, or None.
+
+    --scores, --metrics and --backend send the session as recorded, so the
+    flag is refused there instead of dropped.
+    """
+    if not getattr(args, "anonymize", False):
+        return None
+    for flag in ("scores", "metrics", "backend"):
+        if getattr(args, flag, None):
+            return f"--anonymize is not used with --{flag}; it writes anonymized JSON only"
+    return None
+
+
 def _export_include_subagents_not_used(args: argparse.Namespace) -> str | None:
     """Return why export would ignore --include-subagents, or None."""
     if not getattr(args, "include_subagents", False):
@@ -988,6 +1002,10 @@ def cmd_export(args: argparse.Namespace) -> int:
         sys.stderr.write(f"{problem}\n")
         return 1
     problem = _export_include_subagents_not_used(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
+    problem = _export_anonymize_not_used(args)
     if problem:
         sys.stderr.write(f"{problem}\n")
         return 1

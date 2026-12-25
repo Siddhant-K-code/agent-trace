@@ -1332,6 +1332,55 @@ class TestExportWindowFlags(_CollectorCase):
                 self.assertRefused(list(flags), line)
 
 
+class TestExportAnonymizeRefusal(_CollectorCase):
+    """--anonymize is refused with --scores, --metrics and --backend.
+
+    Those paths send the session as recorded. On main they dropped
+    --anonymize without a word and sent prompts, arguments and results.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Send OTLP metrics and Langfuse requests to the collector.
+        self.route = (
+            "--otlp-endpoint", self.base, "--langfuse-host", self.base,
+            "--langfuse-public-key", "pk", "--langfuse-secret-key", "sk",
+        )
+
+    def test_refused_before_anything_is_sent(self):
+        not_used = "it writes anonymized JSON only"
+        cases = (
+            (("--scores",), f"--anonymize is not used with --scores; {not_used}"),
+            (("--metrics",), f"--anonymize is not used with --metrics; {not_used}"),
+            (("--backend", "otlp"), f"--anonymize is not used with --backend; {not_used}"),
+            (("--backend", "langfuse"), f"--anonymize is not used with --backend; {not_used}"),
+            (("--metrics", "--backend", "otlp"), f"--anonymize is not used with --metrics; {not_used}"),
+            (("--scores", "--backend", "langfuse"), f"--anonymize is not used with --scores; {not_used}"),
+        )
+        for flags, line in cases:
+            with self.subTest(flags=flags):
+                self.assertRefused([*flags, "--anonymize", *self.route], line)
+
+    def test_other_export_checks_come_first(self):
+        self.assertRefused(
+            ["--backend", "otlp", "--anonymize", "--endpoint", self.base, *self.route],
+            "--endpoint is not used with --backend otlp; use --otlp-endpoint",
+        )
+        self.assertRefused(
+            ["--metrics", "--anonymize", "--include-subagents", *self.route],
+            "--include-subagents is not used with --metrics; "
+            "it exports one OTLP trace with --format otlp or otlp-genai",
+        )
+
+    def test_anonymize_alone_still_writes_its_file(self):
+        out = os.path.join(self.cwd, "anon.json")
+        code, _, err = self.export("--anonymize", "--output", out)
+        self.assertEqual(code, 0, err)
+        with open(out, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["meta"]["session_id"], self.session_id)
+        self.assertEqual(self.collector.received(), [])
+
+
 class TestExportRefusalThroughTheCli(_ExportCase):
     def cli(self, *argv: str) -> subprocess.CompletedProcess:
         """Run ``agent-strace --trace-dir <dir> export *argv`` in a child."""
