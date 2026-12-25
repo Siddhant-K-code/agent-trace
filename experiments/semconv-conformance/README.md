@@ -123,6 +123,10 @@ It doesn't notice every change. A chat span of kind `INTERNAL`, a missing
 `server.port` and a token count of 0 give the same findings. The tests of the
 export check those.
 
+The workflow doesn't start on a pull request that changes none of its inputs,
+so don't make it a required check. GitHub would keep that pull request waiting
+for it.
+
 When a difference is intended, record it in the same pull request. The failed
 run has the new files in its `conformance-output` artifact: `output/ci.md` is
 the new `expected.md`, `negative/output/ci.md` the new `negative/expected.md`.
