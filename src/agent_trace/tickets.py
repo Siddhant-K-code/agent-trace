@@ -1,43 +1,203 @@
-"""Ticket IDs of a session, read when it starts.
+"""Ticket IDs of a session, read when it starts and from its first prompt.
 
 ``AGENT_STRACE_TICKET`` names the tickets a session works on, separated by
-commas. Each is stored in the session metadata with where it came from::
+commas. The ``tickets`` section of the project config file (see
+capture_settings.py) has patterns, which are regular expressions, that find
+more in the name of the git branch and in the first prompt::
+
+    tickets:
+      patterns:
+        - 'PAY-\\d+'
+
+Each ID is stored in the session metadata with where it came from: ``env``,
+``branch`` or ``prompt``::
 
     "tickets": [{"id": "PAY-1432", "source": "env"}]
 
 An ID is a join key for finding a ticket's sessions. Nothing checks that the
 ticket exists.
+
+Hooks call these functions, so what cannot be used is skipped with a line on
+stderr and never raises.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sys
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
+
+from .capture_settings import json_section, read_config, yaml_section_lines
 
 TICKET_ENV = "AGENT_STRACE_TICKET"
 MAX_TICKETS = 20
 MAX_TICKET_CHARS = 100
+MAX_PATTERNS = 20
+MAX_PATTERN_CHARS = 200
+MATCH_TIMEOUT = 5.0
+
+_QUOTED = r"""'(?P<single>(?:[^']|'')*)'|"(?P<double>(?:[^"\\]|\\.)*)\""""
+# A value without quotes. In a [list], brackets and commas end it.
+_PLAIN = r"[^\s'\"\[\]{},#&*!|>%@`?:-]"
+_BLOCK_VALUE = re.compile(rf"(?:{_QUOTED}|(?P<plain>{_PLAIN}(?:(?!\s#).)*?))(?:\s+#.*)?")
+_LIST_VALUE = re.compile(rf"\s*(?:{_QUOTED}|(?P<plain>{_PLAIN}[^\[\]{{}},]*?))\s*(?P<end>[,\]])")
+_PATTERNS_KEY = re.compile(r"""(?P<quote>["']?)patterns(?P=quote)[ \t]*:(?:[ \t]+(?P<value>.*))?""")
 
 
 def env_tickets() -> list[dict[str, str]]:
-    """Return the tickets the environment names, each once, in order.
-
-    Hooks call this, so a value that cannot be used is skipped with a line on
-    stderr and never raises.
-    """
+    """Return the tickets the environment names, each once, in order."""
     ids = [part.strip() for part in os.environ.get(TICKET_ENV, "").split(",")]
+    return merge_tickets([], _tickets(ids, "env", TICKET_ENV))
+
+
+def start_tickets(root: str | Path = ".", branch: str | None = None) -> list[dict[str, str]]:
+    """Return the tickets of a session that starts in the directory *root*.
+
+    Those the environment names come first, then those in the name of the
+    *branch*, which is asked from git when it is None.
+    """
+    tickets = env_tickets()
+    patterns = load_patterns(root)
+    if patterns:
+        if branch is None:
+            from .attribution import git_branch
+
+            branch = git_branch(str(root))
+        # git calls a commit that is checked out without a branch HEAD.
+        if branch != "HEAD":
+            tickets = merge_tickets(tickets, find_tickets(patterns, branch, "branch"))
+    return tickets
+
+
+def load_patterns(root: str | Path) -> list[str]:
+    """Return ``tickets.patterns`` of the config file in *root*."""
+    config = read_config(root)
+    if config is None:
+        return []
+    name, text, is_json = config
+    value = json_section(text, "tickets").get("patterns") if is_json else _yaml_patterns(text)
+    if value is None:
+        return []
+    items = [value] if isinstance(value, str) else value
+    if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+        _warn(f"tickets.patterns in {name} must be a list of patterns, each in single quotes")
+        return []
+    patterns = [item for item in items if 0 < len(item) <= MAX_PATTERN_CHARS]
+    if len(patterns) < len(items):
+        _warn(
+            f"tickets.patterns in {name}: skipped {len(items) - len(patterns)} pattern(s) "
+            f"that are empty or longer than {MAX_PATTERN_CHARS} characters"
+        )
+    if len(patterns) > MAX_PATTERNS:
+        _warn(f"tickets.patterns in {name}: used the first {MAX_PATTERNS} of {len(patterns)} patterns")
+    return patterns[:MAX_PATTERNS]
+
+
+def _yaml_patterns(text: str) -> object:
+    """Return ``patterns`` of the ``tickets`` block: None, a string or a list.
+
+    False stands for a value in a form this reader does not know.
+    """
+    value: object = None
+    lead: str | None = None
+    inside = False
+    for indent, body in yaml_section_lines(text, "tickets"):
+        if lead is None:
+            lead = indent
+        # The items of a list may have the same indent as its key.
+        if inside and (indent != lead or body.startswith("- ")):
+            item = _yaml_value(body[1:].strip()) if body.startswith("- ") else False
+            if value is None:
+                value = []
+            if not isinstance(value, list) or not isinstance(item, str):
+                return False
+            value.append(item)
+            continue
+        key = _PATTERNS_KEY.fullmatch(body) if indent == lead else None
+        inside = key is not None
+        if key is not None:
+            value = _yaml_value(key.group("value") or "")
+    return value
+
+
+def _yaml_value(text: str) -> object:
+    """Return a value of one line: None, a string, a list or False."""
+    if text.startswith("#") or text in ("", "~", "null"):
+        return None
+    if not text.startswith("["):
+        match = _BLOCK_VALUE.fullmatch(text)
+        return False if match is None else _unquoted(match)
+    items: list[object] = []
+    position = 1
+    while (match := _LIST_VALUE.match(text, position)) is not None:
+        items.append(_unquoted(match))
+        position = match.end()
+        if match.group("end") == "]":
+            break
+    else:
+        # "[]", or a comma before the "]".
+        match = re.compile(r"\s*\]").match(text, position)
+        if match is None:
+            return False
+        position = match.end()
+    return items if re.fullmatch(r"(?:\s+#.*)?", text[position:]) else False
+
+
+def _unquoted(match: re.Match[str]) -> object:
+    if match.group("single") is not None:
+        return match.group("single").replace("''", "'")
+    if match.group("double") is not None:
+        # YAML has no \d in double quotes. It can only mean the pattern's \d.
+        return re.sub(r'\\(["\\])', r"\1", match.group("double"))
+    plain = match.group("plain")
+    return False if re.search(r":(?:\s|$)", plain) else plain
+
+
+def find_tickets(patterns: list[str], text: str, source: str) -> list[dict[str, str]]:
+    """Return the tickets *patterns* find in *text*, with *source* as their source."""
+    # Imported here: hooks load this module for each prompt, few look for IDs.
+    import subprocess
+
+    if not text:
+        return []
+    request = json.dumps({"patterns": patterns, "text": text}).encode("ascii")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", str(Path(__file__).with_name("ticket_match.py"))],
+            input=request, capture_output=True, timeout=MATCH_TIMEOUT, check=True,
+        )
+        found = json.loads(result.stdout)
+        ids, errors = found["ids"], found["errors"]
+    except subprocess.TimeoutExpired:
+        _warn(f"tickets.patterns: stopped looking in the {source} after {MATCH_TIMEOUT:g} seconds")
+        return []
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        _warn(f"tickets.patterns: could not look in the {source}")
+        return []
+    for number, problem in errors:
+        _warn(f"tickets.patterns: pattern {number} is not a valid regular expression: {problem}")
+    return _tickets(ids, source, f"tickets.patterns: {source}")
+
+
+def _tickets(ids: Iterable[str], source: str, where: str) -> list[dict[str, str]]:
+    named = [ticket_id for ticket_id in ids if ticket_id]
     # isprintable is also false for the lone surrogates that stand for bytes
     # that are not UTF-8, which meta.json could not hold.
-    usable = [i for i in ids if i and len(i) <= MAX_TICKET_CHARS and i.isprintable()]
-    skipped = sum(1 for i in ids if i) - len(usable)
-    if skipped:
-        sys.stderr.write(
-            f"agent-strace: {TICKET_ENV}: skipped {skipped} ID(s) longer than "
-            f"{MAX_TICKET_CHARS} characters or with control characters\n"
+    usable = [i for i in named if len(i) <= MAX_TICKET_CHARS and i.isprintable()]
+    if len(usable) < len(named):
+        _warn(
+            f"{where}: skipped {len(named) - len(usable)} ID(s) longer than "
+            f"{MAX_TICKET_CHARS} characters or with control characters"
         )
-    return merge_tickets([], [{"id": i, "source": "env"} for i in usable])
+    return [{"id": ticket_id, "source": source} for ticket_id in usable]
+
+
+def _warn(problem: str) -> None:
+    sys.stderr.write(f"agent-strace: {problem}\n")
 
 
 def merge_tickets(tickets: Any, new: Iterable[dict[str, str]]) -> list[dict[str, str]]:
@@ -54,9 +214,7 @@ def merge_tickets(tickets: Any, new: Iterable[dict[str, str]]) -> list[dict[str,
             seen.add(ticket["id"].casefold())
             merged.append(ticket)
     if len(merged) > MAX_TICKETS:
-        sys.stderr.write(
-            f"agent-strace: {TICKET_ENV}: kept the first {MAX_TICKETS} of {len(merged)} IDs\n"
-        )
+        _warn(f"tickets: kept the first {MAX_TICKETS} of {len(merged)} IDs")
     return merged[:MAX_TICKETS]
 
 

@@ -162,6 +162,11 @@ def _detect_git_context(cwd: str | None = None) -> tuple[str, str, str]:
 # Public API
 # ---------------------------------------------------------------------------
 
+def git_branch(cwd: str) -> str:
+    """Return the branch checked out in *cwd*: "HEAD" without one, "" without git."""
+    return _detect_git_context(cwd)[1]
+
+
 # Hook ``--provider`` values mapped to ``Attribution.agent_provider``.
 HOOK_PROVIDERS = {
     "claude": "claude-code",

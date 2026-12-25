@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,8 +31,8 @@ MIN_CHARS = 200
 MAX_CHARS = 100_000
 _MAX_CONFIG_BYTES = 1 << 20
 
-# "capture:" at the top level, plain or quoted, with an optional comment.
-_SECTION = re.compile(r"""(?:capture|"capture"|'capture')[ \t]*:(?:[ \t]+#.*)?""")
+# A section name at the top level, plain or quoted, with an optional comment.
+_SECTION = re.compile(r"""(?P<quote>["']?)(?P<name>\w+)(?P=quote)[ \t]*:(?:[ \t]+#.*)?""")
 # One "key: value" line in the section. A value ends at a " #" comment.
 _PAIR = re.compile(
     r"""(?P<quote>["']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P=quote)[ \t]*:"""
@@ -51,6 +52,19 @@ class ToolOutputLimits:
 
 def load_tool_output_limits(root: str | Path) -> ToolOutputLimits:
     """Return the limits set in the first config file found in *root*."""
+    config = read_config(root)
+    if config is None:
+        return ToolOutputLimits()
+    name, text, is_json = config
+    section = json_section(text, "capture") if is_json else _yaml_section(text)
+    return _limits(section, name)
+
+
+def read_config(root: str | Path) -> tuple[str, str, bool] | None:
+    """Return the first config file found in *root*: name, text, whether it is JSON.
+
+    None when there is no file, or it is unreadable, too large or not UTF-8.
+    """
     for name in CONFIG_FILES:
         path = Path(root) / name
         try:
@@ -59,26 +73,44 @@ def load_tool_output_limits(root: str | Path) -> ToolOutputLimits:
             with path.open("rb") as handle:
                 raw = handle.read(_MAX_CONFIG_BYTES + 1)
         except (OSError, ValueError):
-            return ToolOutputLimits()
+            return None
         if len(raw) > _MAX_CONFIG_BYTES:
-            return ToolOutputLimits()
+            return None
         try:
             text = raw.decode("utf-8").removeprefix("\ufeff")
         except UnicodeDecodeError:
-            return ToolOutputLimits()
-        is_json = name.endswith(".json") or text.lstrip()[:1] == "{"
-        section = _json_section(text) if is_json else _yaml_section(text)
-        return _limits(section, name)
-    return ToolOutputLimits()
+            return None
+        return name, text, name.endswith(".json") or text.lstrip()[:1] == "{"
+    return None
 
 
-def _json_section(text: str) -> dict[str, Any]:
+def json_section(text: str, name: str) -> dict[str, Any]:
+    """Return the object under the top-level key *name*, or {}."""
     try:
         data = json.loads(text)
     except (ValueError, RecursionError):
         return {}
-    section = data.get("capture") if isinstance(data, dict) else None
+    section = data.get(name) if isinstance(data, dict) else None
     return section if isinstance(section, dict) else {}
+
+
+def yaml_section_lines(text: str, name: str) -> Iterator[tuple[str, str]]:
+    """Yield the indent and the rest of each line in the top-level block *name*.
+
+    Blank lines and lines that are only a comment are left out.
+    """
+    inside = False
+    for raw_line in re.split(r"\r\n|\r|\n", text):
+        line = raw_line.rstrip(" \t")
+        body = line.lstrip(" \t")
+        if not body or body.startswith("#"):
+            continue
+        indent = line[: len(line) - len(body)]
+        if not indent:
+            match = _SECTION.fullmatch(body)
+            inside = match is not None and match.group("name") == name
+        elif inside:
+            yield indent, body
 
 
 def _yaml_section(text: str) -> dict[str, Any]:
@@ -88,19 +120,8 @@ def _yaml_section(text: str) -> dict[str, Any]:
     belong to a nested value and are skipped.
     """
     section: dict[str, Any] = {}
-    inside = False
     lead: str | None = None
-    for raw_line in re.split(r"\r\n|\r|\n", text):
-        line = raw_line.rstrip(" \t")
-        body = line.lstrip(" \t")
-        if not body or body.startswith("#"):
-            continue
-        indent = line[: len(line) - len(body)]
-        if not indent:
-            inside, lead = bool(_SECTION.fullmatch(body)), None
-            continue
-        if not inside:
-            continue
+    for indent, body in yaml_section_lines(text, "capture"):
         if lead is None:
             lead = indent
         if indent != lead:
