@@ -10,6 +10,7 @@ after #563.
 
 It is not part of the package or its tests, and it is left out of the sdist
 with the rest of `experiments/`. Nothing here is an agent-strace dependency.
+A workflow [runs it on pull requests](#in-ci).
 
 ## Pinned versions
 
@@ -106,6 +107,33 @@ python3 ../summarize.py output/negative-v0.1.0
 It must report `genai_content_schema` on each `invoke_agent` root. If it
 does not, the check is not reading the content attributes, and a clean result
 from the main run means nothing.
+
+### In CI
+
+The [GenAI conformance workflow](../../.github/workflows/conformance.yml) runs
+the check and the negative check on pull requests that change
+`src/agent_trace/` or this directory, with the runner, Weaver and `v0.1.0`
+registry pinned above. It compares what `summarize.py` prints with
+[`expected.md`](expected.md) and
+[`negative/expected.md`](negative/expected.md), and fails when they differ: a
+finding appeared or went away, or a scenario lost spans.
+
+When the difference is intended, record it in the same pull request. The
+failed run has the new files in its `conformance-output` artifact, or, from
+this directory:
+
+```bash
+for directory in . negative; do
+  (cd "$directory" && genai-conformance . --registry "$WORK/genai-v0.1.0/model" \
+    --report-only --report-dir output/ci --data-file output/ci/data.json)
+  python3 summarize.py "$directory/output/ci" > "$directory/expected.md"
+done
+```
+
+The workflow's Python packages are in
+[`conformance.txt`](../../.github/requirements/conformance.txt). Dependabot
+updates them, the two SDKs included, and the workflow runs on that pull
+request too.
 
 ### Read a payload without the runner
 

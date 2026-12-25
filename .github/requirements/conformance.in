@@ -1,0 +1,13 @@
+# The GenAI conformance workflow's packages: what the conformance runner needs
+# (the runner itself is installed from a checkout), and the two SDKs that the
+# sdk scenario calls. Not dependencies of agent-strace.
+anthropic==2.12.0
+editables==0.6
+flask==3.1.3
+grpcio==1.86.1
+hatchling==1.33.0
+openai==3.57.0
+opentelemetry-proto==1.46.2
+opentelemetry-test-utils==0.67b2
+pyyaml==6.0.5
+requests==2.34.2

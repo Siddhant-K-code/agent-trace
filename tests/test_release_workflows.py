@@ -324,6 +324,33 @@ class TestReleaseWorkflows(unittest.TestCase):
             self.assertIn(f'{name}: "1"', workflow)
         self.assertIn('AGENT_STRACE_TELEMETRY: "0"', workflow)
 
+    def test_conformance_workflow_runs_the_documented_versions(self):
+        workflow = (WORKFLOWS / "conformance.yml").read_text()
+        readme = (ROOT / "experiments" / "semconv-conformance" / "README.md").read_text()
+
+        for name, pattern, line in (
+            (
+                "runner",
+                r"^\| Conformance runner \| .* at `([0-9a-f]{40})` \|$",
+                "repository: open-telemetry/semantic-conventions-conformance\n          ref: {}\n",
+            ),
+            (
+                "registry",
+                r"^\| GenAI registry \| .*? tag `v[0-9.]+` \(`([0-9a-f]{40})`",
+                "repository: open-telemetry/semantic-conventions-genai\n          ref: {} #",
+            ),
+            ("weaver", r"^\| Weaver \| `(v[0-9.]+)` release binary \|$", "WEAVER_TAG: {}\n"),
+            (
+                "weaver checksum",
+                r"^([0-9a-f]{64})  weaver-x86_64-unknown-linux-gnu\.tar\.xz$",
+                "WEAVER_SHA256: {}\n",
+            ),
+        ):
+            with self.subTest(pin=name):
+                documented = re.findall(pattern, readme, re.MULTILINE)
+                self.assertEqual(len(documented), 1)
+                self.assertIn(line.format(documented[0]), workflow)
+
     def test_workflow_actions_are_pinned_to_commits(self):
         workflows = sorted(WORKFLOWS.glob("*.y*ml"))
         self.assertLessEqual(

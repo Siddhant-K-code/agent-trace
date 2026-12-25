@@ -558,8 +558,11 @@ input.
 runs OpenTelemetry's
 [GenAI conformance runner](https://github.com/open-telemetry/semantic-conventions-conformance),
 which checks a payload with Weaver live-check against the GenAI registry. Its
-README has the commands to run it again. It exports three scenarios: the
-synthetic parent and subagent sessions of
+README has the commands to run it again, and
+[a workflow](https://github.com/Siddhant-K-code/agent-trace/blob/main/.github/workflows/conformance.yml)
+runs it on pull requests that change `src/agent_trace/` and fails when the
+findings change. It exports three scenarios: the synthetic parent and subagent
+sessions of
 [`experiments/telemetry-dev`](https://github.com/Siddhant-K-code/agent-trace/tree/main/experiments/telemetry-dev), once as two
 traces and once as one trace with `--include-subagents`, and a session
 recorded by the OpenAI and Anthropic SDK integrations against the runner's
