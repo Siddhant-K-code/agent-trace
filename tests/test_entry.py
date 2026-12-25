@@ -32,6 +32,8 @@ _SRC = _ROOT / "src"
 sys.path.insert(0, str(_SRC))
 
 from agent_trace import cli, copilot_cloud, entry, hooks, skills_eval, telemetry
+from agent_trace.models import SessionMeta
+from agent_trace.store import TraceStore
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +192,20 @@ def _hook_argv(command):
         return tokens[1:]
     index = tokens.index("-m")
     return tokens[index + 2:]
+
+
+class TestLegacyConsoleEncoding(unittest.TestCase):
+    def test_report_on_a_cp1252_pipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            TraceStore(tmp).create_session(SessionMeta())
+            env = dict(os.environ, PYTHONPATH=str(_SRC), PYTHONIOENCODING="cp1252",
+                       AGENT_STRACE_TELEMETRY="0")
+            result = subprocess.run(
+                [sys.executable, "-m", "agent_trace.entry", "--trace-dir", tmp, "list"],
+                env=env, capture_output=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"\\u2500", result.stdout)
 
 
 class TestGeneratedHookCommands(unittest.TestCase):

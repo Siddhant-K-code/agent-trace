@@ -4884,6 +4884,11 @@ def _parse_cli_args(parser: argparse.ArgumentParser, argv: list[str]) -> argpars
 
 
 def main() -> None:
+    # A redirected stream on Windows is often cp1252, which lacks the rules and
+    # check marks in reports. Escape those characters instead of crashing.
+    if getattr(sys.stdout, "errors", None) == "strict" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+
     parser = build_parser()
     raw_argv = sys.argv[1:]
     argv = _normalise_skills_argv(_normalise_policy_argv(raw_argv))
