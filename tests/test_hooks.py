@@ -275,28 +275,50 @@ class TestHooksSessionLifecycle(unittest.TestCase):
 
     def test_session_end_when_another_process_removes_a_marker_first(self):
         read_text = Path.read_text
-
-        def read_then_lose(path, *args, **kwargs):
-            text = read_text(path, *args, **kwargs)
-            if path.name.startswith(".active-session"):
-                path.unlink()
-            return text
-
-        # With the session ID in the environment, the hook clears its scoped
-        # marker, then the canonical one. Without it, it is the reverse.
-        for number, scoped in enumerate((True, False)):
+        # With a session ID in the payload, the hook clears its scoped marker,
+        # then the canonical one. Without it, it is the reverse, and the first
+        # read is the one that finds the session.
+        for number, (scoped, kept) in enumerate(((True, 0), (False, 1))):
             with self.subTest(scoped=scoped):
                 sid = f"lostmarker{number:06d}"
                 handle_session_start({"session_id": sid, "source": "startup"})
                 handle_pre_tool({"session_id": sid, "tool_name": "Bash", "tool_use_id": "t1"})
                 root = Path(self.tmpdir)
                 self.assertEqual(len(list(root.glob(".active-session*"))), 2)
+                reads = []
+
+                def read_then_lose(path, *args, **kwargs):
+                    text = read_text(path, *args, **kwargs)
+                    if path.name.startswith(".active-session"):
+                        reads.append(path.name)
+                        if len(reads) > kept:
+                            path.unlink()
+                    return text
+
                 with patch.dict(os.environ), patch.object(Path, "read_text", read_then_lose):
                     if not scoped:
                         del os.environ["AGENT_TRACE_CLAUDE_SESSION_ID"]
-                    handle_session_end({"session_id": sid})
+                    handle_session_end({"session_id": sid} if scoped else {})
+                self.assertEqual(len(reads), 2 + kept)
+                self.assertEqual(reads[-1] == ".active-session", scoped)
                 self.assertEqual(list(root.glob(".active-session*")), [])
                 self.assertEqual(list(root.glob(".run-start.*")), [])
+
+    def test_a_marker_written_after_the_read_is_kept(self):
+        new = Path(self.tmpdir) / ".active-session"
+        read_text = Path.read_text
+
+        def read_before_a_new_session(path, *args, **kwargs):
+            try:
+                return read_text(path, *args, **kwargs)
+            except FileNotFoundError:
+                new.write_text("newsession")
+                raise
+
+        with patch.dict(os.environ), patch.object(Path, "read_text", read_before_a_new_session):
+            os.environ.pop("AGENT_TRACE_CLAUDE_SESSION_ID", None)
+            _clear_active_session()
+        self.assertEqual(new.read_text(), "newsession")
 
     def test_a_marker_that_goes_away_after_the_check_reads_as_none(self):
         exists = Path.exists

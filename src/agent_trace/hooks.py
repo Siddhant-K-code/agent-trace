@@ -685,15 +685,15 @@ def _pending_calls_path(provider: str = "claude", state_dir: Path | None = None)
     return (_get_state_dir() if state_dir is None else state_dir) / name
 
 
-def _read_marker(path: Path) -> str:
-    """Return the session ID in a marker, or "" when there is no marker.
+def _read_marker(path: Path) -> str | None:
+    """Return the session ID in a marker, or None when there is no marker.
 
     Another hook process can remove the file at any moment.
     """
     try:
         return path.read_text().strip()
     except FileNotFoundError:
-        return ""
+        return None
 
 
 def _read_active_session(provider: str = "claude") -> str | None:
@@ -778,7 +778,9 @@ def _write_active_session(session_id: str, provider: str = "claude") -> None:
 def _clear_active_session(provider: str = "claude") -> None:
     path = _active_session_path(provider)
     session_id = _read_marker(path)
-    path.unlink(missing_ok=True)
+    # A marker that was missing can be there by now, from a new session.
+    if session_id is not None:
+        path.unlink(missing_ok=True)
 
     canonical = _canonical_active_session_path()
     if path == canonical:
