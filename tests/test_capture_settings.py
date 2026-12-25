@@ -140,6 +140,22 @@ class TestLoadToolOutputLimits(unittest.TestCase):
         self.assertEqual(self.load(text).result, 3000)
         self.assertLess(time.perf_counter() - start, 2)
 
+    def test_a_long_line_is_read_quickly(self):
+        import time
+
+        # A lazy value regex took time in the square of the line's length:
+        # 1.2 s for 40,000 spaces on main, and minutes for 100,000.
+        spaces = " " * 100_000
+        for line, result in (
+            (f"tool_output_chars: 3{spaces}x", TOOL_OUTPUT_CHARS),
+            (f"tool_output_chars: 3000{spaces}# a comment", 3000),
+        ):
+            with self.subTest(line=line[:24]):
+                start = time.thread_time()
+                limits = self.load(f"capture:\n  {line}\n")
+                self.assertLess(time.thread_time() - start, 1.0)
+                self.assertEqual(limits.result, result)
+
 
 if __name__ == "__main__":
     unittest.main()

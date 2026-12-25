@@ -32,11 +32,10 @@ _MAX_CONFIG_BYTES = 1 << 20
 
 # "capture:" at the top level, plain or quoted, with an optional comment.
 _SECTION = re.compile(r"""(?:capture|"capture"|'capture')[ \t]*:(?:[ \t]+#.*)?""")
-# One "key: value" line in the section. A value ends at a " #" comment.
-_PAIR = re.compile(
-    r"""(?P<quote>["']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P=quote)[ \t]*:"""
-    r"""(?:[ \t]+(?P<value>.*?))?(?:[ \t]+#.*)?"""
-)
+# The key of a "key: value" line in the section, plain or quoted.
+_KEY = re.compile(r"""(?P<quote>["']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P=quote)[ \t]*:""")
+# The space or tab just before the "#" of a comment.
+_COMMENT = re.compile(r"[ \t]#")
 _YAML_NULLS = ("", "~", "null", "Null", "NULL")
 
 
@@ -105,10 +104,29 @@ def _yaml_section(text: str) -> dict[str, Any]:
             lead = indent
         if indent != lead:
             continue
-        pair = _PAIR.fullmatch(body)
+        pair = _pair(body)
         if pair is not None:
-            section[pair.group("key")] = pair.group("value") or ""
+            section[pair[0]] = pair[1]
     return section
+
+
+def _pair(body: str) -> tuple[str, str] | None:
+    """Return the key and value of a ``key: value`` line, or None.
+
+    The value ends at a " #" comment. It is cut with string steps, not a lazy
+    regex, so a long line takes time in proportion to its length.
+    """
+    key = _KEY.match(body)
+    if key is None:
+        return None
+    rest = body[key.end():]
+    value = rest.lstrip(" \t")
+    if rest and len(value) == len(rest):
+        return None
+    comment = _COMMENT.search(value)
+    if comment is not None:
+        value = value[: comment.start()].rstrip(" \t")
+    return key.group("key"), value
 
 
 def _limits(section: dict[str, Any], name: str) -> ToolOutputLimits:
