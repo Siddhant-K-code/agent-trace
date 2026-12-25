@@ -1242,6 +1242,29 @@ store the IDs as `tickets` in `meta.json`. A resumed session keeps its tickets
 and adds new ones. An ID can have up to 100 characters, and a session keeps its
 first 20 IDs. An ID is only a join key: nothing checks that the ticket exists.
 
+The `tickets` section of `.agent-strace.yaml` (or `.agent-strace.yml` or
+`.agent-strace.json`) in the agent's working directory finds IDs without the
+variable:
+
+```yaml
+tickets:
+  patterns:
+    - 'PAY-\d+'
+    - 'REQ-\d{4}'
+```
+
+Each pattern is a Python regular expression, best written in single quotes. The
+patterns are matched against the name of the git branch when a session starts or
+resumes, and against its first prompt. Each ID is stored with its `source`:
+`env`, `branch` or `prompt`. An ID that has more than one keeps the first of
+these.
+
+- The whole match is the ID. A match that starts or ends inside a longer word or number is skipped, so `REQ-\d{4}` finds nothing in `REQ-14320`.
+- Letter case counts. For a branch such as `fix/pay-1432`, write `(?i)PAY-\d+`.
+- Name your projects. `[A-Z]+-\d+` also finds `UTF-8` and `SHA-256`.
+- Only the IDs are kept from the prompt, and secrets are redacted before the search. With `--metadata-only` or a remote collector (`AGENT_STRACE_ENDPOINT`), hooks search only the branch. `record` and `record-http` see no prompts.
+- A search that takes more than 5 seconds is stopped. A pattern that cannot be used is skipped. Both print a line on stderr.
+
 A `meta.json` written by an older collector can hold a start time or end time
 that is not a usable number, such as text, a list, an object, `true`, `null`,
 NaN or a value out of range. `list`, `stats`, `replay` and `tree` show such a

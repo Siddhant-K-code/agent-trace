@@ -127,7 +127,7 @@ from .budget_report import cmd_budget_report
 from .team_report import cmd_team_report
 from .org_report import cmd_org_report
 from .tenancy import cmd_tenant
-from .tickets import env_tickets
+from .tickets import start_tickets
 from .compare import cmd_compare
 from .compaction import cmd_compaction
 from .freeze import cmd_freeze, cmd_regression
@@ -269,7 +269,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         parent_session_id=parent_session_id,
         parent_event_id=_parent_event_id(),
         depth=_parent_depth(store, parent_session_id),
-        tickets=env_tickets(),
+        tickets=start_tickets(),
     )
 
     def start() -> None:
@@ -330,7 +330,7 @@ def cmd_record_http(args: argparse.Namespace) -> int:
         parent_session_id=parent_session_id,
         parent_event_id=_parent_event_id(),
         depth=_parent_depth(store, parent_session_id),
-        tickets=env_tickets(),
+        tickets=start_tickets(),
     )
 
     on_event = _print_live_event if args.verbose else None
