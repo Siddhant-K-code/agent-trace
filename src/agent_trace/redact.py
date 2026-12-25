@@ -246,6 +246,26 @@ class _LineStarts:
         return 0
 
 
+def _skip_empty_lines(lines: _LineStarts, pos: int) -> int:
+    """Return pos moved up over the empty lines between real breaks above it.
+
+    The two characters before pos are real breaks. An empty line is a blank
+    body line, so the walk would only step over it. A run of them is skipped
+    in one step: 320,000 cost 1 s on CI one at a time.
+    """
+    text, low = lines.text, lines.low
+    end = pos - 1
+    step = 64
+    while True:
+        begin = max(low, end - step)
+        kept = text[begin:end].rstrip("\n")
+        if kept or begin == low:
+            # The first break of the run ends the line above it.
+            return begin + len(kept) + 1
+        end = begin
+        step *= 2
+
+
 def _pem_tail_start(lines: _LineStarts, line_start: int) -> int | None:
     """Return where the body lines above an END line start, or None.
 
@@ -254,7 +274,10 @@ def _pem_tail_start(lines: _LineStarts, line_start: int) -> int | None:
     """
     top = None
     pos = line_start
+    text, low = lines.text, lines.low
     while True:
+        if pos - 2 >= low and text[pos - 1] == "\n" == text[pos - 2]:
+            pos = _skip_empty_lines(lines, pos)
         brk = lines.break_before(pos)
         if not brk:
             return top

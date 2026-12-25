@@ -647,6 +647,16 @@ class TestKeyTail(unittest.TestCase):
                 text = "$ x" + brk + self.tail().replace("\n", brk) + brk + "$ next"
                 self.assertEqual(redact_value(text), "$ x" + brk + KEY_MARKER + brk + "$ next")
 
+    def test_runs_of_blank_lines_in_a_tail(self):
+        # A run of empty lines is skipped in one step, with the same result.
+        first, *rest = self.tail().split("\n")
+        for gap in (2, 3, 100, 5_000):
+            body = first + "\n" * gap + "\n".join(rest)
+            for above in ("$ x", "$ x\r", ""):
+                with self.subTest(gap=gap, above=above):
+                    text = above + "\n" * gap + body
+                    self.assertEqual(redact_value(text), above + "\n" * gap + KEY_MARKER)
+
     def test_tail_in_json_text(self):
         once = json.dumps({"stdout": self.tail()})
         self.assertEqual(redact_value(once), '{"stdout": "' + KEY_MARKER + '"}')
