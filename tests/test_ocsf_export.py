@@ -257,8 +257,10 @@ class TestClasses(OcsfCase):
         self.call("SlashCommand", {"command": "/review"})
         self.call("Skill", {"command": "pdf"})
         self.call("str_replace_editor", {"command": "view"})
+        self.call("mcp__docker__exec", {"command": "rm -rf /"})
         records, _ = self.export()
         self.assertEqual({record["class_name"] for record in records}, {"API Activity"})
+        self.assertEqual(records[-1]["api"]["service"], {"name": "docker"})
 
 
 class TestOutcome(OcsfCase):
@@ -389,6 +391,25 @@ class TestCommand(OcsfCase):
         self.assertNotIn("dev@example.com", text)
         self.assertNotIn("build-7", text)
         self.assertEqual(records[0]["device"]["name"], "<hostname>")
+
+    def test_anonymize_replaces_a_user_name_that_is_not_an_email(self):
+        self.start()
+        self.call("Bash", {"command": "ls"})
+        meta = self.store.load_meta(SESSION)
+        for key in ("actor_id", "engineer_id", "user_id", "git_author"):
+            with self.subTest(key=key):
+                meta.attribution = {key: "octocat"}
+                self.store.update_meta(meta)
+                self.assertEqual(self.export()[0][0]["actor"]["user"], {"name": "octocat"})
+                records, _ = self.export("--anonymize")
+                self.assertEqual(records[0]["actor"]["user"], {"name": "<user>"})
+                self.assertNotIn("octocat", json.dumps(records))
+
+    def test_anonymize_adds_no_user(self):
+        self.start(attribution={"os_user": "octocat"})
+        self.call("Bash", {"command": "ls"})
+        records, _ = self.export("--anonymize")
+        self.assertNotIn("user", records[0]["actor"])
 
     def test_anonymize_dry_run_writes_no_records(self):
         self.start(attribution={"hostname": "build-7"})

@@ -956,7 +956,9 @@ def _export_ocsf(
         config = getattr(args, "anonymize_config", None)
         events, result = anonymize_session(store, session_id, config)
         meta = SessionMeta.from_json(json.dumps(anonymize_meta(store, session_id, result, config)))
-    records, summary = session_to_ocsf(events, meta, session_id=session_id)
+    records, summary = session_to_ocsf(
+        events, meta, session_id=session_id, user_name="<user>" if anonymize else "",
+    )
     text = ocsf_lines(records)
     output_path = getattr(args, "output", "") or ""
     if output_path:

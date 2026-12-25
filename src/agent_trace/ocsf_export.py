@@ -130,7 +130,7 @@ def _host(meta: SessionMeta) -> dict[str, Any]:
     return {"hostname": name} if _HOSTNAME.fullmatch(name) else {"name": name}
 
 
-def _actor(meta: SessionMeta, session_id: str) -> dict[str, Any]:
+def _actor(meta: SessionMeta, session_id: str, user_name: str) -> dict[str, Any]:
     session: dict[str, Any] = {"uid": session_id}
     started = usable_time(meta.started_at)
     if started is not None:
@@ -141,7 +141,7 @@ def _actor(meta: SessionMeta, session_id: str) -> dict[str, Any]:
         actor["application"] = {"name": agent}
     identifier, confidence = session_engineer_attribution(meta)
     if confidence == "explicit":
-        actor["user"] = {"name": identifier}
+        actor["user"] = {"name": user_name or identifier}
     return actor
 
 
@@ -250,21 +250,25 @@ def _file_actions(event: TraceEvent) -> list[tuple[int, str, str]]:
 def _runs_command(event: TraceEvent) -> bool:
     """Return True for a shell call, not for another tool with a ``command`` argument.
 
-    An edit without a path, an editor's ``view`` and a slash command such as
-    ``/review`` start no process.
+    An edit without a path, an editor's ``view``, a slash command such as
+    ``/review`` and an MCP tool start no process that the trace knows of.
     """
     tool = str_field(event.data, "tool_name").strip().lower()
-    if is_edit(event) or is_editor_view(event) or tool in _SLASH_COMMAND_TOOLS:
+    if (
+        is_edit(event) or is_editor_view(event) or tool in _SLASH_COMMAND_TOOLS
+        or _MCP_TOOL.fullmatch(tool)
+    ):
         return False
     return is_shell_call(event)
 
 
 class _Builder:
     def __init__(
-        self, events: Sequence[TraceEvent], meta: SessionMeta, session_id: str,
+        self, events: Sequence[TraceEvent], meta: SessionMeta, session_id: str, user_name: str,
     ) -> None:
         self.events = events
         self.meta = meta
+        self.user_name = user_name
         self.session_id = session_id
         self.summary = ExportSummary()
         self.model = ""
@@ -383,7 +387,7 @@ class _Builder:
             "severity": "Informational",
             "time": round(event.timestamp * 1000),
             "metadata": metadata,
-            "actor": _actor(self.meta, self.session_id),
+            "actor": _actor(self.meta, self.session_id, self.user_name),
             "device": {**_host(self.meta), "type_id": 0},
             "ai_agent": _agent(
                 self.meta, self.session_id, self.model, str_field(event.data, "agent_id"),
@@ -419,14 +423,15 @@ def _status(outcome: TraceEvent | None) -> dict[str, Any]:
 
 
 def session_to_ocsf(
-    events: Sequence[TraceEvent], meta: SessionMeta, *, session_id: str,
+    events: Sequence[TraceEvent], meta: SessionMeta, *, session_id: str, user_name: str = "",
 ) -> tuple[list[dict[str, Any]], ExportSummary]:
     """Return the session's OCSF records, in trace order, and what was left out.
 
     Each event's data must be an object and each timestamp usable. The CLI
-    checks both before it calls this.
+    checks both before it calls this. An anonymized export passes the
+    ``user_name`` to write instead of the attributed user's.
     """
-    builder = _Builder(events, meta, session_id)
+    builder = _Builder(events, meta, session_id, user_name)
     return list(builder.records()), builder.summary
 
 
