@@ -432,7 +432,12 @@ class TestCmdAnonymizeExport(unittest.TestCase):
             summary = io.StringIO()
             self.assertEqual(cmd_anonymize_export(args, out=summary), 0)
 
-        exported = json.loads(Path(output).read_text())["meta"]["attribution"]
+        text = Path(output).read_text()
+        for key, value in original.items():
+            if key != "agent_provider":
+                self.assertNotIn(value, text)
+        exported = json.loads(text)["meta"]["attribution"]
+        self.assertEqual(list(exported), list(original))
         self.assertEqual(exported, {
             "actor_id": "<user>",
             "engineer_id": "<user>",
