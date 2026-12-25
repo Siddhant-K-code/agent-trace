@@ -18,6 +18,7 @@ from agent_trace.anonymize import (
     _load_custom_rules,
     _parse_custom_rules,
     anonymize_event,
+    anonymize_meta,
     anonymize_session,
     cmd_anonymize_export,
 )
@@ -407,6 +408,55 @@ class TestCmdAnonymizeExport(unittest.TestCase):
         self.assertEqual(
             store.load_meta(meta.session_id).attribution["os_user"], "alice"
         )
+
+    def test_anonymizes_recorded_identity_fields_on_another_machine(self):
+        store, tmpdir = _make_store()
+        original = {
+            "actor_id": "octocat-actor",
+            "engineer_id": "eng-jdoe",
+            "user_id": "uid-jdoe",
+            "git_author": "Jane Doe",
+            "git_author_email": "jane.doe@corp.example",
+            "os_user": "jdoe-login",
+            "hostname": "jdoe-laptop",
+            "agent_provider": "codex",
+        }
+        meta = SessionMeta(attribution=original)
+        store.create_session(meta)
+        output = os.path.join(tmpdir, "anon.json")
+        args = self._make_args(store, meta.session_id, output=output)
+        with patch("agent_trace.anonymize._get_username", return_value="local-user"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="local-host"):
+            self.assertEqual(cmd_anonymize_export(args, out=io.StringIO()), 0)
+            args.dry_run = True
+            summary = io.StringIO()
+            self.assertEqual(cmd_anonymize_export(args, out=summary), 0)
+
+        exported = json.loads(Path(output).read_text())["meta"]["attribution"]
+        self.assertEqual(exported, {
+            "actor_id": "<user>",
+            "engineer_id": "<user>",
+            "user_id": "<user>",
+            "git_author": "<user>",
+            "git_author_email": "<email>",
+            "os_user": "<user>",
+            "hostname": "<hostname>",
+            "agent_provider": "codex",
+        })
+        self.assertIn("5 username", summary.getvalue())
+        self.assertIn("1 email addresses", summary.getvalue())
+        self.assertIn("1 hostname", summary.getvalue())
+        self.assertEqual(store.load_meta(meta.session_id).attribution, original)
+
+    def test_empty_recorded_identity_fields_are_preserved(self):
+        store, _ = _make_store()
+        original = {"actor_id": None, "engineer_id": "", "git_author_email": None}
+        meta = SessionMeta(attribution=original)
+        store.create_session(meta)
+        result = AnonymizationResult()
+        exported = anonymize_meta(store, meta.session_id, result)
+        self.assertEqual(exported["attribution"], original)
+        self.assertEqual(result.total_replacements, 0)
 
     def test_dry_run_counts_session_metadata(self):
         store, _ = _make_store()

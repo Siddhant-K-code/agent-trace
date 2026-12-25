@@ -160,8 +160,10 @@ Anonymized by default:
 - OS usernames → `<user>`
 - Email addresses → `<email>`
 
-The rules also apply to the exported session metadata. The recorded user and
-host in `attribution` are replaced whole. Elsewhere, in events and metadata,
+The rules also apply to the exported session metadata. In `attribution`,
+`actor_id`, `engineer_id`, `user_id`, `git_author`, and `os_user` are
+replaced with `<user>`, `git_author_email` with `<email>`, and `hostname`
+with `<hostname>`. Empty and null fields are preserved. Elsewhere, in events and metadata,
 home paths, user names and hostnames are matched against the machine that runs
 the export, so a session recorded on another machine can keep them, for example
 in `working_dir`.
