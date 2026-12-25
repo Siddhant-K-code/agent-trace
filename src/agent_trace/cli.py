@@ -124,6 +124,7 @@ from .budget_report import cmd_budget_report
 from .team_report import cmd_team_report
 from .org_report import cmd_org_report
 from .tenancy import cmd_tenant
+from .tickets import env_tickets
 from .compare import cmd_compare
 from .compaction import cmd_compaction
 from .freeze import cmd_freeze, cmd_regression
@@ -265,6 +266,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         parent_session_id=parent_session_id,
         parent_event_id=_parent_event_id(),
         depth=_parent_depth(store, parent_session_id),
+        tickets=env_tickets(),
     )
 
     def start() -> None:
@@ -325,6 +327,7 @@ def cmd_record_http(args: argparse.Namespace) -> int:
         parent_session_id=parent_session_id,
         parent_event_id=_parent_event_id(),
         depth=_parent_depth(store, parent_session_id),
+        tickets=env_tickets(),
     )
 
     on_event = _print_live_event if args.verbose else None
@@ -445,7 +448,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         except ValueError as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 1
-    list_sessions(store, tenant_id=tenant_id)
+    list_sessions(store, tenant_id=tenant_id, ticket=getattr(args, "ticket", None))
     return 0
 
 
@@ -3008,6 +3011,7 @@ def build_parser() -> argparse.ArgumentParser:
     # list
     p_list = sub.add_parser("list", help="list all recorded sessions")
     p_list.add_argument("--tenant", metavar="ID", help="show only sessions for this tenant")
+    p_list.add_argument("--ticket", metavar="ID", help="show only sessions that name this ticket")
 
     # inspect
     p_inspect = sub.add_parser("inspect", help="inspect a session as raw JSON")

@@ -650,8 +650,8 @@ class TestTenantModelAndStore(TenantTestCase):
         self.assertEqual(fields(TraceEvent)[-1].name, "tenant_id")
         # Fields added after tenant_id are appended, never inserted before it.
         self.assertEqual(
-            [f.name for f in fields(SessionMeta)][-2:],
-            ["tenant_id", "conversation_id"],
+            [f.name for f in fields(SessionMeta)][-3:],
+            ["tenant_id", "conversation_id", "tickets"],
         )
         event = TraceEvent(
             EventType.USER_PROMPT, 1.0, "event1", "session1", "", None,
