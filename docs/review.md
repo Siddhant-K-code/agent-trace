@@ -135,6 +135,32 @@ A shell call that only runs `echo "Entire-Session-Intent: <goal>"`, which
 [Entire](#review-prs-from-entire-users) has agents run to state the session's
 goal, is not counted as a shell command.
 
+Validation also reports **Test files** when it can identify a changed or
+executed test file. For example, edit `src/x.py` and `tests/test_x.py` in the
+same session and run `pytest tests/test_x.py`. A successful run adds one
+`same_session` test file. Test-first work counts too. This is context for a
+reviewer and never changes the gate.
+
+The JSON finding's `facts.independence` and the change record's
+`evidence.testing.facts.independence` count files in four groups.
+They omit filenames, test names and command output.
+
+- `existing`: a named test ran, with no linked write or change in the
+  supplied PR file list. Without a file list, this stays `unknown`.
+- `same_session`: one session wrote both files and a recorded run identifies
+  the test after those edits.
+- `separate_session`: disjoint linked sessions wrote the test and code, or
+  external line attribution identifies a human-only test change. This describes
+  authorship and does not establish that a separate test passed.
+- `unknown`: insufficient or conflicting evidence, including a changed test
+  with no identified writer.
+
+Matching prefers corresponding filenames such as `x.test.ts` and `x.ts`,
+then same-extension code in the corresponding package. It does not trace
+imports. Run evidence comes from pytest result lines, a single explicit
+successful pytest file target, or Jest/Vitest file results. A broad command
+alone cannot identify individual files.
+
 An explicit outcome requires one result recorded after the call, with
 an explicit exit code, a boolean `success` or `ok` flag, `is_error: true`,
 a [failure status](production.md#session-root-status), or an error event.
