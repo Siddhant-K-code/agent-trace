@@ -7,15 +7,18 @@ name: GenAI conformance
 # experiments/semconv-conformance/README.md#in-ci.
 
 on:
-  workflow_dispatch:
-  pull_request:
+  push:
     branches: [main]
-    paths:
+    paths: &paths
       - "src/agent_trace/**"
       - "experiments/semconv-conformance/**"
       - "experiments/telemetry-dev/generate.py"
       - ".github/requirements/conformance.txt"
       - ".github/workflows/conformance.yml"
+  pull_request:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -52,6 +55,14 @@ jobs:
           path: genai-registry
           persist-credentials: false
 
+      - name: Checkout the core conventions the registry builds on
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: open-telemetry/semantic-conventions
+          ref: fb30ca17193b551473b1f43c315482918ab6987c # v1.45.0
+          path: semantic-conventions
+          persist-credentials: false
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -77,6 +88,15 @@ jobs:
           echo "$WEAVER_SHA256  $archive" | sha256sum -c --strict
           tar -xf "$archive"
           echo "$PWD/weaver-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+
+      # The registry's manifest names the core conventions by URL, and Weaver
+      # would clone them again each time it starts.
+      - name: Point the registry at the core conventions
+        working-directory: genai-registry/model
+        run: |
+          url="https://github.com/open-telemetry/semantic-conventions.git@v1.45.0"
+          sed -i "s#$url\[model\]#$GITHUB_WORKSPACE/semantic-conventions/model#" manifest.yaml
+          grep "registry_path: $GITHUB_WORKSPACE/semantic-conventions/model" manifest.yaml
 
       - name: Run the check
         run: |

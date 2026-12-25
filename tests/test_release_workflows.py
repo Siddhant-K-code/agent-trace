@@ -339,6 +339,11 @@ class TestReleaseWorkflows(unittest.TestCase):
                 r"^\| GenAI registry \| .*? tag `v[0-9.]+` \(`([0-9a-f]{40})`",
                 "repository: open-telemetry/semantic-conventions-genai\n          ref: {} #",
             ),
+            (
+                "core conventions",
+                r"^\| Core conventions \| .*? tag `v[0-9.]+` \(`([0-9a-f]{40})`",
+                "repository: open-telemetry/semantic-conventions\n          ref: {} #",
+            ),
             ("weaver", r"^\| Weaver \| `(v[0-9.]+)` release binary \|$", "WEAVER_TAG: {}\n"),
             (
                 "weaver checksum",
