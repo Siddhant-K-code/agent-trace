@@ -1,0 +1,117 @@
+"""Compare only named test outcomes recorded by the same runner in one session."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+from xml.etree import ElementTree
+
+from .redact import redact_value
+from .runner_summary import _ANSI_RE
+
+RUNNERS = {"pytest", "go test", "jest", "vitest"}
+_NODE = r"([^\s:]+\.py::\S+)"
+_VERBOSE = re.compile(_NODE + r"\s+(PASSED|FAILED)(?:\s+\[\s*\d+%\])?")
+_SHORT = re.compile(r"(PASSED|FAILED)\s+" + _NODE + r"(?: - .*)?")
+_GO = re.compile(r"--- (PASS|FAIL): (\S+) \([\d.]+s\)")
+_JS = re.compile(r"([✓✔√×✕✗✖])\s+(.+?)(?:\s+\(?[\d.]+\s*m?s\)?)?")
+_GROUPS = ("fixed", "still_passing", "broken", "new", "not_rerun")
+
+
+def report_path(words: tuple[str, ...]) -> str | None:
+    """Explicit report destinations only, never a guessed default path."""
+    paths = []
+    for i, word in enumerate(words):
+        if word == "--":
+            break
+        flag, sep, path = word.partition("=")
+        if flag in {"--junitxml", "--junit-xml", "--outputFile"}:
+            if not sep and i + 1 < len(words):
+                path = words[i + 1]
+            paths.append(path)
+    return paths[0] if len(paths) == 1 and paths[0].endswith(".xml") else None
+
+
+def _junit(text: str) -> dict[str, bool]:
+    # Read only a captured report, never follow paths from a transcript.
+    if "<!" in text:
+        return {}
+    try:
+        root = ElementTree.fromstring(text)
+    except (ValueError, ElementTree.ParseError):
+        return {}
+    if root.tag not in ("testsuites", "testsuite"):
+        return {}
+    cases = {}
+    for case in root.iter("testcase"):
+        name = case.get("name")
+        if not name or case.find("skipped") is not None:
+            continue
+        prefix = case.get("classname")
+        key = f"{prefix}::{name}" if prefix else name
+        if key in cases:
+            return {}
+        cases[key] = case.find("failure") is None and case.find("error") is None
+    return cases
+
+
+def outcomes(label: str, text: str | None) -> dict[str, bool]:
+    """A missing or ambiguous observation cannot establish a transition."""
+    if not text or len(text) > 1_000_000:
+        return {}
+    if text.lstrip().startswith(("<?xml", "<testsuite")):
+        cases = _junit(text.strip())
+    else:
+        cases = {}
+        for line in text.splitlines():
+            if len(line) > 2048:
+                continue
+            line = _ANSI_RE.sub("", line).strip()
+            if label == "pytest" and (m := _VERBOSE.fullmatch(line)):
+                name, passed = m[1], m[2] == "PASSED"
+            elif label == "pytest" and (m := _SHORT.fullmatch(line)):
+                name, passed = m[2], m[1] == "PASSED"
+            elif label == "go test" and (m := _GO.fullmatch(line)):
+                name, passed = m[2], m[1] == "PASS"
+            elif label in ("jest", "vitest") and (m := _JS.fullmatch(line)):
+                name, passed = m[2], m[1] in "✓✔√"
+                if re.search(r"\(\d+ tests?\b", name):
+                    continue
+            else:
+                continue
+            if name in cases and (label != "pytest" or cases[name] != passed):
+                return {}
+            cases[name] = passed
+    if len(cases) > 5000 or any(
+        len(name) > 300 or not name.isprintable() or redact_value(name) != name
+        for name in cases
+    ):
+        return {}
+    return cases
+
+
+def compare(session_id: str, label: str, baseline: dict[str, bool] | None,
+            final: dict[str, bool], intermediate: set[str]) -> dict[str, Any]:
+    fact = {"session_id": session_id, "label": label}
+    if not baseline:
+        return {**fact, "state": "no_baseline"}
+    if not final:
+        return {**fact, "state": "no_rerun"}
+    shared = baseline.keys() & final.keys()
+    return {
+        **fact, "state": "compared",
+        "fixed": sorted(k for k in shared if not baseline[k] and final[k]),
+        "still_passing": sorted(k for k in shared if baseline[k] and final[k]),
+        "broken": sorted(k for k in shared if baseline[k] and not final[k]),
+        "new": sorted(final.keys() - baseline.keys()),
+        "not_rerun": sorted(baseline.keys() - final.keys() - intermediate),
+    }
+
+
+def counts(facts: list[dict[str, Any]]) -> str:
+    compared = [f for f in facts if f["state"] == "compared"]
+    if not compared:
+        return ""
+    return " Named tests: " + ", ".join(
+        f"{sum(len(f[k]) for f in compared)} {k.replace('_', ' ')}" for k in _GROUPS
+    ) + "."

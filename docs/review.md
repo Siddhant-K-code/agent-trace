@@ -106,6 +106,27 @@ or token usage. In the review comment, the summary sits in a collapsed
 left out when no linked session captured them. See
 [`pr-comment`](commands.md#pr-comment).
 
+To see which tests changed, run e.g. `pytest -v` before editing application
+code and again after the change. If one failure now passes and another test
+still passes, Validation adds **Named tests: 1 fixed, 1 still passing, 0 broken,
+0 new, 0 not rerun.** These counts do not affect the gate.
+
+Validation's JSON `facts.transitions` and the change record's
+`evidence.testing.facts.transitions` compare each session and runner separately.
+The first run must have named results before the first non-test edit
+(`no_baseline` otherwise). Without named results from a distinct final run,
+the state is `no_rerun`. A `compared` entry lists IDs under `fixed`,
+`still_passing`, `broken` (pass to fail), `new` (only observed in the final
+run relative to baseline), and `not_rerun` (absent from every later run).
+An intermediate pass alone cannot prove a fix.
+
+Use pytest verbose or summary lines, Jest or Vitest result lines, or
+`go test -v`. A captured JUnit XML read can also supply names when the command
+specifies a unique XML path (`--junitxml`, `--junit-xml`, or `--outputFile`).
+Review never opens the report on disk. Only printed IDs count. For example,
+a pytest failures-only summary omits passing tests, so a newly observed ID
+does not prove that the session created the test.
+
 Validation uses the last run of each check across all linked sessions. Sessions
 are ordered by start time, then ID. For `pytest` and `unittest`, an earlier
 failure also counts when a later pass left out some of its tests: `unittest

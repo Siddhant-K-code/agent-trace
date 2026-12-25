@@ -167,6 +167,35 @@ class RunnerLogs:
             if len(paths) == 1 and not is_redacted(event) and _shell_text(event):
                 self.paths[index] = key
 
+    def junit_reports(
+        self, events: Sequence[TraceEvent], reports: Mapping[int, str],
+        results: Mapping[int, int], outcomes: Mapping[int, tuple[str, int | None, str]],
+    ) -> dict[int, TraceEvent]:
+        """Only a single recorded read after a unique completed report writer."""
+        if not reports:
+            return {}
+        writers = {i: self._path(events[i], path) for i, path in reports.items()}
+        counts = Counter(writers.values())
+        pending = {
+            path: i for i, path in writers.items()
+            if path and counts[path] == 1 and not self.writes[path] and i in results
+            and not is_redacted(events[i]) and not is_redacted(events[results[i]])
+        }
+        found: dict[int, list[TraceEvent | None]] = defaultdict(list)
+        for index, result in results.items():
+            path = _read(events[index])
+            if not path:
+                continue
+            key = self._path(events[index], path)
+            run = pending.get(key)
+            if run is None or index <= results[run]:
+                continue
+            status, _, reason = outcomes[index]
+            if status == "passed" or reason == "no exit status":
+                found[run].append(self._result(events[index], events[result], key))
+        return {i: items[0] for i, items in found.items()
+                if len(items) == 1 and items[0] is not None}
+
     def summaries(
         self, events: Sequence[TraceEvent], runners: Mapping[int, str],
         results: Mapping[int, int], outcomes: Mapping[int, tuple[str, int | None, str]],
