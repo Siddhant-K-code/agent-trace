@@ -8,6 +8,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -111,6 +112,27 @@ class TestRecordedFiles(HookConfigCase):
         self.write(folder / "settings.json", settings())
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(folder)}):
             self.assertEqual(self.entries(), {"user config: settings.json": True})
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_a_fifo_does_not_block_the_start(self):
+        for provider, name in (("claude", ".claude/settings.json"), ("opencode", ".opencode/plugins/a.js")):
+            with self.subTest(provider=provider):
+                path = self.repo / name
+                path.parent.mkdir(parents=True)
+                os.mkfifo(path)
+                found = []
+                reader = threading.Thread(
+                    target=lambda: found.append(self.entries(provider)), daemon=True,
+                )
+                reader.start()
+                reader.join(timeout=10)
+                self.assertEqual(found, [{}])
+
+    def test_a_file_of_an_unusual_size_is_not_read(self):
+        self.project(settings(padding="x" * 1024 * 1024))
+        self.assertEqual(self.entries(), {})
+        self.project(settings(padding="x" * 1024))
+        self.assertEqual(self.entries(), {".claude/settings.json": True})
 
     def test_unknown_provider(self):
         self.project(settings())
@@ -257,6 +279,16 @@ class TestSessionStart(HookConfigCase):
         self.start("session-c")
         self.assertIsNone(self.report("session-c")["compared_with"])
 
+    def test_another_tenant_is_not_compared(self):
+        self.project(settings())
+        with patch.dict(os.environ, {"AGENT_STRACE_TENANT_ID": "other"}):
+            self.start("session-a")
+        with patch.dict(os.environ, {"AGENT_STRACE_TENANT_ID": "acme"}):
+            self.start("session-b")
+            self.assertIsNone(self.report("session-b")["compared_with"])
+            self.start("session-c")
+            self.assertEqual(self.report("session-c")["compared_with"], "session-b")
+
     def test_session_without_the_field_is_passed_over(self):
         self.project(settings())
         self.start("session-a")
@@ -282,6 +314,34 @@ class TestStoredValues(unittest.TestCase):
                       [{**good, "digest": None}], [{**good, "agent_strace": "yes"}]):
             with self.subTest(value=value):
                 self.assertIsNone(self.report(value))
+
+    def compared_with(self, *timestamps):
+        """Store a session for each start time; return what the last one is compared with."""
+        files = [{"path": "a", "digest": "b", "agent_strace": True}]
+        with tempfile.TemporaryDirectory() as directory:
+            store = TraceStore(directory)
+            for number, timestamp in enumerate(timestamps, 1):
+                meta = SessionMeta(
+                    session_id=f"session-{number}", started_at=number, attribution={"working_dir": "/w"},
+                )
+                store.create_session(meta)
+                store.append_event(meta.session_id, TraceEvent(
+                    event_type=EventType.SESSION_START, session_id=meta.session_id,
+                    timestamp=number, data={"hook_config": files},
+                ))
+                path = Path(directory) / meta.session_id / "events.ndjson"
+                event = json.loads(path.read_text(encoding="utf-8"))
+                event["timestamp"] = timestamp
+                path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+            report = hook_config_report(store, meta, store.load_events(meta.session_id))
+        return report.compared_with
+
+    def test_a_start_without_a_usable_time_is_not_compared(self):
+        self.assertEqual(self.compared_with(1.0, 2.0, 3.0), "session-2")
+        for bad in ("abc", None):
+            with self.subTest(timestamp=bad):
+                self.assertEqual(self.compared_with(1.0, bad, 3.0), "session-1")
+                self.assertIsNone(self.compared_with(1.0, 2.0, bad))
 
 
 if __name__ == "__main__":

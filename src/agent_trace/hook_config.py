@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,8 @@ HOOK_CONFIG_KEY = "hook_config"
 _HOOK_SETTINGS = ("hooks", "disableAllHooks", "hooksConfig")
 # The secret redactor masks 40 or more hex digits in a row.
 _DIGEST_LENGTH = 32
+# A larger file is not read. The agent waits for this hook.
+_MAX_FILE_BYTES = 1024 * 1024
 # How many earlier sessions of the project are read to find a recorded start.
 _MAX_EARLIER_SESSIONS = 20
 
@@ -157,8 +160,15 @@ def _read_settings(path: Path) -> tuple[object, bool] | None:
     """Return a file's hook settings and whether agent-strace is in them.
 
     None when it has none: an absent or unreadable file, no hook settings, or
-    an OpenCode plugin that agent-strace did not write.
+    an OpenCode plugin that agent-strace did not write. Reading a FIFO or a link
+    to /dev/zero would not end, so only a regular file of a usual size is read.
     """
+    try:
+        info = path.stat()
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_BYTES:
+        return None
     if path.suffix == ".js":
         from .opencode_setup import GENERATED_MARKER
 
@@ -272,7 +282,7 @@ def _earlier_start(
 ) -> tuple[str, _Files] | None:
     """Return the last recorded start before *before* in another session.
 
-    Only sessions of the same agent in the same directory count.
+    Only sessions of the same tenant and agent in the same directory count.
     """
     working_dir = _working_dir(meta)
     if not working_dir:
@@ -282,6 +292,7 @@ def _earlier_start(
         if other.session_id != meta.session_id
         and (usable_time(other.started_at) or before) < before
         and other.agent_name == meta.agent_name
+        and other.tenant_id == meta.tenant_id
         and _working_dir(other) == working_dir
     ]
     for other in earlier[:_MAX_EARLIER_SESSIONS]:
@@ -291,7 +302,7 @@ def _earlier_start(
             continue
         for event in reversed(events):
             files = _recorded(event)
-            if files is not None and event.timestamp < before:
+            if files is not None and (usable_time(event.timestamp) or before) < before:
                 return other.session_id, files
     return None
 
@@ -306,7 +317,8 @@ def hook_config_report(
     starts = [(event, files) for event in events if (files := _recorded(event)) is not None]
     if not starts:
         return None
-    earlier = _earlier_start(store, meta, starts[0][0].timestamp)
+    first = usable_time(starts[0][0].timestamp)
+    earlier = None if first is None else _earlier_start(store, meta, first)
     states = [files for _, files in starts]
     if earlier is not None:
         states.insert(0, earlier[1])
