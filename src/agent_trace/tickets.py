@@ -31,7 +31,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from .capture_settings import json_section, read_config, yaml_section_lines
+from .capture_settings import json_section, read_config, yaml_pair, yaml_section_lines
 
 TICKET_ENV = "AGENT_STRACE_TICKET"
 MAX_TICKETS = 20
@@ -46,7 +46,6 @@ _QUOTED = r"""'(?P<single>(?:[^']|'')*)'|"(?P<double>(?:[^"\\]|\\.)*)\""""
 _PLAIN = r"[^\s'\"\[\]{},#&*!|>%@`?:-]"
 _BLOCK_VALUE = re.compile(rf"(?:{_QUOTED}|(?P<plain>{_PLAIN}(?:(?!\s#).)*))(?:\s+#.*)?")
 _LIST_VALUE = re.compile(rf"\s*(?:(?:{_QUOTED})\s*|(?P<plain>{_PLAIN}[^\[\]{{}},]*))(?P<end>[,\]])")
-_PATTERNS_KEY = re.compile(r"""(?P<quote>["']?)patterns(?P=quote)[ \t]*:(?:[ \t]+(?P<value>.*))?""")
 
 
 def env_tickets() -> list[dict[str, str]]:
@@ -118,10 +117,10 @@ def _yaml_patterns(text: str) -> object:
                 return False
             value.append(item)
             continue
-        key = _PATTERNS_KEY.fullmatch(body) if indent == lead else None
-        inside = key is not None
-        if key is not None:
-            value = _yaml_value(key.group("value") or "")
+        pair = yaml_pair(body) if indent == lead else None
+        inside = pair is not None and pair[0] == "patterns"
+        if pair is not None and inside:
+            value = _yaml_value(pair[1])
     return value
 
 

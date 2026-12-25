@@ -212,6 +212,7 @@ class TestLoadPatterns(TicketCase):
             "tickets:\n  # which\n  patterns:\n\n    # Jira\n    - PAY-[0-9]+  # all\n": ["PAY-[0-9]+"],
             "tickets:\n  patterns: '[A-Z][A-Z0-9]+-\\d+'\n": [r"[A-Z][A-Z0-9]+-\d+"],
             "tickets:\n  patterns:\n    - 'issue #\\d+'\n    - 'it''s'\n": [r"issue #\d+", "it's"],
+            "tickets:\n  patterns: 'issue #\\d+' # one\n": [r"issue #\d+"],
             "tickets:\n  other:\n    - 'X'\n  patterns:\n    - 'Y'\n": ["Y"],
             "tickets:\n  patterns:\n    - 'Y'\n  other:\n    - 'X'\n": ["Y"],
             "tickets:\n  patterns: []\n": [],

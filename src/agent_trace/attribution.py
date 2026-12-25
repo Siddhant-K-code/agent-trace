@@ -19,6 +19,13 @@ from pathlib import Path
 from typing import Any
 
 
+# The order also defines which explicit identifier takes precedence in reports.
+EXPLICIT_IDENTITY_FIELDS = (
+    "actor_id", "engineer_id", "user_id", "git_author", "git_author_email",
+)
+ATTRIBUTION_IDENTITY_FIELDS = (*EXPLICIT_IDENTITY_FIELDS, "os_user", "hostname")
+
+
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------

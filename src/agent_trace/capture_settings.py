@@ -33,11 +33,10 @@ _MAX_CONFIG_BYTES = 1 << 20
 
 # A section name at the top level, plain or quoted, with an optional comment.
 _SECTION = re.compile(r"""(?P<quote>["']?)(?P<name>\w+)(?P=quote)[ \t]*:(?:[ \t]+#.*)?""")
-# One "key: value" line in the section. A value ends at a " #" comment.
-_PAIR = re.compile(
-    r"""(?P<quote>["']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P=quote)[ \t]*:"""
-    r"""(?:[ \t]+(?P<value>.*?))?(?:[ \t]+#.*)?"""
-)
+# The key of a "key: value" line in the section, plain or quoted.
+_KEY = re.compile(r"""(?P<quote>["']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P=quote)[ \t]*:""")
+# The space or tab just before the "#" of a comment.
+_COMMENT = re.compile(r"[ \t]#")
 _YAML_NULLS = ("", "~", "null", "Null", "NULL")
 
 
@@ -126,10 +125,35 @@ def _yaml_section(text: str) -> dict[str, Any]:
             lead = indent
         if indent != lead:
             continue
-        pair = _PAIR.fullmatch(body)
+        pair = yaml_pair(body)
         if pair is not None:
-            section[pair.group("key")] = pair.group("value") or ""
+            section[pair[0]] = _without_comment(pair[1])
     return section
+
+
+def yaml_pair(body: str) -> tuple[str, str] | None:
+    """Return the key of a ``key: value`` line and the text after it, or None.
+
+    The text can end with a " #" comment.
+    """
+    key = _KEY.match(body)
+    if key is None:
+        return None
+    rest = body[key.end():]
+    value = rest.lstrip(" \t")
+    if rest and len(value) == len(rest):
+        return None
+    return key.group("key"), value
+
+
+def _without_comment(value: str) -> str:
+    """Return *value* up to a " #" comment.
+
+    It is cut with string steps, not a lazy regex, so a long line takes time in
+    proportion to its length.
+    """
+    comment = _COMMENT.search(value)
+    return value if comment is None else value[: comment.start()].rstrip(" \t")
 
 
 def _limits(section: dict[str, Any], name: str) -> ToolOutputLimits:

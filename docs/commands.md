@@ -809,6 +809,27 @@ the reasons or the exit code.
   changed something, so zero redacted events does not prove that redaction was
   on. Redacted session metadata is reported separately.
 
+`health` also says whether the hook settings changed since the previous session
+of the same agent in the same directory. Each `session_start` a hook writes
+records `hook_config`: the agent's hook config files that hold hook settings,
+in the project and for the user, with a digest and whether an agent-strace
+entry is in them.
+
+```
+Hooks:     changed since session abc123def456ghij
+  - .claude/settings.json: the agent-strace entry is gone
+  - ~/.claude/settings.json: hook settings added
+```
+
+- The digest covers only the settings that decide which hooks run. A permission
+  Claude Code saves in the same file is not a change.
+- A resumed session also compares its own starts.
+- Files an administrator owns are not listed. `setup --managed --verify` checks
+  those.
+- This is a fact too, and never changes the status or the exit code. When no
+  agent-strace hook runs any more, no session is recorded either. To check the
+  current files, run `setup --verify`.
+
 `--format json` prints the evidence-health result and the inputs supplied to it:
 
 | Key | Contents |
@@ -819,6 +840,7 @@ the reasons or the exit code.
 | `provider_source` | `hook_events`, `hook_metadata`, `checkpoint_import` (an Entire checkpoint session), `action_output_import` (a Claude Code Action run) or `null` |
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
+| `hook_config` | Only when the session's hooks recorded it: `compared_with` (the earlier session, or `null`) and `changes`, each with `path` and `change` (`changed`, `added`, `removed` or `agent_strace_entry_removed`) |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
 | `external` | Only with `--commits`, `--otel-logs` or `--agent-trace-records`: `commits`, `otel_logs` (file name), `agent_trace_records` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `assisted_by`, `generated_by`, `made_with`, `agent_coauthor`, `agent_author`, `aider_name`, `claude_code_otel`, `commit_trailers`, `git_ai_notes` or `agent_trace_records`), `subject`, `status`, `confidence`, `detail` and `facts` |
 | `checkpoint_signatures` | Only for a session read from an Entire checkpoint: one entry per checkpoint with `checkpoint_id`, `state` (see [checkpoint signatures](review.md#checkpoint-signatures)), `commit`, `key`, `checked_by` (`git`, `github` or `null`), `head_commit` and `reason` |
@@ -1490,7 +1512,7 @@ line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
 
 | Event | Recorded data |
 |---|---|
-| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with |
+| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with, and `hook_config`: the hook config files in use, each with `path`, `digest` and `agent_strace` |
 | `user-prompt` | User prompt text and available provider metadata |
 | `pre-tool` | Tool name and input before execution, plus `agent_id` and `agent_type` when a Codex subagent made the call |
 | `post-tool` | Successful tool result and duration when it can be linked to the call, `read` metadata (`path`/`url`, `start_line`, `end_line`, `total_lines`, `bytes`, `summary`, and `sha256`, which is omitted for sensitive paths or redacted content) on file reads (`Read`, `read_file`, `file_read`, `view`, `open_file`, and their `mcp__<server>__` forms) and web fetches, plus `agent_id` and `agent_type` when a Codex subagent made the call |
@@ -1651,7 +1673,7 @@ its comments follow a redirect only to the same scheme, host and port.
 
 ### `export`
 ```
-agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|aw-session|autofa]
+agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|ocsf|aw-session|autofa]
                     [--endpoint URL] [--header 'NAME: VALUE'] [--service-name NAME]
                     [--protocol http/json|http/protobuf] [--agent-id ID]
                     [--include-subagents] [--anonymize] [--label pass|fail]
@@ -1662,6 +1684,36 @@ agent-strace export [<session-id> | --since Nd] [--scores] [--metrics]
                     [--backend otlp|langfuse]
 ```
 Export a session. See [production.md](production.md) for per-backend OTLP setup.
+
+`--format ocsf` writes what the agent did as [OCSF](https://schema.ocsf.io/1.10.0)
+1.10.0 events, one JSON object per line, to `--output` or to stdout, for a SIEM
+or a data lake such as Amazon Security Lake:
+
+| In the trace | OCSF class | Activity |
+|---|---|---|
+| Shell command | Process Activity (1007) | Launch |
+| File read, write, edit or delete | File System Activity (1001) | Read, Create, Update, Delete or Rename; one record per file |
+| Any other tool call, such as an MCP tool or a web fetch | API Activity (6003) | Other, named `Call` |
+
+A tool call and its result are one record. `status_id` and `exit_code` are there
+only when the trace recorded a failure, a success or an exit code. A write is an
+Update unless the trace says that it created the file. Prompts, model requests,
+session boundaries and other events have no record; the counts are printed to
+stderr.
+
+| Attribute | Value |
+|---|---|
+| `metadata.uid`, `original_event_uid`, `correlation_uid` | the session and event ID (with `:2`, `:3` for more files of one patch), the event ID, the session ID |
+| `metadata.tags` | `agent_strace.previous_hash`, the event's `prev_hash` in the [hash chain](#verify) |
+| `actor.application`, `actor.session` | the agent and the session |
+| `actor.user` | the user, only from explicit attribution such as `actor_id`, never the OS user |
+| `ai_agent`, `ai_capability` | the agent with its version and the last recorded model; the tool with its MCP server |
+| `process.uid` | the ID of the call, because a trace has no PID for a command |
+| `device`, `src_endpoint` | the recorded host, or the name `unknown` |
+
+Text is written as stored, after redaction. `--anonymize` replaces the user, the
+host and the paths as it does for JSON, and still writes to stdout without
+`--output`. `watch --stream-to` does not write OCSF.
 
 `--format aw-session` writes the session as a GitHub Agentic Workflows
 `aw_session.jsonl` file (Unified Agent Session file-format version 1, ending
@@ -1891,6 +1943,9 @@ refuses these with one line on stderr and exit 1:
   `eu-ai-act`, or with `--anonymize`, `--scores`, `--metrics` or `--backend`:
   `--include-subagents is not used with --format csv; use --format otlp or
   otlp-genai`, or the flag it is not used with.
+- `--anonymize` with `--scores`, `--metrics` or `--backend`, which send the
+  session as recorded: `--anonymize is not used with --backend; it writes
+  anonymized JSON only`, or the flag it is not used with.
 - `--protocol` without `--endpoint`: `--protocol is used only with --endpoint;
   OTLP files are always JSON`.
 - `grpc`, from `--protocol` or a variable: `--protocol grpc is not supported:
@@ -4646,8 +4701,8 @@ array data`.
 These commands refuse such sessions: `a2a-tree`, `audit`, `budget-report`,
 `cognitive-debt`, `compaction`, `compare`, `compliance export`,
 `context-score --file`, `cost`, `dashboard --trend`, `diff`, `explain`,
-`export` with `--format otlp`, `otlp-genai`, `temporal`, or `eu-ai-act` or with
-`--backend`, `inflation`, `lint`, `mcp-scan --session`, `oncall`, `optimize`,
+`export` with `--format otlp`, `otlp-genai`, `temporal`, `eu-ai-act`, or `ocsf`
+or with `--backend`, `inflation`, `lint`, `mcp-scan --session`, `oncall`, `optimize`,
 `policy generate`, `postmortem`, `pr-comment`, `replay`, `sample`, `share`,
 `standup`, `stats`, `team-report`, `tenant report`, `timeline`, `token-budget`,
 and `why`. A command refuses only when it reads an event whose data is not an
@@ -4771,7 +4826,7 @@ Commands that read more than one session name the session, for example
 seconds: event 3 of 7 (tool_call) has an array timestamp`.
 
 These commands check every event of the session: `annotate --at`, `compare`,
-`cost`, `diff`, `explain`, `export --format eu-ai-act`, `postmortem`,
+`cost`, `diff`, `explain`, `export --format eu-ai-act` and `ocsf`, `postmortem`,
 `pr-comment`, `replay`, `review`, `share` without `--assignment`, `standup`,
 `tenant report`, and `timeline`. `cost --tenant` checks each session it
 prices. `replay` checks every event even when `--filter` or `--limit` hides

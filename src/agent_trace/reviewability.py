@@ -44,6 +44,7 @@ from .coverage_report import (
     coverage_cell,
     coverage_lines,
     is_code_path,
+    is_test_path,
     read_coverage,
 )
 from .check_selection import SelectionReader, ran_no_tests, uncovered_failures
@@ -139,7 +140,8 @@ from .session_paths import (
     shell_writes as _shell_writes,
 )
 from .assertion_changes import assertion_notice
-from .runner_summary import NoPass, retry_notice, summary_evidence
+from . import test_transitions
+from .runner_summary import NoPass, output_text, retry_notice, summary_evidence
 from .suppression_changes import suppression_evidence
 from .session_outcome import retry_evidence, tool_result_status as _result_status
 from .validation_commands import (
@@ -1190,6 +1192,7 @@ def _validation(
     # recorded edit adds. Ordered against the runs below; never holds code text.
     suppressions: list[tuple[tuple[float, int, int], str, dict[str, Any]]] = []
     claim: Claim | None = None
+    transitions = []
     shell_calls = 0
     tool_calls = 0
     for rank, session in enumerate(_ordered(sessions)):
@@ -1203,6 +1206,10 @@ def _validation(
             done = results.get(edit_index, edit_index)
             key = (float(session.events[done].timestamp), rank, done)
             suppressions.append((key, session.session_id, fact))
+        reports: list[tuple[int, str, bool]] = []
+        first_write = len(writes)
+        other_edits = []
+        named: dict[str, list[tuple[tuple[float, int, int], int]]] = {}
         logs = RunnerLogs(cwd)
         selections = SelectionReader(session.session_id, cwd)
         pending: dict[int, tuple[dict[str, Any], int]] = {}
@@ -1235,7 +1242,9 @@ def _validation(
                 writes.append((key, _normalise_path(path, cwd)))
             elif is_edit(event):
                 # Other providers also name targets under filePath or absolute_path.
-                logs.write(index, event, event_paths(event))
+                targets = event_paths(event)
+                logs.write(index, event, targets)
+                other_edits.extend((key, _normalise_path(path, cwd)) for path in targets)
             if not _is_shell_call(event):
                 continue
             if is_intent_marker(event):
@@ -1249,6 +1258,12 @@ def _validation(
             shell_calls += 1
             selected = selections.read(event, command)
             shape = _shell_shape(command)
+            for segment in shape.segments:
+                runner = _segment_label(segment)
+                if runner and runner[0] in test_transitions.RUNNERS:
+                    destinations = test_transitions.report_paths(segment)
+                    eligible = shape.exact and len(shape.segments) == 1 and len(destinations) == 1
+                    reports.extend((index, path, eligible) for path in destinations if path.endswith(".xml"))
             labels = [label for label in map(_segment_label, shape.segments) if label]
             if not labels:
                 continue
@@ -1263,6 +1278,9 @@ def _validation(
                 if (label, kind) in seen:
                     continue
                 seen.add((label, kind))
+                if label in test_transitions.RUNNERS:
+                    call = index if len(shape.segments) == 1 and shape.exact else -1
+                    named.setdefault(label, []).append((key, call))
                 summary = summaries.get(label)
                 if isinstance(summary, NoPass):
                     # A successful command can still report zero passing tests.
@@ -1310,6 +1328,42 @@ def _validation(
             writes[write] = key, writes[write][1]
             run.update(key=key, outcome=summary, outcome_source="runner_summary",
                        summary_from_log=True, reason="")
+
+        first_edit = min(
+            (key for key, path in writes[first_write:] + other_edits if not is_test_path(path)),
+            default=None,
+        )
+        xml = logs.junit_reports(session.events, reports, results, outcomes)
+
+        def read_tests(label: str, call: int) -> tuple[bool, dict[str, bool]]:
+            if call not in results:
+                return False, {}
+            text = output_text(xml.get(call))
+            if not text or not text.lstrip().startswith(("<?xml", "<testsuite")):
+                text = output_text(session.events[results[call]])
+            is_xml = bool(text and text.lstrip().startswith(("<?xml", "<testsuite")))
+            return is_xml, test_transitions.outcomes(label, text)
+
+        for label, observations in sorted(named.items()):
+            observations.sort()
+            start, first = observations[0]
+            source_xml, baseline = (False, {})
+            if first_edit is None or start < first_edit:
+                source_xml, baseline = read_tests(label, first)
+            final_tests = {}
+            if baseline and len(observations) > 1:
+                final_xml, cases = read_tests(label, observations[-1][1])
+                if final_xml == source_xml:
+                    final_tests = cases
+            intermediate: set[str] = set()
+            if baseline and final_tests:
+                for _, call in observations[1:-1]:
+                    intermediate_xml, cases = read_tests(label, call)
+                    if intermediate_xml == source_xml:
+                        intermediate.update(baseline.keys() & cases.keys())
+            transitions.append(test_transitions.compare(
+                session.session_id, label, baseline, final_tests, intermediate,
+            ))
 
     source = "shell tool calls and linked results inside the session (not CI)"
     runs.sort(key=lambda item: item["key"])
@@ -1369,6 +1423,8 @@ def _validation(
         "shell_commands": shell_calls,
         "writes_after_last_run": sum(1 for key, _ in writes if key > last_key),
     }
+    if transitions:
+        facts["transitions"] = transitions
     unresolved = uncovered_failures(runs)
     if unresolved:
         facts["unresolved_failures"] = unresolved
@@ -1403,6 +1459,7 @@ def _validation(
             detail += f" {run['label']}: {notice}"
     for label in sorted({failure["label"] for failure in unresolved}):
         detail += f" An earlier {label} failure was not rerun by a later passing run."
+    detail += test_transitions.counts(transitions)
     stale = [run for run in final if run["changed_after"]]
     if stale:
         detail += " Files changed after the last run of: " + ", ".join(
