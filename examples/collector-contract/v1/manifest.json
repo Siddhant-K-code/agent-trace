@@ -24,6 +24,9 @@
     "not_implemented": 501,
     "unavailable": 503
   },
+  "capabilities": {
+    "client-tenant": "The receiver takes a session's tenant_id from the request and answers 409 conflict to an update that changes or clears it. A receiver that assigns the tenant from the caller's credential does not have it."
+  },
   "fixtures": [
     "health.json",
     "request-id-echo.json",

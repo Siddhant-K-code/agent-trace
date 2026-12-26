@@ -1,6 +1,9 @@
 {
   "name": "post-sessions-tenant-conflict",
-  "summary": "A session's tenant cannot be changed once set.",
+  "summary": "On a receiver that takes the tenant from the request, a session's tenant cannot be changed once set.",
+  "requires": [
+    "client-tenant"
+  ],
   "steps": [
     {
       "request": {

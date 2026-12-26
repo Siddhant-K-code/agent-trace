@@ -27,6 +27,9 @@ rules, and the clients grew too: the hook commands, the Python integrations,
 Write the contract down as version 1 in `docs/collector-contract.md`, with
 JSON fixtures in `examples/collector-contract/v1/` that any language can run.
 `tests/test_collector_contract.py` runs them against `agent-strace server`.
+A fixture can name optional capabilities in `requires`, such as taking the
+tenant from the request instead of from the caller's credential. A runner
+for a receiver without one skips that fixture and says why.
 
 ### Versioning
 
