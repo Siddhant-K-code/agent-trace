@@ -308,7 +308,8 @@ and keep the others. The receiver can show the name when the user approves
 and in its list of keys. A client lets the user choose the name. A missing or
 invalid `machine_name` gets 400 `invalid_request`.
 
-The answer is `200` with:
+The answer is `200` with `Cache-Control: no-store`, since `device_code` is a
+secret, and these fields:
 
 | Field | Meaning |
 |---|---|

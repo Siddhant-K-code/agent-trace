@@ -186,6 +186,12 @@
       },
       "response": {
         "status": 200,
+        "headers": {
+          "Cache-Control": {
+            "$type": "string",
+            "$pattern": "no-store"
+          }
+        },
         "json": {
           "device_code": {
             "$type": "string"

@@ -603,7 +603,11 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
                 "machine_name must be 1 to 64 characters from A-Z a-z 0-9 . _ -",
             )
             return
-        self.answer(200, self.receiver.new_device(name))
+        headers = (
+            () if self.receiver.mistake == "cacheable-device-code"
+            else (("Cache-Control", "no-store"),)
+        )
+        self.answer(200, self.receiver.new_device(name), headers)
 
     def token(self, body) -> None:
         if (
@@ -680,6 +684,7 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
     MISTAKES = {
         "provider-token": "sign-in-flow",
         "cacheable-key": "sign-in-flow",
+        "cacheable-device-code": "sign-in-flow",
         "loose-machine-name": "sign-in-invalid-machine-name",
         "no-slow-down": "sign-in-poll-too-fast",
         "slow-down-by-10": "sign-in-slow-down",
