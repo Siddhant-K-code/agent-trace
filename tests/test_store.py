@@ -2125,6 +2125,17 @@ class TestEventIndex(unittest.TestCase):
         self.assertEqual([seq for seq in range(5) if stream.holds(seq)], [1, 2, 3])
 
     def test_a_lone_cr_ends_a_line_as_load_events_reads_it(self):
+        store = TraceStore(str(self.dir / "store"))
+        store.create_session(SessionMeta(session_id="cr", started_at=1.0))
+        events_file = store._session_dir("cr") / "events.ndjson"
+        events_file.write_bytes((seq_line(1) + "\r" + seq_line(2) + "\n" + seq_line(3) + "\r").encode())
+        stream = EventIndex().read(events_file)
+        self.assertEqual(len(store.load_events("cr")), 3)
+        self.assertEqual((stream.event_count, stream.max_seq), (3, 3))
+        self.assertEqual([seq for seq in range(5) if stream.holds(seq)], [1, 2, 3])
+        self.assertEqual(stream.prev_hash, whole_stream_prev_hash(events_file.read_text(newline="")))
+
+    def test_a_cr_outside_a_crlf_ends_a_line_wherever_it_is(self):
         # load_events reads with universal newlines, so a CR outside a CRLF
         # splits a line. append_event hashes the whole LF line.
         cases = {

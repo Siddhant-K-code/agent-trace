@@ -662,44 +662,33 @@ class _SeqRuns:
         self.starts, self.ends = starts, ends
 
 
-def _line_facts(raw: bytes) -> tuple[str, bool, bool, int, list[int]]:
+def _line_facts(raw: bytes) -> tuple[str, bool, bool, int, tuple[int, ...]]:
     """Return what one line of events.ndjson, without its LF, tells the index.
 
     The facts are, in order: the text append_event hashes when the line is
     the last one, whether the line holds more than whitespace, whether it is
-    not UTF-8, how many events load_events reads from it, and their usable
-    seq values.
-
-    append_event splits the stream at LF only, so the hashed text is the
-    whole line. load_events reads it with universal newlines, so a CR that
-    is not part of a CRLF ends a line too, and one LF line can hold several
-    of its events.
+    not UTF-8, how many events load_events reads in it, and their usable seqs.
     """
     line = raw.decode("utf-8", "surrogateescape")
-    has_text = bool(line.strip())
-    count = 0
+    readable = 0
     seqs: list[int] = []
-    if has_text:
-        # A CR that ends the line belongs to its CRLF. Splitting there as
-        # well only adds an empty part, which is skipped.
-        for part in line.split("\r") if "\r" in line else (line,):
-            # load_events strips the whole text, so the first and the last
-            # line lose whitespace that JSON does not allow, such as U+2028.
-            # A line in between keeps it and is unreadable, and then
-            # load_events reads no line of the session. Stripping each part
-            # gives the count that load_events reads whenever it reads the
-            # session at all.
-            part = part.strip()
-            if not part:
-                continue
-            record, problem = _read_event_record(part)
-            if problem:
-                continue
-            count += 1
+    # load_events reads with universal newlines, so a CR ends a line there
+    # too; JSON never holds a raw CR in a string. It strips the whole text,
+    # so the first and the last line lose whitespace that JSON does not
+    # allow, such as U+2028. A line in between keeps it and is unreadable,
+    # and then load_events reads no line of the session. Stripping each line
+    # gives the count that load_events reads whenever it reads the session.
+    for piece in line.split("\r"):
+        stripped = piece.strip()
+        if not stripped:
+            continue
+        record, problem = _read_event_record(stripped)
+        if not problem:
+            readable += 1
             seq = stored_seq(record.get("seq"))
             if seq is not None:
                 seqs.append(seq)
-    return line.rstrip("\r"), has_text, is_not_utf8(line), count, seqs
+    return line.rstrip("\r"), bool(line.strip()), is_not_utf8(line), readable, tuple(seqs)
 
 
 def _line_digest(text: str) -> str:
@@ -712,7 +701,7 @@ class _Tail(NamedTuple):
     digest: str  # sha256 of the text append_event hashes, "" for none
     has_text: bool
     not_utf8: bool
-    count: int  # events load_events reads from it
+    readable: int  # events load_events reads in it
     seqs: tuple[int, ...]  # their usable seq values
 
 
@@ -745,13 +734,13 @@ class StreamIndex:
     @property
     def event_count(self) -> int:
         """Return the number of events load_events reads from the stream."""
-        return self.count + (self.tail.count if self.tail is not None else 0)
+        return self.count + (self.tail.readable if self.tail is not None else 0)
 
     @property
     def max_seq(self) -> int:
         """Return the highest usable seq of a line that reads as an event, or 0."""
         tail_seqs = self.tail.seqs if self.tail is not None else ()
-        return max(self.seqs.highest, max(tail_seqs, default=0))
+        return max((self.seqs.highest, *tail_seqs))
 
     @property
     def has_bytes_not_utf8(self) -> bool:
@@ -813,12 +802,12 @@ class StreamIndex:
                 tail = raw
                 break
             self.done += len(raw)
-            text, has_text, not_utf8, count, seqs = _line_facts(raw[:-1])
+            text, has_text, not_utf8, readable, seqs = _line_facts(raw[:-1])
             if text:
                 last_text = text
             self.has_text = self.has_text or has_text
             self.not_utf8 = self.not_utf8 or not_utf8
-            self.count += count
+            self.count += readable
             for seq in seqs:
                 if seq > self.seqs.highest:
                     self.seqs.add(seq)
@@ -832,9 +821,9 @@ class StreamIndex:
             self.last_digest = _line_digest(last_text)
         self.tail = None
         if tail:
-            text, has_text, not_utf8, count, seqs = _line_facts(tail)
+            text, has_text, not_utf8, readable, seqs = _line_facts(tail)
             self.tail = _Tail(
-                _line_digest(text) if text else "", has_text, not_utf8, count, tuple(seqs)
+                _line_digest(text) if text else "", has_text, not_utf8, readable, seqs
             )
         self.size = self.done + len(tail)
         self.mtime_ns = info.st_mtime_ns
