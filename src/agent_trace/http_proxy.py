@@ -493,6 +493,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     server: _ProxyHTTPServer
 
+    # Seconds that one read or one write on the client's socket may wait.
+    # A request that stops arriving, such as a body short of its
+    # Content-Length, is dropped after this, without a reply, and nothing
+    # is traced or forwarded. A write to a client that has stopped reading
+    # fails the same way, and the reply or stream ends with an error event.
+    # The upstream connection has no timeout, so a slow reply or a quiet
+    # event stream is never cut.
+    timeout = 60
+
     @property
     def remote_url(self) -> str:
         return self.server.remote_url

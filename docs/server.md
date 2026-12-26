@@ -294,8 +294,8 @@ event in that POST is stored, so one large event loses its whole `watch`
 batch. If that happens, raise the limit or send smaller `watch` batches with
 `--stream-batch-size`.
 
-[`record-http`](commands.md#record-http) reads a POST body by the same rules,
-with its own `--max-body-bytes`. `AGENT_STRACE_MAX_BODY_BYTES` sets only the
+[`record-http`](commands.md#record-http) reads a POST body by the same status
+rules, with its own `--max-body-bytes`. `AGENT_STRACE_MAX_BODY_BYTES` sets only the
 collector's limit.
 
 ---

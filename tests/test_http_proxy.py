@@ -3354,6 +3354,38 @@ class TestHTTPProxyRequestBodyLimit(_BodyLimitCase):
         self.assertEqual(_parse_reply(raw)[0], "HTTP/1.0 200 OK")
         self.assertEqual([request["body"] for request in self.upstream.requests], [PING])
 
+    def test_each_refusal_is_a_json_rpc_error_whatever_the_request_sends(self):
+        # The collector answers {"error": ...}, or its error envelope with an
+        # X-Request-Id when the request names the contract. The proxy answers
+        # a JSON-RPC error either way, with the collector's message.
+        contract = [("Agent-Strace-Contract", "1"), ("X-Request-Id", "probe-id")]
+        for headers, body, end_body, status, reply in (
+            ([("Content-Length", str(_LIMIT + 1))], b"", False, 413, _too_large(_LIMIT)),
+            ([], b"", False, 411, NO_LENGTH),
+            ([("Transfer-Encoding", "chunked")], b"", False, 411, TRANSFER_ENCODING),
+            ([("Content-Length", "abc")], b"", False, 400, BAD_LENGTH),
+            ([("Content-Length", str(len(PING) + 5))], PING, True, 400, SHORT_BODY),
+        ):
+            for extra in ([], contract):
+                with self.subTest(status=status, reply=reply["error"]["message"][:24], extra=extra):
+                    raw = _raw_post(self.port, [*headers, *extra], body, end_body=end_body)
+                    status_line, reply_headers, payload = _parse_reply(raw)
+                    self.assertEqual(int(status_line.split()[1]), status)
+                    self.assertEqual(json.loads(payload), reply)
+                    self.assertEqual(
+                        sorted(reply_headers),
+                        ["connection", "content-length", "content-type", "date", "server"],
+                    )
+        self.assertEqual(reply, {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": -32600,
+                "message": "request body ended before Content-Length bytes arrived",
+            },
+        })
+        self.assert_nothing_traced_or_forwarded()
+
 
 class TestHTTPProxyBodyRefusalsCloseKeepAliveConnections(_BodyLimitCase):
     """An HTTP/1.1 handler keeps a connection open, so only the refusal closes it."""
@@ -3405,6 +3437,131 @@ class TestHTTPProxyBodyRefusalsCloseKeepAliveConnections(_BodyLimitCase):
                 self.assertEqual(int(_parse_reply(raw)[0].split()[1]), status)
         self.assertEqual(self.meta.tool_calls, 0)
         self.assert_nothing_traced_or_forwarded()
+
+
+class TestHTTPProxyClientTimeout(_BodyLimitCase):
+    """_ProxyHandler.timeout bounds each read and write on the client's socket.
+
+    It is patched to 1 second here. The upstream connection has no timeout,
+    so a slow reply and a quiet event stream still arrive.
+    """
+
+    TIMEOUT = 1
+    # Longer than TIMEOUT, so any read or write that waited this long on the
+    # client's socket would have been cut.
+    QUIET = 2.0
+
+    def setUp(self):
+        self.assertEqual(_ProxyHandler.timeout, 60)
+        patcher = mock.patch.object(_ProxyHandler, "timeout", self.TIMEOUT)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    def _no_request_in_flight(self):
+        self.assertTrue(_wait_until(lambda: self.server._active_requests == 0))
+
+    def test_a_stalled_body_is_dropped_after_the_timeout(self):
+        # Without a timeout the read waits until the client closes.
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
+            sock.sendall(_request_head(self.port, [("Content-Length", "100")]) + b"x" * 10)
+            start = time.monotonic()
+            reply = _read_all(sock)
+            waited = time.monotonic() - start
+        self.assertEqual(reply, b"")
+        self.assertGreaterEqual(waited, self.TIMEOUT * 0.9)
+        self.assertLess(waited, self.TIMEOUT + 3)
+        self._no_request_in_flight()
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_a_body_sent_slowly_is_read_while_each_gap_is_under_the_timeout(self):
+        # The timeout is per read, not for the whole body.
+        body = _padded_tool_call(3, 300)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
+            sock.sendall(_request_head(self.port, [("Content-Length", str(len(body)))]))
+            for start in range(0, len(body), 100):
+                time.sleep(self.TIMEOUT * 0.6)
+                sock.sendall(body[start:start + 100])
+            raw = _read_all(sock)
+        self.assertEqual(_parse_reply(raw)[0], "HTTP/1.0 200 OK")
+        self.assertEqual([request["body"] for request in self.upstream.requests], [body])
+
+    def test_a_reply_slower_than_the_timeout_is_delivered(self):
+        def slow_reply(handler, request):
+            time.sleep(self.QUIET)
+            _reply_json(handler, request)
+
+        self.upstream.reply = slow_reply
+        start = time.monotonic()
+        status, _, data = _send(self.port, "POST", [], PING)
+        self.assertGreaterEqual(time.monotonic() - start, self.QUIET)
+        self.assertEqual((status, json.loads(data)), (200, {"jsonrpc": "2.0", "id": 1, "result": {}}))
+
+    def test_an_event_stream_quiet_for_longer_than_the_timeout_delivers_every_event(self):
+        def quiet_stream(handler, request):
+            stream = _EventStream(handler)
+            stream.send(_progress(1))
+            time.sleep(self.QUIET)
+            stream.send(_text_result(1, "done"))
+            stream.end()
+
+        self.upstream.reply = quiet_stream
+        for method, body in (("POST", PING), ("GET", None)):
+            with self.subTest(method=method):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                self.addCleanup(conn.close)
+                conn.request(method, "/", body, STREAMABLE_POST_HEADERS if body else {})
+                resp = conn.getresponse()
+                start = time.monotonic()
+                self.assertEqual(_next_message(resp), _progress(1))
+                self.assertEqual(_next_message(resp), _text_result(1, "done"))
+                self.assertGreaterEqual(time.monotonic() - start, self.QUIET)
+                self.assertIsNone(_next_message(resp))
+        self.assertEqual(
+            [e.event_type for e in self.events if e.event_type == EventType.ERROR], []
+        )
+
+    def test_a_client_that_stops_reading_a_stream_is_dropped(self):
+        # The upstream sends events until its connection is closed. Their
+        # data is not JSON, so only the proxy's error is traced.
+        data = b"data: " + b"x" * 65536 + b"\n\n"
+        frame = b"%x\r\n%s\r\n" % (len(data), data)
+
+        def endless_stream(handler, request):
+            _EventStream(handler)
+            try:
+                while True:
+                    handler.wfile.write(frame)
+            except OSError:
+                pass
+
+        self.upstream.reply = endless_stream
+        head = _request_head(self.port, [("Content-Length", str(len(PING)))])
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
+            sock.sendall(head + PING)
+            # Read nothing until the proxy has waited out a write.
+            time.sleep(self.TIMEOUT + 2)
+            # Then read what the buffers held. A proxy that still waited on
+            # the write would go on sending, so the read has a deadline.
+            first, closed = b"", False
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    received = sock.recv(1 << 20)
+                except ConnectionResetError:
+                    received = b""
+                if not received:
+                    closed = True
+                    break
+                first = first or received
+        self.assertTrue(closed, "the proxy kept the connection open")
+        self.assertTrue(first.startswith(b"HTTP/1.0 200 OK\r\n"), first[:40])
+        self._no_request_in_flight()
+        self.assertEqual(
+            [(e.event_type, e.data["message"]) for e in self.events],
+            [(EventType.ERROR, "Proxy error: timed out")],
+        )
 
 
 class TestRecordHTTPMaxBodyBytesFlag(unittest.TestCase):
