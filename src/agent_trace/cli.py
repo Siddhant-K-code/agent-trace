@@ -1002,9 +1002,11 @@ def _export_atif(
     """Write the session as an ATIF v2.0 trajectories document, to --output or stdout."""
     from .atif_export import SCHEMA_VERSION, session_to_atif, summary_lines
 
-    # Step folding reads each event's data, so a session with a non-object one
-    # is refused in one line, as aw-session and autofa refuse it.
+    # Step folding reads each event's data, and tool pairing and step times
+    # read each event's timestamp, so a session with non-object data or an
+    # unusable timestamp is refused in one line, as ocsf refuses it.
     require_object_event_data(events, session_id=session_id)
+    require_usable_timestamps(events)
     meta = store.load_meta(session_id)
     if anonymize:
         from .anonymize import anonymize_meta, anonymize_session

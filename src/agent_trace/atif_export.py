@@ -32,6 +32,11 @@ An action has ``errored`` only when the trace recorded a failure or a non-zero
 exit code. Text is written as stored, after agent-strace's redaction, and each
 redaction marker is listed in the ``modified_fields`` of the object that holds
 it.
+
+ATIF readers must take lines of at least 16 MiB. A text, data object or
+arguments object over MAX_INLINE_BYTES of JSON keeps a preview of its own
+type, and the values of a step whose record would be over MAX_STEP_BYTES are
+cut further, each with a ``truncation`` entry in ``modified_fields``.
 """
 
 from __future__ import annotations
@@ -64,9 +69,13 @@ SCHEMA_VERSION = "ATIF-v2.0"
 DOCUMENT_TYPE = "trajectories"
 # The reverse-DNS namespace of the fields ATIF has no place for.
 EXTENSION_NAMESPACE = "io.github.siddhant-k-code.agent-trace"
-# Longer text is cut to a preview of this many UTF-8 bytes. ATIF readers must
-# take lines of at least 16 MiB, and one step can hold many outputs.
+# A text, data object or arguments object longer than this many bytes of
+# JSON is cut to a preview of its own type (SPEC.md Field Modifications rule 3).
 MAX_INLINE_BYTES = 1024 * 1024
+# Each step record is kept under this many bytes by cutting its values
+# further. ATIF readers must take lines of at least 16 MiB, and one step can
+# hold many outputs.
+MAX_STEP_BYTES = 8 * 1024 * 1024
 SUBAGENT_REASON = "subagent"
 
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
@@ -78,6 +87,14 @@ _UNTIMED = frozenset({"inferred", "untimed"})
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 # Deeper values are replaced, so json.dumps never hits the recursion limit.
 _MAX_DEPTH = 200
+# A cut value keeps at least this many bytes, so its preview still shows something.
+_MIN_PREVIEW_BYTES = 256
+# The most a truncation entry adds to a record, kept free in the step budget.
+_TRUNCATION_ENTRY_BYTES = 128
+# A JSON preview follows the cut this many levels down, then ends there.
+_PREVIEW_DEPTH = 32
+# Returned by _json_head when not even an empty value of the type fits.
+_NOTHING = object()
 # The markers agent-strace's redaction writes: [REDACTED] and [REDACTED:kind].
 _REDACTION_MARKER = re.compile(r"\[REDACTED(?::([a-z0-9-]+))?\]")
 _ID_MARKER = "[REDACTED"
@@ -181,6 +198,8 @@ class _Trajectory:
     current: _Step | None = None
     by_response: dict[str, _Step] = field(default_factory=dict)
     action_ids: set[str] = field(default_factory=set)
+    # The next "#N" suffix to try for each base action ID.
+    next_suffix: dict[str, int] = field(default_factory=dict)
     event_ids: set[str] = field(default_factory=set)
     first_ms: int | None = None
     last_ms: int | None = None
@@ -296,7 +315,10 @@ def _note(modified: dict[str, dict[str, Any]], key: str, value: Any) -> None:
 
 
 class _Writer:
-    """Builds content parts, cutting long text and noting redaction markers."""
+    """Builds content parts and notes their redaction markers.
+
+    Long values are cut later, by :func:`_fit`, once the whole record is known.
+    """
 
     def __init__(self, summary: ExportSummary) -> None:
         self.summary = summary
@@ -304,14 +326,7 @@ class _Writer:
     def _inline(self, text: str, modified: dict[str, dict[str, Any]], key: str) -> str:
         text = _clean_text(text, self.summary.replaced)
         _note(modified, key, text)
-        encoded = text.encode("utf-8")
-        if len(encoded) <= MAX_INLINE_BYTES:
-            return text
-        self.summary.cut += 1
-        modified.setdefault(key, {})["truncation"] = {
-            "original_bytes": len(encoded), "strategy": "head",
-        }
-        return encoded[:MAX_INLINE_BYTES].decode("utf-8", "ignore")
+        return text
 
     def text_part(self, text: str) -> dict[str, Any]:
         modified: dict[str, dict[str, Any]] = {}
@@ -357,6 +372,171 @@ class _Writer:
 
     def inline(self, text: str, modified: dict[str, dict[str, Any]], key: str) -> str:
         return self._inline(text, modified, key)
+
+
+# ---------------------------------------------------------------------------
+# Size limits
+# ---------------------------------------------------------------------------
+
+def _size(value: Any) -> int:
+    """Return the bytes ``value`` takes in the document's compact JSON."""
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _cut_text(text: str, budget: int) -> str:
+    """Return the longest head of ``text`` whose JSON string fits ``budget`` bytes."""
+    budget -= 2  # the quotes
+    head = text.encode("utf-8")[:max(budget, 0)].decode("utf-8", "ignore")
+    if _size(head) - 2 <= budget:
+        return head
+    # Escapes such as \\n or \\u0000 take more bytes than the text.
+    low, high = 0, len(head)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _size(head[:middle]) - 2 <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    return head[:low]
+
+
+def _json_head(value: Any, budget: int, depth: int = 0) -> Any:
+    """Return a head of ``value`` of the same JSON type in at most ``budget`` bytes.
+
+    A string keeps its first characters, an object its first members and an
+    array its first items, and the member or item that does not fit is cut
+    the same way. Returns ``_NOTHING`` when not even an empty value fits.
+    """
+    if _size(value) <= budget:
+        return value
+    if budget < 2:
+        return _NOTHING
+    if isinstance(value, str):
+        return _cut_text(value, budget)
+    if isinstance(value, Mapping):
+        members: dict[str, Any] = {}
+        used = 2
+        for key, item in value.items():
+            cost = _size(key) + 1 + (1 if members else 0)
+            item_size = _size(item)
+            if used + cost + item_size <= budget:
+                members[key] = item
+                used += cost + item_size
+                continue
+            if depth < _PREVIEW_DEPTH and budget - used - cost >= 2:
+                head = _json_head(item, budget - used - cost, depth + 1)
+                if head is not _NOTHING:
+                    members[key] = head
+            break
+        return members
+    if isinstance(value, list):
+        items: list[Any] = []
+        used = 2
+        for item in value:
+            cost = 1 if items else 0
+            item_size = _size(item)
+            if used + cost + item_size <= budget:
+                items.append(item)
+                used += cost + item_size
+                continue
+            if depth < _PREVIEW_DEPTH and budget - used - cost >= 2:
+                head = _json_head(item, budget - used - cost, depth + 1)
+                if head is not _NOTHING:
+                    items.append(head)
+            break
+        return items
+    return _NOTHING
+
+
+def _share(sizes: Sequence[int], room: int) -> list[int]:
+    """Split ``room`` bytes over values of ``sizes``.
+
+    Values smaller than an equal share keep their size, and the rest split
+    what is left equally.
+    """
+    caps = list(sizes)
+    order = sorted(range(len(sizes)), key=sizes.__getitem__)
+    left = room
+    for rank, index in enumerate(order):
+        caps[index] = min(sizes[index], left // (len(order) - rank))
+        left -= caps[index]
+    return caps
+
+
+_Slot = tuple[dict[str, Any], str, dict[str, Any], str]
+
+
+def _part_slots(part: dict[str, Any]) -> list[_Slot]:
+    kind = part.get("type")
+    if kind in ("text", "data"):
+        return [(part, kind, part, kind)]
+    if kind == "reasoning":
+        return [(part, "reasoning.text", part["reasoning"], "text")]
+    return []
+
+
+def _step_slots(step: dict[str, Any]) -> list[_Slot]:
+    """Return the values a step may have cut, as (owner, key, holder, name).
+
+    ``holder[name]`` is the value, and ``owner["modified_fields"][key]``
+    records the cut, keyed by the local field path as SPEC.md asks.
+    """
+    slots: list[_Slot] = []
+    for part in step.get("content", []):
+        slots.extend(_part_slots(part))
+    for key in ("compaction", "error"):
+        holder = step.get(key)
+        name = "summary" if key == "compaction" else "message"
+        if isinstance(holder, dict) and isinstance(holder.get(name), str):
+            slots.append((step, f"{key}.{name}", holder, name))
+    for action in step.get("actions", []):
+        if isinstance(action.get("arguments"), dict):
+            slots.append((action, "arguments", action, "arguments"))
+        for part in action.get("output", []):
+            slots.extend(_part_slots(part))
+        error = action.get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            slots.append((action, "error.message", error, "message"))
+        shell = action.get("canonical", {}).get("shell_command")
+        if isinstance(shell, dict) and isinstance(shell.get("command"), str):
+            slots.append((action, "canonical.shell_command.command", shell, "command"))
+    return slots
+
+
+def _fit(record: dict[str, Any], slots: Sequence[_Slot], limit: int) -> int:
+    """Cut the values in ``slots`` so each fits MAX_INLINE_BYTES and ``record``
+    fits ``limit`` bytes of JSON; return how many values were cut.
+
+    A cut value keeps a valid head of its own type and gets a ``truncation``
+    entry in its owner's ``modified_fields``, with the value's original size
+    unless capture had already cut it.
+    """
+    if not slots:
+        return 0
+    sizes = [_size(holder[name]) for _, _, holder, name in slots]
+    caps = [min(size, MAX_INLINE_BYTES) for size in sizes]
+    reserve = _TRUNCATION_ENTRY_BYTES * len(slots)
+    overhead = _size(record) - sum(sizes)
+    if overhead + sum(caps) + reserve > limit:
+        caps = _share(caps, max(limit - overhead - reserve, 0))
+    cut = 0
+    for (owner, key, holder, name), size, cap in zip(slots, sizes, caps):
+        budget = max(cap, _MIN_PREVIEW_BYTES)
+        if size <= budget:
+            continue
+        value = holder[name]
+        head = _json_head(value, budget)
+        if head is _NOTHING:
+            head = "" if isinstance(value, str) else {}
+        holder[name] = head
+        modified = owner.setdefault("modified_fields", {}).setdefault(key, {})
+        truncation = modified.get("truncation")
+        if truncation is None:
+            original = len(value.encode("utf-8")) if isinstance(value, str) else size
+            truncation = modified["truncation"] = {"original_bytes": original}
+        truncation["strategy"] = "head"
+        cut += 1
+    return cut
 
 
 # ---------------------------------------------------------------------------
@@ -676,14 +856,21 @@ class _Builder:
         self._add_event(trajectory, step, event)
 
     def _action_id(self, trajectory: _Trajectory, event: TraceEvent, position: int) -> str:
+        """Return a new action ID: the tool_use_id, else the event ID, else one with "#N".
+
+        The next suffix for each base is kept, so k calls that share one
+        event ID cost O(k), not O(k^2).
+        """
         for candidate in (_usable_id(event.data.get("tool_use_id")), event_id_of(event)):
             if candidate and candidate not in trajectory.action_ids:
                 trajectory.action_ids.add(candidate)
                 return candidate
         base = event_id_of(event) or f"call-{position}"
-        suffix = 2
+        suffix = trajectory.next_suffix.get(base, 2)
+        # A tool_use_id can already look like "<base>#<N>".
         while f"{base}#{suffix}" in trajectory.action_ids:
             suffix += 1
+        trajectory.next_suffix[base] = suffix + 1
         trajectory.action_ids.add(f"{base}#{suffix}")
         return f"{base}#{suffix}"
 
@@ -1006,6 +1193,11 @@ def session_to_atif(
     The root trajectory's ``trajectory_id`` is the agent-strace session ID.
     Each record carries the agent's own session ID as ``session_id`` when the
     agent supplied one.
+
+    Every event's timestamp must be usable, as ``export`` checks with
+    :func:`~agent_trace.event_data.require_usable_timestamps` first: the
+    tool pairing compares them. An event whose data is not an object is
+    skipped and counted.
     """
     builder = _Builder(events, meta, session_id)
     builder.build()
@@ -1151,10 +1343,23 @@ def session_to_atif(
     lines = []
     for record in records:
         clean = _clean(record, summary.replaced)
+        # Each record is cut to fit after cleaning, so the sizes are those written.
+        if clean["type"] == "step":
+            summary.cut += _fit(clean, _step_slots(clean["step"]), MAX_STEP_BYTES)
+        elif clean["type"] == "trajectory":
+            body = clean["trajectory"]
+            error = body.get("error")
+            if isinstance(error, dict) and isinstance(error.get("message"), str):
+                summary.cut += _fit(clean, [(body, "error.message", error, "message")],
+                                    MAX_STEP_BYTES)
         lines.append(
             json.dumps(clean, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
         )
     return "".join(lines).encode("utf-8"), summary
+
+
+def _mib(size: int) -> str:
+    return f"{size // (1024 * 1024)} MiB" if size % (1024 * 1024) == 0 else f"{size} bytes"
 
 
 def summary_lines(summary: ExportSummary) -> str:
@@ -1180,9 +1385,14 @@ def summary_lines(summary: ExportSummary) -> str:
     if summary.status:
         lines += f"  Status: {summary.status}\n"
     else:
-        lines += "  Status: not recorded (no session_end), so ATIF readers treat it as running\n"
+        lines += (
+            "  Status: not recorded (no final session_end), so ATIF derives it from the last step\n"
+        )
     if summary.cut:
-        lines += f"  Cut to {MAX_INLINE_BYTES // (1024 * 1024)} MiB: {summary.cut} texts\n"
+        lines += (
+            f"  Cut to a preview: {summary.cut} {'value' if summary.cut == 1 else 'values'}"
+            f" over {_mib(MAX_INLINE_BYTES)}, or in a step over {_mib(MAX_STEP_BYTES)}\n"
+        )
     if summary.replaced:
         parts = sorted(summary.replaced.items())
         lines += "  Replaced: " + ", ".join(f"{name} {count}" for name, count in parts) + "\n"

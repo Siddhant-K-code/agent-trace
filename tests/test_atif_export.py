@@ -1,6 +1,7 @@
 """Tests for exporting a session as an ATIF v2.0 trajectories document."""
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -23,6 +24,8 @@ from agent_trace import atif_export
 from agent_trace.atif_export import (
     DOCUMENT_TYPE,
     EXTENSION_NAMESPACE,
+    MAX_INLINE_BYTES,
+    MAX_STEP_BYTES,
     SCHEMA_VERSION,
     final_metrics,
     session_to_atif,
@@ -41,6 +44,8 @@ STOP_REASONS = {"completed", "tools", "max_tokens", "context_limit", "refused", 
                 "errored", "timed_out"}
 STATUSES = {"running", "completed", "failed", "cancelled", "max_steps", "context_limit"}
 INT64_MAX = 2**63 - 1
+# SPEC.md: readers must take NDJSON lines of at least 16 MiB.
+LINE_FLOOR = 16 * 1024 * 1024
 
 
 def _session():
@@ -338,7 +343,10 @@ class TestDocument(_Case):
                                        "start_time"})
         self.assertNotIn("status", document.root)
         self.assertNotIn("final_metrics", document.root)
-        self.assertIn("Status: not recorded", summary_lines(self.summary))
+        self.assertIn(
+            "  Status: not recorded (no final session_end), so ATIF derives it from the last step\n",
+            summary_lines(self.summary),
+        )
 
     def test_skipped_events_are_counted(self):
         events = _session() + [
@@ -504,6 +512,38 @@ class TestActions(_Case):
         self.assertEqual([action["action_id"] for action in self.actions(self.doc(events))],
                          ["same", "c2"])
 
+    def test_many_calls_sharing_one_event_id_cost_linear_time(self):
+        checks = []
+
+        class CountingSet(set):
+            def __contains__(self, item):
+                checks.append(item)
+                return super().__contains__(item)
+
+        @dataclasses.dataclass
+        class CountingTrajectory(atif_export._Trajectory):
+            action_ids: set = dataclasses.field(default_factory=CountingSet)
+
+        calls = 3000
+        events = [_start()] + [
+            TraceEvent(EventType.TOOL_CALL, T0 + 1, event_id="same", data={"tool_name": "Bash"})
+            for _ in range(calls)
+        ]
+        # A tool_use_id that looks like a suffixed ID is skipped, not reused.
+        events.append(TraceEvent(EventType.TOOL_CALL, T0 + 2, event_id="other", data={
+            "tool_name": "Bash", "tool_use_id": f"same#{calls + 1}",
+        }))
+        events.append(TraceEvent(EventType.TOOL_CALL, T0 + 3, event_id="same",
+                                 data={"tool_name": "Bash"}))
+        with patch.object(atif_export, "_Trajectory", CountingTrajectory):
+            ids = [action["action_id"] for action in self.actions(self.doc(events))]
+        self.assertEqual(ids[:3], ["same", "same#2", "same#3"])
+        self.assertEqual(ids[calls - 1:], [f"same#{calls}", f"same#{calls + 1}",
+                                           f"same#{calls + 2}"])
+        self.assertEqual(len(set(ids)), calls + 2)
+        # A constant number of lookups per call, where scanning from #2 took ~calls^2 / 2.
+        self.assertLess(len(checks), 4 * (calls + 2))
+
     def test_raw_string_input_is_kept_under_input(self):
         events = [_start(), TraceEvent(EventType.TOOL_CALL, T0 + 1, data={
             "tool_name": "apply_patch", "arguments": "*** Begin Patch\n*** End Patch\n",
@@ -550,14 +590,165 @@ class TestActions(_Case):
         self.assertEqual(action["modified_fields"], {"arguments": {"truncation": {}},
                                                      "output": {"truncation": {}}})
 
-    def test_long_text_is_cut_and_marked(self):
-        events = [_start(), TraceEvent(EventType.USER_PROMPT, T0 + 1, data={"prompt": "é" * 10})]
-        with patch.object(atif_export, "MAX_INLINE_BYTES", 5):
-            part = self.doc(events).root_steps[0]["content"][0]
-        self.assertEqual(part["text"], "éé")
-        self.assertEqual(part["modified_fields"],
-                         {"text": {"truncation": {"original_bytes": 20, "strategy": "head"}}})
+
+def _is_head(preview, original):
+    """Whether ``preview`` is a head of ``original``, as _json_head cuts it."""
+    if isinstance(original, str):
+        return isinstance(preview, str) and original.startswith(preview)
+    if isinstance(original, dict):
+        keys = list(original)[:len(preview)]
+        if not isinstance(preview, dict) or list(preview) != keys:
+            return False
+        return all(preview[key] == original[key] for key in keys[:-1]) and (
+            not keys or _is_head(preview[keys[-1]], original[keys[-1]]))
+    if isinstance(original, list):
+        if not isinstance(preview, list) or len(preview) > len(original):
+            return False
+        if not preview:
+            return True
+        last = len(preview) - 1
+        return preview[:last] == original[:last] and _is_head(preview[last], original[last])
+    return preview == original
+
+
+def _size(value):
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+class TestSizeLimits(_Case):
+    """Long values keep a preview of their own type (SPEC.md Field Modifications rule 3)."""
+
+    def lines(self, events, meta=None):
+        raw, summary = _export(events, meta)
+        self.summary = summary
+        lines = raw.split(b"\n")[:-1]
+        for line in lines:
+            self.assertLess(len(line) + 1, LINE_FLOOR)
+            record = json.loads(line)
+            if record["type"] == "step":
+                self.assertLessEqual(len(line), MAX_STEP_BYTES)
+        return _Document(self, raw), lines
+
+    def test_long_text_is_cut_to_a_head(self):
+        prompt = "é" * MAX_INLINE_BYTES
+        document, _ = self.lines([_start(), TraceEvent(EventType.USER_PROMPT, T0 + 1,
+                                                       data={"prompt": prompt})])
+        part = document.root_steps[0]["content"][0]
+        self.assertTrue(prompt.startswith(part["text"]))
+        self.assertEqual(_size(part["text"]), MAX_INLINE_BYTES)
+        self.assertEqual(part["modified_fields"], {"text": {"truncation": {
+            "original_bytes": 2 * MAX_INLINE_BYTES, "strategy": "head",
+        }}})
         self.assertEqual(self.summary.cut, 1)
+        self.assertIn("  Cut to a preview: 1 value over 1 MiB, or in a step over 8 MiB\n",
+                      summary_lines(self.summary))
+
+    def test_a_large_object_result_keeps_an_object_head(self):
+        result = {"rows": [{"id": index, "name": "x" * 100} for index in range(50_000)],
+                  "total": 50_000}
+        events = [
+            _start(),
+            TraceEvent(EventType.TOOL_CALL, T0 + 1, event_id="c1", data={"tool_name": "query"}),
+            TraceEvent(EventType.TOOL_RESULT, T0 + 2, parent_id="c1", data={"result": result}),
+        ]
+        document, _ = self.lines(events)
+        part = self.actions(document)[0]["output"][0]
+        self.assertEqual(part["type"], "data")
+        self.assertLessEqual(_size(part["data"]), MAX_INLINE_BYTES)
+        self.assertTrue(_is_head(part["data"], result))
+        self.assertGreater(len(part["data"]["rows"]), 1000)
+        self.assertNotIn("total", part["data"])
+        self.assertEqual(part["modified_fields"], {"data": {"truncation": {
+            "original_bytes": _size(result), "strategy": "head",
+        }}})
+
+    def test_large_arguments_keep_an_object_head(self):
+        arguments = {"file_path": "a.py", "content": "line\n" * MAX_INLINE_BYTES}
+        events = [_start(), TraceEvent(EventType.TOOL_CALL, T0 + 1, data={
+            "tool_name": "Write", "arguments": arguments,
+        })]
+        action = self.actions(self.lines(events)[0])[0]
+        self.assertEqual(action["arguments"]["file_path"], "a.py")
+        self.assertTrue(_is_head(action["arguments"], arguments))
+        self.assertLessEqual(_size(action["arguments"]), MAX_INLINE_BYTES)
+        self.assertEqual(action["modified_fields"], {"arguments": {"truncation": {
+            "original_bytes": _size(arguments), "strategy": "head",
+        }}})
+
+    def test_many_large_results_in_one_step_stay_under_the_line_floor(self):
+        calls = 20
+        result = "r" * 1_000_000  # each under MAX_INLINE_BYTES, 20 MB together
+        events = [_start(), TraceEvent(EventType.USER_PROMPT, T0, data={"prompt": "go"})]
+        for index in range(calls):
+            events.append(TraceEvent(EventType.TOOL_CALL, T0 + 1, event_id=f"c{index}", data={
+                "tool_name": "Read", "message_id": "msg_1",
+                "arguments": {"file_path": f"f{index}.txt"},
+            }))
+        for index in range(calls):
+            events.append(TraceEvent(EventType.TOOL_RESULT, T0 + 2, parent_id=f"c{index}",
+                                     data={"result": result}))
+        document, lines = self.lines(events)
+        self.assertEqual(len(document.root_steps), 2)
+        self.assertEqual(document.root_steps[0]["content"], [{"type": "text", "text": "go"}])
+        actions = self.actions(document)
+        self.assertEqual(len(actions), calls)
+        for index, action in enumerate(actions):
+            self.assertEqual(action["arguments"], {"file_path": f"f{index}.txt"})
+            part = action["output"][0]
+            self.assertTrue(result.startswith(part["text"]))
+            self.assertGreater(len(part["text"]), 300_000)
+            self.assertEqual(part["modified_fields"]["text"]["truncation"]["original_bytes"],
+                             1_000_000)
+        self.assertEqual(self.summary.cut, calls)
+
+    def test_escapes_count_toward_the_limit(self):
+        text = "\x00" * 400_000  # 2.4 MB as JSON
+        document, _ = self.lines([_start(), TraceEvent(EventType.USER_PROMPT, T0 + 1,
+                                                       data={"prompt": text})])
+        part = document.root_steps[0]["content"][0]
+        self.assertLessEqual(_size(part["text"]), MAX_INLINE_BYTES)
+        self.assertEqual(part["modified_fields"]["text"]["truncation"]["original_bytes"], 400_000)
+
+    def test_a_value_capture_cut_has_no_original_size(self):
+        events = [_start(), TraceEvent(EventType.TOOL_CALL, T0 + 1, data={
+            "tool_name": "Write", "input_truncated": True,
+            "arguments": {"content": "x" * (2 * MAX_INLINE_BYTES)},
+        })]
+        action = self.actions(self.lines(events)[0])[0]
+        self.assertEqual(action["modified_fields"], {"arguments": {"truncation": {
+            "strategy": "head",
+        }}})
+
+    def test_error_messages_and_summaries_are_cut(self):
+        long = "e" * (2 * MAX_INLINE_BYTES)
+        events = [
+            _start(),
+            TraceEvent(EventType.USER_PROMPT, T0 + 1, data={
+                "prompt": long, "is_compaction_summary": True,
+            }),
+            TraceEvent(EventType.ERROR, T0 + 2, data={"error": long}),
+            TraceEvent(EventType.SESSION_END, T0 + 3, data={"status": "timeout", "reason": long}),
+        ]
+        document, _ = self.lines(events)
+        compaction, error = document.root_steps
+        self.assertIn("compaction.summary", compaction["modified_fields"])
+        self.assertIn("error.message", error["modified_fields"])
+        self.assertIn("error.message", document.root["modified_fields"])
+        self.assertLessEqual(_size(document.root["error"]["message"]), MAX_INLINE_BYTES)
+
+    def test_json_head(self):
+        value = {"a": [1, 2, {"b": "x" * 50}], "c": "y" * 50}
+        for budget in range(2, _size(value) + 1):
+            head = atif_export._json_head(value, budget)
+            self.assertLessEqual(_size(head), budget)
+            self.assertTrue(_is_head(head, value), (budget, head))
+        self.assertIs(atif_export._json_head(value, 1), atif_export._NOTHING)
+        self.assertIs(atif_export._json_head(12345, 3), atif_export._NOTHING)
+
+    def test_share(self):
+        self.assertEqual(atif_export._share([10, 100, 1000], 300), [10, 100, 190])
+        self.assertEqual(atif_export._share([500, 500], 300), [150, 150])
+        self.assertEqual(atif_export._share([5, 5], 300), [5, 5])
 
 
 class TestErrors(_Case):

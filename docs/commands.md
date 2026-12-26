@@ -1778,8 +1778,9 @@ stdout, so a tool that reads ATIF can take the session directly. Prompts are
 actions and their results or errors as the actions' output, and errors that
 are not a tool's are `system` steps. A subagent recorded inside the session
 is a child trajectory. Times, token counts, costs, exit codes and failures
-are written only when the trace recorded them. `--anonymize` anonymizes the
-session first, and `--include-subagents` is refused. Check a document with
+are written only when the trace recorded them, and long values are cut to a
+preview so no step record is over 8 MiB. `--anonymize` anonymizes the session
+first, and `--include-subagents` is refused. Check a document with
 the official validator, `atif validate --strict session.atif.jsonl`. See
 [ATIF export](atif.md) for the mapping and the fields that do not map:
 
@@ -4863,7 +4864,7 @@ Commands that read more than one session name the session, for example
 seconds: event 3 of 7 (tool_call) has an array timestamp`.
 
 These commands check every event of the session: `annotate --at`, `compare`,
-`cost`, `diff`, `explain`, `export --format eu-ai-act` and `ocsf`, `postmortem`,
+`cost`, `diff`, `explain`, `export --format eu-ai-act`, `ocsf` and `atif`, `postmortem`,
 `pr-comment`, `replay`, `review`, `share` without `--assignment`, `standup`,
 `tenant report`, and `timeline`. `cost --tenant` checks each session it
 prices. `replay` checks every event even when `--filter` or `--limit` hides
