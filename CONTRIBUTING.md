@@ -8,6 +8,14 @@
   Python standard library.
 - Keep storage changes backward compatible.
 
+`agent-strace server` stays a single-organization collector that stores
+NDJSON files, as described in
+[ADR-0002](ADRs/0002-ndjson-file-storage-no-database.md) and
+[ADR-0012](ADRs/0012-server-side-event-collector.md). Its existing dashboard,
+API key and tenant tags stay and are maintained. Storage backends such as
+databases or object stores, multi-organization hosting, and new dashboards are
+out of scope for this repository.
+
 ## Find something to work on
 
 - [Good first issues](https://github.com/Siddhant-K-code/agent-trace/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)
