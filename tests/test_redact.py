@@ -1366,7 +1366,8 @@ SCANNED_PREFIX = re.compile(
     r"-----BEGIN|[rs]k_(?:live|test)_|sk_org_|whsec_|AIza"
     r"|gl(?:pat|ptt|dt|rtr?|rct|cbt|ft|imt|agent|oas|soat|ffct|wt)-"
     r"|npm_|hf_|dckr_|ASIA|AKIA|hv[sbr]\.|xox|xapp-|xwfp-|pypi-AgE|SG\."
-    r"|sk-(?:ant|proj|svcacct|admin|None)-|gh[pousr]_|github_pat_"
+    r"|sk-(?:ant|proj|svcacct|admin|None)-|(?<![A-Za-z0-9])sk-[A-Za-z0-9]{8}"
+    r"|gh[pousr]_|github_pat_"
 )
 
 
@@ -1432,8 +1433,13 @@ class TestSecretPatternFixture(unittest.TestCase):
                     secret.pattern.pattern,
                     "set python_regex to " + json.dumps(secret.pattern.pattern),
                 )
-                substitute = secret.replace is None and type(secret) is redact_module.SecretPattern
-                self.assertEqual(entry["logic"] == "substitute", substitute)
+                if type(secret) is not redact_module.SecretPattern:
+                    logic = "scanner"
+                elif secret.replace is not None:
+                    logic = "per-match"
+                else:
+                    logic = "substitute"
+                self.assertEqual(entry["logic"], logic)
         self.assertEqual(self.fixture["sensitive_keys"]["names"], sorted(SENSITIVE_KEYS))
         self.assertEqual(self.patterns["sensitive-key"]["applies_to"], "data")
 
@@ -1445,6 +1451,14 @@ class TestSecretPatternFixture(unittest.TestCase):
             found = set().union(*map(regex_features, regexes))
             with self.subTest(entry["id"]):
                 self.assertEqual(entry["regex_features"], sorted(found))
+
+    def test_every_helper_regex_is_listed(self):
+        listed = {name for names in HELPER_REGEXES.values() for name in names}
+        own = {id(secret.pattern) for secret in SECRET_PATTERNS}
+        for name, value in vars(redact_module).items():
+            if isinstance(value, re.Pattern) and id(value) not in own:
+                with self.subTest(name):
+                    self.assertIn(name, listed, "add it to HELPER_REGEXES")
 
     def test_text_cases(self):
         for case in self.fixture["text_cases"]:

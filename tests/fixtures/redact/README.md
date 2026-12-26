@@ -67,9 +67,9 @@ Inputs are ASCII, except for the `→` line numbers of one private key case.
 
 The code has no confidence field, so the file sorts the patterns by one rule:
 
-- `high`: a prefix the vendor documents, with a fixed alphabet and length, or
-  a PEM BEGIN line that names a private key. The match alone shows a
-  credential.
+- `high`: a prefix the vendor documents, with a fixed alphabet and a fixed or
+  minimum length, or a PEM BEGIN line that names a private key. The match
+  alone shows a credential.
 - `heuristic`: the match rests on context or on a shape that non-secrets
   share. That covers key names (`sensitive-key`, `url-parameter`,
   `header-option`), URL shapes (`connection-string`, `basic-auth`), generic
