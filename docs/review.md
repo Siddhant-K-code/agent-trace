@@ -60,6 +60,38 @@ Only the [disclosure check](#disclosure) can fail on them.
 external signals too, and the Scope finding lists the files with agent lines
 that no linked session wrote. Scope keeps its status.
 
+### Numeric and time-zone changes
+
+Scope reports warning-only hints for completed, captured edits with line-numbered
+diffs that change rounding, number types, scaling near conversions, or time
+handling. JSON puts the hints in `facts.numeric` as file, start and end line,
+and a fixed rule label. Text and Markdown show a short preview. No code text
+is copied into the finding and the warning does not change the review gate.
+
+These are lexical hints, not findings that a bug exists. Unrecorded edits,
+failed or redacted edits, and edits without usable diff coordinates are not
+guessed. Line locations refer to the recorded edit, not necessarily the final
+checkout. Type switches are recognized within the same diff hunk.
+
+To restrict the warnings to selected code, set case-sensitive path globs in
+`.agent-strace.yaml` (omitting the list or using an empty list checks all
+supported paths):
+
+```yaml
+review:
+  numeric:
+    paths:
+      - "src/payments/**"
+      - "db/*.sql"
+```
+
+With `--coverage FILE`, each warning also has a `covered` field: `true` when
+a later coverage report shows the file executed, `false` when it shows zero
+executed lines, or `null` when coverage is stale, missing, or ambiguous. This
+is file-level evidence, not proof that the changed lines were tested. It does
+not alter the Scope status or confidence. The hints are available in reviews
+built from linked sessions, not historical review notes.
+
 Statuses:
 
 | Status | Meaning |

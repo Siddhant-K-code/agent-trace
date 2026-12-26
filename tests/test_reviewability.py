@@ -4063,3 +4063,64 @@ class TestReviewSessionFindings(_StoreCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestNumericScope(_StoreCase):
+    def _session(self, *, failed=False):
+        b = _Builder(self.store, "numeric1")
+        b.prompt("Update src/price.py")
+        b.tool("Read", file_path=f"{CWD}/src/price.py")
+        call = b.add(EventType.TOOL_CALL, tool_name="apply_patch", arguments={
+            "changes": {"src/price.py": {"update": {
+                "unified_diff": "@@ -5 +5 @@\n-price = Decimal(raw)\n+price = float(raw)"}}},
+        })
+        b.add(EventType.TOOL_RESULT, parent=call.event_id,
+              tool_name="apply_patch", result="ok", exit_code=1 if failed else 0)
+        return b.save()
+
+    def test_scope_warning_does_not_change_gate(self):
+        sid = self._session()
+        report = self.report(sid)
+        scope = self.finding(report, "scope")
+        self.assertEqual(scope.facts["numeric"], [
+            {"file": "src/price.py", "start_line": 5, "end_line": 5, "rule": "number-type"},
+        ])
+        filtered = self.report(sid, threshold=Threshold(numeric_paths=("other/**",)))
+        reference = self.finding(filtered, "scope")
+        self.assertNotIn("numeric", reference.facts)
+        self.assertEqual((scope.status, scope.confidence), (reference.status, reference.confidence))
+        self.assertEqual([f.name for f in report.failing], [f.name for f in filtered.failing])
+        output = io.StringIO()
+        format_text(report, output)
+        self.assertIn("Numeric/time-zone changes", output.getvalue())
+        self.assertIn("src/price.py:5-5", render_markdown(report))
+        self.assertNotIn("float(raw)", render_markdown(report))
+
+    def test_failed_edit_no_fact(self):
+        self.assertNotIn("numeric", self.finding(self.report(self._session(failed=True)), "scope").facts)
+
+    def test_config(self):
+        config = Path("config.yaml")
+        config.write_text('review:\n  numeric:\n    paths:\n      - "src/**"\n  fail_on: [missing]\n')
+        self.assertEqual(load_threshold(str(config)).numeric_paths, ("src/**",))
+        config.write_text('review:\n  numeric:\n    paths: ["src/**", "db/*.sql"]\n')
+        self.assertEqual(load_threshold(str(config)).numeric_paths, ("src/**", "db/*.sql"))
+        config.write_text('review:\n  numeric:\n    paths: invalid\n')
+        with self.assertRaises(ReviewConfigError):
+            load_threshold(str(config))
+        config.write_text('review:\n  numeric:\n    invalid: []\n')
+        with self.assertRaises(ReviewConfigError):
+            load_threshold(str(config))
+
+    def test_file_coverage(self):
+        report = self.report(self._session())
+        coverage = Path("coverage.json")
+        for count in (1, 0):
+            coverage.write_text(json.dumps({"meta": {}, "files": {"src/price.py": {
+                "executed_lines": [5] if count else [], "missing_lines": [] if count else [5],
+            }}}))
+            updated = with_coverage(report, read_coverage(str(coverage)), ["src/price.py"])
+            self.assertIs(self.finding(updated, "scope").facts["numeric"][0]["covered"], bool(count))
+        os.utime(coverage, (1, 1))
+        stale = with_coverage(report, read_coverage(str(coverage)), ["src/price.py"])
+        self.assertIsNone(self.finding(stale, "scope").facts["numeric"][0]["covered"])
