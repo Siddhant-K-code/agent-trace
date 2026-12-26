@@ -456,6 +456,12 @@ class TestDeviceSignIn(LoginCase):
         # interval after the code expired at 900 s.
         self.assertEqual(fake.sleeps, [5, 10, 20, 40, 80, 160, 320, 270])
         self.assertLessEqual(fake.now, 905)
+        # Each line names the wait login then sleeps.
+        self.assertEqual(
+            [line.rpartition("; ")[2] for line in err.splitlines() if line.startswith("Could not reach")],
+            [f"trying again in {seconds} s." for seconds in (10, 20, 40, 80, 160, 320)]
+            + ["the code expires before the next try, so login stops in 270 s."],
+        )
         self.assertFalse(self.push.exists())
 
     def test_ctrl_c_while_waiting(self):

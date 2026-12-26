@@ -496,13 +496,23 @@ def wait_for_key(
     adds 5 seconds for each ``slow_down``, and doubles it after a timeout,
     a connection error or a status the contract retries. No wait ends more
     than the collector's ``interval`` after the code expires, so a long
-    backoff does not keep login waiting past ``expires_in``.
+    backoff does not keep login waiting past ``expires_in``. After a retry,
+    login says how long it waits: the wait it then sleeps.
     """
     interval = device.interval
     deadline = clock.monotonic() + device.expires_in
     body = {"grant_type": DEVICE_GRANT, "device_code": device.device_code}
+    retry = ""
     while True:
-        clock.sleep(min(interval, max(deadline - clock.monotonic(), 0) + device.interval))
+        wait = min(interval, max(deadline - clock.monotonic(), 0) + device.interval)
+        if retry:
+            if clock.monotonic() + wait > deadline:
+                err.write(f"{retry}; the code expires before the next try, so login stops in {round(wait)} s.\n")
+            else:
+                err.write(f"{retry}; trying again in {round(wait)} s.\n")
+            err.flush()
+            retry = ""
+        clock.sleep(wait)
         if clock.monotonic() > deadline:
             raise LoginError(_EXPIRED)
         try:
@@ -511,16 +521,14 @@ def wait_for_key(
             if not exc.retry:
                 raise LoginError(f"could not reach the collector: {exc}") from None
             interval *= 2
-            err.write(f"Could not reach the collector ({exc}); trying again in {interval} s.\n")
-            err.flush()
+            retry = f"Could not reach the collector ({exc})"
             continue
         if answer.status == 200:
             return answer
         if answer.status in RETRY_STATUSES:
             retry_after = answer.error().get("retry_after")
             interval = max(interval * 2, retry_after if _whole_seconds(retry_after) else 0)
-            err.write(f"The collector answered {answer.describe()}; trying again in {interval} s.\n")
-            err.flush()
+            retry = f"The collector answered {answer.describe()}"
             continue
         code = answer.code()
         if code == "authorization_pending":
