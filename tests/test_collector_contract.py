@@ -494,6 +494,13 @@ class _FakeSignInReceiver(ReceiverUnderTest):
         with self.lock:
             record = self.codes.get(device_code)
             if (
+                self.quirk == "approved-never-expires"
+                and record is not None
+                and record["state"] == "approved"
+            ):
+                record["state"] = "spent"
+                return "key"
+            if (
                 record is None
                 or record["state"] == "spent"
                 or (self.now >= record["expires_at"] and self.quirk != "no-expiry")
@@ -732,6 +739,7 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
         "no-slow-down": "sign-in-poll-too-fast",
         "slow-down-by-10": "sign-in-slow-down",
         "no-expiry": "sign-in-expired",
+        "approved-never-expires": "sign-in-expired-after-approval",
         "denial-repeats": "sign-in-denied",
         "reusable-code": "sign-in-reused-device-code",
         "slow-down-first": "sign-in-reused-device-code",

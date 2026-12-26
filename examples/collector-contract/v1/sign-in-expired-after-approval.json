@@ -1,0 +1,83 @@
+{
+  "name": "sign-in-expired-after-approval",
+  "summary": "A code the user approved but the client did not redeem gets expired_token once expires_in has passed.",
+  "requires": [
+    "device-sign-in"
+  ],
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/device",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "machine_name": "contract-laptop"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": {
+            "$type": "string",
+            "$pattern": "no-store"
+          }
+        },
+        "json": {
+          "device_code": {
+            "$type": "string"
+          },
+          "user_code": {
+            "$type": "string"
+          },
+          "verification_uri": {
+            "$type": "string",
+            "$pattern": "^(https://|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])[:/])"
+          },
+          "expires_in": {
+            "$type": "integer"
+          },
+          "interval": {
+            "$type": "integer"
+          }
+        },
+        "save": [
+          "device_code",
+          "user_code",
+          "interval",
+          "expires_in"
+        ]
+      }
+    },
+    {
+      "user": "approve"
+    },
+    {
+      "wait": "expires_in"
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/token",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+          "device_code": "{device_code}"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "expired_token"
+          }
+        }
+      }
+    }
+  ]
+}

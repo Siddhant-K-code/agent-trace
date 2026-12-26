@@ -71,6 +71,7 @@
     "sign-in-poll-too-fast.json",
     "sign-in-slow-down.json",
     "sign-in-expired.json",
+    "sign-in-expired-after-approval.json",
     "sign-in-denied.json",
     "sign-in-reused-device-code.json",
     "sign-in-invalid-token-request.json"

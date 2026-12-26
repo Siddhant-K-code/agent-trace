@@ -643,6 +643,7 @@ receivers run every fixture whose `requires` they meet.
 | `sign-in-poll-too-fast` | `slow_down` for a poll sooner than the interval, after the device answer or after a poll |
 | `sign-in-slow-down` | No `slow_down` once the client adds 5 seconds, and the code still gives a key |
 | `sign-in-expired` | `expired_token` after `expires_in`, and for an unknown `device_code` |
+| `sign-in-expired-after-approval` | `expired_token` for an approved code that was not redeemed before `expires_in` |
 | `sign-in-denied` | `access_denied` right after the denial, then `expired_token` |
 | `sign-in-reused-device-code` | The key right after the approval, then `expired_token` |
 | `sign-in-invalid-token-request` | 400 for another `grant_type`, no `device_code` or a form body, with or without `Agent-Strace-Contract`; the code stays pending |
