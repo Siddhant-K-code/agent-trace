@@ -277,9 +277,10 @@ characters of a tool result (see [`hook`](commands.md#hook)), but a tool call
 keeps its whole input, such as the text of a file the agent writes. A client
 that sends a larger body gets 413, or a reset connection when the collector
 closes it while the client is still sending. The hooks, the Python
-integrations and `watch` print a line on stderr for either and go on, and the
-event is not stored. If that happens, raise the limit or send smaller `watch`
-batches with `--stream-batch-size`.
+integrations and `watch` print a line on stderr for either and go on, and no
+event in that POST is stored, so one large event loses its whole `watch`
+batch. If that happens, raise the limit or send smaller `watch` batches with
+`--stream-batch-size`.
 
 ---
 

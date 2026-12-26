@@ -298,9 +298,10 @@ def _accept_names_html(values: Iterable[str]) -> bool:
 # or AGENT_STRACE_MAX_BODY_BYTES sets another. A hook or a Python integration
 # POSTs one event, and watch --stream-to POSTs up to --stream-batch-size
 # events (10 by default). A hook cuts a tool result to at most 100,000
-# characters, so a default batch of the largest results is about 6 MB of JSON
-# when each character is written as a \u escape. 16 MiB leaves room on top for
-# tool calls, which keep their whole input, such as a file the agent writes.
+# characters, so a default batch of the largest results is at most about 12 MB
+# of JSON: a character outside the BMP is written as two \u escapes, 12 bytes.
+# 16 MiB holds that, with room on top for tool calls, which keep their whole
+# input, such as a file the agent writes.
 # The server handles one request at a time, so the limit also bounds the
 # memory that request bodies can take.
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024

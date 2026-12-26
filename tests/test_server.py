@@ -2180,8 +2180,9 @@ class TestMaxBodyBytesFlag(unittest.TestCase):
         from agent_trace.capture_settings import MAX_CHARS
         from agent_trace.watch import StreamConfig
 
-        # JSON writes each of these characters as a 6-byte \u escape.
-        output = "é" * MAX_CHARS
+        # JSON writes a character outside the BMP as two 6-byte \u escapes,
+        # the most bytes any character takes.
+        output = "\U0001F600" * MAX_CHARS
         events = [
             TraceEvent(
                 event_type=EventType.TOOL_RESULT,
@@ -2191,8 +2192,8 @@ class TestMaxBodyBytesFlag(unittest.TestCase):
             for _ in range(StreamConfig().batch_size)
         ]
         body = "\n".join(event.to_json() for event in events).encode("utf-8")
-        self.assertGreater(len(body), 6 * MAX_CHARS * len(events))
-        self.assertLess(len(body) * 2, DEFAULT_MAX_BODY_BYTES)
+        self.assertGreater(len(body), 12 * MAX_CHARS * len(events))
+        self.assertLess(len(body), DEFAULT_MAX_BODY_BYTES)
 
     def test_the_flag_and_the_env_var_set_the_limit(self):
         env = "AGENT_STRACE_MAX_BODY_BYTES"
