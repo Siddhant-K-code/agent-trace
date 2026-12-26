@@ -8,6 +8,7 @@ fast path never imports the full CLI.
 """
 
 import argparse
+import codecs
 import contextlib
 import io
 import itertools
@@ -206,6 +207,12 @@ class TestLegacyConsoleEncoding(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         self.assertIn(b"\\u2500", result.stdout)
+
+    def test_escapes_stay_valid_json(self):
+        codecs.register_error("agent_strace_escape", cli._escape_unencodable)
+        text = "\U0001f680\x81\u2500"
+        raw = json.dumps(text, ensure_ascii=False).encode("cp1252", "agent_strace_escape")
+        self.assertEqual(json.loads(raw.decode("cp1252")), text)
 
 
 class TestGeneratedHookCommands(unittest.TestCase):

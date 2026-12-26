@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import codecs
 import csv
 import json
 import math
@@ -4883,11 +4884,19 @@ def _parse_cli_args(parser: argparse.ArgumentParser, argv: list[str]) -> argpars
         raise
 
 
+def _escape_unencodable(error: UnicodeError) -> tuple[str, int]:
+    # \uXXXX per UTF-16 unit, so piped --format json output stays valid JSON.
+    units = error.object[error.start:error.end].encode("utf-16-be", "surrogatepass")
+    escaped = "".join(f"\\u{units[i]:02x}{units[i + 1]:02x}" for i in range(0, len(units), 2))
+    return escaped, error.end
+
+
 def main() -> None:
     # A redirected stream on Windows is often cp1252, which lacks the rules and
     # check marks in reports. Escape those characters instead of crashing.
     if getattr(sys.stdout, "errors", None) == "strict" and hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(errors="backslashreplace")
+        codecs.register_error("agent_strace_escape", _escape_unencodable)
+        sys.stdout.reconfigure(errors="agent_strace_escape")
 
     parser = build_parser()
     raw_argv = sys.argv[1:]
