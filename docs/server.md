@@ -246,6 +246,41 @@ Upgrade the collector before its clients. A v0.106.0 or older collector
 returns 400 for session metadata that contains `conversation_id`. See
 [production.md](production.md#version-skew).
 
+### Request body limit
+
+The collector reads a POST body only when its length is known first, and
+refuses a body that is too large before it reads any of it. So one request
+cannot make the collector hold more than the limit in memory.
+
+| Request | Reply |
+|---|---|
+| `Content-Length` over the limit | `413` |
+| No `Content-Length` | `411` |
+| A `Transfer-Encoding` header, such as `chunked`, with or without `Content-Length` | `411` |
+| A `Content-Length` that is not decimal digits, such as `-1`, `+5` or `0x10`, or more than one `Content-Length` header | `400` |
+| A body that ends before `Content-Length` bytes arrive | `400`, and no event in it is stored |
+
+Each reply is `{"error": "<message>"}`, and the collector closes the
+connection after it. The 413 message names the limit. The checks come after
+the `Origin` and `--auth-key` checks, so a request without the key still gets
+401 or 403 first. Send `Content-Length: 0` with a POST that has no body.
+
+The limit is 16 MiB (16777216 bytes) by default. Set another number of bytes
+with `--max-body-bytes N` or `AGENT_STRACE_MAX_BODY_BYTES=N`. The flag wins
+when both are set. The collector prints the limit when it starts, and refuses
+to start when `AGENT_STRACE_MAX_BODY_BYTES` is not a whole number above 0.
+
+The default leaves room for what the `agent-strace` clients send. A hook or a
+Python integration sends one event per POST, and `watch --stream-to` sends up
+to `--stream-batch-size` events (10 by default). A hook keeps at most 100,000
+characters of a tool result (see [`hook`](commands.md#hook)), but a tool call
+keeps its whole input, such as the text of a file the agent writes. A client
+that sends a larger body gets 413, or a reset connection when the collector
+closes it while the client is still sending. The hooks, the Python
+integrations and `watch` print a line on stderr for either and go on, and the
+event is not stored. If that happens, raise the limit or send smaller `watch`
+batches with `--stream-batch-size`.
+
 ---
 
 ## Multi-agent correlation
