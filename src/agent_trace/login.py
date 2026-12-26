@@ -440,13 +440,15 @@ def wait_for_key(
 
     The client waits its interval before the first poll and between polls,
     adds 5 seconds for each ``slow_down``, and doubles it after a timeout,
-    a connection error or a status the contract retries.
+    a connection error or a status the contract retries. No wait ends more
+    than the collector's ``interval`` after the code expires, so a long
+    backoff does not keep login waiting past ``expires_in``.
     """
     interval = device.interval
     deadline = clock.monotonic() + device.expires_in
     body = {"grant_type": DEVICE_GRANT, "device_code": device.device_code}
     while True:
-        clock.sleep(interval)
+        clock.sleep(min(interval, max(deadline - clock.monotonic(), 0) + device.interval))
         if clock.monotonic() > deadline:
             raise LoginError(_EXPIRED)
         try:

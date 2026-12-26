@@ -382,6 +382,26 @@ class TestDeviceSignIn(LoginCase):
         self.assertIn("trying again in 10 s.", err)
         self.assertIn("HTTP 503 unavailable (request ID req-503); trying again in 30 s.", err)
 
+    def test_a_long_backoff_stops_at_expires_in(self):
+        receiver, url = self.fake_receiver()
+        original = urllib.request.OpenerDirector.open
+
+        def timing_out_open(opener, request, *args, **kwargs):
+            if request.full_url.endswith("/auth/token"):
+                raise urllib.error.URLError(TimeoutError("timed out"))
+            return original(opener, request, *args, **kwargs)
+
+        fake = FakeTime(receiver)
+        with mock.patch.object(urllib.request.OpenerDirector, "open", timing_out_open):
+            code, out, err = self.login(url, "--yes", clock=fake.clock())
+        self.assertEqual(code, 1)
+        self.assertIn("Error: the code expired before it was approved; run agent-strace login again.", err)
+        # Doubled after each timeout, and the last wait cut to end one
+        # interval after the code expired at 900 s.
+        self.assertEqual(fake.sleeps, [5, 10, 20, 40, 80, 160, 320, 270])
+        self.assertLessEqual(fake.now, 905)
+        self.assertFalse(self.push.exists())
+
     def test_ctrl_c_while_waiting(self):
         receiver, url = self.fake_receiver()
 
