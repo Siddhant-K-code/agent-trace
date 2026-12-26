@@ -137,8 +137,12 @@ class TestOncallAnalysis(unittest.TestCase):
         unrelated = os.path.join(prefix, "src", "other.py")
         store = _make_store(self._tmp)
         _make_session_with_writes(store, [inside], working_dir=worktree)
-        _make_session_with_writes(store, [unrelated], working_dir=prefix)
+        _make_session_with_writes(store, [unrelated, "src/rel.py"], working_dir=prefix)
         self.assertEqual(self._scoped_paths(store, "src/**", repo), [inside])
+        # Without -z the path is split. The worktree is left out, and the part
+        # before the newline does not become a root.
+        with self._older_git():
+            self.assertEqual(self._scoped_paths(store, "src/**", repo), [])
 
     def test_scope_falls_back_to_older_git_without_nul_worktree_output(self):
         repo = self._git_repo()
@@ -146,15 +150,26 @@ class TestOncallAnalysis(unittest.TestCase):
         path = os.path.join(worktree, "src", "auth.py")
         store = _make_store(self._tmp)
         _make_session_with_writes(store, [path], working_dir=worktree)
-        run = subprocess.run
-
-        def older_git(args, **kwargs):
-            if args[-3:] == ["list", "--porcelain", "-z"]:
-                return subprocess.CompletedProcess(args, 129, b"", b"unknown option")
-            return run(args, **kwargs)
-
-        with patch("agent_trace.oncall.subprocess.run", side_effect=older_git):
+        with self._older_git():
             self.assertEqual(self._scoped_paths(store, "src/**", repo), [path])
+
+    def test_deepest_root_is_found_in_any_order(self):
+        from agent_trace.oncall import _deepest_root
+        roots = {"/private/var/r": "R", "/var/r": "R", "/var/r/t/one": "ONE", "c:/w": "W"}
+        expected = {
+            "/var/r": "R", "/var/r/a.py": "R", "/private/var/r/s/a.py": "R",
+            "/var/r/t/one": "ONE", "/var/r/t/two.py": "R", "/var/r/t/one/s/a.py": "ONE",
+            "/var/r2/a.py": None, "/var/a.py": None, "C:/W/src/a.py": "W", "D:/w/a.py": None,
+        }
+        for paths in (list(expected), list(reversed(expected))):
+            cache: dict[str, str | None] = {}
+            self.assertEqual(
+                {path: _deepest_root(path, roots, cache) for path in paths}, expected
+            )
+        if os.name != "nt":
+            self.assertEqual(_deepest_root("//var/r/a.py", roots, {}), "R")
+        # A worktree can be the root of a file system.
+        self.assertEqual(_deepest_root("/src/a.py", {"": "/"}, {}), "/")
 
     def test_scope_matches_relative_paths_of_a_session_below_the_root(self):
         repo = self._git_repo()
@@ -164,6 +179,16 @@ class TestOncallAnalysis(unittest.TestCase):
         )
         self.assertEqual(self._scoped_paths(store, "pkg/src/**", repo), ["src/auth.py"])
         self.assertEqual(self._scoped_paths(store, "docs/**", repo), ["../docs/auth.md"])
+
+    def _older_git(self):
+        run = subprocess.run
+
+        def older_git(args, **kwargs):
+            if args[-3:] == ["list", "--porcelain", "-z"]:
+                return subprocess.CompletedProcess(args, 129, b"", b"unknown option")
+            return run(args, **kwargs)
+
+        return patch("agent_trace.oncall.subprocess.run", side_effect=older_git)
 
     def _worktree(self, repo: str, path: str) -> str:
         identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]

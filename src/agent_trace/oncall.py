@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import ntpath
 import os
 import subprocess
 import sys
@@ -28,7 +29,7 @@ from .event_data import (
 )
 from .inert import inert
 from .models import EventType, usable_object, usable_text, usable_time
-from .session_paths import absolute_cwd, normalise_path, resolve_path
+from .session_paths import absolute_cwd, cwd_forms, normalise_path, resolve_path
 from .store import TraceStore
 
 
@@ -83,11 +84,11 @@ def _git_user_email(repo: str) -> str:
         return ""
 
 
-def _worktree_roots(repo: str) -> tuple[str, list[str]]:
-    """Return the root that holds ``repo``, and every worktree, deepest first.
+def _worktree_roots(repo: str) -> tuple[str, dict[str, str]]:
+    """Return the root that holds ``repo``, and the worktree of each root path.
 
-    All are real paths. The first is ``repo`` itself when git finds no
-    repository there.
+    All worktrees are real paths. The first is ``repo`` itself when git finds
+    no repository there. The keys are the forms :func:`_deepest_root` looks up.
     """
     def git_output(*args: str) -> str | None:
         try:
@@ -106,17 +107,51 @@ def _worktree_roots(repo: str) -> tuple[str, list[str]]:
         listing.split("\0") if listing is not None
         else (git_output("worktree", "list", "--porcelain") or "").split("\n")
     )
-    roots: set[str] = set()
-    root = ""
-    for line in records:
-        if line.startswith("worktree "):
-            root = line.removeprefix("worktree ")
-            roots.add(root)
-        elif line == "bare":
-            # A bare repository has no files of its own.
-            roots.discard(root)
-    real_roots = {current, *map(os.path.realpath, roots)}
-    return current, sorted(real_roots, key=len, reverse=True)
+    real_roots = {current}
+    for line, following in zip(records, records[1:]):
+        # HEAD follows the path, or "bare" for a repository without files of its
+        # own. Anything else is the rest of a path that a newline split: skip it.
+        if line.startswith("worktree ") and following.startswith("HEAD "):
+            real_roots.add(os.path.realpath(line.removeprefix("worktree ")))
+    return current, {
+        _fold(form).rstrip("/"): root
+        for root in real_roots
+        for form in cwd_forms(root.replace("\\", "/"))
+    }
+
+
+def _fold(path: str) -> str:
+    """Return ``path`` with ``/`` separators, in lower case if it is a Windows path."""
+    path = path.replace("\\", "/")
+    if os.name != "nt" and path.startswith("//"):
+        # Only Windows reads this as a network share.
+        path = path[1:]
+    if path.startswith("/") and not path.startswith("//"):
+        return path
+    return ntpath.normcase(path).replace("\\", "/")
+
+
+def _deepest_root(
+    path: str, roots: dict[str, str], cache: dict[str, str | None]
+) -> str | None:
+    """Return the deepest worktree that holds the absolute ``path``.
+
+    Every directory passed on the way up is remembered in ``cache``.
+    """
+    walked: list[str] = []
+    directory = _fold(path).rstrip("/")
+    while True:
+        if directory in cache:
+            root = cache[directory]
+            break
+        walked.append(directory)
+        root = roots.get(directory)
+        if root is not None or not directory:
+            break
+        directory = directory.rpartition("/")[0]
+    for seen in walked:
+        cache[seen] = root
+    return root
 
 
 def _git_lines_changed(repo: str, path: str, since_ts: float) -> int:
@@ -167,15 +202,15 @@ def _real_dir(working_dir: str) -> str:
 
 
 def _in_scope(
-    path: str, scope_glob: str, roots: list[str], working_dir: str, real_dir: str,
-    roots_by_parent: dict[str, str | None],
+    path: str, scope_glob: str, roots: dict[str, str], working_dir: str, real_dir: str,
+    root_cache: dict[str, str | None],
 ) -> bool:
     """Return True if ``path`` matches relative to the worktree that holds it.
 
     Claude Code records absolute paths, which a glob such as ``src/**`` cannot
-    match as they are. ``roots`` are the worktrees of the repository, deepest
-    first, and ``real_dir`` is the real path of ``working_dir``. An absolute
-    glob is matched against the full path, also outside the repository.
+    match as they are. ``roots`` are the worktrees of the repository, and
+    ``real_dir`` is the real path of ``working_dir``. An absolute glob is
+    matched against the full path, also outside the repository.
     """
     resolved = resolve_path(path, real_dir)
     if absolute_cwd(scope_glob):
@@ -184,18 +219,7 @@ def _in_scope(
     located = resolve_path(normalise_path(resolved, working_dir), real_dir)
     if not absolute_cwd(located):
         return False
-    # Files in the same directory share their deepest worktree. Cache the
-    # lookup for this report, rather than scanning every worktree for each file.
-    parent = located.rpartition("/")[0]
-    if located in roots:
-        root = located
-    else:
-        if parent not in roots_by_parent:
-            roots_by_parent[parent] = next(
-                (root for root in roots if not absolute_cwd(normalise_path(located, root))),
-                None,
-            )
-        root = roots_by_parent[parent]
+    root = _deepest_root(located, roots, root_cache)
     if root is None:
         return False
     relative = normalise_path(located, root)
@@ -228,8 +252,8 @@ def analyse_oncall(
     all_metas = store.list_sessions()
     agent_modified: dict[str, tuple[float, str]] = {}  # path → (timestamp, session_id)
 
-    repo_root, roots = _worktree_roots(repo) if scope_glob != "**" else ("", [])
-    roots_by_parent: dict[str, str | None] = {}
+    repo_root, roots = _worktree_roots(repo) if scope_glob != "**" else ("", {})
+    root_cache: dict[str, str | None] = {}
 
     sessions_scanned = 0
     for meta in all_metas:
@@ -268,7 +292,7 @@ def analyse_oncall(
                     continue
             # Apply scope filter
             if scope_glob != "**" and not _in_scope(
-                path, scope_glob, roots, working_dir, real_dir, roots_by_parent
+                path, scope_glob, roots, working_dir, real_dir, root_cache
             ):
                 continue
             # Keep the most recent modification
