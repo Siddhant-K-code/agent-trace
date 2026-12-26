@@ -6,24 +6,20 @@ See [ADR-0012](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/001
 
 ---
 
-## Hosted collector
+## Local or remote collector
 
-> **Status: planned.** A managed `collector.agent-strace.dev` endpoint is on the roadmap. When available, it will implement the same API as `agent-strace server` — no client changes required.
->
-> Track design and implementation progress in [agent-trace issue #129](https://github.com/Siddhant-K-code/agent-trace/issues/129).
-
-Once live, the only change needed is the endpoint:
+Clients talk to every `agent-strace server` the same way. Moving from a collector on the same machine to one you run on another host changes only the endpoint and the key:
 
 ```bash
-# Self-hosted (today)
+# Collector on the same machine
 export AGENT_STRACE_ENDPOINT=http://localhost:4317
 
-# Hosted (when available, no other changes)
-export AGENT_STRACE_ENDPOINT=https://collector.agent-strace.dev
+# Collector you run on another host, started with --auth-key
+export AGENT_STRACE_ENDPOINT=https://collector.example.com
 export AGENT_STRACE_AUTH_KEY=ast_<your-key>
 ```
 
-The hosted endpoint will implement the same API documented below, with API key auth (see [Authentication](#authentication)) and a free tier for individual developers.
+Replace `collector.example.com` with a hostname you control. The server speaks plain HTTP, so put a TLS-terminating reverse proxy in front of it for an `https://` endpoint. See [Authentication](#authentication) for the key.
 
 ---
 
@@ -276,8 +272,7 @@ The key authorizes the entire collector instance; it is not scoped to a
 `tenant_id`. Treat one collector and storage root as one organization boundary,
 and run separate authenticated instances for organizations that must not access
 one another. Tenant filters are customer-level scoping inside that boundary,
-not an authorization mechanism. Managed multi-organization hosting is tracked
-separately in [issue #129](https://github.com/Siddhant-K-code/agent-trace/issues/129).
+not an authorization mechanism.
 
 ### Organization reports from a collector
 
