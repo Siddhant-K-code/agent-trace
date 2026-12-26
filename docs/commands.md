@@ -3313,7 +3313,7 @@ Live session monitor with kill-switch rules.
 | `--on-death CMD` | Shell command that watch runs once, after it sends the agent `SIGTERM`, and only if it sent it: not on `--dry-run`, without `--agent-pid`, or when the signal could not be sent (see below). `{post_mortem_path}` is replaced with the path of the post-mortem JSON file, or with nothing if watch could not write it |
 | `--compaction-checkpoint` | Write a recovery checkpoint before context saturation |
 | `--checkpoint-at RATIO` | Context fill ratio that triggers a checkpoint (default: `0.80`). The limit is the one a request records in `context_window`, `context_window_tokens` or `max_context_tokens`, or else is found as for [`token-budget`](#token-budget). A model with no known limit uses 200,000 tokens |
-| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event or `apply_patch` patch. PATH is resolved as described in **Paths and edits** below |
+| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below |
 | `--rules FILE_OR_BUILTINS` | A JSON or YAML rules file (see **Rules file format** below), or comma-separated built-in rules such as `mcp-poisoning,loop:3/10,budget:5,timeout:30m,cognitive-debt:0.8` (see **Built-in rules** below). A value that names an existing file is a rules file. Watch refuses a value it cannot use, with one line and exit 1, before it reads the session or writes anything |
 | `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with no host, a bad port, spaces or control characters, or a user name or password. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
 | `--stream-otlp` | With `--stream-to`, POST OTLP/HTTP spans instead of NDJSON, as JSON unless `--protocol` says otherwise. Trailing slashes are dropped from the URL path and `/v1/traces` is appended unless the path already ends with it; the query is kept. Pass the collector base URL, such as `http://localhost:4318`. See [Live OTLP streaming](production.md#live-otlp-streaming) |
@@ -3565,7 +3565,8 @@ A condition is one of:
 - `file_path matches "GLOB"`, or the same with single quotes. It fires on a
   tool call, `file_write` event or `file_read` event that names a path
   matching GLOB, a shell-style pattern in which `*` also matches `/`. Reads
-  count as well as edits. GLOB must not be empty.
+  count as well as edits, and a patch names each file it changes (see
+  **Paths and edits** below). GLOB must not be empty.
 
 Extra spaces between the parts are allowed. Nothing may follow the number or
 the closing quote, so one condition cannot combine two tests.
@@ -3576,10 +3577,16 @@ names:
 
 - A tool call names each of its `file_path`, `path`, `absolute_path`,
   `filePath`, `target_file`, `notebook_path` and `uri` arguments, also when
-  the arguments are stored as a JSON string. An `apply_patch` or `patch`
-  call whose arguments are the patch text, as GitHub Copilot CLI stores
-  them, names the file on each `*** Add File:`, `*** Update File:`,
-  `*** Delete File:` and `*** Move to:` line, so a move names both files.
+  the arguments are stored as a JSON string.
+- An `apply_patch` or `patch` call also names the file on each
+  `*** Add File:`, `*** Update File:`, `*** Delete File:` and `*** Move to:`
+  line of its patch, so a move names both files. The patch text can be the
+  whole arguments, as GitHub Copilot CLI stores them, or a `command`,
+  `input`, `patch` or `patchText` argument, as a string or a list of strings
+  such as `["apply_patch", "<patch>"]`. A hooked Codex call uses `command`,
+  and OpenCode's `patch` tool uses `patchText`. An imported Codex call also
+  names each file in its `changes` argument. A `command` list on any other
+  tool, such as a shell call, names no file.
 - A `file_write` or `file_read` event names its `path`, `file_path` or `uri`.
 
 An edit is a `file_write` event or a call to `apply_patch`, `create`,
@@ -3590,7 +3597,9 @@ or `write_to_file`, in any case. A `str_replace_editor` or
 `str_replace_based_edit_tool` call with `command` `view` is a read.
 `files_modified`, `cognitive-debt` and `--policy` count edits only;
 `file_path matches` fires on reads too. Shell commands are never edits, so a
-file written by `echo x > f` or `sed -i` is not counted.
+file written by `echo x > f` or `sed -i` is not counted. Watch checks each
+call when it arrives, before its result, as `audit` does, so a patch that
+fails or is declined still counts and still alerts.
 
 A relative path resolves against the `cwd` of the latest `session_start`
 event that names an absolute one, including one written before watch
