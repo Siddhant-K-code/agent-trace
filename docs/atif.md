@@ -142,9 +142,20 @@ found in the trace.
   `[REDACTED:<kind>]` marker lists it in its `modified_fields`, with `strategy`
   `masked`, `reason` `secret`, the kind as `code`, and the count. A call or
   result that capture cut short has a `truncation` entry under `arguments` or
-  `output`. Text over 1 MiB is cut to its first 1 MiB, with
-  `original_bytes`. Text UTF-8 cannot encode, and numbers JSON cannot hold,
-  are replaced and counted in the summary.
+  `output`. Text UTF-8 cannot encode, and numbers JSON cannot hold, are
+  replaced and counted in the summary.
+- **Size**: ATIF readers must take lines of at least 16 MiB, so long values
+  are cut to a preview of their own type, as SPEC.md's Field Modifications
+  rule 3 asks. A text, a `data` object or an `arguments` object over 1 MiB of
+  JSON keeps its head: the first characters of a text, or the first members
+  and items of an object, with the one that does not fit cut the same way.
+  Error messages, compaction summaries and shell commands are cut the same
+  way. A step whose record would still be over 8 MiB, such as one with many
+  large results, has its values cut further: values under an equal share of
+  the step keep their size, and the rest split what is left. Each cut value
+  gets `modified_fields["<field>"].truncation` with `strategy` `head` and its
+  `original_bytes`, which is left out when capture had already cut the value.
+  The summary counts the values cut.
 
 Fields ATIF has no place for are under the `extensions` key
 `io.github.siddhant-k-code.agent-trace`: the `exporter_version` and, with
@@ -180,7 +191,7 @@ Fields ATIF has no place for are under the `extensions` key
 | `agent.system_instructions`, `tools`, `skills`, `mcp_servers`, `subagents` | Not recorded |
 | `Step.agent_name`, `citations` | Not recorded |
 | `compaction.boundary`, `trigger` | Imports keep only the summary |
-| `ContentPart` `image`, `audio`, `file` and blob references | The trace keeps text; a binary block is written as JSON text |
+| `ContentPart` `image`, `audio`, `video`, `document` and blob references | The trace keeps text; a binary block is written as JSON text |
 | `Action.approval`, `task_id`, `task_detached`, `environment_name`, `metrics` | Not recorded per call |
 | Canonical actions other than `shell_command` and `mcp_tool`, such as file reads and edits | The tool arguments are written as recorded instead |
 | `StepMetrics.retry_count`, `time_to_first_token_ms`, `granular`, token IDs and `logprobs` | Not recorded |
@@ -194,9 +205,13 @@ Fields ATIF has no place for are under the `extensions` key
 - `--include-subagents` is refused. Export each recorded child session on its
   own; its trajectory names its parent.
 
-A session with an event whose `data` is not a JSON object is refused in one
-line, as described in
-[Sessions with non-object event data](commands.md#sessions-with-non-object-event-data).
+A session with an event whose `data` is not a JSON object, or whose
+`timestamp` is not a Unix time in seconds, is refused in one line before
+anything is written, as described in
+[Sessions with non-object event data](commands.md#sessions-with-non-object-event-data)
+and [Sessions with unusable event timestamps](commands.md#sessions-with-unusable-event-timestamps).
+Imports store `0` for an event they found no time for, which is usable, and
+the export writes no time for it.
 
 Read the file before you share it: it holds prompts, responses, tool
 arguments and results as stored, after redaction.
