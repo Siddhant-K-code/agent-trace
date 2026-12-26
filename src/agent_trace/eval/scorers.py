@@ -12,6 +12,7 @@ import inspect
 import json
 import math
 import os
+import posixpath
 import re
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -20,8 +21,9 @@ from ..cost import estimate_cost
 from ..event_data import edited_paths, object_field, str_field
 from ..failures import count_session_errors
 from ..http_post import no_redirect_opener, post_error_detail
-from ..models import EventType, TraceEvent, usable_time
+from ..models import EventType, TraceEvent, usable_object, usable_time
 from ..session_outcome import SESSION_END_REASON_KEYS, final_session_end, session_end_status
+from ..session_paths import absolute_cwd, resolve_path, session_cwd
 from ..store import TraceStore
 
 
@@ -440,10 +442,32 @@ def score_files_scoped(
     events: list[TraceEvent],
     allowed_paths: list[str],
     threshold: float = 1.0,
+    working_dir: str = "",
 ) -> ScoreResult:
     """1.0 if all file operations are within allowed_paths."""
     if not allowed_paths:
         return ScoreResult("files_scoped", 1.0, threshold, True, "no path restrictions")
+
+    def normalize(path: str) -> str:
+        resolved = resolve_path(path, working_dir)
+        first, slash, rest = resolved.partition("/")
+        if slash and (first.startswith(("~", "\\")) or ":" in first):
+            # Keep a root such as "~" or "file:", which ".." must not remove.
+            return first + posixpath.normpath("/" + rest).rstrip("/")
+        return posixpath.normpath(resolved)
+
+    def within(path: str, allowed: str) -> bool:
+        if allowed == ".":
+            # Other roots and parent references are not below the current directory.
+            first = path.partition("/")[0]
+            return (
+                first not in ("", "..")
+                and not first.startswith(("~", "\\", "..\\"))
+                and ":" not in first
+            )
+        return path == allowed or path.startswith(allowed.rstrip("/") + "/")
+
+    scopes = [normalize(allowed) for allowed in allowed_paths]
 
     violations: list[str] = []
     total_ops = 0
@@ -459,7 +483,8 @@ def score_files_scoped(
             paths = edited_paths(event)
         for path in paths:
             total_ops += 1
-            if not any(path.startswith(allowed) for allowed in allowed_paths):
+            normalized = normalize(path)
+            if not any(within(normalized, allowed) for allowed in scopes):
                 violations.append(path)
 
     if not violations:
@@ -624,9 +649,18 @@ def run_scorer(
         return score_cost_under(store, session_id, max_dollars=float(config.get("max_dollars", 10.0)), threshold=threshold)
 
     if name == "files_scoped":
+        allowed_paths = config.get("allowed_paths", [])
+        working_dir = ""
+        if allowed_paths and store is not None and session_id:
+            meta = store.load_meta(session_id)
+            working_dir = absolute_cwd(usable_object(meta.attribution).get("working_dir"))
+        if allowed_paths and not working_dir:
+            # An imported transcript records its directory only on session_start.
+            working_dir = absolute_cwd(session_cwd(events))
         return score_files_scoped(
             events,
-            allowed_paths=config.get("allowed_paths", []),
+            allowed_paths=allowed_paths,
+            working_dir=working_dir,
             threshold=threshold,
         )
 
