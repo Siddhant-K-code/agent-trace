@@ -104,6 +104,10 @@ class LoginError(Exception):
         self.code = code
 
 
+class _KeyRefused(LoginError):
+    """The collector answered the key check with 401 or 403."""
+
+
 class _Unreachable(Exception):
     """The request got no HTTP answer. ``retry`` tells whether to back off and try again."""
 
@@ -543,7 +547,7 @@ def check_key(collector: _Collector, key: str) -> None:
     if answer.status == 200:
         return
     if answer.status in (401, 403):
-        raise LoginError(f"the collector refused the key: {answer.describe()}")
+        raise _KeyRefused(f"the collector refused the key: {answer.describe()}")
     raise LoginError(f"could not check the key: {answer.describe()}")
 
 
@@ -705,7 +709,9 @@ def run_login(
     """Run ``agent-strace login``. Tests pass their own *clock* and *read_secret*."""
     out, err = sys.stdout, sys.stderr
     yes = bool(getattr(args, "yes", False))
-    signed_in = False
+    # What to say about a key the collector made for this sign-in, when
+    # login stops without saving it.
+    unsaved = ""
     try:
         endpoint = getattr(args, "endpoint", "") or DEFAULT_ENDPOINT
         if not endpoint:
@@ -753,11 +759,16 @@ def run_login(
                 else:
                     _show_sign_in(device, endpoint, machine_name, out)
                     answer = wait_for_key(collector, device, clock or Clock(), err)
-                    # From here the collector has made a key, saved or not.
-                    signed_in = True
+                    unsaved = _MAYBE_KEY
                     key, key_id = _key_answer(answer)
+                    unsaved = _UNSAVED_KEY
                     out.write("Approved.\n")
-            check_key(collector, key)
+            try:
+                check_key(collector, key)
+            except _KeyRefused:
+                if unsaved:
+                    unsaved = _REFUSED_KEY
+                raise
             out.write("The collector accepted the key.\n")
 
             saved = _saved_projects(existing)
@@ -783,8 +794,7 @@ def run_login(
     except KeyboardInterrupt:
         out.write("\n")
         err.write("Stopped. Nothing was saved.\n")
-        if signed_in:
-            err.write(_UNSAVED_KEY)
+        err.write(unsaved)
         return EXIT_INTERRUPTED
     except (EOFError, LoginError) as exc:
         if isinstance(exc, EOFError):
@@ -792,11 +802,14 @@ def run_login(
         err.write(f"Error: {exc}.\n")
         if exc.code != EXIT_USAGE:
             err.write("Nothing was saved.\n")
-        if signed_in:
-            err.write(_UNSAVED_KEY)
+        err.write(unsaved)
         return exc.code
 
 
+# The collector answered the sign-in with 200, but not with a key login can use.
+_MAYBE_KEY = "The collector may have made a key for this sign-in; if it lists one, revoke it there.\n"
+# The key check got 401 or 403.
+_REFUSED_KEY = "The collector refused the key it made for this sign-in; if it still lists it, revoke it there.\n"
 _UNSAVED_KEY = "The collector made a key for this sign-in; it works there until it is revoked.\n"
 
 

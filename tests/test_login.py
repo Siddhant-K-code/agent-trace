@@ -487,11 +487,27 @@ class TestDeviceSignIn(LoginCase):
         code, out, err, _ = self.sign_in(receiver, url, "--yes")
         self.assertEqual(code, 1)
         self.assertIn("Error: the collector's key answer has no usable access_token.", err)
-        self.assertIn("The collector made a key for this sign-in; it works there until it is revoked.", err)
+        self.assertIn("The collector may have made a key for this sign-in; if it lists one, revoke it there.", err)
+        self.assertNotIn("it works there", err)
         self.assertFalse(self.push.exists())
         self.assertNotIn(("GET", "/sessions", True), self.requests)
         for key in receiver.keys - {CREDENTIAL}:
             self.assert_key_kept_private(key, out, err)
+
+    def test_says_what_happened_to_the_key_sign_in_made(self):
+        for status, message in (
+            (401, "The collector refused the key it made for this sign-in; if it still lists it, revoke it there."),
+            (500, "The collector made a key for this sign-in; it works there until it is revoked."),
+        ):
+            with self.subTest(status=status):
+                code, out, err = self.login(start_echo(self, sign_in=True, status=status), "--yes")
+                self.assertEqual(code, 1)
+                self.assertEqual(err.splitlines()[-2:], ["Nothing was saved.", message])
+                self.assertFalse(self.push.exists())
+        # A pasted key was not made for this sign-in, so nothing is said of it.
+        code, out, err = self.login(start_echo(self, status=401), "--yes", secret=lambda p: "pasted.Key-42")
+        self.assertEqual(code, 1)
+        self.assertEqual(err.splitlines()[-1], "Nothing was saved.")
 
     def test_refuses_a_sign_in_answer_it_cannot_show_safely(self):
         good = {

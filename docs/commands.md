@@ -1275,8 +1275,10 @@ off at an earlier login starts off, and typing its number turns it back on.
 Enter keeps the list as shown.
 
 `login` writes the key and the project choices together at the end, so when
-it stops early, nothing is saved. A key that sign-in made stays valid at the
-collector until it is revoked there, and `login` says so.
+it stops early, nothing is saved. When sign-in made a key that `login` did
+not save, `login` says so: the key works at the collector until it is revoked
+there, unless the key check refused it. When the collector's key answer
+cannot be used, `login` says the collector may have made a key.
 
 This machine has one key. When `push.json` already has one, or cannot be
 read, `login` asks before it replaces it, before it sends any request;
