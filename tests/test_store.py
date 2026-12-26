@@ -2323,13 +2323,23 @@ class TestEventIndex(unittest.TestCase):
         self.assertEqual((len(index), index.runs), (1, 2))
         self.assertEqual(self.counted_reads(index, first)[1], 2)
 
-    def test_a_stream_with_more_runs_than_the_limit_is_not_kept(self):
+    def test_a_stream_with_more_runs_than_the_limit_is_kept_alone(self):
         index = EventIndex(max_runs=2)
+        other = self.dir / "other.ndjson"
+        self.write(other, [seq_line(1)])
+        index.read(other)
         self.write(self.path, [seq_line(1), seq_line(3), seq_line(5)])
         stream = index.read(self.path)
         self.assertEqual((stream.event_count, stream.max_seq), (3, 5))
         self.assertTrue(stream.holds(3))
-        self.assertEqual((len(index), index.runs), (0, 0))
+        # The other stream is dropped; this one stays, over the limit.
+        self.assertEqual((len(index), index.runs), (1, 3))
+        self.append(self.path, seq_line(7) + "\n")
+        stream, parsed = self.counted_reads(index, self.path)
+        self.assertEqual((parsed, stream.event_count), (1, 4))
+        # Reading another stream drops it.
+        index.read(other)
+        self.assertEqual((len(index), index.runs), (1, 1))
 
     def test_limits_below_one_are_refused(self):
         for limits in ({"max_sessions": 0}, {"max_runs": 0}):
@@ -2383,6 +2393,24 @@ class TestAppendEventOnce(unittest.TestCase):
             self.assertFalse(self.store.append_event("once", self.event(seq), index=EventIndex()))
         self.assertEqual(self.events_file.read_bytes(), stored.encode("utf-8"))
         self.assertEqual(len(self.store.load_events("once")), 2)
+
+    def test_appends_to_a_stream_over_the_run_limit_read_it_once(self):
+        # A stream that was not kept was read whole twice for each event.
+        import agent_trace.store as store_module
+
+        self.events_file.write_text(
+            "".join(seq_line(seq, session_id="once") + "\n" for seq in range(1, 20, 2)),
+            encoding="utf-8",
+        )
+        index = EventIndex(max_runs=4)
+        with patch.object(store_module, "_line_facts", wraps=store_module._line_facts) as facts:
+            for seq in (21, 23, 25):
+                self.assertTrue(self.store.append_event("once", self.event(seq), index=index))
+        # The 10 stored lines once, then each appended line once. The index
+        # reads before it writes, so it has not read seq 25 yet.
+        self.assertEqual(facts.call_count, 10 + 2)
+        self.assertEqual((len(index), index.runs), (1, 12))
+        self.assertFalse(self.store.append_event("once", self.event(25), index=index))
 
     def test_without_an_index_every_event_is_written(self):
         self.assertTrue(self.store.append_event("once", self.event(1)))

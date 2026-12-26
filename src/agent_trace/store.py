@@ -855,8 +855,9 @@ class EventIndex:
 
     At most *max_sessions* streams, holding at most *max_runs* runs of
     consecutive seq values between them, are kept. The least recently read
-    stream goes first, and is read whole again the next time. A stream with
-    more runs than *max_runs* is never kept, so each read reads it whole.
+    stream goes first, and is read whole again the next time. The stream just
+    read is always kept: one with more runs than *max_runs* is kept alone,
+    until another stream is read, so a batch of lines for it reads it once.
     """
 
     def __init__(self, *, max_sessions: int = 1024, max_runs: int = 1_000_000) -> None:
@@ -899,12 +900,16 @@ class EventIndex:
                 if stream is None or not stream.continues(handle, info):
                     stream = StreamIndex((info.st_dev, info.st_ino))
                 stream.read_on(handle, info)
-            if len(stream.seqs) <= self._max_runs:
-                self._streams[key] = stream
-                self._runs += len(stream.seqs)
-                while len(self._streams) > self._max_sessions or self._runs > self._max_runs:
-                    _, dropped = self._streams.popitem(last=False)
-                    self._runs -= len(dropped.seqs)
+            self._streams[key] = stream
+            self._runs += len(stream.seqs)
+            # Drop the others first, so the stream just read stays even when
+            # it alone holds more runs than the limit. Dropping it would make
+            # append_event read it whole twice for each line.
+            while len(self._streams) > 1 and (
+                len(self._streams) > self._max_sessions or self._runs > self._max_runs
+            ):
+                _, dropped = self._streams.popitem(last=False)
+                self._runs -= len(dropped.seqs)
             return stream
 
 
