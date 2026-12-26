@@ -336,9 +336,10 @@ place further back than that, in a file that also grew, goes unnoticed: the
 collector reads on from where it stopped. A collector that restarts reads the
 files again, so it never stores a `seq` twice.
 
-The check and the write hold the store's write lock, so two collectors on one
-storage directory never both store one `seq`, where file locks work. Where
-the lock file cannot be locked, as on some network file systems, the store
+The repeat check, the tag of an untagged session and the write hold the
+store's write lock, so two collectors on one storage directory never both
+store one `seq`, and a repeat never tags, where file locks work. Where the
+lock file cannot be locked, as on some network file systems, the store
 writes unlocked, as it does for every write, and two collectors can then
 both store one `seq`.
 

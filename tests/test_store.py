@@ -2554,28 +2554,101 @@ class TestAppendEventOnce(unittest.TestCase):
         self.assertEqual(self.store.load_meta("once").tenant_id, "team-a")
         self.assertFalse(self.store.append_event("once", self.event(1), index=index))
 
-    def test_a_repeat_stored_by_another_writer_meanwhile_does_not_tag(self):
-        # The repeat check, the tag and the write hold one lock. Another
-        # writer stores seq 1 just after this writer's first read of the
-        # stream, as it could between two locks.
-        stored = seq_line(1, session_id="once") + "\n"
-        original_read = EventIndex.read
-        reads = []
+    def test_tag_session_unless_held_checks_under_its_lock(self):
+        index = EventIndex()
+        self.assertFalse(index.read(self.events_file).holds(1))
+        other = TraceStore(self.root)
+        real_lock = self.store.write_lock
+        calls = []
 
-        def read(index, path):
-            stream = original_read(index, path)
-            if not reads:
-                with open(path, "a", encoding="utf-8", newline="\n") as handle:
-                    handle.write(stored)
-            reads.append(path)
-            return stream
+        def write_lock():
+            # A second collector stores seq 1 at the start of tag_session.
+            if not calls:
+                other.append_event("once", self.event(1), index=EventIndex())
+            calls.append(None)
+            return real_lock()
 
-        with patch.object(EventIndex, "read", read):
-            self.assertFalse(
-                self.store.append_event("once", self.event(1, tenant_id="team-a"), index=EventIndex())
-            )
+        with patch.object(self.store, "write_lock", write_lock):
+            self.assertIsNone(self.store.tag_session("once", "team-a", unless_held=(index, 1)))
+        self.assertEqual(len(calls), 1)
         self.assertEqual(self.store.load_meta("once").tenant_id, "")
-        self.assertEqual(self.events_file.read_text(encoding="utf-8"), stored)
+        self.assertEqual([event.tenant_id for event in self.store.load_events("once")], [""])
+        # A seq no line has tags the session as before.
+        self.assertEqual(self.store.tag_session("once", "team-a", unless_held=(index, 2)), 1)
+        self.assertEqual(self.store.load_meta("once").tenant_id, "team-a")
+
+    def race_another_store(self, session_id: str, before_lock: int):
+        """Race append_event against a second TraceStore on the same root.
+
+        This store appends a tagged seq 1, and the other stores an untagged
+        seq 1 just before this one takes its write lock for the
+        *before_lock*-th time. Return what append_event returned, how many
+        times it took the lock, the session's tenant and its stored events.
+        """
+        self.store.create_session(SessionMeta(session_id=session_id, started_at=1.0))
+        other = TraceStore(self.root)
+        real_lock = self.store.write_lock
+        calls = []
+
+        def write_lock():
+            calls.append(None)
+            if len(calls) == before_lock:
+                other.append_event(
+                    session_id,
+                    TraceEvent.from_json(seq_line(1, session_id=session_id)),
+                    index=EventIndex(),
+                )
+            return real_lock()
+
+        event = TraceEvent.from_json(seq_line(1, session_id=session_id, tenant_id="team-a"))
+        with patch.object(self.store, "write_lock", write_lock):
+            written = self.store.append_event(session_id, event, index=EventIndex())
+        return (
+            written, len(calls), self.store.load_meta(session_id).tenant_id,
+            self.store.load_events(session_id),
+        )
+
+    def test_a_seq_another_store_writes_before_any_lock_never_tags(self):
+        # Whichever lock the second store writes before, a repeat is not
+        # written and does not tag: the check, the tag and the write take one
+        # lock, so there is no gap between two of them to write in.
+        for before_lock in (1, 2, 3):
+            with self.subTest(before_lock=before_lock):
+                written, locks, tenant, stored = self.race_another_store(
+                    f"race{before_lock}", before_lock
+                )
+                self.assertEqual(len(stored), 1)
+                if before_lock <= locks:
+                    self.assertEqual((written, tenant, stored[0].tenant_id), (False, "", ""))
+                else:
+                    self.assertEqual(
+                        (written, tenant, stored[0].tenant_id), (True, "team-a", "team-a")
+                    )
+
+    def test_a_repeat_into_a_session_another_store_tagged_meanwhile_is_refused(self):
+        # Between this store's first look at the session and its lock, a
+        # second store tags the session for another tenant and stores seq 1.
+        # The repeat is refused for its tenant, as any repeat would be.
+        other = TraceStore(self.root)
+        real_lock = self.store.write_lock
+        calls = []
+
+        def write_lock():
+            if not calls:
+                other.tag_session("once", "team-b")
+                other.append_event("once", self.event(1, tenant_id="team-b"), index=EventIndex())
+            calls.append(None)
+            return real_lock()
+
+        with patch.object(self.store, "write_lock", write_lock):
+            with self.assertRaisesRegex(ValueError, "does not match session tenant 'team-b'"):
+                self.store.append_event(
+                    "once", self.event(1, tenant_id="team-a"), index=EventIndex()
+                )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            [event.tenant_id for event in self.store.load_events("once")], ["team-b"]
+        )
 
     def test_a_repeat_from_another_tenant_is_refused(self):
         index = EventIndex()

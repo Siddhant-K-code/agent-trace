@@ -1726,9 +1726,10 @@ class TraceStore:
             if not existing.tenant_id:
                 if index is not None and seq is not None:
                     # A repeat of a stored line is not written, so it must not
-                    # tag the session either. The repeat check, the tag and
-                    # the write hold the one lock below, so no writer can
-                    # store the seq between the check and the tag.
+                    # tag the session either. The tag checks the seq under the
+                    # lock below, which the write holds too, so no writer can
+                    # store the seq between the check and the tag, or between
+                    # the tag and the write.
                     tag_under_lock = True
                 else:
                     self.tag_session(session_id, event.tenant_id)
@@ -1739,13 +1740,17 @@ class TraceStore:
         with self.write_lock():
             if self._session_was_erased(session_id):
                 raise ValueError(f"session {session_id} was erased and cannot accept events")
-            if tag_under_lock:
-                if index.read(f).holds(seq):
+            # Another writer may have tagged it since; the check below then
+            # refuses an event of another tenant, as a repeat or not. The
+            # store lock is not reentrant, so this takes tag_session's locked
+            # half rather than tag_session.
+            if tag_under_lock and not validate_optional_tenant_id(
+                self.load_meta(session_id).tenant_id
+            ):
+                if self._tag_session_locked(
+                    session_id, event.tenant_id, unless_held=(index, seq)
+                ) is None:
                     return False
-                # Another writer may have tagged it since; the check below
-                # then refuses an event of another tenant.
-                if not validate_optional_tenant_id(self.load_meta(session_id).tenant_id):
-                    self._tag_session_locked(session_id, event.tenant_id)
             # Session metadata is authoritative.  This prevents a changed
             # environment (or malformed remote event) from mixing tenants in
             # one session. An untagged legacy session adopts its first tag.
@@ -2388,27 +2393,48 @@ class TraceStore:
             raise corrupt
         return chosen
 
-    def tag_session(self, session_id: str, tenant_id: str) -> int:
+    def tag_session(
+        self,
+        session_id: str,
+        tenant_id: str,
+        *,
+        unless_held: tuple[EventIndex, int] | None = None,
+    ) -> int | None:
         """Assign *tenant_id* to a session and every persisted event.
 
         Returns the number of existing events tagged.  Retagging a session to
         a different tenant is rejected so a query boundary cannot be moved by
         accident.  The event hash chain is rebuilt while holding the same
         advisory lock used by append_event.
+
+        *unless_held*, an (index, seq) pair, is for append_event: when a line
+        of the stream, read through the index, already has the seq, nothing
+        is tagged and None is returned. The check holds the lock the tag
+        holds, so no writer can store the seq between the two.
         """
         session_id = validate_stored_id(session_id, "stored session ID")
         tenant_id = validate_tenant_id(tenant_id)
         self._session_file(session_id, "events.ndjson", "event stream")
         self._session_file(session_id, "meta.json", "session metadata")
         with self.write_lock():
-            return self._tag_session_locked(session_id, tenant_id)
+            return self._tag_session_locked(session_id, tenant_id, unless_held=unless_held)
 
-    def _tag_session_locked(self, session_id: str, tenant_id: str) -> int:
+    def _tag_session_locked(
+        self,
+        session_id: str,
+        tenant_id: str,
+        *,
+        unless_held: tuple[EventIndex, int] | None = None,
+    ) -> int | None:
         """Do the work of tag_session. The caller holds the store write lock."""
         session_id = validate_stored_id(session_id, "stored session ID")
         tenant_id = validate_tenant_id(tenant_id)
         path = self._session_file(session_id, "events.ndjson", "event stream")
         meta_path = self._session_file(session_id, "meta.json", "session metadata")
+        if unless_held is not None:
+            index, seq = unless_held
+            if index.read(path).holds(seq):
+                return None
         meta = self.load_meta(session_id)
         meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
         self._store_file("tenant-audit.ndjson", "tenant audit")
