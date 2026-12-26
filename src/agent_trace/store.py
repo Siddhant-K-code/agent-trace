@@ -882,21 +882,31 @@ class EventIndex:
         """Return what the events.ndjson at *path* holds now.
 
         A missing file holds nothing. *path* is not followed when it is a
-        symlink. To decide what to write, call this with the store write
-        lock held, and write before the lock is released.
+        symlink, and a FIFO or device there raises ValueError at once. To
+        decide what to write, call this with the store write lock held, and
+        write before the lock is released.
         """
         key = os.path.abspath(path)
         with self._lock:
             stream = self._streams.pop(key, None)
             if stream is not None:
                 self._runs -= len(stream.seqs)
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            # O_NONBLOCK makes the open of a FIFO return at once instead of
+            # waiting for a writer. It changes nothing for a regular file.
+            flags = (
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
             try:
                 descriptor = os.open(path, flags)
             except FileNotFoundError:
                 return StreamIndex()
             with os.fdopen(descriptor, "rb") as handle:
                 info = os.fstat(handle.fileno())
+                # The caller checked the path, but another program can put a
+                # FIFO or a device there before the open.
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("event stream is not a regular file")
                 if stream is None or not stream.continues(handle, info):
                     stream = StreamIndex((info.st_dev, info.st_ino))
                 stream.read_on(handle, info)

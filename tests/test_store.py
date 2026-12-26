@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -2299,6 +2300,30 @@ class TestEventIndex(unittest.TestCase):
         os.symlink(target, self.path)
         with self.assertRaises(OSError):
             EventIndex().read(self.path)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_a_fifo_is_refused_without_waiting_for_a_writer(self):
+        os.mkfifo(self.path)
+        outcome = []
+
+        def read():
+            try:
+                EventIndex().read(self.path)
+            except ValueError as exc:
+                outcome.append(str(exc))
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(5)
+        if reader.is_alive():
+            # Open the FIFO for writing so the blocked open returns.
+            try:
+                os.close(os.open(self.path, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+            reader.join(5)
+            self.fail("EventIndex.read waited for a writer to open the FIFO")
+        self.assertEqual(outcome, ["event stream is not a regular file"])
 
     def test_the_least_recently_read_stream_is_dropped_first(self):
         index = EventIndex(max_sessions=2)
