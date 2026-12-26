@@ -330,6 +330,7 @@ at once, for example a hook and a CLI command:
 | File | Contents |
 |---|---|
 | `~/.agent-strace/auth.json` | Per-server CLI tokens from `agent-strace auth login` |
+| `~/.agent-strace/push.json` | This machine's collector key and project choices from `agent-strace login`, mode `0600`, lock wait 2 s |
 | `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, current analytics session, and whether the research invite was shown (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |
 | `.agent-traces/rbac.json` | RBAC assignments |
 | `.agent-traces/identities.json`, `.agent-traces/team_budgets.json` | Entries written by `agent-strace apply` |
@@ -341,8 +342,8 @@ named temporary file in the same directory and renames it over the original.
 Readers never see a partial file, and concurrent writers do not lose each
 other's changes. The lock files are left in place on purpose.
 
-`auth.json` and `telemetry.json` are always written with mode `0600`, and a
-missing `~/.agent-strace` directory is created with mode `0700`. If `auth.json`
+`auth.json`, `push.json` and `telemetry.json` are always written with mode
+`0600`, and a missing `~/.agent-strace` directory is created with mode `0700`. If `auth.json`
 cannot be locked within 10 seconds, `auth login` and `auth logout` exit with
 an error instead of writing. Telemetry waits at most 2 seconds and then skips
 the update silently, so it never blocks or fails a command or hook.
