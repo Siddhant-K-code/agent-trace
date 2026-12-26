@@ -873,6 +873,8 @@ def run_logout(args: argparse.Namespace) -> int:
                 out.write(not_logged_in)
                 return 0
             endpoint = data.get("endpoint") if isinstance(data.get("endpoint"), str) else ""
+            key_id = data.get("key_id")
+            key_id = key_id if isinstance(key_id, str) and _KEY_ID.fullmatch(key_id) else ""
             projects = _saved_projects(data)
             if projects:
                 _write_push_file(path, {"version": PUSH_FILE_VERSION, "projects": projects})
@@ -890,7 +892,9 @@ def run_logout(args: argparse.Namespace) -> int:
     out.write(f"Logged out: removed this machine's key{where} from {inert(path)}.\n")
     if projects:
         out.write("The project choices are kept.\n")
-    out.write("The collector accepts the key until it is revoked there.\n")
+    # The key_id finds the key in the collector's list of keys.
+    named = f"the key {key_id}" if key_id else "the key"
+    out.write(f"The collector accepts {named} until it is revoked there.\n")
     return 0
 
 

@@ -1352,7 +1352,8 @@ agent-strace logout
 Remove this machine's key from `~/.agent-strace/push.json`. `logout` keeps
 `projects`, so a later `login` starts with the same choices, and removes the
 file when there are none. It sends no request, so the collector accepts the
-key until it is revoked there. A `push.json` that cannot be read is
+key until it is revoked there. `logout` names the key's `key_id`, when
+`push.json` has one, to find it in the collector's list of keys. A `push.json` that cannot be read is
 removed. Without a saved key, it prints
 `Not logged in: this machine has no saved key.` and exits 0. It exits 1 when
 `~/.agent-strace` cannot be read, or `push.json` is locked or a symlink, or

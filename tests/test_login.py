@@ -961,6 +961,20 @@ class TestLogout(LoginCase):
         code, out, err = self.logout()
         self.assertEqual((code, out), (0, "Not logged in: this machine has no saved key.\n"))
 
+    def test_names_the_key_id(self):
+        receiver, url = self.fake_receiver()
+        code, out, err, _ = self.sign_in(receiver, url, "--yes")
+        self.assertEqual(code, 0, err)
+        key_id = self.saved()["key_id"]
+        code, out, err = self.logout()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines()[-1], f"The collector accepts the key {key_id} until it is revoked there.")
+        # A key_id outside the contract's rule is not shown.
+        self.push.write_text(json.dumps({"version": 1, "key": CREDENTIAL, "key_id": "key-1\x1b[2J"}))
+        code, out, err = self.logout()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines()[-1], "The collector accepts the key until it is revoked there.")
+
     def test_removes_the_file_when_nothing_else_is_kept(self):
         self.push.parent.mkdir(mode=0o700)
         self.push.write_text(json.dumps({"version": 1, "endpoint": self.url, "key": CREDENTIAL}))
