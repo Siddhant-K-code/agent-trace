@@ -87,6 +87,7 @@ from .reviewability import (
 )
 from .store import TraceStore
 from .team_report import session_engineer_attribution
+from .tickets import recorded_tickets
 
 JUNIT_SUITE = "agent-trace review"
 JUNIT_CLASSNAME = "agent-trace.review"
@@ -623,6 +624,7 @@ def _entry(linked: LinkedSession, source: str, **fields: Any) -> dict[str, Any]:
         "started_at": None,
         "ended_at": None,
         "driven_by": None,
+        "tickets": None,
         "source_trace_sha256": None,
         "entire_checkpoints": None,
         "review_note": None,
@@ -678,6 +680,8 @@ def session_entries(
             started_at=None if undated else _iso(meta.started_at),
             ended_at=None if undated else _iso(meta.ended_at),
             driven_by=identifier if confidence == "explicit" else None,
+            # A checkpoint does not hold tickets.
+            tickets=None if from_entire else recorded_tickets(meta.tickets),
             source_trace_sha256=None if undated else _trace_digest(meta, events),
             entire_checkpoints=(
                 list(imported.checkpoint_ids if imported else ()) if from_entire else None

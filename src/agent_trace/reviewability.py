@@ -82,6 +82,7 @@ from .external_evidence import (
     AGENT_CLAUDE_CODE,
     AGENT_COPILOT_CLOUD,
     AGENT_NAMES,
+    MAX_COMMITS,
     NOT_GRADED,
     SOURCE_AGENT_AUTHOR,
     SOURCE_AGENT_COAUTHOR,
@@ -94,6 +95,7 @@ from .external_evidence import (
     ExternalEvidenceError,
     _git as _git_output,
     external_from_args,
+    read_commits,
     signal_lines,
 )
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
@@ -152,6 +154,14 @@ from .validation_commands import (
 )
 from .stated_purpose import describes_test, is_intent_marker, session_goal
 from .store import TraceStore, validate_stored_id
+from .tickets import (
+    MAX_CHANGE_TICKETS,
+    MAX_SUBJECT_CHARS,
+    find_tickets,
+    load_patterns,
+    merge_tickets,
+    recorded_tickets,
+)
 
 SCHEMA_VERSION = 1
 
@@ -1015,6 +1025,41 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
         return Finding("rationale", "partial", "medium", source, detail, facts)
     detail = "No request captured, and the provider captures prompts."
     return Finding("rationale", "missing", "high", source, detail, facts)
+
+
+def _commit_subject(message: str) -> str:
+    """Return the subject as git does: the first paragraph, on one line.
+
+    A long one is cut. Its author chooses the length, and the time limit of the
+    search does not bound the number of IDs found.
+    """
+    subject = re.split(r"\n[ \t]*\n", message.lstrip(), maxsplit=1)[0].replace("\n", " ")
+    if len(subject) > MAX_SUBJECT_CHARS:
+        # Not inside a word: half of an ID can be the ID of another ticket.
+        subject = subject[: MAX_SUBJECT_CHARS + 1].rpartition(" ")[0]
+    return subject
+
+
+def _with_tickets(
+    finding: Finding, tickets: Iterable[Any], external: ExternalEvidence | None
+) -> Finding:
+    """List the tickets of a change as a fact of the Request finding.
+
+    *tickets* holds the ``tickets`` of each linked session. With ``--commits``,
+    the patterns of the config file also search the subject of each commit in
+    the range, oldest first. An ID keeps the first source it was found in.
+    Without any ID the finding stays as it is.
+    """
+    merged = [ticket for listed in tickets for ticket in recorded_tickets(listed)]
+    patterns = load_patterns(".") if external is not None and external.commits else []
+    if patterns:
+        commits = read_commits(external.commits) or []
+        subjects = [_commit_subject(message) for *_, message in commits[:MAX_COMMITS]]
+        merged += find_tickets(patterns, reversed(subjects), "commit")
+    if not merged:
+        return finding
+    listed = merge_tickets([], merged, MAX_CHANGE_TICKETS)
+    return replace(finding, facts={**finding.facts, "tickets": listed})
 
 
 def assess_scope(sessions: Sequence[_Session]) -> Finding:
@@ -2112,7 +2157,9 @@ def build_report(
     sessions = _load_sessions(store, linked, matrix)
     scope = _with_external_scope(assess_scope(sessions), sessions, external)
     findings = (
-        assess_rationale(sessions),
+        _with_tickets(
+            assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
+        ),
         _with_pr_files(scope, sessions, changed_files),
         assess_validation(sessions, ci),
         assess_stewardship(sessions, store),

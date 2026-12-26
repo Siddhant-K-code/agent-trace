@@ -1263,6 +1263,7 @@ these.
 - Letter case counts. For a branch such as `fix/pay-1432`, write `(?i)PAY-\d+`.
 - Name your projects. `[A-Z]+-\d+` also finds `UTF-8` and `SHA-256`.
 - Only the IDs are kept from the prompt, and secrets are redacted before the search. With `--metadata-only` or a remote collector (`AGENT_STRACE_ENDPOINT`), hooks search only the branch. `record` and `record-http` see no prompts.
+- [`review --commits`](review.md#tickets) searches the commit subjects with the same patterns.
 - A search that takes more than 5 seconds is stopped. A pattern that cannot be used is skipped. Both print a line on stderr.
 
 A `meta.json` written by an older collector can hold a start time or end time

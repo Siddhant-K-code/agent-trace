@@ -1,8 +1,8 @@
-"""Find ticket IDs in a text with the patterns of the project config file.
+"""Find ticket IDs in texts with the patterns of the project config file.
 
 :mod:`agent_trace.tickets` runs this file in a process of its own. A regular
 expression can take longer than anyone waits for, and only the end of the
-process stops it. It reads ``{"patterns": [...], "text": "..."}`` on stdin and
+process stops it. It reads ``{"patterns": [...], "texts": [...]}`` on stdin and
 writes ``{"ids": [...], "errors": [[number of the pattern, problem], ...]}``.
 """
 
@@ -42,5 +42,7 @@ def _inside_word(text: str, position: int) -> bool:
 
 if __name__ == "__main__":
     request = json.load(sys.stdin)
-    ids, problems = find_ids(request["patterns"], request["text"])
-    json.dump({"ids": ids, "errors": problems}, sys.stdout)
+    # Each text is searched alone, so ^ and $ are its own start and end.
+    results = [find_ids(request["patterns"], text) for text in request["texts"]]
+    ids = list(dict.fromkeys(ticket for found, _ in results for ticket in found))
+    json.dump({"ids": ids, "errors": results[0][1] if results else []}, sys.stdout)

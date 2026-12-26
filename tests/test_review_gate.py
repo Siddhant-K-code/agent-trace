@@ -68,6 +68,12 @@ LOCAL_CHANGE = {
 }
 
 
+def _set_tickets(store: TraceStore, session_id: str, tickets: list) -> None:
+    meta = store.load_meta(session_id)
+    meta.tickets = tickets
+    store.update_meta(meta)
+
+
 def _suite(xml: str) -> tuple[ET.Element, ET.Element]:
     root = ET.fromstring(xml)
     return root, root.find("testsuite")
@@ -705,6 +711,36 @@ class TestChangeRecord(_Case):
         self.assertTrue(any("author-reported and unsigned" in line for line in limits))
         self.assertFalse(any("no source trace digest" in line for line in limits))
 
+    def test_tickets_of_the_sessions(self):
+        first, second = _good_session(self.store), _good_session(self.store, "second000001")
+        record = self.record(self.report(first, second))
+        self.assertEqual([s["tickets"] for s in record["agent_involvement"]["sessions"]], [[], []])
+        self.assertNotIn("tickets", record["evidence"]["request"]["facts"])
+        # meta.json can hold anything, so only the ID and the source are written.
+        _set_tickets(self.store, first, [
+            {"id": "PAY-1", "source": "env", "note": SECRET_PROMPT}, "PAY-9", {"id": 7},
+            {"id": "PAY-2", "source": ["prompt"]},
+        ])
+        _set_tickets(self.store, second, [
+            {"id": "pay-1", "source": "branch"}, {"id": "PAY-3", "source": "prompt"},
+        ])
+        record = self.record(self.report(first, second))
+        self.assertEqual([s["tickets"] for s in record["agent_involvement"]["sessions"]], [
+            [{"id": "PAY-1", "source": "env"}, {"id": "PAY-2", "source": None}],
+            [{"id": "pay-1", "source": "branch"}, {"id": "PAY-3", "source": "prompt"}],
+        ])
+        self.assertEqual(record["evidence"]["request"]["facts"]["tickets"], [
+            {"id": "PAY-1", "source": "env"}, {"id": "PAY-2", "source": None},
+            {"id": "PAY-3", "source": "prompt"},
+        ])
+        # Neither a review note nor a checkpoint holds the tickets of a session.
+        for link, note in (("entire_checkpoint", None), ("note", NoteEvidence(
+            "used", note={"sessions": [{"session_id": first}]}, match="head", commit=SHA,
+        ))):
+            with self.subTest(link=link):
+                [entry] = session_entries(self.report(first, link=link, note=note), self.store)
+                self.assertIsNone(entry["tickets"])
+
     def test_text_that_is_not_unicode_is_escaped(self):
         sid = _good_session(self.store)
         record = self.record(self.report(sid, branch="agent/\udcff"))
@@ -771,6 +807,65 @@ class TestReviewChangeRecordFlag(TestReviewJUnitFlag):
                 self.assertEqual(session["session_id"], sid)
                 self.assertIsNotNone(session["source_trace_sha256"])
                 self.assertTrue(os.path.exists(junit))
+
+    def commit(self, message, *argv):
+        # The user's own git settings, such as signing or hooks, must not matter.
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+             "commit", "-q", "--allow-empty", "-F", "-", *argv],
+            input=message, text=True, check=True, capture_output=True, env=env,
+        )
+
+    def test_tickets_in_the_commit_subjects(self):
+        subprocess.run(["git", "init", "-q", "--template="], check=True, capture_output=True)
+        for message in (
+            "PAY-1 before the range",
+            "PAY-2 first",
+            "Refund twice\n\nPAY-8 is only in the body",
+            "(REQ-4)\npay-3 PAY-14 goes on\n\nBody",
+            "PAY-3 last",
+        ):
+            self.commit(message)
+        sid = _good_session(self.store)
+        _set_tickets(self.store, sid, [{"id": "PAY-3", "source": "branch"}])
+        path = os.path.join(self.tmp.name, "change.json")
+
+        def tickets(*argv):
+            code, _, err = self.run_review("--change-record", path, *argv)
+            self.assertEqual((code, err), (0, ""))
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle)["evidence"]["request"]["facts"].get("tickets")
+
+        branch = {"id": "PAY-3", "source": "branch"}
+        commits = ("--commits", "HEAD~4..HEAD")
+        self.assertEqual(tickets(*commits), [branch])
+        with open(".agent-strace.yaml", "w", encoding="utf-8") as handle:
+            handle.write("tickets:\n  patterns: ['^PAY-\\d+', 'REQ-\\d', '(?<=pay-3 )PAY-\\d+']\n")
+        self.assertEqual(tickets(), [branch])
+        self.assertEqual(tickets(*commits), [branch, *(
+            {"id": ticket, "source": "commit"} for ticket in ("PAY-2", "REQ-4", "PAY-14")
+        )])
+        # Without a linked session, the commits still name their tickets.
+        self.store = TraceStore(os.path.join(self.tmp.name, "empty"))
+        self.assertEqual([t["id"] for t in tickets(*commits)], ["PAY-2", "REQ-4", "PAY-14", "PAY-3"])
+
+    def test_the_subject_searched_for_tickets(self):
+        subprocess.run(["git", "init", "-q", "--template="], check=True, capture_output=True)
+        with open(".agent-strace.yaml", "w", encoding="utf-8") as handle:
+            handle.write("tickets:\n  patterns: ['PAY-\\d+']\n")
+        ids = [f"PAY-{number}" for number in range(10_000_000, 10_010_000)]
+        self.commit("Before the range")
+        # Like git: blank lines may come first, and a line of spaces ends it.
+        self.commit("\n \nPAY-1 refunds\n \t\nPAY-9 is only in the body", "--cleanup=verbatim")
+        # 1,000 characters hold 76 of the IDs and a part of the next one.
+        self.commit("Fix " + " ".join(ids))
+        path = os.path.join(self.tmp.name, "change.json")
+        code, _, err = self.run_review("--change-record", path, "--commits", "HEAD~2..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        with open(path, encoding="utf-8") as handle:
+            tickets = json.load(handle)["evidence"]["request"]["facts"]["tickets"]
+        self.assertEqual([ticket["id"] for ticket in tickets], ["PAY-1", *ids[:76]])
 
     def test_a_failed_write_leaves_neither_file(self):
         _good_session(self.store)

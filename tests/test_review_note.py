@@ -486,6 +486,23 @@ class TestPublishAndRead(_GitCase):
         code, out, _ = self.run_cli("review", "--from-note", *flags, "--format", "json")
         self.assertEqual((code, json.loads(out)["disclosure"]["state"]), (0, "consistent"))
 
+    def test_commits_name_the_tickets_that_a_note_does_not_hold(self):
+        self.commit("more.txt", "two\n", "REQ-7 more work")
+        self.publish()
+        (self.repo / ".agent-strace.yaml").write_text("tickets:\n  patterns: ['REQ-\\d+']\n")
+        for commits, expected in (
+            ((), None),
+            (("--commits", f"{self.base}..HEAD"), [{"id": "REQ-7", "source": "commit"}]),
+        ):
+            with self.subTest(commits=commits):
+                code, out, err = self.run_cli("review", "--from-note", *commits, "--format", "json")
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                self.assertEqual(payload["note"]["state"], "used")
+                [request] = [f for f in payload["findings"] if f["name"] == "rationale"]
+                self.assertEqual(request["facts"].get("tickets"), expected)
+                self.assertEqual(request["facts"]["reported_by"], "author")
+
     def test_publish_refusals(self):
         empty = build_report(TraceStore(self.empty), [], Threshold())
         with self.assertRaisesRegex(ReviewNoteError, "no session is linked"):

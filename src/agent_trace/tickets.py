@@ -14,6 +14,9 @@ Each ID is stored in the session metadata with where it came from: ``env``,
 
     "tickets": [{"id": "PAY-1432", "source": "env"}]
 
+``review --commits`` also searches the subjects of the commits. Those IDs have
+the source ``commit`` and belong to the change, not to one session.
+
 An ID is a join key for finding a ticket's sessions. Nothing checks that the
 ticket exists.
 
@@ -35,6 +38,8 @@ from .capture_settings import json_section, read_config, yaml_pair, yaml_section
 
 TICKET_ENV = "AGENT_STRACE_TICKET"
 MAX_TICKETS = 20
+MAX_CHANGE_TICKETS = 100
+MAX_SUBJECT_CHARS = 1000
 MAX_TICKET_CHARS = 100
 MAX_PATTERNS = 20
 MAX_PATTERN_CHARS = 200
@@ -157,14 +162,20 @@ def _unquoted(match: re.Match[str]) -> object:
     return False if re.search(r":(?:\s|$)", plain) else plain
 
 
-def find_tickets(patterns: list[str], text: str, source: str) -> list[dict[str, str]]:
-    """Return the tickets *patterns* find in *text*, with *source* as their source."""
+def find_tickets(
+    patterns: list[str], text: str | Iterable[str], source: str
+) -> list[dict[str, str]]:
+    """Return the tickets *patterns* find in *text*, with *source* as their source.
+
+    *text* can also be several texts. Each is searched on its own.
+    """
     # Imported here: hooks load this module for each prompt, few look for IDs.
     import subprocess
 
-    if not text:
+    texts = [item for item in ([text] if isinstance(text, str) else text) if item]
+    if not texts:
         return []
-    request = json.dumps({"patterns": patterns, "text": text}).encode("ascii")
+    request = json.dumps({"patterns": patterns, "texts": texts}).encode("ascii")
     try:
         result = subprocess.run(
             [sys.executable, "-I", "-S", str(Path(__file__).with_name("ticket_match.py"))],
@@ -200,12 +211,22 @@ def _warn(problem: str) -> None:
     sys.stderr.write(f"agent-strace: {problem}\n")
 
 
-def merge_tickets(tickets: Any, new: Iterable[dict[str, str]]) -> list[dict[str, str]]:
+def recorded_tickets(tickets: Any) -> list[dict[str, Any]]:
+    """Return the usable *tickets* of a ``meta.json``, with only their ID and source."""
+    return [
+        {"id": t["id"], "source": t["source"] if isinstance(t.get("source"), str) else None}
+        for t in _usable(tickets)
+    ]
+
+
+def merge_tickets(
+    tickets: Any, new: Iterable[dict[str, str]], limit: int = MAX_TICKETS
+) -> list[dict[str, str]]:
     """Return *tickets* followed by the *new* ones it does not name yet.
 
     *tickets* can come from a ``meta.json``, so entries that are not tickets
-    are dropped. The first MAX_TICKETS are kept, with a line on stderr when
-    there are more.
+    are dropped. The first *limit* are kept, with a line on stderr when there
+    are more.
     """
     merged = _usable(tickets)
     seen = {ticket["id"].casefold() for ticket in merged}
@@ -213,9 +234,9 @@ def merge_tickets(tickets: Any, new: Iterable[dict[str, str]]) -> list[dict[str,
         if ticket["id"].casefold() not in seen:
             seen.add(ticket["id"].casefold())
             merged.append(ticket)
-    if len(merged) > MAX_TICKETS:
-        _warn(f"tickets: kept the first {MAX_TICKETS} of {len(merged)} IDs")
-    return merged[:MAX_TICKETS]
+    if len(merged) > limit:
+        _warn(f"tickets: kept the first {limit} of {len(merged)} IDs")
+    return merged[:limit]
 
 
 def names_ticket(tickets: Any, ticket_id: str) -> bool:
