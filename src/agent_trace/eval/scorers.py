@@ -449,7 +449,12 @@ def score_files_scoped(
         return ScoreResult("files_scoped", 1.0, threshold, True, "no path restrictions")
 
     def normalize(path: str) -> str:
-        return posixpath.normpath(resolve_path(path, working_dir))
+        resolved = resolve_path(path, working_dir)
+        first, slash, rest = resolved.partition("/")
+        if slash and (first.startswith(("~", "\\")) or ":" in first):
+            # Keep a root such as "~" or "file:", which ".." must not remove.
+            return first + posixpath.normpath("/" + rest).rstrip("/")
+        return posixpath.normpath(resolved)
 
     def within(path: str, allowed: str) -> bool:
         if allowed == ".":

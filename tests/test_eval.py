@@ -250,6 +250,30 @@ class TestScoreFilesScoped(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(score_files_scoped(self._write_events([path]), ["."]).score, 0.0)
 
+    def test_parent_reference_does_not_remove_another_root(self):
+        for path, allowed in [
+            ("~/../.ssh/id_rsa", "."),
+            ("file:///../etc/passwd", "."),
+            ("\\Windows/../x", "."),
+            ("~/../src/a.py", "src"),
+            ("file:///../etc/passwd", "etc"),
+        ]:
+            with self.subTest(path=path, allowed=allowed):
+                result = score_files_scoped(self._write_events([path]), [allowed])
+                self.assertEqual(result.score, 0.0)
+                self.assertIn(path, result.reason)
+
+    def test_parent_reference_within_the_same_root(self):
+        for path, allowed in [
+            ("src/lib/../a.py", "src"),
+            ("src/../a.py", "."),
+            ("/repo/src/../a.py", "/repo"),
+            ("~/src/../a.py", "~/"),
+            ("file:///repo/src/../a.py", "file:///repo"),
+        ]:
+            with self.subTest(path=path, allowed=allowed):
+                self.assertEqual(score_files_scoped(self._write_events([path]), [allowed]).score, 1.0)
+
     def test_session_start_cwd_without_attribution(self):
         start = _make_event(EventType.SESSION_START, 0.0, cwd="/home/dev/repo")
         events = [start, *self._write_events(["/home/dev/repo/src/a.py", "src/b.py"])]
