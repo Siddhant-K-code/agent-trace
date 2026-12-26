@@ -560,16 +560,20 @@ _JSON_ESCAPE = re.compile(r"\\[nrt\"']")
 _QUERY_SEPARATOR = re.compile(r"&(?=" + _NAME + "=)")
 # A value that is not a secret: a shell variable or a marker, after an
 # optional scheme such as Bearer, as header-option keeps; a marker with the
-# punctuation after it; a command, template or lookup that makes the value
-# ($(...), `...`, ${{ ... }}, {{ ... }}, %NAME%, ${NAME:?message}, os.environ,
-# os.getenv, process.env); a placeholder in <> or {}, as in an f-string, #{}
-# in Ruby, or %s, %d, %r and %(name)s as printf-style formatting fills in; a
+# punctuation after it; a command or template that makes the value ($(...),
+# `...`, ${{ ... }}, {{ ... }}, %NAME%); a shell parameter that must be set,
+# ${NAME:?message}, whose message is never the value (the closing brace may
+# be missing, as for a default); a lookup (os.environ, os.getenv,
+# process.env) with no white space, quote or backtick after it, as a value
+# without quotes is; a placeholder in <> or {}, as in an f-string, #{} in
+# Ruby, or %s, %d, %r and %(name)s as printf-style formatting fills in; a
 # mask; or a boolean or null.
 _NO_ASSIGNMENT_SECRET = re.compile(
     _NO_HEADER_SECRET.pattern
     + r"|\[REDACTED(?::[a-z-]+)?\][.,;:!?)]*"
-    + r"|(?:\$\(|`|\$?\{\{|<|\$\{\w+:?\?).*|%\w+%"
-    + r"|(?:os\.(?:environ|getenv)|process\.env)\b.*"
+    + r"|(?:\$\(|`|\$?\{\{|<).*|%\w+%"
+    + r"|\$\{\w+:?\?[^}]*\}?"
+    + r"|(?:os\.(?:environ|getenv)|process\.env)\b[^\s\"'`]*"
     + r"|#?\{[^{}]*\}|%(?:\([\w.]+\))?[sdr]"
     + r"|\*+"
     + r"|(?i:true|false|yes|no|on|off|null|none)|[01]"
@@ -664,7 +668,8 @@ def _starts_line(text: str, start: int, prefix: re.Pattern[str]) -> bool:
 
 def _is_kept_value(text: str, begin: int, end: int) -> bool:
     """Check that the value from begin to end is not a secret."""
-    for _ in range(_DEFAULT_DEPTH):
+    # The value itself, then up to _DEFAULT_DEPTH defaults inside it.
+    for _ in range(_DEFAULT_DEPTH + 1):
         if begin == end or _NO_ASSIGNMENT_SECRET.fullmatch(text, begin, end) is not None:
             return True
         default = _PARAMETER_DEFAULT.fullmatch(text, begin, end)
@@ -676,13 +681,17 @@ def _is_kept_value(text: str, begin: int, end: int) -> bool:
     return False
 
 
-def _stands_alone(text: str, start: int, name: str) -> bool:
+def _stands_alone(text: str, start: int, name: str, floor: int) -> bool:
     """Check that what comes before the name at start makes it an assignment.
 
     A name of any case may start a line, follow a ":" or follow
     _ASSIGNMENT_LEAD. A name in capitals may also follow white space or one
     of _ENV_NAME_AFTER. This keeps keyword arguments and code, as in
     connect(password=password).
+
+    The lead starts at or after floor, where the last value the scan used up
+    ends. A lead inside that value, as the end of TOKEN=***--set, is gone once
+    the value is redacted, so a second run would read the name differently.
     """
     before = text[start - 1] if start else "\n"
     escaped = text.endswith(_ESCAPED_SPACES, 0, start)
@@ -697,12 +706,14 @@ def _stands_alone(text: str, start: int, name: str) -> bool:
         return False
     return (
         _starts_line(text, start, _LINE_PREFIX)
-        or _ASSIGNMENT_LEAD.search(text, max(0, start - _LEAD_WINDOW), start) is not None
+        or _ASSIGNMENT_LEAD.search(text, max(floor, start - _LEAD_WINDOW), start) is not None
     )
 
 
-def _read_assignment(text: str, head: re.Match[str]) -> tuple[int, int, int, bool] | None:
-    """Read the assignment that head ends.
+def _read_assignment(
+    text: str, head: re.Match[str], floor: int
+) -> tuple[int, int, int, bool] | None:
+    """Read the assignment that head ends, after the value that ends at floor.
 
     Return None when head does not end an assignment to a sensitive name.
     Otherwise return where the value starts and ends, where the assignment
@@ -722,7 +733,7 @@ def _read_assignment(text: str, head: re.Match[str]) -> tuple[int, int, int, boo
     if mapping:
         if not _starts_line(text, start, _MAPPING_PREFIX):
             return None
-    elif head.lastgroup != "setx" and not _stands_alone(text, start, name):
+    elif head.lastgroup != "setx" and not _stands_alone(text, start, name, floor):
         return None
     value = _ASSIGNMENT_VALUE.match(text, head.end())
     kind = value.lastgroup
@@ -776,19 +787,19 @@ class _AssignmentPattern(SecretPattern):
     """
 
     def _spans(self, text: str):
-        pos = 0
+        pos = floor = 0
         while True:
             head = self.pattern.search(text, pos)
             if head is None:
                 return
             pos = head.end()
-            found = _read_assignment(text, head)
+            found = _read_assignment(text, head, floor)
             if found is None:
                 continue
             begin, end, after, secret = found
             if secret:
                 yield begin, end
-            pos = max(pos, after)
+            pos = floor = max(pos, after)
 
     def found_in(self, value: str) -> bool:
         return next(self._spans(value), None) is not None

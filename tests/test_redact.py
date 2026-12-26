@@ -407,8 +407,15 @@ class TestAssignments(unittest.TestCase):
             ("DB_PASSWORD=a\\b", "a\\b"),
             ("TOKEN=${TOKEN:-hunter2}", "${TOKEN:-hunter2}"),
             ('TOKEN="${TOKEN:-${OTHER:-hunter2}}"', "${TOKEN:-${OTHER:-hunter2}}"),
+            ("TOKEN=${A:-${B:-${C:-${D:-hunter2}}}}", "${A:-${B:-${C:-${D:-hunter2}}}}"),
             # Defaults are read four deep.
             ("TOKEN=" + "${A:-" * 5 + "$B" + "}" * 5, "${A:-" * 5 + "$B" + "}" * 5),
+            # The message of ${NAME:?message} is never the value; text after it is.
+            ("TOKEN=${TOKEN:?}hunter2", "${TOKEN:?}hunter2"),
+            ("TOKEN=${TOKEN:?msg}hunter2", "${TOKEN:?msg}hunter2"),
+            ("TOKEN=${T:-${X:?}}hunter2", "${T:-${X:?}}hunter2"),
+            # A lookup is kept only as one word.
+            ('API_KEY="os.environ hunter2"', "os.environ hunter2"),
             ("TOKEN=changeme", "changeme"),
             ("TOKEN=12345", "12345"),
             ("DATABASE_URL=sqlserver://h?user=sa&pwd=hunter2", "sqlserver://h?user=sa&pwd=hunter2"),
@@ -452,6 +459,12 @@ class TestAssignments(unittest.TestCase):
             redact_value("DB_PASSWORD=pre" + "key-" + "a" * 16),
             f"DB_PASSWORD={self.MARKER}",
         )
+        # The fallback after a lookup is not read as the value, as
+        # docs/security.md says, but a token in it is still found.
+        self.assertEqual(
+            redact_value(f"GITHUB_TOKEN=os.getenv('GITHUB_TOKEN', '{token}')"),
+            f"GITHUB_TOKEN=os.getenv('GITHUB_TOKEN', '{redaction_marker('github-token')}')",
+        )
 
     def test_a_value_that_starts_like_code_after_a_string_is_empty(self):
         # The quote after "=" may close a string, so what follows is code or
@@ -465,6 +478,29 @@ class TestAssignments(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assert_kept(text)
+
+    def test_a_lead_inside_a_value_read_before_does_not_count(self):
+        # Redacting TOKEN's value removes the --set in it, so a second run
+        # would not read _authToken as an assignment, and would find the one
+        # inside its value. The first run reads it the same way.
+        inner = "x_token=" + self.MARKER
+        for text, want in (
+            (
+                'TOKEN=***--set _authToken="<k> \\n-x_token=hunter2"',
+                f'TOKEN={self.MARKER} _authToken="<k> \\n-{inner}"',
+            ),
+            # The quote that closes TOKEN's value is not the lead's.
+            (
+                "TOKEN=\"x --set \"_authToken='<k> \\n-x_token=hunter2'",
+                f"TOKEN=\"{self.MARKER}\"_authToken='<k> \\n-{inner}'",
+            ),
+        ):
+            with self.subTest(text=text):
+                redacted = redact_value(text)
+                self.assertEqual(redacted, want)
+                self.assertEqual(redact_value(redacted), redacted)
+        # A lead after the value counts.
+        self.assert_redacted("TOKEN=$X --set _authToken=hunter2")
 
     def test_yaml_values_on_other_lines_are_kept(self):
         # A block scalar header, null or an alias puts the value elsewhere:
@@ -519,7 +555,10 @@ class TestAssignments(unittest.TestCase):
             "export GH_TOKEN=${GH_TOKEN:-$(gh auth token)}",
             "TOKEN=${TOKEN:-}",
             "TOKEN=${TOKEN:-${OTHER}}",
+            "TOKEN=${A:-${B:-${C:-${D:-$E}}}}",
             "TOKEN=${TOKEN:?}",
+            "TOKEN=${TOKEN?}",
+            "TOKEN=${TOKEN:-${OTHER:?}}",
             "TOKEN=${TOKEN:?missing token}",
             'TOKEN="${TOKEN:?TOKEN is required}"',
             'log.debug("API_KEY=%s", key)',
@@ -529,6 +568,7 @@ class TestAssignments(unittest.TestCase):
             "API_KEY=os.environ.get('API_KEY')",
             'API_KEY=os.getenv("API_KEY")',
             "const TOKEN=process.env.TOKEN",
+            'TOKEN="process.env.TOKEN"',
             "TOKEN=`cat token.txt`",
             "TOKEN=<your-token>",
             "TOKEN=%TOKEN%",

@@ -10,3 +10,5 @@ environment:
   API_KEY: *k
 API_KEY=os.environ['API_KEY'] TOKEN=%(t)s SECRET=${SECRET:?unset} --from-literal=password=x
 user.signingkey=ABCD1234
+TOKEN=${TOKEN:?}hunter2 X_TOKEN=${A:-${B:-${C:-${D:-$E}}}} API_KEY="os.environ x" SECRET=${S:-${T:?}}y
+TOKEN=***--set _authToken="<k> \n-x_token=y" X_TOKEN="a --env "db_secret='$X \n-pwd_x=y'
