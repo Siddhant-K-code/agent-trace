@@ -2342,8 +2342,8 @@ class TestRequestIdHelpers(unittest.TestCase):
                 self.assertEqual(contract_version_from(values), 0)
 
 
-class TestContractHeadersAndErrors(unittest.TestCase):
-    """Every response carries a request ID; errors use the envelope on request."""
+class _ContractServerCase(unittest.TestCase):
+    """A collector with a key and the dashboard, and helpers for its replies."""
 
     KEY = "ast_" + "ab" * 16
 
@@ -2374,6 +2374,10 @@ class TestContractHeadersAndErrors(unittest.TestCase):
         self.assertEqual(body["error"]["request_id"], headers["X-Request-Id"])
         if message is not None:
             self.assertEqual(body["error"]["message"], message)
+
+
+class TestContractHeadersAndErrors(_ContractServerCase):
+    """Every response carries a request ID; errors use the envelope on request."""
 
     def test_every_route_echoes_the_request_id_and_names_the_contract(self):
         session = SessionMeta(session_id="contractseed", agent_name="probe")
@@ -2521,7 +2525,7 @@ def _raw_exchange(port, request: bytes, *, end: bool = False) -> bytes:
     return raw
 
 
-class TestContractErrorsFromHttpServerAndBodies(TestContractHeadersAndErrors):
+class TestContractErrorsFromHttpServerAndBodies(_ContractServerCase):
     """http.server's own errors and the body checks follow the contract too."""
 
     def test_unsupported_methods_get_the_envelope_with_the_contract_header(self):
@@ -2549,10 +2553,28 @@ class TestContractErrorsFromHttpServerAndBodies(TestContractHeadersAndErrors):
                 self.assertIn(b"Unsupported method ('PUT')", body)
 
     def test_errors_before_the_headers_keep_the_html_page(self):
-        reply = _raw_exchange(self.port, b"GET /health HTTP/9.9\r\nAgent-Strace-Contract: 1\r\n\r\n")
-        self.assertTrue(reply.startswith(b"HTTP/1.0 505 "), reply[:60])
-        self.assertIn(b"Content-Type: text/html", reply)
+        # The request names the contract, but http.server refuses its
+        # headers (more than 100) before it has parsed any of them.
+        filler = b"".join(b"X-Filler-%d: x\r\n" % n for n in range(100))
+        with mock.patch("sys.stderr", io.StringIO()):
+            reply = _raw_exchange(
+                self.port,
+                b"GET /health HTTP/1.0\r\nAgent-Strace-Contract: 1\r\n" + filler + b"\r\n",
+            )
+        self.assertTrue(reply.startswith(b"HTTP/1.0 431 "), reply[:60])
+        self.assertIn(b"\r\nContent-Type: text/html", reply)
+        self.assertIn(b"Too many headers", reply)
         self.assertRegex(reply.decode("latin-1"), r"\r\nX-Request-Id: [0-9a-f]{32}\r\n")
+
+        # 505 comes before the headers too. Python 3.14 sends it with a status
+        # line; earlier versions send the page alone.
+        with mock.patch("sys.stderr", io.StringIO()):
+            reply = _raw_exchange(
+                self.port, b"GET /health HTTP/9.9\r\nAgent-Strace-Contract: 1\r\n\r\n"
+            )
+        self.assertIn(b"<!DOCTYPE HTML", reply)
+        self.assertIn(b"Invalid HTTP version (9.9)", reply)
+        self.assertNotIn(b"application/json", reply)
 
     def test_http_0_9_gets_the_old_body(self):
         with mock.patch("sys.stderr", io.StringIO()):
