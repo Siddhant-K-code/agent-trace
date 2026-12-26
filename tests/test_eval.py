@@ -242,6 +242,52 @@ class TestScoreFilesScoped(unittest.TestCase):
                 self.assertAlmostEqual(result.score, 1 / 3)
                 self.assertIn(outside, result.reason)
 
+    def test_current_directory_without_working_dir_excludes_other_roots(self):
+        for path in [
+            "~/.ssh/config", "C:\\Windows\\win.ini", "C:/Windows/win.ini",
+            "file:///etc/passwd", "\\Windows\\win.ini", "..\\x",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(score_files_scoped(self._write_events([path]), ["."]).score, 0.0)
+
+    def test_session_start_cwd_without_attribution(self):
+        start = _make_event(EventType.SESSION_START, 0.0, cwd="/home/dev/repo")
+        events = [start, *self._write_events(["/home/dev/repo/src/a.py", "src/b.py"])]
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        for allowed in ["src/", "/home/dev/repo/src/"]:
+            with self.subTest(allowed=allowed):
+                result = run_scorer("files_scoped", {"allowed_paths": [allowed]}, events, store, "s1")
+                self.assertEqual(result.score, 1.0)
+
+    def test_working_dir_takes_precedence_over_session_start_cwd(self):
+        start = _make_event(EventType.SESSION_START, 0.0, cwd="/other")
+        events = [start, *self._write_events(["/repo/src/a.py"])]
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        meta = store.load_meta("s1")
+        meta.attribution["working_dir"] = "/repo"
+        store.update_meta(meta)
+        result = run_scorer("files_scoped", {"allowed_paths": ["src"]}, events, store, "s1")
+        self.assertEqual(result.score, 1.0)
+
+    def test_relative_working_dir_falls_back_to_session_start_cwd(self):
+        start = _make_event(EventType.SESSION_START, 0.0, cwd="/repo")
+        events = [start, *self._write_events(["/repo/src/a.py"])]
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        meta = store.load_meta("s1")
+        meta.attribution["working_dir"] = "relative"
+        store.update_meta(meta)
+        result = run_scorer("files_scoped", {"allowed_paths": ["src"]}, events, store, "s1")
+        self.assertEqual(result.score, 1.0)
+
+    def test_relative_session_start_cwd_is_ignored(self):
+        start = _make_event(EventType.SESSION_START, 0.0, cwd="repo")
+        events = [start, *self._write_events(["../repo/src/a.py"])]
+        result = run_scorer("files_scoped", {"allowed_paths": ["src"]}, events)
+        self.assertEqual(result.score, 0.0)
+
     def test_all_in_scope(self):
         events = self._write_events(["src/main.py", "src/utils.py"])
         result = score_files_scoped(events, allowed_paths=["src/"])

@@ -2902,16 +2902,19 @@ missing or empty one from the same environment variables as [`optimize`](#optimi
 The legacy `files_scoped` scorer measures the fraction of file operations inside
 `allowed_paths`. It counts `Read` and `View` calls and files named by edit tools
 such as `Write`, `Edit`, `MultiEdit` and `NotebookEdit`. Each file in an
-`apply_patch` call counts once. Searches such as `Grep`, shell commands and
-child `FILE_WRITE` events do not count. An empty list or no file operations
-gives a score of 1.0.
+`apply_patch` call counts once. Only tool calls count. Searches such as
+`Grep`, shell commands and `FILE_WRITE` events are excluded. An empty list
+or no file operations gives a score of 1.0.
 
 Each allowed path covers itself and its descendants. Both `src` and `src/`
 allow `src/a.py` but exclude `src-old/a.py` and `src/../.env`. The scorer
 resolves relative paths on both sides against the session's
-`attribution.working_dir` and collapses `.`, `..` and repeated slashes without
-reading the filesystem. Without a recorded directory, relative paths match
-only relative entries and absolute paths match only absolute entries.
+`attribution.working_dir`. If that is missing or relative, it uses the `cwd`
+of the `session_start` event if absolute. It collapses `.`, `..` and repeated
+slashes without reading the filesystem. Without an absolute directory,
+relative paths match only relative entries and absolute paths match only
+absolute entries. In that case, `.` excludes paths like `~/file`, Windows
+drive paths and URIs.
 Violations show the paths as recorded.
 
 When a scorer type appears more than once in `scorers`, `compare` numbers its

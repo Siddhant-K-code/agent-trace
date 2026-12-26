@@ -23,7 +23,7 @@ from ..failures import count_session_errors
 from ..http_post import no_redirect_opener, post_error_detail
 from ..models import EventType, TraceEvent, usable_object, usable_time
 from ..session_outcome import SESSION_END_REASON_KEYS, final_session_end, session_end_status
-from ..session_paths import absolute_cwd, resolve_path
+from ..session_paths import absolute_cwd, resolve_path, session_cwd
 from ..store import TraceStore
 
 
@@ -453,7 +453,13 @@ def score_files_scoped(
 
     def within(path: str, allowed: str) -> bool:
         if allowed == ".":
-            return not posixpath.isabs(path) and path != ".." and not path.startswith("../")
+            # Other roots and parent references are not below the current directory.
+            first = path.partition("/")[0]
+            return (
+                first not in ("", "..")
+                and not first.startswith(("~", "\\", "..\\"))
+                and ":" not in first
+            )
         return path == allowed or path.startswith(allowed.rstrip("/") + "/")
 
     scopes = [normalize(allowed) for allowed in allowed_paths]
@@ -643,6 +649,9 @@ def run_scorer(
         if allowed_paths and store is not None and session_id:
             meta = store.load_meta(session_id)
             working_dir = absolute_cwd(usable_object(meta.attribution).get("working_dir"))
+        if allowed_paths and not working_dir:
+            # An imported transcript records its directory only on session_start.
+            working_dir = absolute_cwd(session_cwd(events))
         return score_files_scoped(
             events,
             allowed_paths=allowed_paths,
