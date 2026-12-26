@@ -178,6 +178,70 @@ class TestScoreFilesScoped(unittest.TestCase):
             for i, p in enumerate(paths)
         ]
 
+    def test_absolute_write_under_relative_scope(self):
+        events = self._write_events(["/home/dev/repo/src/a.py"])
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        meta = store.load_meta("s1")
+        meta.attribution["working_dir"] = "/home/dev/repo"
+        store.update_meta(meta)
+        result = run_scorer("files_scoped", {"allowed_paths": ["src/"]}, events, store, "s1")
+        self.assertEqual(result.score, 1.0)
+
+    def test_relative_patch_under_absolute_scope(self):
+        patch = "*** Begin Patch\n*** Update File: src/a.py\n*** End Patch"
+        event = _make_event(EventType.TOOL_CALL, 0.0, tool_name="apply_patch", arguments={"patch": patch})
+        store, tmp = _make_store([event])
+        self.addCleanup(tmp.cleanup)
+        meta = store.load_meta("s1")
+        meta.attribution["working_dir"] = "/home/dev/repo"
+        store.update_meta(meta)
+        config = {"allowed_paths": ["/home/dev/repo/src/"]}
+        result = run_scorer("files_scoped", config, [event], store, "s1")
+        self.assertEqual(result.score, 1.0)
+
+    def test_dot_prefix(self):
+        events = self._write_events(["./src/a.py"])
+        self.assertEqual(score_files_scoped(events, ["src/"]).score, 1.0)
+
+    def test_relative_escape_preserves_recorded_path(self):
+        events = self._write_events(["src/../.env"])
+        result = score_files_scoped(events, ["src/"])
+        self.assertEqual(result.score, 0.0)
+        self.assertIn("src/../.env", result.reason)
+
+    def test_absolute_escape(self):
+        events = self._write_events(["/home/dev/repo/src/../../.ssh/config"])
+        self.assertEqual(score_files_scoped(events, ["/home/dev/repo/src/"]).score, 0.0)
+
+    def test_sibling_is_outside(self):
+        events = self._write_events(["src-old/a.py"])
+        self.assertEqual(score_files_scoped(events, ["src"]).score, 0.0)
+
+    def test_missing_working_dir_keeps_absolute_and_relative_paths_separate(self):
+        events = self._write_events(["src/a.py", "/home/dev/repo/src/a.py"])
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        for allowed in ["src/", "/home/dev/repo/src/"]:
+            with self.subTest(allowed=allowed):
+                config = {"allowed_paths": [allowed]}
+                result = run_scorer("files_scoped", config, events, store, "s1")
+                self.assertEqual(result.score, 0.5)
+
+    def test_normalized_scope_includes_itself_and_descendants(self):
+        events = self._write_events(["src", "src//a.py"])
+        for allowed in ["src", "src/", "./lib/../src//"]:
+            with self.subTest(allowed=allowed):
+                self.assertEqual(score_files_scoped(events, [allowed]).score, 1.0)
+
+    def test_current_directory_and_root_without_working_dir(self):
+        events = self._write_events(["src/a.py", "../outside", "/etc/hosts"])
+        for allowed, outside in [(".", "../outside, /etc/hosts"), ("/", "src/a.py, ../outside")]:
+            with self.subTest(allowed=allowed):
+                result = score_files_scoped(events, [allowed])
+                self.assertAlmostEqual(result.score, 1 / 3)
+                self.assertIn(outside, result.reason)
+
     def test_all_in_scope(self):
         events = self._write_events(["src/main.py", "src/utils.py"])
         result = score_files_scoped(events, allowed_paths=["src/"])
