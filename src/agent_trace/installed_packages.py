@@ -229,8 +229,8 @@ def _url_name(url: str) -> str:
     # A match only at the start keeps this linear.
     scp = _SCP_HOST.match(path)
     parent, _, last = path[scp.end() if scp else 0:].rstrip("/").rpartition("/")
-    if parent.endswith((":", "/")):
-        # What follows ``//`` is a host, and can start with a token.
+    if parent.endswith("/") or re.fullmatch(r"[A-Za-z0-9+]+:", parent.rpartition("/")[2]):
+        # What follows ``//`` or a scheme is a host, and can start with a token.
         return ""
     last = last.partition("@")[0]
     if not git and not last.endswith((".git", *_ARCHIVE_SUFFIXES)):

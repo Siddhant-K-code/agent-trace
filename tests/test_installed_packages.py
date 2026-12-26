@@ -75,6 +75,8 @@ class TestInstallTargets(unittest.TestCase):
             ("cargo add lib --git https://git.example/team/other", "lib", "git", "git.example"),
             ("cargo add --git git@git.example:lib.git", "lib", "git", "git.example"),
             ("cargo add --git HTTPS://tok3n@git.example/team/lib", "lib", "git", "git.example"),
+            ("cargo add --git ssh://git@git.example:/lib.git", "lib", "git", "git.example"),
+            ("pip install 'git+https://tok3n@git.example:/lib.git'", "lib", "git", "git.example"),
             ("bundle add lib --github team/lib", "lib", "git", "github.com"),
             ("pip install -f https://wheels.example/ lib", "lib", "registry", "wheels.example"),
             ("pip install --index-url HTTPS://pypi.corp.example/simple lib", "lib", "registry", "pypi.corp.example"),
