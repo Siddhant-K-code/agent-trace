@@ -16,7 +16,7 @@ import time as _time
 from dataclasses import dataclass, field, replace as _replace
 from typing import Any, Iterable, Mapping, Sequence, TextIO
 
-from .event_data import require_object_event_data, require_usable_timestamps
+from .event_data import require_object_event_data, require_usable_timestamps, without_code_state
 from .explain import PHASE_DATA_EVENT_TYPES, explain_session
 from .inert import escape_surrogates, inert
 from .models import EventType, TraceEvent, usable_time
@@ -422,10 +422,10 @@ OUTPUT_TYPES = {EventType.ASSISTANT_RESPONSE, EventType.LLM_RESPONSE, EventType.
 def _event_tokens(event: TraceEvent) -> tuple[int, int]:
     """Return (input_tokens, output_tokens) estimated for one event."""
     if event.event_type in INPUT_TYPES:
-        return _estimate_tokens(json.dumps(event.data)), 0
+        return _estimate_tokens(json.dumps(without_code_state(event.data))), 0
 
     if event.event_type in OUTPUT_TYPES:
-        return 0, _estimate_tokens(json.dumps(event.data))
+        return 0, _estimate_tokens(json.dumps(without_code_state(event.data)))
 
     return 0, 0
 

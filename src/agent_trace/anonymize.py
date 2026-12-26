@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .attribution import ATTRIBUTION_IDENTITY_FIELDS
+from .event_data import without_code_state
 from .models import TraceEvent
 from .store import TraceStore
 
@@ -250,7 +251,8 @@ def anonymize_event(
     result: AnonymizationResult,
 ) -> TraceEvent:
     """Return a new TraceEvent with anonymized data. Original is unchanged."""
-    new_data = _anonymize_value(event.data, rules, result)
+    # The commit ID in code_state names the repository when it is public.
+    new_data = _anonymize_value(without_code_state(event.data), rules, result)
     # Build a new event with the same fields but anonymized data
     import copy
     new_event = copy.copy(event)

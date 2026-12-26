@@ -19,6 +19,7 @@ HOOK_PROVIDERS = ("claude", "codex", "gemini", "cursor", "copilot", "opencode")
 _PROVIDER_OPTION = "--provider"
 # hooks.METADATA_ONLY_FLAG; not imported so that parsing loads nothing.
 _METADATA_ONLY_FLAG = "--metadata-only"
+_CODE_STATE_FLAG = "--code-state"  # hooks.CODE_STATE_FLAG
 # Choices of ``agent-strace hook --scope``; global_scope.USER_SCOPE is the one value.
 HOOK_SCOPES = ("user",)
 _SCOPE_OPTION = "--scope"
@@ -28,8 +29,8 @@ def parse_hook_argv(argv: list[str]) -> list[str] | None:
     """Return :func:`hook_main` arguments for a plain ``hook`` command line.
 
     Accepts ``hook [--provider P | --provider=P | --scope S | --scope=S |
-    --metadata-only]... [EVENT]`` in any order, the forms the full parser
-    reads the same way: the last provider or scope wins and the default
+    --metadata-only | --code-state]... [EVENT]`` in any order, the forms the
+    full parser reads the same way: the last provider or scope wins and the default
     provider is ``claude``.  Returns None for any other command line.
     """
     if not argv or argv[0] != "hook":
@@ -37,6 +38,7 @@ def parse_hook_argv(argv: list[str]) -> list[str] | None:
     provider = "claude"
     scope = None
     metadata_only = False
+    code_state = False
     event = None
     args = argv[1:]
     index = 0
@@ -44,6 +46,10 @@ def parse_hook_argv(argv: list[str]) -> list[str] | None:
         arg = args[index]
         if arg == _METADATA_ONLY_FLAG:
             metadata_only = True
+            index += 1
+            continue
+        if arg == _CODE_STATE_FLAG:
+            code_state = True
             index += 1
             continue
         option = next(
@@ -77,6 +83,8 @@ def parse_hook_argv(argv: list[str]) -> list[str] | None:
         hook_args += [_SCOPE_OPTION, scope]
     if metadata_only:
         hook_args.append(_METADATA_ONLY_FLAG)
+    if code_state:
+        hook_args.append(_CODE_STATE_FLAG)
     if event:
         hook_args.append(event)
     return hook_args
