@@ -303,7 +303,7 @@ No agent-strace client calls these endpoints yet.
 A receiver without sign-in answers these paths as it answers any path it does
 not serve: 404, 405 or 501, or 401 when it requires a key on every path, as
 `agent-strace server` does. A client that gets 401, 404, 405 or 501 from
-`POST /auth/device` asks the user for a key instead.
+`POST /auth/device` asks the user for a key instead, or goes on without one.
 
 ### POST /auth/device
 
