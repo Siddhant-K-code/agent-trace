@@ -23,10 +23,10 @@ This is contract version **1**.
 
 - A client names the version it speaks in the `Agent-Strace-Contract: 1`
   request header.
-- A receiver sends `Agent-Strace-Contract: 1` on every response, except a
+- A receiver sends `Agent-Strace-Contract: 1` on every response except a
   framing refusal from its HTTP stack (see [Transport](#transport)). A client
-  that gets no such header on a 2xx reply is talking to a collector that
-  predates the contract.
+  that gets no such header on a reply to a well-formed request is talking to
+  a collector that predates the contract.
 - A request that names a higher version is answered in the highest version the
   receiver speaks, and the response header says which.
 - Version 1 can grow without a new number: new optional request fields, new
@@ -61,8 +61,8 @@ This is contract version **1**.
   the connection after any of these replies.
 - Many HTTP stacks refuse malformed framing before the receiver's own code
   sees the request: a malformed or conflicting `Content-Length`, a
-  `Transfer-Encoding` they do not support, a body over its size limit, or
-  headers that are too large.
+  `Transfer-Encoding` they do not support, a body over their own size limit,
+  or headers that are too large.
   Such a reply comes in the stack's own format and may lack the error
   envelope, `X-Request-Id` and `Agent-Strace-Contract`. A client takes its
   meaning from the status code alone.
@@ -135,13 +135,11 @@ JSON object: the session metadata, as in the
   accepted; a receiver may keep or drop it.
 - An update sets only the fields it is sent. Fields it leaves out keep their
   stored values.
-- A receiver gets a session's tenant in one of two ways. It either takes
-  `tenant_id` from the request, and then answers 409 `conflict` to an update
-  that changes or clears the tenant of a session that has one, and changes
-  nothing. Or it assigns the tenant from the caller's credential, and then
-  ignores a `tenant_id` the client sends and never answers that 409. A client
-  must not rely on the `tenant_id` it sends being honored. `agent-strace
-  server` takes the tenant from the request.
+- Once a session has a `tenant_id`, an update that changes or clears it gets
+  409 `conflict` and changes nothing. `tenant_id` is a tag inside one
+  organization's collector, not an authorization boundary; in `agent-strace
+  server` one key reads and writes every tenant's sessions (see
+  [server.md](server.md#authentication)).
 - A body that is not a JSON object, has no `session_id`, has an invalid ID or
   holds a field of the wrong type gets 400 `invalid_request` and changes
   nothing.
@@ -193,14 +191,8 @@ other limits of `agent-strace server`.
   `errors`, so the answer is 202 with the counts. A client that needs
   duplicate-safe delivery sends `seq` on every line. `agent-strace server`
   stores such lines.
-- An event's `tenant_id` follows the same two modes as a session's (see
-  [POST /sessions](#post-sessions)). A receiver that takes the tenant from
-  the request refuses a line whose `tenant_id` differs from its session's
-  tenant, and the line counts in `errors`; a line without one is stored with
-  the session's tenant. A receiver that assigns the tenant from the caller's
-  credential ignores the `tenant_id` a line carries and stores the
-  credential's tenant. `agent-strace server` takes it from the request, and
-  a session without a tenant takes the first one an event carries.
+- A line whose `tenant_id` differs from its session's is refused, and counts
+  in `errors`.
 - `prev_hash`: a client should leave it out. The receiver chains the lines it
   stores, in the order it stores them, so `agent-strace verify` passes on the
   stored copy. `agent-strace server` keeps a `prev_hash` a client sends, as
@@ -263,8 +255,8 @@ done. The ID must be exact: a receiver does not delete by prefix.
 ### DELETE /sessions
 
 Deletes every session the key can list with `GET /sessions`, and nothing
-else. On a receiver that keeps several tenants, that is the caller's own
-tenant. The query must be `?confirm=all`. Without it the receiver answers 400
+else. In `agent-strace server` that is every session in the collector, of
+every tenant. The query must be `?confirm=all`. Without it the receiver answers 400
 `invalid_request` and deletes nothing, so a client bug that drops the session
 ID from `DELETE /sessions/<id>` cannot delete everything. Answers
 `{"deleted": N}` with the number of sessions deleted, `0` when there were
@@ -338,7 +330,7 @@ request ID.
 | `forbidden` | 403 | The key cannot do this, or the request came from a browser | No |
 | `not_found` | 404 | No such session for this key, or no such path | No |
 | `method_not_allowed` | 405 | The path exists but not with this method | No |
-| `conflict` | 409 | The request conflicts with what is stored, such as a change of `tenant_id` on a receiver that takes the tenant from the request | No |
+| `conflict` | 409 | The request conflicts with what is stored, such as a change of `tenant_id` | No |
 | `length_required` | 411 | A POST without `Content-Length`, or with `Transfer-Encoding` such as `chunked` | No; resend with `Content-Length` |
 | `payload_too_large` | 413 | The body is over the receiver's limit; send smaller batches | After splitting |
 | `rate_limited` | 429 | Too many requests | After `retry_after` |
@@ -387,8 +379,8 @@ Each fixture is one object:
 ```
 
 A fixture may also have `requires`: a list of names from `capabilities`.
-It tests behavior that a conforming receiver may lack, such as taking the
-tenant from the request (`client-tenant`). A runner for a receiver without
+It tests behavior that a conforming receiver may lack, such as echoing the
+client's request ID (`echo-request-id`). A runner for a receiver without
 one of them skips the fixture and says which. `agent-strace server` has every
 capability in the manifest.
 
@@ -449,7 +441,7 @@ receivers run every fixture whose `requires` they meet.
 | `post-sessions-invalid-json` | 400 for a body that is not JSON |
 | `post-sessions-not-an-object` | 400 for a JSON array |
 | `post-sessions-invalid-session-id` | 400 for an ID with `/` or over 128 characters |
-| `post-sessions-tenant-conflict` | 409 for a change of `tenant_id`; requires `client-tenant` |
+| `post-sessions-tenant-conflict` | 409 for a change of `tenant_id` |
 | `post-sessions-ignores-counts` | `event_count` and `max_seq` cannot be set |
 | `post-events-batch` | A batch is stored, and read back with `seq` |
 | `post-events-partial` | 202 when some lines are refused |
@@ -496,9 +488,10 @@ Its Python `http.server` base answers a few errors before it has read the
 request headers, so it cannot see `Agent-Strace-Contract` and sends an HTML
 page instead of the envelope: 400 for a malformed request line, 414 for a
 request line over 64 KiB, 431 for a header line that is too long or too many
-headers, and 505 for an HTTP version of 2.0 or later. Before Python 3.14, the
-400 for a malformed version and the 505 are the page alone, without a status
-line or headers. An HTTP/0.9 request has no headers, so it gets the older body
+headers, and 505 for an HTTP version of 2.0 or later. On Python 3.12 and
+older, 3.13 before 3.13.15 and 3.14 before 3.14.7, the 505 and most 400s for
+a malformed request line are the page alone, without a status line or
+headers. An HTTP/0.9 request has no headers, so it gets the older body
 too. Every other error, the 501 for a
 method it does not serve (such as `PUT`) included, uses the envelope when the
 request named the contract. That includes the framing errors its own code

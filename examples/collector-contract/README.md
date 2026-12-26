@@ -7,7 +7,6 @@ optional capabilities. A fixture with `requires` needs those capabilities;
 a runner for a receiver without one skips it and says which. The
 capabilities are:
 
-- `client-tenant`: the receiver takes `tenant_id` from the request.
 - `echo-request-id`: the receiver echoes every usable `X-Request-Id`.
 - `unsequenced-lines`: the receiver stores a line without `seq` each time it
   is sent.

@@ -2566,8 +2566,9 @@ class TestContractErrorsFromHttpServerAndBodies(_ContractServerCase):
         self.assertIn(b"Too many headers", reply)
         self.assertRegex(reply.decode("latin-1"), r"\r\nX-Request-Id: [0-9a-f]{32}\r\n")
 
-        # 505 comes before the headers too. Python 3.14 sends it with a status
-        # line; earlier versions send the page alone.
+        # 505 comes before the headers too. 3.13.15+ and 3.14.7+ send it with a
+        # status line; 3.12 and older, and earlier 3.13 and 3.14 releases, send
+        # the page alone.
         with mock.patch("sys.stderr", io.StringIO()):
             reply = _raw_exchange(
                 self.port, b"GET /health HTTP/9.9\r\nAgent-Strace-Contract: 1\r\n\r\n"

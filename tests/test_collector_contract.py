@@ -43,7 +43,7 @@ MANIFEST = json.loads((FIXTURE_DIR / "manifest.json").read_text(encoding="utf-8"
 CONTRACT_DOC = ROOT / "docs" / "collector-contract.md"
 CREDENTIAL = "ast_" + "c0" * 16
 # The manifest's optional capabilities that agent-strace server has.
-SERVER_CAPABILITIES = frozenset({"client-tenant", "echo-request-id", "unsequenced-lines"})
+SERVER_CAPABILITIES = frozenset({"echo-request-id", "unsequenced-lines"})
 
 _FIXTURE_KEYS = {"name", "summary", "requires", "pending", "steps"}
 _STEP_KEYS = {"request", "response"}
@@ -391,9 +391,9 @@ class TestCapabilities(unittest.TestCase):
     """A fixture's ``requires`` decides whether a runner runs it."""
 
     FIXTURE = {
-        "name": "needs-client-tenant",
+        "name": "needs-echo-request-id",
         "summary": "A fixture for the capability test.",
-        "requires": ["client-tenant"],
+        "requires": ["echo-request-id"],
         "steps": [{"request": {"method": "GET", "path": "/health"},
                    "response": {"status": 200}}],
     }
@@ -413,14 +413,14 @@ class TestCapabilities(unittest.TestCase):
                 case.run_fixture(self.FIXTURE, capabilities=frozenset())
         start.assert_not_called()
         self.assertEqual(
-            str(caught.exception), "needs client-tenant, which this receiver does not have"
+            str(caught.exception), "needs echo-request-id, which this receiver does not have"
         )
 
     def test_a_fixture_whose_capabilities_the_receiver_has_runs(self):
         case = CollectorContractTest("test_health")
         with mock.patch(f"{__name__}.start_server", return_value=0) as start, \
                 mock.patch.object(CollectorContractTest, "run_step") as run_step:
-            case.run_fixture(self.FIXTURE, capabilities=frozenset({"client-tenant"}))
+            case.run_fixture(self.FIXTURE, capabilities=frozenset({"echo-request-id"}))
         start.assert_called_once()
         run_step.assert_called_once()
 
@@ -455,12 +455,11 @@ class TestCapabilities(unittest.TestCase):
         self.assertEqual(fixture["requires"], ["unsequenced-lines"])
         self.assertIn("unsequenced-lines", SERVER_CAPABILITIES)
 
-    def test_the_tenant_conflict_fixture_requires_client_tenant(self):
+    def test_the_tenant_conflict_fixture_runs_on_every_receiver(self):
         fixture = json.loads(
             (FIXTURE_DIR / "post-sessions-tenant-conflict.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(fixture["requires"], ["client-tenant"])
-        self.assertIn("client-tenant", SERVER_CAPABILITIES)
+        self.assertNotIn("requires", fixture)
 
 
 class _StubReceiver(BaseHTTPRequestHandler):
