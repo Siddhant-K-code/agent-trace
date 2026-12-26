@@ -324,6 +324,14 @@ and may also show or open `verification_uri_complete`. It never builds the
 URL itself, and never assumes which service the user signs in with: that is
 the receiver's choice, and it can change without a new client.
 
+Anyone can start a sign-in and send a user its link, and the key it gives
+reads and deletes that user's sessions. So the receiver's approval page
+shows the `machine_name` and the `user_code`, and asks the user to approve
+only when the code is the one their own terminal shows, also when they
+opened `verification_uri_complete`
+([RFC 8628, section 5.4](https://www.rfc-editor.org/rfc/rfc8628#section-5.4)).
+The client chose `machine_name`, so the page does not present it as checked.
+
 ```http
 POST /auth/device HTTP/1.1
 Content-Type: application/json
