@@ -124,22 +124,81 @@ class TestOncallAnalysis(unittest.TestCase):
         self.assertEqual(self._scoped_paths(store, "pkg/src/**", repo), ["src/auth.py"])
         self.assertEqual(self._scoped_paths(store, "docs/**", repo), ["../docs/auth.md"])
 
-    def test_scope_matches_absolute_paths_below_the_session_directory(self):
-        # The session ran in a worktree, so its files are not in --repo.
+    def _worktree(self, repo: str, path: str) -> str:
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        for args in (
+            [*identity, "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x"],
+            ["worktree", "add", "-q", "--detach", path],
+        ):
+            subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
+        return path
+
+    def test_scope_matches_paths_in_another_worktree(self):
         repo = self._git_repo()
-        worktree = os.path.join(os.path.realpath(self._tmp), "worktree")
-        inside = os.path.join(worktree, "src", "auth.py")
-        outside = os.path.join(worktree, "tests", "test_auth.py")
+        base = os.path.realpath(self._tmp)
+        # The second one is inside the repository, so the deepest root counts.
+        for path in (os.path.join(base, "worktree"), os.path.join(repo, "trees", "one")):
+            worktree = self._worktree(repo, path)
+            inside = os.path.join(worktree, "src", "auth.py")
+            outside = os.path.join(worktree, "tests", "test_auth.py")
+            for working_dir in (worktree, os.path.join(worktree, "pkg"), repo):
+                with self.subTest(worktree=worktree, working_dir=working_dir):
+                    store = TraceStore(tempfile.mkdtemp(dir=self._tmp))
+                    _make_session_with_writes(
+                        store, [inside, outside], working_dir=working_dir
+                    )
+                    self.assertEqual(self._scoped_paths(store, "src/**", repo), [inside])
+
+    def test_scope_leaves_out_sessions_in_other_directories(self):
+        repo = self._git_repo()
+        base = os.path.realpath(self._tmp)
+        other = os.path.join(base, "other")
+        subprocess.run(["git", "init", "-q", other], check=True, capture_output=True)
+        # Another repository, a plain directory, a subdirectory and a root.
+        for working_dir in (
+            other, os.path.join(base, "plain"), os.path.join(repo, "pkg"),
+            os.path.abspath(os.sep),
+        ):
+            written = os.path.join(working_dir, "src", "auth.py")
+            for path in (written, "src/auth.py"):
+                with self.subTest(working_dir=working_dir, path=path):
+                    store = TraceStore(tempfile.mkdtemp(dir=self._tmp))
+                    _make_session_with_writes(store, [path], working_dir=working_dir)
+                    self.assertEqual(self._scoped_paths(store, "src/**", repo), [])
+
+    def test_scope_matches_the_resolved_path(self):
+        repo = self._git_repo()
         store = _make_store(self._tmp)
-        _make_session_with_writes(store, [inside, outside], working_dir=worktree)
-        self.assertEqual(self._scoped_paths(store, "src/**", repo), [inside])
+        _make_session_with_writes(
+            store,
+            ["src/../../x/src/q.py", repo + "/src/../../x/q.py", "docs/../src/auth.py"],
+            working_dir=repo,
+        )
+        self.assertEqual(self._scoped_paths(store, "src/**", repo), ["docs/../src/auth.py"])
+        self.assertEqual(self._scoped_paths(store, repo + "/src/**", repo), ["docs/../src/auth.py"])
+
+    def test_scope_matches_a_checkout_reached_through_a_symlink(self):
+        repo = self._git_repo()
+        link = os.path.join(os.path.realpath(self._tmp), "link")
+        try:
+            os.symlink(repo, link, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks are not available")
+        inside = os.path.join(link, "src", "auth.py")
+        store = _make_store(self._tmp)
+        _make_session_with_writes(
+            store, [inside, os.path.join(link, "docs", "a.md")], working_dir=link
+        )
+        for target in (repo, link):
+            self.assertEqual(self._scoped_paths(store, "src/**", target), [inside])
 
     def test_scope_leaves_out_absolute_paths_outside_both_directories(self):
         repo = self._git_repo()
         other = os.path.join(os.path.realpath(self._tmp), "other", "src", "auth.py")
         store = _make_store(self._tmp)
         _make_session_with_writes(store, [other], working_dir=repo)
-        self.assertEqual(self._scoped_paths(store, "src/**", repo), [])
+        for scope in ("src/**", "*.py", "**/src/**"):
+            self.assertEqual(self._scoped_paths(store, scope, repo), [])
 
     def test_scope_can_be_an_absolute_glob(self):
         repo = self._git_repo()

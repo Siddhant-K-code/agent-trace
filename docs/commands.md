@@ -4245,9 +4245,10 @@ agent-strace oncall --rotation-start DATE [--scope GLOB]
 ```
 Cross-reference agent-modified files against git history to find gaps before a rotation.
 
-`--scope` matches each path as recorded, relative to the root of the repository,
-and relative to the directory the session ran in, so `src/payments/**` also
-selects files that the agent recorded with absolute paths.
+`--scope` matches each path relative to the root of the worktree that holds it,
+so `src/payments/**` also selects files that the agent recorded with absolute
+paths, in any worktree of the repository. Files outside the repository are left
+out, unless `GLOB` is an absolute path that matches them.
 
 ### `curve`
 ```

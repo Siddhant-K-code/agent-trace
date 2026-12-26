@@ -83,17 +83,33 @@ def _git_user_email(repo: str) -> str:
         return ""
 
 
-def _repo_root(repo: str) -> str:
-    """Return the top level of ``repo``, or its own path when git finds none."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", repo, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, encoding="utf-8", timeout=10,
-        )
-        root = result.stdout.strip()
-    except Exception:
-        root = ""
-    return root or os.path.abspath(repo)
+def _worktree_roots(repo: str) -> tuple[str, list[str]]:
+    """Return the root that holds ``repo``, and every worktree, deepest first.
+
+    All are real paths. The first is ``repo`` itself when git finds no
+    repository there.
+    """
+    def git_lines(*args: str) -> list[str]:
+        try:
+            result = subprocess.run(
+                ["git", "-C", repo, *args],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+        except Exception:
+            return []
+        return result.stdout.splitlines() if result.returncode == 0 else []
+
+    current = os.path.realpath(next(iter(git_lines("rev-parse", "--show-toplevel")), repo))
+    roots: set[str] = set()
+    for line in git_lines("worktree", "list", "--porcelain"):
+        if line.startswith("worktree "):
+            root = line.removeprefix("worktree ")
+            roots.add(root)
+        elif line == "bare":
+            # A bare repository has no files of its own.
+            roots.discard(root)
+    real_roots = {current, *map(os.path.realpath, roots)}
+    return current, sorted(real_roots, key=len, reverse=True)
 
 
 def _git_lines_changed(repo: str, path: str, since_ts: float) -> int:
@@ -131,18 +147,38 @@ def _reading_minutes(lines: int) -> float:
 ONCALL_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL, EventType.FILE_WRITE})
 
 
-def _in_scope(path: str, scope_glob: str, repo_root: str, working_dir: str) -> bool:
-    """Return True if ``path`` matches as recorded or relative to either directory.
+def _real_dir(working_dir: str) -> str:
+    """Return the real path of a session directory, or it as recorded.
+
+    A directory in the other platform's form cannot be looked up here.
+    """
+    directory = absolute_cwd(working_dir)
+    try:
+        return os.path.realpath(directory) if os.path.isabs(directory) else directory
+    except (OSError, ValueError):
+        return ""
+
+
+def _in_scope(
+    path: str, scope_glob: str, roots: list[str], working_dir: str, real_dir: str
+) -> bool:
+    """Return True if ``path`` matches relative to the worktree that holds it.
 
     Claude Code records absolute paths, which a glob such as ``src/**`` cannot
-    match as they are. The session can have run in another worktree, or below
-    ``repo_root``.
+    match as they are. ``roots`` are the worktrees of the repository, deepest
+    first, and ``real_dir`` is the real path of ``working_dir``. An absolute
+    glob is matched against the full path, also outside the repository.
     """
-    resolved = resolve_path(path, absolute_cwd(working_dir))
-    candidates = (
-        path, normalise_path(resolved, repo_root), normalise_path(resolved, working_dir)
-    )
-    return any(fnmatch.fnmatch(candidate, scope_glob) for candidate in candidates)
+    resolved = resolve_path(path, real_dir)
+    if absolute_cwd(scope_glob):
+        return fnmatch.fnmatch(resolved, scope_glob)
+    # The session can have reached its directory through a symlink.
+    located = resolve_path(normalise_path(resolved, working_dir), real_dir)
+    for root in roots:
+        relative = normalise_path(located, root)
+        if relative != located:
+            return fnmatch.fnmatch(relative, scope_glob)
+    return False
 
 
 def analyse_oncall(
@@ -165,7 +201,7 @@ def analyse_oncall(
     all_metas = store.list_sessions()
     agent_modified: dict[str, tuple[float, str]] = {}  # path → (timestamp, session_id)
 
-    repo_root = _repo_root(repo) if scope_glob != "**" else ""
+    repo_root, roots = _worktree_roots(repo) if scope_glob != "**" else ("", [])
 
     sessions_scanned = 0
     for meta in all_metas:
@@ -185,7 +221,11 @@ def analyse_oncall(
         require_usable_timestamps(
             events, event_types=ONCALL_DATA_EVENT_TYPES, session_id=meta.session_id
         )
-        working_dir = usable_text(usable_object(meta.attribution).get("working_dir"))
+        working_dir = real_dir = ""
+        if roots:
+            working_dir = usable_text(usable_object(meta.attribution).get("working_dir"))
+            # Without a usable directory, a relative path is taken from --repo's root.
+            real_dir = _real_dir(working_dir) or repo_root
         for event in events:
             if event.event_type not in (EventType.TOOL_CALL, EventType.FILE_WRITE):
                 continue
@@ -199,7 +239,9 @@ def analyse_oncall(
                 if event.event_type != EventType.FILE_WRITE:
                     continue
             # Apply scope filter
-            if scope_glob != "**" and not _in_scope(path, scope_glob, repo_root, working_dir):
+            if scope_glob != "**" and not _in_scope(
+                path, scope_glob, roots, working_dir, real_dir
+            ):
                 continue
             # Keep the most recent modification
             existing_ts, _ = agent_modified.get(path, (0.0, ""))
