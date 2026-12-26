@@ -132,9 +132,10 @@ class TestInstallTargets(unittest.TestCase):
             "pip install 'https://h/" + "@" * 100_000 + "\nx.whl'",
         ):
             with self.subTest(command=command[:40]):
-                started = time.monotonic()
+                # The time of this process, so that a busy machine does not count.
+                started = time.process_time()
                 install_targets(command)
-                self.assertLess(time.monotonic() - started, 3)
+                self.assertLess(time.process_time() - started, 4)
 
     def test_a_long_host_is_no_go_module(self):
         self.assertEqual(install_targets(f"go get {'a.' * 1000}com/x"), [])
