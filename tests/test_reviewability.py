@@ -3119,6 +3119,21 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual(self.link(changed=changed),
                          [LinkedSession("zerostart001", "file_overlap_other_branch")])
 
+    def test_an_event_before_the_stored_start_does_not_move_it(self):
+        # A hook before SessionStart, or an imported time, can precede the
+        # stored start. Another session's older switch to main still says
+        # nothing about the branch this session started on.
+        self.worker("older0000001", ("bash", "git switch main"), start=HEAD_TIME - 3 * 86400,
+                    branch="main")
+        b = _Builder(self.store, "author000001", start=HEAD_TIME - 1000,
+                     attribution={"git_repo": "https://github.com/owner/repo"})
+        b.prompt()
+        b.events[-1].timestamp = HEAD_TIME - 3 * 86400 - 3600
+        b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        b.save()
+        changed = pr_changed_files(self.range)
+        self.assertEqual(self.link(changed=changed), [LinkedSession("author000001", "branch")])
+
     def test_only_a_strong_link_replaces_the_branch_link(self):
         # Work on Friday, commit on Monday: the author on the PR branch wrote
         # both files 30 hours before the first commit, and a session on main

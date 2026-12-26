@@ -2411,9 +2411,11 @@ class _LinkContext:
         times = sorted(when for when in map(_event_time, events) if when is not None)
         # The session's start and end count only when an event has a usable
         # time. A start stored as 0.0, as an import of a file with no times
-        # stores it, reads back as the time the session is loaded, after its
-        # events: so the start is never later than the first event.
-        started = min(times[0], usable_time(meta.started_at) or times[0]) if times else None
+        # stores it, reads back as the time the session is loaded, after all
+        # its events: the first event is the start then. A start before the
+        # last event is kept, since the session's start branch was read at it.
+        stored = usable_time(meta.started_at)
+        started = (times[0] if stored is None or stored > times[-1] else stored) if times else None
         ended = (usable_time(meta.ended_at) or times[-1]) if times else None
         span = (started, max(started, ended or started)) if started is not None else None
         place = SessionPlace(meta.session_id, cwd.replace("\\", "/"), start, match is True,
