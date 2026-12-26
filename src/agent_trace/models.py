@@ -451,6 +451,8 @@ class SessionMeta:
     # CLI ``sessionId``). Empty when the agent did not supply one. Exported as
     # ``gen_ai.conversation.id`` (ADR-0011).
     conversation_id: str = ""
+    # Tickets the session works on, as {"id", "source"} (see tickets.py)
+    tickets: list = field(default_factory=list)
 
     def to_json(self) -> str:
         # asdict and json.dumps recurse, so the depth is checked before either
@@ -460,6 +462,10 @@ class SessionMeta:
             raise _meta_too_deep()
         d = asdict(self)
         d = {k: v for k, v in d.items() if v is not None and v != "" and v != 0}
+        # Evidence digests cover this text, so a session without tickets has
+        # the text it had before the field existed.
+        if d.get("tickets") == []:
+            del d["tickets"]
         return json.dumps(_with_unknown_fields(self, d), indent=2)
 
     @classmethod

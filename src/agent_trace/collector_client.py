@@ -123,6 +123,11 @@ def _validate_meta_item(item: object) -> SessionMeta:
         raise ValueError("redacted must be a boolean")
     if "attribution" in item and not isinstance(item["attribution"], dict):
         raise ValueError("attribution must be an object")
+    if "tickets" in item and not (
+        isinstance(item["tickets"], list)
+        and all(isinstance(t, dict) and isinstance(t.get("id"), str) for t in item["tickets"])
+    ):
+        raise ValueError("tickets must be a list of objects with a string id")
     if item.get("parent_session_id"):
         validate_stored_id(item["parent_session_id"], "collector parent session ID")
     # Serializing the already strictly-decoded object avoids the permissive

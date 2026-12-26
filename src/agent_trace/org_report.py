@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .attribution import ATTRIBUTION_IDENTITY_FIELDS
 from .collector_client import (
     CollectorAuthenticationError,
     CollectorClient,
@@ -230,10 +231,7 @@ def _validate_report_meta(meta) -> None:  # noqa: ANN001
     attribution = getattr(meta, "attribution", None)
     if not isinstance(attribution, dict):
         raise ValueError("attribution must be an object")
-    for field in (
-        "actor_id", "engineer_id", "user_id", "git_author",
-        "git_author_email", "os_user", "hostname",
-    ):
+    for field in ATTRIBUTION_IDENTITY_FIELDS:
         if field in attribution and attribution[field] is not None and not isinstance(
             attribution[field], str
         ):

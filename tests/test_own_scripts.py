@@ -146,6 +146,27 @@ class TestOwnScriptRuns(unittest.TestCase):
             _found(_ev(EventType.FILE_WRITE, path="x.sh"), _bash("sh x.sh")), [("x.sh", 1, 2, False)],
         )
 
+    def test_edit_tools_with_other_path_arguments(self):
+        for tool, key in (
+            ("edit_file", "target_file"), ("NotebookEdit", "notebook_path"), ("write_file", "absolute_path"),
+        ):
+            with self.subTest(tool=tool):
+                self.assertEqual(
+                    _found(_call(tool, **{key: f"{CWD}/x.sh"}), _bash("bash x.sh")), [("x.sh", 1, 2, False)],
+                )
+
+    def test_an_edit_stored_under_tool_input(self):
+        write = _ev(EventType.TOOL_CALL, tool_name="Write", tool_input={"file_path": "x.sh"})
+        self.assertEqual(_found(write, _bash("bash x.sh")), [("x.sh", 1, 2, False)])
+
+    def test_an_edit_with_two_path_arguments(self):
+        write = _call("Write", file_path="a.sh", path="b.sh")
+        self.assertEqual(
+            _found(write, _bash("bash a.sh"), _bash("bash b.sh")), [("a.sh", 1, 2, False), ("b.sh", 1, 3, False)],
+        )
+        same = _call("Write", file_path=f"{CWD}/x.sh", path="x.sh")
+        self.assertEqual(_found(same, _bash("bash x.sh")), [("x.sh", 1, 2, False)])
+
     def test_a_file_write_event_under_its_edit_call_is_one_write(self):
         write = _call("Write", file_path="x.sh")
         same = _ev(EventType.FILE_WRITE, parent=write.event_id, path="x.sh")

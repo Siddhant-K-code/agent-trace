@@ -106,6 +106,30 @@ or token usage. In the review comment, the summary sits in a collapsed
 left out when no linked session captured them. See
 [`pr-comment`](commands.md#pr-comment).
 
+To see which tests changed, run e.g. `pytest -v` before editing application
+code and again after the change. If one failure now passes and another test
+still passes, Validation adds **Named tests: 1 fixed, 1 still passing, 0 broken,
+0 new, 0 not rerun.** These counts do not affect the gate.
+
+Validation's JSON `facts.transitions` and the change record's
+`evidence.testing.facts.transitions` compare each session and runner separately.
+The first run must have named results before the first non-test edit
+(`no_baseline` otherwise). Without named results from a distinct final run,
+the state is `no_rerun`. A `compared` entry lists IDs under `fixed`,
+`still_passing`, `broken` (pass to fail), `new` (only observed in the final
+run relative to baseline), and `not_rerun` (absent from every later run).
+An intermediate pass alone cannot prove a fix.
+
+Use pytest verbose or summary lines, Jest or Vitest result lines, or
+`go test -v`. A captured JUnit XML read can also supply names when the command
+specifies a unique XML path (`--junitxml`, `--junit-xml`, or `--outputFile`).
+Review never opens the report on disk. Compound calls and repeated output
+options still count as possible writers. A mix of XML and console IDs at the
+two endpoints yields `no_rerun`. A pytest setup or teardown `ERROR` counts
+as a failure even when the same test also printed `PASSED`. Only printed IDs count. For example,
+a pytest failures-only summary omits passing tests, so a newly observed ID
+does not prove that the session created the test.
+
 Validation uses the last run of each check across all linked sessions. Sessions
 are ordered by start time, then ID. For `pytest` and `unittest`, an earlier
 failure also counts when a later pass left out some of its tests: `unittest
@@ -548,7 +572,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -705,7 +729,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -862,7 +886,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -928,7 +952,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -1148,7 +1172,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1282,7 +1306,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1332,7 +1356,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1470,7 +1494,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.148.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.149.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -1562,7 +1586,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.148.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.149.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -1621,7 +1645,7 @@ artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 | Field | Holds |
 |---|---|
 | `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. Its source branch is the pull request's head branch that review read to link sessions (see [merge queues](#merge-queues)). When review did not read it, because the API call failed or `--branch` was given, it is the queue's branch, and `limits` says so. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
-| `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
+| `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, its [`tickets`](#tickets), and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
 | `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. With `--approvals`, the GitHub pull request's approvals as they were when the record was written: see [approvals](#approvals). |
 | `gate` | result, exit code, threshold and failing findings, plus the cognitive debt and disclosure results when those checks are on |
@@ -1653,6 +1677,31 @@ refused before either is written, and if a rename still fails after the other
 file was replaced, that file gets its previous content back. The two flags
 cannot name the same file. On a file system that ignores case, such as the
 macOS and Windows defaults, names that differ only in case are the same file.
+
+#### Tickets
+
+An audit often starts from the ticket that a change implements. Each session
+lists the [ticket IDs it was given](commands.md#list) as `tickets`, with where
+each was found: `env`, `branch` or `prompt`. The list is empty when the session
+has none, and `null` for a session from a review note or from Entire, which do
+not hold them.
+
+`tickets` in the facts of `evidence.request` holds the tickets of all linked
+sessions, each ID once. With `--commits RANGE`, `review` also searches the
+subject of each commit in the range, up to 1,000 characters, with the
+`tickets.patterns` of the config file in the working directory. An ID found only
+there has the source `commit`:
+
+```json
+"tickets": [
+  {"id": "PAY-1432", "source": "branch"},
+  {"id": "PAY-1440", "source": "commit"}
+]
+```
+
+The fact is left out when no ID was found, and holds at most 100. It does not
+change the finding's status. `review --format json` has it too. An ID is only a
+join key: nothing checks that the ticket exists.
 
 #### Keeping the change record
 
@@ -1710,7 +1759,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-attest: "true"
 ```

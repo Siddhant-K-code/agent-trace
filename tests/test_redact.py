@@ -177,6 +177,15 @@ class TestUrlParameters(unittest.TestCase):
             f"jdbc:sqlserver://h;app={{my app}};password={self.MARKER} y",
         )
 
+    def test_longest_value_in_braces(self):
+        # Its first "}" is 1161 characters after its "{". The space right
+        # after the "{" ends the plain URL characters as early as it can.
+        chunk = "x;" * 64
+        value = "{ " + chunk[1:] + ("{" + chunk) * 8 + "}"
+        url = "jdbc:sqlserver://h;user=sa;password={};encrypt=true"
+        self.assertEqual(value.index("}"), 1161)
+        self.assertEqual(redact_value(url.format(value)), url.format(self.MARKER))
+
     def test_a_token_with_its_own_pattern_keeps_its_marker(self):
         token = "ghp" + "_" + "A" * 36
         self.assertEqual(
@@ -637,6 +646,16 @@ class TestKeyTail(unittest.TestCase):
             with self.subTest(brk=brk):
                 text = "$ x" + brk + self.tail().replace("\n", brk) + brk + "$ next"
                 self.assertEqual(redact_value(text), "$ x" + brk + KEY_MARKER + brk + "$ next")
+
+    def test_runs_of_blank_lines_in_a_tail(self):
+        # A run of empty lines is skipped in one step, with the same result.
+        first, *rest = self.tail().split("\n")
+        for gap in (2, 3, 100, 5_000):
+            body = first + "\n" * gap + "\n".join(rest)
+            for above in ("$ x", "$ x\r", ""):
+                with self.subTest(gap=gap, above=above):
+                    text = above + "\n" * gap + body
+                    self.assertEqual(redact_value(text), above + "\n" * gap + KEY_MARKER)
 
     def test_tail_in_json_text(self):
         once = json.dumps({"stdout": self.tail()})

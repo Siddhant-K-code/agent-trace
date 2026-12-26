@@ -1199,7 +1199,7 @@ class TestOutput(_HealthBase):
 
         _, payload = self.health_json("codexsession0002")
 
-        self.assertEqual(set(payload), TOP_LEVEL_KEYS)
+        self.assertEqual(set(payload), TOP_LEVEL_KEYS | {"hook_config"})
         self.assertEqual(payload["session_id"], "codexsession0002")
         keys = list(payload)
         self.assertEqual(

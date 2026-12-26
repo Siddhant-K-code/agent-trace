@@ -39,6 +39,7 @@ from .models import (
 from .stated_purpose import command_intent, display_text, stated_purpose
 from .store import TraceStore
 from .subagent import _returned_preview, _event_agent_id, subagent_label
+from .tickets import names_ticket
 
 
 # ANSI colors
@@ -552,9 +553,12 @@ def list_sessions(
     store: TraceStore,
     out: TextIO = sys.stdout,
     tenant_id: str | None = None,
+    ticket: str | None = None,
 ) -> None:
-    """List all captured sessions."""
+    """List all captured sessions, or only those that name *ticket*."""
     sessions = store.list_sessions(tenant_id=tenant_id)
+    if ticket is not None:
+        sessions = [meta for meta in sessions if names_ticket(meta.tickets, ticket)]
 
     if not sessions:
         out.write("No traces found.\n")
@@ -602,6 +606,8 @@ def list_sessions(
     out.write(f"  {len(sessions)} session(s)\n")
     if tenant_id is not None:
         out.write(f"  {C.DIM}Tenant: {tenant_id}{C.RESET}\n")
+    if ticket is not None:
+        out.write(f"  {C.DIM}Ticket: {ticket.strip()}{C.RESET}\n")
     out.write(
         f"  {C.DIM}Tools = tool calls  "
         f"LLM = model requests (hooks record none)  "

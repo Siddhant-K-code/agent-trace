@@ -900,7 +900,14 @@ LOCAL_REVIEW_WEIGHTS = {
     "committed_after_session": 0.0,
     "reviewed_by_trailer": 0.75,
 }
-_REVIEWED_BY = re.compile(r"^[ \t]*reviewed-by:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+# _reviewers cuts the spaces after the value: a lazy (.*?)[ \t]*$ takes time
+# in the square of a long line's length.
+_REVIEWED_BY = re.compile(r"^[ \t]*reviewed-by:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _reviewers(body: str) -> list[str]:
+    """Return the value of each Reviewed-by trailer in a commit body."""
+    return [match.group(1).rstrip(" \t") for match in _REVIEWED_BY.finditer(body)]
 _TRAILER_EMAIL = re.compile(r"<([^<>]*)>")
 _BARE_EMAIL = re.compile(r"[^\s<>@()\[\]{},;:'\"]+@[^\s<>@()\[\]{},;:'\"]+")
 # A Reviewed-by trailer naming one of these is a bot or coding agent, not a person.
@@ -967,8 +974,8 @@ def _review_for_file(
             continue
         qualifying_commit = True
         if any(
-            _names_other_person(match.group(1), author_email, author_name)
-            for match in _REVIEWED_BY.finditer(body)
+            _names_other_person(reviewer, author_email, author_name)
+            for reviewer in _reviewers(body)
         ):
             signals.add("reviewed_by_trailer")
     if not qualifying_commit:
