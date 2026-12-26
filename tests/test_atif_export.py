@@ -392,6 +392,37 @@ class TestFolding(_Case):
                                                "response_id": "msg_1"})
         self.assertEqual(steps[1]["stop_reason"], "completed")
 
+    def test_responses_whose_ids_are_one_once_cleaned_keep_their_own_response_id(self):
+        def response(offset, message_id, text):
+            return TraceEvent(EventType.ASSISTANT_RESPONSE, T0 + offset, data={
+                "text": text, "message_id": message_id, "stop_reason": "tool_use",
+                "usage": {"input_tokens": 5, "output_tokens": 3},
+            })
+
+        def call(offset, message_id, path):
+            return TraceEvent(EventType.TOOL_CALL, T0 + offset, data={
+                "tool_name": "Read", "arguments": {"file_path": path}, "message_id": message_id,
+            })
+
+        events = [
+            _start(),
+            # One response, msg_1, over a call and two texts: one step, one response_id.
+            call(1, "msg_1", "a"), response(2, "msg_1", "Reading a."),
+            response(3, "msg_1", "Still reading."),
+            # msg\ud801 is seen first, in a call, so it keeps the plain ID.
+            call(4, "msg\ud801", "b"), response(5, "msg\ud800", "Reading c."),
+            response(6, "msg\ud801", "Reading b."), response(7, "msg\ufffd", "Reading d."),
+        ]
+        steps = self.doc(events).root_steps
+        self.assertEqual(
+            [(step["metrics"]["response_id"], [part.get("text") for part in step["content"]])
+             for step in steps],
+            [("msg_1", [None, "Reading a.", "Still reading."]),
+             ("msg\ufffd", [None, "Reading b."]),
+             ("msg\ufffd#2", ["Reading c."]),
+             ("msg\ufffd#3", ["Reading d."])],
+        )
+
     def test_two_texts_without_ids_are_two_steps(self):
         events = [
             _start(),
@@ -786,8 +817,8 @@ class TestSizeLimits(_Case):
 
     def test_the_refusal_names_the_record_and_why(self):
         long = 1_100_000
-        why = (r"would be 1\.\d MiB, over the 1 MiB limit for one line, because IDs, names "
-               r"or paths in it are too long, and the export does not cut them$")
+        why = (r"would be 1\.\d MiB, over the 1 MiB limit for one line, because of IDs, "
+               r"names, codes, paths and times in it, which the export does not cut$")
         cut = r"would be 1\.\d MiB even with every value cut, over the 1 MiB limit for one line$"
         cases = {
             "meta": (SessionMeta(session_id="s", agent_name="n" * long), [_start()],
@@ -804,6 +835,9 @@ class TestSizeLimits(_Case):
                 TraceEvent(EventType.SESSION_START, T0, data={"model": "m"}),
                 TraceEvent(EventType.LLM_RESPONSE, T0 + 1, data={"model": "m" * long, "text": "hi"}),
             ], r"step 1 of the session's trajectory " + cut),
+            # An error with a code and no message has nothing to cut.
+            "error code": (None, [_start(), TraceEvent(EventType.ERROR, T0 + 1, data={
+                "error_type": "E" * long})], r"step 1 of the session's trajectory " + why),
             # The label is found by the cleaned trajectory ID.
             "surrogate subagent": (None, [_start(), TraceEvent(EventType.TOOL_CALL, T0 + 1, data={
                 "tool_name": "t" * long, "agent_id": "sub\ud800x"})],
@@ -1264,9 +1298,9 @@ class TestCli(unittest.TestCase):
                 self.assertEqual((code, out), (1, ""))
                 self.assertRegex(err, r"^Error: session cannot be written as ATIF: step 1 of "
                                       r"subagent trajectory 1, with 400 actions, would be 15\.\d "
-                                      r"MiB, over the 15 MiB limit for one line, because IDs, "
-                                      r"names or paths in it are too long, and the export does "
-                                      r"not cut them\n$")
+                                      r"MiB, over the 15 MiB limit for one line, because of IDs, "
+                                      r"names, codes, paths and times in it, which the export "
+                                      r"does not cut\n$")
                 self.assertFalse(path.exists())
 
     def test_an_unwritable_output_is_one_line(self):

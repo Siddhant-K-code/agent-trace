@@ -100,9 +100,13 @@ an action of its own, without arguments. The summary counts them.
 
 Action IDs are the tool's `tool_use_id`, else the agent-strace event ID,
 else that event ID with `#2`, `#3` and so on, so each is unique in its
-trajectory as written. Step and action `event_ids` are agent-strace event
-IDs, so a step can be found in the trace. An event ID is listed once in a
-trajectory's steps, and once in an action.
+trajectory as written. A step's `metrics.response_id` is the response's
+`message_id` or `response_id`, and every event of that response shares it.
+Two responses whose IDs are one once cleaned get `#2`, `#3` and so on, in the
+order they are first seen, as SPEC.md puts events that share a
+`response_id` in one step. Step and action `event_ids` are agent-strace
+event IDs, so a step can be found in the trace. An event ID is listed once
+in a trajectory's steps, and once in an action.
 
 ### Fields
 
@@ -176,9 +180,9 @@ trajectory's steps, and once in an action.
   Error: session cannot be written as ATIF: step 2 of the session's trajectory, with 80000 actions, would be 22.2 MiB even with every value cut, over the 15 MiB limit for one line
   ```
 
-  For a record with no value to cut, the line says instead that the IDs,
-  names or paths in it are too long. The size is rounded up, so it is never
-  the limit itself. The export does not split a step to make it fit, as
+  For a record with no value to cut, the line ends instead with `because of
+  IDs, names, codes, paths and times in it, which the export does not cut`.
+  The size is rounded up, so it is never the limit itself. The export does not split a step to make it fit, as
   SPEC.md puts events that share a `response_id` in one step.
 
 Fields ATIF has no place for are under the `extensions` key

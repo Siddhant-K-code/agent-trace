@@ -195,6 +195,11 @@ class _Trajectory:
     steps: list[_Step] = field(default_factory=list)
     current: _Step | None = None
     by_response: dict[str, _Step] = field(default_factory=dict)
+    # The response_id written for each response ID the trace recorded, and
+    # those taken, so two responses never share one once cleaned.
+    response_names: dict[str, str] = field(default_factory=dict)
+    written_responses: set[str] = field(default_factory=set)
+    next_response_suffix: dict[str, int] = field(default_factory=dict)
     action_ids: set[str] = field(default_factory=set)
     # The next "#N" suffix to try for each base action ID.
     next_suffix: dict[str, int] = field(default_factory=dict)
@@ -247,6 +252,22 @@ def _failed(event: TraceEvent) -> bool:
         or data.get("is_error") is True
         or data.get("success") is False
     )
+
+
+def _unique(base: str, taken: set[str], next_suffix: dict[str, int]) -> str:
+    """Return ``base``, or ``base#N`` with the first N from 2 not taken, and take it.
+
+    The next N for each base is kept, so k values with one base cost O(k).
+    """
+    candidate = base
+    if candidate in taken:
+        suffix = next_suffix.get(base, 2)
+        while f"{base}#{suffix}" in taken:
+            suffix += 1
+        next_suffix[base] = suffix + 1
+        candidate = f"{base}#{suffix}"
+    taken.add(candidate)
+    return candidate
 
 
 def _clean_text(value: str, replaced: Counter[str]) -> str:
@@ -688,15 +709,25 @@ class _Builder:
         subagent IDs can be one once cleaned.
         """
         base = f"{self.root.trajectory_id}#{SUBAGENT_REASON}-{self._id(key)}"
-        candidate = base
-        if candidate in self.trajectory_ids:
-            suffix = self.next_trajectory_suffix.get(base, 2)
-            while f"{base}#{suffix}" in self.trajectory_ids:
-                suffix += 1
-            self.next_trajectory_suffix[base] = suffix + 1
-            candidate = f"{base}#{suffix}"
-        self.trajectory_ids.add(candidate)
-        return candidate
+        return _unique(base, self.trajectory_ids, self.next_trajectory_suffix)
+
+    def _response_id(self, trajectory: _Trajectory, response_id: str) -> str:
+        """Return the response_id written for a response ID the trace recorded.
+
+        Steps are grouped by the recorded ID, so each response keeps one
+        written ID. SPEC.md puts events that share a response_id in one step,
+        so two responses whose IDs are one once cleaned get "#N" in the order
+        they are first seen.
+        """
+        if not response_id:
+            return ""
+        name = trajectory.response_names.get(response_id)
+        if name is None:
+            name = trajectory.response_names[response_id] = _unique(
+                self._id(response_id), trajectory.written_responses,
+                trajectory.next_response_suffix,
+            )
+        return name
 
     def _trajectory(self, event: TraceEvent) -> _Trajectory:
         key = _sidechain_key(event.data)
@@ -859,7 +890,7 @@ class _Builder:
         reasoning = data.get("reasoning")
         reasoning = reasoning if isinstance(reasoning, str) and reasoning else ""
         response_id = _usable_id(data.get("message_id")) or _usable_id(data.get("response_id"))
-        metrics = self._metrics(event, request, response_id)
+        metrics = self._metrics(event, request, self._response_id(trajectory, response_id))
         stop = _stop_reason(data)
         failure = llm_failure(event) if event.event_type == EventType.LLM_RESPONSE else None
         if failure is not None:
@@ -952,6 +983,8 @@ class _Builder:
     def tool_call(self, trajectory: _Trajectory, position: int, event: TraceEvent) -> None:
         data = event.data
         response_id = _usable_id(data.get("message_id"))
+        # Named here too, so the response seen first keeps the plain ID.
+        self._response_id(trajectory, response_id)
         step = self._agent_step(trajectory, response_id, tool=True)
         name = _text(data.get("tool_name")).strip() or "unknown"
         action = _Action(self._action_id(trajectory, event, position), name)
@@ -1458,9 +1491,9 @@ def session_to_atif(
             if slots:
                 why = f"would be {_mib_up(exc.size)} even with every value cut, {limit}"
             else:
-                # Nothing in the record is cut, so what it holds is too long.
-                why = (f"would be {_mib_up(exc.size)}, {limit}, because IDs, names or "
-                       "paths in it are too long, and the export does not cut them")
+                # Nothing in the record is cut: one long value, or many short ones.
+                why = (f"would be {_mib_up(exc.size)}, {limit}, because of IDs, names, codes, "
+                       "paths and times in it, which the export does not cut")
             raise RecordTooLarge(f"session cannot be written as ATIF: {what} {why}") from None
         lines.append(
             json.dumps(clean, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"

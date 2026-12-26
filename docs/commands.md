@@ -1779,8 +1779,9 @@ actions and their results or errors as the actions' output, and errors that
 are not a tool's are `system` steps. A subagent recorded inside the session
 is a child trajectory. Times, token counts, costs, exit codes and failures
 are written only when the trace recorded them. Long values are cut to a
-preview so no line is over 15 MiB. IDs, names and paths are not cut, so a
-session with a record they alone put over 15 MiB is refused in one line.
+preview so no line is over 15 MiB. IDs, names, codes, paths and times are
+not cut, so a session with a record they alone put over 15 MiB is refused in
+one line.
 `--anonymize` anonymizes the session first, and `--include-subagents` is
 refused. Check a document with the official validator,
 `atif validate --strict session.atif.jsonl`. See
