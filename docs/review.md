@@ -906,10 +906,12 @@ times, a write counts whenever it was made.
 A write without a usable time, including the `0` that
 [`import`](commands.md#import) records for a time it cannot read, is placed
 by the session's start and end times, else by its first and last usable
-event times. A session with no usable event time at all, such as an import
-of a file that has no times, is not placed in time: its writes count
-whatever the window, as they would without one. Its recorded start and end
-are not used then, since an import stores them as `0`.
+event times. The start is never later than the first usable event time: a
+start stored as `0` reads back as the time the session is loaded. A session
+with no usable event time at all, such as an import of a file that has no
+times, is not placed in time: its writes count whatever the window, as they
+would without one. Its recorded start and end are not used then, since an
+import stores them as `0`.
 
 #### Where a session wrote
 

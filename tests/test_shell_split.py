@@ -5,6 +5,7 @@ import random
 import shlex
 import sys
 import time
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -25,6 +26,21 @@ from agent_trace.shell_split import (
     strip_heredocs,
     write_targets,
 )
+
+
+def _peak(function) -> int:
+    """Return the most memory *function* held at once, in bytes, as tracemalloc counts it."""
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
+        function()
+        return tracemalloc.get_traced_memory()[1] - before
+    finally:
+        if not tracing:
+            tracemalloc.stop()
 
 
 class TestShellSplit(unittest.TestCase):
@@ -247,6 +263,28 @@ class TestShellSplit(unittest.TestCase):
         self.assertFalse(parsed)
         self.assertEqual(tokens[0], "echo")
         self.assertLess(time.perf_counter() - started, 2.0)
+
+    def test_a_long_word_is_read_in_linear_memory(self):
+        # A repeated group in a regex keeps state for each character or part
+        # it repeats over: about 300 bytes a character inside "...". So the
+        # pass steps over quotes and escapes itself. Each word is 1 MB, or a
+        # quarter of that where tracing every part is slow.
+        size = 1_000_000
+        for label, command in (
+            ("quoted", f'cat "{"x" * size}" > o'),
+            ("quoted escapes", 'cat "' + "\\a" * (size // 8) + '" > o'),
+            ("escapes", "cat " + "\\x" * (size // 2) + " > o"),
+            ("parts", "cat " + "a'b'\"c\"\\d" * (size // 40) + " > o"),
+        ):
+            with self.subTest(label):
+                text = shell_split._rewrite(command, fold=True)
+                self.assertLess(_peak(lambda: shell_split._shorten(text)), 4 * len(command))
+        # The whole split: rewriting the text first takes about 9 bytes a
+        # character here, as on main.
+        shell_split._last_lexed = None
+        command = f'cat "{"x" * size}" > o'
+        self.assertLess(_peak(lambda: split_tokens(command)), 16 * len(command))
+        shell_split._last_lexed = None
 
     def test_long_words_split_as_shlex_does(self):
         # With every word over 2 characters shortened first, the tokens are

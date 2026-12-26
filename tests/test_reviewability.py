@@ -3097,6 +3097,22 @@ class TestFileOverlapLinking(_StoreCase):
         with self.subTest(case="on the PR branch"):
             self.assertEqual(self.link(changed=changed), [LinkedSession("untimed00001", "branch")])
 
+    def test_a_start_stored_as_zero_with_timed_events(self):
+        # The stored start is 0.0, which reads back as the time the session
+        # is loaded, but its other events have times. A write timed 0.0 is
+        # placed by them, so it is in the PR's window.
+        b = _Builder(self.store, "zerostart001", branch="main", start=HEAD_TIME - 100)
+        b.prompt()
+        b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        for event in b.events[-2:]:
+            event.timestamp = 0.0
+        b.save()
+        self.store.mutate_meta("zerostart001", lambda meta: setattr(meta, "started_at", 0.0))
+        self.assertGreater(self.store.load_meta("zerostart001").started_at, HEAD_TIME + 86400)
+        changed = pr_changed_files(self.range)
+        self.assertEqual(self.link(changed=changed),
+                         [LinkedSession("zerostart001", "file_overlap_other_branch")])
+
     def test_only_a_strong_link_replaces_the_branch_link(self):
         # Work on Friday, commit on Monday: the author on the PR branch wrote
         # both files 30 hours before the first commit, and a session on main

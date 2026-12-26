@@ -432,17 +432,24 @@ def _rewrite(command: str, fold: bool) -> str:
 _LONG_WORD = 4096
 # Starts each stand-in. Text that already holds it is not shortened.
 _STAND_IN = "\ue001"
-# One word as shlex reads one here (whitespace " \t\r", PUNCTUATION, posix
-# quotes and escapes), a run of separators, or the first character of a quote
-# or escape that never ends, where shlex raises ValueError.
-_SHELL_PIECE = re.compile(
-    r"""((?:[^ \t\r;&|()<>\n'"\\]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+)|[ \t\r;&|()<>\n]+|(.)""",
-    re.DOTALL,
-)
-# The parts of one word: a plain run, '...', "..." and \x.
-_WORD_PART = re.compile(r"""[^'"\\]+|'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)""", re.DOTALL)
-# In "...", shlex drops the backslash only before " and \.
-_QUOTED_ESCAPE = re.compile(r"\\(.)", re.DOTALL)
+# Words as shlex reads them here: split at whitespace " \t\r" and
+# PUNCTUATION, with posix quotes and escapes. Each pattern repeats a single
+# character class, for which ``re`` keeps no state per character; a repeated
+# group would keep some for every character or part. So :func:`_word_end` and
+# :func:`_word_value` step over quotes and escapes themselves.
+_SEPARATOR = frozenset(" \t\r;&|()<>\n")
+_SEPARATORS = re.compile(r"[ \t\r;&|()<>\n]+")
+# A run outside quotes, up to a separator, a quote or an escape.
+_PLAIN = re.compile(r"""[^ \t\r;&|()<>\n'"\\]+""")
+# A run inside "...", up to its end or an escape.
+_QUOTED = re.compile(r'[^"\\]*')
+# A long word's value is joined from this many parts at a time, so a word of
+# many short parts holds few objects at once.
+_JOIN_EVERY = 1024
+
+
+class _Unclosed(Exception):
+    """A quote or an escape never ends, where shlex raises ValueError."""
 
 
 class _Lexed(NamedTuple):
@@ -456,22 +463,76 @@ class _Lexed(NamedTuple):
 _last_lexed: _Lexed | None = None
 
 
-def _word_value(word: str) -> str:
-    """Return the token shlex gives for one :data:`_SHELL_PIECE` word."""
-    out: list[str] = []
-    for match in _WORD_PART.finditer(word):
-        single, double, escaped = match.groups()
-        if single is not None:
-            out.append(single)
-        elif double is not None:
-            out.append(_QUOTED_ESCAPE.sub(
-                lambda m: m.group(1) if m.group(1) in '"\\' else m.group(0), double,
-            ))
-        elif escaped is not None:
-            out.append(escaped)
+def _word_end(text: str, pos: int) -> int:
+    """Return where the word that starts at *pos* in *text* ends.
+
+    Raises :class:`_Unclosed` when a quote or an escape in it never ends.
+    """
+    size = len(text)
+    while pos < size:
+        char = text[pos]
+        if char == "'":
+            end = text.find("'", pos + 1)
+            if end < 0:
+                raise _Unclosed
+            pos = end + 1
+        elif char == '"':
+            pos = _QUOTED.match(text, pos + 1).end()
+            while pos < size and text[pos] == "\\":
+                if pos + 1 == size:
+                    raise _Unclosed
+                pos = _QUOTED.match(text, pos + 2).end()
+            if pos == size:
+                raise _Unclosed
+            pos += 1
+        elif char == "\\":
+            if pos + 1 == size:
+                raise _Unclosed
+            pos += 2
+        elif char in _SEPARATOR:
+            break
         else:
-            out.append(match.group(0))
-    return "".join(out)
+            pos = _PLAIN.match(text, pos).end()
+    return pos
+
+
+def _word_value(text: str, pos: int, end: int) -> str:
+    """Return the token shlex gives for the word ``text[pos:end]``, from :func:`_word_end`."""
+    chunks: list[str] = []
+    parts: list[str] = []
+    quoted = False
+    while pos < end:
+        char = text[pos]
+        if quoted:
+            stop = _QUOTED.match(text, pos).end()
+            parts.append(text[pos:stop])
+            if text[stop] == '"':
+                quoted = False
+                pos = stop + 1
+            else:
+                # In "...", shlex drops the backslash only before " and \.
+                escaped = text[stop + 1]
+                parts.append(escaped if escaped in '"\\' else text[stop:stop + 2])
+                pos = stop + 2
+        elif char == "'":
+            close = text.find("'", pos + 1)
+            parts.append(text[pos + 1:close])
+            pos = close + 1
+        elif char == '"':
+            quoted = True
+            pos += 1
+        elif char == "\\":
+            parts.append(text[pos + 1])
+            pos += 2
+        else:
+            stop = _PLAIN.match(text, pos).end()
+            parts.append(text[pos:stop])
+            pos = stop
+        if len(parts) >= _JOIN_EVERY:
+            chunks.append("".join(parts))
+            parts.clear()
+    chunks.append("".join(parts))
+    return "".join(chunks)
 
 
 def _shorten(text: str) -> tuple[str, dict[str, str]] | None:
@@ -479,19 +540,26 @@ def _shorten(text: str) -> tuple[str, dict[str, str]] | None:
     stand-in, and the token each stand-in is for.
 
     None when a quote or an escape in *text* never ends, so shlex would raise.
+    One pass, in time and memory linear in *text*.
     """
     pieces: list[str] = []
     values: dict[str, str] = {}
-    last = 0
-    for match in _SHELL_PIECE.finditer(text):
-        word, unclosed = match.groups()
-        if unclosed is not None:
+    last = pos = 0
+    size = len(text)
+    while pos < size:
+        if text[pos] in _SEPARATOR:
+            pos = _SEPARATORS.match(text, pos).end()
+            continue
+        try:
+            end = _word_end(text, pos)
+        except _Unclosed:
             return None
-        if word is not None and len(word) > _LONG_WORD:
+        if end - pos > _LONG_WORD:
             stand_in = f"{_STAND_IN}{len(values)}{_STAND_IN}"
-            values[stand_in] = _word_value(word)
-            pieces.extend((text[last:match.start()], stand_in))
-            last = match.end()
+            values[stand_in] = _word_value(text, pos, end)
+            pieces.extend((text[last:pos], stand_in))
+            last = end
+        pos = end
     if not values:
         return text, values
     pieces.append(text[last:])
