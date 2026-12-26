@@ -76,8 +76,12 @@ _MACHINE_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SIGN_IN_KEY = re.compile(r"ast_[A-Za-z0-9._~+/-]{1,256}")
 _KEY_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _ERROR_CODE = re.compile(r"[a-z_]{1,64}")
-# Printable ASCII without spaces: what the user types or opens.
-_USER_CODE = re.compile(r"[!-~]{1,64}")
+# What the user types: printable ASCII, so it cannot move the cursor or hide
+# text. The contract puts no rule on its characters, so a space is allowed,
+# but not a code of spaces only.
+_USER_CODE = re.compile(r"[ -~]*[!-~][ -~]*")
+USER_CODE_LIMIT = 64
+# What the user opens: printable ASCII without spaces.
 _URI = re.compile(r"[!-~]{1,2048}")
 _DEVICE_CODE = re.compile(r"[!-~]{1,4096}")
 # A pasted key goes into the Authorization header, so it must be one header
@@ -421,7 +425,11 @@ def _device_answer(document: object) -> DeviceAnswer:
     if not isinstance(device_code, str) or not _DEVICE_CODE.fullmatch(device_code):
         raise LoginError("the collector's sign-in answer has no usable device_code")
     user_code = document.get("user_code")
-    if not isinstance(user_code, str) or not _USER_CODE.fullmatch(user_code):
+    if (
+        not isinstance(user_code, str)
+        or len(user_code) > USER_CODE_LIMIT
+        or not _USER_CODE.fullmatch(user_code)
+    ):
         raise LoginError("the collector's sign-in answer has no usable user_code")
     for name in ("expires_in", "interval"):
         if not _whole_seconds(document.get(name)):

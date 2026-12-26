@@ -559,7 +559,9 @@ class TestDeviceSignIn(LoginCase):
             "escape code": {"verification_uri": "https://collector.example/\x1b[2J"},
             "user info": {"verification_uri": "https://collector.example@evil.example/"},
             "bidi user code": {"user_code": "WDJB\u202eMJHT"},
-            "spaced user code": {"user_code": "WDJB MJHT"},
+            "tab in user code": {"user_code": "WDJB\tMJHT"},
+            "blank user code": {"user_code": "   "},
+            "long user code": {"user_code": "W" * 65},
             "bad complete": {"verification_uri_complete": "https://x/\nForged line"},
             "no interval": {"interval": None},
             "boolean expiry": {"expires_in": True},
@@ -572,10 +574,17 @@ class TestDeviceSignIn(LoginCase):
                 self.assertEqual(code, 1)
                 self.assertIn("the collector's sign-in answer has no usable", err)
                 for value in change.values():
-                    if isinstance(value, str):
+                    if isinstance(value, str) and value.strip():
                         self.assertNotIn(value, out + err)
                 self.assertEqual(self.requests, SIGN_IN_REQUESTS)
                 self.assertFalse(self.push.exists())
+
+    def test_a_user_code_may_hold_a_space(self):
+        page = {"device_code": "d" * 43, "verification_uri": "https://receiver.example/device",
+                "expires_in": 900, "interval": 5}
+        for code in ("WDJB MJHT", "W" * 64, "A"):
+            with self.subTest(code=code):
+                self.assertEqual(login._device_answer({**page, "user_code": code}).user_code, code)
 
     def test_a_loopback_page_may_be_plain_http(self):
         page = {
