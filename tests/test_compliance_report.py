@@ -552,6 +552,7 @@ class TestAuthorizationPrivacyAndDetectors(unittest.TestCase):
             ("apply_patch", patch_text.format("src/a.py"), "would_allow", "evaluated_at_report_time"),
             ("apply_patch", patch_text.format(".env"), "would_deny", "evaluated_at_report_time"),
             ("apply_patch", patch_text.format(long_path), "not_covered", "observed_value_complexity_exceeded"),
+            ("write", json.dumps({"file_path": ".env"}), "would_deny", "evaluated_at_report_time"),
             ("bash", "danger", "not_covered", "evaluated_at_report_time"),
         ):
             with self.subTest(arguments=arguments[:60]), tempfile.TemporaryDirectory() as directory:
@@ -564,7 +565,7 @@ class TestAuthorizationPrivacyAndDetectors(unittest.TestCase):
                 }))
                 context = _report(store, policy_path=str(policy))["authorization_timeline"][0]["authorization"]
                 self.assertEqual(context["decision"], decision)
-                self.assertIn(basis, context.values())
+                self.assertEqual(context["ordering"], basis)
 
     def test_policy_complexity_is_bounded_for_rules_and_observed_paths(self):
         with tempfile.TemporaryDirectory() as directory:
