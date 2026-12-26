@@ -4305,7 +4305,7 @@ agent-strace server [--port N] [--host HOST] [--storage DIR] [--auth-key KEY]
                      [--allow-host NAME] [--max-body-bytes N] [--dashboard]
 agent-strace server keygen
 ```
-Start a server-side event collector. See [server.md](server.md).
+Start a server-side event collector. See [server.md](server.md) and the [collector wire contract](collector-contract.md).
 
 | Flag | Description |
 |---|---|

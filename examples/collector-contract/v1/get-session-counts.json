@@ -1,0 +1,148 @@
+{
+  "name": "get-session-counts",
+  "summary": "GET /sessions/<id> returns event_count and max_seq, and a repeated line changes neither.",
+  "pending": "agent-strace server does not yet return event_count and max_seq, or store each (session, seq) once",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1"
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "event_count": 0,
+          "max_seq": 0
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson"
+        },
+        "ndjson": [
+          {
+            "event_type": "session_start",
+            "timestamp": 1767225600,
+            "event_id": "contract-e1",
+            "session_id": "contract-session-1",
+            "data": {
+              "source": "startup"
+            },
+            "seq": 1
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-e2",
+            "session_id": "contract-session-1",
+            "data": {
+              "tool_name": "Bash"
+            },
+            "seq": 2
+          },
+          {
+            "event_type": "tool_result",
+            "timestamp": 1767225602,
+            "event_id": "contract-e3",
+            "session_id": "contract-session-1",
+            "data": {
+              "tool_name": "Bash",
+              "status": "ok"
+            },
+            "seq": 3
+          }
+        ]
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "accepted": 3,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1"
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "event_count": 3,
+          "max_seq": 3
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson"
+        },
+        "ndjson": [
+          {
+            "event_type": "tool_result",
+            "timestamp": 1767225602,
+            "event_id": "contract-e3",
+            "session_id": "contract-session-1",
+            "data": {
+              "tool_name": "Bash",
+              "status": "ok"
+            },
+            "seq": 3
+          }
+        ]
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "accepted": 1,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1"
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "event_count": 3,
+          "max_seq": 3
+        }
+      }
+    }
+  ]
+}

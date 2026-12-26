@@ -1,0 +1,27 @@
+{
+  "name": "post-sessions-invalid-json",
+  "summary": "POST /sessions with a body that is not JSON is refused.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "text": "{not json"
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 # ADR-0012: Server-Side Event Collector
 
-**Status:** Accepted  
+**Status:** Accepted; amended by [ADR-0018](0018-collector-wire-contract.md)  
 **Date:** 2026-05  
 **Deciders:** Siddhant Khare
 
@@ -25,6 +25,9 @@ mode. Agents opt in by setting `AGENT_STRACE_ENDPOINT`.
 HTTP/JSON only (per ADR-0006). No gRPC, no WebSockets, no message queues.
 
 ### API
+
+[ADR-0018](0018-collector-wire-contract.md) replaces this table with the
+versioned wire contract in `docs/collector-contract.md`.
 
 | Method | Path | Description |
 |---|---|---|
