@@ -2953,7 +2953,9 @@ class TestDuplicateSafeEvents(_ContractServerCase):
         self.assert_envelope(reply, 500, "internal_error", "the collector could not read the session")
         self.assertNotIn(secret_path, json.dumps(reply[2]))
         self.assertIn("request read-1", stderr.getvalue())
-        self.assertIn(secret_path, stderr.getvalue())
+        # The cause as the server prints it. The error quotes the path with
+        # repr, which doubles each backslash in a Windows path.
+        self.assertIn(str(failure), stderr.getvalue())
 
 
 class TestEveryErrorStatusHasACode(unittest.TestCase):
