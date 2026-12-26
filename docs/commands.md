@@ -2314,7 +2314,8 @@ If the server cannot start, `record` prints `agent-strace: could not start the M
 ### `record-http`
 ```
 agent-strace record-http --url URL [--port N] [--name NAME] [--parent SESSION]
-                         [--ca-file FILE] [--allow-host NAME] [--no-redact]
+                         [--ca-file FILE] [--allow-host NAME] [--max-body-bytes N]
+                         [--no-redact]
 ```
 Capture an MCP server session over HTTP. Works with Streamable HTTP servers and with legacy SSE servers. Listens on `--port` (default: 5100) and proxies to `--url`.
 
@@ -2332,6 +2333,10 @@ For an `https://` URL the proxy verifies the server certificate and host name wi
 
 To refuse requests from web pages, the proxy answers 421 to a `Host` that is not `localhost`, an IP address or an `--allow-host` name, and 403 to an `Origin` that is not a page on `localhost`, a loopback address or an `--allow-host` name. It neither traces nor forwards these requests. If a client gets 421 because it connects by another name, such as `host.docker.internal` or a tunnel name, restart `record-http` with `--allow-host NAME` for that name.
 
+The proxy reads a `POST` body by the same rules as the [collector](server.md#request-body-limit), and decides from the headers before it reads any of the body. A `Content-Length` over `--max-body-bytes` (default: 16777216, which is 16 MiB) gets 413. A `POST` without `Content-Length`, or with `Transfer-Encoding` such as `chunked`, gets 411, and a `Content-Length` that is not decimal digits, or more than one `Content-Length` header, gets 400. A body that ends before `Content-Length` bytes arrive gets 400. The proxy closes the connection after each of these replies, prints a line on stderr, and neither traces nor forwards the request. Each reply, like the 421 and 403, is a JSON-RPC error with `"id": null` and code `-32600`, and its message is the collector's, with "this proxy" in the 413. The `Host` and `Origin` checks come first. A client that sends a larger body anyway gets 413, or a reset connection when the proxy closes it while the client is still sending. A body the proxy accepts is forwarded unchanged. Requests are handled concurrently, so the limit holds for each request, not for all of them together. While the proxy traces a request, it holds about three times the body in memory: with the default limit, one 16 MiB request takes about 48 MiB and 20 at once about 700 MiB, so size the limit with that in mind. `AGENT_STRACE_MAX_BODY_BYTES` sets the collector's limit, not this one.
+
+Each read and each write on the client's connection waits at most 60 seconds. A request that stops arriving for that long while the client keeps the connection open, such as a body short of its `Content-Length`, is dropped without a reply, and nothing is traced or forwarded. A client that stops reading a reply or an event stream is dropped once a write to it has waited that long, and the session records an `error` event. The proxy waits for the server without a limit, so a slow tool call, or an event stream that is quiet between events, is never cut.
+
 A `tracestate` header from the calling agent links this session as its child only when the caller's session is in the same trace store, and is ignored otherwise. If the parent session is gone when the proxy stops, the session is saved without the link and stderr says so. A linked session's depth is one more than its parent's, and a session linked later moves the sessions below it down with it. When the proxy stops it saves only its own counters and end time, so a link another proxy wrote to this session while it ran is kept.
 
 `--parent` and `AGENT_STRACE_PARENT_SESSION` work as in `record`. When either names no session, `record-http` prints `Parent session not found: <value>` and exits 1. It creates no session and starts no proxy.
@@ -2344,6 +2349,7 @@ A `tracestate` header from the calling agent links this session as its child onl
 | `--parent SESSION` | none | Link this session as a child of a parent session |
 | `--ca-file FILE` | system CA store | Trust a custom CA bundle for the HTTPS upstream. Replaces the system CA store. Requires an `https://` URL; a missing or unreadable file, or a file with no certificate, exits with code 2 before a session is created |
 | `--allow-host NAME` | none | Also accept requests whose `Host` is `NAME`, on any port, and requests from pages on `NAME`. Repeatable. For a client that connects by another name, such as `host.docker.internal` or a tunnel. Exact match, no wildcards |
+| `--max-body-bytes N` | `16777216` (16 MiB) | Largest `POST` body the proxy reads, in bytes: a whole number above 0. A larger `Content-Length` gets 413 before any of the body is read |
 | `--redact` | on | Strip secrets before writing to disk; kept for compatibility because this is now the default |
 | `--no-redact` | off | Disable automatic secret redaction |
 | `--verbose` | off | Print events to stderr during recording |

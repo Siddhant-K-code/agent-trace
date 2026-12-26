@@ -345,6 +345,7 @@ def cmd_record_http(args: argparse.Namespace) -> int:
             redact=args.redact,
             ca_file=args.ca_file or "",
             allowed_hosts=args.allow_host or (),
+            max_body_bytes=args.max_body_bytes,
         )
     except ValueError as exc:
         sys.stderr.write(f"record-http: {exc}\n")
@@ -3057,6 +3058,17 @@ def build_parser() -> argparse.ArgumentParser:
             "requests from pages on NAME (repeatable). Use it for a client "
             "that connects by another name, such as host.docker.internal or "
             "a tunnel. Exact match, no wildcards"
+        ),
+    )
+    p_record_http.add_argument(
+        "--max-body-bytes",
+        metavar="N",
+        dest="max_body_bytes",
+        type=max_body_bytes,
+        default=DEFAULT_MAX_BODY_BYTES,
+        help=(
+            "answer 413, without reading it, to a POST body over N bytes "
+            f"(default: {DEFAULT_MAX_BODY_BYTES}, which is 16 MiB)"
         ),
     )
 
