@@ -330,9 +330,10 @@ class TestFixtureFiles(unittest.TestCase):
 
     def test_docs_list_every_fixture(self):
         text = CONTRACT_DOC.read_text(encoding="utf-8")
+        listed = set(re.findall(r"^\| `([a-z0-9-]+)` \|", text, re.M))
         for fixture in load_fixtures():
             with self.subTest(fixture=fixture["name"]):
-                self.assertIn(f"`{fixture['name']}`", text)
+                self.assertIn(fixture["name"], listed)
 
 
 class TestMatcher(unittest.TestCase):

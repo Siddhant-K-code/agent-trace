@@ -1,0 +1,59 @@
+{
+  "name": "post-length-required",
+  "summary": "A POST with Transfer-Encoding, such as chunked, gets 411 and stores nothing.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson",
+          "Transfer-Encoding": "chunked"
+        }
+      },
+      "response": {
+        "status": 411,
+        "json": {
+          "error": {
+            "code": "length_required",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json",
+          "Transfer-Encoding": "chunked",
+          "Content-Length": "0"
+        }
+      },
+      "response": {
+        "status": 411,
+        "json": {
+          "error": {
+            "code": "length_required",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions"
+      },
+      "response": {
+        "status": 200,
+        "json": []
+      }
+    }
+  ]
+}

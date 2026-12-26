@@ -269,8 +269,11 @@ cannot make the collector hold more than the limit in memory.
 | A `Content-Length` that is not decimal digits, such as `-1`, `+5` or `0x10`, or more than one `Content-Length` header | `400` |
 | A body that ends before `Content-Length` bytes arrive | `400`, and no event in it is stored |
 
-Each reply is `{"error": "<message>"}`, and the collector closes the
-connection after it. The 413 message names the limit. The checks come after
+Each reply is `{"error": "<message>"}`, or the
+[error envelope](collector-contract.md#errors) with the code
+`payload_too_large`, `length_required` or `invalid_request` when the request
+sends `Agent-Strace-Contract: 1`. The collector closes the connection after
+it. The 413 message names the limit. The checks come after
 the `Origin` and `--auth-key` checks, so a request without the key still gets
 401 or 403 first. Send `Content-Length: 0` with a POST that has no body.
 

@@ -46,6 +46,13 @@ This is contract version **1**.
 - Clients are not browsers and never send `Origin`. A receiver may refuse a
   write that carries `Origin` with 403 `forbidden`. `agent-strace server`
   refuses every such POST.
+- A POST body needs one `Content-Length` of decimal digits; send
+  `Content-Length: 0` for an empty body. A request with `Transfer-Encoding`,
+  such as `chunked`, or without `Content-Length` gets 411 `length_required`.
+  A `Content-Length` that is not decimal digits, or more than one, gets 400
+  `invalid_request`. A body over the receiver's limit gets 413
+  `payload_too_large` before any of it is read. A receiver may close the
+  connection after any of these replies.
 
 ### Request headers
 
@@ -145,9 +152,11 @@ Unix time in seconds, or an invalid `seq`; [server.md](server.md#api-reference)
 lists the other limits of `agent-strace server`.
 
 - **`seq`** is the event's line number in the client's local `events.ndjson`,
-  counting from 1. It is a JSON integer from 1 to 2^53 − 1. A string, `0`, a
-  negative number, a fraction or a boolean makes the line refused. Clients
-  should not send `"seq": null`.
+  counting from 1. It is a JSON integer from 1 to 2^53 - 1, written with
+  digits only (`2`, not `2.0` or `2e0`). A string, `0`, a negative number, a
+  fraction or a boolean makes the line refused; a receiver may read `2.0` as
+  `2`, since some JSON parsers cannot tell them apart. Clients should not send
+  `"seq": null`.
 - A receiver stores each (`session_id`, `seq`) once. A line whose pair is
   already stored, from an earlier batch or earlier in the same batch, counts
   as accepted and is not stored again. A client can therefore resend a whole
@@ -284,13 +293,14 @@ request ID.
 
 | Code | Status | Meaning | Retry |
 |---|---|---|---|
-| `invalid_request` | 400 | The request is malformed or fails validation: not JSON, missing `session_id`, an invalid ID, a field of the wrong type, `DELETE /sessions` without `confirm=all` | No; fix the request |
+| `invalid_request` | 400 | The request is malformed or fails validation: not JSON, missing `session_id`, an invalid ID, a field of the wrong type, a `Content-Length` that is not decimal digits, `DELETE /sessions` without `confirm=all` | No; fix the request |
 | `session_unreadable` | 400 | The stored session cannot be served, such as a corrupt `meta.json` or events that name another session | No |
 | `unauthorized` | 401 | No key, or a key the receiver does not accept | No; fix the key |
 | `forbidden` | 403 | The key cannot do this, or the request came from a browser | No |
 | `not_found` | 404 | No such session for this key, or no such path | No |
 | `method_not_allowed` | 405 | The path exists but not with this method | No |
 | `conflict` | 409 | The request conflicts with what is stored, such as a change of `tenant_id` | No |
+| `length_required` | 411 | A POST without `Content-Length`, or with `Transfer-Encoding` such as `chunked` | No; resend with `Content-Length` |
 | `payload_too_large` | 413 | The body is over the receiver's limit; send smaller batches | After splitting |
 | `rate_limited` | 429 | Too many requests | After `retry_after` |
 | `quota_exceeded` | 429 | The caller's quota, such as sessions per day or storage, is used up | After `retry_after` |
@@ -342,7 +352,10 @@ To run a fixture:
 2. For each step in order, send the request. Its headers are
    `request_headers` with the step's `headers` on top; a step header set to
    `null` is not sent. The body is `json` (one JSON value), `ndjson` (each item
-   as one line ending in `\n`), `text` (sent as is) or nothing.
+   as one line ending in `\n`), `text` (sent as is) or nothing. Send
+   `Content-Length` for the body yourself, except when the step sets
+   `Content-Length` or `Transfer-Encoding`: then send its headers and its
+   body bytes exactly as given, without framing the body.
 3. Check the response:
     - `status` is equal.
     - Each header in `headers` appears once and matches.
@@ -388,6 +401,9 @@ receivers run every fixture.
 | `post-sessions-ignores-counts` | `event_count` and `max_seq` cannot be set |
 | `post-events-batch` | A batch is stored, and read back with `seq` |
 | `post-events-partial` | 202 when some lines are refused |
+| `post-length-required` | 411 for a POST with `Transfer-Encoding` |
+| `post-payload-too-large` | 413 for a `Content-Length` over the limit, before the body is read |
+| `post-invalid-content-length` | 400 for a `Content-Length` that is not decimal digits |
 | `post-events-duplicate-seq` | A repeated (`session_id`, `seq`) is accepted once |
 | `post-events-invalid-seq` | A `seq` that is not an integer from 1 is refused |
 | `get-sessions-list` | `GET /sessions` |
@@ -412,12 +428,22 @@ python -m unittest discover -s tests -p 'test_collector_contract.py' -v
 
 | Part | Status | Fixtures skipped |
 |---|---|---|
-| Store each (`session_id`, `seq`) once; refuse an invalid `seq` | Pending: today every line is stored, and `seq` is kept as sent | `post-events-duplicate-seq`, `post-events-invalid-seq` |
+| Store each (`session_id`, `seq`) once | Pending: today every line is stored | `post-events-duplicate-seq` |
+| Refuse a `seq` that is not an integer from 1 | Pending: today `seq` is kept as sent, whatever its value | `post-events-invalid-seq` |
 | `event_count` and `max_seq` on `GET /sessions/<id>` | Pending | `get-session-counts`, `post-sessions-ignores-counts` |
-| `DELETE /sessions/<id>` and `DELETE /sessions` | Pending: today http.server answers 501 | `delete-session`, `delete-sessions`, `delete-requires-auth` |
+| `DELETE /sessions/<id>` and `DELETE /sessions` | Pending: today it answers 501 `not_implemented` | `delete-session`, `delete-sessions`, `delete-requires-auth` |
 | Contract session fields on update | Pending: a create stores them, an update ignores them | `post-sessions-contract-fields-update` |
 
 It also keeps the older error body for requests without
 `Agent-Strace-Contract`, and keeps `seq` and the contract session fields in
 `events.ndjson` and `meta.json` as sent. Trace schema v1 does not list them,
 so `agent-strace validate` reports such a session as `schema_invalid`.
+
+Its Python `http.server` base answers a few errors before it has read the
+request headers, so it cannot see `Agent-Strace-Contract` and sends an HTML
+page instead of the envelope: 400 for a malformed request line, 414 for a
+request line over 64 KiB, 431 for a header line that is too long or too many
+headers, and 505 for an HTTP version of 2.0 or later. An HTTP/0.9 request has
+no headers, so it gets the older body too. Every other error, the 501 for a
+method it does not serve (such as `PUT`) included, uses the envelope when the
+request named the contract.

@@ -1,6 +1,6 @@
 # ADR-0018: Collector Wire Contract v1
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12
 **Deciders:** Siddhant Khare
 
@@ -46,7 +46,10 @@ The existing body, `{"error": "<message>"}`, is documented in `server.md` and
 read by the dashboard page. Changing its type would break those readers, so
 `agent-strace server` sends the envelope only to a request with
 `Agent-Strace-Contract: 1` and keeps the old body otherwise. Status codes do
-not depend on the header. A storage failure in `POST /sessions` becomes 500
+not depend on the header. The errors that `http.server` sends itself after
+it has read the headers, such as 501 for a method without a handler, use the
+envelope too; the few it sends before, such as 414, cannot see the header and
+keep its HTML page. A storage failure in `POST /sessions` becomes 500
 `internal_error` with a generic message instead of 400 with the error text,
 which could name the storage path.
 
