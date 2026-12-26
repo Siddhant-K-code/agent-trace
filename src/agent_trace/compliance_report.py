@@ -920,13 +920,18 @@ def _authorization(
             "call_before_request_before_decision", None,
         )
     if policy is not None:
-        _, arguments = _tool_data(event)
+        tool_name, arguments = _tool_data(event)
         observed_values = [
             str(arguments.get(key) or "")
             for key in ("file_path", "path", "pattern", "command")
         ]
         safe_event = copy.copy(event)
-        safe_event.data = {"tool_name": _tool_data(event)[0], "arguments": arguments}
+        raw = event.data.get("arguments")
+        # A patch can be stored as plain text, which still names its files.
+        safe_event.data = {
+            "tool_name": tool_name,
+            "arguments": raw if isinstance(raw, str) else arguments,
+        }
         observed_values.extend(edited_paths(safe_event))
         if any(
             len(value) > 8192
