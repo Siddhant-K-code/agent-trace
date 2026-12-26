@@ -550,6 +550,10 @@ _ESCAPED_SPACES = ("\\n", "\\r", "\\t")
 _OPTION_PREFIXES = ("--", "-D")
 _OPTION_AFTER = " \t\r\n\"'`="
 _LINE_PREFIX = re.compile(r"(?:[ \t]*" + _PEM_NUMBER + r")?[+-]?")
+# The last characters a line number can end in: a tab or an arrow, real or
+# JSON-escaped (\t, \u2192). A diff marker after anything else does not
+# follow a line number, so it needs no look for the start of its line.
+_NUMBER_ENDS = "\t\u2192t2"
 # The characters that can end a line prefix or an _ASSIGNMENT_LEAD, besides
 # the escapes in _ESCAPED_SPACES and an escaped arrow.
 _LEAD_ENDS = " \t\r\n\u2192+-=\"'"
@@ -687,7 +691,16 @@ def _name_start(text: str, end: int, chars: str) -> int | None:
         or (start > 1 and text.startswith(_ESCAPED_SPACES, start - 2))
     ):
         start += 2
-    elif text.startswith("-", start) and _starts_line(text, start, _LINE_PREFIX):
+    elif text.startswith("-", start) and (
+        start == 0
+        or text[start - 1] in "\r\n"
+        or (start > 1 and text.startswith(("\\n", "\\r"), start - 2))
+        or (text[start - 1] in _NUMBER_ENDS and _starts_line(text, start + 1, _LINE_PREFIX))
+    ):
+        # A diff marker with only a line number before it on its line, so the
+        # name starts its line and _stands_alone takes it. A line number ends
+        # in one of _NUMBER_ENDS, so after any other character the start of
+        # the line is not looked for.
         start += 1
     if start == end or end - start > _NAME_LENGTH or text[start] not in _NAME_FIRST:
         return None
@@ -803,9 +816,12 @@ def _stands_alone(text: str, start: int, name: str, floor: int) -> bool:
     ends. A lead inside that value, as the end of TOKEN=***--set, is gone once
     the value is redacted, so a second run would read the name differently.
     """
-    if start > 1 and text.startswith(_OPTION_PREFIXES, start - 2):
-        # _name_start read the name after an option prefix: a "-" is a name
-        # character, so it stops just after one only when it skipped it.
+    if (start > 1 and text.startswith(_OPTION_PREFIXES, start - 2)) or (
+        start > 0 and text[start - 1] == "-"
+    ):
+        # _name_start read the name after an option prefix, or after a diff
+        # marker that only a line prefix comes before: a "-" is a name
+        # character, so the name stops just after one only when it skipped it.
         return True
     before = text[start - 1] if start else "\n"
     escaped = text.endswith(_ESCAPED_SPACES, 0, start)
