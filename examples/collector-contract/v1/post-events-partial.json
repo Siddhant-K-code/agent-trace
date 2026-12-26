@@ -1,0 +1,65 @@
+{
+  "name": "post-events-partial",
+  "summary": "Lines are stored or refused one by one; a batch with a refused line answers 202.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson"
+        },
+        "text": "{\"event_type\":\"session_start\",\"timestamp\":1767225600,\"event_id\":\"contract-e1\",\"session_id\":\"contract-session-1\",\"data\":{\"source\":\"startup\"},\"seq\":1}\nnot json\n{\"event_type\":\"tool_call\",\"timestamp\":1767225601,\"event_id\":\"contract-bad\",\"session_id\":\"contract-session-1\",\"data\":[\"not\",\"an\",\"object\"]}\n"
+      },
+      "response": {
+        "status": 202,
+        "json": {
+          "accepted": 1,
+          "errors": 2
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1/events"
+      },
+      "response": {
+        "status": 200,
+        "ndjson": [
+          {
+            "event_type": "session_start",
+            "timestamp": 1767225600,
+            "event_id": "contract-e1",
+            "session_id": "contract-session-1",
+            "data": {
+              "source": "startup"
+            },
+            "seq": 1
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "name": "post-sessions-create",
+  "summary": "POST /sessions creates a session that GET /sessions/<id> reads back.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent",
+          "tool_calls": 0
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1"
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      }
+    }
+  ]
+}

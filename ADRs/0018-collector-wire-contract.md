@@ -1,0 +1,99 @@
+# ADR-0018: Collector Wire Contract v1
+
+**Status:** Proposed
+**Date:** 2026-12
+**Deciders:** Siddhant Khare
+
+Amends [ADR-0012](0012-server-side-event-collector.md).
+
+## Context
+
+ADR-0012 added `agent-strace server` with a short API table. Since then the
+server gained a key, `GET /sessions/<id>`, tenant rules and many validation
+rules, and the clients grew too: the hook commands, the Python integrations,
+`watch --stream-to` and `org-report --endpoint`. The API lives in
+`docs/server.md` prose and in `server.py`, so:
+
+- Another collector, in any language, cannot tell which behavior is the
+  contract and which is an accident of `http.server`.
+- Errors are `{"error": "<message>"}`. A client can only act on the status,
+  and messages can carry details of the server, such as a storage path.
+- Nothing ties a client's failed request to a line in the server's log.
+- A client that resends a batch after a timeout stores its events twice. It
+  cannot confirm that an upload arrived complete.
+
+## Decision
+
+Write the contract down as version 1 in `docs/collector-contract.md`, with
+JSON fixtures in `examples/collector-contract/v1/` that any language can run.
+`tests/test_collector_contract.py` runs them against `agent-strace server`.
+
+### Versioning
+
+- Clients send `Agent-Strace-Contract: 1`; receivers send the same header on
+  every response.
+- Version 1 grows by adding: optional fields, endpoints and error codes.
+  Removing, renaming or retyping a field needs version 2.
+
+### Error envelope
+
+`{"error": {"code", "message", "request_id", "retry_after"}}` with a fixed
+list of public codes, each with one HTTP status. `code` and `request_id` are
+always there; clients act on `code` and never parse `message`. Errors carry
+no internal details.
+
+The existing body, `{"error": "<message>"}`, is documented in `server.md` and
+read by the dashboard page. Changing its type would break those readers, so
+`agent-strace server` sends the envelope only to a request with
+`Agent-Strace-Contract: 1` and keeps the old body otherwise. Status codes do
+not depend on the header. A storage failure in `POST /sessions` becomes 500
+`internal_error` with a generic message instead of 400 with the error text,
+which could name the storage path.
+
+### Request IDs and trace context
+
+Every response carries `X-Request-Id`: the client's when it is 1 to 128 safe
+characters, a new one otherwise. A `traceparent` is accepted and never fails
+a request. The ID is checked before it is echoed, so a reply never carries an
+unchecked header value.
+
+### Duplicate-safe uploads and counts
+
+Each event carries `seq`, its line number in the client's local file. A
+receiver stores each (session, `seq`) once and counts a repeat as accepted,
+so a client can resend a batch. `GET /sessions/<id>` returns `event_count` and
+`max_seq`, so a client can confirm an upload before it changes anything
+locally.
+
+### Deletion
+
+`DELETE /sessions/<id>` deletes one session. `DELETE /sessions` deletes every
+session the key can list and needs `?confirm=all`, because the server treats
+`/sessions/` as `/sessions` and an empty ID must not delete everything.
+
+### Session fields
+
+`upload_tier`, `research_opt_in`, `local_chain_ok`, `sanitizer` and
+`sanitizer_version` are new optional fields. Nothing is renamed or removed.
+
+### Pending parts
+
+Fixtures for behavior `agent-strace server` does not have yet are marked
+`pending` and skipped: duplicate-safe `seq`, the counts, the DELETE endpoints
+and storing the new session fields on update. Each follow-up removes the mark
+from its fixtures.
+
+## Consequences
+
+- A collector in any language can test itself against the fixtures, with a
+  small runner that the fixture format makes simple.
+- Clients written for the contract handle both error bodies until every
+  collector they talk to sends the envelope.
+- `seq` and the new session fields are wire fields. Trace schema v1, which
+  describes the files on disk, does not list them. `agent-strace server`
+  keeps them in the stored records as sent, so `agent-strace validate`
+  reports those sessions as `schema_invalid` until the schema or the storage
+  changes.
+- The contract and its fixtures change together. A test fails when the error
+  codes in the doc, the manifest and the server disagree, or when the doc
+  leaves out a fixture.

@@ -1,0 +1,44 @@
+{
+  "name": "unknown-route",
+  "summary": "A path that is not in the contract answers 404.",
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/contract/no-such-route"
+      },
+      "response": {
+        "status": 404,
+        "json": {
+          "error": {
+            "code": "not_found",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/contract/no-such-route",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {}
+      },
+      "response": {
+        "status": 404,
+        "json": {
+          "error": {
+            "code": "not_found",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    }
+  ]
+}
