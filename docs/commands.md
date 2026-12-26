@@ -4302,7 +4302,7 @@ The header counts only the sessions with prompt or model content. A session with
 ### `server`
 ```
 agent-strace server [--port N] [--host HOST] [--storage DIR] [--auth-key KEY]
-                     [--allow-host NAME] [--dashboard]
+                     [--allow-host NAME] [--max-body-bytes N] [--dashboard]
 agent-strace server keygen
 ```
 Start a server-side event collector. See [server.md](server.md).
@@ -4315,6 +4315,9 @@ Start a server-side event collector. See [server.md](server.md).
 | `--dashboard` | Serve the session list and evidence review at `/`; non-loopback binding requires `--auth-key` |
 | `--auth-key KEY` | Require `Authorization: Bearer KEY` on all requests (also read from `AGENT_STRACE_AUTH_KEY`) |
 | `--allow-host NAME` | Also accept GET requests whose `Host` is `NAME`, on any port. Repeatable. For a tunnel, forwarded port or reverse proxy that passes its own name. Exact match, no wildcards. No effect with `--auth-key` or on a non-loopback bind |
+| `--max-body-bytes N` | Largest POST body the server reads, in bytes: a whole number above 0 (default: `$AGENT_STRACE_MAX_BODY_BYTES`, else 16777216, which is 16 MiB). A larger `Content-Length` gets 413 before any of the body is read |
+
+A POST without `Content-Length`, or with `Transfer-Encoding` such as `chunked`, gets 411, and a `Content-Length` that is not decimal digits gets 400. The server closes the connection after each of these replies ([server.md](server.md#request-body-limit)).
 
 To refuse requests from web pages, the server answers 403 to any POST with an `Origin` header and, on a loopback bind without `--auth-key`, to any GET whose `Host` is not `localhost`, an IP address or an `--allow-host` name ([server.md](server.md#local-evidence-review)).
 

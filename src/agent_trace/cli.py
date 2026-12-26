@@ -141,7 +141,7 @@ from .health import cmd_health
 from .external_evidence import add_external_arguments
 from .review_note import NOTES_REF, add_note_arguments, cmd_verify_note
 from .sample import cmd_sample
-from .server import allowed_host_name, cmd_server
+from .server import DEFAULT_MAX_BODY_BYTES, allowed_host_name, cmd_server, max_body_bytes
 from .validation import cmd_validate
 from .watch import cmd_watch
 from .why import cmd_why
@@ -4368,6 +4368,18 @@ def build_parser() -> argparse.ArgumentParser:
             "(repeatable). Use it for a tunnel or proxy that passes its own "
             "name. Exact match, no wildcards. No effect with --auth-key or "
             "when the server listens on a non-loopback address"
+        ),
+    )
+    p_server.add_argument(
+        "--max-body-bytes",
+        metavar="N",
+        dest="max_body_bytes",
+        type=max_body_bytes,
+        default=None,
+        help=(
+            "answer 413, without reading it, to a POST body over N bytes "
+            "(default: $AGENT_STRACE_MAX_BODY_BYTES, "
+            f"else {DEFAULT_MAX_BODY_BYTES}, which is 16 MiB)"
         ),
     )
     # The server has no SSO. These flags from #163 stay accepted but hidden, so
