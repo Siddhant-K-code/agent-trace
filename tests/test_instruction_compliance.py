@@ -715,6 +715,73 @@ class HookRecordedComplianceTests(unittest.TestCase):
 
         self.assertEqual(self._actions(report), {"write-notes": self.MET})
 
+    def _patch_report(self, events, *expected):
+        """Analyze a session that loads the instruction and skill, then has *events*."""
+        return self._analyze(
+            [self._session(
+                str(self.root),
+                _call(1, "agents", "view", {"path": self._path("AGENTS.md")}),
+                _call(2, "skill", "skill", {"skill": "release-notes"}),
+                *events,
+            )],
+            *expected,
+        )
+
+    MOVE = (
+        "*** Begin Patch\n*** Update File: docs/OLD_NOTES.md\n*** Move to: RELEASE_NOTES.md\n"
+        "@@\n-a\n+b\n*** End Patch\n"
+    )
+
+    def _patch_shapes(self, text):
+        """Return ``(label, call)`` for each stored shape of a patch call that sends *text*."""
+        return (
+            ("whole arguments", _call(3, "patch", "apply_patch", text)),
+            ("hooked Codex command string", _call(3, "patch", "apply_patch", {"command": text})),
+            ("hooked Codex command list", _call(3, "patch", "apply_patch", {"command": ["apply_patch", text]})),
+            ("apply_patch patchText", _call(3, "patch", "apply_patch", {"patchText": text})),
+            ("OpenCode patch patchText", _call(3, "patch", "patch", {"patchText": text})),
+            ("tool name under tool", _event(
+                EventType.TOOL_CALL, 3, "patch", tool="patch", arguments={"patchText": text},
+            )),
+        )
+
+    def test_every_patch_shape_writes_both_ends_of_a_move(self):
+        for label, call in self._patch_shapes(self.MOVE):
+            with self.subTest(label):
+                report = self._patch_report(
+                    [call],
+                    ActionExpectation("write-notes", "file_write", path="RELEASE_NOTES.md"),
+                    ActionExpectation("write-old", "file_write", path="docs/OLD_NOTES.md"),
+                    ActionExpectation("read-notes", "file_read", path="RELEASE_NOTES.md"),
+                )
+                self.assertEqual(self._actions(report), {
+                    "write-notes": self.MET, "write-old": self.MET, "read-notes": self.MISSING,
+                })
+
+    def test_a_list_command_writes_only_for_a_patch_tool(self):
+        listed = {"command": ["apply_patch", self.MOVE]}
+        write = ActionExpectation("write-notes", "file_write", path="RELEASE_NOTES.md")
+        report = self._patch_report([_call(3, "patch", "apply_patch", listed)], write)
+        self.assertEqual(self._actions(report), {"write-notes": self.MET})
+        for tool in ("Bash", "shell", "exec_command", "Write"):
+            with self.subTest(tool=tool):
+                report = self._patch_report([_call(3, "patch", tool, listed)], write)
+                self.assertEqual(self._actions(report), {"write-notes": self.MISSING})
+
+    def test_a_failed_or_declined_patch_is_still_a_recorded_write(self):
+        # The report is evidence of recorded actions, so the call counts
+        # whatever its result says, as audit reads it.
+        write = ActionExpectation("write-notes", "file_write", path="RELEASE_NOTES.md")
+        for label, outcome in (("failed", {"is_error": True}), ("declined", {"declined": True})):
+            for shape, call in self._patch_shapes(self.MOVE):
+                with self.subTest(label, shape=shape):
+                    result = TraceEvent(
+                        event_type=EventType.TOOL_RESULT, timestamp=T0 + 4,
+                        event_id="patch-result", parent_id="patch", data=outcome,
+                    )
+                    report = self._patch_report([call, result], write)
+                    self.assertEqual(self._actions(report), {"write-notes": self.MET})
+
     def test_notebook_edit_writes_its_notebook(self):
         report = self._analyze(
             [self._session(

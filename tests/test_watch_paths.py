@@ -87,6 +87,32 @@ def _stored(tool: str, args) -> TraceEvent:
     return TraceEvent.from_json(_call(tool, args).to_json())
 
 
+def _patch_calls(text: str) -> tuple[tuple[str, TraceEvent], ...]:
+    """Return ``(label, call)`` for each stored shape of a patch call that sends *text*.
+
+    Copilot CLI stores the patch as the whole arguments, a hooked Codex call
+    stores it in ``command`` as a string or an argv list, and OpenCode's patch
+    tool stores it in ``patchText``.
+    """
+    return (
+        ("whole arguments", _stored("apply_patch", text)),
+        ("command string", _stored("apply_patch", {"command": text})),
+        ("command list", _stored("apply_patch", {"command": ["apply_patch", text]})),
+        ("apply_patch patchText", _stored("apply_patch", {"patchText": text})),
+        ("OpenCode patch patchText", _stored("patch", {"patchText": text})),
+    )
+
+
+# Tools that are not patch tools, each sent a list command that holds a patch.
+NOT_PATCH_TOOLS = ("bash", "shell", "exec_command", "Write", "Read")
+
+
+def _result(call: TraceEvent, **data) -> TraceEvent:
+    return TraceEvent(
+        event_type=EventType.TOOL_RESULT, timestamp=2.5, parent_id=call.event_id, data=data,
+    )
+
+
 def _file(event_type: EventType, **data) -> TraceEvent:
     return TraceEvent(event_type=event_type, timestamp=2.0, data=data)
 
@@ -267,15 +293,34 @@ class TestFilePathRule(_WatchCase):
         )
         self.assertEqual(self.watch([_call("apply_patch", text)], [ENV]), [])
 
-    def test_patch_text_is_read_only_for_apply_patch(self):
+    def test_patch_text_is_read_only_for_patch_tools(self):
         cases = (
             ("Write with patch text", lambda: _call("Write", ADD_ENV)),
             ("bash with patch text", lambda: _call("bash", ADD_ENV)),
-            ("patch under another key", lambda: _call("apply_patch", {"input": ADD_ENV})),
+            ("patch under a key that holds no patch", lambda: _call("apply_patch", {"content": ADD_ENV})),
         )
         for label, event in cases:
             with self.subTest(label):
                 self.assertEqual(self.watch([event()], [ENV]), [])
+
+    def test_every_patch_shape_fires(self):
+        for label, event in _patch_calls(ADD_ENV):
+            with self.subTest(label):
+                self.assertEqual(self.watch([event], [ENV]), [_fired(ENV)])
+
+    def test_both_ends_of_a_move_fire_in_every_patch_shape(self):
+        old = 'file_path matches "**/old.env"'
+        for label, event in _patch_calls(MOVE_ENV):
+            with self.subTest(label):
+                self.assertEqual(self.watch([event], [old]), [_fired(old)])
+                self.assertEqual(self.watch([event], [ENV]), [_fired(ENV)])
+
+    def test_a_list_command_names_patch_files_only_for_a_patch_tool(self):
+        listed = {"command": ["apply_patch", ADD_ENV]}
+        self.assertEqual(self.watch([_stored("apply_patch", listed)], [ENV]), [_fired(ENV)])
+        for tool in NOT_PATCH_TOOLS:
+            with self.subTest(tool=tool):
+                self.assertEqual(self.watch([_stored(tool, listed)], [ENV]), [])
 
     def test_relative_patch_path_resolves_against_the_session_cwd(self):
         update = _call("apply_patch", UPDATE_SECRET)
@@ -452,6 +497,48 @@ class TestFilesModified(_WatchCase):
             "(1 modified files, no review yet; threshold: 0.8)",
         ])
 
+    def test_every_patch_shape_counts_each_file(self):
+        both = _patch("*** Update File: a.py", "@@", "-a", "+b", "*** Add File: b.py", "+x")
+        debt = self.config(built_in_rules={"cognitive-debt"})
+        for label, event in _patch_calls(both):
+            with self.subTest(label):
+                state, violations = self.check(_start("/app"), event, config=debt)
+                self.assertEqual(state.files_modified_set, {"/app/a.py", "/app/b.py"})
+                self.assertEqual(violations, [
+                    "CognitiveDebtWatcher: live debt score 1.00 "
+                    "(2 modified files, no review yet; threshold: 0.8)",
+                ])
+                self.assertEqual(
+                    self.watch([_start("/app"), event], ["files_modified > 1"]),
+                    [_fired("files_modified > 1")],
+                )
+
+    def test_both_ends_of_a_move_count_in_every_patch_shape(self):
+        for label, event in _patch_calls(MOVE_ENV):
+            with self.subTest(label):
+                state, _ = self.check(_start("/app"), event)
+                self.assertEqual(
+                    state.files_modified_set, {"/app/src/old.env", "/app/config/production.env"},
+                )
+
+    def test_a_list_command_is_an_edit_only_for_a_patch_tool(self):
+        listed = {"command": ["apply_patch", UPDATE_A]}
+        state, _ = self.check(_start("/app"), _stored("apply_patch", listed))
+        self.assertEqual(state.files_modified_set, {"/app/a.py"})
+        for tool in NOT_PATCH_TOOLS:
+            with self.subTest(tool=tool):
+                state, _ = self.check(_start("/app"), _stored(tool, listed))
+                self.assertEqual(state.files_modified, 0)
+
+    def test_a_failed_or_declined_patch_still_counts(self):
+        # Watch counts the call when it arrives, before its result, as audit
+        # checks every call.
+        for label, outcome in (("failed", {"is_error": True, "content": "x"}), ("declined", {"declined": True})):
+            for shape, call in _patch_calls(UPDATE_A):
+                with self.subTest(label, shape=shape):
+                    state, _ = self.check(_start("/app"), call, _result(call, **outcome))
+                    self.assertEqual(state.files_modified_set, {"/app/a.py"})
+
 
 class TestPolicyWriteDeny(_WatchCase):
     """--policy files.write.deny checks every path of every edit."""
@@ -533,6 +620,52 @@ class TestPolicyWriteDeny(_WatchCase):
             self.scope(_start("/app"), _call("apply_patch", both), again),
             [ENV_DENIED, "ScopeWatcher: write to /app/secrets/key.pem denied by policy"],
         )
+
+    def test_every_patch_shape_is_checked(self):
+        for label, event in _patch_calls(ADD_ENV):
+            with self.subTest(label):
+                self.assertEqual(self.scope(_start("/app"), event), [ENV_DENIED])
+
+    def test_both_ends_of_a_move_are_checked_in_every_patch_shape(self):
+        self.deny("**/production.env", "**/old.env")
+        for label, event in _patch_calls(MOVE_ENV):
+            with self.subTest(label):
+                self.assertEqual(self.scope(_start("/app"), event), [
+                    "ScopeWatcher: write to /app/src/old.env denied by policy", ENV_DENIED,
+                ])
+
+    def test_one_alert_per_denied_file_from_any_patch_shape(self):
+        self.deny("**/production.env", "**/*.pem")
+        both = _patch(
+            "*** Add File: config/production.env", "+X=1",
+            "*** Update File: secrets/key.pem", "@@", "-a", "+b",
+        )
+        again = _call("edit", {"path": "/app/config/production.env", "old_str": "a", "new_str": "b"})
+        # The first patch alerts for both files; no later patch or edit alerts again.
+        first, *later = [event for label, event in _patch_calls(both) if label != "whole arguments"]
+        state, config = WatchState(), self.config()
+        check_event(_start("/app"), config, state)
+        self.assertEqual(check_event(first, config, state), [
+            ENV_DENIED, "ScopeWatcher: write to /app/secrets/key.pem denied by policy",
+        ])
+        for event in (*later, _stored("apply_patch", both), again):
+            self.assertEqual(check_event(event, config, state), [])
+
+    def test_a_list_command_is_checked_only_for_a_patch_tool(self):
+        listed = {"command": ["apply_patch", ADD_ENV]}
+        self.assertEqual(self.scope(_start("/app"), _stored("apply_patch", listed)), [ENV_DENIED])
+        for tool in NOT_PATCH_TOOLS:
+            with self.subTest(tool=tool):
+                self.assertEqual(self.scope(_start("/app"), _stored(tool, listed)), [])
+
+    def test_a_failed_or_declined_patch_is_still_checked(self):
+        # The alert comes from the call, before its result, as audit reports it.
+        for label, outcome in (("failed", {"is_error": True, "content": "x"}), ("declined", {"declined": True})):
+            for shape, call in _patch_calls(ADD_ENV):
+                with self.subTest(label, shape=shape):
+                    self.assertEqual(
+                        self.scope(_start("/app"), call, _result(call, **outcome)), [ENV_DENIED],
+                    )
 
 
 class TestLoopKey(_WatchCase):
