@@ -53,6 +53,7 @@ nav = [
     "session-review-projection.md",
     "v1-workflow.md",
     "trace-schema.md",
+    "atif.md",
     "representative-fixture.md",
     "releases.md",
   ] },

@@ -995,8 +995,55 @@ def _export_ocsf(
     return 0
 
 
+def _export_atif(
+    args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
+    *, anonymize: bool,
+) -> int:
+    """Write the session as an ATIF v2.0 trajectories document, to --output or stdout."""
+    from .atif_export import SCHEMA_VERSION, RecordTooLarge, session_to_atif, summary_lines
+
+    # Step folding reads each event's data, and tool pairing and step times
+    # read each event's timestamp, so a session with non-object data or an
+    # unusable timestamp is refused in one line, as ocsf refuses it.
+    require_object_event_data(events, session_id=session_id)
+    require_usable_timestamps(events)
+    meta = store.load_meta(session_id)
+    if anonymize:
+        from .anonymize import anonymize_meta, anonymize_session
+
+        config = getattr(args, "anonymize_config", None)
+        events, result = anonymize_session(store, session_id, config)
+        meta = SessionMeta.from_json(json.dumps(anonymize_meta(store, session_id, result, config)))
+    try:
+        raw, summary = session_to_atif(events, meta, session_id=session_id, anonymized=anonymize)
+    except RecordTooLarge as exc:
+        # The document is built before anything is written, so nothing is.
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+    output_path = getattr(args, "output", "") or ""
+    if output_path:
+        try:
+            with open(output_path, "wb") as f:
+                f.write(raw)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(f"ATIF ({SCHEMA_VERSION}) trajectories written to {output_path}\n")
+    else:
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            sys.stdout.flush()
+            buffer.write(raw)
+            buffer.flush()
+        else:
+            sys.stdout.write(raw.decode("utf-8"))
+        sys.stderr.write(f"ATIF ({SCHEMA_VERSION}) trajectories written to stdout\n")
+    sys.stderr.write(summary_lines(summary))
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
-    """Export a session to JSON, CSV, OTLP, OCSF, a gh-aw aw_session file or an AutoFA row."""
+    """Export a session to JSON, CSV, OTLP, OCSF, ATIF, a gh-aw aw_session file or an AutoFA row."""
     # Check --endpoint, --header, --protocol, --agent-id and the window
     # flags before routing and before anything is read or written, so a bad
     # value costs one line and exit status 1.
@@ -1040,10 +1087,12 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     # Route to anonymized export when --anonymize is set
     anonymize = getattr(args, "anonymize", False)
-    anonymize_ocsf = (
-        anonymize and getattr(args, "format", "") == "ocsf" and not getattr(args, "dry_run", False)
+    # These formats anonymize the events and write their own format.
+    anonymize_here = (
+        anonymize and getattr(args, "format", "") in ("ocsf", "atif")
+        and not getattr(args, "dry_run", False)
     )
-    if anonymize and not anonymize_ocsf:
+    if anonymize and not anonymize_here:
         if getattr(args, "format", "") in ("aw-session", "autofa"):
             sys.stderr.write(
                 f"--anonymize is not used with --format {args.format}; "
@@ -1080,7 +1129,9 @@ def cmd_export(args: argparse.Namespace) -> int:
     if args.format == "autofa":
         return _export_autofa(args, store, session_id, events)
     if args.format == "ocsf":
-        return _export_ocsf(args, store, session_id, events, anonymize=anonymize_ocsf)
+        return _export_ocsf(args, store, session_id, events, anonymize=anonymize_here)
+    if args.format == "atif":
+        return _export_atif(args, store, session_id, events, anonymize=anonymize_here)
 
     if args.format in ("json", "csv", "ndjson"):
         output_path = getattr(args, "output", "") or ""
@@ -3047,13 +3098,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = sub.add_parser("export", help="export a session")
     p_export.add_argument("session_id", nargs="?", help="session ID or prefix")
     p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
-                                               "ocsf", "aw-session", "autofa"],
+                                               "ocsf", "aw-session", "autofa", "atif"],
                           default="json",
                           help="output format (temporal preserves an upstream activity parent span; ocsf "
                                "writes commands, file changes and tool calls as OCSF 1.10.0 JSON lines "
                                "for a SIEM; aw-session "
                                "writes a gh-aw Unified Agent Session file for gh aw graders run; autofa, "
-                               "experimental, writes one row of NVIDIA AutoFA's trajectory JSONL)")
+                               "experimental, writes one row of NVIDIA AutoFA's trajectory JSONL; atif "
+                               "writes an ATIF v2.0 trajectories document, .atif.jsonl)")
     p_export.add_argument("--label", choices=["pass", "fail"], default=None,
                           help="with --format autofa: the session's outcome, written as is_correct and "
                                "reward (pass is true and 1.0, fail is false and 0.0); without it AutoFA "
@@ -3118,8 +3170,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
-                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session and autofa default "
-                               "to stdout; "
+                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa and atif "
+                               "default to stdout; "
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",
