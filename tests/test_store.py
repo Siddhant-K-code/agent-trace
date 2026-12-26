@@ -2368,14 +2368,21 @@ class TestEventIndex(unittest.TestCase):
         stream = index.read(self.path)
         self.assertEqual((stream.event_count, stream.max_seq), (3, 5))
         self.assertTrue(stream.holds(3))
-        # The other stream is dropped; this one stays, over the limit.
         self.assertEqual((len(index), index.runs), (1, 3))
+        # The next line of the batch reads only what was appended.
         self.append(self.path, seq_line(7) + "\n")
-        stream, parsed = self.counted_reads(index, self.path)
-        self.assertEqual((parsed, stream.event_count), (1, 4))
-        # Reading another stream drops it.
+        self.assertEqual(self.counted_reads(index, self.path)[1], 1)
+
+    def test_reading_another_stream_drops_one_over_the_limit(self):
+        index = EventIndex(max_runs=2)
+        self.write(self.path, [seq_line(1), seq_line(3), seq_line(5)])
+        index.read(self.path)
+        other = self.dir / "other.ndjson"
+        self.write(other, [seq_line(1)])
         index.read(other)
         self.assertEqual((len(index), index.runs), (1, 1))
+        stream, parsed = self.counted_reads(index, self.path)
+        self.assertEqual((parsed, stream.event_count), (3, 3))
 
     def test_limits_below_one_are_refused(self):
         for limits in ({"max_sessions": 0}, {"max_runs": 0}):

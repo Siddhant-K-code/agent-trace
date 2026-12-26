@@ -899,11 +899,11 @@ class EventIndex:
                 if stream is None or not stream.continues(handle, info):
                     stream = StreamIndex((info.st_dev, info.st_ino))
                 stream.read_on(handle, info)
+            # The stream just read is kept even past the limits; the others go
+            # first. Reading it built its runs anyway, and dropping it would
+            # read it whole again for the next line of the same batch.
             self._streams[key] = stream
             self._runs += len(stream.seqs)
-            # Drop the others first, so the stream just read stays even when
-            # it alone holds more runs than the limit. Dropping it would make
-            # append_event read it whole twice for each line.
             while len(self._streams) > 1 and (
                 len(self._streams) > self._max_sessions or self._runs > self._max_runs
             ):
