@@ -309,14 +309,7 @@ DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_BODY_BYTES_ENV = "AGENT_STRACE_MAX_BODY_BYTES"
 
 _CONTENT_LENGTH = re.compile(r"[0-9]+")
-_LENGTH_REQUIRED = "Content-Length required: send the body with a Content-Length header"
-_TRANSFER_ENCODING_REFUSED = (
-    "Transfer-Encoding is not supported: send the body with a Content-Length header"
-)
-_BAD_CONTENT_LENGTH = (
-    "invalid Content-Length: send one header with the body length in decimal digits"
-)
-_SHORT_BODY = "request body ended before Content-Length bytes arrived"
+_SEND_A_LENGTH = "send the body with a Content-Length header"
 
 
 def max_body_bytes(value: str) -> int:
@@ -335,27 +328,25 @@ def max_body_bytes(value: str) -> int:
     return int(digits)
 
 
-def _too_large(limit: int, reader: str) -> str:
-    return (
-        f"request body too large: this {reader} accepts at most {limit} bytes "
-        "(set with --max-body-bytes)"
-    )
-
-
 class BodyRefused(Exception):
     """A request body refused from its headers, or one that ended early.
 
-    ``status`` is the HTTP status to answer and ``message`` the error text,
-    which holds no header value.
+    ``status`` is the HTTP status to answer. ``reason`` names the refusal in
+    a few words, such as ``invalid Content-Length``, for a log line.
+    ``message`` is the error text for the reply: the reason, then ``": "``
+    and *detail* when there is one. None of them holds a header value.
     """
 
-    def __init__(self, status: int, message: str) -> None:
-        super().__init__(message)
+    def __init__(self, status: int, reason: str, detail: str = "") -> None:
         self.status = status
-        self.message = message
+        self.reason = reason
+        self.message = f"{reason}: {detail}" if detail else reason
+        super().__init__(self.message)
 
 
-def read_request_body(headers: Message, rfile: BinaryIO, limit: int, reader: str) -> bytes:
+def read_request_body(
+    headers: Message, rfile: BinaryIO, limit: int, *, reader: str
+) -> bytes:
     """Read a request body of at most *limit* bytes, or raise BodyRefused.
 
     The length comes from one Content-Length header of ASCII digits, and
@@ -376,22 +367,30 @@ def read_request_body(headers: Message, rfile: BinaryIO, limit: int, reader: str
     ``record-http`` both read POST bodies with this.
     """
     if "Transfer-Encoding" in headers:
-        raise BodyRefused(411, _TRANSFER_ENCODING_REFUSED)
+        raise BodyRefused(411, "Transfer-Encoding is not supported", _SEND_A_LENGTH)
     values = headers.get_all("Content-Length") or []
     if not values:
-        raise BodyRefused(411, _LENGTH_REQUIRED)
+        raise BodyRefused(411, "Content-Length required", _SEND_A_LENGTH)
     value = values[0].strip(" \t")
     if len(values) > 1 or not _CONTENT_LENGTH.fullmatch(value):
-        raise BodyRefused(400, _BAD_CONTENT_LENGTH)
+        raise BodyRefused(
+            400,
+            "invalid Content-Length",
+            "send one header with the body length in decimal digits",
+        )
     digits = value.lstrip("0")
     # A length with more digits than the limit is over it, so int() never
     # sees a long one: it refuses those above 4300 digits.
     if len(digits) > len(str(limit)) or int(digits or "0") > limit:
-        raise BodyRefused(413, _too_large(limit, reader))
+        raise BodyRefused(
+            413,
+            "request body too large",
+            f"this {reader} accepts at most {limit} bytes (set with --max-body-bytes)",
+        )
     length = int(digits or "0")
     body = rfile.read(length) if length else b""
     if len(body) != length:
-        raise BodyRefused(400, _SHORT_BODY)
+        raise BodyRefused(400, "request body ended before Content-Length bytes arrived")
     return body
 
 
@@ -485,7 +484,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
         """
         try:
             return read_request_body(
-                self.headers, self.rfile, self._max_body_bytes, "collector"
+                self.headers, self.rfile, self._max_body_bytes, reader="collector"
             )
         except BodyRefused as refusal:
             return self._refuse_body(refusal.status, {"error": refusal.message})

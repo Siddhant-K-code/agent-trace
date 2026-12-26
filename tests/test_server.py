@@ -2005,6 +2005,19 @@ class TestRequestBodyLimit(_BodyLimitCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.stored(), ["metalimit"])
 
+    def test_expect_100_continue_gets_the_refusal_and_no_100(self):
+        # http.server answers Expect: 100-continue itself only on an HTTP/1.1
+        # handler, inside parse_request, before the Origin, --auth-key and
+        # body checks in do_POST. setUp runs every collector in this class as
+        # HTTP/1.0, so check that the real handler is HTTP/1.0 too.
+        self.assertEqual(CollectorHandler.protocol_version, "HTTP/1.0")
+        # _raw_post reads the first status line, so a 100 Continue before
+        # the 413 fails here.
+        headers = [("Content-Length", str(_LIMIT + 1)), ("Expect", "100-continue")]
+        reply = _raw_post(self.port, "/events", headers)
+        self.assertEqual(reply, (413, _too_large(_LIMIT)))
+        self.assertEqual(self.stored(), [])
+
     def test_one_byte_over_the_limit_gets_413_before_the_body_is_sent(self):
         # Nothing after the headers is sent, so a server that tried to read
         # the body would wait for it and _raw_post would time out.

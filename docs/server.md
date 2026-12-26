@@ -279,7 +279,8 @@ batch. If that happens, raise the limit or send smaller `watch` batches with
 `--stream-batch-size`.
 
 [`record-http`](commands.md#record-http) reads a POST body by the same rules,
-with its own `--max-body-bytes`.
+with its own `--max-body-bytes`. `AGENT_STRACE_MAX_BODY_BYTES` sets only the
+collector's limit.
 
 ---
 

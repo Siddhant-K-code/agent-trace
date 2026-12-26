@@ -22,7 +22,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_trace.a2a import link_sub_session
 from agent_trace.cli import build_parser, cmd_record_http
-from agent_trace.http_proxy import HTTPProxyServer, _EventStreamParser, _ProxyHTTPServer
+from agent_trace.http_proxy import (
+    HTTPProxyServer,
+    _EventStreamParser,
+    _ProxyHandler,
+    _ProxyHTTPServer,
+)
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.server import DEFAULT_MAX_BODY_BYTES
 from agent_trace.store import TraceStore
@@ -3260,6 +3265,11 @@ class TestHTTPProxyRequestBodyLimit(_BodyLimitCase):
         self.assertEqual(self.meta.parent_session_id, parent.session_id)
 
     def test_expect_100_continue_gets_the_refusal_and_no_100(self):
+        # http.server answers Expect: 100-continue itself only on an HTTP/1.1
+        # handler, inside parse_request, before the Host, Origin and body
+        # checks. setUp runs every proxy in this class as HTTP/1.0, so check
+        # that the real handler is HTTP/1.0 too.
+        self.assertEqual(_ProxyHandler.protocol_version, "HTTP/1.0")
         headers = [("Content-Length", str(_LIMIT + 1)), ("Expect", "100-continue")]
         raw = _raw_post(self.port, headers)
         self.assertNotIn(b" 100 ", raw)
@@ -3269,8 +3279,10 @@ class TestHTTPProxyRequestBodyLimit(_BodyLimitCase):
         self.assert_nothing_traced_or_forwarded()
 
     def test_expect_100_continue_with_a_body_under_the_limit_is_forwarded(self):
-        # The proxy sends no 100 Continue. A client that waits for one sends
-        # the body after a while, as curl does after a second.
+        # The proxy sends no 100 Continue, as its handler is HTTP/1.0 (see
+        # the test above). A client that waits for one sends the body after
+        # a while, as curl does after a second.
+        self.assertEqual(_ProxyHandler.protocol_version, "HTTP/1.0")
         headers = [("Content-Length", str(len(PING))), ("Expect", "100-continue")]
         with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
             sock.sendall(_request_head(self.port, headers))
@@ -3316,7 +3328,9 @@ class TestHTTPProxyRequestBodyLimit(_BodyLimitCase):
                 pass
             raw = _read_all(sock)
         if raw:
-            self.assertEqual(_parse_reply(raw)[0].split()[:2], ["HTTP/1.0", "413"])
+            status_line, _, payload = _parse_reply(raw)
+            self.assertEqual(status_line.split()[:2], ["HTTP/1.0", "413"])
+            self.assertEqual(json.loads(payload), _too_large(_LIMIT))
             self.assertEqual(raw.count(b"HTTP/1."), 1)
         self.assertEqual(self.stderr.getvalue(), _too_large_log(_LIMIT))
         self.assert_nothing_traced_or_forwarded()

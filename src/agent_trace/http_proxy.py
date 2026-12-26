@@ -217,11 +217,10 @@ _ORIGIN_REFUSED_LOG = (
 def _body_refused_log(refusal: BodyRefused, limit: int) -> str:
     """Return the stderr line for a POST body refused by read_request_body.
 
-    It names the status and the reason, the reply's message up to its first
-    colon. A body over the limit also says how to raise it.
+    It names the status and the refusal's reason. A body over the limit also
+    says how to raise it.
     """
-    reason = refusal.message.split(":", 1)[0]
-    line = f"agent-strace: refused a request ({refusal.status} {reason})."
+    line = f"agent-strace: refused a request ({refusal.status} {refusal.reason})."
     if refusal.status == 413:
         line += (
             f" This proxy reads at most {limit} bytes of a POST body. To raise "
@@ -743,7 +742,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # A refused body is not traced, links no parent and is not forwarded.
         limit = self.server.max_body_bytes
         try:
-            body = read_request_body(self.headers, self.rfile, limit, "proxy")
+            body = read_request_body(self.headers, self.rfile, limit, reader="proxy")
         except BodyRefused as refusal:
             self._refuse(
                 refusal.status,
