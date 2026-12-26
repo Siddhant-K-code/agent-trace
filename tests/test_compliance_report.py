@@ -545,6 +545,27 @@ class TestAuthorizationPrivacyAndDetectors(unittest.TestCase):
                 context = _report(store, policy_path=str(policy))["authorization_timeline"][0]["authorization"]
                 self.assertEqual(context["decision"], decision)
 
+    def test_retrospective_policy_reads_a_patch_stored_as_text(self):
+        patch_text = "*** Begin Patch\n*** Update File: {}\n@@\n-a\n+b\n*** End Patch"
+        long_path = "/".join(["x"] * 200)
+        for tool_name, arguments, decision, basis in (
+            ("apply_patch", patch_text.format("src/a.py"), "would_allow", "evaluated_at_report_time"),
+            ("apply_patch", patch_text.format(".env"), "would_deny", "evaluated_at_report_time"),
+            ("apply_patch", patch_text.format(long_path), "not_covered", "observed_value_complexity_exceeded"),
+            ("bash", "danger", "not_covered", "evaluated_at_report_time"),
+        ):
+            with self.subTest(arguments=arguments[:60]), tempfile.TemporaryDirectory() as directory:
+                store = _store(directory)
+                _append_call(store, 10, "call", tool_name=tool_name, arguments=arguments)
+                policy = Path(directory) / "scope.json"
+                policy.write_text(json.dumps({
+                    "files": {"write": {"allow": ["src/**"], "deny": [".env"]}},
+                    "commands": {"deny": ["danger"]},
+                }))
+                context = _report(store, policy_path=str(policy))["authorization_timeline"][0]["authorization"]
+                self.assertEqual(context["decision"], decision)
+                self.assertIn(basis, context.values())
+
     def test_policy_complexity_is_bounded_for_rules_and_observed_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             store = _store(directory)
