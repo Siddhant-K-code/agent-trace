@@ -199,6 +199,13 @@ def validate_collector_endpoint(
     value = str(endpoint)
     if not value or value != value.strip() or any(ord(char) < 32 for char in value):
         raise ValueError("collector endpoint must be a non-empty URL without controls")
+    # http.client sends the host and the path as latin-1 or ASCII, so any
+    # other character fails there with UnicodeEncodeError.
+    if not value.isascii():
+        raise ValueError(
+            "collector endpoint must be ASCII, with an international host name "
+            "in its xn-- form and a percent-encoded path"
+        )
     parsed = urllib.parse.urlsplit(value)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("collector endpoint must use https or http")

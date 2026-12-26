@@ -556,6 +556,20 @@ class TestCollectorClient(unittest.TestCase):
                         ))
         self.assertEqual(attempts, [])
 
+    def test_a_non_ascii_endpoint_is_refused(self):
+        for endpoint in ("http://evil\u202e.example:4317", "https://b\u00fccher.example",
+                         "http://127.0.0.1:9/\u00fc"):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(ValueError, "must be ASCII"):
+                validate_collector_endpoint(endpoint, allow_insecure_http=True)
+        args = build_parser().parse_args(
+            ["org-report", "--endpoint", "http://evil\u202e.example:4317", "--allow-insecure-http"]
+        )
+        with patch.dict(os.environ, {"AGENT_STRACE_AUTH_KEY": "k1"}), \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(cmd_org_report(args), 1)
+        self.assertIn("org-report failed: collector endpoint must be ASCII", stderr.getvalue())
+
     def test_auth_enforcement_and_percent_encoded_ids(self):
         meta = self._meta("space id")
         opener = _RouteOpener([meta], {"space%20id": self._event_bytes("space id")})

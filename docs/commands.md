@@ -1292,7 +1292,7 @@ stores a pasted SSO token that expires after an hour, one per server, in
 
 | Flag | Default | Description |
 |---|---|---|
-| `--endpoint URL` | none | Collector base URL. Required. Plain HTTP is allowed only for loopback, unless `--allow-insecure-http` is given |
+| `--endpoint URL` | none | Collector base URL. Required. Plain HTTP is allowed only for loopback, unless `--allow-insecure-http` is given. The URL must be ASCII, with an international host name in its `xn--` form |
 | `--machine-name NAME` | the host name, cleaned | Name of this machine's key: 1 to 64 characters from `A-Z a-z 0-9 . _ -`. Sent with `POST /auth/device`, and saved. A name with any other character, such as a control or bidi character, is refused before any request. The default is the host name with each run of other characters replaced by `-`, without a leading or trailing `-` or `.`, and cut to 64 characters, or `machine` when nothing is left |
 | `--yes` | off | Replace a saved key without asking, and keep the project list as shown |
 | `--key-stdin` | off | Read the key from the first line of standard input instead of signing in. Refused when standard input is a terminal |
@@ -4677,7 +4677,7 @@ security boundary and interpretation details.
 | `--anonymize` | Replace team/workspace and attributed identity labels with deterministic aliases local to this report |
 | `--model MODEL` | Bundled offline pricing model; default is `sonnet` |
 | `--output FILE`, `-o FILE` | Atomically write the complete report; symlinked destinations are refused |
-| `--endpoint URL` | Explicit collector base URL. This command never infers it from `AGENT_STRACE_ENDPOINT` |
+| `--endpoint URL` | Explicit collector base URL. This command never infers it from `AGENT_STRACE_ENDPOINT`. The URL must be ASCII, with an international host name in its `xn--` form |
 | `--auth-key-file FILE` | Read the collector bearer key from a file; otherwise use `AGENT_STRACE_AUTH_KEY` |
 | `--ca-file FILE` | Trust a custom CA bundle for the HTTPS collector. Replaces the system CA store |
 | `--allow-insecure-http` | Opt in to plain HTTP for a non-loopback collector |

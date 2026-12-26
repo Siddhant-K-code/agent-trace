@@ -992,6 +992,19 @@ class TestNoNetwork(LoginCase):
                           if isinstance(h, urllib.request.ProxyHandler)]
             self.assertEqual(handler.proxies.get("http"), address)
 
+    def test_a_non_ascii_endpoint_is_refused(self):
+        with no_network() as attempts:
+            for endpoint in ("http://evil\u202e.example:4317", "https://b\u00fccher.example",
+                             "http://127.0.0.1:9/\u00fc"):
+                with self.subTest(endpoint=endpoint):
+                    code, out, err = self.login(endpoint, "--yes", "--allow-insecure-http")
+                    self.assertEqual(code, 2)
+                    self.assertEqual(err, (
+                        "Error: --endpoint: collector endpoint must be ASCII, with an international "
+                        "host name in its xn-- form and a percent-encoded path.\n"
+                    ))
+        self.assertEqual((attempts, self.requests), ([], []))
+
     def test_login_connects_only_to_its_endpoint(self):
         receiver, url = self.fake_receiver()
         connections = []
