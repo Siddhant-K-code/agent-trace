@@ -313,11 +313,10 @@ the same time and memory in a session of ten events or of a million.
 
 The collector keeps at most 1,024 sessions, holding at most 1,000,000 runs
 between them, about 16 MB. The session read least recently is dropped first
-and read whole again the next time. The session just read is always kept: one
-whose `seq` values make more than 1,000,000 runs is kept alone, and the
-others are dropped. So a batch of lines for it reads it whole once, but a
-batch that switches between it and another session reads it whole again at
-each switch back.
+and read whole again the next time. A session whose `seq` values make more
+than 1,000,000 runs is kept alone, so its runs can take more than 16 MB.
+A batch that switches between it and another session reads it whole again
+at each switch back.
 
 Reading a session takes more memory than keeping it. For a session of
 1,000,000 runs stored in falling `seq` order, on macOS, the Python
