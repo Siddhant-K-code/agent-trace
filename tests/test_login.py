@@ -623,7 +623,10 @@ class TestKeyFallback(LoginCase):
         )
         self.assertEqual(code, 0, err)
         self.assertEqual(prompts, ["Key (not shown): "])
-        self.assertIn("does not offer sign-in. Give a key it accepts", out)
+        self.assertIn(
+            f"{url} does not offer sign-in. Give a key it accepts, such as one from "
+            "agent-strace server keygen.\n", out,
+        )
         data = self.saved()
         self.assertEqual(data["key"], CREDENTIAL)
         self.assertNotIn("key_id", data)
@@ -642,6 +645,10 @@ class TestKeyFallback(LoginCase):
                 self.push.unlink(missing_ok=True)
                 code, out, err = self.login(url, "--yes", secret=lambda prompt: "pasted-key-1")
                 self.assertEqual(code, 0, err)
+                self.assertIn(
+                    f"{url} does not offer sign-in (HTTP {status}). If it needs a key, give one it "
+                    "accepts, such as one from agent-strace server keygen.\n", out,
+                )
                 self.assertEqual(self.saved()["key"], "pasted-key-1")
                 self.assertEqual(self.requests, [*SIGN_IN_REQUESTS, ("GET", "/sessions", True)])
 

@@ -1254,7 +1254,9 @@ has no default collector.
 A collector that answers `POST /auth/device` with 401, 404, 405 or 501 does
 not offer sign-in. `agent-strace server` has none: it answers 401 when it has
 a key and 404 when it has none. `login` then asks for a key, such as one from
-`agent-strace server keygen`, and reads it without echo. `--key-stdin` reads the key from standard input instead and skips
+`agent-strace server keygen`, and reads it without echo. After a 404, 405 or
+501 it shows the status and says to give a key if the collector needs one,
+since `agent-strace server` without a key accepts any key. `--key-stdin` reads the key from standard input instead and skips
 sign-in. A key is never taken as a flag value, which would leave it in the
 shell history.
 

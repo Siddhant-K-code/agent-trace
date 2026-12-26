@@ -444,14 +444,14 @@ def _device_answer(document: object) -> DeviceAnswer:
     )
 
 
-def start_sign_in(collector: _Collector, machine_name: str) -> DeviceAnswer | None:
-    """Send POST /auth/device. Return None when the collector does not offer sign-in."""
+def start_sign_in(collector: _Collector, machine_name: str) -> DeviceAnswer | int:
+    """Send POST /auth/device. Return the status when the collector does not offer sign-in."""
     try:
         answer = collector.request("POST", "/auth/device", body={"machine_name": machine_name})
     except _Unreachable as exc:
         raise LoginError(f"could not reach the collector: {exc}") from None
     if answer.status in NO_SIGN_IN_STATUSES:
-        return None
+        return answer.status
     if answer.status != 200:
         raise LoginError(f"the collector refused the sign-in: {answer.describe()}")
     return _device_answer(answer.document)
@@ -757,11 +757,8 @@ def run_login(
             key_id = ""
             if not key:
                 device = start_sign_in(collector, machine_name)
-                if device is None:
-                    out.write(
-                        f"{inert(endpoint)} does not offer sign-in. Give a key it accepts, "
-                        "such as one from agent-strace server keygen.\n"
-                    )
+                if isinstance(device, int):
+                    out.write(_no_sign_in(endpoint, device))
                     out.flush()
                     key = _read_pasted_key(read_secret)
                 else:
@@ -819,6 +816,23 @@ _MAYBE_KEY = "The collector may have made a key for this sign-in; if it lists on
 # The key check got 401 or 403.
 _REFUSED_KEY = "The collector refused the key it made for this sign-in; if it still lists it, revoke it there.\n"
 _UNSAVED_KEY = "The collector made a key for this sign-in; it works there until it is revoked.\n"
+
+
+def _no_sign_in(endpoint: str, status: int) -> str:
+    """Say that the collector has no sign-in, and ask for a key.
+
+    401 means the collector needs a key. A 404, 405 or 501 does not say:
+    ``agent-strace server`` without a key answers 404 and accepts any key.
+    """
+    if status == 401:
+        return (
+            f"{inert(endpoint)} does not offer sign-in. Give a key it accepts, "
+            "such as one from agent-strace server keygen.\n"
+        )
+    return (
+        f"{inert(endpoint)} does not offer sign-in (HTTP {status}). If it needs a key, "
+        "give one it accepts, such as one from agent-strace server keygen.\n"
+    )
 
 
 def _show_sign_in(device: DeviceAnswer, endpoint: str, machine_name: str, out) -> None:
