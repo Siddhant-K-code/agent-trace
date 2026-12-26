@@ -52,14 +52,19 @@ read by the dashboard page. Changing its type would break those readers, so
 not depend on the header. The errors that `http.server` sends itself after
 it has read the headers, such as 501 for a method without a handler, use the
 envelope too; the few it sends before, such as 414, cannot see the header and
-keep its HTML page. A storage failure in `POST /sessions` becomes 500
+keep its HTML page. Any receiver's HTTP stack may refuse malformed framing,
+such as a conflicting `Content-Length`, in its own format before the
+receiver's code runs, so clients take such a reply's meaning from its status
+alone. A storage failure in `POST /sessions` becomes 500
 `internal_error` with a generic message instead of 400 with the error text,
 which could name the storage path.
 
 ### Request IDs and trace context
 
 Every response carries `X-Request-Id`: the client's when it is 1 to 128 safe
-characters, a new one otherwise. A `traceparent` is accepted and never fails
+characters, a new one otherwise. A receiver may also replace a usable ID,
+such as one that looks like a credential, so clients read the ID from the
+response. A `traceparent` is accepted and never fails
 a request. The ID is checked before it is echoed, so a reply never carries an
 unchecked header value.
 
