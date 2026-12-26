@@ -16,14 +16,14 @@ from .models import EventType, TraceEvent
 from .session_paths import normalise_path
 
 _ROUND = re.compile(
-    r"\b(?:round\s*\(|quantize\s*\(|ROUND_HALF_\w+|Math\.round\s*\(|"
+    r"\b(?:round\s*\(|quantize\s*\(|ROUND_HALF_\w+|(?:Math\.[Rr]ound|math\.Round)\s*\(|"
     r"toFixed\s*\(|RoundingMode\b|setScale\s*\(|ROUND\s*\()"
 )
 _CONVERT = re.compile(r"\b(?:Decimal|float|BigDecimal|double|parseFloat|Number|int|parseInt)\s*\(")
 _SCALE = re.compile(r"(?:[*/]\s*10{1,12}\b|\b10{1,12}\s*\*)")
 _TIME = re.compile(
     r"\b(?:datetime\.utcnow\s*\(|datetime\.now\s*\(\s*\)|ZoneInfo\b|pytz\b|TZ\s*=|"
-    r"timedelta\s*\([^)]*\b(?:hours|days)\s*=|"
+    r"timedelta\s*\([^)]{0,200}?\b(?:hours|days)\s*=|"
     r"\.(?:setHours|setDate)\s*\(|(?:plus|minus)(?:Hours|Days)\s*\()"
 )
 # Literal dates without an explicit offset; don't guess the timezone of variables.
@@ -107,16 +107,20 @@ def _hunks(diff: str) -> list[tuple[list[str], list[tuple[int, str]]]] | None:
     return hunks if not old_left and not new_left else None
 
 
-def _rules(path: str, text: str, old: str) -> set[str]:
+def _comment_line(text: str) -> bool:
+    return text.lstrip().startswith(("#", "//", "--", "/*"))
+
+
+def _rules(path: str, text: str, old: frozenset[re.Pattern[str]]) -> set[str]:
     rules: set[str] = set()
-    if text.lstrip().startswith(("#", "//", "--", "/*")):
+    if _comment_line(text):
         return rules
     if _ROUND.search(text):
         rules.add("rounding")
     pairs = _TYPES[-1:] if path.lower().endswith(".sql") else _TYPES[:2]
     for exact, approximate in pairs:
-        if ((exact.search(old) and approximate.search(text))
-                or (approximate.search(old) and exact.search(text))):
+        if ((exact in old and approximate.search(text))
+                or (approximate in old and exact.search(text))):
             rules.add("number-type")
     if _JS_NUMBER.search(text) and path.lower().endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")):
         rules.add("number-type")
@@ -142,9 +146,10 @@ def numeric_changes(path: str, diff: str, paths: tuple[str, ...] = ()) -> list[d
         return []
     hits: dict[str, set[int]] = {}
     for removed, added in hunks:
-        old = "\n".join(removed)
-        new = dict(added)
-        for line, code in added:
+        removed_text = "\n".join(removed)
+        old = frozenset(pattern for pair in _TYPES for pattern in pair if pattern.search(removed_text))
+        new = {line: code for line, code in added if not _comment_line(code)}
+        for line, code in new.items():
             rules = _rules(path, code, old)
             if _SCALE.search(code) and _CONVERT.search("\n".join(
                 new.get(n, "") for n in range(line - 1, line + 2)

@@ -220,6 +220,7 @@ EVIDENCE_STATES = ("linked", "weak", "none")
 _PACKET_TITLE_RE = re.compile(rb"<title>agent-trace: ([^<\r\n]{1,2048})</title>")
 _PERMISSION_MODE_RE = re.compile(r"^[A-Za-z][A-Za-z_-]{0,31}$")
 _PATH_PREVIEW = 5
+_MAX_NUMERIC = 50
 _SESSION_PREVIEW = 10
 
 class ReviewConfigError(ValueError):
@@ -672,7 +673,7 @@ def _strip_yaml_comment(raw: str) -> str:
     return raw
 
 
-def _parse_review_yaml(text: str, path: Path, *, _nested: bool = False) -> dict[str, Any]:
+def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
     """Parse the top-level ``review:`` block of a YAML file.
 
     Supports ``key: value``, ``key: [a, b]``, and block lists of ``- item``.
@@ -701,8 +702,14 @@ def _parse_review_yaml(text: str, path: Path, *, _nested: bool = False) -> dict[
     if not inside:
         return {}
 
+    return _parse_review_yaml_block(block, path)
+
+
+def _parse_review_yaml_block(
+    block: list[tuple[int, str]], path: Path, *, nested: bool = False,
+) -> dict[str, Any]:
     result: dict[str, Any] = {}
-    numeric_lines: list[str] = []
+    numeric_lines: list[tuple[int, str]] = []
     key_indent: int | None = None
     open_key: str | None = None
     for number, line in block:
@@ -716,14 +723,14 @@ def _parse_review_yaml(text: str, path: Path, *, _nested: bool = False) -> dict[
             if not match:
                 raise ReviewConfigError(f"{where}: expected 'key: value' in the review block")
             key, raw = match.group(1), match.group(2)
-            if _nested and key != "paths":
+            if nested and key != "paths":
                 raise ReviewConfigError(f"{where}: unknown review.numeric setting {key!r}")
             if key in result:
                 raise ReviewConfigError(f"{where}: duplicate review setting {key!r}")
             result[key] = _yaml_scalar(raw, where)
             open_key = key if not raw.strip() else None
         elif indent > key_indent and open_key == "numeric":
-            numeric_lines.append(line)
+            numeric_lines.append((number, line))
         elif indent > key_indent and open_key and body.startswith("- "):
             item = _yaml_scalar(body[2:], where)
             if not isinstance(item, str):
@@ -733,7 +740,7 @@ def _parse_review_yaml(text: str, path: Path, *, _nested: bool = False) -> dict[
         else:
             raise ReviewConfigError(f"{where}: unsupported structure in the review block")
     if numeric_lines:
-        result["numeric"] = _parse_review_yaml("review:\n" + "\n".join(numeric_lines), path, _nested=True)
+        result["numeric"] = _parse_review_yaml_block(numeric_lines, path, nested=True)
     return result
 
 
@@ -1180,19 +1187,37 @@ def _with_numeric(
 ) -> Finding:
     facts: list[dict[str, Any]] = []
     sources: list[tuple[str, float]] = []
+    seen: dict[tuple[str, str, int, int, str], int | None] = {}
     for session in sessions:
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
         for done, path, diff in confirmed_diffs(
             session.events, results, outcomes, cwd, _unapplied_patches(session.events),
         ):
-            for fact in numeric_changes(path, diff, paths):
-                facts.append({**fact, "file": _display_path(path)})
+            relative = posixpath.normpath(path)
+            if _is_absolute(path) or relative in (".", "..") or relative.startswith("../"):
+                continue
+            for fact in numeric_changes(relative, diff, paths):
+                key = (cwd, relative, int(fact["start_line"]), int(fact["end_line"]), str(fact["rule"]))
                 when = usable_time(session.events[done].timestamp)
-                sources.append((path, when if when is not None else float("inf")))
+                timestamp = when if when is not None else float("inf")
+                if key in seen:
+                    index = seen[key]
+                    if index is not None:
+                        sources[index] = (relative, max(timestamp, sources[index][1]))
+                    continue
+                if len(facts) >= _MAX_NUMERIC:
+                    seen[key] = None
+                    continue
+                seen[key] = len(facts)
+                facts.append({**fact, "file": _display_path(relative)})
+                sources.append((relative, timestamp))
     if not facts:
         return finding
-    return replace(finding, facts={**finding.facts, "numeric": facts}, numeric_sources=tuple(sources))
+    return replace(
+        finding, facts={**finding.facts, "numeric": facts, "numeric_count": len(seen)},
+        numeric_sources=tuple(sources),
+    )
 
 
 def _ordered(sessions: Sequence[_Session]) -> list[_Session]:
@@ -2261,8 +2286,9 @@ def _numeric_lines(finding: Finding) -> list[str]:
         if "covered" in entry:
             tested = {True: ", file executed", False: ", file not executed", None: ", coverage unknown"}[entry["covered"]]
         lines.append(f"{location} ({entry['rule']}{tested})")
-    if len(entries) > _PATH_PREVIEW:
-        lines.append(f"+{len(entries) - _PATH_PREVIEW} more")
+    count = max(usable_count(finding.facts.get("numeric_count")), len(entries))
+    if count > _PATH_PREVIEW:
+        lines.append(f"+{count - _PATH_PREVIEW} more")
     return lines
 
 

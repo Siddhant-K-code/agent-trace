@@ -4061,10 +4061,6 @@ class TestReviewSessionFindings(_StoreCase):
         self.assertEqual(validation.status, "inconclusive")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestNumericScope(_StoreCase):
     def _session(self, *, failed=False):
         b = _Builder(self.store, "numeric1")
@@ -4124,3 +4120,42 @@ class TestNumericScope(_StoreCase):
         os.utime(coverage, (1, 1))
         stale = with_coverage(report, read_coverage(str(coverage)), ["src/price.py"])
         self.assertIsNone(self.finding(stale, "scope").facts["numeric"][0]["covered"])
+
+
+    def test_outside_paths_ignored(self):
+        b = _Builder(self.store, "numeric-outside")
+        for path in ("/etc/outside/tz.py", "../sibling/repo/a.py", f"{CWD}/src/when.py",
+                     "src/../../escape.py", "src/../local.py", "C:/other/x.py"):
+            call = b.add(EventType.TOOL_CALL, tool_name="apply_patch", arguments={
+                "changes": {path: {"update": {"unified_diff": "@@ -1 +1 @@\n-x\n+datetime.now()"}}},
+            })
+            b.add(EventType.TOOL_RESULT, parent=call.event_id, tool_name="apply_patch", result="ok", exit_code=0)
+        facts = self.finding(self.report(b.save()), "scope").facts
+        self.assertEqual([entry["file"] for entry in facts["numeric"]], ["src/when.py", "local.py"])
+
+    def test_deduplicated_numeric_preview_is_capped(self):
+        b = _Builder(self.store, "numeric-many")
+        for number in [*range(1, 53), 1]:
+            call = b.add(EventType.TOOL_CALL, tool_name="apply_patch", arguments={
+                "changes": {"src/price.py": {"update": {
+                    "unified_diff": f"@@ -{number} +{number} @@\n-x\n+round(x)"}}},
+            })
+            b.add(EventType.TOOL_RESULT, parent=call.event_id, tool_name="apply_patch", result="ok", exit_code=0)
+        report = self.report(b.save())
+        scope = self.finding(report, "scope")
+        self.assertEqual(scope.facts["numeric_count"], 52)
+        self.assertEqual(len(scope.facts["numeric"]), 50)
+        self.assertEqual(len(scope.numeric_sources), 50)
+        output = io.StringIO()
+        format_text(report, output)
+        self.assertIn("+47 more", output.getvalue())
+
+    def test_config_reports_original_line_number(self):
+        config = Path("config.yaml")
+        config.write_text("review:\n  numeric:\n    # comment\n\n    paths: [a\n")
+        with self.assertRaisesRegex(ReviewConfigError, r"config\.yaml:5:"):
+            load_threshold(str(config))
+
+
+if __name__ == "__main__":
+    unittest.main()

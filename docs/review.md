@@ -36,7 +36,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Finding | What it checks | Source |
 |---|---|---|
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
-| Scope | Files written vs files a prompt named or the session read | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
+| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
 | Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
 | Stewardship | Human turns, interventions after the agent started, approval decisions | `user_prompt` events, approval requests, recorded permission modes |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
@@ -59,38 +59,6 @@ Only the [disclosure check](#disclosure) can fail on them.
 `--agent-trace-records FILE` reads Agent Trace records. Their line counts are
 external signals too, and the Scope finding lists the files with agent lines
 that no linked session wrote. Scope keeps its status.
-
-### Numeric and time-zone changes
-
-Scope reports warning-only hints for completed, captured edits with line-numbered
-diffs that change rounding, number types, scaling near conversions, or time
-handling. JSON puts the hints in `facts.numeric` as file, start and end line,
-and a fixed rule label. Text and Markdown show a short preview. No code text
-is copied into the finding and the warning does not change the review gate.
-
-These are lexical hints, not findings that a bug exists. Unrecorded edits,
-failed or redacted edits, and edits without usable diff coordinates are not
-guessed. Line locations refer to the recorded edit, not necessarily the final
-checkout. Type switches are recognized within the same diff hunk.
-
-To restrict the warnings to selected code, set case-sensitive path globs in
-`.agent-strace.yaml` (omitting the list or using an empty list checks all
-supported paths):
-
-```yaml
-review:
-  numeric:
-    paths:
-      - "src/payments/**"
-      - "db/*.sql"
-```
-
-With `--coverage FILE`, each warning also has a `covered` field: `true` when
-a later coverage report shows the file executed, `false` when it shows zero
-executed lines, or `null` when coverage is stale, missing, or ambiguous. This
-is file-level evidence, not proof that the changed lines were tested. It does
-not alter the Scope status or confidence. The hints are available in reviews
-built from linked sessions, not historical review notes.
 
 Statuses:
 
@@ -475,6 +443,48 @@ label, and the detail names the run it followed, even if a later run
 passes. Prose files (`.md`, `.mdx`, `.rst`, `.txt`) are skipped, and
 `.skip(` and `.only(` count only in test files. The patterns live in one
 table in `suppression_changes.py`, so new markers are one entry.
+
+### Numeric and time-zone changes
+
+Scope reports warning-only hints for rounding, number-type switches, scaling
+near conversions, and time handling in two captured edit shapes: a completed
+Claude Code `Edit` with a complete matching `structuredPatch` result, or a
+successful single-file `apply_patch` update with a complete line-numbered
+unified diff. Whole-file writes, new files, multiple-file patches, `MultiEdit`,
+`NotebookEdit`, replace-all edits, unnumbered patch commands, and truncated
+or redacted evidence give no hint. The result capture limit
+(`capture.tool_output_chars`) can omit structured edits even when they succeed. JSON puts the hints in `facts.numeric` as file, start and end line,
+and a fixed rule label. JSON keeps the first 50 distinct locations and
+`facts.numeric_count` counts all distinct locations. Text and Markdown show a short preview. No code text
+is copied into the finding and the warning does not change the review gate.
+
+These are lexical hints, not findings that a bug exists. Unrecorded edits,
+failed or redacted edits, and edits without usable diff coordinates are not
+guessed. Silence is not evidence of no numeric change. Paths outside the session
+working directory are excluded. Line locations refer to recorded edits, not
+necessarily the final checkout. Type switches are recognized within the same
+diff hunk; lexical hints may match strings or trailing comments.
+
+To restrict the warnings to selected code, set case-sensitive path globs in
+`.agent-strace.yaml` (omitting the list or using an empty list checks all
+supported paths). Globs match normalized paths relative to each session's
+working directory; `*` can also match a slash. For a session started in
+`backend/`, use `src/**`, not `backend/src/**`:
+
+```yaml
+review:
+  numeric:
+    paths:
+      - "src/payments/**"
+      - "db/*.sql"
+```
+
+With `--coverage FILE`, each warning also has a `covered` field: `true` when
+a later coverage report shows the file executed, `false` when it shows zero
+executed lines, or `null` when coverage is stale, missing, or ambiguous. This
+is file-level evidence, not proof that the changed lines were tested. It does
+not alter the Scope status or confidence. The hints are available in reviews
+built from linked sessions, not historical review notes.
 
 ### Check test claims against CI
 
@@ -1057,14 +1067,18 @@ review:
     - partial
   min_confidence: medium        # low, medium, high
   findings: [rationale, validation]
+  numeric:
+    paths: ["src/payments/**"]   # optional warning filter
 ```
 
 `.agent-strace.yml` and `.agent-strace.json` also work. `--fail-on`,
 `--min-confidence`, `--findings`, and `--config` override the file.
 
 The config fails closed. An empty or null value, an empty list, an unknown key,
-a nested mapping, or any YAML the parser does not support is an error (exit
-`2`). Only the literal value `none`, on its own, turns failures off.
+a nested mapping other than `review.numeric`, or any unsupported YAML is
+an error (exit `2`). The optional `review.numeric.paths` accepts an empty list to
+check all supported paths. Only the literal value `none`, on its own, turns
+failures off.
 
 Exit codes: `0` pass, `1` threshold, cognitive debt or disclosure check
 failed, `2` bad config or unknown session.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import unittest
 
 from agent_trace.numeric_changes import numeric_changes
@@ -17,6 +18,8 @@ class TestNumericChanges(unittest.TestCase):
             ("src/price.ts", 'price = Number("3.2")', "price = raw", "number-type"),
             ("src/price.ts", "price = parseFloat(raw)", "price = raw", "number-type"),
             ("src/price.ts", "price = Math.round(value)", "price = value", "rounding"),
+            ("src/price.go", "price = math.Round(value)", "price = value", "rounding"),
+            ("src/price.cs", "price = Math.Round(value)", "price = value", "rounding"),
             ("src/price.py", "price = amount.quantize(q, ROUND_HALF_EVEN)", "price = amount", "rounding"),
             ("src/Price.java", "price.setScale(2, RoundingMode.HALF_UP);", "price;", "rounding"),
             ("db/query.sql", "SELECT ROUND(price, 2)", "SELECT price", "rounding"),
@@ -61,3 +64,23 @@ class TestNumericChanges(unittest.TestCase):
         self.assertEqual(numeric_changes("x.py", diff), [
             {"file": "x.py", "start_line": 2, "end_line": 2, "rule": "scale"},
         ])
+
+    def test_long_timedelta_line_is_bounded(self):
+        line = "timedelta(" * 19_000
+        started = time.perf_counter()
+        self.assertEqual(numeric_changes("x.py", f"@@ -1 +1 @@\n-x\n+{line}"), [])
+        self.assertLess(time.perf_counter() - started, 3)
+        for code in ("timedelta(days=1)", "timedelta(minutes=5, hours=2)", "timedelta(days=int(n))"):
+            with self.subTest(code=code):
+                self.assertEqual(numeric_changes("x.py", f"@@ -1 +1 @@\n-x\n+{code}")[0]["rule"], "time-zone")
+
+    def test_large_hunk_does_not_rescan_removed_rows(self):
+        rows = 7_000
+        diff = f"@@ -1,{rows} +1,{rows} @@\n" + "-ordinary = 1\n" * rows + "+ordinary = 2\n" * rows
+        started = time.perf_counter()
+        self.assertEqual(numeric_changes("x.py", diff), [])
+        self.assertLess(time.perf_counter() - started, 3)
+
+    def test_scale_ignores_comment_only_lines(self):
+        self.assertEqual(numeric_changes("x.py", "@@ -1 +1 @@\n-x\n+# cents = int(v * 100)"), [])
+        self.assertEqual(numeric_changes("x.py", "@@ -1 +1,2 @@\n-x\n+# int(raw)\n+price = raw * 100"), [])
