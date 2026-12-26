@@ -2600,7 +2600,9 @@ class TestContractErrorsFromHttpServerAndBodies(TestContractHeadersAndErrors):
             b"X-Request-Id: abc\x00def\r\n",
             b"X-Request-Id: abc\x85\r\n",
             b"X-Request-Id: %0d%0aSet-Cookie:%20x=1\r\n",
-            b"X-Request-Id: " + b"r" * 70000 + b"\r\n",
+            # Over the 128-character limit, under http.server's line limit,
+            # so the server reads the whole request before it answers.
+            b"X-Request-Id: " + b"r" * 5000 + b"\r\n",
         )
         for line in cases:
             for path in (b"/health", b"/sessions/nosuch"):
@@ -2622,12 +2624,8 @@ class TestContractErrorsFromHttpServerAndBodies(TestContractHeadersAndErrors):
                     value = ids[0].split(b":", 1)[1].strip().decode("ascii")
                     self.assertRegex(value, r"^[A-Za-z0-9._:/+=-]{1,128}$")
                     status = int(lines[0].split()[1])
-                    if len(line) > 65536:
-                        # Too long for http.server, which answers before
-                        # it has read the headers.
-                        self.assertEqual(status, 431)
-                    elif path == b"/sessions/nosuch":
-                        self.assertEqual(status, 404)
+                    self.assertEqual(status, 404 if path == b"/sessions/nosuch" else 200)
+                    if path == b"/sessions/nosuch":
                         self.assertEqual(json.loads(body)["error"]["request_id"], value)
 
 
