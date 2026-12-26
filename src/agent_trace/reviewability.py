@@ -100,6 +100,7 @@ from .external_evidence import (
 )
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
+from .installed_packages import install_targets, is_named
 from .models import (
     EventType,
     SessionMeta,
@@ -109,6 +110,7 @@ from .models import (
     usable_time,
 )
 from .capture_config import capture_config_changes
+from .masked_exit import call_command
 from .own_scripts import own_script_runs
 from .read_context import format_read_summary
 from .pr_comment import (
@@ -1028,6 +1030,49 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     return Finding("rationale", "missing", "high", source, detail, facts)
 
 
+def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
+    """Return each package an install command named, with the prompt turn and result."""
+    roots = {session.session_id for session in _root_sessions(sessions)}
+    prompts = [
+        (event.timestamp, _prompt_text(event)) for session in sessions
+        if session.session_id in roots for event in session.events
+        if event.event_type == EventType.USER_PROMPT and not _app_generated(event)
+    ]
+    found: list[dict[str, Any]] = []
+    for session in sessions:
+        outcomes: dict[int, tuple[str, int | None, str]] | None = None
+        turn = 0
+        for index, event in enumerate(session.events):
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event):
+                turn += 1
+            if not _is_shell_call(event) or _is_apply_patch(event):
+                continue
+            targets = install_targets(call_command(event))
+            if not targets:
+                continue
+            if outcomes is None:
+                outcomes = _call_outcomes(session.events)[0]
+            before = [text for time, text in prompts if time <= event.timestamp]
+            found.extend(
+                {
+                    "name": target.name,
+                    "version": target.version,
+                    "ecosystem": target.ecosystem,
+                    "manager": target.manager,
+                    "source": target.source,
+                    "host": target.host,
+                    "named_in_prompt": is_named(target, before),
+                    # A subagent's prompts are written by its parent, not by a person.
+                    "turn": turn if session.session_id in roots and turn else None,
+                    "result": outcomes.get(index, ("unknown", None, ""))[0],
+                    "session_id": session.session_id,
+                    "event_id": event.event_id,
+                }
+                for target in targets
+            )
+    return found
+
+
 def _commit_subject(message: str) -> str:
     """Return the subject as git does: the first paragraph, on one line.
 
@@ -1110,6 +1155,7 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         "file and edit tool events, shell redirection targets, "
         "prompt path mentions, file reads, shell read targets"
     )
+    installed = _installed_packages(sessions)
     shell_only = len(set(written) - explicit)
     if not written:
         facts: dict[str, Any] = {
@@ -1120,6 +1166,8 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         }
         if read_summaries:
             facts["reads"] = read_summaries
+        if installed:
+            facts["installed_packages"] = installed
         detail = "No file writes captured. The session may not have edited files."
         return Finding("scope", "inconclusive", "low", source, detail, facts)
     ungrounded = sorted(path for path, grounded in written.items() if not grounded)
@@ -1134,6 +1182,8 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         facts["reads"] = read_summaries
     if own_scripts:
         facts["executed_own_script"] = own_scripts
+    if installed:
+        facts["installed_packages"] = installed
     # Redirect targets are read from command text, not observed as writes, so
     # they never raise confidence above what explicit write events give.
     confidence = "medium" if explicit else "low"
@@ -2226,6 +2276,25 @@ def _own_scripts(finding: Finding) -> list[str]:
     return list(dict.fromkeys(str(run["path"]) for run in runs))
 
 
+_INSTALLED = "Packages the session installed"
+
+
+def _installed(finding: Finding, code: Callable[[str], str]) -> list[str]:
+    """Return each installed package with its notes. *code* renders a name or host."""
+    packages: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
+    for item in finding.facts.get("installed_packages") or []:
+        packages.setdefault((item["name"], item["ecosystem"], item["host"]), []).append(item)
+    listed = []
+    for (name, _ecosystem, host), items in packages.items():
+        notes = [f"from {code(host)}"] if host else []
+        if not any(item["named_in_prompt"] for item in items):
+            notes.append("not named in a prompt")
+        if all(item["result"] == "failed" for item in items):
+            notes.append("failed")
+        listed.append(code(name) + (f" ({', '.join(notes)})" if notes else ""))
+    return listed
+
+
 _CONFIG_CHANGED = "Changed files that control capture"
 
 
@@ -2448,6 +2517,11 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  {_OWN_SCRIPTS}: {', '.join(inert(path) for path in shown)}{more}\n")
+        packages = _installed(finding, inert)
+        if packages:
+            shown = packages[:_PATH_PREVIEW]
+            more = f" (+{len(packages) - len(shown)} more)" if len(packages) > len(shown) else ""
+            w(f"  {_INSTALLED}: {', '.join(shown)}{more}\n")
         paths = _config_changed(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -2634,6 +2708,11 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_OWN_SCRIPTS}: {shown}{more}"
+        packages = _installed(finding, lambda text: f"`{_code_cell(text)}`")
+        if packages:
+            shown = ", ".join(packages[:_PATH_PREVIEW])
+            more = f" +{len(packages) - _PATH_PREVIEW} more" if len(packages) > _PATH_PREVIEW else ""
+            detail += f" {_INSTALLED}: {shown}{more}"
         paths = _config_changed(finding)
         if paths:
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])

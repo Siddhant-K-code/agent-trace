@@ -549,6 +549,27 @@ def _resolve(target: str, base: str | None) -> str | None:
     return posixpath.normpath(posixpath.join(base, target))
 
 
+def segment_words(command: str) -> list[list[str]]:
+    """Return the words of each simple command, also inside a group or a compound command.
+
+    Redirects are left out as in :func:`simple_commands`. Which branch ran is
+    not known. Text that does not tokenize gives nothing.
+    """
+    tokens, parsed = _lex(command.strip())
+    if not parsed:
+        return []
+    segments: list[list[str]] = [[]]
+    after_redirect = False
+    for token in tokens:
+        if is_break(token):
+            segments.append([])
+        elif not is_operator(token) and not after_redirect and not token.startswith(_FD_MARK):
+            if segments[-1] or token not in _PREFIX_WORDS:
+                segments[-1].append(token)
+        after_redirect = is_operator(token) and not is_break(token)
+    return [words for words in segments if words]
+
+
 def _command_words(words: list[str]) -> list[str]:
     start = 0
     while start < len(words) and _ENV_ASSIGN.match(words[start]):
