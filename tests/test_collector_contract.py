@@ -94,15 +94,16 @@ def match(expected, actual, where: str = "$") -> list[str]:
 
     An object in the fixture must be a subset of the actual object, except
     a matcher object with "$type" (and an optional "$pattern" searched in a
-    string). An array must have the same length, matched item by item. Other
-    values must be equal; numbers compare by value.
+    string, with $ read as in ECMAScript and RE2). An array must have the
+    same length, matched item by item. Other values must be equal; numbers
+    compare by value.
     """
     if isinstance(expected, dict) and "$type" in expected:
         problems = []
         if not _TYPES[expected["$type"]](actual):
             return [f"{where}: expected a {expected['$type']}, got {actual!r}"]
         pattern = expected.get("$pattern")
-        if pattern is not None and not re.search(pattern, actual):
+        if pattern is not None and not re.search(end_only(pattern), actual):
             problems.append(f"{where}: {actual!r} does not match {pattern}")
         return problems
     if isinstance(expected, dict):
@@ -131,11 +132,43 @@ def match(expected, actual, where: str = "$") -> list[str]:
     return [] if same else [f"{where}: expected {expected!r}, got {actual!r}"]
 
 
+def end_only(pattern: str) -> str:
+    """Return *pattern* with each $ anchor written as \\Z.
+
+    In ECMAScript and RE2, $ matches only at the end of the text. Python's $
+    also matches before a final line break, so "^abc$" would match "abc\\n"
+    here and nowhere else. An escaped \\$ and a $ in a character class stay
+    as they are.
+    """
+    out = []
+    escaped = in_class = False
+    for char in pattern:
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char == "$":
+            char = "\\Z"
+        out.append(char)
+    return "".join(out)
+
+
 def fill(text: str, names: dict) -> str:
-    """Replace each {name} in *text* that *names* has; leave other text alone."""
-    return _PLACEHOLDER.sub(
-        lambda m: str(names[m.group(1)]) if m.group(1) in names else m.group(0), text
-    )
+    """Replace each {name} in *text* with its value from *names*.
+
+    A {name} that *names* lacks is an error in the fixture or the manifest,
+    so it raises instead of being sent as it is.
+    """
+    def value(m: re.Match) -> str:
+        if m.group(1) not in names:
+            raise ValueError(f"no value for {{{m.group(1)}}} in {text!r}")
+        return str(names[m.group(1)])
+
+    return _PLACEHOLDER.sub(value, text)
 
 
 def fill_json(value, names: dict):
@@ -199,7 +232,7 @@ def send(port: int, method: str, path: str, headers: list[tuple[str, str]], body
 
 def request_body(request: dict, saved: dict | None = None) -> bytes | None:
     if "json" in request:
-        value = fill_json(request["json"], saved) if saved else request["json"]
+        value = fill_json(request["json"], saved or {})
         return json.dumps(value, separators=(",", ":")).encode("utf-8")
     if "ndjson" in request:
         return "".join(
@@ -334,12 +367,12 @@ class _FixtureRunner:
         # for a receiver that echoes request IDs, the client's usable one.
         ids = response.headers.get_all(REQUEST_ID_HEADER) or []
         self.assertEqual(len(ids), 1, f"{label}: one {REQUEST_ID_HEADER} header")
-        self.assertRegex(ids[0], MANIFEST["request_id_pattern"])
+        self.assertRegex(ids[0], end_only(MANIFEST["request_id_pattern"]))
         sent_ids = [v for k, v in headers if k.lower() == REQUEST_ID_HEADER.lower()]
         if (
             "echo-request-id" in capabilities
             and len(sent_ids) == 1
-            and re.search(MANIFEST["request_id_pattern"], sent_ids[0])
+            and re.search(end_only(MANIFEST["request_id_pattern"]), sent_ids[0])
         ):
             self.assertEqual(ids[0], sent_ids[0], f"{label}: echoes the request ID")
         self.assertEqual(response.getheader(CONTRACT_HEADER), str(MANIFEST["version"]))
@@ -536,7 +569,11 @@ class _FakeSignInReceiver(ReceiverUnderTest):
         key = prefix + secrets.token_hex(16)
         with self.lock:
             self.keys.add(key)
-        return {"access_token": key, "token_type": "Bearer", "key_id": "key-" + secrets.token_hex(4)}
+        key_id = "key-" + secrets.token_hex(4)
+        if self.quirk == "key-id-line-break":
+            # Python's $ matches before this; the fixture's pattern must not.
+            key_id += "\n"
+        return {"access_token": key, "token_type": "Bearer", "key_id": key_id}
 
 
 # The verification_uri for a quirk. http is allowed on loopback only.
@@ -731,6 +768,7 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
     MISTAKES = {
         "provider-token": "sign-in-flow",
         "cacheable-key": "sign-in-flow",
+        "key-id-line-break": "sign-in-flow",
         "cacheable-device-code": "sign-in-flow",
         "http-public-uri": "sign-in-flow",
         "http-loopback-lookalike": "sign-in-flow",
@@ -843,7 +881,13 @@ class TestFixtureFiles(unittest.TestCase):
 
     def test_every_placeholder_and_action_has_a_value(self):
         # A {name}, a user step or a wait uses only what an earlier step
-        # saved, so a typo cannot send a placeholder as it is.
+        # saved, so a typo cannot send a placeholder as it is. The manifest's
+        # headers use only the built-in names.
+        manifest_names = {
+            name for value in MANIFEST["request_headers"].values()
+            for name in _PLACEHOLDER.findall(value)
+        }
+        self.assertLessEqual(manifest_names, _BUILT_IN_NAMES)
         for fixture in load_fixtures():
             saved: set[str] = set()
             for number, step in enumerate(fixture["steps"], start=1):
@@ -1065,16 +1109,32 @@ class TestMatcher(unittest.TestCase):
         headers = request_headers("f", 1, {"Authorization": "Bearer {access_token}"}, saved)
         self.assertIn(("Authorization", "Bearer ast_1"), headers)
         body = request_body(
-            {"json": {"device_code": "{device_code}", "n": 7, "list": ["{device_code}"],
-                      "other": "{not_saved}"}},
+            {"json": {"device_code": "{device_code}", "n": 7, "list": ["{device_code}"]}},
             saved,
         )
-        self.assertEqual(
-            json.loads(body),
-            {"device_code": "dc-1", "n": 7, "list": ["dc-1"], "other": "{not_saved}"},
-        )
+        self.assertEqual(json.loads(body), {"device_code": "dc-1", "n": 7, "list": ["dc-1"]})
         self.assertEqual(request_body({"text": "{device_code}"}, saved), b"{device_code}")
         self.assertEqual(fill('{"device_code": 1}', saved), '{"device_code": 1}')
+
+    def test_a_placeholder_without_a_value_raises(self):
+        with self.assertRaises(ValueError):
+            request_body({"json": {"device_code": "{not_saved}"}}, {"device_code": "dc-1"})
+        with self.assertRaises(ValueError):
+            request_body({"json": {"device_code": "{device_code}"}})
+        with self.assertRaises(ValueError):
+            request_headers("f", 1, {"Authorization": "Bearer {access_token}"})
+        headers = dict(MANIFEST["request_headers"], **{"X-Request-Id": "{fixture}.{unknown}"})
+        with mock.patch.dict(MANIFEST, {"request_headers": headers}):
+            with self.assertRaises(ValueError):
+                request_headers("f", 1, {})
+
+    def test_dollar_matches_only_at_the_end(self):
+        pattern = {"$type": "string", "$pattern": "^abc$"}
+        self.assertEqual(match(pattern, "abc"), [])
+        self.assertTrue(match(pattern, "abc\n"))
+        self.assertTrue(match({"$type": "string", "$pattern": "^[a-z]{1,8}$"}, "laptop\n"))
+        self.assertEqual(end_only(r"^a\$[$]$"), r"^a\$[$]\Z")
+        self.assertEqual(match({"$type": "string", "$pattern": r"^a\$[$]$"}, "a$$"), [])
 
     def test_a_wait_adds_5_seconds_for_each_slow_down(self):
         state = FixtureState()

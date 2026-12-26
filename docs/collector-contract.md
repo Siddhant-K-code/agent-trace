@@ -553,7 +553,8 @@ that are not requests:
 
 - A response's `save` lists fields of its JSON answer to keep, such as
   `device_code`. In later steps, `{name}` in a header value or in a string of
-  a `json` body is the saved value.
+  a `json` body is the saved value. A `{name}` with no value is an error in
+  the fixture or the manifest, not text to send.
 - `{"user": "approve"}` and `{"user": "deny"}` are the user approving or
   denying the saved `user_code` on the receiver's page. How a runner does
   that depends on the receiver, such as a hook in a test build.
@@ -596,7 +597,9 @@ keys, each matching. An array matches an array of the same length, item by
 item. `{"$type": "string"}` matches any value of that JSON type (`string`,
 `number`, `integer`, `boolean`, `null`, `object` or `array`); with
 `"$pattern"` the string must also contain a match of that regular
-expression. Patterns use only syntax that RE2, ECMAScript and Python share.
+expression. Patterns use only syntax that RE2, ECMAScript and Python share,
+and `$` matches only at the end of the string, as in RE2 and ECMAScript
+(`\Z` in Python, whose `$` also matches before a final line break).
 Other values must be equal, and numbers compare by value.
 
 A fixture with `pending` is part of the contract, but `agent-strace server`
