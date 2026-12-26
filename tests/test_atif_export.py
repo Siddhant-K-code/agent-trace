@@ -784,12 +784,43 @@ class TestSizeLimits(_Case):
             r"limit for one line$",
         )
 
-    def test_the_refusal_names_the_record(self):
-        with patch.object(atif_export, "MAX_RECORD_BYTES", 10):
-            with self.assertRaises(RecordTooLarge) as caught:
-                _export([_start()])
-        self.assertIn("the meta record, which previews 1 trajectory, would be",
-                      str(caught.exception))
+    def test_the_refusal_names_the_record_and_why(self):
+        long = 1_100_000
+        why = (r"would be 1\.\d MiB, over the 1 MiB limit for one line, because IDs, names "
+               r"or paths in it are too long, and the export does not cut them$")
+        cut = r"would be 1\.\d MiB even with every value cut, over the 1 MiB limit for one line$"
+        cases = {
+            "meta": (SessionMeta(session_id="s", agent_name="n" * long), [_start()],
+                     r"the meta record " + why),
+            "trajectory": (
+                SessionMeta(session_id="s", agent_name="x",
+                            tickets=[{"id": "T" * long, "source": "jira"}]),
+                [_start()], r"the trajectory record of the session's trajectory " + why),
+            "one action": (None, [_start(), TraceEvent(EventType.TOOL_CALL, T0 + 1, data={
+                "tool_name": "t" * long})], r"step 1 of the session's trajectory, with 1 action, " + why),
+            # A step with no action names no count, and its text is a value to cut.
+            # The session's model is set, so the step alone holds the long one.
+            "no action": (None, [
+                TraceEvent(EventType.SESSION_START, T0, data={"model": "m"}),
+                TraceEvent(EventType.LLM_RESPONSE, T0 + 1, data={"model": "m" * long, "text": "hi"}),
+            ], r"step 1 of the session's trajectory " + cut),
+            # The label is found by the cleaned trajectory ID.
+            "surrogate subagent": (None, [_start(), TraceEvent(EventType.TOOL_CALL, T0 + 1, data={
+                "tool_name": "t" * long, "agent_id": "sub\ud800x"})],
+                r"step 1 of subagent trajectory 1, with 1 action, " + why),
+        }
+        for name, (meta, events, message) in cases.items():
+            with self.subTest(name), patch.object(atif_export, "MAX_RECORD_BYTES", 1024 * 1024):
+                with self.assertRaises(RecordTooLarge) as caught:
+                    _export(events, meta)
+                self.assertRegex(str(caught.exception),
+                                 r"^session cannot be written as ATIF: " + message)
+
+    def test_a_size_over_the_limit_never_reads_as_the_limit(self):
+        self.assertEqual(atif_export._mib_up(MAX_RECORD_BYTES), "15.0 MiB")
+        self.assertEqual(atif_export._mib_up(MAX_RECORD_BYTES + 1), "15.1 MiB")
+        self.assertEqual(atif_export._mib_up(MAX_RECORD_BYTES + 40_000), "15.1 MiB")
+        self.assertEqual(atif_export._mib_up(22 * 1024 * 1024 + 1), "22.1 MiB")
 
     def test_a_cut_is_skipped_when_it_would_not_save_bytes(self):
         # Each 40-byte text is smaller than the truncation entry its cut would add.
@@ -1094,6 +1125,60 @@ class TestCleaning(_Case):
         self.assertEqual(self.summary.replaced["non-finite number"], 1)
         self.assertGreaterEqual(self.summary.replaced["lone surrogate"], 2)
 
+    def test_subagent_ids_that_differ_only_in_a_lone_surrogate_stay_apart(self):
+        # Cleaned, a\ud800 and a\ud801 are both a\ufffd, which a third agent
+        # already is, and a fourth agent's ID looks like the suffixed one.
+        agents = ["a\ud800", "a\ud801", "a\ufffd", "a\ufffd#2", "b"]
+        events = [_start()] + [
+            TraceEvent(EventType.TOOL_CALL, T0 + 1 + index, event_id=f"c{index}",
+                       data={"tool_name": "Read", "agent_id": agent})
+            for index, agent in enumerate(agents)
+        ]
+        document = self.doc(events, SessionMeta(session_id="sess", agent_name="x"))
+        base = "sess#subagent-a\ufffd"
+        self.assertEqual(list(document.trajectories), [
+            "sess", base, f"{base}#2", f"{base}#3", f"{base}#2#2", "sess#subagent-b",
+        ])
+        for index, trajectory_id in enumerate(list(document.trajectories)[1:]):
+            self.assertEqual(document.trajectories[trajectory_id]["parent_trajectory_id"], "sess")
+            self.assertEqual(document.steps[trajectory_id][0]["actions"][0]["action_id"],
+                             f"c{index}")
+        self.assertEqual(self.summary.subagents, 5)
+        # Each ID replaced is counted once, however many records hold it.
+        self.assertEqual(self.summary.replaced["lone surrogate"], 2)
+
+    def test_action_and_event_ids_that_differ_only_in_a_lone_surrogate_stay_apart(self):
+        marks = ["\ud800", "\ud801", "\ufffd"]
+        events = [_start()]
+        events += [
+            TraceEvent(EventType.USER_PROMPT, T0 + 1, event_id=f"p{mark}", data={"prompt": "go"})
+            for mark in marks[:2]
+        ]
+        events += [
+            TraceEvent(EventType.TOOL_CALL, T0 + 2, event_id=f"e{mark}",
+                       data={"tool_name": "Read", "tool_use_id": f"toolu_{mark}"})
+            for mark in marks
+        ]
+        events += [
+            TraceEvent(EventType.TOOL_RESULT, T0 + 3, event_id=f"r{mark}",
+                       data={"tool_use_id": f"toolu_{mark}", "result": f"result {index}"})
+            for index, mark in enumerate(marks)
+        ]
+        document = self.doc(events)
+        actions = self.actions(document)
+        # The tool_use_id, else the event ID, else the event ID with "#N".
+        self.assertEqual([action["action_id"] for action in actions],
+                         ["toolu_\ufffd", "e\ufffd", "e\ufffd#2"])
+        # Results still pair by the IDs the trace recorded.
+        self.assertEqual([action["output"][0]["text"] for action in actions],
+                         ["result 0", "result 1", "result 2"])
+        # An event ID is listed once in the trajectory and once in an action,
+        # as when the trace repeats one.
+        listed = [event_id for step in document.root_steps for event_id in step.get("event_ids", [])]
+        self.assertEqual(listed, ["p\ufffd", "e\ufffd"])
+        self.assertEqual([action["event_ids"] for action in actions],
+                         [["e\ufffd", "r\ufffd"]] * 3)
+
     def test_deeply_nested_data_is_replaced_not_raised(self):
         value = "leaf"
         for _ in range(300):
@@ -1157,22 +1242,32 @@ class TestCli(unittest.TestCase):
         meta = SessionMeta(agent_name="claude-code")
         store.create_session(meta)
         # Names are never cut, so 400 of 40,000 characters cannot fit one line.
+        # They are in a subagent whose ID has a lone surrogate, which _clean
+        # replaces before the refusal names the trajectory.
         store.append_events(meta.session_id, [_start()] + [
             TraceEvent(EventType.TOOL_CALL, T0 + 1, session_id=meta.session_id,
-                       data={"tool_name": "t" * 40_000})
+                       data={"tool_name": "t" * 40_000, "agent_id": "sub\ud800x"})
             for _ in range(400)
         ])
         path = self.tmp / "big.atif.jsonl"
-        args = build_parser().parse_args([
-            "--trace-dir", str(self.trace), "export", meta.session_id, "--format", "atif",
-            "--output", str(path),
-        ])
-        code, out, err = self._export(args)
-        self.assertEqual((code, out), (1, ""))
-        self.assertRegex(err, r"^Error: session cannot be written as ATIF: step 1 of the "
-                              r"session's trajectory, with 400 actions, would be 15\.\d MiB even "
-                              r"with every value cut, over the 15 MiB limit for one line\n$")
-        self.assertFalse(path.exists())
+        modes = {
+            "stdout": [], "--output": ["--output", str(path)], "--anonymize": ["--anonymize"],
+            "--anonymize --output": ["--anonymize", "--output", str(path)],
+        }
+        for mode, flags in modes.items():
+            with self.subTest(mode):
+                args = build_parser().parse_args([
+                    "--trace-dir", str(self.trace), "export", meta.session_id, "--format", "atif",
+                    *flags,
+                ])
+                code, out, err = self._export(args)
+                self.assertEqual((code, out), (1, ""))
+                self.assertRegex(err, r"^Error: session cannot be written as ATIF: step 1 of "
+                                      r"subagent trajectory 1, with 400 actions, would be 15\.\d "
+                                      r"MiB, over the 15 MiB limit for one line, because IDs, "
+                                      r"names or paths in it are too long, and the export does "
+                                      r"not cut them\n$")
+                self.assertFalse(path.exists())
 
     def test_an_unwritable_output_is_one_line(self):
         path = self.tmp / "missing" / "out.jsonl"

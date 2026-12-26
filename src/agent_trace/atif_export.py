@@ -634,8 +634,12 @@ class _Builder:
         self.meta = meta
         self.summary = ExportSummary()
         self.writer = _Writer(self.summary)
-        root_id = session_id or _text(getattr(meta, "session_id", "")) or "session"
+        self.cleaned_ids: dict[str, str] = {}
+        root_id = self._id(session_id or _text(getattr(meta, "session_id", "")) or "session")
         self.root = _Trajectory(root_id)
+        self.trajectory_ids = {root_id}
+        # The next "#N" suffix to try for each base subagent trajectory ID.
+        self.next_trajectory_suffix: dict[str, int] = {}
         if meta is not None and _usable_id(meta.parent_session_id):
             self.root.parent_id = meta.parent_session_id
             self.root.parent_reason = SUBAGENT_REASON
@@ -661,7 +665,38 @@ class _Builder:
         self.agent_name = _text(getattr(meta, "agent_name", "")).strip() if meta else ""
         self.agent_version = ""
 
+    def _id(self, value: str) -> str:
+        """Return an ID as it is written, with lone surrogates replaced.
+
+        IDs are cleaned when they are made, not when their record is written,
+        so two IDs that differ only in a lone surrogate are told apart. Each
+        ID replaced is counted once.
+        """
+        if not _LONE_SURROGATE.search(value):
+            return value
+        cleaned = self.cleaned_ids.get(value)
+        if cleaned is None:
+            cleaned = self.cleaned_ids[value] = _clean_text(value, self.summary.replaced)
+        return cleaned
+
     # -- trajectories and steps ---------------------------------------------
+
+    def _child_id(self, key: str) -> str:
+        """Return a new subagent trajectory ID, with "#N" when another has it.
+
+        SPEC.md asks for a trajectory_id unique within the document, and two
+        subagent IDs can be one once cleaned.
+        """
+        base = f"{self.root.trajectory_id}#{SUBAGENT_REASON}-{self._id(key)}"
+        candidate = base
+        if candidate in self.trajectory_ids:
+            suffix = self.next_trajectory_suffix.get(base, 2)
+            while f"{base}#{suffix}" in self.trajectory_ids:
+                suffix += 1
+            self.next_trajectory_suffix[base] = suffix + 1
+            candidate = f"{base}#{suffix}"
+        self.trajectory_ids.add(candidate)
+        return candidate
 
     def _trajectory(self, event: TraceEvent) -> _Trajectory:
         key = _sidechain_key(event.data)
@@ -670,7 +705,7 @@ class _Builder:
         child = self.children.get(key)
         if child is None:
             child = _Trajectory(
-                f"{self.root.trajectory_id}#{SUBAGENT_REASON}-{key}",
+                self._child_id(key),
                 parent_id=self.root.trajectory_id,
                 parent_reason=SUBAGENT_REASON,
             )
@@ -712,7 +747,7 @@ class _Builder:
 
     def _add_event(self, trajectory: _Trajectory, step: _Step, event: TraceEvent) -> int | None:
         """Add the event's ID and time to the step; return the time."""
-        event_id = event_id_of(event)
+        event_id = self._id(event_id_of(event))
         if event_id and event_id not in trajectory.event_ids:
             trajectory.event_ids.add(event_id)
             step.event_ids.append(event_id)
@@ -899,11 +934,13 @@ class _Builder:
         The next suffix for each base is kept, so k calls that share one
         event ID cost O(k), not O(k^2).
         """
-        for candidate in (_usable_id(event.data.get("tool_use_id")), event_id_of(event)):
+        # SPEC.md asks for an action_id unique within the trajectory as written.
+        event_id = self._id(event_id_of(event))
+        for candidate in (self._id(_usable_id(event.data.get("tool_use_id"))), event_id):
             if candidate and candidate not in trajectory.action_ids:
                 trajectory.action_ids.add(candidate)
                 return candidate
-        base = event_id_of(event) or f"call-{position}"
+        base = event_id or f"call-{position}"
         suffix = trajectory.next_suffix.get(base, 2)
         # A tool_use_id can already look like "<base>#<N>".
         while f"{base}#{suffix}" in trajectory.action_ids:
@@ -946,7 +983,7 @@ class _Builder:
         if server:
             action.mcp = {"server_name": server, "tool_name": name}
             action.executor = "external"
-        event_id = event_id_of(event)
+        event_id = self._id(event_id_of(event))
         if event_id:
             action.event_ids.append(event_id)
         ms = self._add_event(trajectory, step, event)
@@ -1003,7 +1040,7 @@ class _Builder:
             action.shell["exit_code"] = exit_code
         if data.get("output_truncated") is True:
             action.modified.setdefault("output", {})["truncation"] = {}
-        event_id = event_id_of(event)
+        event_id = self._id(event_id_of(event))
         if event_id and event_id not in action.event_ids:
             action.event_ids.append(event_id)
         ms = _event_ms(event)
@@ -1238,9 +1275,11 @@ def session_to_atif(
     skipped and counted.
 
     Raises :class:`RecordTooLarge` when a record would be over
-    MAX_RECORD_BYTES even with every value cut, such as a step with tens of
-    thousands of actions. Such a step is not split, as SPEC.md puts events
-    that share a ``response_id`` in one step.
+    MAX_RECORD_BYTES even with every value cut. IDs, names, codes, paths and
+    times are never cut, so this is a step with tens of thousands of
+    actions, or any record that holds a name, ID or path of many megabytes.
+    A step is not split, as SPEC.md puts events that share a ``response_id``
+    in one step.
     """
     builder = _Builder(events, meta, session_id)
     builder.build()
@@ -1383,9 +1422,10 @@ def session_to_atif(
     for record, steps in bodies:
         records.append(record)
         records.extend(steps)
+    # Keyed by the cleaned ID, as each record is looked up after _clean.
     labels = {
-        record["trajectory_id"]: "the session's trajectory" if index == 0
-        else f"subagent trajectory {index}"
+        _clean_text(record["trajectory_id"], Counter()):
+            "the session's trajectory" if index == 0 else f"subagent trajectory {index}"
         for index, (record, _) in enumerate(bodies)
     }
     lines = []
@@ -1406,21 +1446,22 @@ def session_to_atif(
         except _DoesNotFit as exc:
             if kind == "step":
                 step = clean["step"]
-                what = (
-                    f"step {step['step_id']} of {labels[clean['trajectory_id']]}, with "
-                    f"{len(step.get('actions', []))} actions,"
-                )
+                count = len(step.get("actions", []))
+                what = f"step {step['step_id']} of {labels[clean['trajectory_id']]}"
+                if count:
+                    what += f", with {count} {'action' if count == 1 else 'actions'},"
             elif kind == "trajectory":
                 what = f"the trajectory record of {labels[clean['trajectory_id']]}"
             else:
-                count = len(bodies)
-                what = (f"the meta record, which previews {count} "
-                        f"{'trajectory' if count == 1 else 'trajectories'},")
-            raise RecordTooLarge(
-                f"session cannot be written as ATIF: {what} would be "
-                f"{exc.size / (1024 * 1024):.1f} MiB even with every value cut, over the "
-                f"{_mib(MAX_RECORD_BYTES)} limit for one line"
-            ) from None
+                what = "the meta record"
+            limit = f"over the {_mib(MAX_RECORD_BYTES)} limit for one line"
+            if slots:
+                why = f"would be {_mib_up(exc.size)} even with every value cut, {limit}"
+            else:
+                # Nothing in the record is cut, so what it holds is too long.
+                why = (f"would be {_mib_up(exc.size)}, {limit}, because IDs, names or "
+                       "paths in it are too long, and the export does not cut them")
+            raise RecordTooLarge(f"session cannot be written as ATIF: {what} {why}") from None
         lines.append(
             json.dumps(clean, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
         )
@@ -1429,6 +1470,12 @@ def session_to_atif(
 
 def _mib(size: int) -> str:
     return f"{size // (1024 * 1024)} MiB" if size % (1024 * 1024) == 0 else f"{size} bytes"
+
+
+def _mib_up(size: int) -> str:
+    """Return ``size`` in MiB to one decimal, rounded up, so a size over a
+    limit never reads as the limit."""
+    return f"{math.ceil(size * 10 / (1024 * 1024)) / 10:.1f} MiB"
 
 
 def summary_lines(summary: ExportSummary) -> str:

@@ -58,8 +58,11 @@ The session's trajectory has the agent-strace session ID as its
 `conversation_id`, as `session_id` when the agent recorded one. A subagent
 recorded inside the session, through `agent_id` or a Claude Code sidechain, is
 a child trajectory `<session-id>#subagent-<agent-id>` with
-`parent_trajectory_id` the session and `parent_reason` `subagent`. A child
-session that agent-strace recorded on its own is exported on its own, with
+`parent_trajectory_id` the session and `parent_reason` `subagent`. IDs are
+written with lone surrogates replaced, as text is, so two agent IDs can turn
+into one. The later subagent then gets `#2`, `#3` and so on, as SPEC.md
+wants each `trajectory_id` unique in the document. A child session that
+agent-strace recorded on its own is exported on its own, with
 `parent_trajectory_id` and `parent_event_id` naming the parent session and
 the tool call that started it. That event ID is in the `event_ids` of the
 call's action in the parent's export.
@@ -95,9 +98,11 @@ A result joins its call's action when the trace pairs them by ID. A result
 with no call to pair with, or one of two results that claim the same call, is
 an action of its own, without arguments. The summary counts them.
 
-Action IDs are the tool's `tool_use_id`, else the agent-strace event ID.
-Step and action `event_ids` are agent-strace event IDs, so a step can be
-found in the trace.
+Action IDs are the tool's `tool_use_id`, else the agent-strace event ID,
+else that event ID with `#2`, `#3` and so on, so each is unique in its
+trajectory as written. Step and action `event_ids` are agent-strace event
+IDs, so a step can be found in the trace. An event ID is listed once in a
+trajectory's steps, and once in an action.
 
 ### Fields
 
@@ -160,18 +165,21 @@ found in the trace.
   record would be over 15 MiB, such as one with many large results, has its
   values cut further: all to at most one preview size, the largest that
   fits, down to an empty text or object. A value is kept whole when cutting
-  it would not save more than its `truncation` entry adds. A record that
-  would be over 15 MiB even with every value cut is not written. Such a
-  record is a step with tens of thousands of actions, whose IDs, names and
-  times alone take that much. The export then stops with one line and
+  it would not save more than its `truncation` entry adds. IDs, names,
+  codes, paths and times are never cut, so a record they alone put over
+  15 MiB is not written. Such a record is a step with tens of thousands of
+  actions, or any record, the `meta` record included, that holds a name,
+  ID or path of many megabytes. The export then stops with one line and
   writes nothing:
 
   ```
-  Error: session cannot be written as ATIF: step 2 of the session's trajectory, with 80000 actions, would be 22.1 MiB even with every value cut, over the 15 MiB limit for one line
+  Error: session cannot be written as ATIF: step 2 of the session's trajectory, with 80000 actions, would be 22.2 MiB even with every value cut, over the 15 MiB limit for one line
   ```
 
-  The export does not split a step to make it fit, as SPEC.md puts events
-  that share a `response_id` in one step.
+  For a record with no value to cut, the line says instead that the IDs,
+  names or paths in it are too long. The size is rounded up, so it is never
+  the limit itself. The export does not split a step to make it fit, as
+  SPEC.md puts events that share a `response_id` in one step.
 
 Fields ATIF has no place for are under the `extensions` key
 `io.github.siddhant-k-code.agent-trace`: the `exporter_version` and, with
