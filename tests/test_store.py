@@ -2478,6 +2478,29 @@ class TestAppendEventOnce(unittest.TestCase):
         self.assertEqual(self.store.load_meta("once").tenant_id, "team-a")
         self.assertFalse(self.store.append_event("once", self.event(1), index=index))
 
+    def test_a_repeat_stored_by_another_writer_meanwhile_does_not_tag(self):
+        # The repeat check, the tag and the write hold one lock. Another
+        # writer stores seq 1 just after this writer's first read of the
+        # stream, as it could between two locks.
+        stored = seq_line(1, session_id="once") + "\n"
+        original_read = EventIndex.read
+        reads = []
+
+        def read(index, path):
+            stream = original_read(index, path)
+            if not reads:
+                with open(path, "a", encoding="utf-8", newline="\n") as handle:
+                    handle.write(stored)
+            reads.append(path)
+            return stream
+
+        with patch.object(EventIndex, "read", read):
+            self.assertFalse(
+                self.store.append_event("once", self.event(1, tenant_id="team-a"), index=EventIndex())
+            )
+        self.assertEqual(self.store.load_meta("once").tenant_id, "")
+        self.assertEqual(self.events_file.read_text(encoding="utf-8"), stored)
+
     def test_a_repeat_from_another_tenant_is_refused(self):
         index = EventIndex()
         self.store.append_event("once", self.event(1, tenant_id="team-a"), index=index)

@@ -1714,18 +1714,20 @@ class TraceStore:
         f = self._session_file(session_id, "events.ndjson", "event stream")
         # The only supported empty→tagged metadata transition is tag_session,
         # which atomically updates historical events and records hash evidence.
+        tag_under_lock = False
         if event.tenant_id:
             if self._session_was_erased(session_id):
                 raise ValueError(f"session {session_id} was erased and cannot accept events")
             existing = self.load_meta(session_id)
             if not existing.tenant_id:
-                # A repeat of a stored line is not written, so it must not
-                # tag the session either. The check below runs again.
                 if index is not None and seq is not None:
-                    with self.write_lock():
-                        if index.read(f).holds(seq):
-                            return False
-                self.tag_session(session_id, event.tenant_id)
+                    # A repeat of a stored line is not written, so it must not
+                    # tag the session either. The repeat check, the tag and
+                    # the write hold the one lock below, so no writer can
+                    # store the seq between the check and the tag.
+                    tag_under_lock = True
+                else:
+                    self.tag_session(session_id, event.tenant_id)
         if index is not None:
             # The first read of a stream reads all of it. Doing it before the
             # lock leaves the read under the lock only the bytes added since.
@@ -1733,6 +1735,13 @@ class TraceStore:
         with self.write_lock():
             if self._session_was_erased(session_id):
                 raise ValueError(f"session {session_id} was erased and cannot accept events")
+            if tag_under_lock:
+                if index.read(f).holds(seq):
+                    return False
+                # Another writer may have tagged it since; the check below
+                # then refuses an event of another tenant.
+                if not validate_optional_tenant_id(self.load_meta(session_id).tenant_id):
+                    self._tag_session_locked(session_id, event.tenant_id)
             # Session metadata is authoritative.  This prevents a changed
             # environment (or malformed remote event) from mixing tenants in
             # one session. An untagged legacy session adopts its first tag.
@@ -2385,64 +2394,72 @@ class TraceStore:
         """
         session_id = validate_stored_id(session_id, "stored session ID")
         tenant_id = validate_tenant_id(tenant_id)
+        self._session_file(session_id, "events.ndjson", "event stream")
+        self._session_file(session_id, "meta.json", "session metadata")
+        with self.write_lock():
+            return self._tag_session_locked(session_id, tenant_id)
+
+    def _tag_session_locked(self, session_id: str, tenant_id: str) -> int:
+        """Do the work of tag_session. The caller holds the store write lock."""
+        session_id = validate_stored_id(session_id, "stored session ID")
+        tenant_id = validate_tenant_id(tenant_id)
         path = self._session_file(session_id, "events.ndjson", "event stream")
         meta_path = self._session_file(session_id, "meta.json", "session metadata")
-        with self.write_lock():
-            meta = self.load_meta(session_id)
-            meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
-            self._store_file("tenant-audit.ndjson", "tenant audit")
-            if meta.tenant_id and meta.tenant_id != tenant_id:
-                raise ValueError(
-                    f"session {session_id} is already assigned to tenant {meta.tenant_id!r}"
-                )
-            self._enforce_tag_tenant_links(meta, tenant_id)
-            # Read the bytes untranslated so a rollback restores them exactly,
-            # including CRLF endings written by older Windows versions.
-            raw_text = (
-                path.read_bytes().decode("utf-8", "surrogateescape")
-                if path.exists() else ""
+        meta = self.load_meta(session_id)
+        meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+        self._store_file("tenant-audit.ndjson", "tenant audit")
+        if meta.tenant_id and meta.tenant_id != tenant_id:
+            raise ValueError(
+                f"session {session_id} is already assigned to tenant {meta.tenant_id!r}"
             )
-            refuse_lines_not_utf8(session_id, raw_text)
-            raw_lines = [line for line in _split_lf_lines(raw_text) if line]
-            for raw_line in raw_lines:
-                event = TraceEvent.from_json(raw_line)
-                if event.session_id and event.session_id != session_id:
-                    raise ValueError("event session ID does not match its directory")
-                event.tenant_id = validate_optional_tenant_id(event.tenant_id)
-                if event.tenant_id and event.tenant_id != tenant_id:
-                    raise ValueError(f"event {event.event_id} belongs to another tenant")
-            previous_terminal_hash = (
-                hashlib.sha256(raw_lines[-1].encode()).hexdigest() if raw_lines else ""
-            )
-            original_meta_text = meta_path.read_bytes().decode("utf-8")
-            operation_id = uuid.uuid4().hex
-            journal_dir = self._journal_dir()
-            journal_dir.mkdir(parents=True, exist_ok=True)
-            journal_path = journal_dir / f"tag-{operation_id}.json"
-            record = {
-                "operation": "tag_session",
-                "operation_id": operation_id,
-                "session_id": session_id,
-                "tenant_id": tenant_id,
-                "phase": "intent",
-                "previous_terminal_hash": previous_terminal_hash,
-            }
-            _write_atomic(journal_path, json.dumps(record, separators=(",", ":")))
-            try:
-                return self._complete_tag_journal_locked(journal_path, record)
-            except Exception:
-                # Once both trace files are durable, commit/committed phases
-                # are roll-forward only. This prevents a post-audit failure
-                # from rolling data back while leaving false audit evidence.
-                if record.get("phase") in {"commit", "committed"}:
-                    raise
-                # Pre-commit exceptions can safely restore the exact input.
-                _write_atomic(path, raw_text)
-                if meta_path.read_bytes().decode("utf-8") != original_meta_text:
-                    _write_atomic(meta_path, original_meta_text)
-                journal_path.unlink(missing_ok=True)
-                _fsync_directory(journal_path.parent)
+        self._enforce_tag_tenant_links(meta, tenant_id)
+        # Read the bytes untranslated so a rollback restores them exactly,
+        # including CRLF endings written by older Windows versions.
+        raw_text = (
+            path.read_bytes().decode("utf-8", "surrogateescape")
+            if path.exists() else ""
+        )
+        refuse_lines_not_utf8(session_id, raw_text)
+        raw_lines = [line for line in _split_lf_lines(raw_text) if line]
+        for raw_line in raw_lines:
+            event = TraceEvent.from_json(raw_line)
+            if event.session_id and event.session_id != session_id:
+                raise ValueError("event session ID does not match its directory")
+            event.tenant_id = validate_optional_tenant_id(event.tenant_id)
+            if event.tenant_id and event.tenant_id != tenant_id:
+                raise ValueError(f"event {event.event_id} belongs to another tenant")
+        previous_terminal_hash = (
+            hashlib.sha256(raw_lines[-1].encode()).hexdigest() if raw_lines else ""
+        )
+        original_meta_text = meta_path.read_bytes().decode("utf-8")
+        operation_id = uuid.uuid4().hex
+        journal_dir = self._journal_dir()
+        journal_dir.mkdir(parents=True, exist_ok=True)
+        journal_path = journal_dir / f"tag-{operation_id}.json"
+        record = {
+            "operation": "tag_session",
+            "operation_id": operation_id,
+            "session_id": session_id,
+            "tenant_id": tenant_id,
+            "phase": "intent",
+            "previous_terminal_hash": previous_terminal_hash,
+        }
+        _write_atomic(journal_path, json.dumps(record, separators=(",", ":")))
+        try:
+            return self._complete_tag_journal_locked(journal_path, record)
+        except Exception:
+            # Once both trace files are durable, commit/committed phases
+            # are roll-forward only. This prevents a post-audit failure
+            # from rolling data back while leaving false audit evidence.
+            if record.get("phase") in {"commit", "committed"}:
                 raise
+            # Pre-commit exceptions can safely restore the exact input.
+            _write_atomic(path, raw_text)
+            if meta_path.read_bytes().decode("utf-8") != original_meta_text:
+                _write_atomic(meta_path, original_meta_text)
+            journal_path.unlink(missing_ok=True)
+            _fsync_directory(journal_path.parent)
+            raise
 
     def annotations_path(self, session_id: str) -> Path:
         """Return the path to the annotations sidecar file."""
