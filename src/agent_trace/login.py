@@ -17,7 +17,9 @@ saves it in ``~/.agent-strace/push.json``. ``logout`` removes it.
   from the last 30 days, all on, and asks which to turn off. The key and the
   choices are written together, so a ``push.json`` with a key always has them.
 
-No command uploads sessions yet, and nothing reads the project choices.
+No command uploads sessions with this key yet, and nothing reads the project
+choices. The hooks send events to a collector only when AGENT_STRACE_ENDPOINT
+is set, with AGENT_STRACE_AUTH_KEY, as before.
 """
 
 from __future__ import annotations
@@ -55,7 +57,7 @@ DEFAULT_ENDPOINT = ""
 # The notice login shows before the projects step. Its full text comes in a
 # separate change; until then login shows this placeholder.
 CONSENT_NOTICE = (
-    "No command uploads sessions yet. This step records which projects may upload."
+    "No command uploads sessions with this key yet. This step records which projects may upload."
 )
 
 PUSH_FILE_NAME = "push.json"

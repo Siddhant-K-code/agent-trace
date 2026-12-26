@@ -1229,10 +1229,11 @@ agent-strace login --endpoint URL [--machine-name NAME] [--yes]
                    [--key-stdin] [--allow-insecure-http]
 ```
 Sign this machine in to a collector and save its key in
-`~/.agent-strace/push.json`. No command uploads sessions yet: the hooks still
-write only to the local store, and only `login` and `logout` read
-`push.json`. `--endpoint` is required, since `login` has no default
-collector.
+`~/.agent-strace/push.json`. No command uploads sessions with this key yet:
+only `login` and `logout` read `push.json`. The hooks send events to a
+collector only when `AGENT_STRACE_ENDPOINT` is set, with
+`AGENT_STRACE_AUTH_KEY`, as before. `--endpoint` is required, since `login`
+has no default collector.
 
 `login` gets the key from the collector's
 [sign-in](collector-contract.md#sign-in):
