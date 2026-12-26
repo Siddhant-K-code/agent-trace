@@ -1,0 +1,58 @@
+{
+  "name": "post-payload-too-large",
+  "summary": "A POST whose Content-Length is over the receiver's limit gets 413 before the body is read.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson",
+          "Content-Length": "1099511627776"
+        }
+      },
+      "response": {
+        "status": 413,
+        "json": {
+          "error": {
+            "code": "payload_too_large",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json",
+          "Content-Length": "1099511627776"
+        }
+      },
+      "response": {
+        "status": 413,
+        "json": {
+          "error": {
+            "code": "payload_too_large",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions"
+      },
+      "response": {
+        "status": 200,
+        "json": []
+      }
+    }
+  ]
+}

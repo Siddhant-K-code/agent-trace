@@ -1,7 +1,7 @@
 {
   "name": "post-events-invalid-seq",
   "summary": "A line whose seq is not a whole number from 1 is refused and counted in errors.",
-  "pending": "agent-strace server does not yet store each (session, seq) once",
+  "pending": "agent-strace server does not yet refuse a seq that is not an integer from 1",
   "steps": [
     {
       "request": {

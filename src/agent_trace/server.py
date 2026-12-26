@@ -124,6 +124,7 @@ ERROR_CODES = {
     404: "not_found",
     405: "method_not_allowed",
     409: "conflict",
+    411: "length_required",
     413: "payload_too_large",
     429: "rate_limited",
     500: "internal_error",
@@ -165,6 +166,17 @@ def request_id_from(values: Iterable[str]) -> str:
         return ""
     value = values[0].strip(" \t")
     return value if _REQUEST_ID.fullmatch(value) else ""
+
+
+def _no_line_breaks(value: str) -> str:
+    """Return *value*, or "" when it holds a CR or LF.
+
+    A line break in a header value would end the header and start another.
+    request_id_from already refuses both, so this changes nothing. It is the
+    last check before a value from the request reaches send_header.
+    """
+    cleaned = value.replace("\r", "").replace("\n", "")
+    return cleaned if cleaned == value else ""
 
 
 def new_request_id() -> str:
@@ -461,15 +473,16 @@ class CollectorHandler(BaseHTTPRequestHandler):
         return super().parse_request()
 
     def _header_values(self, name: str) -> list[str]:
-        # headers is missing when the request line could not be parsed.
-        headers = getattr(self, "headers", None)
-        return (headers.get_all(name) or []) if headers is not None else []
+        # headers is missing when the request line could not be parsed, and
+        # a plain dict for an HTTP/0.9 request on Python 3.14.
+        get_all = getattr(getattr(self, "headers", None), "get_all", None)
+        return (get_all(name) or []) if get_all is not None else []
 
     def request_id(self) -> str:
         """Return this request's ID: the client's X-Request-Id, or a new one."""
         if not self._request_id:
             self._request_id = (
-                request_id_from(self._header_values(REQUEST_ID_HEADER))
+                _no_line_breaks(request_id_from(self._header_values(REQUEST_ID_HEADER)))
                 or new_request_id()
             )
         return self._request_id
@@ -480,6 +493,32 @@ class CollectorHandler(BaseHTTPRequestHandler):
         self.send_header(REQUEST_ID_HEADER, self.request_id())
         self.send_header(CONTRACT_HEADER, str(CONTRACT_VERSION))
         super().end_headers()
+
+    def send_error(
+        self, code: int, message: str | None = None, explain: str | None = None
+    ) -> None:
+        """Send http.server's own errors, in the envelope when asked for.
+
+        http.server sends 501 for a method without a handler, such as PUT,
+        after the headers are parsed, so a request that named the contract
+        gets the envelope. Errors it sends before the headers are parsed,
+        such as 400 for a bad request line, 414 or 431, cannot see the
+        header and keep its HTML page.
+        """
+        if not contract_version_from(self._header_values(CONTRACT_HEADER)):
+            super().send_error(code, message, explain)
+            return
+        self.log_error("code %d, message %s", code, message)
+        short = self.responses.get(code, ("error",))[0]
+        data = self._error_body(code, {"error": message or short}, None)
+        body = finite_json_dumps(data).encode("utf-8")
+        self.send_response(code, message)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _bound_to_loopback(self) -> bool:
         return ipaddress.ip_address(self.server.server_address[0]).is_loopback
@@ -1051,6 +1090,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
                     self.store.create_session(meta)
 
             self._send_json(200, {"session_id": session_id, "status": "ok"})
+        except (CorruptSessionMetaError, RefusedSessionError) as exc:
+            # The stored session cannot be read, so the request was fine.
+            self._send_json(400, {"error": str(exc)}, code=SESSION_UNREADABLE)
         except OSError as exc:
             # A failure to write is the server's, and its text can name the
             # storage path, so the reply says only that it failed.

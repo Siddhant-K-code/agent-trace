@@ -2306,9 +2306,21 @@ class TestRequestIdHelpers(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(request_id_from([value]), value.strip(" \t"))
         for values in ([], [""], ["r" * 129], ["has space"], ["quote\""],
-                       ["café"], ["a", "b"], ["semi;colon"]):
+                       ["café"], ["a", "b"], ["semi;colon"],
+                       ["abc\n"], ["abc\r"], ["abc\r\nSet-Cookie: x=1"], ["abc\x85"],
+                       ["abc\x00"], ["abc\u2028"]):
             with self.subTest(values=values):
                 self.assertEqual(request_id_from(values), "")
+
+    def test_no_line_breaks_refuses_cr_and_lf(self):
+        from agent_trace.server import _no_line_breaks
+
+        for value in ("abc", "", "4bf92f35-77b3-4da6-a3ce-929d0e0e4736", "a b\x85"):
+            with self.subTest(value=value):
+                self.assertEqual(_no_line_breaks(value), value)
+        for value in ("a\rb", "a\nb", "abc\r\nSet-Cookie: x=1", "\n", "\r"):
+            with self.subTest(value=value):
+                self.assertEqual(_no_line_breaks(value), "")
 
     def test_new_request_id_is_32_hex_and_unique(self):
         from agent_trace.server import new_request_id, request_id_from
@@ -2486,6 +2498,162 @@ class TestContractHeadersAndErrors(unittest.TestCase):
         self.assertEqual(
             legacy[:3:2], (500, {"error": "the collector could not store the session"})
         )
+
+
+
+def _raw_exchange(port, request: bytes, *, end: bool = False) -> bytes:
+    """Send *request* bytes as they are and return every byte of the reply.
+
+    With *end*, the write side is shut after the request, so a server that
+    reads headers after an HTTP/0.9 request line, as Python before 3.14
+    does, sees them end.
+    """
+    raw = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request)
+        if end:
+            sock.shutdown(socket.SHUT_WR)
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            raw += chunk
+    return raw
+
+
+class TestContractErrorsFromHttpServerAndBodies(TestContractHeadersAndErrors):
+    """http.server's own errors and the body checks follow the contract too."""
+
+    def test_unsupported_methods_get_the_envelope_with_the_contract_header(self):
+        for method in ("PUT", "PATCH", "OPTIONS", "DELETE"):
+            with self.subTest(method=method):
+                reply = self.request(method, "/sessions", {**self.contract, "X-Request-Id": "m-1"})
+                self.assert_envelope(
+                    reply, 501, "not_implemented", f"Unsupported method ({method!r})"
+                )
+                self.assertEqual(reply[1]["Content-Type"], "application/json")
+                self.assertEqual(reply[1]["X-Request-Id"], "m-1")
+                self.assertEqual(reply[1]["Connection"], "close")
+
+    def test_head_gets_the_status_without_a_body(self):
+        status, headers, body = self.request("HEAD", "/sessions", self.contract)
+        self.assertEqual((status, body), (501, b""))
+        self.assertEqual(headers["Content-Type"], "application/json")
+
+    def test_unsupported_methods_keep_the_html_page_without_the_header(self):
+        for headers in (self.auth, {**self.auth, "Agent-Strace-Contract": "0"}):
+            with self.subTest(headers=headers):
+                status, reply_headers, body = self.request("PUT", "/sessions", headers)
+                self.assertEqual(status, 501)
+                self.assertTrue(reply_headers["Content-Type"].startswith("text/html"))
+                self.assertIn(b"Unsupported method ('PUT')", body)
+
+    def test_errors_before_the_headers_keep_the_html_page(self):
+        reply = _raw_exchange(self.port, b"GET /health HTTP/9.9\r\nAgent-Strace-Contract: 1\r\n\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.0 505 "), reply[:60])
+        self.assertIn(b"Content-Type: text/html", reply)
+        self.assertRegex(reply.decode("latin-1"), r"\r\nX-Request-Id: [0-9a-f]{32}\r\n")
+
+    def test_http_0_9_gets_the_old_body(self):
+        with mock.patch("sys.stderr", io.StringIO()):
+            reply = _raw_exchange(self.port, b"GET /health\r\n", end=True)
+        self.assertEqual(reply, b'{"error": "Unauthorized"}')
+
+    def test_body_refusals_use_the_envelope_with_the_contract_header(self):
+        cases = (
+            ({"Transfer-Encoding": "chunked"}, 411, "length_required"),
+            ({"Transfer-Encoding": "chunked", "Content-Length": "0"}, 411, "length_required"),
+            ({"Content-Length": "1099511627776"}, 413, "payload_too_large"),
+            ({"Content-Length": "12x"}, 400, "invalid_request"),
+            ({"Content-Length": "-1"}, 400, "invalid_request"),
+        )
+        for path in ("/events", "/sessions"):
+            for extra, status, code in cases:
+                with self.subTest(path=path, headers=extra):
+                    reply = self.request("POST", path, {**self.contract, **extra})
+                    self.assert_envelope(reply, status, code)
+                    legacy = self.request("POST", path, {**self.auth, **extra})
+                    self.assertEqual(legacy[0], status)
+                    self.assertEqual(
+                        legacy[2], {"error": reply[2]["error"]["message"]}
+                    )
+        self.assertEqual(self.store.list_sessions(), [])
+
+    def test_an_update_to_a_corrupt_session_is_session_unreadable(self):
+        self.store.create_session(SessionMeta(session_id="corruptmeta", agent_name="probe"))
+        (Path(self.tmpdir) / "corruptmeta" / "meta.json").write_text("{", encoding="utf-8")
+        body = json.dumps({"session_id": "corruptmeta", "tool_calls": 1}).encode()
+        reply = self.request("POST", "/sessions", self.contract, body)
+        self.assert_envelope(reply, 400, "session_unreadable")
+        self.assertTrue(
+            reply[2]["error"]["message"].startswith("session corruptmeta has a corrupt meta.json")
+        )
+        legacy = self.request("POST", "/sessions", self.auth, body)
+        self.assertEqual(legacy[:3:2], (400, {"error": reply[2]["error"]["message"]}))
+
+    def test_hostile_request_ids_never_split_the_reply(self):
+        key = self.KEY.encode()
+        cases = (
+            b"X-Request-Id: abc\rSet-Cookie: x=1\r\n",
+            b"X-Request-Id: abc\r\n Set-Cookie: x=1\r\n",
+            b"X-Request-Id: abc\nSet-Cookie: x=1\n",
+            b"X-Request-Id: abc\x00def\r\n",
+            b"X-Request-Id: abc\x85\r\n",
+            b"X-Request-Id: %0d%0aSet-Cookie:%20x=1\r\n",
+            b"X-Request-Id: " + b"r" * 70000 + b"\r\n",
+        )
+        for line in cases:
+            for path in (b"/health", b"/sessions/nosuch"):
+                with self.subTest(line=line[:40], path=path):
+                    request = (
+                        b"GET " + path + b" HTTP/1.0\r\nAuthorization: Bearer " + key + b"\r\n"
+                        b"Agent-Strace-Contract: 1\r\n" + line + b"\r\n"
+                    )
+                    with mock.patch("sys.stderr", io.StringIO()):
+                        reply = _raw_exchange(self.port, request)
+                    head, _, body = reply.partition(b"\r\n\r\n")
+                    lines = head.split(b"\r\n")
+                    for header in lines:
+                        self.assertNotIn(b"\r", header)
+                        self.assertNotIn(b"\n", header)
+                        self.assertFalse(header.lower().startswith(b"set-cookie"), header)
+                    ids = [h for h in lines if h.lower().startswith(b"x-request-id:")]
+                    self.assertEqual(len(ids), 1, lines)
+                    value = ids[0].split(b":", 1)[1].strip().decode("ascii")
+                    self.assertRegex(value, r"^[A-Za-z0-9._:/+=-]{1,128}$")
+                    status = int(lines[0].split()[1])
+                    if len(line) > 65536:
+                        # Too long for http.server, which answers before
+                        # it has read the headers.
+                        self.assertEqual(status, 431)
+                    elif path == b"/sessions/nosuch":
+                        self.assertEqual(status, 404)
+                        self.assertEqual(json.loads(body)["error"]["request_id"], value)
+
+
+class TestEveryErrorStatusHasACode(unittest.TestCase):
+    def test_literal_error_statuses_in_server_py_are_in_error_codes(self):
+        import ast
+        import agent_trace.server as server_module
+
+        tree = ast.parse(Path(server_module.__file__).read_text(encoding="utf-8"))
+        statuses = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"_send_json", "_refuse_body"}
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, int)
+                and node.args[0].value >= 400
+            ):
+                statuses.add(node.args[0].value)
+        self.assertTrue({400, 401, 403, 404, 409, 411, 413, 500} <= statuses, statuses)
+        self.assertEqual(statuses - set(server_module.ERROR_CODES), set())
+        # http.server sends 501 itself, after the headers, for a method
+        # without a handler.
+        self.assertIn(int(HTTPStatus.NOT_IMPLEMENTED), server_module.ERROR_CODES)
 
 
 if __name__ == "__main__":
