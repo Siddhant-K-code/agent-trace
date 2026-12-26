@@ -155,9 +155,18 @@ They omit filenames, test names and command output.
 - `unknown`: insufficient or conflicting evidence, including a changed test
   with no identified writer.
 
-Matching prefers corresponding filenames such as `x.test.ts` and `x.ts`,
-then same-extension code in the corresponding package. It does not trace
-imports. Run evidence comes from pytest result lines, a single explicit
+Matching first looks for a corresponding filename in the same package,
+such as `x.test.ts` and `x.ts`. For tests under `tests/`, `test/` or
+`__tests__/`, a unique source with the same stem and extension can also
+match across packages. For example, `tests/test_x.py` matches
+`src/pkg/x.py`. Go tests stay within their package. The fallback considers
+same-extension code in the corresponding package. Matching does not trace imports.
+
+When a session runs below the repository root, a recorded path such as
+`src/x.test.ts` counts as `packages/api/src/x.test.ts` if that is the only
+changed path with that suffix. Ambiguous suffixes keep their recorded paths.
+
+Run evidence comes from pytest result lines, a single explicit
 successful pytest file target, or Jest/Vitest file results. A broad command
 alone cannot identify individual files.
 
