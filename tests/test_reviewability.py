@@ -2577,6 +2577,35 @@ class TestFileOverlapLinking(_StoreCase):
         facts = self.finding(report, "validation").facts
         self.assertEqual((facts["shell_commands"], facts["writes_after_last_run"]), (1, 1))
 
+    def test_opencode_patch_tool_is_a_write(self):
+        # OpenCode records its patch tool as tool_name "patch" with the patch
+        # text under "patchText".
+        patch_text = "*** Begin Patch\n*** Update File: src/auth.py\n@@\n-a\n+b\n*** End Patch\n"
+        b = _Builder(self.store, "opencode0001", branch="", start=HEAD_TIME - 10)
+        b.prompt()
+        b.tool("patch", patchText=patch_text)
+        b.tool("Bash", result="{'stdout': 'ok', 'exit_code': 0}", command="python -m pytest -q")
+        b.save()
+        changed = pr_changed_files(self.range)
+        self.assertEqual(self.link(changed=changed),
+                         [LinkedSession("opencode0001", "file_overlap_unverified")])
+        report = build_report(self.store, [LinkedSession("opencode0001", "explicit")],
+                              Threshold(), branch=BRANCH, changed_files=changed)
+        self.assertEqual(self.finding(report, "scope").facts["pr_files_not_written"],
+                         ["src/api.py"])
+        # A patch after the last test run is a write after it; a failed one is not.
+        for session_id, failed, after in (("opencode0002", False, 1), ("opencode0003", True, 0)):
+            with self.subTest(failed=failed):
+                b = _Builder(self.store, session_id, start=HEAD_TIME - 5)
+                b.prompt()
+                b.tool("Bash", result="{'stdout': 'ok', 'exit_code': 0}", command="python -m pytest -q")
+                b.tool("patch", failed=failed, patchText=patch_text)
+                b.save()
+                report = build_report(self.store, [LinkedSession(session_id, "explicit")],
+                                      Threshold(), branch=BRANCH)
+                facts = self.finding(report, "validation").facts
+                self.assertEqual((facts["shell_commands"], facts["writes_after_last_run"]), (1, after))
+
     def test_failed_or_declined_patches_are_not_writes(self):
         patch_text = "*** Begin Patch\n*** Update File: src/auth.py\n@@\n-a\n+b\n*** End Patch\n"
         changes = {"src/auth.py": {"update": {"unified_diff": "@@"}}}

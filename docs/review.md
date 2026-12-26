@@ -886,12 +886,15 @@ check knows the files the PR changes, it reads them before it trusts a
   work as above.
 
 The newest 200 sessions in the trace directory are read. Paths each one
-wrote (edit tools, Codex `apply_patch` changes and shell redirection,
-relative to the session's working directory) are compared with the
-repository paths. An `apply_patch` call whose result says it failed or was
-declined wrote nothing, and does not count as a write after the last test
-run either. `.` and `..` are resolved first, and a path that leaves
-the working directory, such as `../README.md`, is made absolute against it.
+wrote (edit tools, each file an `apply_patch` or OpenCode `patch` call's
+patch names, Codex `apply_patch` changes and shell redirection, relative to
+the session's working directory) are compared with the repository paths. The
+patch text can be the whole arguments, or a `command`, `input`, `patch` or
+`patchText` argument, as a string or a list of strings. An `apply_patch` or
+`patch` call whose result says it failed or was declined wrote nothing, and
+does not count as a write after the last test run either. `.` and `..` are
+resolved first, and a path that leaves the working directory, such as
+`../README.md`, is made absolute against it.
 An absolute path counts only when it is inside this checkout, so a file with
 the same name in another repository never matches.
 

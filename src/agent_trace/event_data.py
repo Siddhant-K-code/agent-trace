@@ -40,7 +40,8 @@ Output that copies the stored event, such as ``export --format json`` and
 Hooks and adapters store a tool call's arguments in ``arguments`` (or
 ``tool_input``) as an object, as a serialized object, or as plain text such as
 the patch an ``apply_patch`` call sends. :func:`tool_arguments` reads all
-three, :func:`patch_paths` reads the file paths a patch names, and
+three, :func:`patch_texts` reads the patch text in an arguments object,
+:func:`patch_paths` reads the file paths a patch names, and
 :func:`change_paths` reads those of an imported Codex ``changes`` argument.
 :func:`event_paths` returns the files an event names, :func:`is_edit` says
 whether the event writes them, and :func:`edited_paths` returns the files it
@@ -75,7 +76,7 @@ import ast
 import json
 import math
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any
 
 from .models import (
@@ -114,8 +115,13 @@ EDIT_TOOLS = frozenset({
 })
 # Argument keys that name a file.
 PATH_KEYS = ("file_path", "path", "absolute_path", "filePath", "target_file", "notebook_path", "uri")
-# Arguments that hold apply_patch text; hooked Codex calls use "command".
-PATCH_TEXT_KEYS = ("command", "input", "patch")
+# Lower-cased names of tools whose arguments hold patch text: apply_patch, and
+# OpenCode's patch tool.
+PATCH_TOOLS = frozenset({"apply_patch", "patch"})
+# Arguments that hold patch text, as a string or a list of strings such as
+# ["apply_patch", "<patch>"]. Hooked Codex calls use "command", and OpenCode's
+# patch tool uses "patchText".
+PATCH_TEXT_KEYS = ("command", "input", "patch", "patchText")
 # FILE_WRITE and FILE_READ events name their file under these keys.
 FILE_EVENT_PATH_KEYS = ("path", "file_path", "uri")
 # Editor tools that only read the file when their command is "view".
@@ -256,6 +262,21 @@ def patch_paths(text: str) -> list[str]:
     return list(paths)
 
 
+def patch_texts(args: Mapping[str, Any]) -> Iterator[str]:
+    """Yield the patch text strings a tool call's arguments object holds.
+
+    Reads each PATCH_TEXT_KEYS value in that order: a string, or each string
+    item of a list such as ``["apply_patch", "<patch>"]``. Other items and
+    values are skipped. The strings are not checked for patch markers.
+    """
+    for key in PATCH_TEXT_KEYS:
+        value = args.get(key)
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (list, tuple)):
+            yield from (item for item in value if isinstance(item, str))
+
+
 def _move_path(value: object) -> object:
     if not isinstance(value, Mapping):
         return None
@@ -292,9 +313,9 @@ def _call_name(event: TraceEvent, tool_name: str | None) -> str:
 def event_paths(event: TraceEvent, tool_name: str | None = None) -> list[str]:
     """Return the file paths an event names, as stored, in order, once each.
 
-    A tool call names each PATH_KEYS argument and, for apply_patch with the
-    patch stored as text, each file the patch adds, updates, deletes or moves
-    to. A FILE_WRITE or FILE_READ event names its path, file_path or uri.
+    A tool call names each PATH_KEYS argument and, for a PATCH_TOOLS call with
+    the patch stored as text, each file the patch adds, updates, deletes or
+    moves to. A FILE_WRITE or FILE_READ event names its path, file_path or uri.
     Other events name none. *tool_name* is the lower-cased tool name to use
     instead of the event's ``tool_name`` field.
     """
@@ -305,7 +326,7 @@ def event_paths(event: TraceEvent, tool_name: str | None = None) -> list[str]:
     elif event.event_type == EventType.TOOL_CALL:
         args, raw = tool_arguments(event)
         values = [args.get(key) for key in PATH_KEYS]
-        if raw is not None and _call_name(event, tool_name) == "apply_patch":
+        if raw is not None and _call_name(event, tool_name) in PATCH_TOOLS:
             values.extend(patch_paths(raw))
     else:
         return []
@@ -364,18 +385,16 @@ def is_edit(event: TraceEvent, tool_name: str | None = None) -> bool:
 
 
 def patch_targets(event: TraceEvent) -> list[str]:
-    """Return the files an ``apply_patch`` call writes, in order, once each.
+    """Return the files a PATCH_TOOLS call writes, in order, once each.
 
-    Reads the paths in its patch text (the whole arguments, or a ``command``,
-    ``input`` or ``patch`` argument), its path arguments and an imported Codex
-    ``changes`` argument.
+    Reads the paths in its patch text (the whole arguments, or a
+    PATCH_TEXT_KEYS argument, see :func:`patch_texts`), its path arguments
+    and an imported Codex ``changes`` argument.
     """
     paths = event_paths(event, "apply_patch")
     args = tool_arguments(event)[0]
-    for key in PATCH_TEXT_KEYS:
-        text = args.get(key)
-        if isinstance(text, str):
-            paths.extend(patch_paths(text))
+    for text in patch_texts(args):
+        paths.extend(patch_paths(text))
     paths.extend(change_paths(args.get("changes")))
     return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
 
@@ -383,12 +402,13 @@ def patch_targets(event: TraceEvent) -> list[str]:
 def edited_paths(event: TraceEvent) -> list[str]:
     """Return the files an event edits, whichever edit tool it used.
 
-    An ``apply_patch`` call edits every file its patch names. An event
-    :func:`is_edit` does not count, such as a shell command, edits none.
+    A PATCH_TOOLS call, such as ``apply_patch`` or OpenCode's ``patch``,
+    edits every file its patch names. An event :func:`is_edit` does not
+    count, such as a shell command, edits none.
     """
     if not is_edit(event):
         return []
-    if event.event_type == EventType.TOOL_CALL and _call_name(event, None) == "apply_patch":
+    if event.event_type == EventType.TOOL_CALL and _call_name(event, None) in PATCH_TOOLS:
         return patch_targets(event)
     return event_paths(event)
 

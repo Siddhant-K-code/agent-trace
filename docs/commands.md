@@ -3576,10 +3576,10 @@ names:
 
 - A tool call names each of its `file_path`, `path`, `absolute_path`,
   `filePath`, `target_file`, `notebook_path` and `uri` arguments, also when
-  the arguments are stored as a JSON string. An `apply_patch` call whose
-  arguments are the patch text, as GitHub Copilot CLI stores them, names the
-  file on each `*** Add File:`, `*** Update File:`, `*** Delete File:` and
-  `*** Move to:` line, so a move names both files.
+  the arguments are stored as a JSON string. An `apply_patch` or `patch`
+  call whose arguments are the patch text, as GitHub Copilot CLI stores
+  them, names the file on each `*** Add File:`, `*** Update File:`,
+  `*** Delete File:` and `*** Move to:` line, so a move names both files.
 - A `file_write` or `file_read` event names its `path`, `file_path` or `uri`.
 
 An edit is a `file_write` event or a call to `apply_patch`, `create`,
@@ -3891,6 +3891,12 @@ policy audit and exits 1.
   "network": { "deny_all": true, "allow": ["localhost"] }
 }
 ```
+
+`files.write` applies to every edit tool call. An `apply_patch` call, or a
+call to OpenCode's `patch` tool, is checked once for each file its patch
+names. The patch text can be the whole arguments, or a `command`, `input`,
+`patch` or `patchText` argument, as a string or as a list of strings such as
+`["apply_patch", "<patch>"]`. `policy backtest` reads edits the same way.
 
 ### `audit-tools`
 ```
