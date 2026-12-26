@@ -450,7 +450,8 @@ def _replace_header_option(match: re.Match[str], marker: str) -> str:
 
 
 # Regex patterns that match secret-looking values. Order matters: each one
-# runs on the output of the one before.
+# runs on the output of the one before. tests/fixtures/redact/secret-patterns.json
+# lists each one with its cases for other implementations: change it with them.
 SECRET_PATTERNS = [
     SecretPattern("private-key", _PRIVATE_KEY, replace=_replace_private_key),
     # Runs after the BEGIN pattern, so every END line left has no BEGIN line.

@@ -12,14 +12,21 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from agent_trace import redact as redact_module
 from agent_trace.redact import (
     SECRET_PATTERNS,
+    SENSITIVE_KEYS,
     _contains_secret,
     redact_data,
     redact_data_with_status,
     redact_value,
     redaction_marker,
 )
+
+try:  # Python 3.11+
+    from re import _parser as sre_parse
+except ImportError:  # Python 3.10
+    import sre_parse
 
 KEY_MARKER = redaction_marker("private-key")
 SUFFIX = "." * 3 + " (truncated)"
@@ -1336,6 +1343,149 @@ class TestPatternCost(unittest.TestCase):
                 finally:
                     tracemalloc.stop()
                 self.assertLess(peak, 8_000_000)
+
+
+FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "redact", "secret-patterns.json")
+
+# The regexes each pattern's code uses besides its own. Add a new one here, so
+# its features are counted.
+HELPER_REGEXES = {
+    "private-key-block": ("_PEM_FIRST_RUN", "_PEM_STEPS", "_PEM_GAPS", "_PEM_LINE_START"),
+    "private-key-tail": ("_PEM_LINE_PREFIX", "_PEM_TAIL_LINE", "_PEM_TAIL_RUN"),
+    "basic-auth": ("_WORD_CHAR", "_INNER_SCHEME_START"),
+    "url-parameter": (
+        "_URL_PARAMETER", "_QUERY_VALUE", "_SEMICOLON_PLAIN", "_SEMICOLON_VALUE", "_MARKER",
+    ),
+    "header-option": ("_NO_HEADER_SECRET",),
+}
+
+
+# Provider prefixes that secret scanners such as GitHub push protection look
+# for, which no case in the fixture may spell out.
+SCANNED_PREFIX = re.compile(
+    r"-----BEGIN|[rs]k_(?:live|test)_|sk_org_|whsec_|AIza"
+    r"|gl(?:pat|ptt|dt|rtr?|rct|cbt|ft|imt|agent|oas|soat|ffct|wt)-"
+    r"|npm_|hf_|dckr_|ASIA|AKIA|hv[sbr]\.|xox|xapp-|xwfp-|pypi-AgE|SG\."
+    r"|sk-(?:ant|proj|svcacct|admin|None)-|gh[pousr]_|github_pat_"
+)
+
+
+def regex_features(source):
+    """Return the features of a regex that RE2-style engines lack."""
+    found = set()
+
+    def walk(node):
+        if isinstance(node, sre_parse.SubPattern):
+            for op, av in node.data:
+                if op in (sre_parse.ASSERT, sre_parse.ASSERT_NOT):
+                    found.add("lookahead" if av[0] == 1 else "lookbehind")
+                elif op == sre_parse.GROUPREF:
+                    found.add("backreference")
+                elif op == sre_parse.GROUPREF_EXISTS:
+                    found.add("conditional")
+                walk(av)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                walk(item)
+
+    walk(sre_parse.parse(source))
+    return found
+
+
+class TestSecretPatternFixture(unittest.TestCase):
+    """The shared cases in tests/fixtures/redact/ hold for this code.
+
+    Other implementations of the patterns run the same file, so a change to
+    a pattern must update it. See tests/fixtures/redact/README.md.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(FIXTURE, encoding="utf-8") as f:
+            cls.raw = f.read()
+        cls.fixture = json.loads(cls.raw)
+        cls.patterns = {entry["id"]: entry for entry in cls.fixture["patterns"]}
+        cls.text_patterns = [e for e in cls.fixture["patterns"] if e["applies_to"] == "text"]
+
+    def test_schema(self):
+        fixture = self.fixture
+        self.assertEqual(fixture["schema"], "agent-strace-secret-patterns/v1")
+        self.assertEqual(fixture["marker_format"].format(marker="jwt"), redaction_marker("jwt"))
+        self.assertEqual(len(self.patterns), len(fixture["patterns"]), "pattern ids repeat")
+        features = set(fixture["regex_features"]["values"])
+        for entry in fixture["patterns"]:
+            with self.subTest(entry["id"]):
+                self.assertIn(entry["applies_to"], ("text", "data"))
+                self.assertIn(entry["confidence"], fixture["confidence_levels"])
+                self.assertIn(entry["logic"], fixture["logic"])
+                self.assertLessEqual(set(entry["regex_features"]), features)
+
+    def test_patterns_follow_the_code(self):
+        self.assertEqual(
+            [e["marker"] for e in self.text_patterns], [p.kind for p in SECRET_PATTERNS]
+        )
+        for order, (entry, secret) in enumerate(zip(self.text_patterns, SECRET_PATTERNS)):
+            with self.subTest(entry["id"]):
+                self.assertEqual(entry["order"], order)
+                self.assertEqual(
+                    entry["python_regex"],
+                    secret.pattern.pattern,
+                    "set python_regex to " + json.dumps(secret.pattern.pattern),
+                )
+                substitute = secret.replace is None and type(secret) is redact_module.SecretPattern
+                self.assertEqual(entry["logic"] == "substitute", substitute)
+        self.assertEqual(self.fixture["sensitive_keys"]["names"], sorted(SENSITIVE_KEYS))
+        self.assertEqual(self.patterns["sensitive-key"]["applies_to"], "data")
+
+    def test_regex_features_follow_the_code(self):
+        for entry, secret in zip(self.text_patterns, SECRET_PATTERNS):
+            regexes = [secret.pattern.pattern] + [
+                getattr(redact_module, name).pattern for name in HELPER_REGEXES.get(entry["id"], ())
+            ]
+            found = set().union(*map(regex_features, regexes))
+            with self.subTest(entry["id"]):
+                self.assertEqual(entry["regex_features"], sorted(found))
+
+    def test_text_cases(self):
+        for case in self.fixture["text_cases"]:
+            with self.subTest(case["id"]):
+                self.assertEqual(redact_value(case["input"]), case["output"])
+                self.assertEqual(_contains_secret(case["input"]), case["redacted"])
+
+    def test_data_cases(self):
+        for case in self.fixture["data_cases"]:
+            with self.subTest(case["id"]):
+                self.assertEqual(redact_data(case["input"]), case["output"])
+
+    def test_each_pattern_has_cases_both_ways(self):
+        cases = self.fixture["text_cases"] + self.fixture["data_cases"]
+        ids = [case["id"] for case in cases]
+        self.assertEqual(len(ids), len(set(ids)), "case ids repeat")
+        seen = {(case["pattern"], case["redacted"]) for case in cases}
+        for pattern in self.patterns:
+            with self.subTest(pattern):
+                self.assertIn((pattern, True), seen, "no case is redacted")
+                self.assertIn((pattern, False), seen, "no case is kept")
+        for case in cases:
+            with self.subTest(case["id"]):
+                entry = self.patterns[case["pattern"]]
+                self.assertEqual(case["redacted"], case["output"] != case["input"])
+                if case["redacted"]:
+                    output = json.dumps(case["output"])
+                    self.assertIn(redaction_marker(entry["marker"]), output)
+
+    def test_file_spells_out_no_provider_key(self):
+        # Secret scanners would flag the file. Spell one character of the
+        # prefix as a JSON \u escape instead, as in "-----\u0042EGIN". A
+        # scanner's rules differ from these patterns, so the cases escape
+        # every prefix it looks for, in kept cases too.
+        for entry, secret in zip(self.text_patterns, SECRET_PATTERNS):
+            if entry["confidence"] == "high":
+                with self.subTest(entry["id"]):
+                    self.assertFalse(secret.found_in(self.raw))
+        cases = self.raw[self.raw.index('"text_cases"') :]
+        found = SCANNED_PREFIX.search(cases)
+        self.assertIsNone(found, found and cases[found.start() - 40 : found.end() + 40])
 
 
 if __name__ == "__main__":
