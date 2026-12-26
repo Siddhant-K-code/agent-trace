@@ -1306,10 +1306,10 @@ stores a pasted SSO token that expires after an hour, one per server, in
 
 | Exit code | Meaning |
 |---|---|
-| `0` | The key and the project choices are saved |
+| `0` | The key and the project choices are saved, also when Ctrl-C came after `push.json` was written, which `login` then says |
 | `1` | Nothing was saved, for example because the saved key was kept, the code expired or was denied, the collector refused the key or could not be reached, or `push.json` was locked |
 | `2` | `--endpoint` is missing or invalid, `--machine-name` is invalid, or `--key-stdin` found a terminal or no usable key |
-| `130` | Stopped with Ctrl-C; nothing was saved |
+| `130` | Stopped with Ctrl-C before `push.json` was written; nothing was saved |
 
 #### `push.json`
 

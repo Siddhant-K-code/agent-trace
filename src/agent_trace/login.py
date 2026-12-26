@@ -725,6 +725,8 @@ def run_login(
     # What to say about a key the collector made for this sign-in, when
     # login stops without saving it.
     unsaved = ""
+    # What login writes to push.json, once it starts the write.
+    written: dict | None = None
     try:
         endpoint = getattr(args, "endpoint", "") or ""
         if not endpoint:
@@ -801,11 +803,16 @@ def run_login(
                 "saved_at": int(time.time()),
                 "projects": saved,
             }
+            written = data
             _write_push_file(path, data)
         out.write(f"Saved this machine's key for {inert(endpoint)} in {inert(path)}.\n")
         return 0
     except KeyboardInterrupt:
         out.write("\n")
+        if written is not None and _file_holds(path, written):
+            # Ctrl-C came after the rename: the key and the choices are saved.
+            err.write(f"Stopped after the key was saved in {inert(path)}.\n")
+            return 0
         err.write("Stopped. Nothing was saved.\n")
         err.write(unsaved)
         return EXIT_INTERRUPTED
@@ -826,6 +833,14 @@ _MAYBE_KEY = "The collector may have made a key for this sign-in; if it lists on
 # The key check got 401 or 403.
 _REFUSED_KEY = "The collector refused the key it made for this sign-in; if it still lists it, revoke it there.\n"
 _UNSAVED_KEY = "The collector made a key for this sign-in; it works there until it is revoked.\n"
+
+
+def _file_holds(path: Path, data: dict) -> bool:
+    """Tell whether push.json holds *data*, so a stopped write got to the rename."""
+    try:
+        return read_push_file(path) == data
+    except (LoginError, _UnreadablePushFile):
+        return False
 
 
 def _no_sign_in(endpoint: str, status: int) -> str:

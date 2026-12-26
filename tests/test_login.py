@@ -487,6 +487,30 @@ class TestDeviceSignIn(LoginCase):
         with file_lock(self.push, timeout=0):
             pass
 
+    def test_ctrl_c_during_the_write(self):
+        url = f"http://127.0.0.1:{start_server(self)}"
+        write = login._write_push_file
+
+        def write_then_interrupt(path, data):
+            write(path, data)
+            raise KeyboardInterrupt
+
+        def interrupt_before_the_rename(source, target):
+            raise KeyboardInterrupt
+
+        with mock.patch.object(login, "_write_push_file", write_then_interrupt):
+            code, out, err = self.login(url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0)
+        self.assertIn(f"Stopped after the key was saved in {self.push}.\n", err)
+        self.assertNotIn("Nothing was saved", err)
+        self.assertEqual(self.saved()["key"], CREDENTIAL)
+        before = self.push.read_bytes()
+        with mock.patch.object(fileutil, "_replace", interrupt_before_the_rename):
+            code, out, err = self.login(url, "--machine-name", "other", "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 130)
+        self.assertIn("Stopped. Nothing was saved.\n", err)
+        self.assertEqual(self.push.read_bytes(), before)
+
     def test_ctrl_c_after_approval_names_the_unsaved_key(self):
         receiver, url = self.fake_receiver()
         code, out, err, _ = self.sign_in(receiver, url, interrupt_after=0)
