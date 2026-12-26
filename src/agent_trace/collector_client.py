@@ -11,6 +11,7 @@ import ipaddress
 import http.client
 import json
 import math
+import re
 import ssl
 import urllib.error
 import urllib.parse
@@ -175,6 +176,13 @@ def _validate_event_item(item: object, meta: SessionMeta) -> TraceEvent:
     return event
 
 
+# host[:port]: a name or address without brackets, or an IPv6 address in
+# brackets. A Python without the CVE-2025-0938 fix takes the address in
+# "[::1].evil.example" for the hostname, and http.client then connects to
+# the whole name; this shape refuses it on every Python.
+_NETLOC = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[^\[\]@/\\?#:]+)(?::[0-9]*)?")
+
+
 def _is_loopback(hostname: str) -> bool:
     if hostname.lower() == "localhost":
         return True
@@ -203,6 +211,8 @@ def validate_collector_endpoint(
     # ever attached to a derived URL.
     if "?" in value or "#" in value or parsed.query or parsed.fragment:
         raise ValueError("collector endpoint cannot include a query or fragment")
+    if not _NETLOC.fullmatch(parsed.netloc):
+        raise ValueError("collector endpoint must be host[:port], with brackets only around an IPv6 address")
     try:
         parsed.port
     except ValueError as exc:

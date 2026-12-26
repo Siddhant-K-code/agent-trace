@@ -462,6 +462,15 @@ class TestDeviceSignIn(LoginCase):
             with self.subTest(host=host), self.assertRaises(login.LoginError):
                 login._device_answer({**page, "verification_uri": f"http://{host}/device"})
 
+    def test_no_hostile_page_is_shown(self):
+        page = {"device_code": "d" * 43, "user_code": "WDJB-MJHT",
+                "verification_uri": "https://receiver.example/device", "expires_in": 900, "interval": 5}
+        with mock.patch.object(urllib.parse, "_check_bracketed_netloc", lambda netloc: None, create=True):
+            for uri in ("http://[::1]evil.example/", "http://[::1].evil.example:8080/"):
+                for name in ("verification_uri", "verification_uri_complete"):
+                    with self.subTest(uri=uri, field=name), self.assertRaises(login.LoginError):
+                        login._device_answer({**page, name: uri})
+
     def test_does_not_follow_a_redirect(self):
         url = start_stub(self, 302, None, {"Location": "https://elsewhere.example/auth/device"})
         code, out, err = self.login(url, "--yes")
@@ -761,6 +770,16 @@ class TestNoNetwork(LoginCase):
         )
         self.assertIn("--allow-insecure-http", results["plain http off loopback"][2])
         self.assertFalse(self.push.exists())
+
+    def test_no_hostile_endpoint_is_reached(self):
+        old_urlsplit = mock.patch.object(urllib.parse, "_check_bracketed_netloc", lambda netloc: None, create=True)
+        with old_urlsplit, no_network() as attempts:
+            for endpoint in ("http://[::1]evil.example", "http://[::1].evil.example:4317",
+                             "http://localhost:8080@receiver.example", "http://localhost%2f@evil"):
+                for flag in ((), ("--allow-insecure-http",)):
+                    with self.subTest(endpoint=endpoint, flag=flag):
+                        self.assertEqual(self.login(endpoint, "--yes", *flag)[0], 2)
+        self.assertEqual(attempts, [])
 
     def test_login_connects_only_to_its_endpoint(self):
         receiver, url = self.fake_receiver()

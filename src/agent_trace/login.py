@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .collector_client import validate_collector_endpoint
+from .collector_client import _NETLOC, validate_collector_endpoint
 from .fileutil import file_lock, write_atomic
 from .http_post import no_redirect_opener
 from .inert import inert
@@ -337,8 +337,10 @@ def _approval_page(value: object, name: str) -> str:
     """Return *value* when it is an https URL, or http on loopback, safe to print.
 
     Loopback is ``localhost``, ``127.0.0.1`` or ``[::1]``, as the contract
-    says. The URL is printable ASCII without spaces, so it cannot move the
-    cursor or hide text on the terminal.
+    says. The netloc is host[:port], so user info, a backslash or text after
+    a bracketed address is refused on every Python. The URL is printable
+    ASCII without spaces, so it cannot move the cursor or hide text on the
+    terminal.
     """
     if not isinstance(value, str) or not _URI.fullmatch(value):
         raise LoginError(f"the collector's sign-in answer has no usable {name}")
@@ -350,7 +352,7 @@ def _approval_page(value: object, name: str) -> str:
     host = parts.hostname or ""
     if (
         not host
-        or "@" in parts.netloc
+        or not _NETLOC.fullmatch(parts.netloc)
         or not (parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_PAGE_HOSTS))
     ):
         raise LoginError(f"the collector's sign-in answer has no usable {name}")
