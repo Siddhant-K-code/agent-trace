@@ -12,6 +12,7 @@ tool output. It reports counts, fixed labels, and display-safe file paths.
 from __future__ import annotations
 
 import argparse
+import bisect
 import html
 import json
 import os
@@ -136,11 +137,20 @@ from .test_independence import Independence
 from .runner_log import RunnerLogs, logged_segment
 from .shell_split import write_targets
 from .session_paths import (
+    absolute_cwd as _absolute_cwd,
     command_text as _command_text,
     is_shell_call as _is_shell_call,
     normalise_path as _normalise_path,
     session_cwd as _session_cwd,
     shell_writes as _shell_writes,
+)
+from .session_worktrees import (
+    GitStep,
+    RepoTrees,
+    SessionPlace,
+    git_steps,
+    listed_worktrees,
+    relative_inside,
 )
 from .assertion_changes import assertion_notice
 from . import test_transitions
@@ -186,6 +196,10 @@ LINK_LABELS = {
     ),
     "file_overlap_unverified": (
         "session wrote files the PR changes, but its repository and branch are not known"
+    ),
+    "branch_unverified": (
+        "session was on the PR branch, but wrote none of the files the PR changes "
+        "while it was made"
     ),
     "commit_time": "closest session start to the head commit time (no branch match)",
     "latest": "latest session (no branch or commit to match)",
@@ -299,6 +313,10 @@ class Threshold:
 class LinkedSession:
     session_id: str
     link: str
+    # The PR's changed files that linking found this session wrote, or None
+    # when linking did not read them. Scope uses it for the files no linked
+    # session wrote. Not part of equality or of any output.
+    written: frozenset[str] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -1859,13 +1877,52 @@ def _changed_files_spec(commits: str, cwd: str | Path = ".") -> str:
 
 # A PR that changes more files than this reads as unknown changed files.
 _MAX_PR_FILES = 10_000
-# The newest sessions read when a link by time is checked against the PR.
+# The newest sessions read when a link is checked against the PR.
 _MAX_LINK_SCAN = 200
 # Scope lists at most this many changed files that no linked session wrote.
 _MAX_NOT_WRITTEN = 50
+# A write counts for the PR from this long before its earliest commit to this
+# long after its latest one: the work before the first commit, and clock skew.
+_WINDOW_BEFORE = 24 * 3600
+_WINDOW_AFTER = 10 * 60
 
 
-def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, ...] | None:
+class PRFiles(tuple):
+    """The repository paths a pull request changes, from :func:`pr_changed_files`.
+
+    A tuple of paths. ``window`` is ``(start, end)`` in seconds since the
+    epoch: when a session's write can be part of the PR. It runs from 24
+    hours before the earliest author or committer time of the PR's commits
+    to 10 minutes after the latest committer time, and is None when git
+    cannot read those times.
+    """
+
+    window: tuple[float, float] | None
+
+    def __new__(cls, paths: Iterable[str], window: tuple[float, float] | None = None) -> PRFiles:
+        files = super().__new__(cls, paths)
+        files.window = window
+        return files
+
+
+def _pr_window(spec: str, cwd: str | Path) -> tuple[float, float] | None:
+    """The time window of the commits in *spec* (``A...B``), as :class:`PRFiles` says."""
+    out = _git_output(["log", "--format=%at %ct", spec.replace("...", "..", 1), "--"], str(cwd))
+    starts: list[int] = []
+    ends: list[int] = []
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not all(part.isdigit() for part in parts):
+            continue
+        author, committer = int(parts[0]), int(parts[1])
+        starts.append(min(author, committer))
+        ends.append(committer)
+    if not starts:
+        return None
+    return float(min(starts) - _WINDOW_BEFORE), float(max(ends) + _WINDOW_AFTER)
+
+
+def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> PRFiles | None:
     """Return the repository paths the pull request adds or changes, or None.
 
     With ``--commits A..B`` (or ``A...B``) this is ``git diff A...B``.
@@ -1875,7 +1932,8 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, 
     job it is the event's ``base_sha...head_sha``.
     Deleted files are left out. None means the files are unknown: no range
     or base, another range form, a git failure, an empty diff, or more than
-    10,000 files.
+    10,000 files. The result is a :class:`PRFiles` tuple, whose ``window``
+    comes from ``git log A..B``.
     """
     spec = _changed_files_spec(commits, cwd)
     if not spec:
@@ -1884,17 +1942,19 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, 
         ["diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", spec, "--"], str(cwd)
     )
     paths = sorted({path for path in (out or "").split("\0") if path})
-    if len(paths) > _MAX_PR_FILES:
+    if len(paths) > _MAX_PR_FILES or not paths:
         return None
-    return tuple(paths) or None
+    return PRFiles(paths, _pr_window(spec, cwd))
 
 
 @dataclass(frozen=True)
 class _Checkout:
-    """The repository the review runs in: its root and its remotes as ``host/owner/repo``."""
+    """The repository the review runs in: its root, its remotes as
+    ``host/owner/repo``, and ``(path, branch)`` of each worktree git lists."""
 
     root: str
     remotes: frozenset[str]
+    worktrees: tuple[tuple[str, str | None], ...] = ()
 
 
 def _checkout(cwd: str | Path) -> _Checkout:
@@ -1906,7 +1966,8 @@ def _checkout(cwd: str | Path) -> _Checkout:
         identity = _remote_identity(parts[1]) if len(parts) == 2 else ""
         if identity:
             remotes.add(identity)
-    return _Checkout(root, frozenset(remotes))
+    worktrees = tuple(listed_worktrees(str(cwd))) if root else ()
+    return _Checkout(root, frozenset(remotes), worktrees)
 
 
 def _real(path: str) -> str:
@@ -2001,6 +2062,43 @@ def _is_absolute(path: str) -> bool:
     return path.startswith("/") or bool(_WINDOWS_ABSOLUTE_RE.match(path))
 
 
+def _written_path(path: str, cwd: str) -> str:
+    """Return a written path with ``.`` and ``..`` resolved, or "" to leave it out."""
+    if not path or _is_absolute(path):
+        return path
+    value = posixpath.normpath(path)
+    if value == ".." or value.startswith("../"):
+        if not _is_absolute(cwd):
+            return ""
+        value = posixpath.normpath(f"{cwd.rstrip('/')}/{value}")
+    return "" if value == "." else value
+
+
+def _timed_writes(events: list[TraceEvent]) -> list[tuple[float | None, str]]:
+    """Return each path a session wrote, with the time of the call that wrote it.
+
+    These are the writes of :func:`agent_trace.pr_comment.session_file_activity`,
+    one entry per call, with ``.`` and ``..`` resolved as :func:`_written_paths`
+    says. The time is None when the event's is not usable.
+    """
+    cwd = _session_cwd(events)
+    unapplied = _unapplied_patches(events)
+    found: list[tuple[float | None, str]] = []
+    for index, event in enumerate(events):
+        if _is_apply_patch(event):
+            if index in unapplied:
+                continue
+            paths = [_normalise_path(path, cwd) for path in _patch_targets(event)]
+        else:
+            paths = _file_activity([event], cwd)[1] + _shell_writes(event, cwd)
+        when = usable_time(event.timestamp)
+        for path in paths:
+            value = _written_path(path, cwd)
+            if value:
+                found.append((when, value))
+    return found
+
+
 def _written_paths(events: list[TraceEvent]) -> list[str]:
     """Return the paths a session wrote, with ``.`` and ``..`` resolved.
 
@@ -2009,30 +2107,7 @@ def _written_paths(events: list[TraceEvent]) -> list[str]:
     inside this checkout. It is left out when the working directory is not
     known.
     """
-    cwd = _session_cwd(events)
-    found: list[str] = []
-    for path in session_file_activity(events).written:
-        if _is_absolute(path):
-            found.append(path)
-            continue
-        value = posixpath.normpath(path)
-        if value == ".." or value.startswith("../"):
-            if not _is_absolute(cwd):
-                continue
-            value = posixpath.normpath(f"{cwd.rstrip('/')}/{value}")
-        if value != ".":
-            found.append(value)
-    return list(dict.fromkeys(found))
-
-
-def _session_writes(store: TraceStore, session_id: str) -> list[str]:
-    """Return the paths a session wrote, or [] when its events cannot be read."""
-    try:
-        events = store.load_events(session_id)
-        require_object_event_data(events, session_id=session_id)
-        return _written_paths(events)
-    except (OSError, ValueError, TypeError):
-        return []
+    return list(dict.fromkeys(path for _, path in _timed_writes(events)))
 
 
 def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
@@ -2043,7 +2118,9 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     another repository, even when the working directory is inside this
     checkout, as in a nested clone or a submodule. A remote that matches
     none of this checkout's remotes but has the same repository name, such
-    as a fork, is not known to be another repository. None means unknown.
+    as a fork, is not known to be another repository. A working directory
+    inside this checkout or another worktree git lists for it is this
+    repository. None means unknown.
     """
     attribution = usable_object(meta.attribution)
     remote = attribution.get("git_repo")
@@ -2058,6 +2135,8 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
         real_dir, real_root = _real(working_dir), _real(checkout.root)
         if real_dir and real_root and _inside(real_dir, real_root):
             return True
+        if any(relative_inside(working_dir, path) is not None for path, _ in checkout.worktrees):
+            return True
     return None
 
 
@@ -2069,74 +2148,250 @@ def link_by_changed_files(
     branch: str = "",
     cwd: str | Path = ".",
 ) -> list[LinkedSession]:
-    """Check a link made by time alone against the files the PR changes.
+    """Check a link by branch or by time against the files the PR changes.
 
-    Explicit and branch links are kept. When the link is ``commit_time`` or
-    ``latest`` and the changed files are known, the newest 200 sessions are
-    read, and the one that wrote the most of them is linked instead:
+    Explicit links are kept. When the changed files are known, the newest
+    200 sessions are read, with the sessions *linked* names. A write counts
+    for the PR only when it was made in the PR's time window (see
+    :class:`PRFiles`), in this repository, and not on another branch that a
+    recorded git command names (see :class:`_LinkContext`).
 
-    - ``file_overlap`` (strong) when the session's recorded remote or
-      working directory is this repository, or its recorded branch is the
-      PR branch;
+    A ``branch`` link stands when one of its sessions wrote one of the
+    files. Otherwise, as for a ``commit_time`` or ``latest`` link, the
+    session that wrote the most of them is linked instead:
+
+    - ``file_overlap`` (strong) when it wrote them on the PR branch, or when
+      its recorded remote or working directory is this repository, or its
+      recorded branch is the PR branch;
     - ``file_overlap_other_branch`` (weak) when it was recorded on another
       branch;
     - ``file_overlap_unverified`` (weak) otherwise, and for a session that
       recorded any branch when *branch* is an unresolved merge queue branch.
 
     A session recorded in another repository is skipped. A stronger link
-    wins, then more files, then the start closest to the head commit. When
-    no session wrote one of the files, a session linked by time stays
-    linked, still weak, only if it is among the sessions read, its capture
-    shows no file writes, and it was not recorded in another repository.
+    wins, then more files, then the start closest to the head commit.
+
+    When no session wrote one of the files, ``branch_unverified`` (weak)
+    links each session whose recorded git command put a working tree of
+    this repository on the PR branch in the window, or, when none did, each
+    session of a ``branch`` link. A session
+    linked by time stays linked, still weak, only if it is among the
+    sessions read, its capture shows no file writes, it has an event in the
+    window, and it was not recorded in another repository.
     """
-    if changed_files is None or not linked or any(
-        item.link not in _TIME_LINKS for item in linked
-    ):
+    if changed_files is None or not linked:
+        return list(linked)
+    kinds = {item.link for item in linked}
+    if not kinds <= _TIME_LINKS | {"branch"}:
         return list(linked)
     head_time = head_commit_timestamp(cwd)
-    checkout = _checkout(cwd)
-    # A merge queue branch is never a session's recorded branch, so it says
-    # nothing about where a session was recorded, and cannot vouch for one
-    # recorded on any branch.
-    queue = merge_queue_pull_request(branch) is not None
-    known_branch = "" if branch == "HEAD" or queue else branch
-    index = _SuffixIndex(changed_files)
+    context = _LinkContext(changed_files, branch=branch, cwd=cwd)
+    listed = store.list_sessions()
+    # Every session a branch link names is read, even past the newest 200.
+    named = {item.session_id for item in linked if item.link == "branch"}
+    metas = listed[:_MAX_LINK_SCAN]
+    metas.extend(meta for meta in listed[_MAX_LINK_SCAN:] if meta.session_id in named)
+    sessions = [context.add(meta, _session_events(store, meta.session_id)) for meta in metas]
+    context.resolve()
+    writes = {data.place.session_id: context.pr_writes(data) for data in sessions}
+
+    if kinds == {"branch"} and any(writes[item.session_id].files for item in linked
+                                   if item.session_id in writes):
+        return [
+            replace(item, written=writes[item.session_id].files if item.session_id in writes
+                    else frozenset())
+            for item in linked
+        ]
     best: tuple[tuple[int, int, float, float, str], LinkedSession] | None = None
     # Sessions that may still stand for the PR when none wrote its files:
     # no file writes in their capture, and not recorded in another repository.
     unseen: set[str] = set()
-    for meta in store.list_sessions()[:_MAX_LINK_SCAN]:
-        writes = _session_writes(store, meta.session_id)
-        match = _repository_match(meta, checkout)
-        if match is False:
+    moved: list[str] = []
+    for data in sessions:
+        if data.match is False:
             continue
-        if not writes:
-            unseen.add(meta.session_id)
-        overlap = len(_pr_files_written(writes, changed_files, checkout.root, index))
-        if not overlap:
+        session_id = data.place.session_id
+        found = writes[session_id]
+        if not data.writes:
+            unseen.add(session_id)
+        if found.moved:
+            moved.append(session_id)
+        if not found.files:
             continue
-        recorded = str(usable_object(meta.attribution).get("git_branch", "") or "")
-        recorded = "" if recorded == "HEAD" else recorded
-        if recorded and known_branch and recorded != branch:
-            rank, link = 2, "file_overlap_other_branch"
-        elif queue and recorded:
-            rank, link = 1, "file_overlap_unverified"
-        elif match or (recorded and recorded == known_branch):
-            rank, link = 0, "file_overlap"
-        else:
-            rank, link = 1, "file_overlap_unverified"
-        started = usable_time(meta.started_at)
+        rank, link = context.rank(data, found)
+        started = usable_time(data.meta.started_at)
         distance = (
             abs(started - head_time)
             if started is not None and head_time is not None
             else float("inf")
         )
-        key = (rank, -overlap, distance, -(started or 0.0), meta.session_id)
+        key = (rank, -len(found.files), distance, -(started or 0.0), session_id)
         if best is None or key < best[0]:
-            best = (key, LinkedSession(meta.session_id, link))
+            best = (key, LinkedSession(session_id, link, found.files))
     if best is not None:
         return [best[1]]
-    return [item for item in linked if item.session_id in unseen]
+    if moved:
+        return [LinkedSession(session_id, "branch_unverified", frozenset())
+                for session_id in reversed(moved)]
+    if kinds == {"branch"}:
+        return [LinkedSession(item.session_id, "branch_unverified", frozenset())
+                for item in linked]
+    # A session linked by time with no event in the PR's window cannot stand for it.
+    active = {data.place.session_id for data in sessions if context.active(data)}
+    return [replace(item, written=frozenset()) for item in linked
+            if item.session_id in unseen and item.session_id in active]
+
+
+def _session_events(store: TraceStore, session_id: str) -> list[TraceEvent]:
+    """Return a session's events, or [] when they cannot be read."""
+    try:
+        events = store.load_events(session_id)
+        require_object_event_data(events, session_id=session_id)
+    except (OSError, ValueError, TypeError):
+        return []
+    return events
+
+
+@dataclass(frozen=True)
+class _SessionData:
+    """What linking reads from one session: where it ran, what it wrote, and
+    which of its git steps :class:`RepoTrees` took as this repository's."""
+
+    meta: SessionMeta
+    place: SessionPlace
+    match: bool | None
+    writes: tuple[tuple[float | None, str], ...]
+    steps: tuple[tuple[float, int, GitStep], ...]
+    # The usable event times, in order.
+    times: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class _PRWrites:
+    """The PR's changed files one session wrote in the PR's window.
+
+    ``on_branch`` were written on the PR branch, ``other`` on another branch
+    that only the session's start branch says, and ``unknown`` where the
+    branch is not known. A write on another branch that a recorded git
+    command or ``git worktree list`` names is left out. ``moved`` is True
+    when one of the session's git steps put a working tree of this
+    repository on the PR branch in the window.
+    """
+
+    on_branch: frozenset[str] = frozenset()
+    other: frozenset[str] = frozenset()
+    unknown: frozenset[str] = frozenset()
+    moved: bool = False
+
+    @property
+    def files(self) -> frozenset[str]:
+        return self.on_branch | self.other | self.unknown
+
+
+class _LinkContext:
+    """Reads sessions' writes as writes to the pull request.
+
+    The review checkout, its worktrees and the git steps of the sessions
+    added (see :mod:`agent_trace.session_worktrees`) say which working tree
+    of this repository a write went to, as which repository path, and on
+    which branch. Call :meth:`add` for each session, then :meth:`resolve`,
+    then :meth:`pr_writes`.
+    """
+
+    def __init__(self, changed_files: Sequence[str], *, branch: str, cwd: str | Path) -> None:
+        self.changed = set(changed_files)
+        self.index = _SuffixIndex(changed_files)
+        window = getattr(changed_files, "window", None)
+        self.window: tuple[float, float] | None = window
+        self.checkout = _checkout(cwd)
+        # A merge queue branch is never a session's recorded branch, so it says
+        # nothing about where a session was recorded, and cannot vouch for one
+        # recorded on any branch.
+        self.queue = merge_queue_pull_request(branch) is not None
+        self.branch = branch
+        self.known_branch = "" if branch == "HEAD" or self.queue else branch
+        self.trees = RepoTrees(self.checkout.root, self.checkout.remotes, self.checkout.worktrees)
+
+    def in_window(self, when: float | None) -> bool:
+        if self.window is None:
+            return True
+        return when is not None and self.window[0] <= when <= self.window[1]
+
+    def add(self, meta: SessionMeta, events: list[TraceEvent]) -> _SessionData:
+        attribution = usable_object(meta.attribution)
+        start = str(attribution.get("git_branch", "") or "")
+        cwd = _session_cwd(events) or _absolute_cwd(attribution.get("working_dir"))
+        match = _repository_match(meta, self.checkout)
+        place = SessionPlace(meta.session_id, cwd.replace("\\", "/"), start, match is True)
+        steps: list[tuple[float, int, GitStep]] = []
+        times: list[float] = []
+        for event in events:
+            when = usable_time(event.timestamp)
+            if when is None:
+                continue
+            times.append(when)
+            if not _is_shell_call(event) or _is_apply_patch(event):
+                continue
+            for step in git_steps(_command_text(event), place.cwd):
+                steps.append((when, self.trees.record(when, step, place), step))
+        return _SessionData(
+            meta, place, match, tuple(_timed_writes(events)), tuple(steps), tuple(sorted(times)),
+        )
+
+    def resolve(self) -> None:
+        self.trees.resolve()
+
+    def active(self, data: _SessionData) -> bool:
+        """True when the session has an event in the PR's window, or the window is not known."""
+        if self.window is None:
+            return True
+        first = bisect.bisect_left(data.times, self.window[0])
+        return first < len(data.times) and data.times[first] <= self.window[1]
+
+    def pr_writes(self, data: _SessionData) -> _PRWrites:
+        on_branch: set[str] = set()
+        other: set[str] = set()
+        unknown: set[str] = set()
+        if data.match is not False:
+            for when, path in data.writes:
+                if not self.in_window(when):
+                    continue
+                located = self.trees.locate(path, when, data.place)
+                if located is None:
+                    continue
+                if located.suffix:
+                    files = self.index.ending_with(located.path)
+                else:
+                    files = [located.path] if located.path in self.changed else []
+                if not files:
+                    continue
+                written, recorded = self.trees.branch_at(located.tree, when, data.place)
+                if not self.known_branch or not written:
+                    unknown.update(files)
+                elif written == self.known_branch:
+                    on_branch.update(files)
+                elif not recorded:
+                    other.update(files)
+        moved = bool(self.known_branch) and data.match is not False and any(
+            step.branch == self.known_branch and number in self.trees.accepted
+            and self.in_window(when)
+            for when, number, step in data.steps
+        )
+        return _PRWrites(frozenset(on_branch), frozenset(other), frozenset(unknown), moved)
+
+    def rank(self, data: _SessionData, found: _PRWrites) -> tuple[int, str]:
+        """The rank and link of a session that wrote *found*: a lower rank wins."""
+        if found.on_branch:
+            return 0, "file_overlap"
+        recorded = data.place.start_branch
+        recorded = "" if recorded == "HEAD" else recorded
+        if recorded and self.known_branch and recorded != self.branch:
+            return 2, "file_overlap_other_branch"
+        if self.queue and recorded:
+            return 1, "file_overlap_unverified"
+        if data.match or (recorded and recorded == self.known_branch):
+            return 0, "file_overlap"
+        return 1, "file_overlap_unverified"
 
 
 def link_sessions(
@@ -2149,8 +2404,9 @@ def link_sessions(
     """Resolve the sessions to review and how each one was linked.
 
     *changed_files* are the PR's changed paths from :func:`pr_changed_files`.
-    When given, a link by time alone is checked against them. With no
-    *branch*, the current branch is used for both steps.
+    When given, a link by branch or by time is checked against them (see
+    :func:`link_by_changed_files`). With no *branch*, the current branch is
+    used for both steps.
     """
     requested = [value for value in requested if value]
     if requested:
@@ -2177,7 +2433,8 @@ def strict_link_split(
 
     A session named on the command line, matched by branch, or found by
     ``file_overlap`` is kept. One linked by time, recorded on another branch,
-    or not known to be from this repository is refused.
+    on the PR branch without writing its files, or not known to be from this
+    repository is refused.
     """
     kept = [item for item in linked if item.link in _STRONG_LINKS]
     refused = tuple(item for item in linked if item.link not in _STRONG_LINKS)
@@ -2185,19 +2442,33 @@ def strict_link_split(
 
 
 def _with_pr_files(
-    finding: Finding, sessions: Sequence[_Session], changed_files: Sequence[str] | None
+    finding: Finding,
+    sessions: Sequence[_Session],
+    changed_files: Sequence[str] | None,
+    linked: Sequence[LinkedSession] = (),
+    branch: str = "",
 ) -> Finding:
     """List the PR's changed files that no linked session wrote, as facts.
 
     ``pr_files_not_written`` holds the first 50 paths and
     ``pr_files_not_written_count`` the full count. With no linked session,
-    every changed file is listed.
+    every changed file is listed. A write counts as :func:`link_by_changed_files`
+    says: the files linking found, or, for a session linked another way, its
+    writes in the PR's window, read the same way.
     """
     if changed_files is None:
         return finding
-    written = [path for session in sessions for path in _written_paths(session.events)]
-    root = _checkout(".").root if any(_is_absolute(path) for path in written) else ""
-    covered = _pr_files_written(written, changed_files, root)
+    found = {item.session_id: item.written for item in linked if item.written is not None}
+    covered: set[str] = set()
+    for files in found.values():
+        covered.update(files)
+    others = [session for session in sessions if session.session_id not in found]
+    if others:
+        context = _LinkContext(changed_files, branch=branch, cwd=".")
+        read = [context.add(session.meta, session.events) for session in others]
+        context.resolve()
+        for data in read:
+            covered.update(context.pr_writes(data).files)
     missing = [path for path in changed_files if path not in covered]
     facts = dict(finding.facts)
     facts["pr_files"] = len(changed_files)
@@ -2239,7 +2510,9 @@ def build_report(
         _with_tickets(
             assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
         ),
-        _with_numeric(_with_pr_files(scope, sessions, changed_files), sessions, threshold.numeric_paths),
+        _with_numeric(
+            _with_pr_files(scope, sessions, changed_files, linked, branch), sessions, threshold.numeric_paths,
+        ),
         assess_validation(sessions, ci, changed_files=changed_files, external=external),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
@@ -2378,6 +2651,7 @@ _NO_SESSION_HEADLINE = "No session evidence"
 _NO_SESSION_TEXT = "No recorded agent session is linked to this change."
 _WEAK_TEXT = (
     "Weak link: the session was linked by time, recorded on another branch, "
+    "on the PR branch without writing its files, "
     "or not known to be from this repository. "
     "Every finding's confidence is capped at low."
 )
@@ -2826,7 +3100,8 @@ def add_link_arguments(parser: argparse.ArgumentParser) -> None:
         "--strict-links", dest="strict_links", action="store_true",
         help="review only sessions named, matched by branch, or that wrote the PR's files "
              "in this repository; refuse a session linked by time, recorded on another "
-             "branch, or not known to be from this repository",
+             "branch, on the PR branch without writing its files, or not known to be "
+             "from this repository",
     )
 
 

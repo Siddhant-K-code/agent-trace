@@ -819,10 +819,11 @@ The MCP `review` tool takes the same report as its `coverage` argument.
 | Link | Meaning |
 |---|---|
 | `explicit` | Session IDs were named on the command line |
-| `branch` | The session's recorded git branch matches the PR branch |
-| `file_overlap` | No branch match. The session wrote files the PR changes, and it was recorded in this repository. |
+| `branch` | The session's recorded git branch matches the PR branch. When the PR's [changed files](#the-prs-changed-files) are known, one of these sessions also wrote one of them while the PR was made. |
+| `file_overlap` | No `branch` link stands. The session wrote files the PR changes while the PR was made, on the PR branch or in a session recorded in this repository. |
 | `file_overlap_other_branch` | As `file_overlap`, but the session was recorded on another branch |
 | `file_overlap_unverified` | The session wrote files the PR changes, but its repository and branch are not known |
+| `branch_unverified` | The session was on the PR branch, by its recorded branch or a git command it ran, but no session wrote a file the PR changes while the PR was made |
 | `commit_time` | No branch match. The session closest to the head commit time was used. |
 | `latest` | No branch or commit to match. The latest session was used. |
 | `note` | No session. The [review note](#review-notes) on the head commit was used. |
@@ -858,8 +859,9 @@ Azure branch values may be `refs/heads/NAME` (Azure Repos) or a bare name
 abbreviated `BITBUCKET_COMMIT`, which git expands, so that commit must be in
 the clone.
 
-`commit_time`, `latest`, `file_overlap_other_branch` and
-`file_overlap_unverified` are weak session links. Every finding's confidence is capped at `low`, and a `present` evidence
+`commit_time`, `latest`, `file_overlap_other_branch`,
+`file_overlap_unverified` and `branch_unverified` are weak session links.
+Every finding's confidence is capped at `low`, and a `present` evidence
 result becomes `partial`, so a weak session link cannot fail the default
 threshold. `note_rewritten`, `note_commit` and `note_patch_id` are weak note
 links: evidence confidence drops to `low` and a `present` evidence result
@@ -871,9 +873,10 @@ strongly linked session stands behind, use [strict links](#strict-links).
 
 ### The PR's changed files
 
-A session found by time alone may belong to another pull request. When the
-check knows the files the PR changes, it reads them before it trusts a
-`commit_time` or `latest` link:
+A session found by branch or by time alone may belong to another pull
+request: a reviewer that checked the PR branch out, or an earlier session on a
+branch name used again. When the check knows the files the PR changes, it
+reads them before it trusts a `branch`, `commit_time` or `latest` link:
 
 - With `--commits A..B` (or `A...B`), the changed files are
   `git diff --name-only A...B`: what the PR adds or modifies since the merge
@@ -885,25 +888,73 @@ check knows the files the PR changes, it reads them before it trusts a
 - Otherwise, or when git cannot read them, the files are unknown and links
   work as above.
 
-The newest 200 sessions in the trace directory are read. Paths each one
-wrote (edit tools, each file an `apply_patch` or OpenCode `patch` call's
-patch names, Codex `apply_patch` changes and shell redirection, relative to
-the session's working directory) are compared with the repository paths. The
-patch text can be the whole arguments, or a `command`, `input`, `patch` or
-`patchText` argument, as a string or a list of strings. An `apply_patch` or
-`patch` call whose result says it failed or was declined wrote nothing, and
-does not count as a write after the last test run either. `.` and `..` are
-resolved first, and a path that leaves the working directory, such as
-`../README.md`, is made absolute against it.
-An absolute path counts only when it is inside this checkout, so a file with
-the same name in another repository never matches.
+#### The PR's window
+
+A write counts only when it was made while the PR was made: from 24 hours
+before the earliest author or committer time of the PR's commits
+(`git log A..B`) to 10 minutes after the latest committer time. A session
+that wrote files with the same names days before is not linked. When git
+cannot read the commit times, a write counts whenever it was made.
+
+#### Where a session wrote
+
+The newest 200 sessions in the trace directory are read, and every session a
+`branch` link names. Paths each one wrote (edit tools, each file an
+`apply_patch` or OpenCode `patch` call's patch names, Codex `apply_patch`
+changes and shell redirection, relative to the session's working directory)
+are compared with the repository paths. The patch text can be the whole
+arguments, or a `command`, `input`, `patch` or `patchText` argument, as a
+string or a list of strings. An `apply_patch` or `patch` call whose result
+says it failed or was declined wrote nothing, and does not count as a write
+after the last test run either. `.` and `..` are resolved first, and a path
+that leaves the working directory, such as `../README.md`, is made absolute
+against it.
+
+An absolute path counts only when it is inside a working tree of this
+repository, so a file with the same name in another repository never
+matches. The working trees are:
+
+- this checkout, and every worktree `git worktree list` shows for it;
+- a worktree a session added with `git worktree add`, run in one of these
+  trees, from the time of that command;
+- a clone a session made with `git clone` of one of this checkout's remotes
+  (compared as `host/owner/repo`), from the time of that command.
+
+Paths are compared with symlinks resolved, `/private/var`, `/private/tmp`
+and `/private/etc` the same as `/var`, `/tmp` and `/etc` (macOS), and Windows
+paths without regard to case.
+
+The branch a write was made on comes from the first of these that names it:
+
+1. the last git command the session ran in that working tree before the
+   write: `git worktree add` (`-b`, `-B`, `--detach`, or the branch git names
+   after the path), `git clone -b`, `git checkout -b`, `-B`, `--orphan` or
+   `--detach`, `git switch NAME`, `-c`, `-C` or `--detach`, and
+   `gh pr checkout --branch`. One that does not say the branch, such as
+   `git switch -`, `git checkout -` or `gh pr checkout 12`, leaves it unknown;
+2. the session's recorded branch, for the working tree it started in;
+3. the branch `git worktree list` shows, for a worktree other than this
+   checkout.
+
+Shell commands are followed as the shell runs them: `cd`, `git -C DIR` and a
+`NAME=value` used later as `$NAME` or `${NAME}`. A command whose directory
+only a loop, a condition or a command substitution sets is skipped.
+
+A write on the PR branch is a write to the PR. A write on another branch that
+a git command or `git worktree list` names is not. A write whose only branch
+is the session's recorded branch still counts, as before: the session may
+have changed branch in a way its capture does not show. A detached `HEAD` or
+an unknown branch counts, and does not confirm the session.
+
+#### Which link wins
 
 Whether a session belongs to this repository comes from its recorded
 `git_repo` remote and `working_dir`:
 
 - A remote that matches one of this checkout's remotes (compared as
   `host/owner/repo`, so SSH and HTTPS URLs match), or a working directory
-  inside this checkout, makes the overlap `file_overlap`. So does a recorded
+  inside this checkout or a worktree `git worktree list` shows, makes the
+  overlap `file_overlap`. So does a write on the PR branch, or a recorded
   branch equal to the PR branch.
 - A session recorded on another branch is `file_overlap_other_branch`.
 - A remote with a repository name that none of this checkout's remotes has
@@ -912,24 +963,35 @@ Whether a session belongs to this repository comes from its recorded
 - Anything else, such as no recorded remote or a fork with the same
   repository name, is `file_overlap_unverified`.
 
-Of the sessions that wrote at least one changed file, a `file_overlap` link
-wins, then `file_overlap_unverified`, then `file_overlap_other_branch`. Within
-each, the session that wrote the most changed files wins, then the one closest
-to the head commit.
+A `branch` link stands, for all its sessions, when one of them wrote a
+changed file. Otherwise, of the sessions that wrote at least one changed
+file, a `file_overlap` link wins, then `file_overlap_unverified`, then
+`file_overlap_other_branch`. Within each, the session that wrote the most
+changed files wins, then the one closest to the head commit.
 
-When no session wrote a changed file, a `commit_time` or `latest` session
-stays linked, still weak, only if it is among the sessions read, its capture
-shows no file writes (for example, every edit went through a shell command
-the capture cannot read), and it was not recorded in another repository.
+When no session wrote a changed file:
+
+- each session whose git command put a working tree of this repository on
+  the PR branch in the PR's window is linked `branch_unverified`;
+- if none did, every session of a `branch` link is linked
+  `branch_unverified`;
+- a `commit_time` or `latest` session stays linked, still weak, only if it is
+  among the sessions read, its capture shows no file writes (for example,
+  every edit went through a shell command the capture cannot read), it has an
+  event in the PR's window, and it was not recorded in another repository.
+
 Otherwise the link is dropped and the report has no session. Named sessions
-and branch matches are kept as they are.
+are kept as they are.
 
 The Scope finding then lists the changed files no linked session wrote, in
 text and markdown as "Changed in the PR, not written by a linked session" (5
 paths, then a count) and in JSON as `facts.pr_files_not_written`, with
 `facts.pr_files` the number of changed files. JSON lists at most 50 paths;
-`facts.pr_files_not_written_count` is the full count. With no linked
-session, every changed file is listed. It does not change Scope's status. A
+`facts.pr_files_not_written_count` is the full count. A write counts as it
+does for the link, including for a named session: in the PR's window, in a
+working tree of this repository, and not on another branch a git command
+names. With no linked session, every changed file is listed. It does not
+change Scope's status. A
 PR that changes more than 10,000 files is treated as one whose files are
 unknown.
 
@@ -938,8 +1000,10 @@ unknown.
 `--strict-links` reviews only agent-trace sessions with a strong link: named
 on the command line (`explicit`), matched by branch (`branch`), or that wrote
 the PR's changed files in this repository (`file_overlap`). A session linked
-by `commit_time`, `latest`, `file_overlap_other_branch` or
-`file_overlap_unverified` is refused. The report lists it as refused and does
+by `commit_time`, `latest`, `file_overlap_other_branch`,
+`file_overlap_unverified` or `branch_unverified` is refused. A session on the
+PR branch that wrote none of its files, such as a reviewer that checked the
+branch out, is `branch_unverified`. The report lists it as refused and does
 not review it, and JSON adds `strict_links: true` and `refused_sessions`, each
 with `session_id` and `link`. With `--entire` or `--from-note`, the Entire
 checkpoints or the review note are then read in its place, as when no session
@@ -1161,8 +1225,8 @@ line, and put template instructions in an HTML comment so they never match.
 - A session linked `explicit`, `branch` or `file_overlap`, or read from an
   Entire checkpoint with [`--entire`](commands.md#entire-checkpoints-in-review)
   (`entire_checkpoint`). Sessions found by a weak link (`commit_time`,
-  `latest`, `file_overlap_other_branch` or `file_overlap_unverified`) are
-  listed and not counted.
+  `latest`, `file_overlap_other_branch`, `file_overlap_unverified` or
+  `branch_unverified`) are listed and not counted.
 - With `--from-note`, a session in the [review note](#review-notes) on the
   head commit. Sessions in a note found by a weak link are listed and not
   counted.
@@ -2094,7 +2158,9 @@ HEAD in `refs/notes/agent-strace`. The note holds:
   hash-chain state.
 
 It does not hold prompt or tool content. Only sessions named on the command
-line or matched by branch are published. A weak link is refused with exit `2`.
+line or matched by branch are published. A weak link is refused with exit `2`,
+including a branch match whose sessions wrote none of the PR's files
+(`branch_unverified`); name the session to publish it.
 Add `--commits origin/main..HEAD` to record the commits the review covered.
 Publish again after new commits. A plain `git push` does not push notes, and
 GitHub does not show them.
