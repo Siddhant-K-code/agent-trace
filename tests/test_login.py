@@ -258,6 +258,57 @@ def start_stub(test, status, document=None, headers=None) -> str:
     return f"http://127.0.0.1:{server.server_address[1]}"
 
 
+class _EchoHandler(BaseHTTPRequestHandler):
+    """A collector that copies the key it gets into its error message and request ID.
+
+    POST /auth/device answers 404, or with ``sign_in`` a code that
+    POST /auth/token turns into ``ECHO_KEY`` at once. GET /sessions answers
+    ``status`` with the request's Authorization header in the message,
+    between escape codes, and its key as the request ID.
+    """
+
+    sign_in = False
+    status = 401
+
+    def log_message(self, fmt, *args):  # noqa: ANN001
+        pass
+
+    def answer(self, status, document, headers=None):
+        _StubHandler.answer(self, status, document, headers)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path == "/auth/device" and self.sign_in:
+            self.answer(200, {
+                "device_code": "d" * 43, "user_code": "WDJB-MJHT",
+                "verification_uri": "http://127.0.0.1/device", "expires_in": 900, "interval": 5,
+            })
+        elif self.path == "/auth/token" and self.sign_in:
+            self.answer(200, {"access_token": ECHO_KEY, "token_type": "Bearer", "key_id": "key-1"})
+        else:
+            self.answer(404, {"error": {"code": "not_found", "request_id": "r"}})
+
+    def do_GET(self):
+        authorization = self.headers.get("Authorization", "")
+        key = authorization.removeprefix("Bearer ")
+        message = f"\x1b[31mgot {authorization}\x1b[0m\nsent by {key}; " + "x" * 1000
+        code = "unauthorized" if self.status == 401 else "internal_error"
+        self.answer(self.status, {"error": {"code": code, "message": message, "request_id": key}},
+                    {"X-Request-Id": key})
+
+
+ECHO_KEY = "ast_Echo.Key-0123456789"
+
+
+def start_echo(test, *, sign_in=False, status=401) -> str:
+    handler = type("Echo", (_EchoHandler,), {"sign_in": sign_in, "status": status})
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_address[1]}"
+
+
 SIGN_IN_REQUESTS = [("POST", "/auth/device", False)]
 
 
@@ -593,6 +644,43 @@ class TestKeyFallback(LoginCase):
         self.assertIn("Stopped. Nothing was saved.", err)
         self.assertNotIn("made a key", err)
         self.assertFalse(self.push.exists())
+
+
+class TestReceiverText(LoginCase):
+    def test_a_key_the_collector_copies_back_is_never_printed(self):
+        # A pasted key need not have the ast_ shape, so it is removed as given.
+        for name, key, options in (
+            ("pasted", "pasted.Key-42", {"secret": lambda prompt: "pasted.Key-42"}),
+            ("--key-stdin", "pasted.Key-43", {"stdin": "pasted.Key-43\n"}),
+            ("sign-in", ECHO_KEY, {}),
+        ):
+            for status in (401, 500):
+                with self.subTest(path=name, status=status):
+                    self.requests.clear()
+                    url = start_echo(self, sign_in=name == "sign-in", status=status)
+                    extra = ("--key-stdin",) if name == "--key-stdin" else ()
+                    code, out, err = self.login(url, "--yes", *extra, **options)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(self.requests[-1], ("GET", "/sessions", True))
+                    self.assertNotIn(key, out + err)
+                    self.assertNotIn(key.removeprefix("ast_"), out + err)
+                    (line,) = [line for line in err.splitlines() if line.startswith("Error:")]
+                    self.assertIn(f"HTTP {status} ", line)
+                    # The escape characters are dropped; the rest of the text stays.
+                    self.assertIn(": [31mgot Bearer [redacted][0m sent by [redacted]; xxx", line)
+                    self.assertTrue(line.endswith("... (request ID [redacted])."), line)
+                    self.assertLess(len(line), 300)
+                    self.assertNotIn("\x1b", err)
+                    self.assertNotIn("\\x1b", err)
+                    self.assertFalse(self.push.exists())
+
+    def test_receiver_text(self):
+        self.assertEqual(login.receiver_text("a\x1b[2J\u202eb\n\tc  d"), "a[2Jb c d")
+        self.assertEqual(login.receiver_text("ast_x1.y~z/+ and k1", {"k1"}), "[redacted] and [redacted]")
+        # The cut comes after the key is removed, so no part of it is left.
+        cut = login.receiver_text("x" * 195 + "secret-key", {"secret-key"})
+        self.assertEqual(cut, "x" * 195 + "[r...")
+        self.assertEqual(len(login.receiver_text("y" * 1000)), 200)
 
 
 class TestExistingKey(LoginCase):

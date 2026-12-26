@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from .collector_client import _NETLOC, validate_collector_endpoint
 from .fileutil import file_lock, write_atomic
@@ -85,6 +85,10 @@ _DEVICE_CODE = re.compile(r"[!-~]{1,4096}")
 # A pasted key goes into the Authorization header, so it must be one header
 # token: printable ASCII without spaces.
 _PASTED_KEY = re.compile(r"[!-~]{1,4096}")
+# Text in the shape of a key the contract makes, which login never prints.
+_KEY_SHAPE = re.compile(r"ast_[A-Za-z0-9._~+/-]+")
+REDACTED = "[redacted]"
+RECEIVER_TEXT_LIMIT = 200
 
 EXIT_USAGE = 2
 EXIT_INTERRUPTED = 130
@@ -223,11 +227,36 @@ def valid_machine_name(name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def redact(text: str, secrets: Iterable[str] = ()) -> str:
+    """Return *text* with each of *secrets*, and any text in a key's shape, as [redacted]."""
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        text = text.replace(secret, REDACTED)
+    return _KEY_SHAPE.sub(REDACTED, text)
+
+
+def receiver_text(text: object, secrets: Iterable[str] = ()) -> str:
+    """Return text from a collector as one line that is safe to print.
+
+    Characters that ``str.isprintable()`` rejects are dropped, so no control
+    or bidi character reaches the terminal, and each run of white space
+    becomes one space. The secrets login sent, and any text in a key's
+    shape, become [redacted] before the line is cut to 200 characters, so
+    the cut cannot leave part of a key.
+    """
+    text = "".join(ch for ch in str(text) if ch.isprintable() or ch.isspace())
+    text = redact(" ".join(text.split()), secrets)
+    if len(text) > RECEIVER_TEXT_LIMIT:
+        text = text[:RECEIVER_TEXT_LIMIT - 3] + "..."
+    return text
+
+
 @dataclass
 class _Answer:
     status: int
     document: object = None
     request_id: str = ""
+    # What login sent that it never prints: the key and the device_code.
+    secrets: frozenset = frozenset()
 
     def error(self) -> dict:
         """Return the error envelope's object, or {} for the older body or none."""
@@ -247,13 +276,15 @@ class _Answer:
         message = self.error().get("message")
         if not message and isinstance(self.document, dict) and isinstance(self.document.get("error"), str):
             message = self.document["error"]
-        if isinstance(message, str) and message.strip():
-            text += f": {inert(' '.join(message.split())[:200])}"
+        if isinstance(message, str) and receiver_text(message):
+            text += f": {receiver_text(message, self.secrets)}"
         if 300 <= self.status < 400:
             text += " (redirects are not followed; give the final URL with --endpoint)"
         if self.request_id:
             text += f" (request ID {self.request_id})"
-        return text
+        # The code and the request ID passed their own rules, but either can
+        # still be a copy of the key.
+        return redact(text, self.secrets)
 
 
 class _Collector:
@@ -263,6 +294,9 @@ class _Collector:
         self.endpoint = endpoint
         self.opener = opener if opener is not None else no_redirect_opener()
         self.timeout = timeout
+        # Every key and device_code sent so far: a collector may copy any of
+        # them into a later answer.
+        self.secrets: set[str] = set()
 
     def request(
         self, method: str, path: str, *, body: dict | None = None, key: str = "",
@@ -275,6 +309,10 @@ class _Collector:
             headers["Content-Type"] = "application/json"
         if key:
             headers["Authorization"] = f"Bearer {key}"
+            self.secrets.add(key)
+        if body is not None and isinstance(body.get("device_code"), str):
+            self.secrets.add(body["device_code"])
+        secrets = frozenset(self.secrets)
         request = urllib.request.Request(
             self.endpoint + path, data=data, headers=headers, method=method,
         )
@@ -288,6 +326,7 @@ class _Collector:
                 answer = _Answer(
                     status=status,
                     request_id=request_id_from(response.headers.get_all(REQUEST_ID_HEADER) or []),
+                    secrets=secrets,
                 )
                 if status != 200 or read_success:
                     raw = response.read(MAX_ANSWER_BYTES + 1)
@@ -306,13 +345,15 @@ class _Collector:
         except TimeoutError:
             raise _Unreachable("timed out", retry=True) from None
         except urllib.error.URLError as exc:
+            # The reason can hold text the collector sent, such as a bad
+            # status line.
             reason = exc.reason
             retry = isinstance(reason, (TimeoutError, ConnectionError))
-            raise _Unreachable(inert(reason), retry=retry) from None
+            raise _Unreachable(receiver_text(reason, secrets), retry=retry) from None
         except ConnectionError as exc:
-            raise _Unreachable(inert(exc) or type(exc).__name__, retry=True) from None
+            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=True) from None
         except (http.client.HTTPException, OSError) as exc:
-            raise _Unreachable(inert(exc) or type(exc).__name__, retry=False) from None
+            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=False) from None
 
 
 # ---------------------------------------------------------------------------

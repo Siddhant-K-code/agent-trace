@@ -1258,6 +1258,10 @@ shell history.
 `login` then checks the key once with `GET /sessions`, and stops with the
 collector's answer if it is not `200`. Those are the only requests it makes.
 
+Text from the collector, such as an error message, is shown on one line
+without control characters and cut to 200 characters. The key, the
+`device_code` and any text in the shape of a key are shown as `[redacted]`.
+
 After the check, `login` shows a short notice, then lists the projects of
 the trace store (`--trace-dir`, see [Global options](#global-options)) that
 have a session started in the last 30 days, all on, and asks which to turn
