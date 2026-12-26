@@ -59,6 +59,7 @@ FILE_EXPORTS = (
     ("--format", "ocsf"),
     ("--format", "aw-session"),
     ("--format", "autofa"),
+    ("--format", "atif"),
     ("--anonymize",),
 )
 
