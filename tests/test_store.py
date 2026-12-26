@@ -2134,7 +2134,8 @@ class TestEventIndex(unittest.TestCase):
         self.assertEqual(len(store.load_events("cr")), 3)
         self.assertEqual((stream.event_count, stream.max_seq), (3, 3))
         self.assertEqual([seq for seq in range(5) if stream.holds(seq)], [1, 2, 3])
-        self.assertEqual(stream.prev_hash, whole_stream_prev_hash(events_file.read_text(newline="")))
+        # read_text(newline="") needs Python 3.13; this is the same text.
+        self.assertEqual(stream.prev_hash, whole_stream_prev_hash(events_file.read_bytes().decode("utf-8")))
 
     def test_a_cr_outside_a_crlf_ends_a_line_wherever_it_is(self):
         # load_events reads with universal newlines, so a CR outside a CRLF
