@@ -42,6 +42,7 @@ from agent_trace.reviewability import (
     FINDINGS,
     LINK_LABELS,
     _pr_files_written,
+    _repo_path,
     _timed_writes,
     _written_path,
     _written_paths,
@@ -2744,7 +2745,8 @@ class TestFileOverlapLinking(_StoreCase):
     def worker(self, session_id: str, *steps: tuple[str, str], start: float, branch: str = "",
                repo: str = "https://github.com/owner/repo", cwd: str | None = CWD,
                working_dir: str = "") -> str:
-        """Record a session that runs *steps*: ("bash", command) or ("edit", path)."""
+        """Record a session that runs *steps*: ("bash", command), ("bash",
+        command, workdir) or ("edit", path)."""
         attribution = {key: value for key, value in
                        (("git_repo", repo), ("working_dir", working_dir)) if value}
         b = _Builder(self.store, session_id, branch=branch, start=start,
@@ -2754,9 +2756,10 @@ class TestFileOverlapLinking(_StoreCase):
         else:
             b.events[0].data["cwd"] = cwd
         b.prompt()
-        for kind, value in steps:
+        for kind, value, *workdir in steps:
             if kind == "bash":
-                b.tool("Bash", result="{'stdout': '', 'exit_code': 0}", command=value)
+                extra = {"workdir": workdir[0]} if workdir else {}
+                b.tool("Bash", result="{'stdout': '', 'exit_code': 0}", command=value, **extra)
             else:
                 b.tool("Edit", file_path=value)
         return b.save()
@@ -2977,16 +2980,129 @@ class TestFileOverlapLinking(_StoreCase):
                        "git -C /t/bad switch -c " + BRANCH)
         b.tool("Edit", file_path="/t/bad/src/auth.py\x00")
         b.tool("Edit", file_path=f"{CWD}/src/auth.py")
-        # No usable time on the writes: none is in the PR's window.
+        # No usable time on the writes: the session's start and end, just
+        # before the head commit, place them in the PR's window.
         for event in b.events[2:]:
             event.timestamp = -5.0
         b.save()
         changed = pr_changed_files(self.range)
+        expected = [LinkedSession("hostile00001", "file_overlap_other_branch")]
+        self.assertEqual(self.link(changed=changed), expected)
+        # Without a window, the write counts as before. The git steps have no
+        # usable time, so they are skipped: the branch is the start branch.
+        self.assertEqual(self.link(changed=tuple(changed)), expected)
+
+    def test_an_older_session_step_does_not_override_the_start_branch(self):
+        # Three days earlier, another session switched the same checkout to main.
+        self.worker("older0000001", ("bash", "git switch main"), start=HEAD_TIME - 3 * 86400,
+                    branch="feature/old")
+        # The author then started there on the PR branch and wrote both changed files.
+        self.worker("author000001", ("edit", f"{CWD}/src/auth.py"), ("edit", "src/api.py"),
+                    start=HEAD_TIME - 600, branch=BRANCH)
+        changed = pr_changed_files(self.range)
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("author000001", "branch")])
+        self.assertEqual(self.scope(linked, changed)[1], [])
+
+    def test_a_call_runs_git_in_its_own_directory(self):
+        # The author started on the PR branch, and ran git elsewhere: in
+        # another project (workdir), and after pushd. Neither moved its tree.
+        self.worker(
+            "author000001",
+            ("bash", "git switch main", "/t/other-project"),
+            ("bash", "pushd /t/other-project && git checkout -b scratch && popd"),
+            ("edit", f"{CWD}/src/auth.py"),
+            start=HEAD_TIME - 600, branch=BRANCH,
+        )
+        changed = pr_changed_files(self.range)
+        self.assertEqual(self.link(changed=changed), [LinkedSession("author000001", "branch")])
+        # A relative workdir is not known: the git step is skipped.
+        self.store = TraceStore(str(Path(self.tmp.name) / "second"))
+        self.worker("author000002", ("bash", "git switch main", "sub/dir"),
+                    ("edit", f"{CWD}/src/auth.py"), start=HEAD_TIME - 600, branch=BRANCH)
+        self.assertEqual(self.link(changed=changed), [LinkedSession("author000002", "branch")])
+
+    def test_a_call_workdir_in_a_recorded_worktree(self):
+        # Started on main; added a worktree on another branch, then, in a
+        # call whose workdir is that worktree, switched it to the PR branch.
+        self.worker(
+            "author000001",
+            ("bash", "git worktree add -b scratch /t/wt origin/main"),
+            ("bash", f"git switch {BRANCH}", "/t/wt"),
+            ("edit", "/t/wt/src/auth.py"),
+            start=HEAD_TIME - 600, branch="main",
+        )
+        changed = pr_changed_files(self.range)
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("author000001", "file_overlap")])
+        self.assertEqual(self.scope(linked, changed)[1], ["src/api.py"])
+
+    def test_remote_working_dirs_never_reach_realpath(self):
+        try:
+            from test_session_worktrees import _REMOTE_FORMS, _never_remote
+        except ImportError:  # pragma: no cover - run as a package module
+            from tests.test_session_worktrees import _REMOTE_FORMS, _never_remote
+
+        changed = pr_changed_files(self.range)
+        for number, form in enumerate(_REMOTE_FORMS):
+            self.worker(
+                f"remote{number:06d}",
+                ("bash", f"git -C {form} switch -c {BRANCH}"),
+                ("bash", f"cd {form} && git worktree add -b {BRANCH} {form}/wt"),
+                ("bash", "git switch main", form),
+                ("edit", f"{form}/src/auth.py"), ("edit", "src/api.py"),
+                start=HEAD_TIME - 100 - number, branch="main", repo="", cwd=form, working_dir=form,
+            )
+        with _never_remote(windows=False):
+            linked = link_by_changed_files(
+                self.store, [LinkedSession("remote000000", "commit_time")], changed, branch=BRANCH,
+            )
+            build_report(self.store, linked, Threshold(), branch=BRANCH, changed_files=changed)
+            named = [LinkedSession(f"remote{n:06d}", "explicit") for n in range(len(_REMOTE_FORMS))]
+            build_report(self.store, named, Threshold(), branch=BRANCH, changed_files=changed)
+            for form in _REMOTE_FORMS:
+                self.assertEqual(_repo_path(f"{form}/src/auth.py", str(self.repo)), "")
+
+    def test_writes_without_a_usable_time_use_the_session_times(self):
+        # jsonl_import records an unreadable time as 0.0. The session's own
+        # start and end place the write.
+        b = _Builder(self.store, "zero00000001", branch="", start=HEAD_TIME - 100,
+                     attribution={"git_repo": "https://github.com/owner/repo"})
+        b.prompt()
+        b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        b.add(EventType.SESSION_END)
+        for event in b.events:
+            event.timestamp = 0.0
+        b.save(end=False)
+        changed = pr_changed_files(self.range)
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("zero00000001", "file_overlap")])
+        self.assertEqual(self.scope(linked, changed)[1], ["src/api.py"])
+        # A session whose start and end are days before the PR is not linked.
+        self.store = TraceStore(str(Path(self.tmp.name) / "second"))
+        b = _Builder(self.store, "zero00000002", branch="", start=HEAD_TIME - 3 * 86400,
+                     attribution={"git_repo": "https://github.com/owner/repo"})
+        b.prompt()
+        b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        for event in b.events:
+            event.timestamp = 0.0
+        b.save(end=False)
         self.assertEqual(self.link(changed=changed), [])
-        # Without a window, the write counts as before: the git steps have no
-        # usable time either, so the branch is the one the session started on.
-        self.assertEqual(self.link(changed=tuple(changed)),
-                         [LinkedSession("hostile00001", "file_overlap_other_branch")])
+
+    def test_the_checkout_is_read_once_per_review(self):
+        self.worker("author000001", ("edit", f"{CWD}/src/auth.py"), start=HEAD_TIME - 100)
+        self.worker("named0000001", ("edit", f"{CWD}/src/api.py"), start=HEAD_TIME - 3 * 86400)
+        changed = pr_changed_files(self.range)
+        from agent_trace import reviewability
+
+        real = reviewability._checkout
+        with patch.object(reviewability, "_checkout", side_effect=real) as checkout:
+            linked = self.link(changed=changed)
+            self.assertEqual(linked, [LinkedSession("author000001", "file_overlap")])
+            # Scope reads the named session's writes with the same checkout.
+            named = linked + [LinkedSession("named0000001", "explicit")]
+            build_report(self.store, named, Threshold(), branch=BRANCH, changed_files=changed)
+        self.assertEqual(checkout.call_count, 1)
 
     def test_review_json_keeps_its_shape(self):
         tree = "/t/wt-json"

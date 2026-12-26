@@ -426,9 +426,30 @@ def _rewrite(command: str, fold: bool) -> str:
     return "".join(out)
 
 
+# shlex takes time quadratic in the length of one word, so text longer than
+# this, after heredoc bodies are dropped, is split plainly and not parsed.
+_MAX_LEXED = 128 * 1024
+# The last command :func:`_lex` read and its result. A shell call's writes
+# and its git steps read the same command one after the other.
+_last_lexed: tuple[str, tuple[str, ...], bool] | None = None
+
+
 def _lex(command: str) -> tuple[list[str], bool]:
     """Tokenize like :func:`split_tokens`, keeping :data:`_FD_MARK` on fd words."""
+    global _last_lexed
+    last = _last_lexed
+    if last is not None and last[0] == command:
+        return list(last[1]), last[2]
+    tokens, parsed = _lex_text(command)
+    _last_lexed = (command, tuple(tokens), parsed)
+    return tokens, parsed
+
+
+def _lex_text(command: str) -> tuple[list[str], bool]:
+    """Tokenize *command* for :func:`_lex`, which keeps the last result."""
     text = _rewrite(strip_heredocs(command.replace("\r\n", "\n")), fold=True)
+    if len(text) > _MAX_LEXED:
+        return re.findall(r"[^\s;&|()<>]+|[;&|()<>\n]+", text), False
     lexer = shlex.shlex(text, posix=True, punctuation_chars=PUNCTUATION)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True

@@ -896,6 +896,11 @@ before the earliest author or committer time of the PR's commits
 that wrote files with the same names days before is not linked. When git
 cannot read the commit times, a write counts whenever it was made.
 
+A write without a usable time, including the `0` that
+[`import`](commands.md#import) records for a time it cannot read, is placed
+by the session's start and end times, else by its first and last usable
+event times. A session with no usable time at all has no write in the window.
+
 #### Where a session wrote
 
 The newest 200 sessions in the trace directory are read, and every session a
@@ -922,23 +927,38 @@ matches. The working trees are:
 
 Paths are compared with symlinks resolved, `/private/var`, `/private/tmp`
 and `/private/etc` the same as `/var`, `/tmp` and `/etc` (macOS), and Windows
-paths without regard to case.
+paths without regard to case. `\\?\C:\x` is `C:\x`, and `\\?\UNC\host\share`
+is `\\host\share`. A path that could make the machine reach another host
+is compared as written, never looked up: a UNC path, a path under `/net` or
+`/Network` (where macOS mounts hosts on demand), on Windows anything but a
+drive path, and anything a symlink points to there.
 
 The branch a write was made on comes from the first of these that names it:
 
-1. the last git command the session ran in that working tree before the
-   write: `git worktree add` (`-b`, `-B`, `--detach`, or the branch git names
-   after the path), `git clone -b`, `git checkout -b`, `-B`, `--orphan` or
+1. the last git command run in that working tree before the write:
+   `git worktree add` (`-b`, `-B`, `--detach`, or the branch git names after
+   the path), `git clone -b`, `git checkout -b`, `-B`, `--orphan` or
    `--detach`, `git switch NAME`, `-c`, `-C` or `--detach`, and
    `gh pr checkout --branch`. One that does not say the branch, such as
-   `git switch -`, `git checkout -` or `gh pr checkout 12`, leaves it unknown;
+   `git switch -`, `git checkout -` or `gh pr checkout 12`, leaves it unknown.
+   In the working tree a session started in, a command another session ran
+   before it started does not count;
 2. the session's recorded branch, for the working tree it started in;
 3. the branch `git worktree list` shows, for a worktree other than this
    checkout.
 
-Shell commands are followed as the shell runs them: `cd`, `git -C DIR` and a
-`NAME=value` used later as `$NAME` or `${NAME}`. A command whose directory
-only a loop, a condition or a command substitution sets is skipped.
+Shell commands are read, not run, so only some of what changes the
+directory is followed: the call's own `workdir` or `cwd` when it is absolute,
+`cd DIR`, `git -C DIR`, and a `NAME=value` used later as `$NAME` or
+`${NAME}`. After `pushd`, `popd`, `cd -`, `eval`, `source` or `.`, the
+directory is unknown, and so is one that only a loop, a condition or a
+command substitution sets: the git commands after it are skipped. So is a
+value longer than 4,096 characters, and a command longer than 1 MiB.
+
+A git command counts only at the root of a working tree of this repository,
+or in the session's own directory. One run in any other directory, such as
+a submodule, a clone nested in the checkout, or a directory above it, is
+skipped.
 
 A write on the PR branch is a write to the PR. A write on another branch that
 a git command or `git worktree list` names is not. A write whose only branch

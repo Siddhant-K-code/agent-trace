@@ -77,6 +77,7 @@ from .event_data import (
     is_redacted,
     require_object_event_data,
     require_usable_timestamps,
+    tool_arguments,
 )
 from .external_evidence import (
     AGENT_AIDER,
@@ -150,6 +151,7 @@ from .session_worktrees import (
     SessionPlace,
     git_steps,
     listed_worktrees,
+    real_path,
     relative_inside,
 )
 from .assertion_changes import assertion_notice
@@ -1902,7 +1904,19 @@ class PRFiles(tuple):
     def __new__(cls, paths: Iterable[str], window: tuple[float, float] | None = None) -> PRFiles:
         files = super().__new__(cls, paths)
         files.window = window
+        files._checkouts = {}
         return files
+
+
+def _checkout_for(changed_files: Sequence[str], cwd: str | Path) -> _Checkout:
+    """The checkout at *cwd*, read once for the :class:`PRFiles` of one review."""
+    cache = getattr(changed_files, "_checkouts", None)
+    if not isinstance(cache, dict):
+        return _checkout(cwd)
+    key = str(cwd)
+    if key not in cache:
+        cache[key] = _checkout(cwd)
+    return cache[key]
 
 
 def _pr_window(spec: str, cwd: str | Path) -> tuple[float, float] | None:
@@ -1971,10 +1985,13 @@ def _checkout(cwd: str | Path) -> _Checkout:
 
 
 def _real(path: str) -> str:
-    try:
-        return os.path.realpath(path)
-    except (OSError, ValueError):
-        return ""
+    """Return absolute *path* with symlinks resolved, or "".
+
+    A recorded path may name another host, as a UNC path or one under
+    ``/net`` does: :func:`agent_trace.session_worktrees.real_path` keeps such
+    a path as written instead of looking it up.
+    """
+    return real_path(path)
 
 
 def _inside(path: str, root: str) -> bool:
@@ -2074,29 +2091,60 @@ def _written_path(path: str, cwd: str) -> str:
     return "" if value == "." else value
 
 
+def _event_time(event: TraceEvent) -> float | None:
+    """The event's time, or None when it is not usable.
+
+    0.0 is not usable either: ``import`` records it for a time it cannot read.
+    """
+    return usable_time(event.timestamp) or None
+
+
+def _event_writes(event: TraceEvent, index: int, cwd: str, unapplied: set[int]) -> list[str]:
+    """The paths one event of a session wrote, as :func:`_timed_writes` says.
+
+    *index* is the event's place in the session, *cwd* the session's working
+    directory and *unapplied* the indexes of its ``apply_patch`` calls that
+    did not apply.
+    """
+    if _is_apply_patch(event):
+        if index in unapplied:
+            return []
+        paths = [_normalise_path(path, cwd) for path in _patch_targets(event)]
+    else:
+        paths = _file_activity([event], cwd)[1] + _shell_writes(event, cwd)
+    return [value for value in (_written_path(path, cwd) for path in paths) if value]
+
+
 def _timed_writes(events: list[TraceEvent]) -> list[tuple[float | None, str]]:
     """Return each path a session wrote, with the time of the call that wrote it.
 
     These are the writes of :func:`agent_trace.pr_comment.session_file_activity`,
     one entry per call, with ``.`` and ``..`` resolved as :func:`_written_paths`
-    says. The time is None when the event's is not usable.
+    says. The time is None when the event's is not usable (see :func:`_event_time`).
     """
     cwd = _session_cwd(events)
     unapplied = _unapplied_patches(events)
-    found: list[tuple[float | None, str]] = []
-    for index, event in enumerate(events):
-        if _is_apply_patch(event):
-            if index in unapplied:
-                continue
-            paths = [_normalise_path(path, cwd) for path in _patch_targets(event)]
-        else:
-            paths = _file_activity([event], cwd)[1] + _shell_writes(event, cwd)
-        when = usable_time(event.timestamp)
-        for path in paths:
-            value = _written_path(path, cwd)
-            if value:
-                found.append((when, value))
-    return found
+    return [
+        (_event_time(event), path)
+        for index, event in enumerate(events)
+        for path in _event_writes(event, index, cwd, unapplied)
+    ]
+
+
+def _call_directory(event: TraceEvent, default: str) -> str | None:
+    """The directory a shell call ran in, as :class:`agent_trace.runner_log.RunnerLogs` reads it.
+
+    That is the call's own ``workdir`` or ``cwd`` argument when it has one,
+    else *default*, the session's directory. None when the call names a
+    directory that is not absolute.
+    """
+    args = tool_arguments(event)[0]
+    value = args.get("workdir", args.get("cwd"))
+    if value is None or value == "":
+        return default
+    if not isinstance(value, str) or "\x00" in value or not _absolute_cwd(value):
+        return None
+    return value.replace("\\", "/")
 
 
 def _written_paths(events: list[TraceEvent]) -> list[str]:
@@ -2132,8 +2180,7 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     if identity and names and identity.rsplit("/", 1)[-1] not in names:
         return False
     if isinstance(working_dir, str) and working_dir and checkout.root:
-        real_dir, real_root = _real(working_dir), _real(checkout.root)
-        if real_dir and real_root and _inside(real_dir, real_root):
+        if relative_inside(working_dir, checkout.root) is not None:
             return True
         if any(relative_inside(working_dir, path) is not None for path, _ in checkout.worktrees):
             return True
@@ -2264,6 +2311,9 @@ class _SessionData:
     steps: tuple[tuple[float, int, GitStep], ...]
     # The usable event times, in order.
     times: tuple[float, ...]
+    # When the session ran, from its start and end times, else its first and
+    # last usable event times; None when nothing says.
+    span: tuple[float, float] | None
 
 
 @dataclass(frozen=True)
@@ -2303,7 +2353,7 @@ class _LinkContext:
         self.index = _SuffixIndex(changed_files)
         window = getattr(changed_files, "window", None)
         self.window: tuple[float, float] | None = window
-        self.checkout = _checkout(cwd)
+        self.checkout = _checkout_for(changed_files, cwd)
         # A merge queue branch is never a session's recorded branch, so it says
         # nothing about where a session was recorded, and cannot vouch for one
         # recorded on any branch.
@@ -2312,39 +2362,58 @@ class _LinkContext:
         self.known_branch = "" if branch == "HEAD" or self.queue else branch
         self.trees = RepoTrees(self.checkout.root, self.checkout.remotes, self.checkout.worktrees)
 
-    def in_window(self, when: float | None) -> bool:
+    def in_window(self, when: float | None, data: _SessionData | None = None) -> bool:
+        """True when *when* is in the PR's window, or the window is not known.
+
+        An unusable *when* (None) is placed by the session's span, from *data*.
+        """
         if self.window is None:
             return True
-        return when is not None and self.window[0] <= when <= self.window[1]
+        if when is None:
+            span = data.span if data is not None else None
+            return span is not None and span[0] <= self.window[1] and span[1] >= self.window[0]
+        return self.window[0] <= when <= self.window[1]
 
     def add(self, meta: SessionMeta, events: list[TraceEvent]) -> _SessionData:
         attribution = usable_object(meta.attribution)
         start = str(attribution.get("git_branch", "") or "")
         cwd = _session_cwd(events) or _absolute_cwd(attribution.get("working_dir"))
         match = _repository_match(meta, self.checkout)
-        place = SessionPlace(meta.session_id, cwd.replace("\\", "/"), start, match is True)
+        times = sorted(when for when in map(_event_time, events) if when is not None)
+        started = usable_time(meta.started_at) or (times[0] if times else None)
+        ended = usable_time(meta.ended_at) or (times[-1] if times else started)
+        span = (started, max(started, ended or started)) if started else None
+        place = SessionPlace(meta.session_id, cwd.replace("\\", "/"), start, match is True,
+                             started or None)
+        # Each event's writes, then its git steps: one shell command is lexed once.
+        write_cwd = _session_cwd(events)
+        unapplied = _unapplied_patches(events)
+        writes: list[tuple[float | None, str]] = []
         steps: list[tuple[float, int, GitStep]] = []
-        times: list[float] = []
-        for event in events:
-            when = usable_time(event.timestamp)
-            if when is None:
+        for index, event in enumerate(events):
+            when = _event_time(event)
+            writes.extend((when, path) for path in _event_writes(event, index, write_cwd, unapplied))
+            if when is None or not _is_shell_call(event) or _is_apply_patch(event):
                 continue
-            times.append(when)
-            if not _is_shell_call(event) or _is_apply_patch(event):
+            directory = _call_directory(event, place.cwd)
+            if directory is None:
                 continue
-            for step in git_steps(_command_text(event), place.cwd):
+            for step in git_steps(_command_text(event), directory):
                 steps.append((when, self.trees.record(when, step, place), step))
-        return _SessionData(
-            meta, place, match, tuple(_timed_writes(events)), tuple(steps), tuple(sorted(times)),
-        )
+        return _SessionData(meta, place, match, tuple(writes), tuple(steps), tuple(times), span)
 
     def resolve(self) -> None:
         self.trees.resolve()
 
     def active(self, data: _SessionData) -> bool:
-        """True when the session has an event in the PR's window, or the window is not known."""
+        """True when the session has an event in the PR's window, or the window is not known.
+
+        A session with no usable event time is placed by its span.
+        """
         if self.window is None:
             return True
+        if not data.times:
+            return self.in_window(None, data)
         first = bisect.bisect_left(data.times, self.window[0])
         return first < len(data.times) and data.times[first] <= self.window[1]
 
@@ -2354,7 +2423,7 @@ class _LinkContext:
         unknown: set[str] = set()
         if data.match is not False:
             for when, path in data.writes:
-                if not self.in_window(when):
+                if not self.in_window(when, data):
                     continue
                 located = self.trees.locate(path, when, data.place)
                 if located is None:

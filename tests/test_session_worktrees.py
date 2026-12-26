@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from agent_trace import external_evidence
+from agent_trace import external_evidence, session_worktrees, shell_split
 from agent_trace.session_worktrees import (
     GitStep,
     Located,
@@ -22,6 +26,7 @@ from agent_trace.session_worktrees import (
     git_steps,
     listed_worktrees,
     path_key,
+    real_path,
     relative_inside,
 )
 
@@ -125,6 +130,66 @@ class TestGitSteps(unittest.TestCase):
         self.assertEqual(git_steps("python3 - <<'EOF'\ngit switch -c inside\nEOF\n", "/r"), [])
 
 
+    def test_directory_changes_that_are_not_followed(self):
+        for command in (
+            "pushd /x && git switch -c a",
+            "cd /x && popd && git switch -c b",
+            "cd - && git switch -c c",
+            "cd /x; cd -; git switch -c c2",
+            'eval "$SETUP" && git switch -c d',
+            "source env.sh && git switch -c e",
+            ". ./env.sh && git switch -c f",
+            "builtin pushd /x >/dev/null; git switch -c g",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(git_steps(command, "/r"), [])
+        # source and eval may also set any variable.
+        self.assertEqual(git_steps("W=/a/wt; source env.sh; cd /r && git worktree add -b x $W"), [])
+        # A later cd to an absolute directory is known again.
+        self.assertEqual(git_steps("pushd /x; cd /r && git switch -c h", "/q"),
+                         [GitStep("branch", "/r", branch="h")])
+
+
+class TestHostileCommands(unittest.TestCase):
+    def test_doubling_variables_give_up(self):
+        command = "X=a; " + "X=$X$X; " * 40 + "git worktree add -b b /t/$X"
+        started = time.monotonic()
+        self.assertEqual(git_steps(command, "/r"), [])
+        self.assertLess(time.monotonic() - started, 1.0)
+        # A value of up to 4,096 characters still expands.
+        command = "X=" + "a" * 4000 + "; git worktree add -b b /t/$X"
+        self.assertEqual(git_steps(command, "/r")[0].root, "/t/" + "a" * 4000)
+        # Many references to a long value give up too.
+        command = "X=" + "a" * 4000 + "; git worktree add -b b /t/" + "$X" * 5000
+        self.assertEqual(git_steps(command, "/r"), [])
+
+    def test_a_very_long_command_is_not_read(self):
+        started = time.monotonic()
+        self.assertEqual(git_steps("git switch -c x " + "y" * 2_000_000, "/r"), [])
+        self.assertEqual(git_steps("git switch -c x '" + "y " * 100_000 + "'", "/r"), [])
+        self.assertLess(time.monotonic() - started, 2.0)
+        # A long heredoc body does not count against the limit.
+        body = "print('x')\n" * 20_000
+        command = f"git switch -c ok && python3 - <<'EOF'\n{body}EOF\n"
+        self.assertEqual(git_steps(command, "/r"), [GitStep("branch", "/r", branch="ok")])
+
+    def test_one_command_is_lexed_once_for_its_writes_and_git_steps(self):
+        calls: list[str] = []
+        real = shell_split._lex_text
+
+        def counting(command: str):
+            calls.append(command)
+            return real(command)
+
+        # A command no other test lexed, so the one cached result is not this one.
+        name = f"notes-{uuid.uuid4().hex}.txt"
+        command = f"git switch -c x > {name}"
+        with patch.object(shell_split, "_lex_text", counting):
+            self.assertEqual(shell_split.write_targets(command), [name])
+            self.assertEqual(git_steps(command, "/r"), [GitStep("branch", "/r", branch="x")])
+        self.assertEqual(len(calls), 1)
+
+
 class TestPaths(unittest.TestCase):
     def test_macos_private_alias_and_windows_case(self):
         self.assertEqual(path_key("/private/var/folders/x/wt"), path_key("/var/folders/x/wt"))
@@ -150,6 +215,110 @@ class TestPaths(unittest.TestCase):
                 self.skipTest("symlinks are not available")
             # A file that no longer exists under a symlinked directory still resolves.
             self.assertEqual(relative_inside(str(link / "src" / "gone.py"), str(real)), "src/gone.py")
+
+
+# The forms that name another host or a device: realpath must never see them.
+_REMOTE_FORMS = (
+    "\\\\host\\share\\repo",
+    "//host/share/repo",
+    "\\\\?\\UNC\\host\\share\\repo",
+    "\\??\\UNC\\host\\share\\repo",
+    "\\\\?\\C:\\repo",
+    "\\\\.\\C:\\repo",
+    "\\??\\C:\\repo",
+    "/net/host/repo",
+    "/Network/Servers/host/repo",
+)
+
+
+@contextlib.contextmanager
+def _never_remote(windows: bool):
+    """Patch os.path.realpath and os.readlink to fail on a remote or device
+    form, and on Windows on anything but a drive path."""
+    def guard(real, name):
+        def checked(path, *args, **kwargs):
+            text = os.fspath(path).replace("\\", "/")
+            if text.startswith(("//", "/??/")) or re.match(r"^/(?:net|Network)(?:/|$)", text, re.I):
+                raise AssertionError(f"{name} was called with {path!r}")
+            if windows and not re.match(r"^[A-Za-z]:/", text):
+                raise AssertionError(f"{name} was called on Windows with {path!r}")
+            return real(path, *args, **kwargs)
+        return checked
+
+    with patch("os.path.realpath", guard(os.path.realpath, "realpath")), \
+            patch("os.readlink", guard(os.readlink, "readlink")):
+        yield
+
+
+class TestNeverResolved(unittest.TestCase):
+    def test_remote_and_device_paths_never_reach_realpath(self):
+        for windows in (False, True):
+            root = "C:/work/repo" if windows else "/work/repo"
+            with self.subTest(windows=windows), _never_remote(windows), \
+                    patch.object(session_worktrees, "_ON_WINDOWS", windows):
+                for form in _REMOTE_FORMS:
+                    path_key(form)
+                    relative_inside(form + "/src/a.py", form)
+                    relative_inside(form, root)
+                    place = SessionPlace("s", form, "main", True, 1.0)
+                    trees = RepoTrees(root, {REMOTE}, [(form, "x"), (form + "/wt2", "y")])
+                    trees.record(2.0, GitStep("worktree", form, form + "/wt", "b"), place)
+                    trees.record(3.0, GitStep("branch", form, branch="c"), place)
+                    trees.record(4.0, GitStep("clone", form, form + "/c", None,
+                                              "https://github.com/owner/repo"), place)
+                    trees.resolve()
+                    trees.locate(form + "/src/a.py", 5.0, place)
+                    trees.locate("src/a.py", 5.0, place)
+                    trees.branch_at(trees.own_tree(place), 5.0, place)
+                    git_steps(f"cd {form} && git worktree add -b x {form}/wt3", form)
+
+    def test_a_link_to_a_remote_place_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for number, target in enumerate(("/net/host/share", "/NET/host", "//host/share",
+                                             "/Network/Servers/host")):
+                link = Path(tmp) / f"link{number}"
+                try:
+                    link.symlink_to(target)
+                except OSError:
+                    self.skipTest("symlinks are not available")
+                with self.subTest(target=target), _never_remote(windows=False):
+                    # Kept as written below the link, which is not followed.
+                    self.assertEqual(real_path(f"{link}/src/a.py"),
+                                     f"{real_path(tmp)}/link{number}/src/a.py")
+            # A link to a local directory is followed.
+            (Path(tmp) / "real").mkdir()
+            (Path(tmp) / "local").symlink_to(Path(tmp) / "real")
+            self.assertEqual(real_path(f"{tmp}/local/a.py"), f"{real_path(tmp)}/real/a.py")
+            self.assertEqual(real_path(f"{tmp}/local/../local/x"), f"{real_path(tmp)}/real/x")
+
+    def test_real_path_matches_realpath_for_local_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a" / "b").mkdir(parents=True)
+            (Path(tmp) / "up").symlink_to("a/b")
+            (Path(tmp) / "loop").symlink_to("loop")
+            for path in (tmp, f"{tmp}/a/b", f"{tmp}/up/c.py", f"{tmp}/up/../b", f"{tmp}/missing/x/y",
+                         f"{tmp}/a/./b/../b/z", "/", "/tmp", "/var/folders"):
+                with self.subTest(path=path):
+                    self.assertEqual(real_path(path), os.path.realpath(path))
+            # A link loop stops, as written.
+            self.assertTrue(real_path(f"{tmp}/loop/x").endswith("/loop/x"))
+        self.assertEqual(real_path("relative/a.py"), "")
+        self.assertEqual(real_path("/a" * 3000), ("/a" * 3000))
+
+    def test_device_prefixes_name_the_same_place(self):
+        self.assertEqual(path_key("\\\\?\\C:\\Repo\\src"), path_key("c:/repo/src"))
+        self.assertEqual(path_key("\\??\\C:\\Repo"), path_key("C:/repo"))
+        self.assertEqual(path_key("\\\\.\\C:\\Repo"), path_key("C:/repo"))
+        unc = path_key("//host/share/repo")
+        for form in ("\\\\host\\share\\repo", "\\\\?\\UNC\\host\\share\\repo",
+                     "\\??\\UNC\\host\\share\\repo", "//HOST/Share/repo"):
+            with self.subTest(form=form):
+                self.assertEqual(path_key(form), unc)
+        self.assertEqual(relative_inside("\\\\?\\UNC\\host\\share\\repo\\a.py", "//host/share/repo"),
+                         "a.py")
+        # A device that is not a drive or a share is not a path.
+        self.assertEqual(path_key("\\\\.\\pipe\\x"), "")
+        self.assertEqual(path_key("\\\\?\\Volume{1}\\x"), "")
 
 
 class TestRepoTrees(unittest.TestCase):
@@ -213,6 +382,49 @@ class TestRepoTrees(unittest.TestCase):
         stranger = _place(in_repository=False, session_id="s2")
         trees = self.trees([(100.0, switch, stranger)])
         self.assertEqual(trees.branches, [])
+
+    def test_another_session_step_before_this_one_started(self):
+        older = SessionPlace("old", "/work/repo", "feature/old", True, 10.0)
+        author = SessionPlace("author", "/work/repo", "fix/pr", True, 500.0)
+        switch = GitStep("branch", "", branch="main")
+        trees = self.trees([(20.0, switch, older)])
+        own = trees.own_tree(author)
+        self.assertEqual(trees.branch_at(own, 600.0, author), ("fix/pr", False))
+        # The older session still sees its own step.
+        self.assertEqual(trees.branch_at(own, 30.0, older), ("main", True))
+        # A step after the author started counts: the checkout is shared.
+        trees = self.trees([(20.0, switch, older),
+                            (550.0, GitStep("branch", "", branch="release"), older)])
+        self.assertEqual(trees.branch_at(own, 600.0, author), ("release", True))
+        # The author's own step counts even a little before its start time.
+        trees = self.trees([(499.0, GitStep("branch", "", branch="mine"), author)])
+        self.assertEqual(trees.branch_at(own, 600.0, author), ("mine", True))
+        # In another tree, the older history stands.
+        add = GitStep("worktree", "/work/repo", "/t/wt", "fix/wt")
+        trees = self.trees([(20.0, add, older)])
+        self.assertEqual(trees.branch_at(path_key("/t/wt"), 600.0, author), ("fix/wt", True))
+
+    def test_steps_outside_a_tree_root_do_not_move_it(self):
+        place = _place(cwd="/work/repo", start="main")
+        for step in (
+            GitStep("branch", "/work/repo/vendor/lib", branch="x"),  # a submodule
+            GitStep("branch", "/work", branch="y"),  # cd ..
+            GitStep("branch", "/", branch="z"),  # git -C /
+        ):
+            with self.subTest(step=step):
+                trees = self.trees([(100.0, step, place)])
+                self.assertEqual(trees.branch_at(trees.own_tree(place), 150.0, place),
+                                 ("main", False))
+        # In the session's own directory the step counts.
+        trees = self.trees([(100.0, GitStep("branch", "/work/repo", branch="feat"), place)])
+        self.assertEqual(trees.branch_at(trees.own_tree(place), 150.0, place), ("feat", True))
+        # Nor does a submodule move a worktree git lists.
+        place = _place(cwd="/review/checkout", start="main")
+        step = GitStep("branch", "/review/checkout/vendor/lib", branch="x")
+        trees = self.trees([(100.0, step, place)], listed=[("/review/checkout", "main")])
+        self.assertEqual(trees.branch_at(path_key("/review/checkout"), 150.0, place),
+                         ("main", False))
+        self.assertEqual(trees.accepted, set())
 
     def test_listed_worktrees(self):
         place = _place(cwd="/review/checkout", start="")
