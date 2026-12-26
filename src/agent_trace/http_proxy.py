@@ -44,6 +44,18 @@ reads the body:
 - An Origin that is not a page on localhost, a loopback address or an
   ``--allow-host`` name gets 403. This stops other sites.
 
+A POST body is read by the collector's rules (see
+:func:`agent_trace.server.read_request_body`), and the decision is made
+from the headers, before any of the body is read:
+
+- A Content-Length over ``--max-body-bytes`` gets 413.
+- No Content-Length, or any Transfer-Encoding, gets 411.
+- A Content-Length that is not decimal digits, or more than one, gets 400.
+- A body that ends before Content-Length bytes arrive gets 400.
+
+These checks run after the Host and Origin checks, and each of these
+refusals closes the connection.
+
 A refused request is not traced and never reaches the upstream.
 """
 
@@ -76,7 +88,13 @@ from .proxy import (
 from .masking import MaskingConfig, mask_event_data
 from .pairing import KeyedPairer, link_response
 from .propagation import extract_traceparent, inject_traceparent
-from .server import _host_header_name, _is_ip_literal
+from .server import (
+    DEFAULT_MAX_BODY_BYTES,
+    BodyRefused,
+    _host_header_name,
+    _is_ip_literal,
+    read_request_body,
+)
 from .store import TraceStore
 
 
@@ -195,6 +213,23 @@ _ORIGIN_REFUSED_LOG = (
     "To allow pages on another name, restart record-http with --allow-host NAME.\n"
 )
 
+
+def _body_refused_log(refusal: BodyRefused, limit: int) -> str:
+    """Return the stderr line for a POST body refused by read_request_body.
+
+    It names the status and the reason, the reply's message up to its first
+    colon. A body over the limit also says how to raise it.
+    """
+    reason = refusal.message.split(":", 1)[0]
+    line = f"agent-strace: refused a request ({refusal.status} {reason})."
+    if refusal.status == 413:
+        line += (
+            f" This proxy reads at most {limit} bytes of a POST body. To raise "
+            "the limit, restart record-http with --max-body-bytes N."
+        )
+    return line + "\n"
+
+
 # An Origin value: http or https, a host as in a Host value, then an
 # optional port of digits. Nothing may follow, not even "/".
 _ORIGIN_VALUE = re.compile(
@@ -308,6 +343,7 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
         max_pending_calls: int = MAX_PENDING_CALLS,
         upstream_tls: ssl.SSLContext | None = None,
         allowed_hosts: Iterable[str] = (),
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     ):
         if upstream_tls is None:
             upstream_tls = upstream_tls_context(remote_url)
@@ -317,6 +353,9 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
         self.upstream_tls = upstream_tls
         # --allow-host names, lower case.
         self.allowed_hosts = frozenset(name.lower() for name in allowed_hosts)
+        # --max-body-bytes. Requests run concurrently, so this bounds the
+        # body of each request, not of all of them together.
+        self.max_body_bytes = max_body_bytes
         self.store = store
         self.meta = meta
         self.on_event = on_event
@@ -544,9 +583,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         )
 
     def _refuse(self, status: int, body: bytes, log_line: str) -> None:
-        """Log the refusal, send a constant JSON-RPC error and close.
+        """Log the refusal, send a JSON-RPC error and close.
 
-        The request body is left unread. A large one can reach the client as
+        Neither the reply nor the log line holds a header value. The rest of
+        the request body is left unread. A large one can reach the client as
         a connection reset instead of this reply.
         """
         sys.stderr.write(log_line)
@@ -700,8 +740,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._forward_post()
 
     def _forward_post(self):
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length) if content_length > 0 else b""
+        # A refused body is not traced, links no parent and is not forwarded.
+        limit = self.server.max_body_bytes
+        try:
+            body = read_request_body(self.headers, self.rfile, limit, "proxy")
+        except BodyRefused as refusal:
+            self._refuse(
+                refusal.status,
+                _refusal_body(refusal.message),
+                _body_refused_log(refusal, limit),
+            )
+            return
 
         # Extract upstream traceparent so we can continue the trace chain
         inbound_ctx = extract_traceparent(dict(self.headers))
@@ -907,6 +956,10 @@ class HTTPProxyServer:
     ``allowed_hosts`` are extra names a request may give as its Host or as
     its Origin host, beside localhost and IP addresses. Each must match a
     whole name. Case is ignored.
+
+    A POST body over ``max_body_bytes`` gets 413 unread. The default is the
+    collector's, 16 MiB: an agent POSTs one JSON-RPC message or batch, and
+    a tool call keeps its whole arguments, such as a file the agent writes.
     """
 
     def __init__(
@@ -919,6 +972,7 @@ class HTTPProxyServer:
         redact: bool = False,
         ca_file: str = "",
         allowed_hosts: Iterable[str] = (),
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     ):
         self.remote_url = remote_url
         self.upstream_tls = upstream_tls_context(self.remote_url, ca_file)
@@ -928,6 +982,7 @@ class HTTPProxyServer:
         self.on_event = on_event
         self.redact = redact
         self.allowed_hosts = frozenset(name.lower() for name in allowed_hosts)
+        self.max_body_bytes = max_body_bytes
 
     def make_server(self) -> _ProxyHTTPServer:
         """Bind a server with its own config and pending call state."""
@@ -940,6 +995,7 @@ class HTTPProxyServer:
             redact=self.redact,
             upstream_tls=self.upstream_tls,
             allowed_hosts=self.allowed_hosts,
+            max_body_bytes=self.max_body_bytes,
         )
 
     def run(self) -> None:
@@ -961,6 +1017,7 @@ class HTTPProxyServer:
         sys.stderr.write(
             f"agent-strace: HTTP proxy listening on http://127.0.0.1:{self.local_port}\n"
             f"agent-strace: forwarding to {self.remote_url}\n"
+            f"agent-strace: max body: {self.max_body_bytes} bytes per POST\n"
         )
 
         try:

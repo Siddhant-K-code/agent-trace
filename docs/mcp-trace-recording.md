@@ -27,7 +27,10 @@ its root to the `--url` path, here `/mcp`, and any other path, such as a legacy
 SSE server's message path, to the same path on the server. It refuses requests
 from web pages on other sites, and requests to a host name other than
 `localhost` or an IP address. To allow another name, start it with
-[`--allow-host NAME`](commands.md#record-http).
+[`--allow-host NAME`](commands.md#record-http). It reads a request body only
+when a `Content-Length` header gives its size, and refuses one over 16 MiB
+before it reads any of it. To change the limit, start it with
+[`--max-body-bytes N`](commands.md#record-http).
 
 ## Query traces through MCP
 

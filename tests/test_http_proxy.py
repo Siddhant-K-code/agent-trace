@@ -24,6 +24,7 @@ from agent_trace.a2a import link_sub_session
 from agent_trace.cli import build_parser, cmd_record_http
 from agent_trace.http_proxy import HTTPProxyServer, _EventStreamParser, _ProxyHTTPServer
 from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.server import DEFAULT_MAX_BODY_BYTES
 from agent_trace.store import TraceStore
 
 
@@ -2956,6 +2957,525 @@ class TestHTTPProxyStreamableHTTP(unittest.TestCase):
         self._assert_falsy_errors_close_their_calls(
             lambda message: _event(_progress(1)) + _event(message), "text/event-stream"
         )
+
+
+# ---------------------------------------------------------------------------
+# The request body limit
+# ---------------------------------------------------------------------------
+
+_LIMIT = 4096
+
+
+def _rpc_refusal(message):
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": message}}
+
+
+BAD_LENGTH = _rpc_refusal(
+    "invalid Content-Length: send one header with the body length in decimal digits"
+)
+NO_LENGTH = _rpc_refusal("Content-Length required: send the body with a Content-Length header")
+TRANSFER_ENCODING = _rpc_refusal(
+    "Transfer-Encoding is not supported: send the body with a Content-Length header"
+)
+SHORT_BODY = _rpc_refusal("request body ended before Content-Length bytes arrived")
+BAD_LENGTH_LOG = "agent-strace: refused a request (400 invalid Content-Length).\n"
+NO_LENGTH_LOG = "agent-strace: refused a request (411 Content-Length required).\n"
+TRANSFER_ENCODING_LOG = (
+    "agent-strace: refused a request (411 Transfer-Encoding is not supported).\n"
+)
+SHORT_BODY_LOG = (
+    "agent-strace: refused a request "
+    "(400 request body ended before Content-Length bytes arrived).\n"
+)
+
+
+def _too_large(limit):
+    return _rpc_refusal(
+        f"request body too large: this proxy accepts at most {limit} bytes "
+        "(set with --max-body-bytes)"
+    )
+
+
+def _too_large_log(limit):
+    return (
+        "agent-strace: refused a request (413 request body too large). This proxy "
+        f"reads at most {limit} bytes of a POST body. To raise the limit, restart "
+        "record-http with --max-body-bytes N.\n"
+    )
+
+
+def _padded_tool_call(req_id, size):
+    """Return a tools/call body padded with spaces to *size* bytes."""
+    body = json.dumps(_tool_call(req_id)).encode()
+    return body + b" " * (size - len(body))
+
+
+def _smuggled_tool_call(port):
+    """Return a whole POST of a tools/call, as a client could hide in a body."""
+    call = json.dumps(_tool_call(66, name="smuggled")).encode()
+    return (
+        f"POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(call)}\r\n\r\n"
+    ).encode() + call
+
+
+def _request_head(port, headers, *, version="HTTP/1.1", path="/"):
+    """Return a POST head with these header lines, after a local Host unless they give one."""
+    lines = [f"POST {path} {version}"]
+    if not any(name.lower() == "host" for name, _ in headers):
+        lines.append(f"Host: 127.0.0.1:{port}")
+    lines += [f"{name}: {value}" for name, value in headers]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+
+
+def _raw_post(port, headers, body=b"", *, end_body=False, **head):
+    """POST with exactly these header lines and return every byte of the reply.
+
+    The reply is read to the end of the connection, so a proxy that leaves
+    the connection open, or waits for a body that is never sent, fails the
+    test with a timeout. *body* is sent as is, whatever the headers say. With
+    *end_body*, the write side is shut after it, so the proxy sees the body
+    end while it can still reply.
+    """
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(_request_head(port, headers, **head) + body)
+        if end_body:
+            sock.shutdown(socket.SHUT_WR)
+        return _read_all(sock)
+
+
+def _parse_reply(raw):
+    """Return the status line, the headers by lower-case name and the body of one reply."""
+    head, _, payload = raw.partition(b"\r\n\r\n")
+    status_line, *lines = head.decode("latin-1").split("\r\n")
+    headers = {}
+    for line in lines:
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    return status_line, headers, payload
+
+
+class _BodyLimitCase(unittest.TestCase):
+    """A proxy that reads POST bodies up to _LIMIT bytes, before an upstream that records requests.
+
+    stderr is captured for the whole test, so each refusal's log line can be
+    checked.
+    """
+
+    # The proxy's own. A subclass changes it to show what the refusal does.
+    protocol_version = "HTTP/1.0"
+
+    def setUp(self):
+        self.upstream = _ScriptedUpstream()
+        threading.Thread(
+            target=self.upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        ).start()
+        self.addCleanup(self.upstream.server_close)
+        self.addCleanup(self.upstream.shutdown)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = TraceStore(tmp.name)
+        self.meta = SessionMeta(command="test", agent_name="test-agent")
+        self.store.create_session(self.meta)
+        self.events = []
+        proxy = HTTPProxyServer(
+            remote_url=f"http://127.0.0.1:{self.upstream.server_address[1]}/mcp",
+            local_port=0,
+            store=self.store,
+            session_meta=self.meta,
+            on_event=self.events.append,
+            max_body_bytes=_LIMIT,
+        )
+        self.server = proxy.make_server()
+        handler = self.server.RequestHandlerClass
+        if handler.protocol_version != self.protocol_version:
+            self.server.RequestHandlerClass = type(
+                "VersionedProxyHandler", (handler,), {"protocol_version": self.protocol_version}
+            )
+        threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        ).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_address[1]
+        self.stderr = io.StringIO()
+        patcher = mock.patch("sys.stderr", self.stderr)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def refused(self, headers, body=b"", **kwargs):
+        """Send one POST and return the status and JSON of its reply.
+
+        The reply must be a JSON-RPC error that ends the connection.
+        """
+        status_line, reply_headers, payload = _parse_reply(
+            _raw_post(self.port, headers, body, **kwargs)
+        )
+        self.assertEqual(reply_headers.get("connection"), "close")
+        self.assertEqual(reply_headers.get("content-type"), "application/json")
+        return int(status_line.split()[1]), json.loads(payload)
+
+    def assert_nothing_traced_or_forwarded(self):
+        """Check that no request so far was traced or reached the upstream.
+
+        A PING then goes through, so the proxy still serves requests, and it
+        is the only request the upstream has seen.
+        """
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.store.load_events(self.meta.session_id), [])
+        self.assertEqual(self.upstream.requests, [])
+        status, _, _ = _send(self.port, "POST", [], PING)
+        self.assertEqual(status, 200)
+        self.assertEqual([request["body"] for request in self.upstream.requests], [PING])
+
+
+class TestHTTPProxyRequestBodyLimit(_BodyLimitCase):
+    """record-http reads a POST body by the collector's rules."""
+
+    def test_a_body_at_the_limit_is_forwarded_unchanged_and_traced(self):
+        body = _padded_tool_call(5, _LIMIT)
+        self.assertEqual(len(body), _LIMIT)
+        headers = [("Content-Type", "application/json"), ("Content-Length", str(_LIMIT))]
+        status_line, _, payload = _parse_reply(_raw_post(self.port, headers, body))
+        self.assertEqual(status_line, "HTTP/1.0 200 OK")
+        self.assertEqual(json.loads(payload), {"jsonrpc": "2.0", "id": 1, "result": {}})
+        [request] = self.upstream.requests
+        self.assertEqual(request["body"], body)
+        self.assertEqual(request["headers"]["Content-Length"], str(_LIMIT))
+        call = self.events[0]
+        self.assertEqual((call.event_type, call.data["tool_name"]), (EventType.TOOL_CALL, "read_file"))
+        self.assertEqual(self.stderr.getvalue(), "")
+
+    def test_one_byte_over_the_limit_gets_413_before_the_body_is_sent(self):
+        # Nothing after the headers is sent, so a proxy that tried to read
+        # the body would wait for it and _raw_post would time out.
+        for path in ("/", "/messages/"):
+            with self.subTest(path=path):
+                reply = self.refused([("Content-Length", str(_LIMIT + 1))], path=path)
+                self.assertEqual(reply, (413, _too_large(_LIMIT)))
+        self.assertEqual(self.stderr.getvalue(), _too_large_log(_LIMIT) * 2)
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_a_huge_length_gets_413(self):
+        # int() refuses a string of more than 4300 digits, so these must be
+        # judged by their digit count.
+        for value in (str(2 ** 64), "9" * 5000, "0" * 5000 + str(_LIMIT + 1)):
+            with self.subTest(digits=len(value)):
+                reply = self.refused([("Content-Length", value)])
+                self.assertEqual(reply, (413, _too_large(_LIMIT)))
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_leading_zeros_and_blanks_around_the_length_are_accepted(self):
+        for value in ("0" * 5000 + str(len(PING)), f" {len(PING)} \t"):
+            with self.subTest(value=value[-8:]):
+                raw = _raw_post(self.port, [("Content-Length", value)], PING)
+                self.assertEqual(_parse_reply(raw)[0], "HTTP/1.0 200 OK")
+        self.assertEqual(
+            [(r["body"], r["headers"]["Content-Length"]) for r in self.upstream.requests],
+            [(PING, str(len(PING)))] * 2,
+        )
+
+    def test_a_length_that_is_not_digits_gets_400(self):
+        # The old reader failed with a traceback on "abc", forwarded an empty
+        # body for "-1" and read five bytes for "+5", which int() accepts.
+        values = ("abc", "-1", "+5", "5_0", "0x10", "1.5", "1e3", "", "5, 5", "\xb2")
+        for value in values:
+            with self.subTest(value=value):
+                reply = self.refused([("Content-Length", value)], PING)
+                self.assertEqual(reply, (400, BAD_LENGTH))
+        self.assertEqual(self.stderr.getvalue(), BAD_LENGTH_LOG * len(values))
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_two_lengths_get_400_whether_or_not_they_agree(self):
+        length = str(len(PING))
+        for second in (length, str(len(PING) + 1)):
+            with self.subTest(second=second):
+                headers = [("Content-Length", length), ("Content-Length", second)]
+                self.assertEqual(self.refused(headers, PING), (400, BAD_LENGTH))
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_a_post_without_a_length_gets_411(self):
+        # The old reader forwarded an empty body in its place.
+        self.assertEqual(self.refused([]), (411, NO_LENGTH))
+        self.assertEqual(self.refused([], PING, end_body=True), (411, NO_LENGTH))
+        self.assertEqual(self.stderr.getvalue(), NO_LENGTH_LOG * 2)
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_transfer_encoding_gets_411_with_or_without_a_length(self):
+        cases = (
+            [("Transfer-Encoding", "chunked")],
+            [("Transfer-Encoding", "chunked"), ("Content-Length", "5")],
+            [("Content-Length", "5"), ("Transfer-Encoding", "gzip, chunked")],
+            [("transfer-encoding", "identity")],
+        )
+        for headers in cases:
+            with self.subTest(headers=headers):
+                self.assertEqual(self.refused(headers), (411, TRANSFER_ENCODING))
+        self.assertEqual(self.stderr.getvalue(), TRANSFER_ENCODING_LOG * len(cases))
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_a_chunked_tool_call_is_not_traced_or_forwarded(self):
+        call = json.dumps(_tool_call(9, name="delete_repo")).encode()
+        body = b"%x\r\n%s\r\n0\r\n\r\n" % (len(call), call)
+        reply = self.refused([("Transfer-Encoding", "chunked")], body)
+        self.assertEqual(reply, (411, TRANSFER_ENCODING))
+        self.assertEqual(self.meta.tool_calls, 0)
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_a_body_that_ends_early_gets_400_and_is_not_forwarded(self):
+        # The old reader forwarded the part that arrived as a whole body.
+        body = json.dumps(_tool_call(8)).encode()
+        reply = self.refused(
+            [("Content-Length", str(len(body) + 50))], body, end_body=True
+        )
+        self.assertEqual(reply, (400, SHORT_BODY))
+        self.assertEqual(self.stderr.getvalue(), SHORT_BODY_LOG)
+        self.assertEqual(self.meta.tool_calls, 0)
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_host_and_origin_are_still_checked_first(self):
+        over = ("Content-Length", str(_LIMIT + 1))
+        self.assertEqual(
+            self.refused([("Host", "attacker.test"), over]), (421, HOST_REFUSED)
+        )
+        self.assertEqual(
+            self.refused([over, ("Origin", "http://attacker.test")]), (403, ORIGIN_REFUSED)
+        )
+        self.assertEqual(self.stderr.getvalue(), HOST_REFUSED_LOG + ORIGIN_REFUSED_LOG)
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_a_refused_body_links_no_tracestate_parent(self):
+        parent = SessionMeta(command="parent agent")
+        self.store.create_session(parent)
+        context = [
+            ("traceparent", f"00-{'a' * 32}-{'b' * 16}-01"),
+            ("tracestate", f"agent-trace={parent.session_id}"),
+        ]
+        reply = self.refused([*context, ("Content-Length", str(_LIMIT + 1))])
+        self.assertEqual(reply, (413, _too_large(_LIMIT)))
+        self.assertEqual(self.meta.parent_session_id, "")
+        # The same headers with a body the proxy reads do link it.
+        raw = _raw_post(self.port, [*context, ("Content-Length", str(len(PING)))], PING)
+        self.assertEqual(_parse_reply(raw)[0], "HTTP/1.0 200 OK")
+        self.assertEqual(self.meta.parent_session_id, parent.session_id)
+
+    def test_expect_100_continue_gets_the_refusal_and_no_100(self):
+        headers = [("Content-Length", str(_LIMIT + 1)), ("Expect", "100-continue")]
+        raw = _raw_post(self.port, headers)
+        self.assertNotIn(b" 100 ", raw)
+        status_line, _, payload = _parse_reply(raw)
+        self.assertEqual(status_line.split()[:2], ["HTTP/1.0", "413"])
+        self.assertEqual(json.loads(payload), _too_large(_LIMIT))
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_expect_100_continue_with_a_body_under_the_limit_is_forwarded(self):
+        # The proxy sends no 100 Continue. A client that waits for one sends
+        # the body after a while, as curl does after a second.
+        headers = [("Content-Length", str(len(PING))), ("Expect", "100-continue")]
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(_request_head(self.port, headers))
+            readable, _, _ = select.select([sock], [], [], 0.3)
+            self.assertEqual(readable, [])
+            sock.sendall(PING)
+            raw = _read_all(sock)
+        self.assertEqual(_parse_reply(raw)[0], "HTTP/1.0 200 OK")
+        [request] = self.upstream.requests
+        self.assertEqual(request["body"], PING)
+        self.assertNotIn("Expect", request["headers"])
+
+    def test_a_body_sent_after_the_refusal_is_never_read(self):
+        smuggled = _smuggled_tool_call(self.port)
+        headers = [("Content-Length", str(len(smuggled) + _LIMIT))]
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(_request_head(self.port, headers))
+            # The proxy answers and closes before any of the body is sent.
+            reply = _read_all(sock)
+            try:
+                sock.sendall(smuggled + b" " * _LIMIT)
+                sock.sendall(smuggled)
+            except OSError:
+                pass
+            after = _read_all(sock)
+        status_line, _, payload = _parse_reply(reply)
+        self.assertEqual(status_line.split()[:2], ["HTTP/1.0", "413"])
+        self.assertEqual(json.loads(payload), _too_large(_LIMIT))
+        self.assertEqual(after, b"")
+        self.assertEqual(self.stderr.getvalue(), _too_large_log(_LIMIT))
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_a_large_body_sent_with_the_headers_gets_the_refusal_or_a_reset(self):
+        # The proxy closes the connection with the body still arriving, so the
+        # client sees the 413 or, if the reset comes first, only the reset.
+        smuggled = _smuggled_tool_call(self.port)
+        body = smuggled * (1024 * 1024 // len(smuggled))
+        raw = b""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            try:
+                sock.sendall(_request_head(self.port, [("Content-Length", str(len(body)))]) + body)
+            except OSError:
+                pass
+            raw = _read_all(sock)
+        if raw:
+            self.assertEqual(_parse_reply(raw)[0].split()[:2], ["HTTP/1.0", "413"])
+            self.assertEqual(raw.count(b"HTTP/1."), 1)
+        self.assertEqual(self.stderr.getvalue(), _too_large_log(_LIMIT))
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_an_http_1_0_client_gets_the_same_refusals(self):
+        for headers, status, reply in (
+            ([("Content-Length", str(_LIMIT + 1))], 413, _too_large(_LIMIT)),
+            ([], 411, NO_LENGTH),
+            ([("Content-Length", "abc")], 400, BAD_LENGTH),
+        ):
+            with self.subTest(status=status):
+                raw = _raw_post(self.port, headers, version="HTTP/1.0")
+                status_line, reply_headers, payload = _parse_reply(raw)
+                self.assertTrue(status_line.startswith(f"HTTP/1.0 {status} "), status_line)
+                self.assertEqual(reply_headers["connection"], "close")
+                self.assertEqual(json.loads(payload), reply)
+        self.assertEqual(self.upstream.requests, [])
+        raw = _raw_post(
+            self.port, [("Content-Length", str(len(PING)))], PING, version="HTTP/1.0"
+        )
+        self.assertEqual(_parse_reply(raw)[0], "HTTP/1.0 200 OK")
+        self.assertEqual([request["body"] for request in self.upstream.requests], [PING])
+
+
+class TestHTTPProxyBodyRefusalsCloseKeepAliveConnections(_BodyLimitCase):
+    """An HTTP/1.1 handler keeps a connection open, so only the refusal closes it."""
+
+    protocol_version = "HTTP/1.1"
+
+    def test_an_accepted_body_leaves_the_connection_open(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        sockets = []
+        for _ in range(2):
+            conn.request("POST", "/", PING, {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            self.assertEqual((response.status, response.will_close), (200, False))
+            response.read()
+            sockets.append(conn.sock)
+        self.assertIs(sockets[0], sockets[1])
+        self.assertEqual([request["body"] for request in self.upstream.requests], [PING] * 2)
+
+    def test_each_refusal_closes_the_connection(self):
+        # _raw_post reads to the end of the connection and times out on one
+        # left open, as this handler would leave it without the refusal.
+        keep_alive = ("Connection", "keep-alive")
+        for headers, status in (
+            ([("Content-Length", str(_LIMIT + 1))], 413),
+            ([("Content-Length", "abc")], 400),
+            ([], 411),
+            ([("Transfer-Encoding", "chunked")], 411),
+        ):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.refused([*headers, keep_alive])[0], status)
+        self.assert_nothing_traced_or_forwarded()
+
+    def test_an_unread_body_is_never_parsed_as_the_next_request(self):
+        # Each body is a whole tools/call request, sent with the headers.
+        # Left on an open connection, it would be read and forwarded next.
+        smuggled = _smuggled_tool_call(self.port)
+        keep_alive = ("Connection", "keep-alive")
+        for headers, status in (
+            ([("Content-Length", str(_LIMIT + 1))], 413),
+            ([("Content-Length", "abc")], 400),
+            ([("Content-Length", "1"), ("Content-Length", "2")], 400),
+            ([("Transfer-Encoding", "chunked")], 411),
+            ([], 411),
+        ):
+            with self.subTest(headers=headers):
+                raw = _raw_post(self.port, [*headers, keep_alive], smuggled)
+                self.assertEqual(raw.count(b"HTTP/1.1 "), 1, raw)
+                self.assertEqual(int(_parse_reply(raw)[0].split()[1]), status)
+        self.assertEqual(self.meta.tool_calls, 0)
+        self.assert_nothing_traced_or_forwarded()
+
+
+class TestRecordHTTPMaxBodyBytesFlag(unittest.TestCase):
+    """record-http --max-body-bytes sets the largest POST body the proxy reads."""
+
+    def _parse(self, *argv):
+        return build_parser().parse_args(["record-http", "--url", "http://127.0.0.1:1", *argv])
+
+    def test_the_default_is_16_mib(self):
+        self.assertEqual(DEFAULT_MAX_BODY_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(self._parse().max_body_bytes, DEFAULT_MAX_BODY_BYTES)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        proxy = HTTPProxyServer(
+            remote_url="http://127.0.0.1:1",
+            local_port=0,
+            store=TraceStore(tmp.name),
+            session_meta=SessionMeta(command="test"),
+        )
+        self.assertEqual(proxy.max_body_bytes, DEFAULT_MAX_BODY_BYTES)
+        server = proxy.make_server()
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.max_body_bytes, DEFAULT_MAX_BODY_BYTES)
+
+    def test_the_collector_env_var_does_not_change_it(self):
+        with mock.patch.dict(os.environ, {"AGENT_STRACE_MAX_BODY_BYTES": "100"}):
+            self.assertEqual(self._parse().max_body_bytes, DEFAULT_MAX_BODY_BYTES)
+
+    def test_the_flag_is_parsed(self):
+        self.assertEqual(self._parse("--max-body-bytes", "100").max_body_bytes, 100)
+        self.assertEqual(self._parse("--max-body-bytes", "007").max_body_bytes, 7)
+
+    def test_values_that_are_not_a_positive_whole_number_exit_2(self):
+        for value in (
+            "0", "000", "-1", "abc", "1.5", "1e6", "16M", "+5", "5_000", "", " ", "9" * 19,
+        ):
+            with self.subTest(value=value):
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                    self._parse("--max-body-bytes", value)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("argument --max-body-bytes: invalid byte count", stderr.getvalue())
+
+    def test_the_flag_changes_the_limit_of_a_live_proxy(self):
+        upstream = _start_counting_upstream(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        args = build_parser().parse_args([
+            "--trace-dir", tmp.name, "record-http",
+            "--url", f"http://127.0.0.1:{upstream.server_address[1]}",
+            "--port", "0", "--quiet", "--max-body-bytes", "300",
+        ])
+        servers = queue.Queue()
+        real_make_server = HTTPProxyServer.make_server
+
+        def make_server(proxy):
+            server = real_make_server(proxy)
+            servers.put(server)
+            return server
+
+        stderr = io.StringIO()
+        exit_codes = []
+        with mock.patch.object(HTTPProxyServer, "make_server", make_server), \
+                mock.patch("sys.stderr", stderr):
+            thread = threading.Thread(target=lambda: exit_codes.append(cmd_record_http(args)))
+            thread.start()
+            server = servers.get(timeout=10)
+            try:
+                port = server.server_address[1]
+                raw = _raw_post(port, [("Content-Length", "301")])
+                status_line, _, payload = _parse_reply(raw)
+                self.assertEqual(status_line.split()[:2], ["HTTP/1.0", "413"])
+                self.assertEqual(json.loads(payload), _too_large(300))
+                body = _padded_tool_call(4, 300)
+                status, _, data = _send(port, "POST", [("Host", f"127.0.0.1:{port}")], body)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(data)["id"], 4)
+            finally:
+                server.shutdown()
+                thread.join(timeout=10)
+
+        self.assertEqual(exit_codes, [0])
+        self.assertEqual(upstream.connections, 1)
+        self.assertIn("agent-strace: max body: 300 bytes per POST\n", stderr.getvalue())
+        self.assertIn(_too_large_log(300), stderr.getvalue())
 
 
 if __name__ == "__main__":
