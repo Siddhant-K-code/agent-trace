@@ -447,8 +447,9 @@ A receiver sends this envelope to a request with `Agent-Strace-Contract: 1`,
 except in a framing refusal from its HTTP stack (see [Transport](#transport)).
 Without that header a receiver may send the older body
 `{"error": "<message>"}`, which `agent-strace server` keeps for clients that
-predate the contract, except on the [sign-in](#sign-in) paths. A client accepts both, and takes the code from the
-status when `error` is a string.
+predate the contract. A receiver that offers [sign-in](#sign-in) sends the
+envelope on the sign-in paths with or without the header. A client accepts
+both, and takes the code from the status when `error` is a string.
 
 Errors never carry internal details: no stack traces, file paths, host names,
 software versions, query text, or other tenants' IDs. A 5xx message says only
