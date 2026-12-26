@@ -1138,7 +1138,8 @@ def assess_validation(
     runs, and with *ci* against the CI state of the head commit. See
     :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
     """
-    independence = Independence()
+    index = _SuffixIndex(changed_files or ())
+    independence = Independence(index.ending_with)
     finding, runs, claim, tool_calls = _validation(sessions, independence=independence)
     finding = apply_crosscheck(
         finding, runs, claim, tool_calls=tool_calls, ci=ci,

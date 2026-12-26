@@ -110,3 +110,29 @@ class TestIndependence(_StoreCase):
         _, fact = self.review(a, b)
         self.assertEqual(fact["unknown"], 1)
         self.assertEqual(fact["same_session"], 0)
+
+    def test_top_level_tests_match_unique_source_in_package(self):
+        b = _Builder(self.store, "nested000001")
+        b.tool("Edit", file_path="src/pkg/x.py")
+        b.tool("Edit", file_path="tests/test_x.py")
+        b.tool("Bash", command="pytest tests/test_x.py", result="exit_code: 0")
+        _, fact = self.review(b, changed=["src/pkg/x.py", "tests/test_x.py"])
+        self.assertEqual(fact["same_session"], 1)
+
+    def test_ambiguous_source_stem_stays_unknown(self):
+        b = _Builder(self.store, "nested000002")
+        b.tool("Edit", file_path="src/pkg/x.py")
+        b.tool("Edit", file_path="tests/test_x.py")
+        b.tool("Bash", command="pytest tests/test_x.py", result="exit_code: 0")
+        _, fact = self.review(b, changed=["src/pkg/x.py", "other/x.py", "tests/test_x.py"])
+        self.assertEqual(fact["unknown"], 1)
+
+    def test_session_below_root_counts_one_test(self):
+        b = _Builder(self.store, "nested000003")
+        b.events[0].data["cwd"] = CWD + "/packages/api"
+        b.tool("Edit", file_path="src/x.ts")
+        b.tool("Edit", file_path="src/x.test.ts")
+        b.tool("Bash", command="jest", result="PASS src/x.test.ts\nexit_code: 0")
+        _, fact = self.review(b, changed=["packages/api/src/x.ts", "packages/api/src/x.test.ts"])
+        self.assertEqual(fact["same_session"], 1)
+        self.assertEqual(sum(fact.values()), 1)

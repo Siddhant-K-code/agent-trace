@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 import posixpath
 import re
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .coverage_report import is_code_path, is_test_path
 from .event_data import event_paths, is_edit
@@ -46,7 +46,16 @@ def _stem(path: str) -> str:
 class Independence:
     """Keep only normalized filenames, writer IDs and event order."""
 
-    def __init__(self) -> None:
+    def _recorded_path(self, value: str, cwd: str) -> str:
+        path = _relative(value, cwd)
+        if not path:
+            return ""
+        matches = self._ending_with(path)
+        # Do not guess when two packages share a suffix.
+        return matches[0] if len(matches) == 1 else path
+
+    def __init__(self, ending_with: Callable[[str], list[str]]) -> None:
+        self._ending_with = ending_with
         self.writers: dict[str, set[str]] = defaultdict(set)
         self.last_edit: dict[str, float] = {}
         self.ran: dict[str, dict[str, float]] = defaultdict(dict)
@@ -66,7 +75,7 @@ class Independence:
             else:
                 paths = shell_writes(event, cwd)
             for value in paths:
-                path = _relative(value, cwd)
+                path = self._recorded_path(value, cwd)
                 if not path:
                     continue
                 self.writers[path].add(session_id)
@@ -89,7 +98,7 @@ class Independence:
                     if len(line) <= 4096 and (match := pattern.fullmatch(_ANSI_RE.sub("", line).strip())):
                         paths.append(next(value for value in match.groups() if value))
             for value in paths:
-                path = _relative(value, cwd or session_id)
+                path = self._recorded_path(value, cwd or session_id)
                 if path and is_test_path(path):
                     start = float(events[i].timestamp)
                     times = self.ran[path]
@@ -106,17 +115,24 @@ class Independence:
                     contributors[item.path].add(item.contributor)
         packages: dict[tuple[str, str], set[str]] = defaultdict(set)
         exact: dict[tuple[tuple[str, str], str], set[str]] = defaultdict(set)
+        by_stem: dict[tuple[str, str], set[str]] = defaultdict(set)
         tests = set(self.ran)
         for path in changed | self.writers.keys():
             if is_test_path(path):
                 tests.add(path)
             else:
                 packages[_package(path)].add(path)
+                by_stem[_package(path)[1], _stem(path)].add(path)
                 exact[_package(path), _stem(path)].add(path)
         groups = dict.fromkeys(_GROUPS, 0)
         for test in tests:
             package = _package(test)
-            sources = exact.get((package, _stem(test))) or packages.get(package, set())
+            sources = exact.get((package, _stem(test)))
+            if not sources and package[1] != ".go" and {"test", "tests", "__tests__"}.intersection(test.split("/")[:-1]):
+                candidates = by_stem.get((package[1], _stem(test)), set())
+                if len(candidates) == 1:
+                    sources = candidates
+            sources = sources or packages.get(package, set())
             authors = self.writers.get(test, set())
             group = "unknown"
             if not authors and test not in changed and changed_files is not None:
