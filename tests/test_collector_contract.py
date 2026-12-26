@@ -42,8 +42,10 @@ FIXTURE_DIR = ROOT / "examples" / "collector-contract" / "v1"
 MANIFEST = json.loads((FIXTURE_DIR / "manifest.json").read_text(encoding="utf-8"))
 CONTRACT_DOC = ROOT / "docs" / "collector-contract.md"
 CREDENTIAL = "ast_" + "c0" * 16
+# The manifest's optional capabilities that agent-strace server has.
+SERVER_CAPABILITIES = frozenset({"client-tenant"})
 
-_FIXTURE_KEYS = {"name", "summary", "pending", "steps"}
+_FIXTURE_KEYS = {"name", "summary", "requires", "pending", "steps"}
 _STEP_KEYS = {"request", "response"}
 _REQUEST_KEYS = {"method", "path", "headers", "json", "ndjson", "text"}
 _RESPONSE_KEYS = {"status", "headers", "json", "ndjson"}
@@ -183,7 +185,10 @@ class CollectorContractTest(unittest.TestCase):
 
     maxDiff = None
 
-    def run_fixture(self, fixture: dict) -> None:
+    def run_fixture(self, fixture: dict, capabilities=SERVER_CAPABILITIES) -> None:
+        missing = sorted(set(fixture.get("requires", [])) - set(capabilities))
+        if missing:
+            self.skipTest(f"needs {', '.join(missing)}, which this receiver does not have")
         if fixture.get("pending"):
             self.skipTest(f"pending: {fixture['pending']}")
         port = start_server(self)
@@ -299,6 +304,10 @@ class TestFixtureFiles(unittest.TestCase):
                 self.assertIsInstance(fixture["summary"], str)
                 if "pending" in fixture:
                     self.assertTrue(fixture["pending"].startswith("agent-strace server"))
+                if "requires" in fixture:
+                    self.assertIsInstance(fixture["requires"], list)
+                    self.assertTrue(fixture["requires"])
+                    self.assertLessEqual(set(fixture["requires"]), set(MANIFEST["capabilities"]))
                 self.assertTrue(fixture["steps"])
                 for step in fixture["steps"]:
                     self.assertEqual(set(step), _STEP_KEYS)
@@ -334,6 +343,51 @@ class TestFixtureFiles(unittest.TestCase):
         for fixture in load_fixtures():
             with self.subTest(fixture=fixture["name"]):
                 self.assertIn(fixture["name"], listed)
+
+
+class TestCapabilities(unittest.TestCase):
+    """A fixture's ``requires`` decides whether a runner runs it."""
+
+    FIXTURE = {
+        "name": "needs-client-tenant",
+        "summary": "A fixture for the capability test.",
+        "requires": ["client-tenant"],
+        "steps": [{"request": {"method": "GET", "path": "/health"},
+                   "response": {"status": 200}}],
+    }
+
+    def test_manifest_describes_each_capability(self):
+        self.assertTrue(MANIFEST["capabilities"])
+        for name, meaning in MANIFEST["capabilities"].items():
+            with self.subTest(capability=name):
+                self.assertRegex(name, r"^[a-z0-9-]+$")
+                self.assertIsInstance(meaning, str)
+        self.assertLessEqual(SERVER_CAPABILITIES, set(MANIFEST["capabilities"]))
+
+    def test_a_fixture_needing_a_missing_capability_is_skipped_unrun(self):
+        case = CollectorContractTest("test_health")
+        with mock.patch(f"{__name__}.start_server") as start:
+            with self.assertRaises(unittest.SkipTest) as caught:
+                case.run_fixture(self.FIXTURE, capabilities=frozenset())
+        start.assert_not_called()
+        self.assertEqual(
+            str(caught.exception), "needs client-tenant, which this receiver does not have"
+        )
+
+    def test_a_fixture_whose_capabilities_the_receiver_has_runs(self):
+        case = CollectorContractTest("test_health")
+        with mock.patch(f"{__name__}.start_server", return_value=0) as start, \
+                mock.patch.object(CollectorContractTest, "run_step") as run_step:
+            case.run_fixture(self.FIXTURE, capabilities=frozenset({"client-tenant"}))
+        start.assert_called_once()
+        run_step.assert_called_once()
+
+    def test_the_tenant_conflict_fixture_requires_client_tenant(self):
+        fixture = json.loads(
+            (FIXTURE_DIR / "post-sessions-tenant-conflict.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(fixture["requires"], ["client-tenant"])
+        self.assertIn("client-tenant", SERVER_CAPABILITIES)
 
 
 class TestMatcher(unittest.TestCase):

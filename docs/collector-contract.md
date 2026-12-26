@@ -115,8 +115,13 @@ JSON object: the session metadata, as in the
   accepted; a receiver may keep or drop it.
 - An update sets only the fields it is sent. Fields it leaves out keep their
   stored values.
-- Once a session has a `tenant_id`, an update that changes or clears it gets
-  409 `conflict` and changes nothing.
+- A receiver gets a session's tenant in one of two ways. It either takes
+  `tenant_id` from the request, and then answers 409 `conflict` to an update
+  that changes or clears the tenant of a session that has one, and changes
+  nothing. Or it assigns the tenant from the caller's credential, and then
+  ignores a `tenant_id` the client sends and never answers that 409. A client
+  must not rely on the `tenant_id` it sends being honored. `agent-strace
+  server` takes the tenant from the request.
 - A body that is not a JSON object, has no `session_id`, has an invalid ID or
   holds a field of the wrong type gets 400 `invalid_request` and changes
   nothing.
@@ -299,7 +304,7 @@ request ID.
 | `forbidden` | 403 | The key cannot do this, or the request came from a browser | No |
 | `not_found` | 404 | No such session for this key, or no such path | No |
 | `method_not_allowed` | 405 | The path exists but not with this method | No |
-| `conflict` | 409 | The request conflicts with what is stored, such as a change of `tenant_id` | No |
+| `conflict` | 409 | The request conflicts with what is stored, such as a change of `tenant_id` on a receiver that takes the tenant from the request | No |
 | `length_required` | 411 | A POST without `Content-Length`, or with `Transfer-Encoding` such as `chunked` | No; resend with `Content-Length` |
 | `payload_too_large` | 413 | The body is over the receiver's limit; send smaller batches | After splitting |
 | `rate_limited` | 429 | Too many requests | After `retry_after` |
@@ -327,6 +332,7 @@ The fixtures are JSON files in
 | `request_headers` | Headers every request sends. `{credential}` is the receiver's key, `{fixture}` the fixture name and `{step}` the step number from 1 |
 | `request_id_pattern` | What a response's `X-Request-Id` must match |
 | `error_codes` | Each public code and its status |
+| `capabilities` | Optional receiver behaviors a fixture can require, each with what it means |
 | `fixtures` | The fixture files |
 
 Each fixture is one object:
@@ -345,6 +351,12 @@ Each fixture is one object:
   ]
 }
 ```
+
+A fixture may also have `requires`: a list of names from `capabilities`.
+It tests behavior that a conforming receiver may lack, such as taking the
+tenant from the request (`client-tenant`). A runner for a receiver without
+one of them skips the fixture and says which. `agent-strace server` has every
+capability in the manifest.
 
 To run a fixture:
 
@@ -397,7 +409,7 @@ receivers run every fixture.
 | `post-sessions-invalid-json` | 400 for a body that is not JSON |
 | `post-sessions-not-an-object` | 400 for a JSON array |
 | `post-sessions-invalid-session-id` | 400 for an ID with `/` or over 128 characters |
-| `post-sessions-tenant-conflict` | 409 for a change of `tenant_id` |
+| `post-sessions-tenant-conflict` | 409 for a change of `tenant_id`; requires `client-tenant` |
 | `post-sessions-ignores-counts` | `event_count` and `max_seq` cannot be set |
 | `post-events-batch` | A batch is stored, and read back with `seq` |
 | `post-events-partial` | 202 when some lines are refused |
