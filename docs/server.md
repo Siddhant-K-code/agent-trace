@@ -266,15 +266,19 @@ connection. A line without `seq` is stored each time it is sent, as before;
 the hooks, the Python integrations and `watch --stream-to` send none. The
 stored line keeps its `seq`, and `GET /sessions/<id>/events` returns it.
 
-A `seq` must be an integer from 1 to 2^53 - 1. A string, `0`, a negative
-number, a number with a fraction or an exponent (`2.0` and `1e0` included), a
-boolean or `null` gets the line refused: it is not stored, counts in `errors`
-and does not create a session. The stderr line names the event type but never
-the value:
+A `seq` must be an integer from 1 to 2^53 - 1. Any other value, such as a
+string, `0`, a negative number, a number with a fraction or an exponent
+(`2.0` and `1e0` included), a boolean, `null`, an array or an object, gets
+the line refused: it is not stored, counts in `errors` and does not create a
+session. The stderr line names the event type but never the value:
 
 ```
 [server] Refused one tool_call event because its seq is not an integer from 1 to 2^53 - 1.
 ```
+
+An integer of more than 4,300 digits is refused before its `seq` is checked,
+as a line that does not parse: Python's JSON parser does not read one that
+long. Its stderr line is the parse error, which does not quote the number.
 
 A repeat is checked like any other line first, so one that would be refused,
 such as one whose `tenant_id` differs from its session's, is refused, not
@@ -290,7 +294,8 @@ accepted. A repeat never tags an untagged session with its `tenant_id`.
 A client compares them with its own file to confirm an upload. `POST /sessions`
 does not store `event_count` or `max_seq` from its body, and `GET /sessions`
 does not list them, not even for a session whose `meta.json` holds them
-because an older collector stored them from a `POST /sessions` body. When `events.ndjson` is a symlink or not a regular file,
+because an older collector stored them from a `POST /sessions` body. When
+`events.ndjson` is a symlink or not a regular file, such as a FIFO,
 `GET /sessions/<id>` answers 400 (`session_unreadable`); when the collector
 cannot read it, 500 with `the collector could not read the session`, and the
 cause goes to stderr.
@@ -313,17 +318,28 @@ whose `seq` values make more than 1,000,000 runs is kept alone, and the
 others are dropped. So a batch of lines for it reads it whole once, but a
 batch that switches between it and another session reads it whole again at
 each switch back.
-While it reads a session, the collector holds about 45 bytes per run, so
-about 45 MB for a session of 1,000,000 runs.
+
+Reading a session takes more memory than keeping it. For a session of
+1,000,000 runs stored in falling `seq` order, on macOS, the Python
+allocations peaked at about 44 MB and the process grew by about 55 MB, of
+which it kept about 40 MB after the read: Python keeps memory it freed for
+later use. Stored in rising order, the same session took about 16 MB in
+Python and 11 to 15 MB more in the process.
 
 Another program can write the same storage directory, such as a hook, a
 second collector or `agent-strace tenant`. The collector reads only the lines
-it appends. It reads the whole file again when the file was replaced, as
-agent-strace's own rewrites do, got shorter, kept its size but was written
-since, or changed in the 4 KiB before the point read. A collector that
-restarts reads the files again, so it never stores a `seq` twice. The check
-and the write hold the store's write lock, so two collectors on one storage
-directory never both store one `seq`.
+that program appends. It reads the whole file again when the file was
+replaced, as agent-strace's own rewrites do, got shorter, kept its size but
+was written since, or changed in the 4 KiB before the point read. An edit in
+place further back than that, in a file that also grew, goes unnoticed: the
+collector reads on from where it stopped. A collector that restarts reads the
+files again, so it never stores a `seq` twice.
+
+The check and the write hold the store's write lock, so two collectors on one
+storage directory never both store one `seq`, where file locks work. Where
+the lock file cannot be locked, as on some network file systems, the store
+writes unlocked, as it does for every write, and two collectors can then
+both store one `seq`.
 
 ### Request body limit
 
