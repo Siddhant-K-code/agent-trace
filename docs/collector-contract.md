@@ -44,8 +44,8 @@ This is contract version **1**.
 - Clients do not follow redirects. A receiver answers on the URL it was asked.
 - A session ID in a path is one percent-encoded path segment.
 - Authentication is `Authorization: Bearer <key>`. A receiver that requires a
-  key answers 401 `unauthorized` without it, and stores nothing. The
-  [sign-in](#sign-in) paths need no key.
+  key answers 401 `unauthorized` without it, and stores nothing. A receiver
+  that offers [sign-in](#sign-in) needs no key on its two paths.
 - Clients are not browsers and never send `Origin`. A receiver may refuse a
   write that carries `Origin` with 403 `forbidden`. `agent-strace server`
   refuses every such POST.
