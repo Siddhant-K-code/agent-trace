@@ -1,0 +1,42 @@
+{
+  "name": "get-sessions-list",
+  "summary": "GET /sessions lists the stored sessions.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions"
+      },
+      "response": {
+        "status": 200,
+        "json": [
+          {
+            "session_id": "contract-session-1",
+            "started_at": 1767225600
+          }
+        ]
+      }
+    }
+  ]
+}

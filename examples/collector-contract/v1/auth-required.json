@@ -1,0 +1,114 @@
+{
+  "name": "auth-required",
+  "summary": "Requests without the credential, or with a wrong one, get 401 and store nothing.",
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions",
+        "headers": {
+          "Authorization": null
+        }
+      },
+      "response": {
+        "status": 401,
+        "json": {
+          "error": {
+            "code": "unauthorized",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions",
+        "headers": {
+          "Authorization": "Bearer wrong-credential"
+        }
+      },
+      "response": {
+        "status": 401,
+        "json": {
+          "error": {
+            "code": "unauthorized",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600
+        }
+      },
+      "response": {
+        "status": 401,
+        "json": {
+          "error": {
+            "code": "unauthorized",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson",
+          "Authorization": "Bearer wrong-credential"
+        },
+        "ndjson": [
+          {
+            "event_type": "session_start",
+            "timestamp": 1767225600,
+            "event_id": "contract-e1",
+            "session_id": "contract-session-1",
+            "data": {
+              "source": "startup"
+            },
+            "seq": 1
+          }
+        ]
+      },
+      "response": {
+        "status": 401,
+        "json": {
+          "error": {
+            "code": "unauthorized",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions"
+      },
+      "response": {
+        "status": 200,
+        "json": []
+      }
+    }
+  ]
+}

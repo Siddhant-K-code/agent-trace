@@ -8,8 +8,12 @@ API:
     POST /events              Receive a batch of NDJSON events
     POST /sessions            Create or update session metadata
     GET  /sessions            List all sessions (JSON array)
+    GET  /sessions/<id>       Read metadata for a session
     GET  /sessions/<id>/events  Stream events for a session (NDJSON)
     GET  /health              Liveness check
+
+The wire contract, with its error codes and request IDs, is in
+docs/collector-contract.md and its fixtures in examples/collector-contract/.
 
 Usage:
     agent-strace server --port 4317 --storage ./traces
@@ -94,6 +98,106 @@ def _check_session_times(meta: SessionMeta) -> None:
         raise ValueError("started_at must be a Unix time in seconds")
     if meta.ended_at is not None and usable_time(meta.ended_at) is None:
         raise ValueError("ended_at must be a Unix time in seconds")
+
+
+# ---------------------------------------------------------------------------
+# Wire contract (docs/collector-contract.md)
+# ---------------------------------------------------------------------------
+
+# The contract version this server speaks. A request that names version 1 or
+# later in CONTRACT_HEADER gets errors in the JSON envelope. Without it, an
+# error keeps the {"error": "<message>"} body older clients read.
+CONTRACT_VERSION = 1
+CONTRACT_HEADER = "Agent-Strace-Contract"
+REQUEST_ID_HEADER = "X-Request-Id"
+
+# A request ID the server echoes: 1 to 128 of these characters. Anything else
+# is replaced, so a reply never carries a header value it did not check.
+_REQUEST_ID = re.compile(r"[A-Za-z0-9._:/+=-]{1,128}")
+_CONTRACT_VALUE = re.compile(r"[0-9]{1,6}")
+
+# The public error code for each status the server answers with.
+ERROR_CODES = {
+    400: "invalid_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    411: "length_required",
+    413: "payload_too_large",
+    429: "rate_limited",
+    500: "internal_error",
+    501: "not_implemented",
+    503: "unavailable",
+}
+# A stored session the server cannot serve, such as a corrupt meta.json. It
+# answers 400 like invalid_request, but the request itself was fine.
+SESSION_UNREADABLE = "session_unreadable"
+
+
+def _error_code(status: int) -> str:
+    """Return the public code for an error status."""
+    if status in ERROR_CODES:
+        return ERROR_CODES[status]
+    return "internal_error" if status >= 500 else "invalid_request"
+
+
+def _stored_session_code(exc: Exception) -> str:
+    """Return the public code for a stored session the server refused to read.
+
+    An ID prefix that matches two or more sessions is the request's fault.
+    Every other refusal is about what is stored.
+    """
+    if isinstance(exc, AmbiguousSessionPrefixError):
+        return "invalid_request"
+    return SESSION_UNREADABLE
+
+
+def request_id_from(values: Iterable[str]) -> str:
+    """Return the request ID to echo from the X-Request-Id values, or "".
+
+    One value made of 1 to 128 allowed characters is echoed. No value, more
+    than one, or one with other characters gives "", and the server makes a
+    new ID.
+    """
+    values = list(values)
+    if len(values) != 1:
+        return ""
+    value = values[0].strip(" \t")
+    return value if _REQUEST_ID.fullmatch(value) else ""
+
+
+def _no_line_breaks(value: str) -> str:
+    """Return *value*, or "" when it holds a CR or LF.
+
+    A line break in a header value would end the header and start another.
+    request_id_from already refuses both, so this changes nothing. It is the
+    last check before a value from the request reaches send_header.
+    """
+    cleaned = value.replace("\r", "").replace("\n", "")
+    return cleaned if cleaned == value else ""
+
+
+def new_request_id() -> str:
+    """Return a new request ID: 32 random hex characters."""
+    return secrets.token_hex(16)
+
+
+def contract_version_from(values: Iterable[str]) -> int:
+    """Return the contract version to answer in, from the request's header.
+
+    0 means the request named none: no header, more than one, or a value
+    that is not a whole number of at least 1. A version above
+    CONTRACT_VERSION is answered in CONTRACT_VERSION.
+    """
+    values = list(values)
+    if len(values) != 1:
+        return 0
+    value = values[0].strip(" \t")
+    if not _CONTRACT_VALUE.fullmatch(value) or int(value) < 1:
+        return 0
+    return min(int(value), CONTRACT_VERSION)
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +324,7 @@ def send_session_meta_to_endpoint(meta: SessionMeta, endpoint: str) -> bool:
 # Any web page can POST to the collector without a CORS preflight. After DNS
 # rebinding, a page can also read a loopback collector under its own name.
 # Browsers send Origin on every POST and the page's name as the Host, so the
-# handler refuses both. The replies never echo a header value.
+# handler refuses both. The replies never echo the Host or Origin value.
 _HOST_REFUSED = {
     "error": (
         "Host not allowed: use localhost or an IP address, "
@@ -357,10 +461,64 @@ class CollectorHandler(BaseHTTPRequestHandler):
     _dashboard: bool = False  # serve web dashboard UI
     _allowed_hosts: frozenset[str] = frozenset()  # --allow-host names, lower case
     _max_body_bytes: int = DEFAULT_MAX_BODY_BYTES  # --max-body-bytes
+    _request_id: str = ""  # this request's X-Request-Id, set on first use
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Suppress default access log; write to stderr with our prefix
         sys.stderr.write(f"[server] {fmt % args}\n")
+
+    def parse_request(self) -> bool:
+        # A new request on the connection gets its own ID.
+        self._request_id = ""
+        return super().parse_request()
+
+    def _header_values(self, name: str) -> list[str]:
+        # headers is missing when the request line could not be parsed, and
+        # a plain dict for an HTTP/0.9 request on Python 3.14.
+        get_all = getattr(getattr(self, "headers", None), "get_all", None)
+        return (get_all(name) or []) if get_all is not None else []
+
+    def request_id(self) -> str:
+        """Return this request's ID: the client's X-Request-Id, or a new one."""
+        if not self._request_id:
+            self._request_id = (
+                _no_line_breaks(request_id_from(self._header_values(REQUEST_ID_HEADER)))
+                or new_request_id()
+            )
+        return self._request_id
+
+    def end_headers(self) -> None:
+        # Every response, http.server's own errors included, carries the
+        # request ID and the contract version.
+        self.send_header(REQUEST_ID_HEADER, self.request_id())
+        self.send_header(CONTRACT_HEADER, str(CONTRACT_VERSION))
+        super().end_headers()
+
+    def send_error(
+        self, code: int, message: str | None = None, explain: str | None = None
+    ) -> None:
+        """Send http.server's own errors, in the envelope when asked for.
+
+        http.server sends 501 for a method without a handler, such as PUT,
+        after the headers are parsed, so a request that named the contract
+        gets the envelope. Errors it sends before the headers are parsed,
+        such as 400 for a bad request line, 414 or 431, cannot see the
+        header and keep its HTML page.
+        """
+        if not contract_version_from(self._header_values(CONTRACT_HEADER)):
+            super().send_error(code, message, explain)
+            return
+        self.log_error("code %d, message %s", code, message)
+        short = self.responses.get(code, ("error",))[0]
+        data = self._error_body(code, {"error": message or short}, None)
+        body = finite_json_dumps(data).encode("utf-8")
+        self.send_response(code, message)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _bound_to_loopback(self) -> bool:
         return ipaddress.ip_address(self.server.server_address[0]).is_loopback
@@ -405,7 +563,38 @@ class CollectorHandler(BaseHTTPRequestHandler):
             expected.encode("utf-8", "surrogatepass"),
         )
 
-    def _send_json(self, status: int, data: dict, *, vary: str | None = None) -> None:
+    def _error_body(self, status: int, data: Any, code: str | None) -> Any:
+        """Return the body for *data*, in the error envelope when asked for.
+
+        An error is sent as {"error": "<message>"}. A request that names
+        contract version 1 or later gets
+        {"error": {"code", "message", "request_id"}} instead. *code* is the
+        public code, by default the one for *status*.
+        """
+        if (
+            status < 400
+            or not isinstance(data, dict)
+            or not isinstance(data.get("error"), str)
+            or not contract_version_from(self._header_values(CONTRACT_HEADER))
+        ):
+            return data
+        return {
+            "error": {
+                "code": code or _error_code(status),
+                "message": data["error"],
+                "request_id": self.request_id(),
+            }
+        }
+
+    def _send_json(
+        self,
+        status: int,
+        data: Any,
+        *,
+        vary: str | None = None,
+        code: str | None = None,
+    ) -> None:
+        data = self._error_body(status, data, code)
         body = finite_json_dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -739,7 +928,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
                 AmbiguousSessionPrefixError,
                 RefusedSessionError,
             ) as exc:
-                self._send_json(400, {"error": str(exc)})
+                self._send_json(
+                    400, {"error": str(exc)}, code=_stored_session_code(exc)
+                )
                 return
             self._send_ndjson(200, [e.to_json() for e in events])
             return
@@ -760,7 +951,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
                     session_id = found
                 meta = self.store.load_meta(session_id)
             except (CorruptSessionMetaError, AmbiguousSessionPrefixError) as exc:
-                self._send_json(400, {"error": str(exc)})
+                self._send_json(
+                    400, {"error": str(exc)}, code=_stored_session_code(exc)
+                )
                 return
             self._send_json(200, json.loads(meta.to_json()))
             return
@@ -848,6 +1041,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
         """Create or update session metadata."""
         try:
             data = json.loads(body.decode("utf-8"))
+            if not isinstance(data, dict):
+                self._send_json(400, {"error": "session metadata must be a JSON object"})
+                return
             session_id = data.get("session_id", "")
             if not session_id:
                 self._send_json(400, {"error": "session_id required"})
@@ -894,6 +1090,17 @@ class CollectorHandler(BaseHTTPRequestHandler):
                     self.store.create_session(meta)
 
             self._send_json(200, {"session_id": session_id, "status": "ok"})
+        except (CorruptSessionMetaError, RefusedSessionError) as exc:
+            # The stored session cannot be read, so the request was fine.
+            self._send_json(400, {"error": str(exc)}, code=SESSION_UNREADABLE)
+        except OSError as exc:
+            # A failure to write is the server's, and its text can name the
+            # storage path, so the reply says only that it failed.
+            sys.stderr.write(
+                f"[server] could not store session metadata "
+                f"(request {self.request_id()}): {exc}\n"
+            )
+            self._send_json(500, {"error": "the collector could not store the session"})
         except Exception as exc:
             self._send_json(400, {"error": str(exc)})
 

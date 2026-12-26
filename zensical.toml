@@ -65,6 +65,7 @@ nav = [
     "production.md",
     "telemetry-dev.md",
     "server.md",
+    "collector-contract.md",
     "integrations.md",
     "mcp-trace-recording.md",
     "agent-evidence-corpus.md",

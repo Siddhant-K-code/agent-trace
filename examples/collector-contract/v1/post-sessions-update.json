@@ -1,0 +1,64 @@
+{
+  "name": "post-sessions-update",
+  "summary": "A second POST /sessions for the same ID updates the fields it sends.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "ended_at": 1767225660,
+          "tool_calls": 3
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1"
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "ended_at": 1767225660,
+          "agent_name": "contract-agent",
+          "tool_calls": 3
+        }
+      }
+    }
+  ]
+}
