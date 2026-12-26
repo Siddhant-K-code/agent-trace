@@ -293,6 +293,12 @@ No agent-strace client calls these endpoints yet.
 - [Transport](#transport) applies as on every POST: `Content-Length` and the
   body limit, `X-Request-Id`, and the 403 a receiver may send to a request
   with `Origin`.
+- The contract also differs from the RFCs here: there is no `client_id` or
+  `scope`; `interval` is required; a `grant_type` other than the device one
+  gets `invalid_request`, not RFC 6749's `unsupported_grant_type`; and a
+  spent or unknown `device_code` gets `expired_token`, not `invalid_grant`.
+  A receiver must also answer `slow_down` to a pending code polled too soon,
+  which RFC 8628 leaves to it.
 
 A receiver without sign-in answers these paths as it answers any path it does
 not serve: 404, 405 or 501, or 401 when it requires a key on every path, as
