@@ -73,6 +73,8 @@ class TestInstallTargets(unittest.TestCase):
             ("npm i git+https://proxy.example/https://tok3n@github.com/team/lib", "lib", "git", "proxy.example"),
             ("cargo add --git https://git.example/team/lib", "lib", "git", "git.example"),
             ("cargo add lib --git https://git.example/team/other", "lib", "git", "git.example"),
+            ("cargo add --git git@git.example:lib.git", "lib", "git", "git.example"),
+            ("cargo add --git HTTPS://tok3n@git.example/team/lib", "lib", "git", "git.example"),
             ("bundle add lib --github team/lib", "lib", "git", "github.com"),
             ("pip install -f https://wheels.example/ lib", "lib", "registry", "wheels.example"),
             ("pip install --index-url HTTPS://pypi.corp.example/simple lib", "lib", "registry", "pypi.corp.example"),
@@ -120,6 +122,17 @@ class TestInstallTargets(unittest.TestCase):
         (target,) = install_targets("pip install 'lib @ https://files.example/t/s3cret'")
         self.assertEqual((target.name, target.source, target.host), ("lib", "url", "files.example"))
 
+    def test_a_host_is_no_name(self):
+        # Without a path the last part of the URL is the host, with the credentials in front of it.
+        for url in (
+            "https://tok3n@git.example", "HTTPS://tok3n@git.example/", "git+HTTPS://tok3n@git.example",
+            "https:///tok3n@git.example", "https://proxy.example/https://tok3n@github.com",
+            "https://proxy.example/https:/tok3n@github.com",
+        ):
+            for command in (f"cargo add --git {url}", f"npm i {url}", f"pip install {url}"):
+                with self.subTest(command=command):
+                    self.assertEqual(install_targets(command), [])
+
     def test_long_commands_take_linear_time(self):
         # At these lengths each took 5 seconds or more when its cost grew with the square of the length.
         versions, letters = "-1.1" * 25_000, "a" * 100_000
@@ -130,6 +143,8 @@ class TestInstallTargets(unittest.TestCase):
             f"cargo add --git https://git.example/{letters * 2} " + "x " * 100_000,
             "pip install 'git+https://h/" + "@" * 100_000 + "\nx'",
             "pip install 'https://h/" + "@" * 100_000 + "\nx.whl'",
+            f"cargo add --git {letters}", f"cargo add --git 'HTTPS://h/{letters}'", f"npm i 'git@::{letters}'",
+            "cargo add --git " + "git@" * 25_000,
         ):
             with self.subTest(command=command[:40]):
                 # The time of this process, so that a busy machine does not count.

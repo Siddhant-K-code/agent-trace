@@ -186,7 +186,7 @@ _PYPI_REQUIREMENT = re.compile(
 )
 _PYPI_DIRECT = re.compile(rf"(?P<name>{_PLAIN})(?:\[[A-Za-z0-9._, -]*\])?\s*@\s*(?P<url>[a-z+]+://.+)", re.DOTALL)
 _URL = re.compile(r"(?:git\+)?[a-z]+://|git@[^/]+:")
-_AUTHORITY = re.compile(r"[a-z+]+://[^/]*|git@[^/:]+:")
+_SCP_HOST = re.compile(r"(?:git\+)?git@[^/:]+:")
 _GITHUB_REPOSITORY = re.compile(r"[a-z+]+://(?:[^/@]*@)?github\.com/[^/@]+/[^/@]+")
 _LOCAL_SCHEMES = ("file:", "link:", "workspace:", "portal:")
 _NPM_HOSTS = {"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org"}
@@ -226,8 +226,13 @@ def _url_name(url: str) -> str:
         # A ref after ``@`` can have slashes too, as in ``lib.git@feature/x``.
         github = _GITHUB_REPOSITORY.match(path)
         path = github[0] if github else path.partition(".git@")[0]
-    path = _AUTHORITY.sub("", path, count=1)
-    last = path.rstrip("/").rsplit("/", 1)[-1].partition("@")[0]
+    # A match only at the start keeps this linear.
+    scp = _SCP_HOST.match(path)
+    parent, _, last = path[scp.end() if scp else 0:].rstrip("/").rpartition("/")
+    if parent.endswith((":", "/")):
+        # What follows ``//`` is a host, and can start with a token.
+        return ""
+    last = last.partition("@")[0]
     if not git and not last.endswith((".git", *_ARCHIVE_SUFFIXES)):
         # The last part of a download link can be a token, so only a file name names the package.
         return ""
