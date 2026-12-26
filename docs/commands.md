@@ -2424,6 +2424,23 @@ saturation, or other lint findings increase after a detected compaction.
 
 `--strict` exits 1 on any WARN or ERROR. Configure rules via `.agent-strace-lint.json`.
 
+`tool-loop` fires when one agent calls the same tool with the same arguments
+`threshold` (default 5) or more times in a row. `Read` calls of different files
+do not count as a loop. The results and errors of those calls do not end the
+run; any other event of that agent does. Each subagent, by its `agent_id`, has
+its own run. Earlier versions also ended a run at each result.
+
+To compare only the `tool_name`, so that 5 `Read` calls of different files count
+too, use `{"tool-loop": {"match": "name"}}`. The default is `"arguments"`.
+
+Some sessions have a model response before every call, which still ends the run:
+those recorded by the Codex and OpenCode hooks, and imported Claude Code
+transcripts. `tool-loop` does not fire for them.
+
+To change the threshold or turn the rule off, use
+`{"tool-loop": {"threshold": 10}}` or `{"tool-loop": {"enabled": false}}` in
+`.agent-strace-lint.json`.
+
 `budget-proximity` compares the session's `agent-strace cost` total, at the
 default model, with the `budget_dollars` or `max_cost_dollars` in its
 `session_start` event, and fires at `threshold` (default 0.90) of the budget.
