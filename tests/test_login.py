@@ -135,8 +135,9 @@ class LoginCase(unittest.TestCase):
                 attribution={"working_dir": directory},
             ))
         self.requests: list[tuple[str, str, bool]] = []
+        self.timeouts: list[float | None] = []
         original = urllib.request.OpenerDirector.open
-        requests = self.requests
+        requests, timeouts = self.requests, self.timeouts
 
         def recording_open(opener, request, *args, **kwargs):
             requests.append((
@@ -144,6 +145,7 @@ class LoginCase(unittest.TestCase):
                 urllib.parse.urlsplit(request.full_url).path,
                 request.get_header("Authorization") is not None,
             ))
+            timeouts.append(kwargs.get("timeout"))
             return original(opener, request, *args, **kwargs)
 
         patcher = mock.patch.object(urllib.request.OpenerDirector, "open", recording_open)
@@ -278,7 +280,9 @@ class TestDeviceSignIn(LoginCase):
         self.assertEqual(data["projects"], {self.app: {"upload": True}, self.tool: {"upload": True}})
         # The receiver got the machine name, and login showed its page and code.
         (record,) = receiver.codes.values()
+        (device_code,) = receiver.codes
         self.assertEqual(record["machine_name"], "work-laptop")
+        self.assertNotIn(device_code, out + err)
         self.assertIn("Open https://receiver.example/device\n", out)
         self.assertIn(f"Enter the code {record['user_code']}\n", out)
         self.assertIn(f"Or open https://receiver.example/device?user_code={record['user_code']}", out)
@@ -292,6 +296,7 @@ class TestDeviceSignIn(LoginCase):
             ("POST", "/auth/token", False),
             ("GET", "/sessions", True),
         ])
+        self.assertEqual(self.timeouts, [login.REQUEST_TIMEOUT] * len(self.requests))
         self.assert_key_kept_private(key, out, err)
 
     def test_pending_then_slow_down_then_approved(self):
@@ -499,6 +504,10 @@ class TestDeviceSignIn(LoginCase):
         self.assertIn("HTTP 302 (redirects are not followed; give the final URL with --endpoint)", err)
         self.assertEqual(self.requests, SIGN_IN_REQUESTS)
 
+    def test_an_answer_over_64_kib_is_refused(self):
+        code, out, err = self.login(start_stub(self, 200, {"pad": "x" * 65536}), "--yes")
+        self.assertIn("the collector's answer to POST /auth/device is over 64 KiB", err)
+
 
 class TestKeyFallback(LoginCase):
     def test_401_from_agent_strace_server_asks_for_a_key(self):
@@ -684,6 +693,14 @@ class TestPushFile(LoginCase):
         self.assertEqual(target.read_text(), "{}")
         self.assertEqual(self.requests, [])
 
+    def test_refuses_a_symlinked_directory(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o755)
+        self.push.parent.symlink_to(elsewhere)
+        with no_network() as attempts:
+            code, out, err = self.login("http://127.0.0.1:9", "--yes")
+        self.assertEqual((code, attempts, list(elsewhere.iterdir())), (1, [], []))
+        self.assertIn("refusing to write the key into a symlinked directory", err)
 
     def test_a_file_in_place_of_the_directory_stops_login(self):
         self.push.parent.write_text("not a directory")
