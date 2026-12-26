@@ -106,7 +106,7 @@ docker run -p 4317:4317 -v $(pwd)/traces:/data agent-strace-server
 | `POST` | `/events` | Receive a batch of NDJSON events |
 | `POST` | `/sessions` | Create or update session metadata |
 | `GET` | `/sessions` | List all sessions |
-| `GET` | `/sessions/<id>` | Read metadata for a session |
+| `GET` | `/sessions/<id>` | Read metadata for a session, with `event_count` and `max_seq` |
 | `GET` | `/sessions/<id>/events` | Stream events for a session |
 | `GET` | `/health` | Liveness check: `{"status": "ok", "sessions": N}` |
 
@@ -254,6 +254,72 @@ corrupt. Before you rebuild it, see
 Upgrade the collector before its clients. A v0.106.0 or older collector
 returns 400 for session metadata that contains `conversation_id`. See
 [production.md](production.md#version-skew).
+
+### Resent batches and counts
+
+A `POST /events` line can carry `seq`: its line number in the client's own
+`events.ndjson`, counting from 1. The collector stores each (session, `seq`)
+once. A line whose `seq` a stored line of its session already has, from an
+earlier POST or from earlier in the same one, counts in `accepted` and is not
+stored again. So a client can resend a whole batch after a timeout or a cut
+connection. A line without `seq` is stored each time it is sent, as before;
+the hooks, the Python integrations and `watch --stream-to` send none. The
+stored line keeps its `seq`, and `GET /sessions/<id>/events` returns it.
+
+A `seq` must be an integer from 1 to 2^53 - 1. A string, `0`, a negative
+number, a number with a fraction or an exponent (`2.0` and `1e0` included), a
+boolean or `null` gets the line refused: it is not stored, counts in `errors`
+and does not create a session. The stderr line names the event type but never
+the value:
+
+```
+[server] Refused one tool_call event because its seq is not an integer from 1 to 2^53 - 1.
+```
+
+A repeat is checked like any other line first, so one that would be refused,
+such as one whose `tenant_id` differs from its session's, is refused, not
+accepted. A repeat never tags an untagged session with its `tenant_id`.
+
+`GET /sessions/<id>` adds two fields to the stored metadata:
+
+| Field | Value |
+|---|---|
+| `event_count` | The lines of the session's `events.ndjson` that read as events, the number `GET /sessions/<id>/events` returns |
+| `max_seq` | The highest `seq` of those lines, `0` when none has one |
+
+A client compares them with its own file to confirm an upload. `POST /sessions`
+does not store `event_count` or `max_seq` from its body, and `GET /sessions`
+does not list them. When `events.ndjson` is a symlink or not a regular file,
+`GET /sessions/<id>` answers 400 (`session_unreadable`); when the collector
+cannot read it, 500 with `the collector could not read the session`, and the
+cause goes to stderr.
+
+The collector keeps no file besides `meta.json` and `events.ndjson`. It keeps,
+in memory, what each session's `events.ndjson` holds: its count, its `seq`
+values, and the point up to which it has read the file. The `seq` values are
+kept as runs of consecutive numbers, 16 bytes per run, so a session numbered
+1, 2, 3 and on takes one run however long it is. The first request about a
+session after the collector starts reads its `events.ndjson` whole, which
+takes about 2 seconds for a million events (170 MB) on a laptop. The server
+answers one request at a time, so other requests wait for that read. Each
+later request reads only the bytes added since: a batch of 10 lines takes
+the same time and memory in a session of ten events or of a million.
+
+The collector keeps at most 1,024 sessions, holding at most 1,000,000 runs
+between them, about 16 MB. The session read least recently is dropped first
+and read whole again the next time. A session whose `seq` values make more
+than 1,000,000 runs is never kept, so each request about it reads it whole.
+While it reads a session, the collector holds about 45 bytes per run, so
+about 45 MB for a session of 1,000,000 runs.
+
+Another program can write the same storage directory, such as a hook, a
+second collector or `agent-strace tenant`. The collector reads only the lines
+it appends. It reads the whole file again when the file was replaced, as
+agent-strace's own rewrites do, got shorter, kept its size but was written
+since, or changed in the 4 KiB before the point read. A collector that
+restarts reads the files again, so it never stores a `seq` twice. The check
+and the write hold the store's write lock, so two collectors on one storage
+directory never both store one `seq`.
 
 ### Request body limit
 

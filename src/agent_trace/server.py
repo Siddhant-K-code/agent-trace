@@ -8,7 +8,7 @@ API:
     POST /events              Receive a batch of NDJSON events
     POST /sessions            Create or update session metadata
     GET  /sessions            List all sessions (JSON array)
-    GET  /sessions/<id>       Read metadata for a session
+    GET  /sessions/<id>       Read metadata for a session, with event_count and max_seq
     GET  /sessions/<id>/events  Stream events for a session (NDJSON)
     GET  /health              Liveness check
 
@@ -63,13 +63,15 @@ from .event_data import (
     refused_timestamp_warning,
 )
 from .fileutil import split_lf_lines
-from .models import SessionMeta, TraceEvent, finite_json_dumps, usable_time
+from .models import SessionMeta, TraceEvent, extra_fields, finite_json_dumps, usable_time
 from .store import (
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
+    EventIndex,
     TraceStore,
     DEFAULT_TRACE_DIR,
     RefusedSessionError,
+    stored_seq,
     validate_optional_tenant_id,
     validate_session_id,
     validate_stored_id,
@@ -83,6 +85,30 @@ from . import web_dashboard as _wd
 _UPDATABLE_META_FIELDS = frozenset(
     field.name for field in dataclasses.fields(SessionMeta)
 ) - {"session_id", "tenant_id"}
+
+# GET /sessions/<id> computes these from the stored events, so POST /sessions
+# does not store them.
+_COUNT_FIELDS = ("event_count", "max_seq")
+
+
+def _check_event_seq(event: TraceEvent) -> None:
+    """Raise ValueError when a POST /events line has a seq the store cannot use.
+
+    A usable seq is an integer from 1 to 2^53 - 1. A string, 0, a negative
+    number, a float (2.0 included), a boolean and null are not. A line
+    without seq is fine.
+    """
+    fields = extra_fields(event)
+    if "seq" in fields and stored_seq(fields["seq"]) is None:
+        raise ValueError("seq is not an integer from 1 to 2^53 - 1")
+
+
+def _refused_seq_warning(event: TraceEvent) -> str:
+    """Return the stderr line for a refused seq. It never names the value."""
+    return (
+        f"[server] Refused one {event.event_type.value} event "
+        "because its seq is not an integer from 1 to 2^53 - 1.\n"
+    )
 
 
 def _check_session_times(meta: SessionMeta) -> None:
@@ -456,6 +482,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
     # Injected by the server setup
     store: TraceStore
+    _index: EventIndex  # the stored seqs and counts of each session
     _lock: threading.Lock
     _auth_key: str  # empty string = no auth required
     _dashboard: bool = False  # serve web dashboard UI
@@ -955,7 +982,22 @@ class CollectorHandler(BaseHTTPRequestHandler):
                     400, {"error": str(exc)}, code=_stored_session_code(exc)
                 )
                 return
-            self._send_json(200, json.loads(meta.to_json()))
+            try:
+                event_count, max_seq = self.store.stream_counts(session_id, self._index)
+            except ValueError as exc:
+                # events.ndjson is a symlink or not a regular file.
+                self._send_json(400, {"error": str(exc)}, code=SESSION_UNREADABLE)
+                return
+            except OSError as exc:
+                sys.stderr.write(
+                    f"[server] could not read session events "
+                    f"(request {self.request_id()}): {exc}\n"
+                )
+                self._send_json(500, {"error": "the collector could not read the session"})
+                return
+            data = json.loads(meta.to_json())
+            data.update(event_count=event_count, max_seq=max_seq)
+            self._send_json(200, data)
             return
 
         self._send_json(404, {"error": "not found"})
@@ -994,10 +1036,15 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
         Each line is stored or refused on its own. A line that does not parse,
         has an invalid session ID, has ``data`` that is present but not a
-        JSON object, or has a ``timestamp`` that is not a Unix time in seconds
-        is not stored and counts in ``errors``. An event without ``data`` is
-        stored with an empty object. An event without ``timestamp`` is stored
-        with the current time.
+        JSON object, has a ``timestamp`` that is not a Unix time in seconds,
+        or has a ``seq`` that is not an integer from 1 to 2^53 - 1 is not
+        stored and counts in ``errors``. An event without ``data`` is stored
+        with an empty object. An event without ``timestamp`` is stored with
+        the current time.
+
+        A line whose seq a stored line of its session already has, from an
+        earlier request or earlier in this one, counts as accepted and is not
+        stored again. A line without seq is stored each time it is sent.
         """
         accepted = 0
         errors = 0
@@ -1017,6 +1064,12 @@ class CollectorHandler(BaseHTTPRequestHandler):
                     sys.stderr.write(refused_timestamp_warning("server", event))
                     errors += 1
                     continue
+                try:
+                    _check_event_seq(event)
+                except ValueError:
+                    sys.stderr.write(_refused_seq_warning(event))
+                    errors += 1
+                    continue
                 session_id = validate_session_id(event.session_id)
                 if not session_id:
                     errors += 1
@@ -1028,7 +1081,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
                         meta = SessionMeta(tenant_id=event.tenant_id)
                         meta.session_id = session_id
                         self.store.create_session(meta)
-                    self.store.append_event(session_id, event)
+                    # False for a repeat of a stored seq, which counts as
+                    # accepted: the line is stored, once.
+                    self.store.append_event(session_id, event, index=self._index)
                 accepted += 1
             except Exception as exc:
                 sys.stderr.write(f"[server] event parse error: {exc}\n")
@@ -1085,6 +1140,10 @@ class CollectorHandler(BaseHTTPRequestHandler):
                     meta = SessionMeta.from_json(body.decode("utf-8"))
                     # create_session stores the ID as this validated string.
                     meta.session_id = session_id
+                    # The counts come from the stored events. An update
+                    # ignores them because they are not metadata fields.
+                    for name in _COUNT_FIELDS:
+                        extra_fields(meta).pop(name, None)
                     check_session_meta(meta)
                     _check_session_times(meta)
                     self.store.create_session(meta)
@@ -1112,11 +1171,16 @@ def _make_handler(
     dashboard: bool = False,
     allowed_hosts: Iterable[str] = (),
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    index: EventIndex | None = None,
 ) -> type:
-    """Return a CollectorHandler subclass with store, lock, auth key, dashboard flag, allowed Host names and body limit injected."""
+    """Return a CollectorHandler subclass with store, lock, auth key, dashboard flag, allowed Host names, body limit and event index injected.
+
+    Without *index* the handler gets a new EventIndex of its own.
+    """
     class Handler(CollectorHandler):
         pass
     Handler.store = store
+    Handler._index = index if index is not None else EventIndex()
     Handler._lock = lock
     Handler._auth_key = auth_key
     Handler._dashboard = dashboard

@@ -4353,6 +4353,8 @@ Start a server-side event collector. See [server.md](server.md) and the [collect
 
 A POST without `Content-Length`, or with `Transfer-Encoding` such as `chunked`, gets 411, and a `Content-Length` that is not decimal digits gets 400. The server closes the connection after each of these replies ([server.md](server.md#request-body-limit)).
 
+The server stores each `POST /events` line with a given session and `seq` once, so a client can resend a batch, and `GET /sessions/<id>` returns `event_count` and `max_seq`. It keeps the `seq` values in memory and stores nothing besides `meta.json` and `events.ndjson` ([server.md](server.md#resent-batches-and-counts)).
+
 To refuse requests from web pages, the server answers 403 to any POST with an `Origin` header and, on a loopback bind without `--auth-key`, to any GET whose `Host` is not `localhost`, an IP address or an `--allow-host` name ([server.md](server.md#local-evidence-review)).
 
 The server has no SSO, so it refuses to start with `--auth`, `--oidc-issuer`, `--oidc-client-id`, `--oidc-client-secret` or `--enforce-sso`; use `--auth-key` to require authentication.

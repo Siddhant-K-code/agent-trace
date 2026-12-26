@@ -468,16 +468,15 @@ python -m unittest discover -s tests -p 'test_collector_contract.py' -v
 
 | Part | Status | Fixtures skipped |
 |---|---|---|
-| Store each (`session_id`, `seq`) once | Pending: today every line is stored | `post-events-duplicate-seq` |
-| Refuse a `seq` that is not an integer from 1 | Pending: today `seq` is kept as sent, whatever its value | `post-events-invalid-seq` |
-| `event_count` and `max_seq` on `GET /sessions/<id>` | Pending | `get-session-counts`, `post-sessions-ignores-counts` |
 | `DELETE /sessions/<id>` and `DELETE /sessions` | Pending: today it answers 501 `not_implemented` | `delete-session`, `delete-sessions`, `delete-requires-auth` |
 | Contract session fields on update | Pending: a create stores them, an update ignores them | `post-sessions-contract-fields-update` |
 
-It also keeps the older error body for requests without
-`Agent-Strace-Contract`, and keeps `seq` and the contract session fields in
-`events.ndjson` and `meta.json` as sent. Trace schema v1 does not list them,
-so `agent-strace validate` reports such a session as `schema_invalid`.
+It refuses a `seq` of `2.0` or `1e0` rather than read it as `2` or `1` (see
+[server.md](server.md#resent-batches-and-counts)). It also keeps the older
+error body for requests without `Agent-Strace-Contract`, and keeps `seq` and
+the contract session fields in `events.ndjson` and `meta.json` as sent. Trace
+schema v1 does not list them, so `agent-strace validate` reports such a
+session as `schema_invalid`.
 
 Its Python `http.server` base answers a few errors before it has read the
 request headers, so it cannot see `Agent-Strace-Contract` and sends an HTML
