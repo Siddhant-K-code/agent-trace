@@ -90,9 +90,9 @@ session the key can list and needs `?confirm=all`, because the server treats
 ### Pending parts
 
 Fixtures for behavior `agent-strace server` does not have yet are marked
-`pending` and skipped: duplicate-safe `seq`, the counts, the DELETE endpoints
-and storing the new session fields on update. Each follow-up removes the mark
-from its fixtures.
+`pending` and skipped: duplicate-safe `seq`, refusing an invalid `seq`, the
+counts, the DELETE endpoints and storing the new session fields on update.
+Each follow-up removes the mark from its fixtures.
 
 ## Consequences
 

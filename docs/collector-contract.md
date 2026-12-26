@@ -23,8 +23,10 @@ This is contract version **1**.
 
 - A client names the version it speaks in the `Agent-Strace-Contract: 1`
   request header.
-- A receiver sends `Agent-Strace-Contract: 1` on every response. A client that
-  gets no such header is talking to a collector that predates the contract.
+- A receiver sends `Agent-Strace-Contract: 1` on every response, except a
+  framing refusal from its HTTP stack (see [Transport](#transport)). A client
+  that gets no such header on a 2xx reply is talking to a collector that
+  predates the contract.
 - A request that names a higher version is answered in the highest version the
   receiver speaks, and the response header says which.
 - Version 1 can grow without a new number: new optional request fields, new
@@ -59,7 +61,8 @@ This is contract version **1**.
   the connection after any of these replies.
 - Many HTTP stacks refuse malformed framing before the receiver's own code
   sees the request: a malformed or conflicting `Content-Length`, a
-  `Transfer-Encoding` they do not support, or headers that are too large.
+  `Transfer-Encoding` they do not support, a body over its size limit, or
+  headers that are too large.
   Such a reply comes in the stack's own format and may lack the error
   envelope, `X-Request-Id` and `Agent-Strace-Contract`. A client takes its
   meaning from the status code alone.
@@ -185,6 +188,14 @@ lists the other limits of `agent-strace server`.
   batch after a timeout or a cut connection.
 - A line without `seq` is stored each time it is sent, as clients older than
   the contract expect.
+- An event's `tenant_id` follows the same two modes as a session's (see
+  [POST /sessions](#post-sessions)). A receiver that takes the tenant from
+  the request refuses a line whose `tenant_id` differs from its session's
+  tenant, and the line counts in `errors`; a line without one is stored with
+  the session's tenant. A receiver that assigns the tenant from the caller's
+  credential ignores the `tenant_id` a line carries and stores the
+  credential's tenant. `agent-strace server` takes it from the request, and
+  a session without a tenant takes the first one an event carries.
 - `prev_hash`: a client should leave it out. The receiver chains the lines it
   stores, in the order it stores them, so `agent-strace verify` passes on the
   stored copy. `agent-strace server` keeps a `prev_hash` a client sends, as
@@ -393,8 +404,8 @@ To run a fixture:
     - `json` matches the body; `ndjson` matches the list of non-empty body
       lines, each parsed as JSON.
     - With `"status_only": true`, check only `status` and skip step 4. The
-      step tests a framing error that the receiver's HTTP stack may refuse in
-      its own format (see [Transport](#transport)); a reply with the envelope
+      step tests a framing error or a size limit that the receiver's HTTP
+      stack may refuse in its own format (see [Transport](#transport)); a reply with the envelope
       passes too.
 4. Check the rules for every response: one `X-Request-Id` that matches
    `request_id_pattern` and, for a receiver with `echo-request-id`, equals the
@@ -414,7 +425,7 @@ Other values must be equal, and numbers compare by value.
 
 A fixture with `pending` is part of the contract, but `agent-strace server`
 does not implement it yet; its test skips it with that reason. Other
-receivers run every fixture.
+receivers run every fixture whose `requires` they meet.
 
 | Fixture | Checks |
 |---|---|
@@ -438,7 +449,7 @@ receivers run every fixture.
 | `post-events-batch` | A batch is stored, and read back with `seq` |
 | `post-events-partial` | 202 when some lines are refused |
 | `post-length-required` | 411 for a POST with `Transfer-Encoding`; status only |
-| `post-payload-too-large` | 413 for a `Content-Length` over the limit, before the body is read |
+| `post-payload-too-large` | 413 for a `Content-Length` over the limit, before the body is read; status only |
 | `post-invalid-content-length` | 400 for a `Content-Length` that is not decimal digits, or two that differ; status only |
 | `post-events-duplicate-seq` | A repeated (`session_id`, `seq`) is accepted once |
 | `post-events-invalid-seq` | A `seq` that is not an integer from 1 is refused |

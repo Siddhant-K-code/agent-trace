@@ -13,14 +13,7 @@
       },
       "response": {
         "status": 413,
-        "json": {
-          "error": {
-            "code": "payload_too_large",
-            "message": {
-              "$type": "string"
-            }
-          }
-        }
+        "status_only": true
       }
     },
     {
@@ -34,14 +27,7 @@
       },
       "response": {
         "status": 413,
-        "json": {
-          "error": {
-            "code": "payload_too_large",
-            "message": {
-              "$type": "string"
-            }
-          }
-        }
+        "status_only": true
       }
     },
     {

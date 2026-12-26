@@ -505,7 +505,9 @@ class TestRunnerMarkers(unittest.TestCase):
         self.assertEqual(fixture["requires"], ["echo-request-id"])
 
     def test_framing_fixture_steps_are_status_only(self):
-        for name in ("post-length-required", "post-invalid-content-length"):
+        for name in (
+            "post-length-required", "post-invalid-content-length", "post-payload-too-large",
+        ):
             fixture = json.loads((FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
             for step in fixture["steps"]:
                 if step["response"]["status"] >= 400:
