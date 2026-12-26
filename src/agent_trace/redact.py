@@ -26,6 +26,9 @@ Patterns detected:
   - URL parameters with a sensitive key name, such as ?api_key=* or
     ;password=* in a JDBC URL
   - Headers with a sensitive name in a command, such as curl -H "x-api-key: *"
+  - Values of assignments whose name ends in a sensitive key name, such as
+    DATABASE_PASSWORD=* in a .env file, export GITHUB_TOKEN=* or
+    API_KEY: * in YAML
 
 Works on nested dicts and lists. Redacts values, not keys.
 """
@@ -72,6 +75,15 @@ SENSITIVE_KEYS = {
     "access_key_id",
     "secret_access_key",
     "session_token",
+    # Key names that environment variables end in, as in DJANGO_SECRET_KEY,
+    # MINIO_ACCESS_KEY, RAILS_MASTER_KEY or SECRET_KEY_BASE.
+    "secret_key",
+    "secret_key_base",
+    "access_key",
+    "session_key",
+    "master_key",
+    "encryption_key",
+    "signing_key",
 }
 
 
@@ -449,6 +461,332 @@ def _replace_header_option(match: re.Match[str], marker: str) -> str:
     return match.group("head") + marker
 
 
+def _last_word(key: str) -> str:
+    return key.replace("-", "_").rsplit("_", 1)[-1]
+
+
+# A name may also end in pwd or pass as a whole word after another one, as in
+# MYSQL_PWD or SMTP_PASS. PWD alone is the shell's working directory.
+_SECRET_SEGMENTS = ("pass", "pwd")
+# The last word of each sensitive key name, without ones that end in another,
+# as apikey ends in key. A sensitive name ends in one of them.
+_LAST_WORDS = {_last_word(key) for key in SENSITIVE_KEYS} | set(_SECRET_SEGMENTS)
+_TAILS = sorted(
+    word
+    for word in _LAST_WORDS
+    if not any(word != other and word.endswith(other) for other in _LAST_WORDS)
+)
+# Lookbehinds that check that a tail, then after, came just before. Each one
+# starts with one that checks the letter before after, so a run of "=" costs
+# one step for each.
+_AFTER_TAIL = (
+    r"(?<=[A-Za-z]{after})(?i:" + "|".join(f"(?<={tail}{{after}})" for tail in _TAILS) + ")"
+)
+_AFTER_UPPER_TAIL = (
+    r"(?<=[A-Z]{after})(?:" + "|".join(f"(?<={tail.upper()}{{after}})" for tail in _TAILS) + ")"
+)
+_NAME_LENGTH = 128
+_NAME = r"[A-Za-z_][A-Za-z0-9_.-]{0,%d}" % (_NAME_LENGTH - 1)
+_NAME_FIRST = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
+_NAME_CHARS = _NAME_FIRST + "0123456789.-"
+_ENV_NAME_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+# A candidate assignment: an "=" after a word that ends in a tail, and not
+# before another "="; a ":" and white space after a word in capitals that
+# ends in a tail, for NAME: value in YAML, as in docker compose files or
+# kubectl describe output; or setx NAME value, as Windows sets a variable.
+# Code reads the name back from the "=" or ":", then checks it and what comes
+# before it. Each alternative starts with a literal, so text without "=",
+# ":" or "s" is skipped fast.
+_ASSIGNMENT = re.compile(
+    "=" + _AFTER_TAIL.format(after="=") + r"(?!=)"
+    r"|:(?P<colon>)" + _AFTER_UPPER_TAIL.format(after=":") + r"[ \t]+"
+    r"|setx(?<![\w.-]setx)(?:[ \t]+/[A-Za-z])?[ \t]+"
+    r"(?P<setx>" + _NAME + r")(?=[ \t])" + _AFTER_TAIL.format(after="") + r"[ \t]+"
+)
+# A shell word that sets a variable, with up to four flags, or an option
+# that takes NAME=value, just before a name. Each alternative starts with
+# its word, so a search skips the characters that cannot start one.
+_LEAD_WORDS = ("export", "declare", "typeset", "local", "readonly", "set", "env")
+_LEAD_OPTIONS = ("-e", "--env", "--build-arg", "--set", "--set-string")
+_ASSIGNMENT_LEAD = re.compile(
+    "|".join(
+        [
+            word + r"(?<![\w.-]" + word + r")(?:[ \t]+-[A-Za-z]+){0,4}[ \t]+[\"']?\Z"
+            for word in _LEAD_WORDS
+        ]
+        + [
+            option + r"(?<![\w.-]" + option + r")(?:[ \t]+|=)[\"']?\Z"
+            for option in _LEAD_OPTIONS
+        ]
+    )
+)
+# How far back the start of a line or a shell word is looked for.
+_LINE_WINDOW = 128
+_LEAD_WINDOW = 48
+# A name of any case can start a line, after a line number as cat -n or
+# Claude Code prints it and a diff marker, or follow a ":", as in grep -n
+# output, an .npmrc line or $env:NAME=. A name in capitals, as environment
+# variables are named, can also follow white space (real or JSON-escaped) or
+# one of these: the quote of a JSON string as in docker inspect, a backtick,
+# a "#" that comments a line out, or the arrow of a Claude Code line number.
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+_ENV_NAME_AFTER = "\"'`#\u2192"
+_ESCAPED_SPACES = ("\\n", "\\r", "\\t")
+_LINE_PREFIX = re.compile(r"(?:[ \t]*" + _PEM_NUMBER + r")?[+-]?")
+# The characters that can end a line prefix or an _ASSIGNMENT_LEAD, besides
+# the escapes in _ESCAPED_SPACES and an escaped arrow.
+_LEAD_ENDS = " \t\r\n\u2192+-=\"'"
+# The name of NAME: value must start its line, after a line number, a diff
+# marker, indentation and a "- " list dash.
+_MAPPING_PREFIX = re.compile(_LINE_PREFIX.pattern + r"[ \t]*(?:-[ \t]+)?")
+# A run of a value without quotes.
+_BARE_RUN = re.compile(r"[^\s\"'`\\&]*")
+# A value in double quotes (a backslash escapes one), in JSON-escaped double
+# quotes, in single quotes (or $'...' as bash's set prints them), or without
+# quotes. A quoted value stops at the end of its line, and a missing closing
+# quote does not stop it. Each repeat is of one character class, so a long
+# value needs no memory per character.
+_ASSIGNMENT_VALUE = re.compile(
+    r'"(?P<dq>[^\r\n]*?)(?:(?<!\\)"|(?=[\r\n]|\Z))'
+    r'|\\"(?P<jq>[^\r\n"]*?)(?:\\"|(?=[\r\n"]|\Z))'
+    r"|\$?'(?P<sq>[^'\r\n]*)'?"
+    r"|(?P<bare>" + _BARE_RUN.pattern + r")"
+)
+# A value without quotes runs to white space, a quote or a backtick. It also
+# ends at a JSON escape for a line break, a tab or a quote, and at an "&" that
+# starts another name=, as in a query string, unless a "://" came before it:
+# a URL runs on past its query parameters. Code reads it one run at a time.
+_JSON_ESCAPE = re.compile(r"\\[nrt\"']")
+_QUERY_SEPARATOR = re.compile(r"&(?=" + _NAME + "=)")
+# A value that is not a secret: a shell variable or a marker, after an
+# optional scheme such as Bearer, as header-option keeps; a marker with the
+# punctuation after it; a command or template that makes the value ($(...),
+# `...`, ${{ ... }}, {{ ... }}, %NAME%); a placeholder in <> or {}, as in an
+# f-string, or #{} in Ruby; a mask; or a boolean or null.
+_NO_ASSIGNMENT_SECRET = re.compile(
+    _NO_HEADER_SECRET.pattern
+    + r"|\[REDACTED(?::[a-z-]+)?\][.,;:!?)]*"
+    + r"|(?:\$\(|`|\$?\{\{|<).*|%\w+%|#?\{[^{}]*\}"
+    + r"|\*+"
+    + r"|(?i:true|false|yes|no|on|off|null|none)|[01]"
+)
+# What follows a quote that closes a string, not a value in quotes: code,
+# as in "export TOKEN=" + token, or the next item of a list or object, as in
+# "export TOKEN=", "next". It reads only the value, so a second run over
+# redacted text finds the same.
+_AFTER_STRING = re.compile(r"[ \t]+[+.,;)\]}%|&]|[,;)\]}](?:\s|\Z)")
+# A shell parameter with a default, as in ${TOKEN:-...}. It is not a secret
+# when its default is not.
+_PARAMETER_DEFAULT = re.compile(r"\$\{\w+:?[-=+?](?P<default>.*)\}")
+# How many defaults inside defaults are read.
+_DEFAULT_DEPTH = 4
+# After a YAML value: the end of the line, or a comment.
+_LINE_END = re.compile(r"[ \t]*(?:[\r\n]|\\[nr]|\Z)|[ \t]+#")
+# A YAML-shaped line that is code: a property that ends in "," or ";" in
+# JavaScript or TypeScript, or a type annotation in Python or TypeScript.
+_CODE_VALUE = re.compile(r".*[,;]|str|string|String|bytes|int|bool|SecretStr")
+_NAME_SEPARATORS = str.maketrans("", "", "_-.")
+
+
+def _is_sensitive_name(name: str) -> bool:
+    """Check if a variable or property name ends in a sensitive key name.
+
+    Case, "_", "-" and "." do not count, as for key names.
+    """
+    plain = name.lower().translate(_NAME_SEPARATORS)
+    if plain.endswith(_PLAIN_SENSITIVE_SUFFIXES):
+        return True
+    if not plain.endswith(_SECRET_SEGMENTS):
+        return False
+    lower = name.lower()
+    cut = max(lower.rfind("_"), lower.rfind("-"), lower.rfind("."))
+    return (
+        cut > 0
+        and lower[cut + 1 :] in _SECRET_SEGMENTS
+        and lower[:cut].strip("_.-") != ""
+    )
+
+
+def _name_start(text: str, end: int, chars: str) -> int | None:
+    """Return where the name that ends at end starts, or None.
+
+    The name is the run of chars before end. It may follow a JSON escape for
+    a line break or a tab, as in "\\nNAME", or a "-" that starts a line, as
+    in a removed diff line. It must start with a letter or "_".
+    """
+    low = max(0, end - _NAME_LENGTH - 2)
+    run = text[low:end]
+    start = end - (len(run) - len(run.rstrip(chars)))
+    if start > 0 and text.startswith(_ESCAPED_SPACES, start - 1):
+        start += 1
+    if text.startswith("-", start) and (
+        start == 0
+        or text[start - 1] in "\r\n"
+        or (start > 1 and text.startswith(("\\n", "\\r"), start - 2))
+    ):
+        start += 1
+    if start == end or end - start > _NAME_LENGTH or text[start] not in _NAME_FIRST:
+        return None
+    return start
+
+
+def _starts_line(text: str, start: int, prefix: re.Pattern[str]) -> bool:
+    """Check that only prefix comes before start on its line.
+
+    A line starts after a real or JSON-escaped line break. One that starts
+    more than _LINE_WINDOW characters back does not count.
+    """
+    low = max(0, start - _LINE_WINDOW)
+    line = 0 if low == 0 else -1
+    for brk, width in (("\n", 1), ("\r", 1), ("\\n", 2), ("\\r", 2)):
+        found = text.rfind(brk, low, start)
+        if found >= 0:
+            line = max(line, found + width)
+    return line >= 0 and prefix.fullmatch(text, line, start) is not None
+
+
+def _is_kept_value(text: str, begin: int, end: int) -> bool:
+    """Check that the value from begin to end is not a secret."""
+    for _ in range(_DEFAULT_DEPTH):
+        if begin == end or _NO_ASSIGNMENT_SECRET.fullmatch(text, begin, end) is not None:
+            return True
+        default = _PARAMETER_DEFAULT.fullmatch(text, begin, end)
+        if default is None:
+            return False
+        begin, end = default.span("default")
+    return False
+
+
+def _stands_alone(text: str, start: int, name: str) -> bool:
+    """Check that what comes before the name at start makes it an assignment.
+
+    A name of any case may start a line, follow a ":" or follow
+    _ASSIGNMENT_LEAD. A name in capitals may also follow white space or one
+    of _ENV_NAME_AFTER. This keeps keyword arguments and code, as in
+    connect(password=password).
+    """
+    before = text[start - 1] if start else "\n"
+    escaped = text.endswith(_ESCAPED_SPACES, 0, start)
+    if before == ":" or (
+        _ENV_NAME.fullmatch(name) is not None
+        and (before.isspace() or before in _ENV_NAME_AFTER or escaped)
+    ):
+        return True
+    # A line prefix or a lead ends in one of these, so others, as in a
+    # query string or a call, need no further look.
+    if before not in _LEAD_ENDS and not escaped and not text.endswith("\\u2192", 0, start):
+        return False
+    return (
+        _starts_line(text, start, _LINE_PREFIX)
+        or _ASSIGNMENT_LEAD.search(text, max(0, start - _LEAD_WINDOW), start) is not None
+    )
+
+
+def _read_assignment(text: str, head: re.Match[str]) -> tuple[int, int, int, bool] | None:
+    """Read the assignment that head ends.
+
+    Return None when head does not end an assignment to a sensitive name.
+    Otherwise return where the value starts and ends, where the assignment
+    ends (after a closing quote), and whether the value is a secret.
+    """
+    mapping = head.lastgroup == "colon"
+    if head.lastgroup == "setx":
+        start, name_end = head.span("setx")
+    else:
+        name_end = head.start()
+        start = _name_start(text, name_end, _ENV_NAME_CHARS if mapping else _NAME_CHARS)
+        if start is None:
+            return None
+    name = text[start:name_end]
+    if not _is_sensitive_name(name):
+        return None
+    if mapping:
+        if not _starts_line(text, start, _MAPPING_PREFIX):
+            return None
+    elif head.lastgroup != "setx" and not _stands_alone(text, start, name):
+        return None
+    value = _ASSIGNMENT_VALUE.match(text, head.end())
+    kind = value.lastgroup
+    begin, end = value.span(kind)
+    after = value.end()
+    if kind == "bare":
+        end = after = _bare_value_end(text, begin, end)
+    elif text.endswith(text[value.start() : begin].lstrip("$"), 0, start) or (
+        _AFTER_STRING.match(text, begin)
+    ):
+        # The quote closes a string that opened before the name, as in
+        # "TOKEN=" in a JSON list or "export TOKEN=" + token in code: the
+        # value is empty.
+        return begin, begin, begin, False
+    secret = not _is_kept_value(text, begin, end)
+    if mapping and secret:
+        # The value is the rest of the line, and is not a comment or code.
+        secret = _LINE_END.match(text, after) is not None and not (
+            kind == "bare"
+            and (text.startswith("#", begin) or _CODE_VALUE.fullmatch(text, begin, end))
+        )
+    return begin, end, after, secret
+
+
+def _bare_value_end(text: str, begin: int, end: int) -> int:
+    """Return where a value without quotes ends, from the end of its first run."""
+    url = False
+    checked = begin
+    while text.startswith(("\\", "&"), end):
+        if text[end] == "\\":
+            if _JSON_ESCAPE.match(text, end):
+                break
+        else:
+            if not url:
+                url = text.find("://", checked, end) >= 0
+                checked = end
+            if not url and _QUERY_SEPARATOR.match(text, end):
+                break
+        end = _BARE_RUN.match(text, end + 1).end()
+    return end
+
+
+@dataclass(frozen=True)
+class _AssignmentPattern(SecretPattern):
+    """Values of NAME=value or NAME: value lines whose name is sensitive.
+
+    The regex finds candidates; code checks each one. A candidate whose name
+    is not sensitive does not use up its value, so an assignment inside the
+    value is still found. One that is uses up its value, kept or not, so a
+    second run over the output reads the same values.
+    """
+
+    def _spans(self, text: str):
+        pos = 0
+        while True:
+            head = self.pattern.search(text, pos)
+            if head is None:
+                return
+            pos = head.end()
+            found = _read_assignment(text, head)
+            if found is None:
+                continue
+            begin, end, after, secret = found
+            if secret:
+                yield begin, end
+            pos = max(pos, after)
+
+    def found_in(self, value: str) -> bool:
+        return next(self._spans(value), None) is not None
+
+    def redact(self, value: str) -> str:
+        marker = redaction_marker(self.kind)
+        parts = []
+        last = 0
+        for start, end in self._spans(value):
+            parts += (value[last:start], marker)
+            last = end
+        if not parts:
+            return value
+        parts.append(value[last:])
+        return "".join(parts)
+
+
 # Regex patterns that match secret-looking values. Order matters: each one
 # runs on the output of the one before. tests/fixtures/redact/secret-patterns.json
 # lists each one with its cases for other implementations: change it with them.
@@ -578,6 +916,9 @@ SECRET_PATTERNS = [
         "sensitive", _URL_REST, literal="://", replace=_replace_url_parameters
     ),
     SecretPattern("sensitive", _HEADER_OPTION, replace=_replace_header_option),
+    # A value that a pattern above redacted whole keeps its marker. One it
+    # redacted in part gets this marker, as in a URL parameter.
+    _AssignmentPattern("sensitive", _ASSIGNMENT),
 ]
 
 
@@ -587,6 +928,7 @@ def _plain_key(key: str) -> str:
 
 
 _PLAIN_SENSITIVE_KEYS = frozenset(map(_plain_key, SENSITIVE_KEYS))
+_PLAIN_SENSITIVE_SUFFIXES = tuple(sorted(_PLAIN_SENSITIVE_KEYS))
 
 
 def _is_sensitive_key(key: str) -> bool:

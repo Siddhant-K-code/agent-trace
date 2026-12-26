@@ -1,0 +1,7 @@
+export DB_PASSWORD="hunter2" && docker run -e API_TOKEN=abc --env="db_secret=x" img
+{"stdout": "PATH=/bin\nGITHUB_TOKEN=abc\nHOME=/root", "cmd": "export TOKEN=\"abc\""}
+setx /M API_KEY 'abc' ; TOKEN=${TOKEN:-$(gh auth token)} q_token=a&state=b print("TOKEN=" + t)
+     1	spring.datasource.password=x
+environment:
+  - DB_PASSWORD: hunter2 # c
+  SECRET_KEY: str
