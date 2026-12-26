@@ -55,17 +55,22 @@ class FakeTime:
 
     *on_sleep* is called with the number of each sleep, counting from 1, and
     the seconds asked for, before the clock moves. It may act as the user,
-    raise, or return how many seconds to move instead.
+    raise, or return how many seconds to move instead. A sleep after
+    *max_sleeps* fails the test, so a login that never stops polling fails
+    instead of running forever.
     """
 
-    def __init__(self, receiver=None, on_sleep=None):
+    def __init__(self, receiver=None, on_sleep=None, max_sleeps=1000):
         self.now = 0
         self.sleeps: list[int] = []
         self.receiver = receiver
         self.on_sleep = on_sleep
+        self.max_sleeps = max_sleeps
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
+        if len(self.sleeps) > self.max_sleeps:
+            raise AssertionError(f"login slept more than {self.max_sleeps} times")
         moved = seconds
         if self.on_sleep is not None:
             asked = self.on_sleep(len(self.sleeps), seconds)
@@ -269,6 +274,7 @@ class _EchoHandler(BaseHTTPRequestHandler):
 
     sign_in = False
     status = 401
+    token: dict = {}
 
     def log_message(self, fmt, *args):  # noqa: ANN001
         pass
@@ -284,7 +290,7 @@ class _EchoHandler(BaseHTTPRequestHandler):
                 "verification_uri": "http://127.0.0.1/device", "expires_in": 900, "interval": 5,
             })
         elif self.path == "/auth/token" and self.sign_in:
-            self.answer(200, {"access_token": ECHO_KEY, "token_type": "Bearer", "key_id": "key-1"})
+            self.answer(200, {"access_token": ECHO_KEY, "token_type": "Bearer", "key_id": "key-1", **self.token})
         else:
             self.answer(404, {"error": {"code": "not_found", "request_id": "r"}})
 
@@ -300,8 +306,8 @@ class _EchoHandler(BaseHTTPRequestHandler):
 ECHO_KEY = "ast_Echo.Key-0123456789"
 
 
-def start_echo(test, *, sign_in=False, status=401) -> str:
-    handler = type("Echo", (_EchoHandler,), {"sign_in": sign_in, "status": status})
+def start_echo(test, *, sign_in=False, status=401, token=None) -> str:
+    handler = type("Echo", (_EchoHandler,), {"sign_in": sign_in, "status": status, "token": token or {}})
     server = HTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     test.addCleanup(server.server_close)
@@ -389,7 +395,8 @@ class TestDeviceSignIn(LoginCase):
 
     def test_stops_at_expires_in_when_the_receiver_never_expires_the_code(self):
         receiver, url = self.fake_receiver("no-expiry")
-        fake = FakeTime(receiver)
+        # 180 polls, then one wait that ends after the code expired.
+        fake = FakeTime(receiver, max_sleeps=900 // 5 + 1)
         code, out, err = self.login(url, "--yes", clock=fake.clock())
         self.assertEqual(code, 1)
         self.assertIn("the code expired before it was approved", err)
@@ -499,6 +506,31 @@ class TestDeviceSignIn(LoginCase):
         self.assertNotIn(("GET", "/sessions", True), self.requests)
         for key in receiver.keys - {CREDENTIAL}:
             self.assert_key_kept_private(key, out, err)
+
+    def test_refuses_a_key_answer_without_a_usable_key_id_or_bearer_type(self):
+        for name, token, message in (
+            ("no key_id", {"key_id": None}, "has no usable key_id"),
+            ("long key_id", {"key_id": "k" * 129}, "has no usable key_id"),
+            ("spaced key_id", {"key_id": "key 1"}, "has no usable key_id"),
+            ("bidi key_id", {"key_id": "key\u202e1"}, "has no usable key_id"),
+            ("other type", {"token_type": "mac"}, "is not a Bearer key"),
+        ):
+            with self.subTest(case=name):
+                self.requests.clear()
+                code, out, err = self.login(start_echo(self, sign_in=True, token=token), "--yes")
+                self.assertEqual(code, 1)
+                self.assertIn(f"Error: the collector's key answer {message}.", err)
+                self.assertNotIn(("GET", "/sessions", True), self.requests)
+                self.assertNotIn(ECHO_KEY, out + err)
+                self.assertFalse(self.push.exists())
+        receiver, url = self.fake_receiver("key-id-line-break")
+        code, out, err, _ = self.sign_in(receiver, url, "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: the collector's key answer has no usable key_id.", err)
+        # The longest key_id the contract allows is saved.
+        code, out, err = self.login(start_echo(self, sign_in=True, status=200, token={"key_id": "k" * 128}), "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.saved()["key_id"], "k" * 128)
 
     def test_says_what_happened_to_the_key_sign_in_made(self):
         for status, message in (
@@ -654,6 +686,26 @@ class TestKeyFallback(LoginCase):
         self.assertIn("Nothing was saved.", err)
         self.assertFalse(self.push.exists())
         self.assert_key_kept_private("ast_wrong_key", out, err)
+
+    def test_refuses_a_pasted_key_it_cannot_send(self):
+        url = f"http://127.0.0.1:{start_server(self)}"
+        for pasted, message in (
+            ("", "no key given"),
+            ("   ", "no key given"),
+            ("ast_a b", "the key must be printable ASCII without spaces"),
+            ("ast_a\x1bb", "the key must be printable ASCII without spaces"),
+            ("ast_caf\u00e9", "the key must be printable ASCII without spaces"),
+            ("a" * 4097, "the key must be printable ASCII without spaces"),
+        ):
+            with self.subTest(key=pasted[:12]):
+                self.requests.clear()
+                code, out, err = self.login(url, "--yes", secret=lambda prompt: pasted)
+                self.assertEqual(code, 1)
+                self.assertIn(f"Error: {message}.", err)
+                self.assertEqual(self.requests, SIGN_IN_REQUESTS)
+                if pasted.strip():
+                    self.assertNotIn(pasted, out + err)
+                self.assertFalse(self.push.exists())
 
     def test_ctrl_c_at_the_key_prompt(self):
         url = f"http://127.0.0.1:{start_server(self)}"
