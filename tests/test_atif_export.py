@@ -25,8 +25,9 @@ from agent_trace.atif_export import (
     DOCUMENT_TYPE,
     EXTENSION_NAMESPACE,
     MAX_INLINE_BYTES,
-    MAX_STEP_BYTES,
+    MAX_RECORD_BYTES,
     SCHEMA_VERSION,
+    RecordTooLarge,
     final_metrics,
     session_to_atif,
     summary_lines,
@@ -623,11 +624,16 @@ class TestSizeLimits(_Case):
         self.summary = summary
         lines = raw.split(b"\n")[:-1]
         for line in lines:
+            self.assertLessEqual(len(line), MAX_RECORD_BYTES)
             self.assertLess(len(line) + 1, LINE_FLOOR)
-            record = json.loads(line)
-            if record["type"] == "step":
-                self.assertLessEqual(len(line), MAX_STEP_BYTES)
         return _Document(self, raw), lines
+
+    @staticmethod
+    def unmatched(count, size):
+        return [_start(), TraceEvent(EventType.USER_PROMPT, T0, data={"prompt": "go"})] + [
+            TraceEvent(EventType.TOOL_RESULT, T0 + 1, data={"tool_name": "Read", "result": "r" * size})
+            for _ in range(count)
+        ]
 
     def test_long_text_is_cut_to_a_head(self):
         prompt = "é" * MAX_INLINE_BYTES
@@ -640,7 +646,7 @@ class TestSizeLimits(_Case):
             "original_bytes": 2 * MAX_INLINE_BYTES, "strategy": "head",
         }}})
         self.assertEqual(self.summary.cut, 1)
-        self.assertIn("  Cut to a preview: 1 value over 1 MiB, or in a step over 8 MiB\n",
+        self.assertIn("  Cut to a preview: 1 value over 1 MiB, or in a step over 15 MiB\n",
                       summary_lines(self.summary))
 
     def test_a_large_object_result_keeps_an_object_head(self):
@@ -745,10 +751,106 @@ class TestSizeLimits(_Case):
         self.assertIs(atif_export._json_head(value, 1), atif_export._NOTHING)
         self.assertIs(atif_export._json_head(12345, 3), atif_export._NOTHING)
 
-    def test_share(self):
-        self.assertEqual(atif_export._share([10, 100, 1000], 300), [10, 100, 190])
-        self.assertEqual(atif_export._share([500, 500], 300), [150, 150])
-        self.assertEqual(atif_export._share([5, 5], 300), [5, 5])
+    def test_unmatched_results_that_pile_up_fit_the_limit(self):
+        # Results with no call all join the open agent step. Uncut, this step
+        # would be over 18 MiB.
+        document, _ = self.lines(self.unmatched(40_000, 300))
+        actions = self.actions(document)
+        self.assertEqual(len(actions), 40_000)
+        for action in actions:
+            part = action["output"][0]
+            self.assertTrue(("r" * 300).startswith(part["text"]))
+            self.assertEqual(part["modified_fields"]["text"]["truncation"],
+                             {"original_bytes": 300, "strategy": "head"})
+        self.assertEqual(self.summary.cut, 40_000)
+
+    def test_a_step_that_cannot_fit_is_refused(self):
+        events = [_start()]
+        for index in range(40_000):
+            events.append(TraceEvent(EventType.TOOL_CALL, T0 + 1, event_id=f"c{index}", data={
+                "tool_name": "Bash", "message_id": "msg_1", "tool_use_id": f"toolu_{index:06d}",
+                "arguments": {"command": f"echo {index}"},
+            }))
+        for index in range(40_000):
+            events.append(TraceEvent(EventType.TOOL_RESULT, T0 + 2, parent_id=f"c{index}", data={
+                "tool_use_id": f"toolu_{index:06d}", "result": "x" * 300,
+            }))
+        with self.assertRaises(RecordTooLarge) as caught:
+            _export(events)
+        self.assertRegex(
+            str(caught.exception),
+            r"^session cannot be written as ATIF: step 1 of the session's trajectory, with "
+            r"40000 actions, would be \d+\.\d MiB even with every value cut, over the 15 MiB "
+            r"limit for one line$",
+        )
+
+    def test_the_refusal_names_the_record(self):
+        with patch.object(atif_export, "MAX_RECORD_BYTES", 10):
+            with self.assertRaises(RecordTooLarge) as caught:
+                _export([_start()])
+        self.assertIn("the meta record, which previews 1 trajectory, would be",
+                      str(caught.exception))
+
+    def test_a_cut_is_skipped_when_it_would_not_save_bytes(self):
+        # Each 40-byte text is smaller than the truncation entry its cut would add.
+        record = {"type": "step", "step": {"content": [
+            {"type": "text", "text": "t" * 40} for _ in range(100)
+        ]}}
+        size = _size(record)
+        slots = atif_export._step_slots(record["step"])
+        with self.assertRaises(atif_export._DoesNotFit):
+            atif_export._fit(record, slots, size - 1)
+        self.assertEqual(_size(record), size)
+        self.assertEqual(atif_export._fit(record, slots, size), 0)
+
+    def test_a_cut_to_the_floor_leaves_an_empty_value_of_the_type(self):
+        def record():
+            return {"type": "step", "step": {"content": [
+                {"type": "text", "text": "t" * 300}, {"type": "data", "data": {"k": "v" * 300}},
+            ]}}
+
+        with self.assertRaises(atif_export._DoesNotFit) as caught:
+            probe = record()
+            atif_export._fit(probe, atif_export._step_slots(probe["step"]), 0)
+        self.assertEqual(probe, record())
+        # The smallest record: both values cut to an empty value with their
+        # entries. The entry sizes are counted high by a byte or two.
+        floor = caught.exception.size
+        step = record()
+        cut = atif_export._fit(step, atif_export._step_slots(step["step"]), floor)
+        self.assertEqual(cut, 2)
+        self.assertLessEqual(floor - _size(step), 2)
+        text, data = step["step"]["content"]
+        self.assertEqual((text["text"], data["data"]), ("", {}))
+        self.assertEqual(text["modified_fields"],
+                         {"text": {"truncation": {"original_bytes": 300, "strategy": "head"}}})
+        self.assertEqual(data["modified_fields"]["data"]["truncation"]["original_bytes"],
+                         _size({"k": "v" * 300}))
+        # With room, each keeps a head of the same size.
+        step = record()
+        atif_export._fit(step, atif_export._step_slots(step["step"]), floor + 200)
+        self.assertLessEqual(_size(step), floor + 200)
+        text, data = step["step"]["content"]
+        self.assertTrue(("t" * 300).startswith(text["text"]) and text["text"])
+        self.assertTrue(_is_head(data["data"], {"k": "v" * 300}) and data["data"])
+
+    def test_a_record_with_nothing_to_cut_is_checked(self):
+        with self.assertRaises(atif_export._DoesNotFit):
+            atif_export._fit({"type": "meta", "meta": {"x": "y" * 100}}, [], 50)
+        self.assertEqual(atif_export._fit({"type": "meta"}, [], 50), 0)
+
+    def test_a_result_capture_cut_has_no_original_size(self):
+        events = [
+            _start(),
+            TraceEvent(EventType.TOOL_CALL, T0 + 1, event_id="c1", data={"tool_name": "Read"}),
+            TraceEvent(EventType.TOOL_RESULT, T0 + 2, parent_id="c1", data={
+                "result": "x" * (2 * MAX_INLINE_BYTES), "output_truncated": True,
+            }),
+        ]
+        action = self.actions(self.lines(events)[0])[0]
+        self.assertEqual(action["modified_fields"], {"output": {"truncation": {}}})
+        self.assertEqual(action["output"][0]["modified_fields"],
+                         {"text": {"truncation": {"strategy": "head"}}})
 
 
 class TestErrors(_Case):
@@ -1049,6 +1151,28 @@ class TestCli(unittest.TestCase):
         self.assertEqual((code, out), (0, ""))
         self.assertTrue(err.startswith(f"ATIF (ATIF-v2.0) trajectories written to {path}\n"), err)
         _Document(self, path.read_bytes())
+
+    def test_a_session_that_cannot_fit_is_refused_in_one_line(self):
+        store = TraceStore(str(self.trace), use_workspace_env=False)
+        meta = SessionMeta(agent_name="claude-code")
+        store.create_session(meta)
+        # Names are never cut, so 400 of 40,000 characters cannot fit one line.
+        store.append_events(meta.session_id, [_start()] + [
+            TraceEvent(EventType.TOOL_CALL, T0 + 1, session_id=meta.session_id,
+                       data={"tool_name": "t" * 40_000})
+            for _ in range(400)
+        ])
+        path = self.tmp / "big.atif.jsonl"
+        args = build_parser().parse_args([
+            "--trace-dir", str(self.trace), "export", meta.session_id, "--format", "atif",
+            "--output", str(path),
+        ])
+        code, out, err = self._export(args)
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, r"^Error: session cannot be written as ATIF: step 1 of the "
+                              r"session's trajectory, with 400 actions, would be 15\.\d MiB even "
+                              r"with every value cut, over the 15 MiB limit for one line\n$")
+        self.assertFalse(path.exists())
 
     def test_an_unwritable_output_is_one_line(self):
         path = self.tmp / "missing" / "out.jsonl"
