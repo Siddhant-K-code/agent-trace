@@ -182,8 +182,9 @@ in a trajectory's steps, and once in an action.
 
   For a record with no value to cut, the line ends instead with `because of
   IDs, names, codes, paths and times in it, which the export does not cut`.
-  The size is rounded up, so it is never the limit itself. The export does not split a step to make it fit, as
-  SPEC.md puts events that share a `response_id` in one step.
+  The size is rounded up, so it is never the limit itself. The export does
+  not split a step to make it fit, as SPEC.md puts events that share a
+  `response_id` in one step.
 
 Fields ATIF has no place for are under the `extensions` key
 `io.github.siddhant-k-code.agent-trace`: the `exporter_version` and, with
