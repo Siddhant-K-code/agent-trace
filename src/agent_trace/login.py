@@ -50,12 +50,8 @@ from .models import usable_number
 from .server import CONTRACT_HEADER, CONTRACT_VERSION, REQUEST_ID_HEADER, request_id_from
 from .store import TraceStore, default_trace_dir
 
-# The collector login uses when --endpoint is not given. It is empty, so
-# login needs --endpoint.
-DEFAULT_ENDPOINT = ""
-
-# The notice login shows before the projects step. Its full text comes in a
-# separate change; until then login shows this placeholder.
+# The notice login shows before the projects step. It is one constant, so
+# the text changes in one place.
 CONSENT_NOTICE = (
     "No command uploads sessions with this key yet. This step records which projects may upload."
 )
@@ -569,9 +565,10 @@ class Project:
     directory: str
     sessions: int
     upload: bool = True
-    # The upload tier of the project. agent-trace has no upload tiers yet,
-    # so it is always None and login shows none.
-    tier: str | None = None
+    # The contract's upload_tier for the project's sessions, "metadata" or
+    # "content". No command uploads with this key yet, so it is always None
+    # and login shows none.
+    upload_tier: str | None = None
 
 
 def find_projects(trace_dir: str, now: float) -> list[Project]:
@@ -609,7 +606,7 @@ def _project_lines(projects: list[Project]) -> list[str]:
     lines = []
     for number, project in enumerate(projects, start=1):
         state = "on " if project.upload else "off"
-        tier = f" [{inert(project.tier)}]" if project.tier else ""
+        tier = f" [{inert(project.upload_tier)}]" if project.upload_tier else ""
         sessions = "1 session" if project.sessions == 1 else f"{project.sessions} sessions"
         lines.append(
             f"  {number:>{width}}. {state}  {inert(project.directory)}{tier} ({sessions})"
@@ -721,7 +718,7 @@ def run_login(
     # login stops without saving it.
     unsaved = ""
     try:
-        endpoint = getattr(args, "endpoint", "") or DEFAULT_ENDPOINT
+        endpoint = getattr(args, "endpoint", "") or ""
         if not endpoint:
             raise LoginError(
                 "--endpoint URL is required: the collector to sign this machine in to",

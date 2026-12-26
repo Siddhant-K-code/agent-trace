@@ -1130,9 +1130,6 @@ class TestNoNetwork(LoginCase):
         self.assertIsNotNone(session)
         self.assertGreaterEqual(len(store.load_events(session)), 4)
 
-    def test_the_default_endpoint_is_unset(self):
-        self.assertEqual(login.DEFAULT_ENDPOINT, "")
-
 
 class TestMachineName(LoginCase):
     def test_refused_before_any_request(self):
@@ -1159,7 +1156,7 @@ class TestMachineName(LoginCase):
     def test_default_is_the_cleaned_host_name(self):
         for host, name in (
             ("work-laptop", "work-laptop"),
-            ("Ana’s MacBook Pro.local", "Ana-s-MacBook-Pro.local"),
+            ("Lab’s Build Box.local", "Lab-s-Build-Box.local"),
             ("\u202e\x1bevil", "evil"),
             ("x" * 80, "x" * 64),
             ("☃", "machine"),
@@ -1264,10 +1261,11 @@ class TestProjects(LoginCase):
         self.assertEqual(self.saved()["projects"], {})
         self.assertFalse(empty.exists())
 
-    def test_tier_has_a_place_and_no_value(self):
-        self.assertTrue(all(project.tier is None for project in login.find_projects(str(self.traces), time.time())))
-        line = login._project_lines([login.Project("/x", 2, tier="example")])[0]
-        self.assertEqual(line, "  1. on   /x [example] (2 sessions)")
+    def test_upload_tier_has_a_place_and_no_value(self):
+        projects = login.find_projects(str(self.traces), time.time())
+        self.assertTrue(all(project.upload_tier is None for project in projects))
+        line = login._project_lines([login.Project("/x", 2, upload_tier="metadata")])[0]
+        self.assertEqual(line, "  1. on   /x [metadata] (2 sessions)")
 
     def test_a_directory_name_with_escape_codes_is_shown_inert(self):
         odd = str(self.root / "a\x1b[2Jb")

@@ -1322,8 +1322,8 @@ stores a pasted SSO token that expires after an hour, one per server, in
   "machine_name": "work-laptop",
   "saved_at": 1798372800,
   "projects": {
-    "/home/ana/src/app": {"upload": true},
-    "/home/ana/src/client-work": {"upload": false}
+    "/home/dev/src/app": {"upload": true},
+    "/home/dev/src/client-work": {"upload": false}
   }
 }
 ```
