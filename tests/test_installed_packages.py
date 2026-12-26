@@ -67,6 +67,10 @@ class TestInstallTargets(unittest.TestCase):
             ("npm i team/lib", "team/lib", "git", "github.com"),
             ("npm i gitlab:team/lib#main", "team/lib", "git", "gitlab.com"),
             ("npm i git@git.example:team/lib.git", "lib", "git", "git.example"),
+            ("npm i git@git.example:lib.git", "lib", "git", "git.example"),
+            ("pip install git+https://git.example/team/lib.git@feature/x", "lib", "git", "git.example"),
+            ("pip install git+https://github.com/team/lib@feature/x", "lib", "git", "github.com"),
+            ("npm i git+https://proxy.example/https://tok3n@github.com/team/lib", "lib", "git", "proxy.example"),
             ("cargo add --git https://git.example/team/lib", "lib", "git", "git.example"),
             ("cargo add lib --git https://git.example/team/other", "lib", "git", "git.example"),
             ("bundle add lib --github team/lib", "lib", "git", "github.com"),
@@ -109,6 +113,7 @@ class TestInstallTargets(unittest.TestCase):
         for command in (
             "pip install https://files.example/download/s3cret", "npm i https://files.example/t/s3cret",
             "pip install 'https://files.example/t/s3cret?file=lib.zip'",
+            "pip install https://files.example/t/s3cret@lib.whl", "pip install https://files.example/t/s3cret.gitx",
         ):
             with self.subTest(command=command):
                 self.assertEqual(install_targets(command), [])
@@ -123,6 +128,8 @@ class TestInstallTargets(unittest.TestCase):
             f"pip install -i {letters} x", f"PIP_INDEX_URL={letters} pip install x",
             "sudo " * 100_000 + "pip install x", "A=1 " * 100_000 + "pip install x",
             f"cargo add --git https://git.example/{letters * 2} " + "x " * 100_000,
+            "pip install 'git+https://h/" + "@" * 100_000 + "\nx'",
+            "pip install 'https://h/" + "@" * 100_000 + "\nx.whl'",
         ):
             with self.subTest(command=command[:40]):
                 started = time.monotonic()
@@ -151,7 +158,9 @@ class TestInstallTargets(unittest.TestCase):
             "pip install -r requirements.txt", "pip install .", "pip install -e '.[dev]'",
             "pip install ./dist/lib-1.0-py3-none-any.whl", "pip install dist/lib-1.0.tar.gz",
             "pip download lib", "pip install --dry-run lib", "pip install --help",
-            "npm install", "npm ci", "npm run install", "npm i ./lib ../lib file:../lib",
+            "npm install", "npm ci", "npm run install", "npm i ./lib ../lib file:../lib lib@file:../lib",
+            "pip install file:///tmp/lib-1.0.tar.gz", "pip install 'lib @ file:///tmp/lib'",
+            "npm i git+file:///repo/lib.git", "cargo add --git ./local lib",
             "cargo add --path ../lib", "cargo install --path .",
             "go get -u ./...", "go get x.example/lib@none", "go install ./cmd/tool",
             "pip install $PACKAGE", "npm i [REDACTED]",
@@ -267,7 +276,8 @@ class TestReview(unittest.TestCase):
             ("pip install x && false", 1, "unknown"), ("pip install x || true", 0, "unknown"),
             ("false && pip install x", 1, "unknown"),
             ("bash -lc 'pip install x && false'", 1, "unknown"), ("bash -lc 'pip install x || true'", 0, "unknown"),
-            ("! pip install x", 0, "unknown"), ("pip install x", None, "unknown"),
+            ("! pip install x", 0, "unknown"), ("time ! pip install x", 0, "unknown"),
+            ("[ ! -d x ] && npm i x", 0, "passed"), ("pip install x", None, "unknown"),
         ):
             with self.subTest(command=command):
                 session_id = f"s{abs(hash((command, code)))}"

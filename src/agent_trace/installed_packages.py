@@ -186,6 +186,9 @@ _PYPI_REQUIREMENT = re.compile(
 )
 _PYPI_DIRECT = re.compile(rf"(?P<name>{_PLAIN})(?:\[[A-Za-z0-9._, -]*\])?\s*@\s*(?P<url>[a-z+]+://.+)", re.DOTALL)
 _URL = re.compile(r"(?:git\+)?[a-z]+://|git@[^/]+:")
+_AUTHORITY = re.compile(r"[a-z+]+://[^/]*|git@[^/:]+:")
+_GITHUB_REPOSITORY = re.compile(r"[a-z+]+://(?:[^/@]*@)?github\.com/[^/@]+/[^/@]+")
+_LOCAL_SCHEMES = ("file:", "link:", "workspace:", "portal:")
 _NPM_HOSTS = {"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org"}
 _ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.bz2", ".zip", ".whl", ".gem", ".crate")
 _ARCHIVE_VERSION = re.compile(r"-v?[0-9]+\.[0-9]")
@@ -217,21 +220,32 @@ def _url_name(url: str) -> str:
     egg = re.match(rf"(?:.*&)?egg=({_PLAIN})", fragment)
     if egg:
         return egg[1]
-    last = path.partition("?")[0].rstrip("/").rsplit("/", 1)[-1]
-    if not url.startswith(("git", "ssh:")) and ".git" not in last and not last.endswith(_ARCHIVE_SUFFIXES):
+    git = url.startswith(("git", "ssh:"))
+    path = path.partition("?")[0]
+    if git:
+        # A ref after ``@`` can have slashes too, as in ``lib.git@feature/x``.
+        github = _GITHUB_REPOSITORY.match(path)
+        path = github[0] if github else path.partition(".git@")[0]
+    path = _AUTHORITY.sub("", path, count=1)
+    last = path.rstrip("/").rsplit("/", 1)[-1].partition("@")[0]
+    if not git and not last.endswith((".git", *_ARCHIVE_SUFFIXES)):
         # The last part of a download link can be a token, so only a file name names the package.
         return ""
-    name = _archive_stem(re.sub(r"@.*$", "", last).removesuffix(".git"))
+    name = _archive_stem(last.removesuffix(".git"))
     return name if re.fullmatch(_PLAIN, name) else ""
 
 
 def _from_url(url: str, name: str, ecosystem: str, manager: str) -> InstallTarget | None:
-    host = _host(url.removeprefix("git+")) or UNKNOWN_HOST
+    location = url.removeprefix("git+")
+    if location.startswith(("file:", ".", "/", "~")):
+        # A local path is not listed, as with ``npm i file:../lib``.
+        return None
+    host = _host(location) or UNKNOWN_HOST
     name = name or _url_name(url)
     if not name:
         return None
     path = url.partition("#")[0].partition("?")[0]
-    git = url.startswith(("git", "ssh:")) or ".git" in path.rsplit("/", 1)[-1]
+    git = url.startswith(("git", "ssh:")) or path.rstrip("/").endswith(".git")
     return InstallTarget(name, "", ecosystem, manager, "git" if git else "url", host)
 
 
@@ -259,6 +273,8 @@ def _npm(word: str) -> tuple[str, str, str]:
         return hosted[2], "", f"git+https://{_NPM_HOSTS[hosted[1] or 'github']}/{hosted[2]}"
     at = word.find("@", 1)
     name, version = (word, "") if at < 0 else (word[:at], word[at + 1:])
+    if version.startswith((*_LOCAL_SCHEMES, "./", "../", "/", "~/")):
+        return "", "", ""
     if _URL.match(version):
         return name, "", version
     return name, version, ""
@@ -287,7 +303,7 @@ def _target(word: str, ecosystem: str, manager: str, index: str) -> InstallTarge
     """Return the package *word* names, or None for a path or other text."""
     if _URL.match(word):
         return _from_url(word, "", ecosystem, manager)
-    if word.startswith((".", "/", "~", "file:", "link:", "workspace:", "portal:")):
+    if word.startswith((".", "/", "~", *_LOCAL_SCHEMES)):
         return None
     name, version, url = _SPLIT[ecosystem](word)
     if url:

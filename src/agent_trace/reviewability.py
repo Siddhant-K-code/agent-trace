@@ -1035,11 +1035,11 @@ def _install_result(command: str, outcome: tuple[str, int | None, str]) -> str:
 
     As in Validation, the exit status is theirs only when the call is one
     command or an ``&&`` chain that passed. That also holds for the script of
-    a ``bash -c``. ``!`` turns the exit status around.
+    a ``bash -c``. ``!`` turns the exit status around, after ``time`` too.
     """
     for script in shell_scripts(command):
         shape = _shell_shape(script)
-        if any(segment[0] == "!" for segment in shape.segments):
+        if any(segment[0] == "!" or segment[0] == "time" and "!" in segment for segment in shape.segments):
             return "unknown"
         outcome = _attribute(shape, outcome)
     return outcome[0]
