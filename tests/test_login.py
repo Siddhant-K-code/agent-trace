@@ -448,7 +448,7 @@ class TestDeviceSignIn(LoginCase):
             "plain http": {"verification_uri": "http://collector.example/device"},
             "escape code": {"verification_uri": "https://collector.example/\x1b[2J"},
             "user info": {"verification_uri": "https://collector.example@evil.example/"},
-            "bidi user code": {"user_code": "WDJB‮MJHT"},
+            "bidi user code": {"user_code": "WDJB\u202eMJHT"},
             "spaced user code": {"user_code": "WDJB MJHT"},
             "bad complete": {"verification_uri_complete": "https://x/\nForged line"},
             "no interval": {"interval": None},
@@ -879,7 +879,7 @@ class TestNoNetwork(LoginCase):
 
 class TestMachineName(LoginCase):
     def test_refused_before_any_request(self):
-        for name in ("", "lap\x1b[2Jtop", "lap‮top", "lap‏top", "lap\ntop",
+        for name in ("", "lap\x1b[2Jtop", "lap\u202etop", "lap\u200ftop", "lap\ntop",
                      "lap\ttop", "lap top", "a/b", "café", "a" * 65):
             with self.subTest(name=name), no_network() as attempts:
                 code, out, err = self.login("http://127.0.0.1:9", "--machine-name", name)
@@ -903,7 +903,7 @@ class TestMachineName(LoginCase):
         for host, name in (
             ("work-laptop", "work-laptop"),
             ("Ana’s MacBook Pro.local", "Ana-s-MacBook-Pro.local"),
-            ("‮\x1bevil", "evil"),
+            ("\u202e\x1bevil", "evil"),
             ("x" * 80, "x" * 64),
             ("☃", "machine"),
             ("", "machine"),
