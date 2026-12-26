@@ -48,11 +48,21 @@ This is contract version **1**.
   refuses every such POST.
 - A POST body needs one `Content-Length` of decimal digits; send
   `Content-Length: 0` for an empty body. A request with `Transfer-Encoding`,
-  such as `chunked`, or without `Content-Length` gets 411 `length_required`.
-  A `Content-Length` that is not decimal digits, or more than one, gets 400
-  `invalid_request`. A body over the receiver's limit gets 413
-  `payload_too_large` before any of it is read. A receiver may close the
-  connection after any of these replies.
+  such as `chunked`, or without `Content-Length` gets 411 `length_required`;
+  one with both `Transfer-Encoding` and `Content-Length` may get 400 instead.
+  A `Content-Length` that is not decimal digits, or two or more with
+  different values, gets 400 `invalid_request`. Repeated `Content-Length`
+  headers with the same value may be taken as one ([RFC 9110, section
+  8.6](https://www.rfc-editor.org/rfc/rfc9110#section-8.6)) or refused with
+  400; `agent-strace server` refuses them. A body over the receiver's limit
+  gets 413 `payload_too_large` before any of it is read. A receiver may close
+  the connection after any of these replies.
+- Many HTTP stacks refuse malformed framing before the receiver's own code
+  sees the request: a malformed or conflicting `Content-Length`, a
+  `Transfer-Encoding` they do not support, or headers that are too large.
+  Such a reply comes in the stack's own format and may lack the error
+  envelope, `X-Request-Id` and `Agent-Strace-Contract`. A client takes its
+  meaning from the status code alone.
 
 ### Request headers
 
@@ -66,11 +76,18 @@ This is contract version **1**.
 
 ### Request IDs and trace context
 
-- A receiver sends `X-Request-Id` on every response, errors included.
-- When the request has one `X-Request-Id` of 1 to 128 characters from
-  `A-Z a-z 0-9 . _ : / + = -`, the response carries the same value. Otherwise
-  the receiver makes a new ID with the same characters and sends that.
-  `agent-strace server` makes 32 lowercase hex characters.
+- A receiver sends `X-Request-Id` on every response, errors included,
+  except a framing refusal from its HTTP stack (see
+  [Transport](#transport)).
+- A usable `X-Request-Id` is one header of 1 to 128 characters from
+  `A-Z a-z 0-9 . _ : / + = -`. When the request has one, the receiver sends
+  the same value back. It may instead replace it with an ID it makes, for
+  example when the value looks like a credential and must not be logged, and
+  then sends the ID it used. Without a usable one, the receiver makes a new ID
+  with the same characters and sends that.
+- A client reads the request ID from the response and does not assume it is
+  the one it sent. `agent-strace server` echoes every usable ID and makes 32
+  lowercase hex characters.
 - The error envelope's `request_id` is the response's `X-Request-Id`. A
   receiver should log it with the error, so a user can quote it.
 - A receiver accepts `traceparent` and `tracestate` and may use them for its
@@ -283,7 +300,8 @@ An error answer is JSON:
 | `request_id` | always | The response's `X-Request-Id` |
 | `retry_after` | with 429; with 503 when the receiver knows | Whole seconds to wait before retrying; the `Retry-After` header carries the same value |
 
-A receiver sends this envelope to a request with `Agent-Strace-Contract: 1`.
+A receiver sends this envelope to a request with `Agent-Strace-Contract: 1`,
+except in a framing refusal from its HTTP stack (see [Transport](#transport)).
 Without that header a receiver may send the older body
 `{"error": "<message>"}`, which `agent-strace server` keeps for clients that
 predate the contract. A client accepts both, and takes the code from the
@@ -298,7 +316,7 @@ request ID.
 
 | Code | Status | Meaning | Retry |
 |---|---|---|---|
-| `invalid_request` | 400 | The request is malformed or fails validation: not JSON, missing `session_id`, an invalid ID, a field of the wrong type, a `Content-Length` that is not decimal digits, `DELETE /sessions` without `confirm=all` | No; fix the request |
+| `invalid_request` | 400 | The request is malformed or fails validation: not JSON, missing `session_id`, an invalid ID, a field of the wrong type, a `Content-Length` that is not decimal digits or two that differ, `DELETE /sessions` without `confirm=all` | No; fix the request |
 | `session_unreadable` | 400 | The stored session cannot be served, such as a corrupt `meta.json` or events that name another session | No |
 | `unauthorized` | 401 | No key, or a key the receiver does not accept | No; fix the key |
 | `forbidden` | 403 | The key cannot do this, or the request came from a browser | No |
@@ -363,7 +381,8 @@ To run a fixture:
 1. Start a fresh receiver with no sessions that requires a key.
 2. For each step in order, send the request. Its headers are
    `request_headers` with the step's `headers` on top; a step header set to
-   `null` is not sent. The body is `json` (one JSON value), `ndjson` (each item
+   `null` is not sent, and one set to a list of strings is sent once for each
+   item, in order. The body is `json` (one JSON value), `ndjson` (each item
    as one line ending in `\n`), `text` (sent as is) or nothing. Send
    `Content-Length` for the body yourself, except when the step sets
    `Content-Length` or `Transfer-Encoding`: then send its headers and its
@@ -373,9 +392,14 @@ To run a fixture:
     - Each header in `headers` appears once and matches.
     - `json` matches the body; `ndjson` matches the list of non-empty body
       lines, each parsed as JSON.
+    - With `"status_only": true`, check only `status` and skip step 4. The
+      step tests a framing error that the receiver's HTTP stack may refuse in
+      its own format (see [Transport](#transport)); a reply with the envelope
+      passes too.
 4. Check the rules for every response: one `X-Request-Id` that matches
-   `request_id_pattern` and equals the one sent when the request sent a
-   usable one; `Agent-Strace-Contract` equal to `version`; and for a status of
+   `request_id_pattern` and, for a receiver with `echo-request-id`, equals the
+   one sent when the request sent a usable one; `Agent-Strace-Contract` equal
+   to `version`; and for a status of
    400 or more, a body that is the error envelope with only the keys above, a
    `code` whose status in `error_codes` is the response status, and a
    `request_id` equal to the `X-Request-Id` header.
@@ -395,7 +419,7 @@ receivers run every fixture.
 | Fixture | Checks |
 |---|---|
 | `health` | `GET /health` |
-| `request-id-echo` | A usable `X-Request-Id` is echoed, also in the error envelope |
+| `request-id-echo` | A usable `X-Request-Id` is echoed, also in the error envelope; requires `echo-request-id` |
 | `request-id-generated` | A missing or unusable `X-Request-Id` is replaced |
 | `traceparent` | A valid or malformed `traceparent` never fails a request |
 | `contract-version` | A request for version 2 is answered in version 1 |
@@ -413,9 +437,9 @@ receivers run every fixture.
 | `post-sessions-ignores-counts` | `event_count` and `max_seq` cannot be set |
 | `post-events-batch` | A batch is stored, and read back with `seq` |
 | `post-events-partial` | 202 when some lines are refused |
-| `post-length-required` | 411 for a POST with `Transfer-Encoding` |
+| `post-length-required` | 411 for a POST with `Transfer-Encoding`; status only |
 | `post-payload-too-large` | 413 for a `Content-Length` over the limit, before the body is read |
-| `post-invalid-content-length` | 400 for a `Content-Length` that is not decimal digits |
+| `post-invalid-content-length` | 400 for a `Content-Length` that is not decimal digits, or two that differ; status only |
 | `post-events-duplicate-seq` | A repeated (`session_id`, `seq`) is accepted once |
 | `post-events-invalid-seq` | A `seq` that is not an integer from 1 is refused |
 | `get-sessions-list` | `GET /sessions` |
@@ -455,7 +479,10 @@ Its Python `http.server` base answers a few errors before it has read the
 request headers, so it cannot see `Agent-Strace-Contract` and sends an HTML
 page instead of the envelope: 400 for a malformed request line, 414 for a
 request line over 64 KiB, 431 for a header line that is too long or too many
-headers, and 505 for an HTTP version of 2.0 or later. An HTTP/0.9 request has
-no headers, so it gets the older body too. Every other error, the 501 for a
+headers, and 505 for an HTTP version of 2.0 or later. Before Python 3.14, the
+400 for a malformed version and the 505 are the page alone, without a status
+line or headers. An HTTP/0.9 request has no headers, so it gets the older body
+too. Every other error, the 501 for a
 method it does not serve (such as `PUT`) included, uses the envelope when the
-request named the contract.
+request named the contract. That includes the framing errors its own code
+refuses, such as a `Content-Length` that is not decimal digits.

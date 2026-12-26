@@ -17,7 +17,7 @@ import re
 import tempfile
 import threading
 import unittest
-from http.server import HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -43,12 +43,12 @@ MANIFEST = json.loads((FIXTURE_DIR / "manifest.json").read_text(encoding="utf-8"
 CONTRACT_DOC = ROOT / "docs" / "collector-contract.md"
 CREDENTIAL = "ast_" + "c0" * 16
 # The manifest's optional capabilities that agent-strace server has.
-SERVER_CAPABILITIES = frozenset({"client-tenant"})
+SERVER_CAPABILITIES = frozenset({"client-tenant", "echo-request-id"})
 
 _FIXTURE_KEYS = {"name", "summary", "requires", "pending", "steps"}
 _STEP_KEYS = {"request", "response"}
 _REQUEST_KEYS = {"method", "path", "headers", "json", "ndjson", "text"}
-_RESPONSE_KEYS = {"status", "headers", "json", "ndjson"}
+_RESPONSE_KEYS = {"status", "status_only", "headers", "json", "ndjson"}
 _BODY_KEYS = ("json", "ndjson", "text")
 _METHODS = {"GET", "POST", "DELETE"}
 _TYPES = {
@@ -113,20 +113,51 @@ def match(expected, actual, where: str = "$") -> list[str]:
     return [] if same else [f"{where}: expected {expected!r}, got {actual!r}"]
 
 
-def request_headers(fixture: str, step: int, overrides: dict) -> dict[str, str]:
-    """Return the headers one step sends: the manifest's, then the step's.
+def request_headers(fixture: str, step: int, overrides: dict) -> list[tuple[str, str]]:
+    """Return the header lines one step sends: the manifest's, then the step's.
 
-    A step value of null leaves that header out. {credential}, {fixture}
-    and {step} in a value are replaced.
+    A step value of null leaves that header out, and a list sends one line
+    for each item. {credential}, {fixture} and {step} in a value are
+    replaced.
     """
     merged = {name.lower(): (name, value) for name, value in MANIFEST["request_headers"].items()}
     for name, value in overrides.items():
         merged[name.lower()] = (name, value)
-    return {
-        name: value.format(credential=CREDENTIAL, fixture=fixture, step=step)
-        for name, value in merged.values()
-        if value is not None
-    }
+    lines = []
+    for name, value in merged.values():
+        for item in value if isinstance(value, list) else [value]:
+            if item is not None:
+                lines.append(
+                    (name, item.format(credential=CREDENTIAL, fixture=fixture, step=step))
+                )
+    return lines
+
+
+def send(port: int, method: str, path: str, headers: list[tuple[str, str]], body):
+    """Send one request with exactly these header lines; return (response, body).
+
+    Content-Length is added for the body, 0 for a POST without one, unless
+    the step sets Content-Length or Transfer-Encoding itself.
+    """
+    names = {name.lower() for name, _ in headers}
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.putrequest(
+            method, path,
+            skip_host="host" in names, skip_accept_encoding="accept-encoding" in names,
+        )
+        for name, value in headers:
+            conn.putheader(name, value)
+        if not names & {"content-length", "transfer-encoding"}:
+            if body is not None:
+                conn.putheader("Content-Length", str(len(body)))
+            elif method == "POST":
+                conn.putheader("Content-Length", "0")
+        conn.endheaders(body)
+        response = conn.getresponse()
+        return response, response.read()
+    finally:
+        conn.close()
 
 
 def request_body(request: dict) -> bytes | None:
@@ -194,33 +225,36 @@ class CollectorContractTest(unittest.TestCase):
         port = start_server(self)
         for number, step in enumerate(fixture["steps"], start=1):
             with self.subTest(step=number):
-                self.run_step(fixture["name"], number, step, port)
+                self.run_step(fixture["name"], number, step, port, capabilities)
 
-    def run_step(self, name: str, number: int, step: dict, port: int) -> None:
+    def run_step(
+        self, name: str, number: int, step: dict, port: int,
+        capabilities=SERVER_CAPABILITIES,
+    ) -> None:
         request, expected = step["request"], step["response"]
         headers = request_headers(name, number, request.get("headers", {}))
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-        try:
-            conn.request(
-                request["method"], request["path"], body=request_body(request), headers=headers
-            )
-            response = conn.getresponse()
-            body = response.read()
-        finally:
-            conn.close()
+        response, body = send(
+            port, request["method"], request["path"], headers, request_body(request)
+        )
         label = f"{request['method']} {request['path']}"
         self.assertEqual(response.status, expected["status"], f"{label}: {body[:500]!r}")
+        if expected.get("status_only"):
+            # An HTTP stack may refuse the framing before the receiver sees
+            # the request, so the status is all a client can rely on.
+            return
 
-        # Rules for every response: a request ID, echoed when the client
-        # sent a usable one, and the contract version.
+        # Rules for every response: a request ID, the contract version and,
+        # for a receiver that echoes request IDs, the client's usable one.
         ids = response.headers.get_all(REQUEST_ID_HEADER) or []
         self.assertEqual(len(ids), 1, f"{label}: one {REQUEST_ID_HEADER} header")
         self.assertRegex(ids[0], MANIFEST["request_id_pattern"])
-        sent_id = next(
-            (v for k, v in headers.items() if k.lower() == REQUEST_ID_HEADER.lower()), None
-        )
-        if sent_id is not None and re.search(MANIFEST["request_id_pattern"], sent_id):
-            self.assertEqual(ids[0], sent_id, f"{label}: echoes the request ID")
+        sent_ids = [v for k, v in headers if k.lower() == REQUEST_ID_HEADER.lower()]
+        if (
+            "echo-request-id" in capabilities
+            and len(sent_ids) == 1
+            and re.search(MANIFEST["request_id_pattern"], sent_ids[0])
+        ):
+            self.assertEqual(ids[0], sent_ids[0], f"{label}: echoes the request ID")
         self.assertEqual(response.getheader(CONTRACT_HEADER), str(MANIFEST["version"]))
 
         for header, value in expected.get("headers", {}).items():
@@ -317,8 +351,16 @@ class TestFixtureFiles(unittest.TestCase):
                     self.assertTrue(request["path"].startswith("/"))
                     self.assertLessEqual(sum(key in request for key in _BODY_KEYS), 1)
                     for value in request.get("headers", {}).values():
-                        self.assertTrue(value is None or isinstance(value, str))
+                        if isinstance(value, list):
+                            self.assertTrue(value)
+                            self.assertTrue(all(isinstance(item, str) for item in value))
+                        else:
+                            self.assertTrue(value is None or isinstance(value, str))
                     self.assertLessEqual(set(response), _RESPONSE_KEYS)
+                    if "status_only" in response:
+                        self.assertIs(response["status_only"], True)
+                        self.assertEqual(set(response), {"status", "status_only"})
+                        self.assertGreaterEqual(response["status"], 400)
                     self.assertIsInstance(response["status"], int)
                     self.assertLessEqual(sum(key in response for key in ("json", "ndjson")), 1)
                     code = (
@@ -390,6 +432,87 @@ class TestCapabilities(unittest.TestCase):
         self.assertIn("client-tenant", SERVER_CAPABILITIES)
 
 
+class _StubReceiver(BaseHTTPRequestHandler):
+    """Answers like an HTTP stack, or a receiver that makes its own request IDs.
+
+    POST gets a bare 400 page with no contract headers, as a stack that
+    refuses the framing itself sends. GET /health gets a contract response
+    whose X-Request-Id is always a new one.
+    """
+
+    def log_message(self, fmt, *args):  # noqa: ANN001
+        pass
+
+    def do_POST(self):
+        body = b"Bad Request"
+        self.send_response(400)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        body = b'{"status": "ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header(REQUEST_ID_HEADER, "receiver-made-0001")
+        self.send_header(CONTRACT_HEADER, str(CONTRACT_VERSION))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class TestRunnerMarkers(unittest.TestCase):
+    """The runner honors status_only and the echo-request-id capability."""
+
+    def setUp(self):
+        server = HTTPServer(("127.0.0.1", 0), _StubReceiver)
+        self.port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.case = CollectorContractTest("test_health")
+
+    def step(self, response):
+        return {
+            "request": {"method": "POST", "path": "/events",
+                        "headers": {"Content-Length": ["5", "7"]}},
+            "response": response,
+        }
+
+    def test_status_only_accepts_a_reply_without_the_envelope(self):
+        self.case.run_step("f", 1, self.step({"status": 400, "status_only": True}), self.port)
+
+    def test_status_only_still_checks_the_status(self):
+        with self.assertRaises(AssertionError):
+            self.case.run_step(
+                "f", 1, self.step({"status": 411, "status_only": True}), self.port
+            )
+
+    def test_without_status_only_the_reply_must_follow_the_contract(self):
+        with self.assertRaises(AssertionError):
+            self.case.run_step("f", 1, self.step({"status": 400}), self.port)
+
+    def test_echo_is_checked_only_for_a_receiver_that_echoes(self):
+        step = {"request": {"method": "GET", "path": "/health"},
+                "response": {"status": 200, "json": {"status": "ok"}}}
+        self.case.run_step("f", 1, step, self.port, capabilities=frozenset())
+        with self.assertRaises(AssertionError):
+            self.case.run_step("f", 1, step, self.port, capabilities=SERVER_CAPABILITIES)
+
+    def test_the_echo_fixture_requires_echo_request_id(self):
+        fixture = json.loads((FIXTURE_DIR / "request-id-echo.json").read_text(encoding="utf-8"))
+        self.assertEqual(fixture["requires"], ["echo-request-id"])
+
+    def test_framing_fixture_steps_are_status_only(self):
+        for name in ("post-length-required", "post-invalid-content-length"):
+            fixture = json.loads((FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
+            for step in fixture["steps"]:
+                if step["response"]["status"] >= 400:
+                    with self.subTest(fixture=name, step=step["request"]):
+                        self.assertIs(step["response"].get("status_only"), True)
+
+
 class TestMatcher(unittest.TestCase):
     def test_object_is_a_subset_and_array_is_exact(self):
         self.assertEqual(match({"a": 1}, {"a": 1, "b": 2}), [])
@@ -409,11 +532,14 @@ class TestMatcher(unittest.TestCase):
         self.assertTrue(match({"$type": "integer"}, True))
         self.assertEqual(match({"$type": "null"}, None), [])
 
-    def test_null_header_leaves_a_default_out(self):
-        headers = request_headers("f", 2, {"authorization": None, "X-Extra": "x"})
-        self.assertNotIn("Authorization", headers)
-        self.assertEqual(headers["X-Request-Id"], "f.2")
-        self.assertEqual(headers["X-Extra"], "x")
+    def test_null_header_leaves_a_default_out_and_a_list_repeats_one(self):
+        headers = request_headers(
+            "f", 2, {"authorization": None, "X-Extra": "x", "Content-Length": ["5", "7"]}
+        )
+        self.assertNotIn("Authorization", [name for name, _ in headers])
+        self.assertIn(("X-Request-Id", "f.2"), headers)
+        self.assertIn(("X-Extra", "x"), headers)
+        self.assertEqual([v for k, v in headers if k == "Content-Length"], ["5", "7"])
 
 
 if __name__ == "__main__":

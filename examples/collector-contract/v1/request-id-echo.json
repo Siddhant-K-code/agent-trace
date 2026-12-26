@@ -1,6 +1,9 @@
 {
   "name": "request-id-echo",
-  "summary": "A receiver echoes a valid X-Request-Id on the response.",
+  "summary": "A receiver that echoes request IDs sends a usable X-Request-Id back unchanged.",
+  "requires": [
+    "echo-request-id"
+  ],
   "steps": [
     {
       "request": {

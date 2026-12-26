@@ -4,7 +4,10 @@ Language-neutral request and response fixtures for the agent-strace collector
 wire contract. `v1/manifest.json` lists the fixtures of contract version 1 in
 order, with the default request headers, the public error codes and the
 optional capabilities. A fixture with `requires` needs those capabilities;
-a runner for a receiver without one skips it and says which.
+a runner for a receiver without one skips it and says which. A step whose
+response has `"status_only": true` tests a framing error that the receiver's
+HTTP stack may refuse in its own format, so a runner checks only its status.
+A request header given as a list is sent once for each item.
 
 The contract, the fixture format and the matching rules are in
 [docs/collector-contract.md](../../docs/collector-contract.md#conformance-fixtures).
