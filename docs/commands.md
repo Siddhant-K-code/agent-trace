@@ -1256,9 +1256,9 @@ not offer sign-in. `agent-strace server` has none: it answers 401 when it has
 a key and 404 when it has none. `login` then asks for a key, such as one from
 `agent-strace server keygen`, and reads it without echo. After a 404, 405 or
 501 it shows the status and says to give a key if the collector needs one,
-since `agent-strace server` without a key accepts any key. `--key-stdin` reads the key from standard input instead and skips
-sign-in. A key is never taken as a flag value, which would leave it in the
-shell history.
+since `agent-strace server` without a key accepts any key. `--key-stdin`
+reads the key from standard input instead and skips sign-in. A key is never
+taken as a flag value, which would leave it in the shell history.
 
 `login` then checks the key once with `GET /sessions`, and stops with the
 collector's answer if it is not `200`. Those are the only requests it makes.
@@ -1273,10 +1273,11 @@ without control characters and cut to 200 characters. The key, the
 After the check, `login` shows a short notice, then lists the projects of
 the trace store (`--trace-dir`, see [Global options](#global-options)) that
 have a session started in the last 30 days, all on, and asks which to turn
-off. A project is the working directory a session recorded; a session that
-recorded none belongs to the directory that holds the store. A project turned
-off at an earlier login starts off, and typing its number turns it back on.
-Enter keeps the list as shown.
+off. A session with no usable start time is listed too. A project is the
+working directory a session recorded; a session that recorded none belongs
+to the directory that holds the store. A project turned off at an earlier
+login starts off, and typing its number turns it back on. Enter keeps the
+list as shown.
 
 `login` writes the key and the project choices together at the end, so when
 it stops early, nothing is saved. When sign-in made a key that `login` did
@@ -1286,9 +1287,10 @@ cannot be used, `login` says the collector may have made a key.
 
 This machine has one key. When `push.json` already has one, or cannot be
 read, `login` asks before it replaces it, before it sends any request;
-`--yes` replaces it at once. `login` holds a lock on `push.json` from before its first request until
-it has written the file, and `logout` while it changes the file. Another
-`login` or `logout` waits 2 seconds for the lock, then stops.
+`--yes` replaces it at once. `login` holds a lock on `push.json` from before
+its first request until it has written the file, and `logout` while it
+changes the file. Another `login` or `logout` waits 2 seconds for the lock,
+then stops.
 
 `login` is separate from the labs [`auth login --server`](#auth), which
 stores a pasted SSO token that expires after an hour, one per server, in
@@ -1297,9 +1299,9 @@ stores a pasted SSO token that expires after an hour, one per server, in
 | Flag | Default | Description |
 |---|---|---|
 | `--endpoint URL` | none | Collector base URL. Required. Plain HTTP is allowed only for loopback, unless `--allow-insecure-http` is given. The URL must be ASCII, with an international host name in its `xn--` form |
-| `--machine-name NAME` | the host name, cleaned | Name of this machine's key: 1 to 64 characters from `A-Z a-z 0-9 . _ -`. Sent with `POST /auth/device`, and saved. A name with any other character, such as a control or bidi character, is refused before any request. The default is the host name with each run of other characters replaced by `-`, without a leading or trailing `-` or `.`, and cut to 64 characters, or `machine` when nothing is left |
+| `--machine-name NAME` | the host name, cleaned | Name of this machine's key: 1 to 64 characters from `A-Z a-z 0-9 . _ -`. Sent with `POST /auth/device`, and saved. With `--key-stdin` nothing is sent, and the name is only saved. A name with any other character, such as a control or bidi character, is refused before any request. The default is the host name with each run of other characters replaced by `-`, without a leading or trailing `-` or `.`, and cut to 64 characters, or `machine` when nothing is left |
 | `--yes` | off | Replace a saved key without asking, and keep the project list as shown |
-| `--key-stdin` | off | Read the key from the first line of standard input instead of signing in. Refused when standard input is a terminal |
+| `--key-stdin` | off | Read the key from the first line of standard input instead of signing in. Refused when standard input is a terminal. The question about a saved key and the projects question, when `login` asks them, read the lines after it |
 | `--allow-insecure-http` | off | Allow plain HTTP to a collector that is not on loopback. The key then crosses the network unencrypted |
 
 | Exit code | Meaning |
@@ -1334,12 +1336,13 @@ stores a pasted SSO token that expires after an hour, one per server, in
 | `key_id` | The key's ID in the collector's list of keys. Only for a key from sign-in |
 | `machine_name` | The machine name |
 | `saved_at` | When `login` saved the file, in Unix seconds |
-| `projects` | Each project directory `login` has listed, with `upload` set to `false` when the user turned it off and `true` otherwise |
+| `projects` | Each project directory `login` has listed, with `upload` set to `false` when the user turned it off and `true` otherwise. A directory that is not in `projects` was never listed, so the user has made no choice for it |
 
 The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`;
 an existing directory that others can read is set to `0700`. The file is
 written to a temporary file with mode `0600` and renamed over `push.json`.
-Both commands refuse a symlinked `push.json` or `~/.agent-strace`. Neither
+On Windows the file instead gets the access rules of its folder. Both
+commands refuse a symlinked `push.json` or `~/.agent-strace`. Neither
 prints the key, and nothing writes it to a log or a trace.
 
 ### `logout`
