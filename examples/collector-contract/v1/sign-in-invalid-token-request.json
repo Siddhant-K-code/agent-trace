@@ -205,9 +205,6 @@
       }
     },
     {
-      "wait": "interval"
-    },
-    {
       "request": {
         "method": "POST",
         "path": "/auth/token",

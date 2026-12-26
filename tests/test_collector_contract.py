@@ -515,6 +515,13 @@ class _FakeSignInReceiver(ReceiverUnderTest):
                 return "slow_down"
             return "authorization_pending"
 
+    def touch(self, body) -> None:
+        """Reset the poll clock of the code a bad request names, if any."""
+        code = body.get("device_code") if isinstance(body, dict) else None
+        with self.lock:
+            if isinstance(code, str) and code in self.codes:
+                self.codes[code]["last_poll"] = self.now
+
     def new_key(self) -> dict:
         prefix = "pvd_" if self.mistake == "provider-token" else "ast_"
         key = prefix + secrets.token_hex(16)
@@ -615,6 +622,8 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
             or body.get("grant_type") != DEVICE_GRANT
             or not isinstance(body.get("device_code"), str)
         ):
+            if self.receiver.mistake == "bad-request-resets-clock":
+                self.receiver.touch(body)
             self.fail(
                 400, "invalid_request",
                 f"the body must be a JSON object with grant_type {DEVICE_GRANT} and a device_code",
@@ -693,6 +702,7 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
         "reusable-code": "sign-in-reused-device-code",
         "slow-down-first": "sign-in-reused-device-code",
         "accept-form": "sign-in-invalid-token-request",
+        "bad-request-resets-clock": "sign-in-invalid-token-request",
         "old-error-body": "sign-in-invalid-token-request",
     }
 
