@@ -105,7 +105,7 @@ This is contract version **1**.
 |---|---|---|
 | `GET` | `/health` | `200` `{"status": "ok"}` |
 | `POST` | `/sessions` | `200` `{"session_id": "<id>", "status": "ok"}` |
-| `POST` | `/events` | `200` or `202` `{"accepted": N, "errors": M}` |
+| `POST` | `/events` | `200` or `202` `{"accepted": N, "errors": M}`, with `refused` when a line was refused |
 | `GET` | `/sessions` | `200` JSON array of session metadata |
 | `GET` | `/sessions/<id>` | `200` session metadata with `event_count` and `max_seq` |
 | `GET` | `/sessions/<id>/events` | `200` NDJSON, the session's stored lines |
@@ -333,8 +333,8 @@ without `seq` is stored again each time it is sent.
 | `invalid_timestamp` | `timestamp` is there but is not a Unix time in seconds | No; fix the line |
 | `invalid_seq` | `seq` is there but is not valid (see [POST /events](#post-events)) | No; fix the line |
 | `tenant_mismatch` | `tenant_id` differs from its session's | No; fix the line |
-| `invalid_event` | Any refusal that no other code names, including one for a limit of the receiver's own | No |
-| `session_unreadable` | The stored session cannot take the line, such as one whose stored events cannot be read | After the receiver's operator repairs the session |
+| `invalid_event` | Any refusal that no other code names | No |
+| `session_unreadable` | The stored session cannot take the line, such as one whose stored events cannot be read | No |
 | `internal_error` | The receiver failed to store the line | Yes, with backoff |
 
 A client that gets a refusal code it does not know shows it as it is and

@@ -35,8 +35,9 @@ fixture and says why.
 
 - Clients send `Agent-Strace-Contract: 1`; receivers send the same header on
   every response.
-- Version 1 grows by adding: optional fields, endpoints, and error or
-  refusal codes.
+- Version 1 grows by adding optional request fields, response fields,
+  endpoints, and error or refusal codes. A receiver written before an
+  addition fails its fixtures.
   Removing, renaming or retyping a field needs version 2.
 
 ### Error envelope

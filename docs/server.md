@@ -305,11 +305,13 @@ Two kinds of line are handled differently from older collectors:
   named a session by the value's Python text, such as `12345`, `True` or
   `None`, and then either stored the line there or left that session empty
   and refused the line.
-- A line with white space other than spaces, tabs and CRs outside its JSON
-  strings, such as U+2028, U+0085 or a vertical tab, is refused as
-  `invalid_json`, because that is not JSON. Older collectors removed such
-  white space from the ends of a line: they skipped a line that held only
-  that, and stored the event in a line that held one with that around it.
+- A line made of, or padded with, any of these 25 characters, which are
+  white space to Python but not to JSON, is refused as `invalid_json`:
+  U+000B, U+000C, U+001C to U+001F, U+0085, U+00A0, U+1680, U+2000 to
+  U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. Older collectors
+  removed them from both ends of a line: they skipped a line made of them,
+  and stored the event in a line padded with them. Inside a string and
+  between tokens they are handled as before.
 
 ### Request body limit
 
