@@ -19,3 +19,5 @@ TOKEN=$(gh auth token) X_TOKEN="<a>b" Y_TOKEN=${Y:-$(c)}d Z_TOKEN=<a b> API_KEY=
      2	-API_TOKEN=old123 x -API_TOKEN=y
 {"text": "\n     5\u2192API_TOKEN=x\n     6\u2192-db_password=y"}
 TOKEN=$(env API_KEY=hunter2 gettoken) X_TOKEN={{ API_KEY=z }} Y_TOKEN=$(env API_KEY=$(cat f) x)
+TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:API_KEY=x))))) TOKEN=<#TOKEN=<#TOKEN=<#TOKEN=<#API_KEY=hunter2>>>>
+TOKEN=${a:-$(:TOKEN=${a:-$(:TOKEN=${a:-$(:TOKEN=x)})})} export TOKEN="$(:TOKEN=$(:TOKEN=$(env API_KEY=y z)))"

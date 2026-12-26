@@ -549,6 +549,9 @@ class TestAssignments(unittest.TestCase):
             # marker longer than the value cannot push it out of reach.
             "TOKEN=$(a API_KEY=hunter2 " + "b " * 120 + ")",
             "TOKEN=$(a API_KEY=hunter2 " + "b " * 2000 + ")",
+            # The text inside is read up to four levels deep.
+            "TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:API_KEY=hunter2))))",
+            "TOKEN=<#TOKEN=<#TOKEN=<#TOKEN=<#API_KEY=hunter2>>>>",
         ):
             with self.subTest(text=text):
                 self.assert_redacted(text)
@@ -557,6 +560,9 @@ class TestAssignments(unittest.TestCase):
             "TOKEN=$(env API_KEY=$API_KEY gettoken)",
             'TOKEN="$(env API_KEY=$(cat f) gettoken)"',
             "TOKEN=$(a " + "b " * 2000 + ")",
+            # Five levels deep is not read (_INSIDE_DEPTH).
+            "TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:API_KEY=hunter2)))))",
+            "TOKEN=<#TOKEN=<#TOKEN=<#TOKEN=<#TOKEN=<#API_KEY=hunter2>>>>>",
         ):
             with self.subTest(text=text):
                 self.assert_kept(text)
@@ -1847,7 +1853,7 @@ class TestPatternCost(unittest.TestCase):
             "option prefixes in code": "(--token=x" * (n // 10),
             "Environment leads": "Environment=a_token=x " * (n // 22),
             # The text inside a command that closes at the end is scanned
-            # again, in ranges that nest at most once for each closing text.
+            # again, in ranges that nest up to four levels deep.
             "assignments in a command": "TOKEN=$(env A_TOKEN=x " * (n // 22) + ")",
             "nested commands": "TOKEN=$(a TOKEN=<b TOKEN={{c TOKEN=`d " * (n // 39) + "` }} > )",
             "commands closed far on": ("TOKEN=$(a " + "b " * 500 + ")") * (n // 1011),
@@ -1855,13 +1861,44 @@ class TestPatternCost(unittest.TestCase):
             "escaped arrows": "\\n     5\\u2192A_TOKEN=x" * (n // 25),
             "dashes in a line": " -A_TOKEN=x" * (n // 11),
             "escaped arrows in a line": "a\\u2192a_token=x" * (n // 16),
+            # Kept values that nest with no space to cut them: each level of
+            # text inside is read again, so without a cap 900 levels read the
+            # text 900 times.
+            "nested kept values": ("TOKEN=" + "$(:TOKEN=" * 900 + "x" + ")" * 900 + "\n") * (n // 9008),
+            "nested kept placeholders": ("TOKEN=" + "<#TOKEN=" * 900 + "x" + ">" * 900 + "\n") * (n // 8108),
+            "nested kept defaults": (
+                "TOKEN=" + "${a:-$(:TOKEN=" * 900 + "x" + ")}" * 900 + "\n"
+            ) * (n // 14408),
+            "1200 nested kept values": (
+                "TOKEN=" + "$(:TOKEN=" * 1200 + "x" + ")" * 1200 + "\n"
+            ) * (n // 12008),
         }
+        # The guard is there to catch quadratic time, which on 1 MB takes far
+        # longer. The slowest shapes take about 0.25 s on a laptop, and a CI
+        # runner can be four times slower, so the limit is 2.0 s.
         for name, text in shapes.items():
             with self.subTest(name):
                 for check in (_contains_secret, redact_value):
                     start = time.thread_time()
                     check(text)
-                    self.assertLess(time.thread_time() - start, 1.0, check.__name__)
+                    self.assertLess(time.thread_time() - start, 2.0, check.__name__)
+
+    def test_values_nested_deep_need_little_stack(self):
+        # The text inside a kept value is read in a call of its own, one
+        # level deeper for each value that nests in it. 1200 levels ran out
+        # of stack before the cap (_INSIDE_DEPTH), in found_in, redact_value
+        # and redact_data.
+        for opening, closing in (
+            ("$(:TOKEN=", ")"),
+            ("<#TOKEN=", ">"),
+            ("${a:-$(:TOKEN=", ")}"),
+        ):
+            text = "TOKEN=" + opening * 1200 + "x" + closing * 1200
+            with self.subTest(opening):
+                self.assertFalse(_contains_secret(text))
+                self.assertEqual(redact_value(text), text)
+                self.assertEqual(redact_data({"output": text}), {"output": text})
+                self.assertEqual(redact_data_with_status([text]), ([text], False))
 
     def test_long_runs_need_little_memory(self):
         # 320K characters each. A regex that keeps state for each word or line

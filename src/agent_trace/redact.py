@@ -925,13 +925,22 @@ class _AssignmentPattern(SecretPattern):
     value is still found. One that is uses up its value, kept or not, so a
     second run over the output reads the same values. The text inside a
     command, template or placeholder that a kept value opens and closes is
-    scanned on its own, with values that end at its closing text.
+    scanned on its own, with values that end at its closing text, up to
+    _INSIDE_DEPTH levels deep.
     """
 
-    def _spans(self, text: str):
-        return self._range_spans(text, 0, len(text), 0, _NextText(text))
+    # How many levels of text inside a kept value are read, as with
+    # _DEFAULT_DEPTH. Each level reads its value again, so without a cap
+    # TOKEN=$(:TOKEN=$(:...)) reads the text once for each $( and runs out of
+    # stack.
+    _INSIDE_DEPTH = 4
 
-    def _range_spans(self, text: str, pos: int, endpos: int, floor: int, finder: _NextText):
+    def _spans(self, text: str):
+        return self._range_spans(text, 0, len(text), 0, _NextText(text), self._INSIDE_DEPTH)
+
+    def _range_spans(
+        self, text: str, pos: int, endpos: int, floor: int, finder: _NextText, depth: int
+    ):
         while True:
             head = self.pattern.search(text, pos, endpos)
             if head is None:
@@ -943,10 +952,10 @@ class _AssignmentPattern(SecretPattern):
             begin, end, after, secret, inside, inside_end = found
             if secret:
                 yield begin, end
-            elif inside < inside_end:
+            elif inside < inside_end and depth > 0:
                 # A lead in the kept value before the text inside stays, so
                 # it may count.
-                yield from self._range_spans(text, inside, inside_end, begin, finder)
+                yield from self._range_spans(text, inside, inside_end, begin, finder, depth - 1)
             pos = floor = max(pos, after)
 
     def found_in(self, value: str) -> bool:
