@@ -8,10 +8,8 @@ a runner for a receiver without one skips it and says which. The
 capabilities are:
 
 - `echo-request-id`: the receiver echoes every usable `X-Request-Id`.
-- `unsequenced-lines`: the receiver stores a line without `seq` each time it
-  is sent.
 
-`agent-strace server` has all of them.
+`agent-strace server` has every capability listed.
 
 A step whose response has `"status_only": true` tests a framing error or a
 size limit that the receiver's HTTP stack may refuse in its own format, so a

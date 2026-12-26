@@ -25,8 +25,7 @@
     "unavailable": 503
   },
   "capabilities": {
-    "echo-request-id": "The receiver echoes every usable X-Request-Id a client sends unchanged. A receiver that may replace one with an ID it generates, such as a value that looks like a credential, does not have it.",
-    "unsequenced-lines": "The receiver stores a line without seq each time it is sent. A receiver that refuses such a line, counted in errors, does not have it."
+    "echo-request-id": "The receiver echoes every usable X-Request-Id a client sends unchanged. A receiver that may replace one with an ID it generates, such as a value that looks like a credential, does not have it."
   },
   "fixtures": [
     "health.json",
@@ -47,7 +46,7 @@
     "post-sessions-tenant-conflict.json",
     "post-events-batch.json",
     "post-events-partial.json",
-    "post-events-unsequenced.json",
+    "post-events-without-seq.json",
     "post-length-required.json",
     "post-payload-too-large.json",
     "post-invalid-content-length.json",

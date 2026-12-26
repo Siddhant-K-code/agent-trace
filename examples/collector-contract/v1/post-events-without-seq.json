@@ -1,9 +1,6 @@
 {
-  "name": "post-events-unsequenced",
-  "summary": "On a receiver that stores lines without seq, each one is stored every time it is sent.",
-  "requires": [
-    "unsequenced-lines"
-  ],
+  "name": "post-events-without-seq",
+  "summary": "A line without seq is stored each time it is sent, as older clients expect.",
   "steps": [
     {
       "request": {

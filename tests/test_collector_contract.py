@@ -43,7 +43,7 @@ MANIFEST = json.loads((FIXTURE_DIR / "manifest.json").read_text(encoding="utf-8"
 CONTRACT_DOC = ROOT / "docs" / "collector-contract.md"
 CREDENTIAL = "ast_" + "c0" * 16
 # The manifest's optional capabilities that agent-strace server has.
-SERVER_CAPABILITIES = frozenset({"echo-request-id", "unsequenced-lines"})
+SERVER_CAPABILITIES = frozenset({"echo-request-id"})
 
 _FIXTURE_KEYS = {"name", "summary", "requires", "pending", "steps"}
 _STEP_KEYS = {"request", "response"}
@@ -429,37 +429,13 @@ class TestCapabilities(unittest.TestCase):
         listed = set(re.findall(r"^- `([a-z0-9-]+)`: ", readme, re.M))
         self.assertEqual(listed, set(MANIFEST["capabilities"]))
 
-    def test_a_fixture_that_sends_a_line_without_seq_requires_unsequenced_lines(self):
-        for fixture in load_fixtures():
-            for number, step in enumerate(fixture["steps"], start=1):
-                request = step["request"]
-                if request["method"] != "POST" or request["path"] != "/events":
-                    continue
-                if "ndjson" in request:
-                    lines = request["ndjson"]
-                else:
-                    lines = []
-                    for text in request.get("text", "").splitlines():
-                        try:
-                            lines.append(json.loads(text))
-                        except ValueError:
-                            pass
-                if any(isinstance(line, dict) and "seq" not in line for line in lines):
-                    with self.subTest(fixture=fixture["name"], step=number):
-                        self.assertIn("unsequenced-lines", fixture.get("requires", []))
-
-    def test_the_unsequenced_fixture_requires_unsequenced_lines(self):
-        fixture = json.loads(
-            (FIXTURE_DIR / "post-events-unsequenced.json").read_text(encoding="utf-8")
-        )
-        self.assertEqual(fixture["requires"], ["unsequenced-lines"])
-        self.assertIn("unsequenced-lines", SERVER_CAPABILITIES)
-
-    def test_the_tenant_conflict_fixture_runs_on_every_receiver(self):
-        fixture = json.loads(
-            (FIXTURE_DIR / "post-sessions-tenant-conflict.json").read_text(encoding="utf-8")
-        )
-        self.assertNotIn("requires", fixture)
+    def test_the_single_rule_fixtures_run_on_every_receiver(self):
+        # One tenant rule and one rule for a line without seq: no receiver
+        # may opt out of either.
+        for name in ("post-sessions-tenant-conflict", "post-events-without-seq"):
+            with self.subTest(fixture=name):
+                fixture = json.loads((FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
+                self.assertNotIn("requires", fixture)
 
 
 class _StubReceiver(BaseHTTPRequestHandler):

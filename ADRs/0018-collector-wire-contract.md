@@ -105,9 +105,6 @@ Each follow-up removes the mark from its fixtures.
   keeps them in the stored records as sent, so `agent-strace validate`
   reports those sessions as `schema_invalid` until the schema or the storage
   changes.
-- A client that needs duplicate-safe delivery sends `seq` on every line. A
-  receiver may refuse a line without it, counted in `errors`; `agent-strace
-  server` stores one each time it is sent, as older clients expect.
 - The contract and its fixtures change together. A test fails when the error
   codes in the doc, the manifest and the server disagree, or when the doc
   leaves out a fixture.

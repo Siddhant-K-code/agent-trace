@@ -171,9 +171,8 @@ its own. The answer is `{"accepted": N, "errors": M}`: `200` when every line
 was accepted, `202` when one or more was refused. A refused line is not
 stored. Lines are refused when they are not a JSON object or have an invalid
 `session_id`, a `data` that is not an object, a `timestamp` that is not a
-Unix time in seconds, or an invalid `seq`, or no `seq` on a receiver that
-refuses such lines (see below); [server.md](server.md#api-reference) lists the
-other limits of `agent-strace server`.
+Unix time in seconds, or an invalid `seq`; [server.md](server.md#api-reference)
+lists the other limits of `agent-strace server`.
 
 - **`seq`** is the event's line number in the client's local `events.ndjson`,
   counting from 1. It is a JSON integer from 1 to 2^53 - 1, written with
@@ -185,12 +184,8 @@ other limits of `agent-strace server`.
   already stored, from an earlier batch or earlier in the same batch, counts
   as accepted and is not stored again. A client can therefore resend a whole
   batch after a timeout or a cut connection.
-- A receiver handles a line without `seq` in one of two ways. It either
-  stores the line each time it is sent, as clients older than the contract
-  expect, and cannot deduplicate it. Or it refuses the line, which counts in
-  `errors`, so the answer is 202 with the counts. A client that needs
-  duplicate-safe delivery sends `seq` on every line. `agent-strace server`
-  stores such lines.
+- A line without `seq` is stored each time it is sent, as clients older than
+  the contract expect.
 - A line whose `tenant_id` differs from its session's is refused, and counts
   in `errors`.
 - `prev_hash`: a client should leave it out. The receiver chains the lines it
@@ -445,7 +440,7 @@ receivers run every fixture whose `requires` they meet.
 | `post-sessions-ignores-counts` | `event_count` and `max_seq` cannot be set |
 | `post-events-batch` | A batch is stored, and read back with `seq` |
 | `post-events-partial` | 202 when some lines are refused |
-| `post-events-unsequenced` | A line without `seq` is stored each time it is sent; requires `unsequenced-lines` |
+| `post-events-without-seq` | A line without `seq` is stored each time it is sent |
 | `post-length-required` | 411 for a POST with `Transfer-Encoding`; status only |
 | `post-payload-too-large` | 413 for a `Content-Length` over the limit, before the body is read; status only |
 | `post-invalid-content-length` | 400 for a `Content-Length` that is not decimal digits, or two that differ; status only |
