@@ -5,3 +5,8 @@ setx /M API_KEY 'abc' ; TOKEN=${TOKEN:-$(gh auth token)} q_token=a&state=b print
 environment:
   - DB_PASSWORD: hunter2 # c
   SECRET_KEY: str
+  DB_PASSWORD: |-
+    x
+  API_KEY: *k
+API_KEY=os.environ['API_KEY'] TOKEN=%(t)s SECRET=${SECRET:?unset} --from-literal=password=x
+user.signingkey=ABCD1234

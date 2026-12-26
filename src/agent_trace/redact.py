@@ -507,7 +507,7 @@ _ASSIGNMENT = re.compile(
 # that takes NAME=value, just before a name. Each alternative starts with
 # its word, so a search skips the characters that cannot start one.
 _LEAD_WORDS = ("export", "declare", "typeset", "local", "readonly", "set", "env")
-_LEAD_OPTIONS = ("-e", "--env", "--build-arg", "--set", "--set-string")
+_LEAD_OPTIONS = ("-e", "--env", "--build-arg", "--set", "--set-string", "--from-literal")
 _ASSIGNMENT_LEAD = re.compile(
     "|".join(
         [
@@ -560,13 +560,17 @@ _JSON_ESCAPE = re.compile(r"\\[nrt\"']")
 _QUERY_SEPARATOR = re.compile(r"&(?=" + _NAME + "=)")
 # A value that is not a secret: a shell variable or a marker, after an
 # optional scheme such as Bearer, as header-option keeps; a marker with the
-# punctuation after it; a command or template that makes the value ($(...),
-# `...`, ${{ ... }}, {{ ... }}, %NAME%); a placeholder in <> or {}, as in an
-# f-string, or #{} in Ruby; a mask; or a boolean or null.
+# punctuation after it; a command, template or lookup that makes the value
+# ($(...), `...`, ${{ ... }}, {{ ... }}, %NAME%, ${NAME:?message}, os.environ,
+# os.getenv, process.env); a placeholder in <> or {}, as in an f-string, #{}
+# in Ruby, or %s, %d, %r and %(name)s as printf-style formatting fills in; a
+# mask; or a boolean or null.
 _NO_ASSIGNMENT_SECRET = re.compile(
     _NO_HEADER_SECRET.pattern
     + r"|\[REDACTED(?::[a-z-]+)?\][.,;:!?)]*"
-    + r"|(?:\$\(|`|\$?\{\{|<).*|%\w+%|#?\{[^{}]*\}"
+    + r"|(?:\$\(|`|\$?\{\{|<|\$\{\w+:?\?).*|%\w+%"
+    + r"|(?:os\.(?:environ|getenv)|process\.env)\b.*"
+    + r"|#?\{[^{}]*\}|%(?:\([\w.]+\))?[sdr]"
     + r"|\*+"
     + r"|(?i:true|false|yes|no|on|off|null|none)|[01]"
 )
@@ -576,16 +580,27 @@ _NO_ASSIGNMENT_SECRET = re.compile(
 # redacted text finds the same.
 _AFTER_STRING = re.compile(r"[ \t]+[+.,;)\]}%|&]|[,;)\]}](?:\s|\Z)")
 # A shell parameter with a default, as in ${TOKEN:-...}. It is not a secret
-# when its default is not.
-_PARAMETER_DEFAULT = re.compile(r"\$\{\w+:?[-=+?](?P<default>.*)\}")
+# when its default is not. The default runs to the end of the value, less a
+# closing brace there, which may be missing, as when a value without quotes
+# ends at a space inside the default: ${TOKEN:-$(gh auth token)}.
+_PARAMETER_DEFAULT = re.compile(r"\$\{\w+:?[-=+?](?P<default>.*)")
 # How many defaults inside defaults are read.
 _DEFAULT_DEPTH = 4
 # After a YAML value: the end of the line, or a comment.
 _LINE_END = re.compile(r"[ \t]*(?:[\r\n]|\\[nr]|\Z)|[ \t]+#")
-# A YAML-shaped line that is code: a property that ends in "," or ";" in
-# JavaScript or TypeScript, or a type annotation in Python or TypeScript.
-_CODE_VALUE = re.compile(r".*[,;]|str|string|String|bytes|int|bool|SecretStr")
+# A YAML-shaped line whose value is not there: code, as a property that ends
+# in "," or ";" in JavaScript or TypeScript, or a type annotation in Python or
+# TypeScript; or YAML that puts the value elsewhere, as a block scalar header
+# (|, |-, >-, >+2) with the value on the lines below, null (~) or an alias
+# (*name).
+_CODE_VALUE = re.compile(
+    r".*[,;]|str|string|String|bytes|int|bool|SecretStr|[|>][-+0-9]{0,2}|~|\*[^\s*]+"
+)
 _NAME_SEPARATORS = str.maketrans("", "", "_-.")
+# Names that end in a sensitive key name but whose value is public: git
+# config --list prints user.signingkey, the ID of a public key or the path to
+# one.
+_PUBLIC_NAMES = frozenset({"user.signingkey"})
 
 
 def _is_sensitive_name(name: str) -> bool:
@@ -593,12 +608,14 @@ def _is_sensitive_name(name: str) -> bool:
 
     Case, "_", "-" and "." do not count, as for key names.
     """
-    plain = name.lower().translate(_NAME_SEPARATORS)
+    lower = name.lower()
+    if lower in _PUBLIC_NAMES:
+        return False
+    plain = lower.translate(_NAME_SEPARATORS)
     if plain.endswith(_PLAIN_SENSITIVE_SUFFIXES):
         return True
     if not plain.endswith(_SECRET_SEGMENTS):
         return False
-    lower = name.lower()
     cut = max(lower.rfind("_"), lower.rfind("-"), lower.rfind("."))
     return (
         cut > 0
@@ -653,7 +670,9 @@ def _is_kept_value(text: str, begin: int, end: int) -> bool:
         default = _PARAMETER_DEFAULT.fullmatch(text, begin, end)
         if default is None:
             return False
-        begin, end = default.span("default")
+        begin = default.start("default")
+        if begin < end and text[end - 1] == "}":
+            end -= 1
     return False
 
 

@@ -333,6 +333,7 @@ class TestAssignments(unittest.TestCase):
             "     1\tDB_PASSWORD=hunter2",
             ".env:3:DB_PASSWORD=hunter2",
             '$env:API_TOKEN="hunter2"',
+            'x = "a TOKEN="hunter2',
         ):
             with self.subTest(text=text):
                 self.assert_redacted(text)
@@ -350,6 +351,7 @@ class TestAssignments(unittest.TestCase):
             "docker build --build-arg npm_token=hunter2 .",
             "helm install db --set auth.password=hunter2",
             "helm install db --set-string auth.password=hunter2",
+            "jwt.signingkey=hunter2",
         ):
             with self.subTest(text=text):
                 self.assert_redacted(text)
@@ -361,6 +363,8 @@ class TestAssignments(unittest.TestCase):
             'docker run -e "FOO=1" -e API_TOKEN="hunter2" img',
             'kubectl run x --env="API_TOKEN=hunter2"',
             "kubectl run x --env API_TOKEN=hunter2",
+            "kubectl create secret generic db --from-literal=password=hunter2",
+            "kubectl create secret generic db --from-literal=DB_PASSWORD=hunter2",
         ):
             with self.subTest(text=text):
                 self.assert_redacted(text)
@@ -449,6 +453,35 @@ class TestAssignments(unittest.TestCase):
             f"DB_PASSWORD={self.MARKER}",
         )
 
+    def test_a_value_that_starts_like_code_after_a_string_is_empty(self):
+        # The quote after "=" may close a string, so what follows is code or
+        # the next item, not the value. A value that starts the same way is
+        # kept too, as docs/security.md says.
+        for text in (
+            'export PASSWORD=" ;hunter2"',
+            'export PASSWORD=" &hunter2"',
+            'export PASSWORD=") hunter2"',
+            'export PASSWORD=", hunter2"',
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+
+    def test_yaml_values_on_other_lines_are_kept(self):
+        # A block scalar header, null or an alias puts the value elsewhere:
+        # the marker would replace the header and leave the value.
+        for text in (
+            "  DB_PASSWORD: |\n    <set in CI>",
+            "  DB_PASSWORD: |-\n    <set in CI>",
+            "  DB_PASSWORD: >-\n    <set in CI>",
+            "  DB_PASSWORD: >+2\n      <set in CI>",
+            "  DB_PASSWORD: | # rotated\n    <set in CI>",
+            "  DB_PASSWORD: ~",
+            "  DB_PASSWORD: *db_password",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+        self.assert_redacted("  DB_PASSWORD: hunter2\n  DB_HOST: db")
+
     def test_long_names(self):
         self.assert_redacted("A" * 122 + "_TOKEN=hunter2")
         self.assert_kept("A" * 123 + "_TOKEN=hunter2")
@@ -468,6 +501,8 @@ class TestAssignments(unittest.TestCase):
             "SORT_KEY=name",
             "SESSION_ID=abc",
             "keyId=7",
+            # git config --list: the ID of a public key.
+            "user.name=Ann\nuser.signingkey=ABCDEF0123456789\ncommit.gpgsign=true",
         ):
             with self.subTest(text=text):
                 self.assert_kept(text)
@@ -481,9 +516,19 @@ class TestAssignments(unittest.TestCase):
             "TOKEN=${TOKEN}",
             "TOKEN=$(gh auth token) gh pr list",
             'export GH_TOKEN="${GH_TOKEN:-$(gh auth token)}"',
+            "export GH_TOKEN=${GH_TOKEN:-$(gh auth token)}",
             "TOKEN=${TOKEN:-}",
             "TOKEN=${TOKEN:-${OTHER}}",
             "TOKEN=${TOKEN:?}",
+            "TOKEN=${TOKEN:?missing token}",
+            'TOKEN="${TOKEN:?TOKEN is required}"',
+            'log.debug("API_KEY=%s", key)',
+            '"TOKEN=%(token)s SECRET=%r" % args',
+            "TOKEN=%d",
+            "API_KEY=os.environ['API_KEY']",
+            "API_KEY=os.environ.get('API_KEY')",
+            'API_KEY=os.getenv("API_KEY")',
+            "const TOKEN=process.env.TOKEN",
             "TOKEN=`cat token.txt`",
             "TOKEN=<your-token>",
             "TOKEN=%TOKEN%",
@@ -518,6 +563,7 @@ class TestAssignments(unittest.TestCase):
             "${TOKEN=default}",
             # A quote after the "=" closes a string that opened before it.
             'print("export TOKEN=" + token)',
+            'TOKEN=" + hunter2',
             'cmd = "--env=API_TOKEN=" + token',
             '"PATH=/bin\\nAPI_KEY=" + key + "\\n"',
             '{"cmd": "export API_TOKEN=", "next": "x"}',
@@ -1611,6 +1657,8 @@ class TestPatternCost(unittest.TestCase):
             "mapping indentation": ("\n" + " " * 120 + "A_TOKEN: x") * (n // 131),
             "mapping names after spaces": (" " * 127 + "A_TOKEN: x") * (n // 137),
             ": run": ":" * n,
+            "nested parameter defaults": "TOKEN=" + "${a:-" * (n // 5),
+            "quoted parameter defaults": 'TOKEN="' + "${a:-" * (n // 5),
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -1641,6 +1689,7 @@ class TestPatternCost(unittest.TestCase):
             "single-quoted assignment value": "TOKEN='" + "a" * 320_000,
             "mapping value": "TOKEN: " + "a" * 320_000,
             "mapping value with spaces": "TOKEN: a" + " " * 320_000,
+            "parameter defaults": "TOKEN=" + "${a:-" * 64_000,
         }
         for name, text in shapes.items():
             with self.subTest(name):
