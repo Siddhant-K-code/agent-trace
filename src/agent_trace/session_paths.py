@@ -109,7 +109,11 @@ def _relative_to(value: str, cwd: str, *, windows: bool) -> str | None:
     )
     if not same_root:
         return None
-    relative = path_module.relpath(value, cwd)
+    try:
+        relative = path_module.relpath(value, cwd)
+    except ValueError:
+        # On Windows, a reserved name such as C:\repo\nul is on no drive.
+        return None
     return relative.replace("\\", "/") if windows else relative
 
 

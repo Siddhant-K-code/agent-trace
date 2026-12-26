@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -44,6 +45,12 @@ class TestSessionPaths(unittest.TestCase):
         self.assertEqual(cwd_forms("/tmp/a"), ("/tmp/a", "/private/tmp/a"))
         self.assertEqual(cwd_forms("/work/repo"), ("/work/repo",))
         self.assertEqual(cwd_forms(""), ())
+
+    def test_normalise_path_keeps_a_reserved_windows_name(self):
+        # Windows puts C:\repo\nul on the mount \\.\nul, so relpath raises.
+        error = ValueError("path is on mount")
+        with mock.patch("ntpath.relpath", side_effect=error):
+            self.assertEqual(normalise_path("C:\\repo\\nul", "C:\\repo"), "C:/repo/nul")
 
     def test_normalise_path(self):
         cwd = "/private/tmp/atdemo"
