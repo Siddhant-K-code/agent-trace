@@ -723,6 +723,18 @@ class TestKeyFallback(LoginCase):
                     self.assertNotIn(pasted, out + err)
                 self.assertFalse(self.push.exists())
 
+    def test_end_of_input_at_the_key_prompt(self):
+        url = start_stub(self, 404, {"error": {"code": "not_found", "request_id": "r"}})
+
+        def end_of_input(prompt):
+            raise EOFError
+
+        code, out, err = self.login(url, "--yes", secret=end_of_input)
+        self.assertEqual(code, 1)
+        # The error starts on a line of its own, after the prompt.
+        self.assertEqual(err, "\nError: no key given.\nNothing was saved.\n")
+        self.assertFalse(self.push.exists())
+
     def test_ctrl_c_at_the_key_prompt(self):
         url = f"http://127.0.0.1:{start_server(self)}"
 

@@ -811,6 +811,8 @@ def run_login(
         return EXIT_INTERRUPTED
     except (EOFError, LoginError) as exc:
         if isinstance(exc, EOFError):
+            # End of input at the key prompt, which has no line break yet.
+            err.write("\n")
             exc = LoginError("no key given")
         err.write(f"Error: {exc}.\n")
         if exc.code != EXIT_USAGE:
