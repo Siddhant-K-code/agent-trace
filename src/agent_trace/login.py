@@ -832,9 +832,15 @@ def run_logout(args: argparse.Namespace) -> int:
     path = push_file()
     not_logged_in = "Not logged in: this machine has no saved key.\n"
     try:
-        if not path.exists() and not path.is_symlink():
+        # Path.exists raises PermissionError on Python 3.10 and returns False
+        # on later ones; lstat tells "no file" from "cannot look" on each.
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
             out.write(not_logged_in)
             return 0
+        except OSError as exc:
+            raise LoginError(f"could not read {inert(path)}: {inert(exc)}") from None
         with _locked(path, "agent-strace logout"):
             try:
                 data = read_push_file(path)

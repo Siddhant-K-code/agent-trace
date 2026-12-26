@@ -912,6 +912,25 @@ class TestLogout(LoginCase):
         self.assertEqual(out.splitlines()[0], f"Logged out: removed this machine's key from {self.push}.")
         self.assertFalse(self.push.exists())
 
+    @unittest.skipUnless(POSIX and os.geteuid() != 0, "needs POSIX modes and a user they apply to")
+    def test_a_directory_it_cannot_read_is_an_error(self):
+        self.push.parent.mkdir(mode=0o700)
+        self.push.write_text(json.dumps({"version": 1, "endpoint": self.url, "key": CREDENTIAL}))
+        os.chmod(self.push.parent, 0)
+        self.addCleanup(os.chmod, self.push.parent, 0o700)
+        with no_network() as attempts:
+            logout = self.logout()
+            login_result = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual((attempts, self.requests), ([], []))
+        code, out, err = logout
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, rf"^Error: could not read {re.escape(str(self.push))}: .*Permission denied.*\.\n$")
+        code, out, err = login_result
+        self.assertEqual(code, 1)
+        self.assertRegex(err, rf"^Error: could not lock {re.escape(str(self.push))}: .*Permission denied")
+        os.chmod(self.push.parent, 0o700)
+        self.assertEqual(json.loads(self.push.read_text())["key"], CREDENTIAL)
+
     def test_not_logged_in_creates_nothing(self):
         code, out, err = self.logout()
         self.assertEqual((code, out, err), (0, "Not logged in: this machine has no saved key.\n", ""))

@@ -1348,7 +1348,8 @@ file when there are none. It sends no request, so the collector accepts the
 key until it is revoked there. A `push.json` that cannot be read is
 removed. Without a saved key, it prints
 `Not logged in: this machine has no saved key.` and exits 0. It exits 1 when
-`push.json` is locked or a symlink, or cannot be written or removed.
+`~/.agent-strace` cannot be read, or `push.json` is locked or a symlink, or
+cannot be written or removed.
 
 ---
 
