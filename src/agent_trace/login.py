@@ -120,9 +120,12 @@ def _private_directory(directory: Path) -> None:
     """Create *directory* with mode 0700, or set it to 0700 when others can read it."""
     if directory.is_symlink():
         raise LoginError(f"refusing to write the key into a symlinked directory: {inert(directory)}")
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name != "nt" and stat.S_IMODE(directory.stat().st_mode) & 0o077:
-        os.chmod(directory, 0o700)
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name != "nt" and stat.S_IMODE(directory.stat().st_mode) & 0o077:
+            os.chmod(directory, 0o700)
+    except OSError as exc:
+        raise LoginError(f"could not use {inert(directory)}: {inert(exc)}") from None
 
 
 def _locked(path: Path, command: str) -> contextlib.ExitStack:
@@ -141,6 +144,8 @@ def _locked(path: Path, command: str) -> contextlib.ExitStack:
             f"another agent-strace login or logout is using {inert(path)}; "
             f"run {command} again when it ends"
         ) from None
+    except OSError as exc:
+        raise LoginError(f"could not lock {inert(path)}: {inert(exc)}") from None
     return stack
 
 

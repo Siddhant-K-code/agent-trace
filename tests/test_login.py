@@ -12,6 +12,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -662,6 +663,36 @@ class TestPushFile(LoginCase):
         self.assertIn("refusing to read a symlinked", err)
         self.assertEqual(target.read_text(), "{}")
         self.assertEqual(self.requests, [])
+
+
+    def test_a_file_in_place_of_the_directory_stops_login(self):
+        self.push.parent.write_text("not a directory")
+        with no_network() as attempts:
+            code, out, err = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual((code, attempts, self.requests), (1, [], []))
+        self.assertRegex(
+            err, rf"^Error: could not use {re.escape(str(self.push.parent))}: .+\.\nNothing was saved\.\n$",
+        )
+        self.assertEqual(self.push.parent.read_text(), "not a directory")
+
+    def test_a_symlinked_lock_stops_login_and_logout(self):
+        self.push.parent.mkdir(mode=0o700)
+        target = self.root / "elsewhere.lock"
+        target.write_text("")
+        (self.push.parent / "push.json.lock").symlink_to(target)
+        could_not_lock = rf"^Error: could not lock {re.escape(str(self.push))}: .+\.\n"
+        with no_network() as attempts:
+            code, out, err = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+            self.assertEqual(code, 1)
+            self.assertRegex(err, could_not_lock + r"Nothing was saved\.\n$")
+            self.assertFalse(self.push.exists())
+            self.push.write_text('{"key": "ast_old_key"}')
+            code, out, err = self.logout()
+            self.assertEqual(code, 1)
+            self.assertRegex(err, could_not_lock + "$")
+        self.assertEqual((attempts, self.requests), ([], []))
+        self.assertEqual(self.push.read_text(), '{"key": "ast_old_key"}')
+        self.assertEqual(target.read_text(), "")
 
 
 class TestLock(LoginCase):
