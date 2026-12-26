@@ -2,6 +2,9 @@
 
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,8 +27,12 @@ from agent_trace.store import TraceStore
 
 try:
     import _escapes
+    from _no_telemetry import without_telemetry
 except ImportError:
     from tests import _escapes
+    from tests._no_telemetry import without_telemetry
+
+_SRC = Path(__file__).resolve().parents[1] / "src"
 
 
 def _make_event(event_type: EventType, ts: float, session_id: str, **data) -> TraceEvent:
@@ -374,6 +381,17 @@ class TestEveryEditToolIsAFileWrite(unittest.TestCase):
             [("Write src/a.py", "allowed", False), ("Write .env", "denied", True)],
         )
 
+    def test_every_patch_shape_is_checked_for_each_file(self):
+        denied = [("Write src/a.py", "allowed", False), ("Write .env", "denied", True)]
+        cases = (
+            ("apply_patch command list", "apply_patch", {"command": ["apply_patch", self.PATCH]}),
+            ("apply_patch patchText", "apply_patch", {"patchText": self.PATCH}),
+            ("OpenCode patch tool", "patch", {"patchText": self.PATCH}),
+        )
+        for label, tool_name, arguments in cases:
+            with self.subTest(label):
+                self.assertEqual(self._entries_for(tool_name, arguments), denied)
+
     def test_both_ends_of_a_move_are_checked(self):
         patch = "*** Begin Patch\n*** Update File: src/a.py\n*** Move to: .env\n*** End Patch"
         self.assertEqual(
@@ -403,6 +421,50 @@ class TestEveryEditToolIsAFileWrite(unittest.TestCase):
             self._entries("str_replace_based_edit_tool", command="view", path=".env"),
             [("Tool: str_replace_based_edit_tool", "no_policy", False)],
         )
+
+
+class TestAuditCommandChecksOpenCodePatches(unittest.TestCase):
+    """``agent-strace audit`` applies files.write.deny to OpenCode's patch tool."""
+
+    PATCH = (
+        "*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n"
+        "*** Update File: .github/workflows/ci.yml\n@@\n-x\n+y\n*** End Patch\n"
+    )
+
+    def test_a_denied_file_in_an_opencode_patch_fails_the_audit(self):
+        session = "e4e4e4e4e4e4e4e4"
+        with tempfile.TemporaryDirectory() as tmp:
+            traces = Path(tmp) / "traces"
+            store = TraceStore(str(traces), redact=False)
+            store.create_session(SessionMeta(session_id=session, agent_name="opencode", started_at=0.0))
+            # The shape the OpenCode plugin records: tool_name is event.tool
+            # and the arguments are event.input.
+            for event_type, data in (
+                (EventType.SESSION_START, {"provider": "opencode", "cwd": "/work/repo"}),
+                (EventType.TOOL_CALL, {"tool_name": "patch", "tool_use_id": "p1",
+                                       "arguments": {"patchText": self.PATCH}}),
+                (EventType.TOOL_RESULT, {"tool_name": "patch", "tool_use_id": "p1", "result": "Success"}),
+                (EventType.SESSION_END, {}),
+            ):
+                store.append_event(session, _make_event(event_type, 1.0, session, **data))
+            policy = _write_policy({"files": {"write": {"deny": [".env"]}}}, tmp)
+            env = without_telemetry({
+                key: value for key, value in os.environ.items()
+                if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
+            })
+            env["HOME"] = tmp
+            env["PYTHONPATH"] = os.pathsep.join(
+                item for item in (str(_SRC), env.get("PYTHONPATH", "")) if item
+            )
+            result = subprocess.run(
+                [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(traces),
+                 "audit", session, "--policy", policy],
+                capture_output=True, text=True, encoding="utf-8", env=env, cwd=tmp, timeout=120,
+            )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Write .env", result.stdout)
+        self.assertIn("Write .github/workflows/ci.yml", result.stdout)
+        self.assertNotIn("No violations found", result.stdout)
 
 
 class TestNetworkAccessCheck(unittest.TestCase):

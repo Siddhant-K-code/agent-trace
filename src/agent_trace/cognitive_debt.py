@@ -35,6 +35,7 @@ from .event_data import (
     PATH_KEYS,
     is_edit,
     patch_paths,
+    patch_texts,
     require_object_event_data,
     tool_arguments,
 )
@@ -586,8 +587,6 @@ _EDIT_PAIRS = (
     ("old_text", "new_text"),
     ("oldText", "newText"),
 )
-# Argument keys that can hold apply_patch text.
-_PATCH_TEXT_KEYS = ("command", "input", "patch")
 # Event and argument keys that can hold a unified diff.
 _DIFF_KEYS = ("diff", "patch")
 _PATCH_SECTION = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.*)$")
@@ -702,9 +701,8 @@ def _patch_sections(text: str) -> list[tuple[str, int, bool]]:
 
 
 def _patch_text(args: Mapping[str, Any], raw: str | None) -> str | None:
-    candidates = [args.get(key) for key in _PATCH_TEXT_KEYS]
-    candidates.append(raw)
-    for value in candidates:
+    """Return the first patch text (see :func:`patch_texts`) that names a file."""
+    for value in (*patch_texts(args), raw):
         if isinstance(value, str) and patch_paths(value):
             return value
     return None

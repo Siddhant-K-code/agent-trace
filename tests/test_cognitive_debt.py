@@ -594,6 +594,20 @@ class TestAgentWrittenLines(unittest.TestCase):
         self.assertEqual(_coverage([codex]), expected)
         self.assertEqual(_coverage([raw]), expected)
 
+    def test_opencode_patch_and_a_list_command_count_each_file(self):
+        patch_text = (
+            "*** Begin Patch\n*** Add File: new.py\n+one\n+two\n"
+            "*** Update File: changed.py\n@@\n-old\n+new\n*** End Patch\n"
+        )
+        cases = (
+            ("OpenCode patch tool", _call("patch", {"patchText": patch_text})),
+            ("apply_patch patchText", _call("apply_patch", {"patchText": patch_text})),
+            ("apply_patch command list", _call("apply_patch", {"command": ["apply_patch", patch_text]})),
+        )
+        for label, event in cases:
+            with self.subTest(label):
+                self.assertEqual(_coverage([event]), ({"new.py": 2, "changed.py": 1}, 0))
+
     def test_cursor_file_write_counts_its_edits(self):
         event = TraceEvent(
             event_type=EventType.FILE_WRITE,

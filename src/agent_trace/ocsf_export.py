@@ -39,13 +39,14 @@ from typing import Any
 from . import __version__
 from .correlation import correlate_tool_events
 from .event_data import (
-    PATCH_TEXT_KEYS,
+    PATCH_TOOLS,
     edited_paths,
     event_arguments,
     event_id_of,
     event_paths,
     is_edit,
     is_editor_view,
+    patch_texts,
     str_field,
     tool_arguments,
 )
@@ -175,10 +176,10 @@ def _file(path: str, cwd: str) -> dict[str, Any]:
 
 
 def _patch_changes(event: TraceEvent) -> dict[str, tuple[int, str]]:
-    """Return ``{path: (activity, path it moves to or "")}`` for an ``apply_patch`` call."""
+    """Return ``{path: (activity, path it moves to or "")}`` for a PATCH_TOOLS call."""
     args, raw = tool_arguments(event)
     changes: dict[str, tuple[int, str]] = {}
-    for text in (raw, *(args.get(key) for key in PATCH_TEXT_KEYS)):
+    for text in (raw, *patch_texts(args)):
         path = ""
         for line in text.splitlines() if isinstance(text, str) else ():
             if match := _PATCH_FILE.fullmatch(line):
@@ -229,7 +230,7 @@ def _file_actions(event: TraceEvent) -> list[tuple[int, str, str]]:
         return [(_READ, path, "") for path in event_paths(event)[:1]]
     tool = str_field(event.data, "tool_name").strip().lower()
     if is_edit(event):
-        if tool == "apply_patch":
+        if tool in PATCH_TOOLS:
             changes = _patch_changes(event)
             targets = {moved_to for _, moved_to in changes.values()}
             actions = []

@@ -69,7 +69,7 @@ Each write counts the lines it adds:
 | An `edits` list of old and new pairs | The sum over the pairs | Claude Code `MultiEdit`, Cursor `afterFileEdit` |
 | `expected_replacements` above 1 | The pair's lines times that number | Gemini CLI `replace` |
 | `replacement` with no old and new pair | Every line | |
-| `apply_patch` text, as the arguments or in `command`, `input` or `patch` | `+` lines per file; a `*** Delete File:` section counts nothing; `*** Move to:` counts under the new name | Codex, Copilot CLI `apply_patch` |
+| `apply_patch` text, as the arguments or in `command`, `input`, `patch` or `patchText` (a string, or a list of strings such as `["apply_patch", "<patch>"]`) | `+` lines per file; a `*** Delete File:` section counts nothing; `*** Move to:` counts under the new name | Codex, Copilot CLI `apply_patch`, OpenCode `patch` |
 | A unified diff in `diff` or `patch` | `+` lines, without `+++` headers | |
 | `delete_file`, or `NotebookEdit` with `edit_mode: delete` | Nothing | |
 | No content recorded | 1 line | Imported Codex `apply_patch`, older Cursor traces |

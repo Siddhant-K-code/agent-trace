@@ -213,6 +213,24 @@ class TestClasses(OcsfCase):
         self.assertEqual(len(set(uids)), 4)
         self.assertEqual({r["metadata"]["original_event_uid"] for r in records}, {"event-1"})
 
+    def test_every_patch_shape_has_a_record_for_each_file(self):
+        self.start(attribution={"working_dir": "/srv/app"})
+        # OpenCode's patch tool, then apply_patch with patchText and with a list command.
+        self.call("patch", {"patchText": PATCH})
+        self.call("apply_patch", {"patchText": PATCH})
+        self.call("apply_patch", {"command": ["apply_patch", PATCH]})
+        records, _ = self.export()
+        self.assertEqual(
+            [(r["activity_name"], r["file"]["path"], r.get("file_result", {}).get("path"))
+             for r in records],
+            [
+                ("Create", "/srv/app/added.py", None),
+                ("Rename", "/srv/app/old.py", "/srv/app/new.py"),
+                ("Update", "/etc/app.conf", None),
+                ("Delete", "/srv/app/gone.py", None),
+            ] * 3,
+        )
+
     def test_recorded_codex_changes_have_their_activity(self):
         self.start()
         self.call("apply_patch", {"changes": {

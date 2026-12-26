@@ -27,6 +27,7 @@ from .correlation import correlate_tool_events
 from .cost import cost_inputs_captured, estimate_cost
 from .entire_checkpoint import EntireCheckpointError
 from .event_data import (
+    PATCH_TOOLS,
     NonObjectEventDataError,
     UnusableTimestampError,
     patch_targets as _patch_targets,
@@ -130,9 +131,11 @@ def _path_from_event(event: TraceEvent) -> str:
 
 
 def _is_apply_patch(event: TraceEvent) -> bool:
+    """True for a call to a PATCH_TOOLS tool, such as ``apply_patch`` or
+    OpenCode's ``patch``."""
     return (
         event.event_type == EventType.TOOL_CALL
-        and str(event.data.get("tool_name", "")).lower() == "apply_patch"
+        and str(event.data.get("tool_name", "")).lower() in PATCH_TOOLS
     )
 
 
@@ -155,8 +158,9 @@ def _patch_refused(result: TraceEvent) -> bool:
 
 
 def _unapplied_patches(events: list[TraceEvent]) -> set[int]:
-    """Indexes of ``apply_patch`` calls whose one correlated result says the
-    patch failed or was declined, so it changed no file."""
+    """Indexes of patch calls (see :func:`_is_apply_patch`) whose one
+    correlated result says the patch failed or was declined, so it changed
+    no file."""
     if not any(map(_is_apply_patch, events)):
         return set()
     correlation = correlate_tool_events(events)
@@ -172,9 +176,9 @@ def _file_activity(
     """Return explicit file event ``(reads, writes, redundant reads)``.
 
     With ``cwd``, paths are made relative to it first, so ``/tmp/x/a.py``,
-    ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. An
-    ``apply_patch`` call writes every file it names, unless its result says
-    it failed or was declined.
+    ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. A patch call,
+    such as ``apply_patch`` or OpenCode's ``patch``, writes every file it
+    names, unless its result says it failed or was declined.
     """
     read_counts: Counter[str] = Counter()
     modified: set[str] = set()
