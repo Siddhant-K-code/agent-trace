@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import os
 import subprocess
 import sys
 import time
@@ -26,7 +27,8 @@ from .event_data import (
     str_field,
 )
 from .inert import inert
-from .models import EventType, usable_time
+from .models import EventType, usable_object, usable_text, usable_time
+from .session_paths import absolute_cwd, normalise_path, resolve_path
 from .store import TraceStore
 
 
@@ -81,6 +83,19 @@ def _git_user_email(repo: str) -> str:
         return ""
 
 
+def _repo_root(repo: str) -> str:
+    """Return the top level of ``repo``, or its own path when git finds none."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        root = result.stdout.strip()
+    except Exception:
+        root = ""
+    return root or os.path.abspath(repo)
+
+
 def _git_lines_changed(repo: str, path: str, since_ts: float) -> int:
     """Estimate lines changed in a file since a timestamp."""
     since = datetime.fromtimestamp(since_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -116,6 +131,20 @@ def _reading_minutes(lines: int) -> float:
 ONCALL_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL, EventType.FILE_WRITE})
 
 
+def _in_scope(path: str, scope_glob: str, repo_root: str, working_dir: str) -> bool:
+    """Return True if ``path`` matches as recorded or relative to either directory.
+
+    Claude Code records absolute paths, which a glob such as ``src/**`` cannot
+    match as they are. The session can have run in another worktree, or below
+    ``repo_root``.
+    """
+    resolved = resolve_path(path, absolute_cwd(working_dir))
+    candidates = (
+        path, normalise_path(resolved, repo_root), normalise_path(resolved, working_dir)
+    )
+    return any(fnmatch.fnmatch(candidate, scope_glob) for candidate in candidates)
+
+
 def analyse_oncall(
     store: TraceStore,
     rotation_start: str,
@@ -136,6 +165,8 @@ def analyse_oncall(
     all_metas = store.list_sessions()
     agent_modified: dict[str, tuple[float, str]] = {}  # path → (timestamp, session_id)
 
+    repo_root = _repo_root(repo) if scope_glob != "**" else ""
+
     sessions_scanned = 0
     for meta in all_metas:
         # A start that is not a usable time is in no window.
@@ -154,6 +185,7 @@ def analyse_oncall(
         require_usable_timestamps(
             events, event_types=ONCALL_DATA_EVENT_TYPES, session_id=meta.session_id
         )
+        working_dir = usable_text(usable_object(meta.attribution).get("working_dir"))
         for event in events:
             if event.event_type not in (EventType.TOOL_CALL, EventType.FILE_WRITE):
                 continue
@@ -167,7 +199,7 @@ def analyse_oncall(
                 if event.event_type != EventType.FILE_WRITE:
                     continue
             # Apply scope filter
-            if scope_glob != "**" and not fnmatch.fnmatch(path, scope_glob):
+            if scope_glob != "**" and not _in_scope(path, scope_glob, repo_root, working_dir):
                 continue
             # Keep the most recent modification
             existing_ts, _ = agent_modified.get(path, (0.0, ""))
