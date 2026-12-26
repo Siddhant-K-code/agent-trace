@@ -332,6 +332,10 @@ BAD_SESSION_REFUSALS = [
     _row("explain", BAD, event_type="file_write"),
     _row("export", BAD, "--format", "eu-ai-act", event_type="session_start"),
     _row("export", BAD, "--format", "eu-ai-act", "--output", "eu.json", event_type="user_prompt"),
+    _row("export", BAD, "--format", "atif", event_type="tool_call"),
+    _row("export", BAD, "--format", "atif", "--output", "s.atif.jsonl", event_type="tool_result"),
+    _row("export", BAD, "--format", "atif", "--anonymize", event_type="error"),
+    _row("export", BAD, "--format", "atif", event_type="file_read"),
     _row("oncall", "--rotation-start", "2026-01-01", event_type="file_write", named=True),
     _row("postmortem", BAD, event_type="error"),
     _row("pr-comment", BAD, "--dry-run", event_type="tool_call", named=True),
@@ -582,7 +586,8 @@ class TestCommandsRefuseUnusableTimestamps(TimestampCliTestCase):
             "PYTHONPATH": str(Path(agent_trace.__file__).resolve().parent.parent),
         })
         for argv, named in ((["explain", BAD], False), (["replay", BAD], False),
-                            (["compare", GOOD, BAD], True)):
+                            (["compare", GOOD, BAD], True),
+                            (["export", BAD, "--format", "atif"], False)):
             with self.subTest(argv=argv):
                 before = _tree_snapshot(root)
                 completed = subprocess.run(

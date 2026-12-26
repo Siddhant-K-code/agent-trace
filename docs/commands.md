@@ -1674,7 +1674,7 @@ its comments follow a redirect only to the same scheme, host and port.
 
 ### `export`
 ```
-agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|ocsf|aw-session|autofa]
+agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|ocsf|aw-session|autofa|atif]
                     [--endpoint URL] [--header 'NAME: VALUE'] [--service-name NAME]
                     [--protocol http/json|http/protobuf] [--agent-id ID]
                     [--include-subagents] [--anonymize] [--label pass|fail]
@@ -1770,6 +1770,25 @@ row; without it they are `unknown` and `gym`. The row holds prompts,
 responses, tool arguments and results as stored, after agent-strace's
 redaction, and AutoFA's discovery sends trace content to the model provider
 it is configured to use. Read the file before you share it.
+
+`--format atif` writes the session as an ATIF v2.0 trajectories document
+(Agent Trajectory Interchange Format, `.atif.jsonl`), to `--output` or to
+stdout, so a tool that reads ATIF can take the session directly. Prompts are
+`user` steps, each model turn is an `agent` step with its tool calls as
+actions and their results or errors as the actions' output, and errors that
+are not a tool's are `system` steps. A subagent recorded inside the session
+is a child trajectory. Times, token counts, costs, exit codes and failures
+are written only when the trace recorded them. Long values are cut to a
+preview so no line is over 15 MiB, and a session with a record that cannot
+fit 15 MiB even with every value cut is refused in one line. `--anonymize`
+anonymizes the session first, and `--include-subagents` is refused. Check a
+document with the official validator,
+`atif validate --strict session.atif.jsonl`. See
+[ATIF export](atif.md) for the mapping and the fields that do not map:
+
+```
+agent-strace export <session-id> --format atif --output session.atif.jsonl
+```
 
 `--format otlp-genai` writes OTLP/HTTP JSON that follows the OpenTelemetry
 GenAI semantic conventions, with additive OpenInference attributes: an
@@ -4722,7 +4741,7 @@ array data`.
 These commands refuse such sessions: `a2a-tree`, `audit`, `budget-report`,
 `cognitive-debt`, `compaction`, `compare`, `compliance export`,
 `context-score --file`, `cost`, `dashboard --trend`, `diff`, `explain`,
-`export` with `--format otlp`, `otlp-genai`, `temporal`, `eu-ai-act`, or `ocsf`
+`export` with `--format otlp`, `otlp-genai`, `temporal`, `eu-ai-act`, `ocsf`, or `atif`
 or with `--backend`, `inflation`, `lint`, `mcp-scan --session`, `oncall`, `optimize`,
 `policy generate`, `postmortem`, `pr-comment`, `replay`, `sample`, `share`,
 `standup`, `stats`, `team-report`, `tenant report`, `timeline`, `token-budget`,
@@ -4847,7 +4866,7 @@ Commands that read more than one session name the session, for example
 seconds: event 3 of 7 (tool_call) has an array timestamp`.
 
 These commands check every event of the session: `annotate --at`, `compare`,
-`cost`, `diff`, `explain`, `export --format eu-ai-act` and `ocsf`, `postmortem`,
+`cost`, `diff`, `explain`, `export --format eu-ai-act`, `ocsf` and `atif`, `postmortem`,
 `pr-comment`, `replay`, `review`, `share` without `--assignment`, `standup`,
 `tenant report`, and `timeline`. `cost --tenant` checks each session it
 prices. `replay` checks every event even when `--filter` or `--limit` hides
