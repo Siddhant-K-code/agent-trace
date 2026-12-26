@@ -2822,6 +2822,24 @@ class TestDuplicateSafeEvents(_ContractServerCase):
         listed = self.request("GET", "/sessions", self.contract)[2]
         self.assertNotIn("event_count", listed[0])
 
+    def test_counts_an_older_collector_stored_are_not_listed(self):
+        # Before this change POST /sessions stored every field of its body, so
+        # an older collector's meta.json can hold event_count and max_seq.
+        self.store.create_session(SessionMeta(session_id="old", started_at=1767225600))
+        meta_file = Path(self.tmpdir) / "old" / "meta.json"
+        record = json.loads(meta_file.read_text(encoding="utf-8"))
+        record.update(event_count=99, max_seq=99)
+        meta_file.write_text(json.dumps(record), encoding="utf-8")
+        status, _, listed = self.request("GET", "/sessions", self.contract)
+        self.assertEqual(status, 200)
+        (entry,) = [item for item in listed if item["session_id"] == "old"]
+        self.assertEqual(entry["started_at"], 1767225600)
+        self.assertNotIn("event_count", entry)
+        self.assertNotIn("max_seq", entry)
+        self.assertEqual(self.counts("old"), (0, 0))
+        # The stored file keeps them as sent.
+        self.assertEqual(json.loads(meta_file.read_text(encoding="utf-8"))["event_count"], 99)
+
     def test_counts_by_id_prefix(self):
         self.post_events(_ndjson(_seq_record("prefixed-session", 7)))
         status, _, body = self.request("GET", "/sessions/prefixed", self.contract)

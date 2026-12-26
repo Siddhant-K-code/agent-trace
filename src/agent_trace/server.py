@@ -87,7 +87,8 @@ _UPDATABLE_META_FIELDS = frozenset(
 ) - {"session_id", "tenant_id"}
 
 # GET /sessions/<id> computes these from the stored events, so POST /sessions
-# does not store them.
+# does not store them, and GET /sessions leaves out the ones an older
+# collector stored from a POST /sessions body.
 _COUNT_FIELDS = ("event_count", "max_seq")
 
 
@@ -931,6 +932,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
         if path == "/sessions":
             sessions = self.store.list_sessions()
             data = [json.loads(m.to_json()) for m in sessions]
+            for entry in data:
+                for name in _COUNT_FIELDS:
+                    entry.pop(name, None)
             self._send_json(200, data)
             return
 

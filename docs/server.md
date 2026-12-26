@@ -289,7 +289,8 @@ accepted. A repeat never tags an untagged session with its `tenant_id`.
 
 A client compares them with its own file to confirm an upload. `POST /sessions`
 does not store `event_count` or `max_seq` from its body, and `GET /sessions`
-does not list them. When `events.ndjson` is a symlink or not a regular file,
+does not list them, not even for a session whose `meta.json` holds them
+because an older collector stored them from a `POST /sessions` body. When `events.ndjson` is a symlink or not a regular file,
 `GET /sessions/<id>` answers 400 (`session_unreadable`); when the collector
 cannot read it, 500 with `the collector could not read the session`, and the
 cause goes to stderr.
