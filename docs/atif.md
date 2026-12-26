@@ -150,12 +150,28 @@ found in the trace.
   JSON keeps its head: the first characters of a text, or the first members
   and items of an object, with the one that does not fit cut the same way.
   Error messages, compaction summaries and shell commands are cut the same
-  way. A step whose record would still be over 8 MiB, such as one with many
-  large results, has its values cut further: values under an equal share of
-  the step keep their size, and the rest split what is left. Each cut value
-  gets `modified_fields["<field>"].truncation` with `strategy` `head` and its
-  `original_bytes`, which is left out when capture had already cut the value.
-  The summary counts the values cut.
+  way. Each cut value gets `modified_fields["<field>"].truncation` with
+  `strategy` `head` and its `original_bytes`. `original_bytes` is left out
+  for arguments or a result that capture had already cut, whose action has a
+  `truncation` entry under `arguments` or `output`: the stored copy is not
+  the original, so the original size is not known. The summary counts the
+  values cut.
+- **Line limit**: no line of the document is over 15 MiB. A step whose
+  record would be over 15 MiB, such as one with many large results, has its
+  values cut further: all to at most one preview size, the largest that
+  fits, down to an empty text or object. A value is kept whole when cutting
+  it would not save more than its `truncation` entry adds. A record that
+  would be over 15 MiB even with every value cut is not written. Such a
+  record is a step with tens of thousands of actions, whose IDs, names and
+  times alone take that much. The export then stops with one line and
+  writes nothing:
+
+  ```
+  Error: session cannot be written as ATIF: step 2 of the session's trajectory, with 80000 actions, would be 22.1 MiB even with every value cut, over the 15 MiB limit for one line
+  ```
+
+  The export does not split a step to make it fit, as SPEC.md puts events
+  that share a `response_id` in one step.
 
 Fields ATIF has no place for are under the `extensions` key
 `io.github.siddhant-k-code.agent-trace`: the `exporter_version` and, with

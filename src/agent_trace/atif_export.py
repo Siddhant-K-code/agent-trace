@@ -35,8 +35,10 @@ it.
 
 ATIF readers must take lines of at least 16 MiB. A text, data object or
 arguments object over MAX_INLINE_BYTES of JSON keeps a preview of its own
-type, and the values of a step whose record would be over MAX_STEP_BYTES are
-cut further, each with a ``truncation`` entry in ``modified_fields``.
+type, and the values of a step whose record would be over MAX_RECORD_BYTES
+are cut further, each with a ``truncation`` entry in ``modified_fields``. No
+line is over MAX_RECORD_BYTES: a record that would be over it even with every
+value cut raises RecordTooLarge, and nothing is written.
 """
 
 from __future__ import annotations
@@ -72,10 +74,10 @@ EXTENSION_NAMESPACE = "io.github.siddhant-k-code.agent-trace"
 # A text, data object or arguments object longer than this many bytes of
 # JSON is cut to a preview of its own type (SPEC.md Field Modifications rule 3).
 MAX_INLINE_BYTES = 1024 * 1024
-# Each step record is kept under this many bytes by cutting its values
-# further. ATIF readers must take lines of at least 16 MiB, and one step can
-# hold many outputs.
-MAX_STEP_BYTES = 8 * 1024 * 1024
+# No record line is over this many bytes, under the 16 MiB every ATIF reader
+# must take. A step over it has its values cut further, and a record that is
+# over it even with every value cut is refused (RecordTooLarge).
+MAX_RECORD_BYTES = 15 * 1024 * 1024
 SUBAGENT_REASON = "subagent"
 
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
@@ -87,10 +89,6 @@ _UNTIMED = frozenset({"inferred", "untimed"})
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 # Deeper values are replaced, so json.dumps never hits the recursion limit.
 _MAX_DEPTH = 200
-# A cut value keeps at least this many bytes, so its preview still shows something.
-_MIN_PREVIEW_BYTES = 256
-# The most a truncation entry adds to a record, kept free in the step budget.
-_TRUNCATION_ENTRY_BYTES = 128
 # A JSON preview follows the cut this many levels down, then ends there.
 _PREVIEW_DEPTH = 32
 # Returned by _json_head when not even an empty value of the type fits.
@@ -448,39 +446,41 @@ def _json_head(value: Any, budget: int, depth: int = 0) -> Any:
     return _NOTHING
 
 
-def _share(sizes: Sequence[int], room: int) -> list[int]:
-    """Split ``room`` bytes over values of ``sizes``.
-
-    Values smaller than an equal share keep their size, and the rest split
-    what is left equally.
-    """
-    caps = list(sizes)
-    order = sorted(range(len(sizes)), key=sizes.__getitem__)
-    left = room
-    for rank, index in enumerate(order):
-        caps[index] = min(sizes[index], left // (len(order) - rank))
-        left -= caps[index]
-    return caps
+class RecordTooLarge(ValueError):
+    """A record of the document would be over MAX_RECORD_BYTES even with every value cut."""
 
 
-_Slot = tuple[dict[str, Any], str, dict[str, Any], str]
+class _DoesNotFit(Exception):
+    def __init__(self, size: int) -> None:
+        super().__init__(size)
+        self.size = size
 
 
-def _part_slots(part: dict[str, Any]) -> list[_Slot]:
+# A value the export may cut: (owner, key, holder, name, cut_at_capture).
+# ``holder[name]`` is the value, and ``owner["modified_fields"][key]``
+# records the cut, keyed by the local field path as SPEC.md asks.
+# ``cut_at_capture`` is true when the stored value is itself a cut copy, so
+# its size is not the original's.
+_Slot = tuple[dict[str, Any], str, dict[str, Any], str, bool]
+# What a "modified_fields" object adds to an owner that has none: ,"modified_fields":{}
+_MODIFIED_FIELDS_BYTES = len(',"modified_fields":{}')
+
+
+def _cut_at_capture(action: dict[str, Any], key: str) -> bool:
+    return "truncation" in action.get("modified_fields", {}).get(key, {})
+
+
+def _part_slots(part: dict[str, Any], cut_at_capture: bool = False) -> list[_Slot]:
     kind = part.get("type")
     if kind in ("text", "data"):
-        return [(part, kind, part, kind)]
+        return [(part, kind, part, kind, cut_at_capture)]
     if kind == "reasoning":
-        return [(part, "reasoning.text", part["reasoning"], "text")]
+        return [(part, "reasoning.text", part["reasoning"], "text", cut_at_capture)]
     return []
 
 
 def _step_slots(step: dict[str, Any]) -> list[_Slot]:
-    """Return the values a step may have cut, as (owner, key, holder, name).
-
-    ``holder[name]`` is the value, and ``owner["modified_fields"][key]``
-    records the cut, keyed by the local field path as SPEC.md asks.
-    """
+    """Return the values a step may have cut."""
     slots: list[_Slot] = []
     for part in step.get("content", []):
         slots.extend(_part_slots(part))
@@ -488,54 +488,92 @@ def _step_slots(step: dict[str, Any]) -> list[_Slot]:
         holder = step.get(key)
         name = "summary" if key == "compaction" else "message"
         if isinstance(holder, dict) and isinstance(holder.get(name), str):
-            slots.append((step, f"{key}.{name}", holder, name))
+            slots.append((step, f"{key}.{name}", holder, name, False))
     for action in step.get("actions", []):
         if isinstance(action.get("arguments"), dict):
-            slots.append((action, "arguments", action, "arguments"))
+            slots.append((action, "arguments", action, "arguments",
+                          _cut_at_capture(action, "arguments")))
+        # A result that capture cut has a truncation entry under "output".
+        output_cut = _cut_at_capture(action, "output")
         for part in action.get("output", []):
-            slots.extend(_part_slots(part))
+            slots.extend(_part_slots(part, output_cut))
         error = action.get("error")
         if isinstance(error, dict) and isinstance(error.get("message"), str):
-            slots.append((action, "error.message", error, "message"))
+            slots.append((action, "error.message", error, "message", False))
         shell = action.get("canonical", {}).get("shell_command")
         if isinstance(shell, dict) and isinstance(shell.get("command"), str):
-            slots.append((action, "canonical.shell_command.command", shell, "command"))
+            slots.append((action, "canonical.shell_command.command", shell, "command", False))
     return slots
+
+
+def _truncation(value: Any, size: int, cut_at_capture: bool) -> dict[str, Any]:
+    if cut_at_capture:
+        return {"strategy": "head"}
+    original = len(value.encode("utf-8")) if isinstance(value, str) else size
+    return {"original_bytes": original, "strategy": "head"}
+
+
+def _entry_bytes(slot: _Slot, value: Any, size: int) -> int:
+    """Return at most what recording a cut of ``value`` adds to the record."""
+    owner, key, _, _, cut_at_capture = slot
+    entry = _size(key) + 1 + _size({"truncation": _truncation(value, size, cut_at_capture)}) + 1
+    return entry + (0 if "modified_fields" in owner else _MODIFIED_FIELDS_BYTES)
 
 
 def _fit(record: dict[str, Any], slots: Sequence[_Slot], limit: int) -> int:
     """Cut the values in ``slots`` so each fits MAX_INLINE_BYTES and ``record``
     fits ``limit`` bytes of JSON; return how many values were cut.
 
-    A cut value keeps a valid head of its own type and gets a ``truncation``
-    entry in its owner's ``modified_fields``, with the value's original size
-    unless capture had already cut it.
+    A value over MAX_INLINE_BYTES is cut to at most that. If the record is
+    still over ``limit``, every value is cut to at most one preview size L,
+    the largest that fits, down to an empty string or object. A value is
+    kept whole when cutting it to L would not save more than its truncation
+    entry adds. Each cut value keeps a valid head of its own type and gets a
+    ``truncation`` entry in its owner's ``modified_fields``, with the value's
+    original size unless capture had already cut it. Raises ``_DoesNotFit``
+    when the record is over ``limit`` even with every value cut, and writes
+    nothing to the record then.
     """
-    if not slots:
-        return 0
-    sizes = [_size(holder[name]) for _, _, holder, name in slots]
-    caps = [min(size, MAX_INLINE_BYTES) for size in sizes]
-    reserve = _TRUNCATION_ENTRY_BYTES * len(slots)
+    values = [holder[name] for _, _, holder, name, _ in slots]
+    sizes = [_size(value) for value in values]
+    entries = [_entry_bytes(slot, value, size) for slot, value, size in zip(slots, values, sizes)]
     overhead = _size(record) - sum(sizes)
-    if overhead + sum(caps) + reserve > limit:
-        caps = _share(caps, max(limit - overhead - reserve, 0))
+
+    def total(level: int) -> int:
+        # A value cut to ``level`` costs the level plus its entry.
+        return overhead + sum(
+            level + entry if size > MAX_INLINE_BYTES or size > level + entry else size
+            for size, entry in zip(sizes, entries)
+        )
+
+    level = MAX_INLINE_BYTES
+    if total(level) > limit:
+        if total(2) > limit:
+            raise _DoesNotFit(total(2))
+        low, high = 2, MAX_INLINE_BYTES
+        while low < high:
+            middle = (low + high + 1) // 2
+            if total(middle) <= limit:
+                low = middle
+            else:
+                high = middle - 1
+        level = low
     cut = 0
-    for (owner, key, holder, name), size, cap in zip(slots, sizes, caps):
-        budget = max(cap, _MIN_PREVIEW_BYTES)
-        if size <= budget:
+    for slot, value, size, entry in zip(slots, values, sizes, entries):
+        if size <= MAX_INLINE_BYTES and size <= level + entry:
             continue
-        value = holder[name]
-        head = _json_head(value, budget)
+        owner, key, holder, name, cut_at_capture = slot
+        head = _json_head(value, level)
         if head is _NOTHING:
             head = "" if isinstance(value, str) else {}
         holder[name] = head
         modified = owner.setdefault("modified_fields", {}).setdefault(key, {})
-        truncation = modified.get("truncation")
-        if truncation is None:
-            original = len(value.encode("utf-8")) if isinstance(value, str) else size
-            truncation = modified["truncation"] = {"original_bytes": original}
-        truncation["strategy"] = "head"
+        truncation = _truncation(value, size, cut_at_capture or "truncation" in modified)
+        modified.setdefault("truncation", {}).update(truncation)
         cut += 1
+    written = _size(record)
+    if written > limit:  # pragma: no cover - the entries are counted above
+        raise _DoesNotFit(written)
     return cut
 
 
@@ -1198,6 +1236,11 @@ def session_to_atif(
     :func:`~agent_trace.event_data.require_usable_timestamps` first: the
     tool pairing compares them. An event whose data is not an object is
     skipped and counted.
+
+    Raises :class:`RecordTooLarge` when a record would be over
+    MAX_RECORD_BYTES even with every value cut, such as a step with tens of
+    thousands of actions. Such a step is not split, as SPEC.md puts events
+    that share a ``response_id`` in one step.
     """
     builder = _Builder(events, meta, session_id)
     builder.build()
@@ -1340,18 +1383,44 @@ def session_to_atif(
     for record, steps in bodies:
         records.append(record)
         records.extend(steps)
+    labels = {
+        record["trajectory_id"]: "the session's trajectory" if index == 0
+        else f"subagent trajectory {index}"
+        for index, (record, _) in enumerate(bodies)
+    }
     lines = []
     for record in records:
         clean = _clean(record, summary.replaced)
         # Each record is cut to fit after cleaning, so the sizes are those written.
-        if clean["type"] == "step":
-            summary.cut += _fit(clean, _step_slots(clean["step"]), MAX_STEP_BYTES)
-        elif clean["type"] == "trajectory":
+        kind = clean["type"]
+        slots: list[_Slot] = []
+        if kind == "step":
+            slots = _step_slots(clean["step"])
+        elif kind == "trajectory":
             body = clean["trajectory"]
             error = body.get("error")
             if isinstance(error, dict) and isinstance(error.get("message"), str):
-                summary.cut += _fit(clean, [(body, "error.message", error, "message")],
-                                    MAX_STEP_BYTES)
+                slots = [(body, "error.message", error, "message", False)]
+        try:
+            summary.cut += _fit(clean, slots, MAX_RECORD_BYTES)
+        except _DoesNotFit as exc:
+            if kind == "step":
+                step = clean["step"]
+                what = (
+                    f"step {step['step_id']} of {labels[clean['trajectory_id']]}, with "
+                    f"{len(step.get('actions', []))} actions,"
+                )
+            elif kind == "trajectory":
+                what = f"the trajectory record of {labels[clean['trajectory_id']]}"
+            else:
+                count = len(bodies)
+                what = (f"the meta record, which previews {count} "
+                        f"{'trajectory' if count == 1 else 'trajectories'},")
+            raise RecordTooLarge(
+                f"session cannot be written as ATIF: {what} would be "
+                f"{exc.size / (1024 * 1024):.1f} MiB even with every value cut, over the "
+                f"{_mib(MAX_RECORD_BYTES)} limit for one line"
+            ) from None
         lines.append(
             json.dumps(clean, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
         )
@@ -1391,7 +1460,7 @@ def summary_lines(summary: ExportSummary) -> str:
     if summary.cut:
         lines += (
             f"  Cut to a preview: {summary.cut} {'value' if summary.cut == 1 else 'values'}"
-            f" over {_mib(MAX_INLINE_BYTES)}, or in a step over {_mib(MAX_STEP_BYTES)}\n"
+            f" over {_mib(MAX_INLINE_BYTES)}, or in a step over {_mib(MAX_RECORD_BYTES)}\n"
         )
     if summary.replaced:
         parts = sorted(summary.replaced.items())
@@ -1407,6 +1476,8 @@ __all__ = [
     "EXTENSION_NAMESPACE",
     "ExportSummary",
     "MAX_INLINE_BYTES",
+    "MAX_RECORD_BYTES",
+    "RecordTooLarge",
     "SCHEMA_VERSION",
     "final_metrics",
     "session_to_atif",

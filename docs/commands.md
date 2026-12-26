@@ -1778,10 +1778,12 @@ stdout, so a tool that reads ATIF can take the session directly. Prompts are
 actions and their results or errors as the actions' output, and errors that
 are not a tool's are `system` steps. A subagent recorded inside the session
 is a child trajectory. Times, token counts, costs, exit codes and failures
-are written only when the trace recorded them, and long values are cut to a
-preview so no step record is over 8 MiB. `--anonymize` anonymizes the session
-first, and `--include-subagents` is refused. Check a document with
-the official validator, `atif validate --strict session.atif.jsonl`. See
+are written only when the trace recorded them. Long values are cut to a
+preview so no line is over 15 MiB, and a session with a record that cannot
+fit 15 MiB even with every value cut is refused in one line. `--anonymize`
+anonymizes the session first, and `--include-subagents` is refused. Check a
+document with the official validator,
+`atif validate --strict session.atif.jsonl`. See
 [ATIF export](atif.md) for the mapping and the fields that do not map:
 
 ```

@@ -1000,7 +1000,7 @@ def _export_atif(
     *, anonymize: bool,
 ) -> int:
     """Write the session as an ATIF v2.0 trajectories document, to --output or stdout."""
-    from .atif_export import SCHEMA_VERSION, session_to_atif, summary_lines
+    from .atif_export import SCHEMA_VERSION, RecordTooLarge, session_to_atif, summary_lines
 
     # Step folding reads each event's data, and tool pairing and step times
     # read each event's timestamp, so a session with non-object data or an
@@ -1014,7 +1014,12 @@ def _export_atif(
         config = getattr(args, "anonymize_config", None)
         events, result = anonymize_session(store, session_id, config)
         meta = SessionMeta.from_json(json.dumps(anonymize_meta(store, session_id, result, config)))
-    raw, summary = session_to_atif(events, meta, session_id=session_id, anonymized=anonymize)
+    try:
+        raw, summary = session_to_atif(events, meta, session_id=session_id, anonymized=anonymize)
+    except RecordTooLarge as exc:
+        # The document is built before anything is written, so nothing is.
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
     output_path = getattr(args, "output", "") or ""
     if output_path:
         try:
