@@ -89,19 +89,26 @@ def _worktree_roots(repo: str) -> tuple[str, list[str]]:
     All are real paths. The first is ``repo`` itself when git finds no
     repository there.
     """
-    def git_lines(*args: str) -> list[str]:
+    def git_output(*args: str) -> str | None:
         try:
             result = subprocess.run(
-                ["git", "-C", repo, *args],
-                capture_output=True, text=True, encoding="utf-8", timeout=10,
+                ["git", "-C", repo, *args], capture_output=True, timeout=10,
             )
         except Exception:
-            return []
-        return result.stdout.splitlines() if result.returncode == 0 else []
+            return None
+        return os.fsdecode(result.stdout) if result.returncode == 0 else None
 
-    current = os.path.realpath(next(iter(git_lines("rev-parse", "--show-toplevel")), repo))
+    top = git_output("rev-parse", "--show-toplevel")
+    current = os.path.realpath(top.removesuffix("\n") if top else repo)
+    listing = git_output("worktree", "list", "--porcelain", "-z")
+    # Git 2.36 added NUL termination. Older git uses line-delimited records.
+    records = (
+        listing.split("\0") if listing is not None
+        else (git_output("worktree", "list", "--porcelain") or "").split("\n")
+    )
     roots: set[str] = set()
-    for line in git_lines("worktree", "list", "--porcelain"):
+    root = ""
+    for line in records:
         if line.startswith("worktree "):
             root = line.removeprefix("worktree ")
             roots.add(root)
@@ -160,7 +167,8 @@ def _real_dir(working_dir: str) -> str:
 
 
 def _in_scope(
-    path: str, scope_glob: str, roots: list[str], working_dir: str, real_dir: str
+    path: str, scope_glob: str, roots: list[str], working_dir: str, real_dir: str,
+    roots_by_parent: dict[str, str | None],
 ) -> bool:
     """Return True if ``path`` matches relative to the worktree that holds it.
 
@@ -174,11 +182,30 @@ def _in_scope(
         return fnmatch.fnmatch(resolved, scope_glob)
     # The session can have reached its directory through a symlink.
     located = resolve_path(normalise_path(resolved, working_dir), real_dir)
-    for root in roots:
-        relative = normalise_path(located, root)
-        if relative != located:
-            return fnmatch.fnmatch(relative, scope_glob)
-    return False
+    if not absolute_cwd(located):
+        return False
+    # Files in the same directory share their deepest worktree. Cache the
+    # lookup for this report, rather than scanning every worktree for each file.
+    parent = located.rpartition("/")[0]
+    if located in roots:
+        root = located
+    else:
+        if parent not in roots_by_parent:
+            roots_by_parent[parent] = next(
+                (root for root in roots if not absolute_cwd(normalise_path(located, root))),
+                None,
+            )
+        root = roots_by_parent[parent]
+    if root is None:
+        return False
+    relative = normalise_path(located, root)
+    if absolute_cwd(relative):
+        return False
+    # Preserve globs that matched absolute paths before relative matching was
+    # added, but only for files inside one of the repository's worktrees.
+    return fnmatch.fnmatch(relative, scope_glob) or (
+        bool(absolute_cwd(path)) and fnmatch.fnmatch(resolved, scope_glob)
+    )
 
 
 def analyse_oncall(
@@ -202,6 +229,7 @@ def analyse_oncall(
     agent_modified: dict[str, tuple[float, str]] = {}  # path → (timestamp, session_id)
 
     repo_root, roots = _worktree_roots(repo) if scope_glob != "**" else ("", [])
+    roots_by_parent: dict[str, str | None] = {}
 
     sessions_scanned = 0
     for meta in all_metas:
@@ -240,7 +268,7 @@ def analyse_oncall(
                     continue
             # Apply scope filter
             if scope_glob != "**" and not _in_scope(
-                path, scope_glob, roots, working_dir, real_dir
+                path, scope_glob, roots, working_dir, real_dir, roots_by_parent
             ):
                 continue
             # Keep the most recent modification

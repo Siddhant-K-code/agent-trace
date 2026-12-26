@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.oncall import OncallReport, UnreadFile, format_oncall
@@ -114,6 +115,46 @@ class TestOncallAnalysis(unittest.TestCase):
         # --repo can name a directory below the root.
         subdir = os.path.join(repo, "pkg")
         self.assertEqual(self._scoped_paths(store, "pkg/src/**", subdir), [inside])
+
+    def test_scope_preserves_full_path_globs_for_absolute_root_session_paths(self):
+        repo = self._git_repo()
+        top = os.path.join(repo, "a.py")
+        nested = os.path.join(repo, "src", "auth.py")
+        outside = os.path.join(os.path.dirname(repo), "other", "src", "auth.py")
+        store = _make_store(self._tmp)
+        _make_session_with_writes(store, [top, nested, outside], working_dir=repo)
+        self.assertEqual(self._scoped_paths(store, "**/src/**", repo), [nested])
+        self.assertEqual(self._scoped_paths(store, "**/*.py", repo), sorted([top, nested]))
+        self.assertEqual(self._scoped_paths(store, "src/**", repo), [nested])
+
+    @unittest.skipIf(os.name == "nt", "Windows forbids newlines in paths")
+    def test_worktree_names_with_line_breaks_are_not_truncated(self):
+        repo = self._git_repo()
+        prefix = os.path.join(os.path.realpath(self._tmp), "linked")
+        worktree = self._worktree(repo, prefix + "\nsecond")
+        os.makedirs(prefix)
+        inside = os.path.join(worktree, "src", "auth.py")
+        unrelated = os.path.join(prefix, "src", "other.py")
+        store = _make_store(self._tmp)
+        _make_session_with_writes(store, [inside], working_dir=worktree)
+        _make_session_with_writes(store, [unrelated], working_dir=prefix)
+        self.assertEqual(self._scoped_paths(store, "src/**", repo), [inside])
+
+    def test_scope_falls_back_to_older_git_without_nul_worktree_output(self):
+        repo = self._git_repo()
+        worktree = self._worktree(repo, os.path.join(self._tmp, "linked"))
+        path = os.path.join(worktree, "src", "auth.py")
+        store = _make_store(self._tmp)
+        _make_session_with_writes(store, [path], working_dir=worktree)
+        run = subprocess.run
+
+        def older_git(args, **kwargs):
+            if args[-3:] == ["list", "--porcelain", "-z"]:
+                return subprocess.CompletedProcess(args, 129, b"", b"unknown option")
+            return run(args, **kwargs)
+
+        with patch("agent_trace.oncall.subprocess.run", side_effect=older_git):
+            self.assertEqual(self._scoped_paths(store, "src/**", repo), [path])
 
     def test_scope_matches_relative_paths_of_a_session_below_the_root(self):
         repo = self._git_repo()
