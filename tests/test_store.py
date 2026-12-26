@@ -2123,6 +2123,24 @@ class TestEventIndex(unittest.TestCase):
         self.assertEqual((stream.event_count, stream.max_seq), (4, 3))
         self.assertEqual([seq for seq in range(5) if stream.holds(seq)], [1, 2, 3])
 
+    def test_a_lone_cr_ends_a_line_as_load_events_reads_it(self):
+        # load_events reads with universal newlines, so a CR outside a CRLF
+        # splits a line. append_event hashes the whole LF line.
+        cases = {
+            seq_line(1) + "\r" + seq_line(2) + "\n": (2, 2),
+            seq_line(1) + "\r" + seq_line(2): (2, 2),
+            seq_line(1) + "\r\r" + seq_line(3) + "\r\n": (2, 3),
+            seq_line(1) + "\r\n" + seq_line(2) + "\r": (2, 2),
+            seq_line(1) + "\r\n": (1, 1),
+        }
+        for text, counts in cases.items():
+            with self.subTest(text=text):
+                self.path.write_bytes(text.encode("utf-8"))
+                stream = EventIndex().read(self.path)
+                self.assertEqual((stream.event_count, stream.max_seq), counts)
+                self.assertTrue(stream.holds(1))
+                self.assertEqual(stream.prev_hash, whole_stream_prev_hash(text))
+
     def test_a_seq_the_store_cannot_use_is_not_held(self):
         values = ["1", 0, -1, 1.5, 2.0, True, None, 2**53, [1]]
         self.write(self.path, [seq_line(value) for value in values])
@@ -2189,7 +2207,7 @@ class TestEventIndex(unittest.TestCase):
         meta = SessionMeta(session_id="counted", started_at=1.0)
         store.create_session(meta)
         events_file = store._session_dir("counted") / "events.ndjson"
-        pieces = ["\n", "\r\n", " ", "\t\n", "\u2028", "\x85", "{", "\n\n",
+        pieces = ["\n", "\r\n", "\r", " ", "\t\n", "\u2028", "\x85", "{", "\n\n",
                   seq_line(1), seq_line(2), seq_line(3), event_line()]
         rng = random.Random(3)
         streams = list(_ODD_STREAMS) + [
@@ -2357,6 +2375,14 @@ class TestAppendEventOnce(unittest.TestCase):
             [json.loads(line)["seq"] for line in self.events_file.read_text().splitlines()],
             [1, 2],
         )
+
+    def test_a_seq_after_a_lone_cr_is_written_once(self):
+        stored = seq_line(1, session_id="once") + "\r" + seq_line(2, session_id="once") + "\n"
+        self.events_file.write_bytes(stored.encode("utf-8"))
+        for seq in (1, 2):
+            self.assertFalse(self.store.append_event("once", self.event(seq), index=EventIndex()))
+        self.assertEqual(self.events_file.read_bytes(), stored.encode("utf-8"))
+        self.assertEqual(len(self.store.load_events("once")), 2)
 
     def test_without_an_index_every_event_is_written(self):
         self.assertTrue(self.store.append_event("once", self.event(1)))

@@ -2729,6 +2729,21 @@ class TestDuplicateSafeEvents(_ContractServerCase):
         self.assertEqual(self.stored_seqs("half"), list(range(1, 16)))
         self.assertEqual(self.counts("half"), (15, 15))
 
+    def test_a_lone_cr_between_stored_lines_keeps_each_seq_once(self):
+        # load_events, behind GET /sessions/<id>/events, ends a line at a lone CR.
+        self.store.create_session(SessionMeta(session_id="cr", started_at=1767225600))
+        events_file = Path(self.tmpdir) / "cr" / "events.ndjson"
+        events_file.write_bytes(
+            (json.dumps(_seq_record("cr", 1)) + "\r" + json.dumps(_seq_record("cr", 2)) + "\n").encode()
+        )
+        self.assertEqual(self.counts("cr"), (2, 2))
+        batch = _ndjson(_seq_record("cr", 1), _seq_record("cr", 2), _seq_record("cr", 3))
+        self.assertEqual(self.post_events(batch), (200, {"accepted": 3, "errors": 0}))
+        self.assertEqual(self.stored_seqs("cr"), [1, 2, 3])
+        self.assertEqual(self.counts("cr"), (3, 3))
+        status, _, body = self.request("GET", "/sessions/cr/events", self.contract)
+        self.assertEqual((status, len(body.splitlines())), (200, 3))
+
     def test_seqs_out_of_order_and_with_gaps(self):
         self.post_events(_ndjson(_seq_record("gaps", 5), _seq_record("gaps", 3)))
         self.post_events(_ndjson(*(_seq_record("gaps", seq) for seq in (4, 1, 5, 3))))

@@ -284,7 +284,7 @@ accepted. A repeat never tags an untagged session with its `tenant_id`.
 
 | Field | Value |
 |---|---|
-| `event_count` | The lines of the session's `events.ndjson` that read as events, the number `GET /sessions/<id>/events` returns |
+| `event_count` | The lines of the session's `events.ndjson` that read as events, split as `GET /sessions/<id>/events` splits them (a CR that is not part of a CRLF ends a line too), and the number that route returns when it can read every line. One unreadable line makes that route answer 400 |
 | `max_seq` | The highest `seq` of those lines, `0` when none has one |
 
 A client compares them with its own file to confirm an upload. `POST /sessions`
