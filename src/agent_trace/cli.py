@@ -62,6 +62,7 @@ from .approval import APPROVAL_STATES, cmd_approval
 from .rbac import cmd_rbac
 from .iac import cmd_apply, cmd_config_diff
 from .sso import cmd_auth
+from .login import cmd_login, cmd_logout
 from .baseline import _mean, cmd_baseline
 from .compliance import (
     _parse_time_bound,
@@ -2807,7 +2808,7 @@ JOB_SENTENCE = (
 # The commands `agent-strace --help` lists, in groups.
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Review an agent pull request", ("review", "share", "cognitive-debt")),
-    ("Capture sessions", ("setup", "health", "import")),
+    ("Capture sessions", ("setup", "health", "import", "login", "logout")),
     ("Look at a session", ("list", "replay", "explain")),
     ("Other", ("mcp", "telemetry", "labs")),
 )
@@ -4157,6 +4158,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_rbac_check.add_argument("--workspace", metavar="ID", default="",
                               help="workspace context for the check")
 
+    # login / logout (this machine's collector key)
+    p_login = sub.add_parser(
+        "login", help="sign this machine in to a collector and save its key",
+    )
+    p_login.add_argument(
+        "--endpoint", metavar="URL", default="",
+        help="collector base URL to sign in to (required)",
+    )
+    p_login.add_argument(
+        "--machine-name", metavar="NAME", default=None,
+        help="name of this machine's key, 1 to 64 characters from A-Z a-z 0-9 . _ - "
+             "(default: the host name, cleaned to those characters)",
+    )
+    p_login.add_argument(
+        "--key-stdin", action="store_true",
+        help="read the key from standard input instead of signing in",
+    )
+    p_login.add_argument(
+        "--yes", action="store_true",
+        help="replace a saved key without asking, and keep the project list as shown",
+    )
+    p_login.add_argument(
+        "--allow-insecure-http", action="store_true",
+        help="allow plain HTTP to a collector that is not on loopback",
+    )
+
+    sub.add_parser("logout", help="remove this machine's saved collector key")
+
     # auth (SSO login/logout/status)
     p_auth = sub.add_parser("auth", help="authenticate with a hosted collector via SSO")
     auth_sub = p_auth.add_subparsers(dest="auth_cmd")
@@ -5048,6 +5077,8 @@ def main() -> None:
         "apply": cmd_apply,
         "config-diff": cmd_config_diff,
         "auth": cmd_auth,
+        "login": cmd_login,
+        "logout": cmd_logout,
         "optimize": cmd_optimize,
         "oncall": cmd_oncall,
         "freshness": cmd_freshness,

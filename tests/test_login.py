@@ -1,0 +1,986 @@
+"""Tests for ``agent-strace login`` and ``logout`` (src/agent_trace/login.py).
+
+Sign-in runs against ``_FakeSignInReceiver`` from test_collector_contract,
+the receiver the contract's sign-in fixtures run against. Its clock moves
+only when login sleeps, so a 900-second code takes no time. The fallback to
+a key runs against ``agent-strace server``, which has no sign-in.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from email.message import Message
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+import agent_trace
+from agent_trace import cli, fileutil, login
+from agent_trace.fileutil import file_lock
+from agent_trace.models import SessionMeta
+from agent_trace.store import TraceStore
+
+try:
+    from _no_telemetry import without_telemetry
+    from test_collector_contract import CREDENTIAL, _FakeSignInReceiver, start_server
+except ImportError:
+    from tests._no_telemetry import without_telemetry
+    from tests.test_collector_contract import CREDENTIAL, _FakeSignInReceiver, start_server
+
+
+SRC_ROOT = Path(agent_trace.__file__).resolve().parent.parent
+DOCS = SRC_ROOT.parent / "docs" / "commands.md"
+DAY = 86400
+POSIX = os.name != "nt"
+
+
+class FakeTime:
+    """A clock for login's polling that moves the fake receiver's clock too.
+
+    *on_sleep* is called with the number of each sleep, counting from 1, and
+    the seconds asked for, before the clock moves. It may act as the user,
+    raise, or return how many seconds to move instead.
+    """
+
+    def __init__(self, receiver=None, on_sleep=None):
+        self.now = 0
+        self.sleeps: list[int] = []
+        self.receiver = receiver
+        self.on_sleep = on_sleep
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        moved = seconds
+        if self.on_sleep is not None:
+            asked = self.on_sleep(len(self.sleeps), seconds)
+            if asked is not None:
+                moved = asked
+        self.now += moved
+        if self.receiver is not None:
+            self.receiver.wait(moved)
+
+    def clock(self) -> login.Clock:
+        return login.Clock(sleep=self.sleep, monotonic=lambda: self.now)
+
+
+class FakeStdin(io.StringIO):
+    """Standard input that may claim to be a terminal, or raise Ctrl-C when read."""
+
+    def __init__(self, text="", *, tty=False, interrupt_after=None):
+        super().__init__(text)
+        self.tty = tty
+        self.interrupt_after = interrupt_after
+        self.reads = 0
+
+    def isatty(self):
+        return self.tty
+
+    def readline(self, *args):
+        self.reads += 1
+        if self.interrupt_after is not None and self.reads > self.interrupt_after:
+            raise KeyboardInterrupt
+        return super().readline(*args)
+
+
+def user_code(receiver) -> str:
+    (record,) = receiver.codes.values()
+    return record["user_code"]
+
+
+class LoginCase(unittest.TestCase):
+    """A fresh HOME and a trace store with recent sessions in two projects."""
+
+    maxDiff = None
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="login-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("AGENT_TRACE_DIR", "AGENT_STRACE_WORKSPACE", "AGENT_STRACE_TENANT_ID"):
+            os.environ.pop(name, None)
+        self.push = self.home / ".agent-strace" / "push.json"
+        self.app = str(self.root / "src" / "app")
+        self.tool = str(self.root / "src" / "tool")
+        self.traces = self.root / "src" / "app" / ".agent-traces"
+        store = TraceStore(self.traces)
+        now = time.time()
+        for session_id, directory, age in (
+            ("app000000001", self.app, 1 * DAY),
+            ("app000000002", self.app, 3 * DAY),
+            ("tool00000001", self.tool, 10 * DAY),
+            ("old000000001", str(self.root / "src" / "old"), 40 * DAY),
+        ):
+            store.create_session(SessionMeta(
+                session_id=session_id, started_at=now - age, agent_name="claude-code",
+                attribution={"working_dir": directory},
+            ))
+        self.requests: list[tuple[str, str, bool]] = []
+        original = urllib.request.OpenerDirector.open
+        requests = self.requests
+
+        def recording_open(opener, request, *args, **kwargs):
+            requests.append((
+                request.get_method(),
+                urllib.parse.urlsplit(request.full_url).path,
+                request.get_header("Authorization") is not None,
+            ))
+            return original(opener, request, *args, **kwargs)
+
+        patcher = mock.patch.object(urllib.request.OpenerDirector, "open", recording_open)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    # -- running the commands ------------------------------------------------
+
+    def run_command(self, argv, *, stdin="", clock=None, secret=None, tty=False,
+                    interrupt_after=None):
+        args = cli.build_parser().parse_args(["--trace-dir", str(self.traces), *argv])
+        out, err = io.StringIO(), io.StringIO()
+        fake_stdin = FakeStdin(stdin, tty=tty, interrupt_after=interrupt_after)
+        with mock.patch("sys.stdin", fake_stdin), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            if args.command == "login":
+                kwargs = {"clock": clock or FakeTime().clock()}
+                if secret is not None:
+                    kwargs["read_secret"] = secret
+                code = login.run_login(args, **kwargs)
+            else:
+                code = login.run_logout(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def login(self, endpoint, *extra, **kwargs):
+        return self.run_command(["login", "--endpoint", endpoint, *extra], **kwargs)
+
+    def logout(self):
+        return self.run_command(["logout"])
+
+    def saved(self) -> dict:
+        return json.loads(self.push.read_text(encoding="utf-8"))
+
+    def fake_receiver(self, mistake=None):
+        receiver = _FakeSignInReceiver.start(self, mistake)
+        return receiver, f"http://127.0.0.1:{receiver.port}"
+
+    def assert_key_kept_private(self, key, *outputs):
+        """The key is in push.json and nowhere else: not in output, traces or other files."""
+        for text in outputs:
+            self.assertNotIn(key, text)
+        for path in self.root.rglob("*"):
+            if path.is_file() and path != self.push:
+                self.assertNotIn(key.encode(), path.read_bytes(), path)
+
+    def sign_in(self, receiver, url, *extra, approve_at=2, **kwargs):
+        """Log in through the device flow; the user approves before poll *approve_at*."""
+        def on_sleep(number, seconds):
+            if number == approve_at:
+                receiver.user("approve", user_code(receiver))
+
+        fake = FakeTime(receiver, on_sleep)
+        result = self.login(url, *extra, clock=fake.clock(), **kwargs)
+        return (*result, fake)
+
+
+@contextlib.contextmanager
+def no_network():
+    """Fail and record every DNS lookup and connection attempt."""
+    attempts: list[str] = []
+
+    def refuse(name):
+        def refused(*args, **kwargs):
+            attempts.append(name)
+            raise OSError(f"test: {name} is not allowed")
+        return refused
+
+    with mock.patch.object(socket.socket, "connect", refuse("connect")), \
+            mock.patch.object(socket.socket, "connect_ex", refuse("connect_ex")), \
+            mock.patch("socket.create_connection", refuse("create_connection")), \
+            mock.patch("socket.getaddrinfo", refuse("getaddrinfo")):
+        yield attempts
+
+
+class _StubHandler(BaseHTTPRequestHandler):
+    """POST /auth/device answers ``device``; GET /sessions answers 200 to any key."""
+
+    device: tuple[int, dict | None, dict] = (404, None, {})
+
+    def log_message(self, fmt, *args):  # noqa: ANN001
+        pass
+
+    def answer(self, status, document, headers=None):
+        body = b"" if document is None else json.dumps(document).encode()
+        self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path == "/auth/device":
+            self.answer(*self.device)
+        else:
+            self.answer(404, {"error": {"code": "not_found", "request_id": "r"}})
+
+    def do_GET(self):
+        self.answer(200, [])
+
+
+def start_stub(test, status, document=None, headers=None) -> str:
+    handler = type("Stub", (_StubHandler,), {"device": (status, document, headers or {})})
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_address[1]}"
+
+
+SIGN_IN_REQUESTS = [("POST", "/auth/device", False)]
+
+
+class TestDeviceSignIn(LoginCase):
+    def test_signs_in_and_saves_the_key(self):
+        receiver, url = self.fake_receiver()
+        code, out, err, fake = self.sign_in(
+            receiver, url, "--machine-name", "work-laptop", "--yes",
+        )
+        self.assertEqual(code, 0, err)
+        data = self.saved()
+        key = data["key"]
+        self.assertIn(key, receiver.keys - {CREDENTIAL})
+        self.assertRegex(key, r"^ast_")
+        self.assertEqual(data["endpoint"], url)
+        self.assertEqual(data["machine_name"], "work-laptop")
+        self.assertRegex(data["key_id"], r"^key-")
+        self.assertEqual(data["version"], 1)
+        self.assertAlmostEqual(data["saved_at"], time.time(), delta=60)
+        self.assertEqual(data["projects"], {self.app: {"upload": True}, self.tool: {"upload": True}})
+        # The receiver got the machine name, and login showed its page and code.
+        (record,) = receiver.codes.values()
+        self.assertEqual(record["machine_name"], "work-laptop")
+        self.assertIn("Open https://receiver.example/device\n", out)
+        self.assertIn(f"Enter the code {record['user_code']}\n", out)
+        self.assertIn(f"Or open https://receiver.example/device?user_code={record['user_code']}", out)
+        self.assertIn("The code expires in 15 minutes.", out)
+        # It waited the interval before the first poll and between polls.
+        self.assertEqual(fake.sleeps, [5, 5])
+        # Two sign-in calls and one key check, and nothing else.
+        self.assertEqual(self.requests, [
+            *SIGN_IN_REQUESTS,
+            ("POST", "/auth/token", False),
+            ("POST", "/auth/token", False),
+            ("GET", "/sessions", True),
+        ])
+        self.assert_key_kept_private(key, out, err)
+
+    def test_pending_then_slow_down_then_approved(self):
+        receiver, url = self.fake_receiver()
+
+        def on_sleep(number, seconds):
+            if number == 2:
+                return seconds - 1  # the poll comes a second early
+            if number == 4:
+                receiver.user("approve", user_code(receiver))
+            return None
+
+        fake = FakeTime(receiver, on_sleep)
+        answers = []
+        poll = receiver.poll
+
+        def recording_poll(device_code):
+            answers.append(poll(device_code))
+            return answers[-1]
+
+        receiver.poll = recording_poll
+        code, out, err = self.login(url, "--yes", clock=fake.clock())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(answers, ["authorization_pending", "slow_down", "authorization_pending", "key"])
+        # 5 seconds more after the slow_down, kept for later polls.
+        self.assertEqual(fake.sleeps, [5, 5, 10, 10])
+        self.assert_key_kept_private(self.saved()["key"], out, err)
+
+    def test_expired_code(self):
+        receiver, url = self.fake_receiver()
+        fake = FakeTime(receiver)
+        code, out, err = self.login(url, "--yes", clock=fake.clock())
+        self.assertEqual(code, 1)
+        self.assertIn("Error: the code expired before it was approved; run agent-strace login again.", err)
+        self.assertIn("Nothing was saved.", err)
+        # The receiver answered expired_token to the poll at 900 seconds.
+        self.assertEqual(len(fake.sleeps), 900 // 5)
+        self.assertFalse(self.push.exists())
+
+    def test_stops_at_expires_in_when_the_receiver_never_expires_the_code(self):
+        receiver, url = self.fake_receiver("no-expiry")
+        fake = FakeTime(receiver)
+        code, out, err = self.login(url, "--yes", clock=fake.clock())
+        self.assertEqual(code, 1)
+        self.assertIn("the code expired before it was approved", err)
+        self.assertEqual(fake.now, 905)
+        self.assertEqual(self.requests.count(("POST", "/auth/token", False)), 900 // 5)
+        self.assertFalse(self.push.exists())
+
+    def test_denied(self):
+        receiver, url = self.fake_receiver()
+
+        def on_sleep(number, seconds):
+            if number == 2:
+                receiver.user("deny", user_code(receiver))
+
+        code, out, err = self.login(url, "--yes", clock=FakeTime(receiver, on_sleep).clock())
+        self.assertEqual(code, 1)
+        self.assertIn("Error: the sign-in was denied on the collector's page.", err)
+        self.assertFalse(self.push.exists())
+        self.assertNotIn(("GET", "/sessions", True), self.requests)
+
+    def test_backs_off_after_a_timeout_and_a_503(self):
+        receiver, url = self.fake_receiver()
+        original = urllib.request.OpenerDirector.open
+        polls = []
+
+        def flaky_open(opener, request, *args, **kwargs):
+            if request.full_url.endswith("/auth/token"):
+                polls.append(1)
+                if len(polls) == 2:
+                    raise urllib.error.URLError(TimeoutError("timed out"))
+                if len(polls) == 3:
+                    headers = Message()
+                    headers["X-Request-Id"] = "req-503"
+                    body = b'{"error": {"code": "unavailable", "request_id": "req-503", "retry_after": 30}}'
+                    raise urllib.error.HTTPError(
+                        request.full_url, 503, "Service Unavailable", headers, io.BytesIO(body),
+                    )
+            return original(opener, request, *args, **kwargs)
+
+        with mock.patch.object(urllib.request.OpenerDirector, "open", flaky_open):
+            code, out, err, fake = self.sign_in(receiver, url, "--yes", approve_at=4)
+        self.assertEqual(code, 0, err)
+        # Doubled after the timeout, then the receiver's retry_after.
+        self.assertEqual(fake.sleeps, [5, 5, 10, 30])
+        self.assertIn("Could not reach the collector (timed out", err)
+        self.assertIn("trying again in 10 s.", err)
+        self.assertIn("HTTP 503 unavailable (request ID req-503); trying again in 30 s.", err)
+
+    def test_ctrl_c_while_waiting(self):
+        receiver, url = self.fake_receiver()
+
+        def on_sleep(number, seconds):
+            if number == 2:
+                raise KeyboardInterrupt
+
+        code, out, err = self.login(url, "--yes", clock=FakeTime(receiver, on_sleep).clock())
+        self.assertEqual(code, 130)
+        self.assertIn("Stopped. Nothing was saved.", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(self.push.exists())
+        # The lock is free again.
+        with file_lock(self.push, timeout=0):
+            pass
+
+    def test_ctrl_c_after_approval_names_the_unsaved_key(self):
+        receiver, url = self.fake_receiver()
+        code, out, err, _ = self.sign_in(receiver, url, interrupt_after=0)
+        self.assertEqual(code, 130)
+        self.assertIn("Stopped. Nothing was saved.", err)
+        self.assertIn("The collector made a key for this sign-in; it works there until it is revoked.", err)
+        self.assertFalse(self.push.exists())
+
+    def test_refuses_a_key_that_is_not_the_collectors_own(self):
+        receiver, url = self.fake_receiver("provider-token")
+        code, out, err, _ = self.sign_in(receiver, url, "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: the collector's key answer has no usable access_token.", err)
+        self.assertIn("The collector made a key for this sign-in; it works there until it is revoked.", err)
+        self.assertFalse(self.push.exists())
+        self.assertNotIn(("GET", "/sessions", True), self.requests)
+        for key in receiver.keys - {CREDENTIAL}:
+            self.assert_key_kept_private(key, out, err)
+
+    def test_refuses_a_sign_in_answer_it_cannot_show_safely(self):
+        good = {
+            "device_code": "d" * 43, "user_code": "WDJB-MJHT",
+            "verification_uri": "https://collector.example/device",
+            "expires_in": 900, "interval": 5,
+        }
+        cases = {
+            "javascript": {"verification_uri": "javascript:alert(1)"},
+            "plain http": {"verification_uri": "http://collector.example/device"},
+            "escape code": {"verification_uri": "https://collector.example/\x1b[2J"},
+            "user info": {"verification_uri": "https://collector.example@evil.example/"},
+            "bidi user code": {"user_code": "WDJB‮MJHT"},
+            "spaced user code": {"user_code": "WDJB MJHT"},
+            "bad complete": {"verification_uri_complete": "https://x/\nForged line"},
+            "no interval": {"interval": None},
+            "boolean expiry": {"expires_in": True},
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                self.requests.clear()
+                url = start_stub(self, 200, {**good, **change})
+                code, out, err = self.login(url, "--yes")
+                self.assertEqual(code, 1)
+                self.assertIn("the collector's sign-in answer has no usable", err)
+                for value in change.values():
+                    if isinstance(value, str):
+                        self.assertNotIn(value, out + err)
+                self.assertEqual(self.requests, SIGN_IN_REQUESTS)
+                self.assertFalse(self.push.exists())
+
+    def test_a_loopback_page_may_be_plain_http(self):
+        page = {
+            "device_code": "d" * 43, "user_code": "WDJB-MJHT",
+            "verification_uri": "http://127.0.0.1:8080/device", "expires_in": 900, "interval": 5,
+        }
+        for host in ("127.0.0.1:8080", "localhost", "LOCALHOST", "[::1]:9"):
+            with self.subTest(host=host):
+                uri = f"http://{host}/device"
+                self.assertEqual(login._device_answer({**page, "verification_uri": uri}).verification_uri, uri)
+        for host in (
+            "127.evil.example", "localhost.evil.example", "localhost:8080@evil.example",
+            "127.0.0.2", "[::ffff:127.0.0.1]", "0.0.0.0",
+        ):
+            with self.subTest(host=host), self.assertRaises(login.LoginError):
+                login._device_answer({**page, "verification_uri": f"http://{host}/device"})
+
+    def test_does_not_follow_a_redirect(self):
+        url = start_stub(self, 302, None, {"Location": "https://elsewhere.example/auth/device"})
+        code, out, err = self.login(url, "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 302 (redirects are not followed; give the final URL with --endpoint)", err)
+        self.assertEqual(self.requests, SIGN_IN_REQUESTS)
+
+
+class TestKeyFallback(LoginCase):
+    def test_401_from_agent_strace_server_asks_for_a_key(self):
+        url = f"http://127.0.0.1:{start_server(self)}"
+        prompts = []
+        code, out, err = self.login(
+            url, "--yes", secret=lambda prompt: prompts.append(prompt) or CREDENTIAL,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(prompts, ["Key (not shown): "])
+        self.assertIn("does not offer sign-in. Give a key it accepts", out)
+        data = self.saved()
+        self.assertEqual(data["key"], CREDENTIAL)
+        self.assertNotIn("key_id", data)
+        self.assertEqual(self.requests, [*SIGN_IN_REQUESTS, ("GET", "/sessions", True)])
+        self.assert_key_kept_private(CREDENTIAL, out, err)
+
+    def test_404_405_and_501_ask_for_a_key(self):
+        cases = {
+            404: f"http://127.0.0.1:{start_server(self, auth_key=None)}",
+            405: start_stub(self, 405, {"error": {"code": "method_not_allowed", "request_id": "r"}}),
+            501: start_stub(self, 501, {"error": "Unsupported method"}),
+        }
+        for status, url in cases.items():
+            with self.subTest(status=status):
+                self.requests.clear()
+                self.push.unlink(missing_ok=True)
+                code, out, err = self.login(url, "--yes", secret=lambda prompt: "pasted-key-1")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.saved()["key"], "pasted-key-1")
+                self.assertEqual(self.requests, [*SIGN_IN_REQUESTS, ("GET", "/sessions", True)])
+
+    def test_key_stdin_skips_sign_in(self):
+        receiver, url = self.fake_receiver()
+        server = f"http://127.0.0.1:{start_server(self)}"
+        for name, endpoint in (("offers sign-in", url), ("agent-strace server", server)):
+            with self.subTest(receiver=name):
+                self.requests.clear()
+                self.push.unlink(missing_ok=True)
+                code, out, err = self.login(
+                    endpoint, "--key-stdin", "--yes", stdin=CREDENTIAL + "\n",
+                    secret=lambda prompt: self.fail("asked for a key"),
+                )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.saved()["key"], CREDENTIAL)
+                self.assertEqual(self.requests, [("GET", "/sessions", True)])
+                self.assert_key_kept_private(CREDENTIAL, out, err)
+        self.assertEqual(receiver.codes, {})
+
+    def test_key_stdin_refuses_a_terminal_and_a_bad_key(self):
+        url = f"http://127.0.0.1:{start_server(self)}"
+        for name, stdin, tty, message in (
+            ("terminal", "", True, "--key-stdin reads a key piped to standard input"),
+            ("empty", "\n", False, "no key on standard input"),
+            ("space", "ast_a b\n", False, "the key must be printable ASCII without spaces"),
+            ("control", "ast_a\x1bb\n", False, "the key must be printable ASCII without spaces"),
+        ):
+            with self.subTest(case=name):
+                self.requests.clear()
+                code, out, err = self.login(url, "--key-stdin", "--yes", stdin=stdin, tty=tty)
+                self.assertEqual(code, 2)
+                self.assertIn(message, err)
+                self.assertEqual(self.requests, [])
+                self.assertNotIn("a b", err)
+
+    def test_a_refused_key_is_not_saved(self):
+        url = f"http://127.0.0.1:{start_server(self)}"
+        code, out, err = self.login(url, "--yes", secret=lambda prompt: "ast_wrong_key")
+        self.assertEqual(code, 1)
+        self.assertRegex(err, r"Error: the collector refused the key: HTTP 401 unauthorized: .*\(request ID [0-9a-f]{32}\)\.")
+        self.assertIn("Nothing was saved.", err)
+        self.assertFalse(self.push.exists())
+        self.assert_key_kept_private("ast_wrong_key", out, err)
+
+    def test_ctrl_c_at_the_key_prompt(self):
+        url = f"http://127.0.0.1:{start_server(self)}"
+
+        def interrupted(prompt):
+            raise KeyboardInterrupt
+
+        code, out, err = self.login(url, "--yes", secret=interrupted)
+        self.assertEqual(code, 130)
+        self.assertIn("Stopped. Nothing was saved.", err)
+        self.assertNotIn("made a key", err)
+        self.assertFalse(self.push.exists())
+
+
+class TestExistingKey(LoginCase):
+    def setUp(self):
+        super().setUp()
+        self.push.parent.mkdir(mode=0o700)
+        self.old = {
+            "version": 1, "endpoint": "https://old.example", "key": "ast_old_key",
+            "machine_name": "laptop", "saved_at": 1, "projects": {},
+        }
+        self.push.write_text(json.dumps(self.old), encoding="utf-8")
+        self.url = f"http://127.0.0.1:{start_server(self)}"
+
+    def test_asks_before_replacing_and_keeps_it_on_no(self):
+        before = self.push.read_bytes()
+        for answer in ("n\n", "\n", ""):
+            with self.subTest(answer=answer), no_network() as attempts:
+                code, out, err = self.login(self.url, stdin=answer, secret=lambda p: CREDENTIAL)
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    f"This machine already has a key for https://old.example in {self.push}. "
+                    "Replace it? [y/N] ", out,
+                )
+                self.assertIn("Kept the saved key. Nothing changed.", out)
+                self.assertEqual(self.push.read_bytes(), before)
+                self.assertEqual(attempts, [])
+        self.assertEqual(self.requests, [])
+
+    def test_replaces_on_yes_answer(self):
+        code, out, err = self.login(self.url, stdin="y\n\n", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.saved()["key"], CREDENTIAL)
+        self.assertNotIn("ast_old_key", out + err)
+
+    def test_replaces_at_once_with_yes(self):
+        code, out, err = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Replace it?", out)
+        self.assertEqual(self.saved()["key"], CREDENTIAL)
+
+    def test_an_unreadable_file_is_replaced_only_after_asking(self):
+        self.push.write_text("{not json", encoding="utf-8")
+        code, out, err = self.login(self.url, stdin="n\n", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{self.push} cannot be read. Replace it? [y/N] ", out)
+        self.assertEqual(self.push.read_text(encoding="utf-8"), "{not json")
+
+
+@unittest.skipUnless(POSIX, "file modes are POSIX")
+class TestPushFile(LoginCase):
+    def setUp(self):
+        super().setUp()
+        self.url = f"http://127.0.0.1:{start_server(self)}"
+
+    def test_file_is_0600_in_a_0700_directory(self):
+        code, out, err = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(stat.S_IMODE(self.push.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.push.parent.stat().st_mode), 0o700)
+
+    def test_an_open_directory_is_set_to_0700(self):
+        self.push.parent.mkdir()
+        os.chmod(self.push.parent, 0o755)
+        code, out, err = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(stat.S_IMODE(self.push.parent.stat().st_mode), 0o700)
+
+    def test_written_through_a_private_temporary_file_and_a_rename(self):
+        self.push.parent.mkdir(mode=0o700)
+        self.push.write_text('{"key": "ast_old_key", "endpoint": "https://old.example"}')
+        before = self.push.read_bytes()
+        staged = []
+
+        def failing_replace(source, target):
+            staged.append((Path(source).name, stat.S_IMODE(os.stat(source).st_mode),
+                           json.loads(Path(source).read_text())["key"]))
+            raise OSError("disk full")
+
+        with mock.patch.object(fileutil, "_replace", failing_replace):
+            code, out, err = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 1)
+        self.assertIn(f"Error: could not write {self.push}: disk full.", err)
+        # The whole new file was in a 0600 sibling, never in push.json itself.
+        (name, mode, key) = staged[0]
+        self.assertTrue(name.startswith(".push.json."))
+        self.assertEqual((mode, key), (0o600, CREDENTIAL))
+        self.assertEqual(self.push.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.push.parent.iterdir()), ["push.json", "push.json.lock"])
+
+    def test_refuses_a_symlinked_push_json(self):
+        self.push.parent.mkdir(mode=0o700)
+        target = self.root / "elsewhere.json"
+        target.write_text("{}")
+        self.push.symlink_to(target)
+        code, out, err = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 1)
+        self.assertIn("refusing to read a symlinked", err)
+        self.assertEqual(target.read_text(), "{}")
+        self.assertEqual(self.requests, [])
+
+
+class TestLock(LoginCase):
+    def hold_lock(self):
+        self.push.parent.mkdir(mode=0o700, exist_ok=True)
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys\nfrom agent_trace.fileutil import file_lock\n"
+             "with file_lock(sys.argv[1]):\n    print('locked', flush=True)\n    sys.stdin.read()\n",
+             str(self.push)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            env=without_telemetry({**os.environ, "PYTHONPATH": str(SRC_ROOT)}),
+        )
+        self.addCleanup(holder.wait, 30)
+        self.addCleanup(holder.stdin.close)
+        self.assertEqual(holder.stdout.readline(), "locked\n")
+
+    def test_login_and_logout_stop_while_another_process_holds_the_lock(self):
+        url = f"http://127.0.0.1:{start_server(self)}"
+        self.hold_lock()
+        busy = f"another agent-strace login or logout is using {self.push}"
+        with mock.patch.object(login, "LOCK_TIMEOUT", 0.2):
+            code, out, err = self.login(url, "--yes", secret=lambda p: CREDENTIAL)
+            self.assertEqual(code, 1)
+            self.assertIn(f"Error: {busy}; run agent-strace login again when it ends.", err)
+            self.assertFalse(self.push.exists())
+            self.push.write_text('{"key": "ast_old_key"}')
+            code, out, err = self.logout()
+            self.assertEqual(code, 1)
+            self.assertIn(f"Error: {busy}; run agent-strace logout again when it ends.", err)
+            self.assertEqual(self.push.read_text(), '{"key": "ast_old_key"}')
+        self.assertEqual(self.requests, [])
+
+
+class TestLogout(LoginCase):
+    def setUp(self):
+        super().setUp()
+        self.url = f"http://127.0.0.1:{start_server(self)}"
+
+    def test_removes_the_key_and_keeps_the_project_choices(self):
+        code, out, err = self.login(self.url, stdin="1\n", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        with no_network() as attempts:
+            code, out, err = self.logout()
+        self.assertEqual(attempts, [])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, (
+            f"Logged out: removed this machine's key for {self.url} from {self.push}.\n"
+            "The project choices are kept.\n"
+            "The collector accepts the key until it is revoked there.\n"
+        ))
+        self.assertEqual(self.saved(), {
+            "version": 1,
+            "projects": {self.app: {"upload": False}, self.tool: {"upload": True}},
+        })
+        if POSIX:
+            self.assertEqual(stat.S_IMODE(self.push.stat().st_mode), 0o600)
+        self.assert_key_kept_private(CREDENTIAL, out, err)
+        # Logged out now.
+        code, out, err = self.logout()
+        self.assertEqual((code, out), (0, "Not logged in: this machine has no saved key.\n"))
+
+    def test_removes_the_file_when_nothing_else_is_kept(self):
+        self.push.parent.mkdir(mode=0o700)
+        self.push.write_text(json.dumps({"version": 1, "endpoint": self.url, "key": CREDENTIAL}))
+        code, out, err = self.logout()
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.push.exists())
+        self.assertNotIn("project choices", out)
+
+    def test_removes_an_unreadable_file(self):
+        self.push.parent.mkdir(mode=0o700)
+        self.push.write_text("{not json")
+        code, out, err = self.logout()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines()[0], f"Logged out: removed this machine's key from {self.push}.")
+        self.assertFalse(self.push.exists())
+
+    def test_not_logged_in_creates_nothing(self):
+        code, out, err = self.logout()
+        self.assertEqual((code, out, err), (0, "Not logged in: this machine has no saved key.\n", ""))
+        self.assertFalse(self.push.parent.exists())
+
+
+class TestNoNetwork(LoginCase):
+    def test_no_command_here_connects_without_push_json(self):
+        with no_network() as attempts:
+            results = {
+                "logout": self.logout(),
+                "login without --endpoint": self.run_command(["login", "--yes"]),
+                "bad machine name": self.login("http://127.0.0.1:9", "--machine-name", "a b"),
+                "ftp endpoint": self.login("ftp://collector.example"),
+                "plain http off loopback": self.login("http://collector.example"),
+                "key on a terminal": self.login("http://127.0.0.1:9", "--key-stdin", tty=True),
+            }
+        self.assertEqual(attempts, [])
+        self.assertEqual(self.requests, [])
+        self.assertEqual(
+            {name: code for name, (code, _, _) in results.items()},
+            {"logout": 0, "login without --endpoint": 2, "bad machine name": 2,
+             "ftp endpoint": 2, "plain http off loopback": 2, "key on a terminal": 2},
+        )
+        self.assertIn(
+            "Error: --endpoint URL is required: the collector to sign this machine in to.\n",
+            results["login without --endpoint"][2],
+        )
+        self.assertIn("--allow-insecure-http", results["plain http off loopback"][2])
+        self.assertFalse(self.push.exists())
+
+    def test_login_connects_only_to_its_endpoint(self):
+        receiver, url = self.fake_receiver()
+        connections = []
+        original = socket.create_connection
+
+        def recording(address, *args, **kwargs):
+            connections.append(address)
+            return original(address, *args, **kwargs)
+
+        with mock.patch("socket.create_connection", recording):
+            code, out, err, _ = self.sign_in(receiver, url, "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(connections), {("127.0.0.1", receiver.port)})
+        self.assertEqual(len(connections), len(self.requests))
+
+    def test_the_hooks_send_nothing_with_a_saved_key(self):
+        from agent_trace.hooks import hook_main
+
+        url = f"http://127.0.0.1:{start_server(self)}"
+        code, out, err = self.login(url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        for name in ("AGENT_STRACE_ENDPOINT", "AGENT_STRACE_AUTH_KEY"):
+            os.environ.pop(name, None)
+        base = {"session_id": "5a1f0c3e-7b2d-4e8f-9a6b-1c2d3e4f5a6b", "cwd": self.app}
+        events = (
+            ("session-start", {"source": "startup"}),
+            ("user-prompt", {"prompt": "list the files"}),
+            ("pre-tool", {"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "t1"}),
+            ("post-tool", {"tool_name": "Bash", "tool_response": {"stdout": "a"}, "tool_use_id": "t1"}),
+            ("session-end", {"reason": "exit"}),
+        )
+        with no_network() as attempts, contextlib.redirect_stderr(io.StringIO()):
+            for event, payload in events:
+                with mock.patch("sys.stdin", io.StringIO(json.dumps({**base, **payload}))):
+                    hook_main(["--provider", "claude", event])
+        self.assertEqual(attempts, [])
+        store = TraceStore(self.traces)
+        session = store.find_session("5a1f0c3e-7b2d-4e")
+        self.assertIsNotNone(session)
+        self.assertGreaterEqual(len(store.load_events(session)), 4)
+
+    def test_the_default_endpoint_is_unset(self):
+        self.assertEqual(login.DEFAULT_ENDPOINT, "")
+
+
+class TestMachineName(LoginCase):
+    def test_refused_before_any_request(self):
+        for name in ("", "lap\x1b[2Jtop", "lap‮top", "lap‏top", "lap\ntop",
+                     "lap\ttop", "lap top", "a/b", "café", "a" * 65):
+            with self.subTest(name=name), no_network() as attempts:
+                code, out, err = self.login("http://127.0.0.1:9", "--machine-name", name)
+                self.assertEqual(code, 2)
+                self.assertIn(
+                    "Error: --machine-name must be 1 to 64 letters, digits, dots, underscores "
+                    "or hyphens (A-Z a-z 0-9 . _ -).", err,
+                )
+                self.assertEqual(attempts, [])
+                if name:
+                    self.assertNotIn(name, out + err)
+        self.assertEqual(self.requests, [])
+
+    def test_64_characters_are_sent(self):
+        receiver, url = self.fake_receiver()
+        code, out, err, _ = self.sign_in(receiver, url, "--machine-name", "a" * 64, "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.saved()["machine_name"], "a" * 64)
+
+    def test_default_is_the_cleaned_host_name(self):
+        for host, name in (
+            ("work-laptop", "work-laptop"),
+            ("Ana’s MacBook Pro.local", "Ana-s-MacBook-Pro.local"),
+            ("‮\x1bevil", "evil"),
+            ("x" * 80, "x" * 64),
+            ("☃", "machine"),
+            ("", "machine"),
+        ):
+            with self.subTest(host=host), mock.patch("socket.gethostname", return_value=host):
+                self.assertEqual(login.default_machine_name(), name)
+                self.assertTrue(login.valid_machine_name(name))
+
+    def test_default_is_used_when_none_is_given(self):
+        receiver, url = self.fake_receiver()
+        with mock.patch("socket.gethostname", return_value="build box 7"):
+            code, out, err, _ = self.sign_in(receiver, url, "--yes")
+        self.assertEqual(code, 0, err)
+        (record,) = receiver.codes.values()
+        self.assertEqual(record["machine_name"], "build-box-7")
+        self.assertIn("for the machine build-box-7:", out)
+
+
+class TestProjects(LoginCase):
+    def setUp(self):
+        super().setUp()
+        self.url = f"http://127.0.0.1:{start_server(self)}"
+        # A session with no working directory belongs to the store's parent.
+        TraceStore(self.traces).create_session(SessionMeta(session_id="sdk000000001"))
+
+    def test_lists_recent_projects_all_on_and_turns_off_the_chosen_ones(self):
+        code, out, err = self.login(self.url, stdin="9\n1\n", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        self.assertIn(login.CONSENT_NOTICE, out)
+        self.assertIn(
+            f"Projects with sessions from the last 30 days in {self.traces}:\n"
+            f"  1. on   {self.app} (3 sessions)\n"
+            f"  2. on   {self.tool} (1 session)\n", out,
+        )
+        self.assertNotIn(str(self.root / "src" / "old"), out)
+        self.assertIn("Give numbers from 1 to 2.", out)
+        self.assertEqual(self.saved()["projects"], {
+            self.app: {"upload": False}, self.tool: {"upload": True},
+        })
+        self.assertIn("1 on, 1 off.", out)
+
+    def test_enter_keeps_every_project_on(self):
+        code, out, err = self.login(self.url, stdin="\n", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.saved()["projects"], {
+            self.app: {"upload": True}, self.tool: {"upload": True},
+        })
+        self.assertIn("2 on, 0 off.", out)
+
+    def test_no_answer_saves_nothing(self):
+        code, out, err = self.login(self.url, stdin="", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 1)
+        self.assertIn("no answer to the projects question; use --yes to keep the list as shown", err)
+        self.assertFalse(self.push.exists())
+
+    def test_a_project_turned_off_before_starts_off(self):
+        self.push.parent.mkdir(mode=0o700)
+        elsewhere = str(self.root / "elsewhere")
+        self.push.write_text(json.dumps({"version": 1, "projects": {
+            self.tool: {"upload": False}, elsewhere: {"upload": False},
+        }}))
+        code, out, err = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Replace it?", out)
+        self.assertIn(f"  2. off  {self.tool} (1 session)\n", out)
+        self.assertIn("Kept the list as shown (--yes).", out)
+        self.assertEqual(self.saved()["projects"], {
+            self.app: {"upload": True}, self.tool: {"upload": False}, elsewhere: {"upload": False},
+        })
+        # And a number turns it back on.
+        code, out, err = self.login(self.url, stdin="y\n2\n", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.saved()["projects"][self.tool], {"upload": True})
+
+    def test_a_store_without_recent_sessions(self):
+        empty = self.root / "empty" / ".agent-traces"
+        args = ["--trace-dir", str(empty), "login", "--endpoint", self.url, "--yes"]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = login.run_login(cli.build_parser().parse_args(args), read_secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn(f"No project in {empty} has sessions from the last 30 days.", out.getvalue())
+        self.assertEqual(self.saved()["projects"], {})
+        self.assertFalse(empty.exists())
+
+    def test_tier_has_a_place_and_no_value(self):
+        self.assertTrue(all(project.tier is None for project in login.find_projects(str(self.traces), time.time())))
+        line = login._project_lines([login.Project("/x", 2, tier="example")])[0]
+        self.assertEqual(line, "  1. on   /x [example] (2 sessions)")
+
+    def test_a_directory_name_with_escape_codes_is_shown_inert(self):
+        odd = str(self.root / "a\x1b[2Jb")
+        TraceStore(self.traces).create_session(SessionMeta(
+            session_id="odd000000001", attribution={"working_dir": odd},
+        ))
+        code, out, err = self.login(self.url, "--yes", secret=lambda p: CREDENTIAL)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("a\\x1b[2Jb", out)
+
+
+class TestCli(LoginCase):
+    def test_commands_are_in_capture_sessions(self):
+        groups = dict(cli.HELP_GROUPS)
+        self.assertEqual(groups["Capture sessions"][-2:], ("login", "logout"))
+        labs = {name for _, members in cli.LABS_GROUPS for name in members}
+        self.assertFalse({"login", "logout"} & labs)
+
+    def test_through_the_cli(self):
+        url = f"http://127.0.0.1:{start_server(self)}"
+        env = without_telemetry({
+            key: value for key, value in os.environ.items()
+            if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
+        })
+        env.update({"PYTHONPATH": str(SRC_ROOT), "PYTHONIOENCODING": "utf-8"})
+        base = [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(self.traces)]
+        result = subprocess.run(
+            [*base, "login", "--endpoint", url, "--key-stdin", "--yes"],
+            input=CREDENTIAL + "\n", capture_output=True, text=True, env=env, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Saved this machine's key for {url} in {self.push}.", result.stdout)
+        self.assertEqual(self.saved()["key"], CREDENTIAL)
+        self.assert_key_kept_private(CREDENTIAL, result.stdout, result.stderr)
+        result = subprocess.run(
+            [*base, "logout"], capture_output=True, text=True, env=env, timeout=120,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Logged out", result.stdout)
+        self.assertNotIn(CREDENTIAL, self.push.read_text())
+
+
+class TestDocs(LoginCase):
+    def test_commands_md_lists_the_fields_login_writes(self):
+        receiver, url = self.fake_receiver()
+        code, out, err, _ = self.sign_in(receiver, url, "--yes")
+        self.assertEqual(code, 0, err)
+        text = DOCS.read_text(encoding="utf-8")
+        section = text[text.index("#### `push.json`"):]
+        section = section[:section.index("\n### ")]
+        documented = [
+            line.split("`")[1] for line in section.splitlines()
+            if line.startswith("| `")
+        ]
+        self.assertEqual(documented, list(self.saved()))
+
+
+if __name__ == "__main__":
+    unittest.main()

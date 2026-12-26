@@ -7,7 +7,7 @@ Any language can implement it. Request and response fixtures in
 let you test an implementation (see [Conformance fixtures](#conformance-fixtures)).
 
 The clients are the `agent-strace hook` commands, the Python integrations,
-`watch --stream-to` and `org-report --endpoint`. See [server.md](server.md)
+`watch --stream-to`, `org-report --endpoint` and `login`. See [server.md](server.md)
 for running `agent-strace server`, and
 [ADR-0018](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0018-collector-wire-contract.md)
 for why the contract looks like this.
@@ -276,7 +276,8 @@ by hand. Sign-in is the device authorization grant of
    the approval the answer is a key, which the client sends as
    `Authorization: Bearer <key>` to the other endpoints.
 
-No agent-strace client calls these endpoints yet.
+[`agent-strace login`](commands.md#login) is the agent-strace client that signs in
+this way.
 
 - Both paths need no key. The client sends no `Authorization`, and a receiver
   that offers sign-in never answers them with 401.

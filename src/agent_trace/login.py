@@ -1,0 +1,802 @@
+"""``agent-strace login`` and ``logout``: one collector key for this machine.
+
+``login --endpoint URL`` gets a key for this machine from a collector and
+saves it in ``~/.agent-strace/push.json``. ``logout`` removes it.
+
+- Sign-in is the device flow in the collector contract
+  (docs/collector-contract.md, "Sign-in"): ``POST /auth/device``, then
+  ``POST /auth/token`` every ``interval`` seconds until the user approves the
+  code on the collector's page.
+- A collector without sign-in answers ``POST /auth/device`` with 401, 404, 405
+  or 501, as ``agent-strace server`` does. login then asks for a key, read
+  without echo. ``--key-stdin`` reads it from standard input instead and
+  skips sign-in.
+- Before it saves anything, login checks the key once with ``GET /sessions``.
+  Those are the only requests it makes.
+- After the check, login lists the projects of the trace store with sessions
+  from the last 30 days, all on, and asks which to turn off. The key and the
+  choices are written together, so a ``push.json`` with a key always has them.
+
+No command uploads sessions yet, and nothing reads the project choices.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import getpass
+import http.client
+import json
+import os
+import re
+import socket
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from .collector_client import validate_collector_endpoint
+from .fileutil import file_lock, write_atomic
+from .http_post import no_redirect_opener
+from .inert import inert
+from .models import usable_number
+from .server import CONTRACT_HEADER, CONTRACT_VERSION, REQUEST_ID_HEADER, request_id_from
+from .store import TraceStore, default_trace_dir
+
+# The collector login uses when --endpoint is not given. It is empty, so
+# login needs --endpoint.
+DEFAULT_ENDPOINT = ""
+
+# The notice login shows before the projects step. Its full text comes in a
+# separate change; until then login shows this placeholder.
+CONSENT_NOTICE = (
+    "No command uploads sessions yet. This step records which projects may upload."
+)
+
+PUSH_FILE_NAME = "push.json"
+PUSH_FILE_VERSION = 1
+PROJECT_WINDOW_DAYS = 30
+LOCK_TIMEOUT = 2.0
+REQUEST_TIMEOUT = 15.0
+MAX_ANSWER_BYTES = 64 * 1024
+SLOW_DOWN_SECONDS = 5
+
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+
+# POST /auth/device answers from a collector that does not offer sign-in.
+NO_SIGN_IN_STATUSES = frozenset({401, 404, 405, 501})
+# Statuses the contract says to retry with backoff.
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+MACHINE_NAME_RULE = "1 to 64 letters, digits, dots, underscores or hyphens (A-Z a-z 0-9 . _ -)"
+_MACHINE_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_SIGN_IN_KEY = re.compile(r"ast_[A-Za-z0-9._~+/-]{1,256}")
+_KEY_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_ERROR_CODE = re.compile(r"[a-z_]{1,64}")
+# Printable ASCII without spaces: what the user types or opens.
+_USER_CODE = re.compile(r"[!-~]{1,64}")
+_URI = re.compile(r"[!-~]{1,2048}")
+_DEVICE_CODE = re.compile(r"[!-~]{1,4096}")
+# A pasted key goes into the Authorization header, so it must be one header
+# token: printable ASCII without spaces.
+_PASTED_KEY = re.compile(r"[!-~]{1,4096}")
+
+EXIT_USAGE = 2
+EXIT_INTERRUPTED = 130
+
+
+class LoginError(Exception):
+    """A problem that stops login or logout. Its text never holds the key."""
+
+    def __init__(self, message: str, code: int = 1) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class _Unreachable(Exception):
+    """The request got no HTTP answer. ``retry`` tells whether to back off and try again."""
+
+    def __init__(self, detail: str, *, retry: bool) -> None:
+        super().__init__(detail)
+        self.retry = retry
+
+
+# ---------------------------------------------------------------------------
+# push.json
+# ---------------------------------------------------------------------------
+
+
+def push_file() -> Path:
+    """Return ``~/.agent-strace/push.json``, read from HOME on every call."""
+    return Path.home() / ".agent-strace" / PUSH_FILE_NAME
+
+
+def _private_directory(directory: Path) -> None:
+    """Create *directory* with mode 0700, or set it to 0700 when others can read it."""
+    if directory.is_symlink():
+        raise LoginError(f"refusing to write the key into a symlinked directory: {inert(directory)}")
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt" and stat.S_IMODE(directory.stat().st_mode) & 0o077:
+        os.chmod(directory, 0o700)
+
+
+def _locked(path: Path, command: str) -> contextlib.ExitStack:
+    """Return a context that holds the push.json lock.
+
+    Raises LoginError when another process holds it for LOCK_TIMEOUT
+    seconds. The lock is taken here, so a TimeoutError from a request made
+    while it is held is not read as a busy lock.
+    """
+    _private_directory(path.parent)
+    stack = contextlib.ExitStack()
+    try:
+        stack.enter_context(file_lock(path, timeout=LOCK_TIMEOUT))
+    except TimeoutError:
+        raise LoginError(
+            f"another agent-strace login or logout is using {inert(path)}; "
+            f"run {command} again when it ends"
+        ) from None
+    return stack
+
+
+class _UnreadablePushFile(Exception):
+    """push.json exists but is not a readable JSON object."""
+
+
+def read_push_file(path: Path) -> dict | None:
+    """Return the saved settings, or None when there is no push.json.
+
+    Raises _UnreadablePushFile when the file is not a JSON object.
+    """
+    if path.is_symlink():
+        raise LoginError(f"refusing to read a symlinked {inert(path)}")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        raise _UnreadablePushFile() from None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise _UnreadablePushFile() from None
+    if not isinstance(data, dict):
+        raise _UnreadablePushFile()
+    return data
+
+
+def _has_key(data: dict | None) -> bool:
+    return bool(data) and bool(data.get("key"))
+
+
+def _saved_projects(data: dict | None) -> dict[str, dict]:
+    projects = (data or {}).get("projects")
+    if not isinstance(projects, dict):
+        return {}
+    return {
+        directory: dict(choice)
+        for directory, choice in projects.items()
+        if isinstance(directory, str) and isinstance(choice, dict)
+    }
+
+
+def _write_push_file(path: Path, data: dict) -> None:
+    _private_directory(path.parent)
+    try:
+        write_atomic(path, json.dumps(data, indent=2) + "\n", mode=0o600)
+    except (OSError, ValueError) as exc:
+        # The text of an OSError names the file, never its content.
+        raise LoginError(f"could not write {inert(path)}: {inert(exc)}") from None
+
+
+# ---------------------------------------------------------------------------
+# Machine name
+# ---------------------------------------------------------------------------
+
+
+def default_machine_name() -> str:
+    """Return the host name, cleaned to the contract's ``machine_name`` rule."""
+    try:
+        host = socket.gethostname()
+    except OSError:
+        host = ""
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", host).strip("-.")[:64].strip("-.")
+    return name or "machine"
+
+
+def valid_machine_name(name: str) -> bool:
+    return isinstance(name, str) and _MACHINE_NAME.fullmatch(name) is not None
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Answer:
+    status: int
+    document: object = None
+    request_id: str = ""
+
+    def error(self) -> dict:
+        """Return the error envelope's object, or {} for the older body or none."""
+        if isinstance(self.document, dict) and isinstance(self.document.get("error"), dict):
+            return self.document["error"]
+        return {}
+
+    def code(self) -> str:
+        code = self.error().get("code")
+        return code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else ""
+
+    def describe(self) -> str:
+        """Return "HTTP 400 invalid_request: message (request ID x)" for a message."""
+        text = f"HTTP {self.status}"
+        if self.code():
+            text += f" {self.code()}"
+        message = self.error().get("message")
+        if not message and isinstance(self.document, dict) and isinstance(self.document.get("error"), str):
+            message = self.document["error"]
+        if isinstance(message, str) and message.strip():
+            text += f": {inert(' '.join(message.split())[:200])}"
+        if 300 <= self.status < 400:
+            text += " (redirects are not followed; give the final URL with --endpoint)"
+        if self.request_id:
+            text += f" (request ID {self.request_id})"
+        return text
+
+
+class _Collector:
+    """The few contract requests login makes, without following redirects."""
+
+    def __init__(self, endpoint: str, opener=None, timeout: float = REQUEST_TIMEOUT) -> None:
+        self.endpoint = endpoint
+        self.opener = opener if opener is not None else no_redirect_opener()
+        self.timeout = timeout
+
+    def request(
+        self, method: str, path: str, *, body: dict | None = None, key: str = "",
+        read_success: bool = True,
+    ) -> _Answer:
+        headers = {"Accept": "application/json", CONTRACT_HEADER: str(CONTRACT_VERSION)}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        request = urllib.request.Request(
+            self.endpoint + path, data=data, headers=headers, method=method,
+        )
+        try:
+            try:
+                response = self.opener.open(request, timeout=self.timeout)
+            except urllib.error.HTTPError as exc:
+                response = exc
+            with response:
+                status = response.status
+                answer = _Answer(
+                    status=status,
+                    request_id=request_id_from(response.headers.get_all(REQUEST_ID_HEADER) or []),
+                )
+                if status != 200 or read_success:
+                    raw = response.read(MAX_ANSWER_BYTES + 1)
+                    if len(raw) > MAX_ANSWER_BYTES:
+                        raise LoginError(
+                            f"the collector's answer to {method} {path} is over "
+                            f"{MAX_ANSWER_BYTES // 1024} KiB"
+                        )
+                    try:
+                        answer.document = json.loads(raw.decode("utf-8"))
+                    except ValueError:
+                        answer.document = None
+                return answer
+        except LoginError:
+            raise
+        except TimeoutError:
+            raise _Unreachable("timed out", retry=True) from None
+        except urllib.error.URLError as exc:
+            reason = exc.reason
+            retry = isinstance(reason, (TimeoutError, ConnectionError))
+            raise _Unreachable(inert(reason), retry=retry) from None
+        except ConnectionError as exc:
+            raise _Unreachable(inert(exc) or type(exc).__name__, retry=True) from None
+        except (http.client.HTTPException, OSError) as exc:
+            raise _Unreachable(inert(exc) or type(exc).__name__, retry=False) from None
+
+
+# ---------------------------------------------------------------------------
+# Sign-in
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DeviceAnswer:
+    device_code: str = field(repr=False)
+    user_code: str
+    verification_uri: str
+    verification_uri_complete: str
+    expires_in: int
+    interval: int
+
+
+def _whole_seconds(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+# The loopback hosts the contract allows for an http approval page.
+_LOOPBACK_PAGE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _approval_page(value: object, name: str) -> str:
+    """Return *value* when it is an https URL, or http on loopback, safe to print.
+
+    Loopback is ``localhost``, ``127.0.0.1`` or ``[::1]``, as the contract
+    says. The URL is printable ASCII without spaces, so it cannot move the
+    cursor or hide text on the terminal.
+    """
+    if not isinstance(value, str) or not _URI.fullmatch(value):
+        raise LoginError(f"the collector's sign-in answer has no usable {name}")
+    try:
+        parts = urllib.parse.urlsplit(value)
+        parts.port
+    except ValueError:
+        raise LoginError(f"the collector's sign-in answer has no usable {name}") from None
+    host = parts.hostname or ""
+    if (
+        not host
+        or "@" in parts.netloc
+        or not (parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_PAGE_HOSTS))
+    ):
+        raise LoginError(f"the collector's sign-in answer has no usable {name}")
+    return value
+
+
+def _device_answer(document: object) -> DeviceAnswer:
+    if not isinstance(document, dict):
+        raise LoginError("the collector's sign-in answer is not a JSON object")
+    device_code = document.get("device_code")
+    if not isinstance(device_code, str) or not _DEVICE_CODE.fullmatch(device_code):
+        raise LoginError("the collector's sign-in answer has no usable device_code")
+    user_code = document.get("user_code")
+    if not isinstance(user_code, str) or not _USER_CODE.fullmatch(user_code):
+        raise LoginError("the collector's sign-in answer has no usable user_code")
+    for name in ("expires_in", "interval"):
+        if not _whole_seconds(document.get(name)):
+            raise LoginError(f"the collector's sign-in answer has no usable {name}")
+    complete = document.get("verification_uri_complete")
+    return DeviceAnswer(
+        device_code=device_code,
+        user_code=user_code,
+        verification_uri=_approval_page(document.get("verification_uri"), "verification_uri"),
+        verification_uri_complete=(
+            "" if complete is None
+            else _approval_page(complete, "verification_uri_complete")
+        ),
+        expires_in=document["expires_in"],
+        interval=document["interval"],
+    )
+
+
+def start_sign_in(collector: _Collector, machine_name: str) -> DeviceAnswer | None:
+    """Send POST /auth/device. Return None when the collector does not offer sign-in."""
+    try:
+        answer = collector.request("POST", "/auth/device", body={"machine_name": machine_name})
+    except _Unreachable as exc:
+        raise LoginError(f"could not reach the collector: {exc}") from None
+    if answer.status in NO_SIGN_IN_STATUSES:
+        return None
+    if answer.status != 200:
+        raise LoginError(f"the collector refused the sign-in: {answer.describe()}")
+    return _device_answer(answer.document)
+
+
+def _key_answer(answer: _Answer) -> tuple[str, str]:
+    document = answer.document
+    if not isinstance(document, dict):
+        raise LoginError("the collector's key answer is not a JSON object")
+    key = document.get("access_token")
+    if not isinstance(key, str) or not _SIGN_IN_KEY.fullmatch(key):
+        raise LoginError("the collector's key answer has no usable access_token")
+    token_type = document.get("token_type")
+    if not isinstance(token_type, str) or token_type.lower() != "bearer":
+        raise LoginError("the collector's key answer is not a Bearer key")
+    key_id = document.get("key_id")
+    if not isinstance(key_id, str) or not _KEY_ID.fullmatch(key_id):
+        raise LoginError("the collector's key answer has no usable key_id")
+    return key, key_id
+
+
+def _duration(seconds: int) -> str:
+    if seconds < 120:
+        return f"{seconds} seconds"
+    return f"{-(-seconds // 60)} minutes"
+
+
+@dataclass
+class Clock:
+    """What polling waits with; tests give their own."""
+
+    sleep: Callable[[float], None] = time.sleep
+    monotonic: Callable[[], float] = time.monotonic
+
+
+def wait_for_key(
+    collector: _Collector, device: DeviceAnswer, clock: Clock, err,
+) -> _Answer:
+    """Poll POST /auth/token until the user acts; return the 200 answer.
+
+    The client waits its interval before the first poll and between polls,
+    adds 5 seconds for each ``slow_down``, and doubles it after a timeout,
+    a connection error or a status the contract retries.
+    """
+    interval = device.interval
+    deadline = clock.monotonic() + device.expires_in
+    body = {"grant_type": DEVICE_GRANT, "device_code": device.device_code}
+    while True:
+        clock.sleep(interval)
+        if clock.monotonic() > deadline:
+            raise LoginError(_EXPIRED)
+        try:
+            answer = collector.request("POST", "/auth/token", body=body)
+        except _Unreachable as exc:
+            if not exc.retry:
+                raise LoginError(f"could not reach the collector: {exc}") from None
+            interval *= 2
+            err.write(f"Could not reach the collector ({exc}); trying again in {interval} s.\n")
+            err.flush()
+            continue
+        if answer.status == 200:
+            return answer
+        if answer.status in RETRY_STATUSES:
+            retry_after = answer.error().get("retry_after")
+            interval = max(interval * 2, retry_after if _whole_seconds(retry_after) else 0)
+            err.write(f"The collector answered {answer.describe()}; trying again in {interval} s.\n")
+            err.flush()
+            continue
+        code = answer.code()
+        if code == "authorization_pending":
+            continue
+        if code == "slow_down":
+            interval += SLOW_DOWN_SECONDS
+            continue
+        if code == "expired_token":
+            raise LoginError(_EXPIRED)
+        if code == "access_denied":
+            raise LoginError("the sign-in was denied on the collector's page")
+        raise LoginError(f"the collector refused the sign-in: {answer.describe()}")
+
+
+_EXPIRED = "the code expired before it was approved; run agent-strace login again"
+
+
+def check_key(collector: _Collector, key: str) -> None:
+    """Send GET /sessions once with the key; raise LoginError unless it is 200."""
+    try:
+        answer = collector.request("GET", "/sessions", key=key, read_success=False)
+    except _Unreachable as exc:
+        raise LoginError(f"could not check the key: could not reach the collector: {exc}") from None
+    if answer.status == 200:
+        return
+    if answer.status in (401, 403):
+        raise LoginError(f"the collector refused the key: {answer.describe()}")
+    raise LoginError(f"could not check the key: {answer.describe()}")
+
+
+# ---------------------------------------------------------------------------
+# Projects
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Project:
+    directory: str
+    sessions: int
+    upload: bool = True
+    # The upload tier of the project. agent-trace has no upload tiers yet,
+    # so it is always None and login shows none.
+    tier: str | None = None
+
+
+def find_projects(trace_dir: str, now: float) -> list[Project]:
+    """Return the projects of *trace_dir* with a session started in the last 30 days.
+
+    A project is the directory a session recorded as its working directory.
+    A session that recorded none belongs to the directory that holds the
+    trace store.
+    """
+    try:
+        store = TraceStore(trace_dir, read_only=True)
+        sessions = store.list_sessions()
+    except (OSError, ValueError) as exc:
+        raise LoginError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
+    cutoff = now - PROJECT_WINDOW_DAYS * 86400
+    fallback = os.path.dirname(os.path.abspath(str(store.storage_root)))
+    counts: dict[str, int] = {}
+    for meta in sessions:
+        # A session without a usable start time is listed: leaving it out
+        # could hide a project from this step.
+        started = usable_number(meta.started_at)
+        if started is not None and started < cutoff:
+            continue
+        attribution = meta.attribution if isinstance(meta.attribution, dict) else {}
+        directory = attribution.get("working_dir")
+        if not isinstance(directory, str) or not os.path.isabs(directory):
+            directory = fallback
+        directory = os.path.normpath(directory)
+        counts[directory] = counts.get(directory, 0) + 1
+    return [Project(directory, count) for directory, count in sorted(counts.items())]
+
+
+def _project_lines(projects: list[Project]) -> list[str]:
+    width = len(str(len(projects)))
+    lines = []
+    for number, project in enumerate(projects, start=1):
+        state = "on " if project.upload else "off"
+        tier = f" [{inert(project.tier)}]" if project.tier else ""
+        sessions = "1 session" if project.sessions == 1 else f"{project.sessions} sessions"
+        lines.append(
+            f"  {number:>{width}}. {state}  {inert(project.directory)}{tier} ({sessions})"
+        )
+    return lines
+
+
+def _ask(prompt: str, out) -> str | None:
+    """Read one answer from standard input; None at end of input."""
+    out.write(prompt)
+    out.flush()
+    line = sys.stdin.readline()
+    if not line or not sys.stdin.isatty():
+        # A terminal echoes the user's Enter; piped input does not.
+        out.write("\n")
+    return line.strip() if line else None
+
+
+def choose_projects(
+    projects: list[Project], trace_dir: str, *, accept: bool, out,
+) -> None:
+    """Show the projects and let the user turn some off, in place."""
+    out.write(f"\n{CONSENT_NOTICE}\n\n")
+    if not projects:
+        out.write(
+            f"No project in {inert(trace_dir)} has sessions from the last "
+            f"{PROJECT_WINDOW_DAYS} days.\n"
+        )
+        return
+    out.write(f"Projects with sessions from the last {PROJECT_WINDOW_DAYS} days in {inert(trace_dir)}:\n")
+    out.write("\n".join(_project_lines(projects)) + "\n")
+    if accept:
+        out.write("Kept the list as shown (--yes).\n")
+        return
+    while True:
+        answer = _ask(
+            "Numbers of the projects to turn off (or back on), separated by spaces; "
+            "press Enter to keep the list as shown: ",
+            out,
+        )
+        if answer is None:
+            raise LoginError("no answer to the projects question; use --yes to keep the list as shown")
+        tokens = [token for token in re.split(r"[\s,]+", answer) if token]
+        numbers = []
+        for token in tokens:
+            if not token.isdigit() or not 1 <= int(token) <= len(projects):
+                numbers = None
+                break
+            numbers.append(int(token))
+        if numbers is None:
+            out.write(f"Give numbers from 1 to {len(projects)}.\n")
+            continue
+        for number in set(numbers):
+            projects[number - 1].upload = not projects[number - 1].upload
+        break
+    off = [project for project in projects if not project.upload]
+    if numbers:
+        out.write("\n".join(_project_lines(projects)) + "\n")
+    out.write(f"{len(projects) - len(off)} on, {len(off)} off.\n")
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def _read_key_from_stdin() -> str:
+    if sys.stdin.isatty():
+        raise LoginError(
+            "--key-stdin reads a key piped to standard input; leave it out to type the key",
+            EXIT_USAGE,
+        )
+    key = sys.stdin.readline().strip()
+    if not key:
+        raise LoginError("no key on standard input", EXIT_USAGE)
+    if not _PASTED_KEY.fullmatch(key):
+        raise LoginError("the key must be printable ASCII without spaces", EXIT_USAGE)
+    return key
+
+
+def _confirm_replace(existing: dict | None, path: Path, out) -> bool:
+    if existing is None:
+        question = f"{inert(path)} cannot be read. Replace it?"
+    else:
+        endpoint = existing.get("endpoint")
+        where = f" for {inert(endpoint)}" if isinstance(endpoint, str) and endpoint else ""
+        question = f"This machine already has a key{where} in {inert(path)}. Replace it?"
+    answer = _ask(f"{question} [y/N] ", out)
+    return answer is not None and answer.lower() in ("y", "yes")
+
+
+def _read_pasted_key(read_secret: Callable[[str], str]) -> str:
+    key = read_secret("Key (not shown): ").strip()
+    if not key:
+        raise LoginError("no key given")
+    if not _PASTED_KEY.fullmatch(key):
+        raise LoginError("the key must be printable ASCII without spaces")
+    return key
+
+
+def run_login(
+    args: argparse.Namespace, *, clock: Clock | None = None,
+    read_secret: Callable[[str], str] = getpass.getpass,
+) -> int:
+    """Run ``agent-strace login``. Tests pass their own *clock* and *read_secret*."""
+    out, err = sys.stdout, sys.stderr
+    yes = bool(getattr(args, "yes", False))
+    signed_in = False
+    try:
+        endpoint = getattr(args, "endpoint", "") or DEFAULT_ENDPOINT
+        if not endpoint:
+            raise LoginError(
+                "--endpoint URL is required: the collector to sign this machine in to",
+                EXIT_USAGE,
+            )
+        try:
+            endpoint = validate_collector_endpoint(
+                endpoint, allow_insecure_http=getattr(args, "allow_insecure_http", False),
+            )
+        except ValueError as exc:
+            raise LoginError(f"--endpoint: {exc}", EXIT_USAGE) from None
+        machine_name = getattr(args, "machine_name", None)
+        if machine_name is None:
+            machine_name = default_machine_name()
+        elif not valid_machine_name(machine_name):
+            raise LoginError(f"--machine-name must be {MACHINE_NAME_RULE}", EXIT_USAGE)
+        key = _read_key_from_stdin() if getattr(args, "key_stdin", False) else ""
+        trace_dir = str(getattr(args, "trace_dir", None) or default_trace_dir())
+        projects = find_projects(trace_dir, time.time())
+
+        path = push_file()
+        with _locked(path, "agent-strace login"):
+            try:
+                existing = read_push_file(path)
+                replace = _has_key(existing)
+            except _UnreadablePushFile:
+                existing, replace = None, True
+            if replace and not yes and not _confirm_replace(existing, path, out):
+                out.write("Kept the saved key. Nothing changed.\n")
+                return 1
+
+            collector = _Collector(endpoint)
+            key_id = ""
+            if not key:
+                device = start_sign_in(collector, machine_name)
+                if device is None:
+                    out.write(
+                        f"{inert(endpoint)} does not offer sign-in. Give a key it accepts, "
+                        "such as one from agent-strace server keygen.\n"
+                    )
+                    out.flush()
+                    key = _read_pasted_key(read_secret)
+                else:
+                    _show_sign_in(device, endpoint, machine_name, out)
+                    answer = wait_for_key(collector, device, clock or Clock(), err)
+                    # From here the collector has made a key, saved or not.
+                    signed_in = True
+                    key, key_id = _key_answer(answer)
+                    out.write("Approved.\n")
+            check_key(collector, key)
+            out.write("The collector accepted the key.\n")
+
+            saved = _saved_projects(existing)
+            for project in projects:
+                if saved.get(project.directory, {}).get("upload") is False:
+                    project.upload = False
+            choose_projects(projects, trace_dir, accept=yes, out=out)
+            for project in projects:
+                saved[project.directory] = {"upload": project.upload}
+
+            data = {
+                "version": PUSH_FILE_VERSION,
+                "endpoint": endpoint,
+                "key": key,
+                **({"key_id": key_id} if key_id else {}),
+                "machine_name": machine_name,
+                "saved_at": int(time.time()),
+                "projects": saved,
+            }
+            _write_push_file(path, data)
+        out.write(f"Saved this machine's key for {inert(endpoint)} in {inert(path)}.\n")
+        return 0
+    except KeyboardInterrupt:
+        out.write("\n")
+        err.write("Stopped. Nothing was saved.\n")
+        if signed_in:
+            err.write(_UNSAVED_KEY)
+        return EXIT_INTERRUPTED
+    except (EOFError, LoginError) as exc:
+        if isinstance(exc, EOFError):
+            exc = LoginError("no key given")
+        err.write(f"Error: {exc}.\n")
+        if exc.code != EXIT_USAGE:
+            err.write("Nothing was saved.\n")
+        if signed_in:
+            err.write(_UNSAVED_KEY)
+        return exc.code
+
+
+_UNSAVED_KEY = "The collector made a key for this sign-in; it works there until it is revoked.\n"
+
+
+def _show_sign_in(device: DeviceAnswer, endpoint: str, machine_name: str, out) -> None:
+    out.write(f"Sign in to {inert(endpoint)} for the machine {machine_name}:\n\n")
+    out.write(f"  1. Open {device.verification_uri}\n")
+    out.write(f"  2. Enter the code {device.user_code}\n")
+    if device.verification_uri_complete:
+        out.write(f"\n  Or open {device.verification_uri_complete}\n")
+    out.write(
+        f"\nWaiting for approval. The code expires in {_duration(device.expires_in)}. "
+        "Press Ctrl-C to stop.\n"
+    )
+    out.flush()
+
+
+def run_logout(args: argparse.Namespace) -> int:
+    """Run ``agent-strace logout``."""
+    out, err = sys.stdout, sys.stderr
+    path = push_file()
+    not_logged_in = "Not logged in: this machine has no saved key.\n"
+    try:
+        if not path.exists() and not path.is_symlink():
+            out.write(not_logged_in)
+            return 0
+        with _locked(path, "agent-strace logout"):
+            try:
+                data = read_push_file(path)
+            except _UnreadablePushFile:
+                # It may hold a key, and nothing can read the rest.
+                data = {"key": True}
+            if not _has_key(data):
+                out.write(not_logged_in)
+                return 0
+            endpoint = data.get("endpoint") if isinstance(data.get("endpoint"), str) else ""
+            projects = _saved_projects(data)
+            if projects:
+                _write_push_file(path, {"version": PUSH_FILE_VERSION, "projects": projects})
+            else:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise LoginError(f"could not remove {inert(path)}: {inert(exc)}") from None
+    except LoginError as exc:
+        err.write(f"Error: {exc}.\n")
+        return exc.code
+    where = f" for {inert(endpoint)}" if endpoint else ""
+    out.write(f"Logged out: removed this machine's key{where} from {inert(path)}.\n")
+    if projects:
+        out.write("The project choices are kept.\n")
+    out.write("The collector accepts the key until it is revoked there.\n")
+    return 0
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    return run_login(args)
+
+
+def cmd_logout(args: argparse.Namespace) -> int:
+    return run_logout(args)
