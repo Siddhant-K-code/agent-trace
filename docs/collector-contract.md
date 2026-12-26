@@ -44,7 +44,8 @@ This is contract version **1**.
 - Clients do not follow redirects. A receiver answers on the URL it was asked.
 - A session ID in a path is one percent-encoded path segment.
 - Authentication is `Authorization: Bearer <key>`. A receiver that requires a
-  key answers 401 `unauthorized` without it, and stores nothing.
+  key answers 401 `unauthorized` without it, and stores nothing. The
+  [sign-in](#sign-in) paths need no key.
 - Clients are not browsers and never send `Origin`. A receiver may refuse a
   write that carries `Origin` with 403 `forbidden`. `agent-strace server`
   refuses every such POST.
@@ -71,8 +72,8 @@ This is contract version **1**.
 
 | Header | Sent by | Meaning |
 |---|---|---|
-| `Authorization` | every request, when the receiver has a key | `Bearer <key>` |
-| `Content-Type` | POST | `application/json` for `/sessions`, `application/x-ndjson` for `/events` |
+| `Authorization` | every request except [sign-in](#sign-in), when the receiver has a key | `Bearer <key>` |
+| `Content-Type` | POST | `application/json` for `/sessions` and sign-in, `application/x-ndjson` for `/events` |
 | `Agent-Strace-Contract` | clients of this contract | the contract version, `1` |
 | `X-Request-Id` | optional | the client's ID for this request |
 | `traceparent`, `tracestate` | optional | W3C Trace Context of the client's own trace |
@@ -111,11 +112,13 @@ This is contract version **1**.
 | `GET` | `/sessions/<id>/events` | `200` NDJSON, the session's stored lines |
 | `DELETE` | `/sessions/<id>` | `200` `{"session_id": "<id>", "deleted": true}` |
 | `DELETE` | `/sessions?confirm=all` | `200` `{"deleted": N}` |
+| `POST` | `/auth/device` | `200` with a `device_code` and a `user_code`; [sign-in](#sign-in) only |
+| `POST` | `/auth/token` | `200` with a key once the user approves; sign-in only |
 
 Every JSON answer is `Content-Type: application/json`; the event stream is
 `application/x-ndjson`. A receiver may add fields to any answer.
 [What agent-strace server implements](#what-agent-strace-server-implements)
-lists the parts that server does not serve yet.
+lists the parts that server does not serve.
 
 ### GET /health
 
@@ -259,6 +262,143 @@ none.
 
 ---
 
+## Sign-in
+
+A receiver may offer sign-in, so that a user gets a key without copying one
+by hand. Sign-in is the device authorization grant of
+[RFC 8628](https://www.rfc-editor.org/rfc/rfc8628), with its field names:
+
+1. The client sends `POST /auth/device` and gets a `device_code`, a
+   `user_code` and a `verification_uri`.
+2. It shows the user the `user_code` and the `verification_uri`. The user
+   opens that page, signs in there and approves the code.
+3. Meanwhile the client polls `POST /auth/token` with the `device_code`. After
+   the approval the answer is a key, which the client sends as
+   `Authorization: Bearer <key>` to the other endpoints.
+
+No agent-strace client calls these endpoints yet.
+
+- Both paths need no key. The client sends no `Authorization`, and a receiver
+  that offers sign-in never answers them with 401.
+- Bodies are JSON objects, as everywhere else in the contract, not the RFC's
+  form encoding: the answers use the contract's error envelope, so a client
+  written for the RFC alone could not use these endpoints unchanged anyway. A
+  body that is not a JSON object gets 400 `invalid_request`.
+- A client sends `Agent-Strace-Contract: 1`, but a receiver answers errors on
+  these paths in the envelope with or without it. No client predates them,
+  and the sign-in codes have status 400, as `invalid_request` does, so only
+  the `code` tells them apart. RFC 6749's own error body,
+  `{"error": "authorization_pending"}`, would read as the older body, whose
+  code a client takes from the status.
+- [Transport](#transport) applies as on every POST: `Content-Length` and the
+  body limit, `X-Request-Id`, and the 403 a receiver may send to a request
+  with `Origin`.
+
+A receiver without sign-in answers these paths as it answers any path it does
+not serve: 404, 405 or 501, or 401 when it requires a key on every path, as
+`agent-strace server` does. A client that gets 401, 404, 405 or 501 from
+`POST /auth/device` asks the user for a key instead.
+
+### POST /auth/device
+
+Starts a sign-in. The body is one JSON object with `machine_name`, a name for
+the key the sign-in makes: 1 to 64 characters from `A-Z a-z 0-9 . _ -`. Each
+machine signs in for its own key, so the user can revoke one machine's key
+and keep the others. The receiver can show the name when the user approves
+and in its list of keys. A client lets the user choose the name. A missing or
+invalid `machine_name` gets 400 `invalid_request`.
+
+The answer is `200` with:
+
+| Field | Meaning |
+|---|---|
+| `device_code` | The secret the client polls with |
+| `user_code` | The code the user approves on the receiver's page |
+| `verification_uri` | That page: an `https` URL, or `http` on loopback |
+| `verification_uri_complete` | Optional: the page with the code filled in, for a link the user can open directly |
+| `expires_in` | Whole seconds until the codes expire |
+| `interval` | Whole seconds to wait before the first poll and between polls, until a `slow_down` |
+
+A client shows `verification_uri` and `user_code` as the receiver sent them,
+and may also show or open `verification_uri_complete`. It never builds the
+URL itself, and never assumes which service the user signs in with: that is
+the receiver's choice, and it can change without a new client.
+
+```http
+POST /auth/device HTTP/1.1
+Content-Type: application/json
+Agent-Strace-Contract: 1
+
+{"machine_name": "work-laptop"}
+```
+
+```json
+{"device_code": "GmRhmhcxhwAzkoEqiMEg_DnyEysNkuNhszIySk9eS", "user_code": "WDJB-MJHT",
+ "verification_uri": "https://collector.example.com/device",
+ "verification_uri_complete": "https://collector.example.com/device?user_code=WDJB-MJHT",
+ "expires_in": 900, "interval": 5}
+```
+
+### POST /auth/token
+
+The client polls with one JSON object:
+
+```json
+{"grant_type": "urn:ietf:params:oauth:grant-type:device_code", "device_code": "<device_code>"}
+```
+
+- A body without this `grant_type`, or without a string `device_code`, gets
+  400 `invalid_request` and changes nothing.
+- A poll with a code that is spent, expired or unknown gets 400
+  `expired_token`. A code is spent once it has given the key or
+  `access_denied`, and expires `expires_in` seconds after the device answer.
+  The client stops, and the user can sign in again.
+- After the user denies, the next poll gets 400 `access_denied`. After the
+  user approves, the next poll gets the key. Either comes however soon the
+  poll does.
+- Until the user acts, a poll gets 400 `authorization_pending`. The client
+  waits its interval, at first `interval` seconds, after the device answer
+  and after each poll. A poll that comes sooner gets 400 `slow_down` instead,
+  and the client adds 5 seconds to its interval for every later poll of the
+  code. A receiver never answers `slow_down` to a poll that waited the
+  client's interval.
+
+The key comes in a `200` answer with `Cache-Control: no-store`, as
+[RFC 6749, section 5.1](https://www.rfc-editor.org/rfc/rfc6749#section-5.1)
+asks of every answer with a token:
+
+| Field | Meaning |
+|---|---|
+| `access_token` | The key: `ast_` followed by 1 to 256 characters from `A-Z a-z 0-9 . _ ~ + / -` |
+| `token_type` | `Bearer` |
+| `key_id` | The key's ID in the receiver's list of keys: 1 to 128 characters from `A-Z a-z 0-9 . _ -`. It is not secret |
+
+```json
+{"access_token": "ast_5c0f8e1d2b3a49768f0e1d2c3b4a5968", "token_type": "Bearer", "key_id": "key-4f1a9c"}
+```
+
+### Sign-in security
+
+- The key is the receiver's own, and it accepts the key like any other on the
+  other endpoints. A receiver never returns a token it got from the service
+  the user signed in with.
+- A key from sign-in works until the receiver revokes it, such as when the
+  user revokes that machine's key. A client that gets 401 with the key tells
+  the user to sign in again.
+- Each approval gives one key: once a `device_code` has given the key, every
+  later poll with it gets `expired_token`.
+- A `device_code` is a secret until it is spent. A receiver makes it from a
+  cryptographically secure random source, with at least 128 bits, and a
+  client never shows or logs it.
+- A `user_code` is short so that a person can type it, which also makes it
+  easy to guess. A receiver makes it from a cryptographically secure random
+  source, with at least 30 bits (8 letters from a 20-letter alphabet give 34,
+  as in [RFC 8628, section 6.1](https://www.rfc-editor.org/rfc/rfc8628#section-6.1)),
+  and limits how many wrong codes one browser or address can enter on its
+  page, so that no code can be guessed before it expires.
+
+---
+
 ## Session fields
 
 A receiver accepts and stores these optional fields on `POST /sessions`, on
@@ -307,7 +447,7 @@ A receiver sends this envelope to a request with `Agent-Strace-Contract: 1`,
 except in a framing refusal from its HTTP stack (see [Transport](#transport)).
 Without that header a receiver may send the older body
 `{"error": "<message>"}`, which `agent-strace server` keeps for clients that
-predate the contract. A client accepts both, and takes the code from the
+predate the contract, except on the [sign-in](#sign-in) paths. A client accepts both, and takes the code from the
 status when `error` is a string.
 
 Errors never carry internal details: no stack traces, file paths, host names,
@@ -321,6 +461,10 @@ request ID.
 |---|---|---|---|
 | `invalid_request` | 400 | The request is malformed or fails validation: not JSON, missing `session_id`, an invalid ID, a field of the wrong type, a `Content-Length` that is not decimal digits or two that differ, `DELETE /sessions` without `confirm=all` | No; fix the request |
 | `session_unreadable` | 400 | The stored session cannot be served, such as a corrupt `meta.json` or events that name another session | No |
+| `authorization_pending` | 400 | Sign-in: the user has not approved or denied the code yet | After the client's interval |
+| `slow_down` | 400 | Sign-in: the poll came sooner than the client's interval | After the interval plus 5 seconds, kept for later polls |
+| `expired_token` | 400 | Sign-in: the `device_code` is spent, expired or unknown | No; sign in again |
+| `access_denied` | 400 | Sign-in: the user denied the request | No |
 | `unauthorized` | 401 | No key, or a key the receiver does not accept | No; fix the key |
 | `forbidden` | 403 | The key cannot do this, or the request came from a browser | No |
 | `not_found` | 404 | No such session for this key, or no such path | No |
@@ -375,14 +519,30 @@ Each fixture is one object:
 
 A fixture may also have `requires`: a list of names from `capabilities`.
 It tests behavior that a conforming receiver may lack, such as echoing the
-client's request ID (`echo-request-id`). A runner for a receiver without
-one of them skips the fixture and says which. `agent-strace server` has every
-capability in the manifest.
+client's request ID (`echo-request-id`) or [sign-in](#sign-in)
+(`device-sign-in`). A runner for a receiver without one of them skips the
+fixture and says which. `agent-strace server` has `echo-request-id` but not
+`device-sign-in`.
+
+The sign-in fixtures carry values from one step to the next, and have steps
+that are not requests:
+
+- A response's `save` lists fields of its JSON answer to keep, such as
+  `device_code`. In later steps, `{name}` in a header value or in a string of
+  a `json` body is the saved value.
+- `{"user": "approve"}` and `{"user": "deny"}` are the user approving or
+  denying the saved `user_code` on the receiver's page. How a runner does
+  that depends on the receiver, such as a hook in a test build.
+- `{"wait": "interval"}` waits the client's interval: the saved `interval`,
+  plus 5 seconds for each `slow_down` the fixture has got.
+  `{"wait": "expires_in"}` waits the saved `expires_in`. A runner may sleep,
+  or move a test receiver's clock forward.
 
 To run a fixture:
 
 1. Start a fresh receiver with no sessions that requires a key.
-2. For each step in order, send the request. Its headers are
+2. For each step in order, do its `user` or `wait` action, or send its
+   request. The request's headers are
    `request_headers` with the step's `headers` on top; a step header set to
    `null` is not sent, and one set to a list of strings is sent once for each
    item, in order. The body is `json` (one JSON value), `ndjson` (each item
@@ -454,9 +614,20 @@ receivers run every fixture whose `requires` they meet.
 | `delete-session` | Delete one session; a second delete gets 404 |
 | `delete-sessions` | `DELETE /sessions` needs `confirm=all` |
 | `delete-requires-auth` | A delete without the key gets 401 |
+| `sign-in-flow` | `authorization_pending`, approval, then a key the other endpoints accept |
+| `sign-in-invalid-machine-name` | 400 for a missing or invalid `machine_name`, with or without `Agent-Strace-Contract`; 64 characters are accepted |
+| `sign-in-poll-too-fast` | `slow_down` for a poll sooner than the interval, after the device answer or after a poll |
+| `sign-in-slow-down` | No `slow_down` once the client adds 5 seconds, and the code still gives a key |
+| `sign-in-expired` | `expired_token` after `expires_in`, and for an unknown `device_code` |
+| `sign-in-denied` | `access_denied` right after the denial, then `expired_token` |
+| `sign-in-reused-device-code` | The key right after the approval, then `expired_token` |
+| `sign-in-invalid-token-request` | 400 for another `grant_type`, no `device_code` or a form body, with or without `Agent-Strace-Contract`; the code stays pending |
+
+Every `sign-in-` fixture requires `device-sign-in`.
 
 `tests/test_collector_contract.py` runs the fixtures against
-`agent-strace server`:
+`agent-strace server`, and the `device-sign-in` fixtures against a small fake
+receiver in the same file, since that server has no sign-in:
 
 ```bash
 python -m unittest discover -s tests -p 'test_collector_contract.py' -v
@@ -473,6 +644,7 @@ python -m unittest discover -s tests -p 'test_collector_contract.py' -v
 | `event_count` and `max_seq` on `GET /sessions/<id>` | Pending | `get-session-counts`, `post-sessions-ignores-counts` |
 | `DELETE /sessions/<id>` and `DELETE /sessions` | Pending: today it answers 501 `not_implemented` | `delete-session`, `delete-sessions`, `delete-requires-auth` |
 | Contract session fields on update | Pending: a create stores them, an update ignores them | `post-sessions-contract-fields-update` |
+| [Sign-in](#sign-in) | Not offered: its one key is made with `server keygen` and set with `--auth-key`. A well-formed `POST /auth/device` or `POST /auth/token` gets 401 `unauthorized` without that key, and 404 `not_found` with it or when the server has no key | Every fixture that requires `device-sign-in` |
 
 It also keeps the older error body for requests without
 `Agent-Strace-Contract`, and keeps `seq` and the contract session fields in
