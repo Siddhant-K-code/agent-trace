@@ -1177,6 +1177,24 @@ class TestMachineName(LoginCase):
         (record,) = receiver.codes.values()
         self.assertEqual(record["machine_name"], "build-box-7")
         self.assertIn("for the machine build-box-7:", out)
+        self.assertTrue(out.startswith("This machine signs in as build-box-7; --machine-name sets another name.\n"))
+
+    def test_the_name_is_shown_before_it_is_sent(self):
+        shown = []
+        original = urllib.request.OpenerDirector.open
+
+        def open_after_reading_out(opener, request, *args, **kwargs):
+            shown.append(sys.stdout.getvalue())
+            return original(opener, request, *args, **kwargs)
+
+        url = start_stub(self, 503, {"error": {"code": "unavailable", "request_id": "r"}})
+        with mock.patch.object(urllib.request.OpenerDirector, "open", open_after_reading_out):
+            code, out, err = self.login(url, "--machine-name", "lab-7", "--yes")
+        self.assertEqual(code, 1)
+        self.assertEqual(shown, ["This machine signs in as lab-7; --machine-name sets another name.\n"])
+        # --key-stdin sends no name, so it shows none.
+        code, out, err = self.login(url, "--key-stdin", "--yes", stdin="k1\n")
+        self.assertNotIn("signs in as", out)
 
 
 class TestProjects(LoginCase):

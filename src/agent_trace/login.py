@@ -756,6 +756,9 @@ def run_login(
             collector = _Collector(endpoint)
             key_id = ""
             if not key:
+                # The name goes to the collector, so show it before it is sent.
+                out.write(f"This machine signs in as {machine_name}; --machine-name sets another name.\n")
+                out.flush()
                 device = start_sign_in(collector, machine_name)
                 if isinstance(device, int):
                     out.write(_no_sign_in(endpoint, device))

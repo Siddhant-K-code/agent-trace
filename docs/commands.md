@@ -1238,10 +1238,10 @@ has no default collector.
 `login` gets the key from the collector's
 [sign-in](collector-contract.md#sign-in):
 
-1. It sends `POST /auth/device` with the machine name, then shows the page
-   and the code the collector answers, and the page with the code filled in
-   when the collector sends one. It opens no browser and names no sign-in
-   service: the collector chooses that.
+1. It shows the machine name, then sends `POST /auth/device` with it. It
+   shows the page and the code the collector answers, and the page with the
+   code filled in when the collector sends one. It opens no browser and names
+   no sign-in service: the collector chooses that.
 2. It polls `POST /auth/token`. It waits `interval` seconds before the first
    poll and between polls, and adds 5 seconds after each `slow_down`. After a
    timeout, a refused or dropped connection, or a 429, 500, 502, 503 or 504,
