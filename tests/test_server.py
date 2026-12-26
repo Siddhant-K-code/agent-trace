@@ -2277,5 +2277,216 @@ class TestMaxBodyBytesFlag(unittest.TestCase):
         self.assertIn("[agent-strace server] max body: 300 bytes per POST\n", stderr.getvalue())
 
 
+# ---------------------------------------------------------------------------
+# Wire contract: request IDs, contract version and the error envelope
+# ---------------------------------------------------------------------------
+
+def _contract_request(port, method, path, headers=None, body=None):
+    """Send one request; return (status, headers, parsed JSON body or bytes)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        raw = response.read()
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = raw
+        return response.status, response.headers, parsed
+    finally:
+        conn.close()
+
+
+class TestRequestIdHelpers(unittest.TestCase):
+    def test_request_id_from_echoes_one_usable_value(self):
+        from agent_trace.server import request_id_from
+
+        for value in ("a", "req-1", "4bf92f35-77b3-4da6-a3ce-929d0e0e4736",
+                      "abc.DEF_123:x/y+z=", "r" * 128, " padded\t"):
+            with self.subTest(value=value):
+                self.assertEqual(request_id_from([value]), value.strip(" \t"))
+        for values in ([], [""], ["r" * 129], ["has space"], ["quote\""],
+                       ["café"], ["a", "b"], ["semi;colon"]):
+            with self.subTest(values=values):
+                self.assertEqual(request_id_from(values), "")
+
+    def test_new_request_id_is_32_hex_and_unique(self):
+        from agent_trace.server import new_request_id, request_id_from
+
+        first, second = new_request_id(), new_request_id()
+        self.assertRegex(first, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(first, second)
+        self.assertEqual(request_id_from([first]), first)
+
+    def test_contract_version_from(self):
+        from agent_trace.server import CONTRACT_VERSION, contract_version_from
+
+        self.assertEqual(contract_version_from(["1"]), 1)
+        self.assertEqual(contract_version_from([" 1 "]), 1)
+        self.assertEqual(contract_version_from(["2"]), CONTRACT_VERSION)
+        for values in ([], ["0"], [""], ["v1"], ["1.0"], ["-1"], ["٣"],
+                       ["1", "1"], ["1234567"]):
+            with self.subTest(values=values):
+                self.assertEqual(contract_version_from(values), 0)
+
+
+class TestContractHeadersAndErrors(unittest.TestCase):
+    """Every response carries a request ID; errors use the envelope on request."""
+
+    KEY = "ast_" + "ab" * 16
+
+    def setUp(self):
+        self.store, self.tmpdir = _make_store()
+        server = HTTPServer(
+            ("127.0.0.1", 0),
+            _make_handler(self.store, threading.Lock(), auth_key=self.KEY, dashboard=True),
+        )
+        self.port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.auth = {"Authorization": f"Bearer {self.KEY}"}
+        self.contract = {**self.auth, "Agent-Strace-Contract": "1"}
+
+    def request(self, method, path, headers=None, body=None):
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            return _contract_request(self.port, method, path, headers, body)
+
+    def assert_envelope(self, reply, status, code, message=None):
+        got_status, headers, body = reply
+        self.assertEqual(got_status, status)
+        self.assertEqual(set(body), {"error"})
+        self.assertEqual(set(body["error"]), {"code", "message", "request_id"})
+        self.assertEqual(body["error"]["code"], code)
+        self.assertEqual(body["error"]["request_id"], headers["X-Request-Id"])
+        if message is not None:
+            self.assertEqual(body["error"]["message"], message)
+
+    def test_every_route_echoes_the_request_id_and_names_the_contract(self):
+        session = SessionMeta(session_id="contractseed", agent_name="probe")
+        self.store.create_session(session)
+        for method, path in (
+            ("GET", "/health"), ("GET", "/sessions"), ("GET", "/sessions/contractseed"),
+            ("GET", "/sessions/contractseed/events"), ("GET", "/"),
+            ("GET", "/api/sessions"), ("GET", "/no-such-route"),
+        ):
+            with self.subTest(path=path):
+                status, headers, _ = self.request(
+                    method, path, {**self.auth, "X-Request-Id": "probe-42"}
+                )
+                self.assertIn(status, (200, 404))
+                self.assertEqual(headers.get_all("X-Request-Id"), ["probe-42"])
+                self.assertEqual(headers["Agent-Strace-Contract"], "1")
+
+    def test_a_missing_or_unusable_request_id_is_replaced(self):
+        seen = set()
+        for headers in ({}, {"X-Request-Id": "has space"}, {"X-Request-Id": "r" * 129}):
+            with self.subTest(headers=headers):
+                _, reply_headers, _ = self.request("GET", "/health", {**self.auth, **headers})
+                value = reply_headers["X-Request-Id"]
+                self.assertRegex(value, r"^[0-9a-f]{32}$")
+                seen.add(value)
+        self.assertEqual(len(seen), 3)
+
+    def test_http_server_errors_carry_a_request_id(self):
+        # http.server answers a method without a handler itself.
+        status, headers, _ = self.request("PUT", "/sessions", {"X-Request-Id": "put-1"})
+        self.assertEqual(status, 501)
+        self.assertEqual(headers["X-Request-Id"], "put-1")
+
+    def test_errors_keep_the_old_body_without_the_contract_header(self):
+        reply = self.request("GET", "/sessions/nosuch", self.auth)
+        self.assertEqual(reply[0], 404)
+        self.assertEqual(reply[2], {"error": "session not found: nosuch"})
+        self.assertEqual(self.request("GET", "/sessions")[2], {"error": "Unauthorized"})
+
+    def test_errors_use_the_envelope_with_the_contract_header(self):
+        self.assert_envelope(
+            self.request("GET", "/sessions/nosuch", {**self.contract, "X-Request-Id": "e-1"}),
+            404, "not_found", "session not found: nosuch",
+        )
+        self.assert_envelope(
+            self.request("GET", "/sessions", {"Agent-Strace-Contract": "1"}),
+            401, "unauthorized", "Unauthorized",
+        )
+        self.assert_envelope(
+            self.request(
+                "POST", "/sessions",
+                {**self.contract, "Origin": "https://example.test"}, b"{}",
+            ),
+            403, "forbidden",
+            "POST with an Origin header refused: browser requests are not accepted",
+        )
+        self.assert_envelope(
+            self.request("POST", "/sessions", self.contract, b"{}"),
+            400, "invalid_request", "session_id required",
+        )
+
+    def test_tenant_change_is_a_conflict(self):
+        body = json.dumps({"session_id": "tenanted", "tenant_id": "team-a"}).encode()
+        self.assertEqual(self.request("POST", "/sessions", self.contract, body)[0], 200)
+        other = json.dumps({"session_id": "tenanted", "tenant_id": "team-b"}).encode()
+        self.assert_envelope(
+            self.request("POST", "/sessions", self.contract, other), 409, "conflict"
+        )
+
+    def test_a_stored_session_the_server_cannot_read_is_session_unreadable(self):
+        unreadable = write_session_lines(self.store, [event_line(), "{"])
+        self.assert_envelope(
+            self.request("GET", f"/sessions/{unreadable}/events", self.contract),
+            400, "session_unreadable",
+        )
+
+    def test_an_ambiguous_prefix_is_invalid_request(self):
+        for session_id in ("aaaa111100000001", "aaaa222200000002"):
+            self.store.create_session(SessionMeta(session_id=session_id))
+        for path in ("/sessions/aaaa", "/sessions/aaaa/events"):
+            with self.subTest(path=path):
+                self.assert_envelope(
+                    self.request("GET", path, self.contract), 400, "invalid_request"
+                )
+
+    def test_success_bodies_do_not_change(self):
+        status, _, body = self.request("GET", "/health", self.contract)
+        self.assertEqual((status, body), (200, {"status": "ok", "sessions": 0}))
+        line = TraceEvent(event_type=EventType.TOOL_CALL, session_id="okay").to_json()
+        status, _, body = self.request(
+            "POST", "/events", self.contract, (line + "\nnot json\n").encode()
+        )
+        self.assertEqual((status, body), (202, {"accepted": 1, "errors": 1}))
+
+    def test_session_metadata_that_is_not_an_object_is_refused_plainly(self):
+        for body in (b"[]", b'"text"', b"3", b"null"):
+            with self.subTest(body=body):
+                reply = self.request("POST", "/sessions", self.auth, body)
+                self.assertEqual(
+                    reply[:3:2], (400, {"error": "session metadata must be a JSON object"})
+                )
+
+    def test_a_storage_failure_is_a_500_that_names_no_path(self):
+        secret_path = os.path.join(self.tmpdir, "hidden", "meta.json")
+        failure = PermissionError(13, "Permission denied", secret_path)
+        stderr = io.StringIO()
+        body = json.dumps({"session_id": "diskfull", "agent_name": "probe"}).encode()
+        with mock.patch.object(self.store, "create_session", side_effect=failure), \
+                mock.patch("sys.stderr", stderr):
+            reply = _contract_request(
+                self.port, "POST", "/sessions", {**self.contract, "X-Request-Id": "disk-1"}, body
+            )
+        self.assert_envelope(
+            reply, 500, "internal_error", "the collector could not store the session"
+        )
+        self.assertNotIn(secret_path, json.dumps(reply[2]))
+        self.assertIn("request disk-1", stderr.getvalue())
+        self.assertIn(secret_path, stderr.getvalue())
+        with mock.patch.object(self.store, "create_session", side_effect=failure), \
+                mock.patch("sys.stderr", io.StringIO()):
+            legacy = _contract_request(self.port, "POST", "/sessions", self.auth, body)
+        self.assertEqual(
+            legacy[:3:2], (500, {"error": "the collector could not store the session"})
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
