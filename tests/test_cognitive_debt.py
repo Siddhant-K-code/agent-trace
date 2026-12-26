@@ -1028,6 +1028,14 @@ class TestGitHubReviewSignals(unittest.TestCase):
     BEFORE_WRITE = "2023-11-14T00:00:00Z"
     AFTER_WRITE = "2023-11-15T00:00:00Z"
 
+    def setUp(self):
+        # The file's path in the PR comes from `git rev-parse --show-toplevel`
+        # in the cwd given, so give these tests their own repository instead
+        # of the process cwd. `_github_repo` is mocked, so it needs no remote.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = _init_repo(Path(tmp.name) / "repo")
+
     def search(self, *numbers):
         return {
             "total_count": len(numbers),
@@ -1055,11 +1063,13 @@ class TestGitHubReviewSignals(unittest.TestCase):
         }
 
     def review(self, responses, cwd, path, *, latest_write_at=None):
+        """Return the review evidence for *path*, and check that every GitHub
+        response was read, so a result from an early return fails the test."""
         replies = iter(responses)
         with patch("agent_trace.cognitive_debt._github_repo", return_value=("acme", "widgets")), patch(
             "agent_trace.cognitive_debt._github_json", side_effect=lambda *_args: next(replies)
         ):
-            return cognitive_debt._github_review_for_file(
+            result = cognitive_debt._github_review_for_file(
                 cwd,
                 "feature",
                 path,
@@ -1067,6 +1077,8 @@ class TestGitHubReviewSignals(unittest.TestCase):
                 20,
                 latest_write_at if latest_write_at is not None else self.WRITE_AT,
             )
+        self.assertEqual(list(replies), [], "not every GitHub response was read")
+        return result
 
     def test_merged_pr_with_only_author_bot_and_pending_reviews_is_unreviewed(self):
         reviews = [
@@ -1090,7 +1102,7 @@ class TestGitHubReviewSignals(unittest.TestCase):
         self.assertEqual(
             self.review(
                 [self.search(5), self.pr(5), [{"filename": "app.py"}], reviews, comments],
-                ".",
+                self.repo,
                 "app.py",
             ),
             (0, ["github_merged_pr"]),
@@ -1150,7 +1162,7 @@ class TestGitHubReviewSignals(unittest.TestCase):
                     reviews,
                     [],
                 ],
-                ".",
+                self.repo,
                 "app.py",
             ),
             (15, ["github_merged_pr", "github_reviews"]),
@@ -1164,7 +1176,7 @@ class TestGitHubReviewSignals(unittest.TestCase):
                     self.pr(5),
                     [{"filename": "other.py"}],
                 ],
-                ".",
+                self.repo,
                 "app.py",
             ),
             (0, []),
@@ -1177,7 +1189,7 @@ class TestGitHubReviewSignals(unittest.TestCase):
                     self.search(5),
                     self.pr(5, head_repo="someone/widgets"),
                 ],
-                ".",
+                self.repo,
                 "app.py",
             ),
             (0, []),
@@ -1202,7 +1214,7 @@ class TestGitHubReviewSignals(unittest.TestCase):
         self.assertEqual(
             self.review(
                 [self.search(5), self.pr(5), [{"filename": "app.py"}], reviews, comments],
-                ".",
+                self.repo,
                 "app.py",
             ),
             (0, ["github_merged_pr"]),
@@ -1220,7 +1232,7 @@ class TestGitHubReviewSignals(unittest.TestCase):
         self.assertEqual(
             self.review(
                 [self.search(5), self.pr(5), [{"filename": "app.py"}], reviews, []],
-                ".",
+                self.repo,
                 "app.py",
             ),
             (15, ["github_merged_pr", "github_reviews"]),
@@ -1247,7 +1259,7 @@ class TestGitHubReviewSignals(unittest.TestCase):
                 cognitive_debt._github_responses_cached():
             results = [
                 cognitive_debt._github_review_for_file(
-                    ".", "feature", path, "token", 20, self.WRITE_AT
+                    self.repo, "feature", path, "token", 20, self.WRITE_AT
                 )
                 for path in ("app.py", "lib.py")
             ]
@@ -1269,7 +1281,7 @@ class TestGitHubReviewSignals(unittest.TestCase):
                 cognitive_debt._github_responses_cached() as cache:
             results = [
                 cognitive_debt._github_review_for_file(
-                    ".", "feature", path, "token", 20, self.WRITE_AT
+                    self.repo, "feature", path, "token", 20, self.WRITE_AT
                 )
                 for path in ("app.py", "lib.py")
             ]
@@ -1298,8 +1310,8 @@ class TestGitHubReviewSignals(unittest.TestCase):
             "items": [{"number": 5}],
         }
 
-        self.assertEqual(self.review(ambiguous, ".", "app.py"), (0, []))
-        self.assertEqual(self.review([paginated], ".", "app.py"), (0, []))
+        self.assertEqual(self.review(ambiguous, self.repo, "app.py"), (0, []))
+        self.assertEqual(self.review([paginated], self.repo, "app.py"), (0, []))
 
 
 class TestMissingWorkingDirectory(unittest.TestCase):

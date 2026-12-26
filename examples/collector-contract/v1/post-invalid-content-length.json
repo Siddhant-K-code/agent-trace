@@ -1,0 +1,61 @@
+{
+  "name": "post-invalid-content-length",
+  "summary": "A Content-Length that is not decimal digits, or two that differ, gets 400 and stores nothing.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson",
+          "Content-Length": "12x"
+        }
+      },
+      "response": {
+        "status": 400,
+        "status_only": true
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json",
+          "Content-Length": "-1"
+        }
+      },
+      "response": {
+        "status": 400,
+        "status_only": true
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson",
+          "Content-Length": [
+            "5",
+            "7"
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "status_only": true
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions"
+      },
+      "response": {
+        "status": 200,
+        "json": []
+      }
+    }
+  ]
+}
