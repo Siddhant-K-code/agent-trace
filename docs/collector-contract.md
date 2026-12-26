@@ -321,7 +321,7 @@ secret, and these fields:
 |---|---|
 | `device_code` | The secret the client polls with |
 | `user_code` | The code the user approves on the receiver's page |
-| `verification_uri` | That page: an `https` URL, or `http` on loopback |
+| `verification_uri` | That page: an `https` URL, or `http` on loopback (`localhost`, `127.0.0.1` or `[::1]`) |
 | `verification_uri_complete` | Optional: the page with the code filled in, for a link the user can open directly |
 | `expires_in` | Whole seconds until the codes expire |
 | `interval` | Whole seconds to wait before the first poll and between polls, until a `slow_down` |

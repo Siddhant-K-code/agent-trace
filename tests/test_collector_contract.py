@@ -397,11 +397,11 @@ class CollectorContractTest(_FixtureRunner, unittest.TestCase):
 class SignInContractTest(_FixtureRunner, unittest.TestCase):
     """One test per device-sign-in fixture against _FakeSignInReceiver, added below."""
 
-    def run_sign_in_fixture(self, fixture: dict, mistake: str | None = None) -> None:
+    def run_sign_in_fixture(self, fixture: dict, quirk: str | None = None) -> None:
         self.run_fixture(
             fixture,
             capabilities=SIGN_IN_CAPABILITIES,
-            start=lambda test: _FakeSignInReceiver.start(test, mistake),
+            start=lambda test: _FakeSignInReceiver.start(test, quirk),
         )
 
 
@@ -419,26 +419,27 @@ class _FakeSignInReceiver(ReceiverUnderTest):
 
     It serves POST /auth/device, POST /auth/token and GET /sessions, which
     answers [] to CREDENTIAL and to every key that sign-in gave. Its clock
-    moves only when a fixture waits. *mistake* names one rule of the
-    contract that it breaks, so a test can show that a fixture catches it.
+    moves only when a fixture waits. *quirk* names one way it differs from
+    that plain receiver: a broken rule that a fixture must catch, or an
+    allowed variation that every fixture must accept.
     """
 
     INTERVAL = 5
     EXPIRES_IN = 900
 
-    def __init__(self, port: int, mistake: str | None) -> None:
+    def __init__(self, port: int, quirk: str | None) -> None:
         super().__init__(port)
-        self.mistake = mistake
+        self.quirk = quirk
         self.now = 0
         self.lock = threading.Lock()
         self.codes: dict[str, dict] = {}
         self.keys = {CREDENTIAL}
 
     @classmethod
-    def start(cls, test: unittest.TestCase, mistake: str | None = None) -> _FakeSignInReceiver:
+    def start(cls, test: unittest.TestCase, quirk: str | None = None) -> _FakeSignInReceiver:
         handler = type("Handler", (_FakeSignInHandler,), {})
         server = HTTPServer(("127.0.0.1", 0), handler)
-        receiver = cls(server.server_address[1], mistake)
+        receiver = cls(server.server_address[1], quirk)
         handler.receiver = receiver
         # A short poll interval keeps shutdown() from adding half a second
         # to each of the many short runs.
@@ -478,7 +479,7 @@ class _FakeSignInReceiver(ReceiverUnderTest):
                 "last_poll": self.now,
                 "interval": self.INTERVAL,
             }
-        uri = "https://receiver.example/device"
+        uri = _VERIFICATION_URIS.get(self.quirk, "https://receiver.example/device")
         return {
             "device_code": device_code,
             "user_code": user_code,
@@ -495,24 +496,24 @@ class _FakeSignInReceiver(ReceiverUnderTest):
             if (
                 record is None
                 or record["state"] == "spent"
-                or (self.now >= record["expires_at"] and self.mistake != "no-expiry")
+                or (self.now >= record["expires_at"] and self.quirk != "no-expiry")
             ):
                 return "expired_token"
             too_soon = self.now - record["last_poll"] < record["interval"]
-            if too_soon and self.mistake == "slow-down-first":
+            if too_soon and self.quirk == "slow-down-first":
                 return "slow_down"
             if record["state"] == "denied":
-                if self.mistake != "denial-repeats":
+                if self.quirk != "denial-repeats":
                     record["state"] = "spent"
                 return "access_denied"
             if record["state"] == "approved":
-                if self.mistake != "reusable-code":
+                if self.quirk != "reusable-code":
                     record["state"] = "spent"
                 return "key"
             # Only a pending code is slowed down.
             record["last_poll"] = self.now
-            if too_soon and self.mistake != "no-slow-down":
-                record["interval"] += 10 if self.mistake == "slow-down-by-10" else 5
+            if too_soon and self.quirk != "no-slow-down":
+                record["interval"] += 10 if self.quirk == "slow-down-by-10" else 5
                 return "slow_down"
             return "authorization_pending"
 
@@ -524,12 +525,21 @@ class _FakeSignInReceiver(ReceiverUnderTest):
                 self.codes[code]["last_poll"] = self.now
 
     def new_key(self) -> dict:
-        prefix = "pvd_" if self.mistake == "provider-token" else "ast_"
+        prefix = "pvd_" if self.quirk == "provider-token" else "ast_"
         key = prefix + secrets.token_hex(16)
         with self.lock:
             self.keys.add(key)
         return {"access_token": key, "token_type": "Bearer", "key_id": "key-" + secrets.token_hex(4)}
 
+
+# The verification_uri for a quirk. http is allowed on loopback only.
+_VERIFICATION_URIS = {
+    "http-public-uri": "http://receiver.example/device",
+    "http-loopback-lookalike": "http://localhost.receiver.example/device",
+    "http-on-localhost": "http://localhost:8080/device",
+    "http-on-127": "http://127.0.0.1/device",
+    "http-on-ipv6-loopback": "http://[::1]:8080/device",
+}
 
 _POLL_MESSAGES = {
     "authorization_pending": "the user has not approved the code yet",
@@ -559,7 +569,7 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
 
     def fail(self, status: int, code: str, message: str) -> None:
         names_contract = contract_version_from(self.headers.get_all(CONTRACT_HEADER) or [])
-        if self.receiver.mistake == "old-error-body" and not names_contract:
+        if self.receiver.quirk == "old-error-body" and not names_contract:
             self.answer(status, {"error": message})
             return
         self.answer(
@@ -595,7 +605,7 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
         if path == "/auth/device":
             self.device(body)
         elif path == "/auth/token":
-            if self.receiver.mistake == "accept-form" and body is None:
+            if self.receiver.quirk == "accept-form" and body is None:
                 body = {name: values[0] for name, values in parse_qs(raw.decode()).items()}
             self.token(body)
         else:
@@ -604,7 +614,7 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
     def device(self, body) -> None:
         name = body.get("machine_name") if isinstance(body, dict) else None
         valid = isinstance(name, str) and (
-            self.receiver.mistake == "loose-machine-name" or _MACHINE_NAME.fullmatch(name)
+            self.receiver.quirk == "loose-machine-name" or _MACHINE_NAME.fullmatch(name)
         )
         if not valid:
             self.fail(
@@ -613,7 +623,7 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
             )
             return
         headers = (
-            () if self.receiver.mistake == "cacheable-device-code"
+            () if self.receiver.quirk == "cacheable-device-code"
             else (("Cache-Control", "no-store"),)
         )
         self.answer(200, self.receiver.new_device(name), headers)
@@ -624,7 +634,7 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
             or body.get("grant_type") != DEVICE_GRANT
             or not isinstance(body.get("device_code"), str)
         ):
-            if self.receiver.mistake == "bad-request-resets-clock":
+            if self.receiver.quirk == "bad-request-resets-clock":
                 self.receiver.touch(body)
             self.fail(
                 400, "invalid_request",
@@ -635,7 +645,7 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
         if outcome != "key":
             self.fail(400, outcome, _POLL_MESSAGES[outcome])
             return
-        headers = () if self.receiver.mistake == "cacheable-key" else (("Cache-Control", "no-store"),)
+        headers = () if self.receiver.quirk == "cacheable-key" else (("Cache-Control", "no-store"),)
         self.answer(200, self.receiver.new_key(), headers)
 
 
@@ -689,6 +699,21 @@ class TestAgentStraceServerHasNoSignIn(unittest.TestCase):
         self.assertNotIn("device-sign-in", SERVER_CAPABILITIES)
 
 
+class TestSignInFixturesAcceptVariations(unittest.TestCase):
+    """Every sign-in fixture passes on a receiver that differs only as allowed."""
+
+    VARIATIONS = ("http-on-localhost", "http-on-127", "http-on-ipv6-loopback")
+
+    def test_every_sign_in_fixture_passes(self):
+        fixtures = [f for f in load_fixtures() if "device-sign-in" in f.get("requires", [])]
+        for quirk in self.VARIATIONS:
+            for fixture in fixtures:
+                with self.subTest(quirk=quirk, fixture=fixture["name"]):
+                    case = SignInContractTest("run_sign_in_fixture")
+                    self.addCleanup(case.doCleanups)
+                    case.run_sign_in_fixture(fixture, quirk)
+
+
 class TestSignInFixturesCatchMistakes(unittest.TestCase):
     """Each sign-in fixture fails on a receiver that breaks the rule it pins."""
 
@@ -696,6 +721,8 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
         "provider-token": "sign-in-flow",
         "cacheable-key": "sign-in-flow",
         "cacheable-device-code": "sign-in-flow",
+        "http-public-uri": "sign-in-flow",
+        "http-loopback-lookalike": "sign-in-flow",
         "loose-machine-name": "sign-in-invalid-machine-name",
         "no-slow-down": "sign-in-poll-too-fast",
         "slow-down-by-10": "sign-in-slow-down",
@@ -715,15 +742,15 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
         self.assertEqual(set(self.MISTAKES.values()), sign_in)
 
     def test_the_fixture_fails_on_the_mistake(self):
-        for mistake, name in self.MISTAKES.items():
-            with self.subTest(mistake=mistake, fixture=name):
+        for quirk, name in self.MISTAKES.items():
+            with self.subTest(quirk=quirk, fixture=name):
                 fixture = json.loads((FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
                 # A case that is not running does not catch failures in
                 # subTest, so the first failing step raises here.
                 case = SignInContractTest("run_sign_in_fixture")
                 self.addCleanup(case.doCleanups)
                 with self.assertRaises(AssertionError):
-                    case.run_sign_in_fixture(fixture, mistake)
+                    case.run_sign_in_fixture(fixture, quirk)
 
 
 class TestFixtureFiles(unittest.TestCase):
