@@ -391,11 +391,19 @@ asks of every answer with a token:
   cryptographically secure random source, with at least 128 bits, and a
   client never shows or logs it.
 - A `user_code` is short so that a person can type it, which also makes it
-  easy to guess. A receiver makes it from a cryptographically secure random
-  source, with at least 30 bits (8 letters from a 20-letter alphabet give 34,
-  as in [RFC 8628, section 6.1](https://www.rfc-editor.org/rfc/rfc8628#section-6.1)),
-  and limits how many wrong codes one browser or address can enter on its
-  page, so that no code can be guessed before it expires.
+  easy to guess. Whoever guesses one approves it with their own account, and
+  that machine then uploads its sessions to them
+  ([RFC 8628, section 5.1](https://www.rfc-editor.org/rfc/rfc8628#section-5.1)).
+  A receiver makes it from a cryptographically secure random source, with at
+  least 30 bits (8 letters from a 20-letter alphabet give 34, as in
+  [RFC 8628, section 6.1](https://www.rfc-editor.org/rfc/rfc8628#section-6.1)),
+  and limits wrong codes for each signed-in user and across all users, not
+  only for one browser or address, so that no code can be guessed before it
+  expires.
+- `POST /auth/device` needs no key, so a receiver limits how often one
+  address calls it, with 429 `rate_limited`, and how many codes are pending
+  at once. Each pending code is state an anonymous client made, and one more
+  code a guess can hit.
 
 ---
 
