@@ -6,6 +6,9 @@ shell command read or wrote, as found by :mod:`agent_trace.shell_split`.
 
 ``watch`` uses :func:`absolute_cwd` and :func:`resolve_path` to read the
 relative paths a tool call names against the session's working directory.
+
+:func:`runs_command` says whether a tool call ran a shell command, for the
+OCSF export and ``compliance-report``.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import posixpath
 import re
 from typing import Sequence
 
+from .event_data import is_edit, is_editor_view, str_field
 from .models import EventType, TraceEvent
 from .shell_split import read_targets, write_targets
 
@@ -22,6 +26,9 @@ SHELL_TOOLS = frozenset({
     "bash", "shell", "run", "exec", "exec_command", "execute_command",
     "terminal", "run_command", "run_in_terminal", "powershell",
 })
+# Claude Code tools whose ``command`` is a slash command.
+SLASH_COMMAND_TOOLS = frozenset({"skill", "slashcommand"})
+_MCP_TOOL = re.compile(r"mcp__(.+?)__(.+)")
 
 
 def session_cwd(events: Sequence[TraceEvent]) -> str:
@@ -154,11 +161,35 @@ def command_text(event: TraceEvent) -> str:
     return command if isinstance(command, str) else ""
 
 
-def is_shell_call(event: TraceEvent) -> bool:
+def is_shell_call(event: TraceEvent, tool_name: str | None = None) -> bool:
+    """Return True for a SHELL_TOOLS call or a tool call with a command argument.
+
+    The command is what :func:`command_text` reads. *tool_name* is the
+    lower-cased tool name to use instead of the event's ``tool_name`` field.
+    """
     if event.event_type != EventType.TOOL_CALL:
         return False
-    tool = str(event.data.get("tool_name") or "").lower()
+    tool = str(event.data.get("tool_name") or "").lower() if tool_name is None else tool_name
     return tool in SHELL_TOOLS or bool(command_text(event))
+
+
+def runs_command(event: TraceEvent, tool_name: str | None = None) -> bool:
+    """Return True for a shell call, not for another tool with a ``command`` argument.
+
+    That is a call :func:`is_shell_call` counts, such as ``bash``,
+    ``exec_command``, or Gemini's ``run_shell_command`` with its
+    ``command``. An edit (see :func:`~agent_trace.event_data.is_edit`), an
+    editor's ``view``, a slash command such as ``/review`` and an MCP tool
+    start no process that the trace knows of, whatever their arguments.
+    *tool_name* works as in :func:`is_shell_call`.
+    """
+    tool = str_field(event.data, "tool_name").strip().lower() if tool_name is None else tool_name
+    if (
+        is_edit(event, tool_name) or is_editor_view(event, tool_name)
+        or tool in SLASH_COMMAND_TOOLS or _MCP_TOOL.fullmatch(tool)
+    ):
+        return False
+    return is_shell_call(event, tool_name)
 
 
 def shell_writes(event: TraceEvent, cwd: str) -> list[str]:
@@ -177,12 +208,14 @@ def shell_reads(event: TraceEvent, cwd: str) -> list[str]:
 
 __all__ = [
     "SHELL_TOOLS",
+    "SLASH_COMMAND_TOOLS",
     "absolute_cwd",
     "command_text",
     "cwd_forms",
     "is_shell_call",
     "normalise_path",
     "resolve_path",
+    "runs_command",
     "session_cwd",
     "shell_reads",
     "shell_writes",

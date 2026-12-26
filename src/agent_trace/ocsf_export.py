@@ -66,8 +66,8 @@ from .read_context import FILE_READ_TOOLS, WEB_FETCH_TOOLS
 from .session_paths import (
     absolute_cwd,
     command_text,
-    is_shell_call,
     resolve_path,
+    runs_command,
     session_cwd,
 )
 from .team_report import session_engineer_attribution
@@ -90,8 +90,6 @@ _FILE_ACTIVITIES = {
 _LAUNCH = 1
 _OTHER = 99
 
-# Claude Code tools whose ``command`` is a slash command.
-_SLASH_COMMAND_TOOLS = frozenset({"skill", "slashcommand"})
 _PATCH_FILE = re.compile(r"\*\*\* (Add|Update|Delete) File: (.*)")
 _PATCH_MOVE = re.compile(r"\*\*\* Move to: (.*)")
 _PATCH_ACTIVITIES = {"add": _CREATE, "update": _UPDATE, "delete": _DELETE}
@@ -248,21 +246,6 @@ def _file_actions(event: TraceEvent) -> list[tuple[int, str, str]]:
     return []
 
 
-def _runs_command(event: TraceEvent) -> bool:
-    """Return True for a shell call, not for another tool with a ``command`` argument.
-
-    An edit without a path, an editor's ``view``, a slash command such as
-    ``/review`` and an MCP tool start no process that the trace knows of.
-    """
-    tool = str_field(event.data, "tool_name").strip().lower()
-    if (
-        is_edit(event) or is_editor_view(event) or tool in _SLASH_COMMAND_TOOLS
-        or _MCP_TOOL.fullmatch(tool)
-    ):
-        return False
-    return is_shell_call(event)
-
-
 class _Builder:
     def __init__(
         self, events: Sequence[TraceEvent], meta: SessionMeta, session_id: str, user_name: str,
@@ -303,7 +286,7 @@ class _Builder:
                 yield record
         elif event.event_type != EventType.TOOL_CALL:
             self.summary.skipped[event.event_type.value] += 1
-        elif _runs_command(event):
+        elif runs_command(event):
             yield self._process(position, event)
         else:
             yield self._api(position, event)
