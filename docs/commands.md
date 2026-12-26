@@ -2330,11 +2330,14 @@ saturation, or other lint findings increase after a detected compaction.
 
 `--strict` exits 1 on any WARN or ERROR. Configure rules via `.agent-strace-lint.json`.
 
-`tool-loop` fires when one agent calls the same tool `threshold` (default 5) or
-more times in a row. Only the `tool_name` is compared, not the arguments, so 5
-`Read` calls of different files count too. The results and errors of those calls
-do not end the run; any other event of that agent does. Each subagent, by its
-`agent_id`, has its own run. Earlier versions also ended a run at each result.
+`tool-loop` fires when one agent calls the same tool with the same arguments
+`threshold` (default 5) or more times in a row. `Read` calls of different files
+do not count as a loop. The results and errors of those calls do not end the
+run; any other event of that agent does. Each subagent, by its `agent_id`, has
+its own run. Earlier versions also ended a run at each result.
+
+To compare only the `tool_name`, so that 5 `Read` calls of different files count
+too, use `{"tool-loop": {"match": "name"}}`. The default is `"arguments"`.
 
 Some sessions have a model response before every call, which still ends the run:
 those recorded by the Codex and OpenCode hooks, and imported Claude Code

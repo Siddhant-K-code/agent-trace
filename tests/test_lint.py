@@ -168,6 +168,25 @@ class TestRuleToolLoop(unittest.TestCase):
         )
         self.assertEqual(_rule_tool_loop(events, self._cfg(threshold=5)), [])
 
+    def test_different_arguments_break_the_run(self):
+        events = []
+        for i in range(6):
+            events += [_tool_call("Read", file_path=f"{i}.py"), _tool_result()]
+        self.assertEqual(_rule_tool_loop(events, self._cfg(threshold=5)), [])
+
+        # The old rule is still there for those who want it.
+        results = _rule_tool_loop(events, {**self._cfg(threshold=5), "match": "name"})
+        self.assertEqual(len(results), 1)
+        self.assertIn("'Read' called 6 times consecutively (events 1", results[0].message)
+
+    def test_same_arguments_in_another_order_continue_the_run(self):
+        events = [_tool_call("Grep", pattern="a", path="b"), _tool_result()] * 3
+        events += [_tool_call("Grep", path="b", pattern="a"), _tool_result()] * 3
+        results = _rule_tool_loop(events, self._cfg(threshold=5))
+        self.assertEqual(len(results), 1)
+        self.assertIn("'Grep' called 6 times", results[0].message)
+        self.assertIn("with the same arguments", results[0].message)
+
     def test_line_numbers_set(self):
         events = [_tool_call("Bash")] * 6
         results = _rule_tool_loop(events, self._cfg(threshold=5))

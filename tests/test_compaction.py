@@ -645,6 +645,18 @@ class ToolLoopCountTests(unittest.TestCase):
         self.assertEqual(metrics.tool_loop_violations, 1)
         self.assertEqual(dict(metrics.lint_violations)["tool-loop"], 1)
 
+    def test_different_arguments_break_the_run(self):
+        events = [
+            TraceEvent(
+                event_type=EventType.TOOL_CALL, session_id="s1",
+                data={"tool_name": "Grep", "arguments": {"pattern": str(i)}},
+            )
+            for i in range(6)
+        ]
+        metrics = _behavior_metrics(events, 3, 5)
+        self.assertEqual(metrics.tool_loop_violations, 0)
+        self.assertEqual(dict(metrics.lint_violations)["tool-loop"], 0)
+
     def test_parallel_subagents_have_their_own_runs(self):
         events = [
             TraceEvent(

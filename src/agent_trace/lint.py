@@ -96,7 +96,8 @@ DEFAULT_CONFIG: dict = {
     "tool-loop": {
         "enabled": True,
         "level": LintLevel.WARN,
-        "threshold": 5,        # same tool N+ times consecutively
+        "threshold": 5,        # same call N+ times consecutively
+        "match": "arguments",  # "name" ignores the arguments
     },
     "reasoning-spiral": {
         "enabled": True,
@@ -159,16 +160,20 @@ _WRITE_TOOLS = {"write", "edit", "create", "str_replace", "str_replace_based_edi
 _TOOL_OUTCOME_EVENT_TYPES = frozenset({EventType.TOOL_RESULT, EventType.ERROR})
 
 
-def tool_runs(events: list[TraceEvent]) -> list[tuple[str, int, int, int]]:
+def tool_runs(
+    events: list[TraceEvent], match_arguments: bool = True,
+) -> list[tuple[str, int, int, int]]:
     """Return the runs of consecutive calls of one tool, in order of their first call.
 
-    Each is ``(tool, first index, last index, number of calls)``. Subagents
+    Each is ``(tool, first index, last index, number of calls)``. The calls of
+    a run have the same arguments, unless *match_arguments* is false. Subagents
     record in the parent session, and parallel ones interleave, so every
     ``agent_id`` has its own run. The results and errors of the calls do not
     end a run. Any other event of the same agent does.
     """
     runs: list[tuple[str, int, int, int]] = []
     current: dict[str, tuple[str, int, int, int]] = {}
+    current_arguments: dict[str, str] = {}
 
     for i, ev in enumerate(events):
         if ev.event_type in _TOOL_OUTCOME_EVENT_TYPES:
@@ -178,7 +183,12 @@ def tool_runs(events: list[TraceEvent]) -> list[tuple[str, int, int, int]]:
         run = current.pop(agent, None)
         if ev.event_type == EventType.TOOL_CALL:
             tool = str_field(ev.data, "tool_name", "")
-            if run and run[0] == tool:
+            arguments = ""
+            if match_arguments:
+                arguments = json.dumps(ev.data.get("arguments"), sort_keys=True, default=str)
+            same_arguments = current_arguments.get(agent) == arguments
+            current_arguments[agent] = arguments
+            if run and run[0] == tool and same_arguments:
                 current[agent] = (tool, run[1], i, run[3] + 1)
                 continue
             current[agent] = (tool, i, i, 1)
@@ -189,21 +199,23 @@ def tool_runs(events: list[TraceEvent]) -> list[tuple[str, int, int, int]]:
 
 
 def _rule_tool_loop(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
-    """Same tool called N+ times consecutively by one agent."""
+    """Same tool called N+ times consecutively by one agent, with the same arguments."""
     threshold = cfg.get("threshold", 5)
+    match_arguments = cfg.get("match", "arguments") != "name"
+    same = " with the same arguments" if match_arguments else ""
     level = cfg.get("level", LintLevel.WARN)
     return [
         LintResult(
             rule="tool-loop",
             level=level,
             message=(
-                f"{tool!r} called {count} times consecutively "
+                f"{tool!r} called {count} times consecutively{same} "
                 f"(events {first + 1}–{last + 1}). Possible loop."
             ),
             line_start=first + 1,
             line_end=last + 1,
         )
-        for tool, first, last, count in tool_runs(events)
+        for tool, first, last, count in tool_runs(events, match_arguments)
         if count >= threshold
     ]
 
