@@ -58,7 +58,10 @@
         "status": 200,
         "json": {
           "accepted": 2,
-          "errors": 0
+          "errors": 0,
+          "refused": {
+            "$absent": true
+          }
         }
       }
     },
@@ -97,7 +100,10 @@
         "status": 200,
         "json": {
           "accepted": 2,
-          "errors": 0
+          "errors": 0,
+          "refused": {
+            "$absent": true
+          }
         }
       }
     },
@@ -135,7 +141,10 @@
         "status": 200,
         "json": {
           "accepted": 2,
-          "errors": 0
+          "errors": 0,
+          "refused": {
+            "$absent": true
+          }
         }
       }
     },

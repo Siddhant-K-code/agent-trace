@@ -63,13 +63,14 @@ from .event_data import (
     refused_timestamp_warning,
 )
 from .fileutil import split_lf_lines
-from .models import SessionMeta, TraceEvent, finite_json_dumps, usable_time
+from .models import SessionMeta, TraceEvent, extra_fields, finite_json_dumps, usable_time
 from .store import (
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
     TraceStore,
     DEFAULT_TRACE_DIR,
     RefusedSessionError,
+    TenantMismatchError,
     validate_optional_tenant_id,
     validate_session_id,
     validate_stored_id,
@@ -135,6 +136,37 @@ ERROR_CODES = {
 # answers 400 like invalid_request, but the request itself was fine.
 SESSION_UNREADABLE = "session_unreadable"
 
+# The public code for each reason a POST /events line is refused, in the
+# order of the contract's table. The answer lists refused lines in
+# "refused", at most REFUSED_LIMIT of them; "errors" counts them all. This
+# server sends every code except invalid_seq: it does not refuse a seq yet.
+INVALID_JSON = "invalid_json"
+NOT_AN_OBJECT = "not_an_object"
+INVALID_SESSION_ID = "invalid_session_id"
+INVALID_DATA = "invalid_data"
+INVALID_TIMESTAMP = "invalid_timestamp"
+TENANT_MISMATCH = "tenant_mismatch"
+INVALID_EVENT = "invalid_event"
+INTERNAL_ERROR = "internal_error"
+REFUSAL_CODES = (
+    INVALID_JSON,
+    NOT_AN_OBJECT,
+    INVALID_SESSION_ID,
+    INVALID_DATA,
+    INVALID_TIMESTAMP,
+    "invalid_seq",
+    TENANT_MISMATCH,
+    INVALID_EVENT,
+    SESSION_UNREADABLE,
+    INTERNAL_ERROR,
+)
+REFUSED_LIMIT = 100
+# The largest seq the contract allows.
+_MAX_SEQ = 2**53 - 1
+# The JSON white space other than LF. A POST /events line that is empty or
+# holds only these is skipped but keeps its number.
+_BLANK_LINE_CHARS = " \t\r"
+
 
 def _error_code(status: int) -> str:
     """Return the public code for an error status."""
@@ -152,6 +184,45 @@ def _stored_session_code(exc: Exception) -> str:
     if isinstance(exc, AmbiguousSessionPrefixError):
         return "invalid_request"
     return SESSION_UNREADABLE
+
+
+def _listed_seq(value: object) -> int | None:
+    """Return *value* when it is a seq to list with a refused line, else None.
+
+    That is a JSON integer from 1 to 2^53 - 1. Any other value is left out,
+    so an entry never echoes an invalid seq, which could be text from the
+    line.
+    """
+    if type(value) is int and 1 <= value <= _MAX_SEQ:
+        return value
+    return None
+
+
+def _unreadable_line(line: str) -> tuple[str, int | None]:
+    """Return the refusal code and listed seq of a line TraceEvent.from_json refused."""
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return INVALID_JSON, None
+    except (RecursionError, ValueError):
+        # Nested too deeply for the parser, or an integer with more digits
+        # than int() reads.
+        return INVALID_EVENT, None
+    if not isinstance(record, dict):
+        return NOT_AN_OBJECT, None
+    # No event_type or an unknown one, or nested more than MAX_EVENT_DEPTH
+    # levels.
+    return INVALID_EVENT, _listed_seq(record.get("seq"))
+
+
+def _store_refusal_code(exc: Exception) -> str:
+    """Return the refusal code for a line that the store refused to append."""
+    if isinstance(exc, TenantMismatchError):
+        return TENANT_MISMATCH
+    if isinstance(exc, (CorruptSessionMetaError, RefusedSessionError)):
+        return SESSION_UNREADABLE
+    # Such as a tenant_id the store refuses, or a session that was erased.
+    return INVALID_EVENT
 
 
 def request_id_from(values: Iterable[str]) -> str:
@@ -998,44 +1069,91 @@ class CollectorHandler(BaseHTTPRequestHandler):
         is not stored and counts in ``errors``. An event without ``data`` is
         stored with an empty object. An event without ``timestamp`` is stored
         with the current time.
+
+        When a line is refused, the answer also has ``refused``: the first
+        REFUSED_LIMIT refused lines, each with its line number in the body
+        from 1, its seq when it has one to list, and its refusal code. It
+        holds no text from the line.
         """
         accepted = 0
         errors = 0
-        for line in split_lf_lines(body.decode("utf-8", errors="replace")):
-            line = line.strip()
+        refused: list[dict[str, Any]] = []
+        lines = split_lf_lines(body.decode("utf-8", errors="replace"))
+        # Blank lines are skipped but still count, so a line's number is its
+        # place in the body. Only JSON white space is stripped: a line with
+        # other white space outside a string, such as U+2028, is not JSON.
+        for number, line in enumerate(lines, start=1):
+            line = line.strip(_BLANK_LINE_CHARS)
             if not line:
                 continue
-            try:
-                event = TraceEvent.from_json(line)
-                # Checked before the session is auto-created, so a batch of
-                # refused events leaves no session behind.
-                if not isinstance(event.data, Mapping):
-                    sys.stderr.write(refused_event_warning("server", event))
-                    errors += 1
-                    continue
-                if usable_time(event.timestamp) is None:
-                    sys.stderr.write(refused_timestamp_warning("server", event))
-                    errors += 1
-                    continue
-                session_id = validate_session_id(event.session_id)
-                if not session_id:
-                    errors += 1
-                    continue
-                with self._lock:
-                    # Auto-create session if it doesn't exist. _meta_exists
-                    # raises for a session the store refuses.
-                    if not self.store._meta_exists(session_id):
-                        meta = SessionMeta(tenant_id=event.tenant_id)
-                        meta.session_id = session_id
-                        self.store.create_session(meta)
-                    self.store.append_event(session_id, event)
+            code, seq = self._store_event_line(line)
+            if not code:
                 accepted += 1
-            except Exception as exc:
-                sys.stderr.write(f"[server] event parse error: {exc}\n")
-                errors += 1
+                continue
+            errors += 1
+            if len(refused) < REFUSED_LIMIT:
+                entry: dict[str, Any] = {"line": number}
+                if seq is not None:
+                    entry["seq"] = seq
+                entry["code"] = code
+                refused.append(entry)
 
         status = 200 if errors == 0 else 202
-        self._send_json(status, {"accepted": accepted, "errors": errors})
+        answer: dict[str, Any] = {"accepted": accepted, "errors": errors}
+        if refused:
+            answer["refused"] = refused
+        self._send_json(status, answer)
+
+    def _store_event_line(self, line: str) -> tuple[str, int | None]:
+        """Store one POST /events line, or refuse it.
+
+        Return ``""`` when the line is stored, else its refusal code, with
+        its seq when it has one to list.
+        """
+        try:
+            event = TraceEvent.from_json(line)
+        except Exception as exc:
+            sys.stderr.write(f"[server] event parse error: {exc}\n")
+            return _unreadable_line(line)
+        seq = _listed_seq(extra_fields(event).get("seq"))
+        # Checked before the session is auto-created, so a batch of refused
+        # events leaves no session behind.
+        if not isinstance(event.data, Mapping):
+            sys.stderr.write(refused_event_warning("server", event))
+            return INVALID_DATA, seq
+        if usable_time(event.timestamp) is None:
+            sys.stderr.write(refused_timestamp_warning("server", event))
+            return INVALID_TIMESTAMP, seq
+        try:
+            # validate_session_id reads the number 12345 as "12345". The
+            # store would create that session, then refuse the event because
+            # its session_id is not that string.
+            if not isinstance(event.session_id, str):
+                raise ValueError("session ID must be a string")
+            session_id = validate_session_id(event.session_id)
+        except ValueError as exc:
+            sys.stderr.write(f"[server] event parse error: {exc}\n")
+            return INVALID_SESSION_ID, seq
+        try:
+            with self._lock:
+                # Auto-create session if it doesn't exist. _meta_exists
+                # raises for a session the store refuses.
+                if not self.store._meta_exists(session_id):
+                    meta = SessionMeta(tenant_id=event.tenant_id)
+                    meta.session_id = session_id
+                    self.store.create_session(meta)
+                self.store.append_event(session_id, event)
+        except OSError as exc:
+            # A failure to write is the server's, so the line names the
+            # request for the client to quote.
+            sys.stderr.write(
+                f"[server] could not store an event (request {self.request_id()}): {exc}\n"
+            )
+            return INTERNAL_ERROR, seq
+        except Exception as exc:
+            sys.stderr.write(f"[server] event parse error: {exc}\n")
+            return _store_refusal_code(exc), seq
+        return "", None
 
     def _handle_post_sessions(self, body: bytes) -> None:
         """Create or update session metadata."""

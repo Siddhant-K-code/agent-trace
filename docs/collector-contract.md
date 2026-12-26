@@ -30,9 +30,9 @@ This is contract version **1**.
 - A request that names a higher version is answered in the highest version the
   receiver speaks, and the response header says which.
 - Version 1 can grow without a new number: new optional request fields, new
-  response fields, new endpoints and new error codes. Clients ignore response
-  fields they do not know. Removing or renaming a field, or changing its type
-  or meaning, needs version 2.
+  response fields, new endpoints and new error or refusal codes. Clients
+  ignore response fields they do not know. Removing or renaming a field, or
+  changing its type or meaning, needs version 2.
 
 ## Transport
 
@@ -166,13 +166,17 @@ Agent-Strace-Contract: 1
 ### POST /events
 
 The body is NDJSON: one event object per line, as in the
-[event schema](trace-schema.md), plus `seq`. Each line is stored or refused on
-its own. The answer is `{"accepted": N, "errors": M}`: `200` when every line
-was accepted, `202` when one or more was refused. A refused line is not
-stored. Lines are refused when they are not a JSON object or have an invalid
-`session_id`, a `data` that is not an object, a `timestamp` that is not a
-Unix time in seconds, or an invalid `seq`; [server.md](server.md#api-reference)
-lists the other limits of `agent-strace server`.
+[event schema](trace-schema.md), plus `seq`. Each LF ends a line. A line
+that is empty or holds only JSON white space (space, tab and CR) is skipped:
+it is neither stored nor refused, but it keeps its number. Every other line
+is stored or refused on its own. The answer is `{"accepted": N, "errors": M}`:
+`200` when every line was accepted, `202` when one or more was refused. A
+refused line is not stored, and the answer lists it in `refused` (see
+[Refused lines](#refused-lines)). Lines are refused when they are not a JSON
+object or have an invalid `session_id`, a `data` that is not an object, a
+`timestamp` that is not a Unix time in seconds, or an invalid `seq`;
+[server.md](server.md#api-reference) lists the other limits of
+`agent-strace server`.
 
 - **`seq`** is the event's line number in the client's local `events.ndjson`,
   counting from 1. It is a JSON integer from 1 to 2^53 - 1, written with
@@ -281,6 +285,62 @@ Events and metadata otherwise follow the
 [public trace schema](trace-schema.md). Trace schema v1 describes the files
 on disk and does not list `seq` or the fields above.
 
+## Refused lines
+
+A `POST /events` answer lists the lines it refused in `refused`, so a client
+can tell its user which lines were not stored and why:
+
+```json
+{
+  "accepted": 2,
+  "errors": 3,
+  "refused": [
+    {"line": 2, "code": "invalid_json"},
+    {"line": 4, "seq": 3, "code": "invalid_timestamp"},
+    {"line": 5, "seq": 4, "code": "tenant_mismatch"}
+  ]
+}
+```
+
+- A receiver lists each refused line in `refused`, in the order of the body,
+  up to 100 of them. When more than 100 lines are refused, it lists the
+  first 100, and `errors` still counts every refused line. A batch of at
+  most 100 lines has every refused line listed.
+- A receiver leaves `refused` out when no line was refused.
+- An answer whose `errors` is above 0 and that has no `refused` comes from a
+  receiver that predates this rule.
+- A line with more than one problem gets the code of one of them.
+- An entry holds no text from the line. Its keys are:
+
+| Key | Present | Meaning |
+|---|---|---|
+| `line` | always | The line's number in the request body, counting from 1. Each LF ends a line, and a skipped line keeps its number |
+| `seq` | when the line has a valid `seq` | The line's `seq`. Lines without `seq` are common (the hooks send none), so `line` is what names a refused line |
+| `code` | always | One of the refusal codes below |
+
+A client shows its user the refused lines by code. To retry, it resends only
+the refused lines whose code allows it, not the batch: an accepted line
+without `seq` is stored again each time it is sent.
+
+### Refusal codes
+
+| Code | Meaning | Retry |
+|---|---|---|
+| `invalid_json` | The line is not valid JSON | No; fix the line |
+| `not_an_object` | The line is JSON but not an object, such as an array | No; fix the line |
+| `invalid_session_id` | No `session_id`, or one that is not a string of 1 to 128 characters from `A-Z a-z 0-9 . _ -` | No; fix the line |
+| `invalid_data` | `data` is there but is not an object | No; fix the line |
+| `invalid_timestamp` | `timestamp` is there but is not a Unix time in seconds | No; fix the line |
+| `invalid_seq` | `seq` is there but is not valid (see [POST /events](#post-events)) | No; fix the line |
+| `tenant_mismatch` | `tenant_id` differs from its session's | No; fix the line |
+| `invalid_event` | Any refusal that no other code names, including one for a limit of the receiver's own | No |
+| `session_unreadable` | The stored session cannot take the line, such as one whose stored events cannot be read | After the receiver's operator repairs the session |
+| `internal_error` | The receiver failed to store the line | Yes, with backoff |
+
+A client that gets a refusal code it does not know shows it as it is and
+does not resend the line. `session_unreadable` and `internal_error` mean for
+one line what they mean as [error codes](#codes).
+
 ## Errors
 
 An error answer is JSON:
@@ -353,6 +413,8 @@ The fixtures are JSON files in
 | `request_headers` | Headers every request sends. `{credential}` is the receiver's key, `{fixture}` the fixture name and `{step}` the step number from 1 |
 | `request_id_pattern` | What a response's `X-Request-Id` must match |
 | `error_codes` | Each public code and its status |
+| `refusal_codes` | Each refusal code for a line of `POST /events` |
+| `refused_limit` | The most entries one `refused` list holds |
 | `capabilities` | Optional receiver behaviors a fixture can require, each with what it means |
 | `fixtures` | The fixture files |
 
@@ -395,7 +457,7 @@ To run a fixture:
     - Each header in `headers` appears once and matches.
     - `json` matches the body; `ndjson` matches the list of non-empty body
       lines, each parsed as JSON.
-    - With `"status_only": true`, check only `status` and skip step 4. The
+    - With `"status_only": true`, check only `status` and skip steps 4 and 5. The
       step tests a framing error or a size limit that the receiver's HTTP
       stack may refuse in its own format (see [Transport](#transport)); a reply with the envelope
       passes too.
@@ -406,9 +468,17 @@ To run a fixture:
    400 or more, a body that is the error envelope with only the keys above, a
    `code` whose status in `error_codes` is the response status, and a
    `request_id` equal to the `X-Request-Id` header.
+5. For a `200` or `202` answer to `POST /events`, check `refused` against
+   `errors`. It is absent when `errors` is 0 and present when `errors` is
+   above 0: an array of `errors` or `refused_limit` entries, whichever is
+   fewer, in increasing `line` order. Each entry has only the keys in
+   [Refused lines](#refused-lines): a `line` that is an integer from 1, a
+   `code` from `refusal_codes`, and any `seq` an integer from 1 to
+   2^53 - 1.
 
 Matching: an object in the fixture matches an object that has at least its
-keys, each matching. An array matches an array of the same length, item by
+keys, each matching, except a key whose value is `{"$absent": true}`, which
+the object must not have. An array matches an array of the same length, item by
 item. `{"$type": "string"}` matches any value of that JSON type (`string`,
 `number`, `integer`, `boolean`, `null`, `object` or `array`); with
 `"$pattern"` the string must also contain a match of that regular
@@ -438,14 +508,17 @@ receivers run every fixture whose `requires` they meet.
 | `post-sessions-invalid-session-id` | 400 for an ID with `/` or over 128 characters |
 | `post-sessions-tenant-conflict` | 409 for a change of `tenant_id` |
 | `post-sessions-ignores-counts` | `event_count` and `max_seq` cannot be set |
-| `post-events-batch` | A batch is stored, and read back with `seq` |
+| `post-events-batch` | A batch is stored, and read back with `seq`; the answer has no `refused` |
 | `post-events-partial` | 202 when some lines are refused |
 | `post-events-without-seq` | A line without `seq` is stored each time it is sent |
+| `post-events-refused-lines` | `refused` names each refused line by `line`, with its `seq` when it has a valid one, and a code for each rule; skipped lines keep their numbers |
+| `post-events-refused-limit` | `refused` lists the first 100 of 101 refused lines |
 | `post-length-required` | 411 for a POST with `Transfer-Encoding`; status only |
 | `post-payload-too-large` | 413 for a `Content-Length` over the limit, before the body is read; status only |
 | `post-invalid-content-length` | 400 for a `Content-Length` that is not decimal digits, or two that differ; status only |
 | `post-events-duplicate-seq` | A repeated (`session_id`, `seq`) is accepted once |
 | `post-events-invalid-seq` | A `seq` that is not an integer from 1 is refused |
+| `post-events-refused-invalid-seq` | A line refused for its `seq` is listed as `invalid_seq`, without the `seq` |
 | `get-sessions-list` | `GET /sessions` |
 | `get-session-counts` | `event_count` and `max_seq`, before and after a repeat |
 | `get-session-not-found` | 404 for an unknown session |
@@ -469,7 +542,7 @@ python -m unittest discover -s tests -p 'test_collector_contract.py' -v
 | Part | Status | Fixtures skipped |
 |---|---|---|
 | Store each (`session_id`, `seq`) once | Pending: today every line is stored | `post-events-duplicate-seq` |
-| Refuse a `seq` that is not an integer from 1 | Pending: today `seq` is kept as sent, whatever its value | `post-events-invalid-seq` |
+| Refuse a `seq` that is not an integer from 1 | Pending: today `seq` is kept as sent, whatever its value | `post-events-invalid-seq`, `post-events-refused-invalid-seq` |
 | `event_count` and `max_seq` on `GET /sessions/<id>` | Pending | `get-session-counts`, `post-sessions-ignores-counts` |
 | `DELETE /sessions/<id>` and `DELETE /sessions` | Pending: today it answers 501 `not_implemented` | `delete-session`, `delete-sessions`, `delete-requires-auth` |
 | Contract session fields on update | Pending: a create stores them, an update ignores them | `post-sessions-contract-fields-update` |
