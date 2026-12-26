@@ -937,6 +937,45 @@ class TestNoNetwork(LoginCase):
                         self.assertEqual(self.login(endpoint, "--yes", *flag)[0], 2)
         self.assertEqual(attempts, [])
 
+    def test_an_http_endpoint_is_reached_without_a_proxy(self):
+        proxy_requests = []
+
+        class Proxy(_StubHandler):
+            device = (200, {"device_code": "d" * 43, "user_code": "WDJB-MJHT",
+                            "verification_uri": "http://127.0.0.1/device", "expires_in": 900,
+                            "interval": 5}, {})
+
+            def parse_request(self):
+                ok = super().parse_request()
+                proxy_requests.append((self.command, self.path, self.headers.get("Authorization")))
+                return ok
+
+        proxy = HTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            endpoint = f"http://127.0.0.1:{closed.getsockname()[1]}"
+        address = f"http://127.0.0.1:{proxy.server_address[1]}"
+        for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY"):
+            os.environ.pop(name, None)
+        with mock.patch.dict(os.environ, {"http_proxy": address, "HTTP_PROXY": address}):
+            for name, extra, options in (
+                ("--key-stdin", ("--key-stdin",), {"stdin": CREDENTIAL + "\n"}),
+                ("sign-in", (), {"secret": lambda prompt: CREDENTIAL}),
+            ):
+                with self.subTest(path=name):
+                    code, out, err = self.login(endpoint, "--yes", *extra, **options)
+                    self.assertEqual(code, 1)
+                    self.assertIn("could not reach the collector", err)
+                    self.assertFalse(self.push.exists())
+            self.assertEqual(proxy_requests, [])
+            # An https endpoint keeps the proxy environment, as the hooks do.
+            (handler,) = [h for h in login._Collector("https://collector.example").opener.handlers
+                          if isinstance(h, urllib.request.ProxyHandler)]
+            self.assertEqual(handler.proxies.get("http"), address)
+
     def test_login_connects_only_to_its_endpoint(self):
         receiver, url = self.fake_receiver()
         connections = []

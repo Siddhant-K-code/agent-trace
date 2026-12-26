@@ -1257,6 +1257,9 @@ shell history.
 
 `login` then checks the key once with `GET /sessions`, and stops with the
 collector's answer if it is not `200`. Those are the only requests it makes.
+For an `http` endpoint it uses no proxy, so `http_proxy` cannot send the key
+to another host in clear text. For `https` it uses the proxy settings, as the
+hooks do.
 
 Text from the collector, such as an error message, is shown on one line
 without control characters and cut to 200 characters. The key, the

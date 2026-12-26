@@ -292,7 +292,14 @@ class _Collector:
 
     def __init__(self, endpoint: str, opener=None, timeout: float = REQUEST_TIMEOUT) -> None:
         self.endpoint = endpoint
-        self.opener = opener if opener is not None else no_redirect_opener()
+        if opener is None:
+            # Through a proxy, a plain HTTP request shows the key to the
+            # proxy, and http_proxy sends even a loopback request off this
+            # machine. Over https the proxy only relays the encrypted
+            # connection, as for the hooks.
+            plain = urllib.parse.urlsplit(endpoint).scheme == "http"
+            opener = no_redirect_opener(proxies={} if plain else None)
+        self.opener = opener
         self.timeout = timeout
         # Every key and device_code sent so far: a collector may copy any of
         # them into a later answer.
