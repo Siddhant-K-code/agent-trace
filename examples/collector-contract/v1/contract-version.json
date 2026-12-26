@@ -1,0 +1,26 @@
+{
+  "name": "contract-version",
+  "summary": "A request that names a newer contract version is answered in version 1.",
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-missing",
+        "headers": {
+          "Agent-Strace-Contract": "2"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Agent-Strace-Contract": "1"
+        },
+        "json": {
+          "error": {
+            "code": "not_found"
+          }
+        }
+      }
+    }
+  ]
+}

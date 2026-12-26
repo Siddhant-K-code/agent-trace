@@ -115,6 +115,19 @@ Any POST with an `Origin` header gets `403`. On a loopback address without
 `--allow-host` name gets `403` too. See
 [Local evidence review](#local-evidence-review).
 
+The [collector wire contract](collector-contract.md) specifies these routes
+for any collector, with JSON fixtures to test one against. Every response
+carries an `X-Request-Id` header: the request's own when it sends one of 1 to
+128 characters from `A-Z a-z 0-9 . _ : / + = -`, a new one otherwise. Every
+response also carries `Agent-Strace-Contract: 1`. A request with the
+`Agent-Strace-Contract: 1` header gets an error as
+`{"error": {"code": "not_found", "message": "<message>", "request_id": "<id>"}}`,
+with the [public codes](collector-contract.md#codes). Without that header an
+error keeps the `{"error": "<message>"}` body this page describes, and the
+status is the same either way. When `POST /sessions` cannot write to the
+storage directory, it answers 500 with
+`the collector could not store the session` and prints the cause to stderr.
+
 `GET /health` answers `{"status": "ok", "sessions": N}`. With `--dashboard`, a
 request whose `Accept` header names `text/html`, as a browser's does, gets the
 Health page instead. Every other request gets the JSON body, so curl, scripts
@@ -256,8 +269,11 @@ cannot make the collector hold more than the limit in memory.
 | A `Content-Length` that is not decimal digits, such as `-1`, `+5` or `0x10`, or more than one `Content-Length` header | `400` |
 | A body that ends before `Content-Length` bytes arrive | `400`, and no event in it is stored |
 
-Each reply is `{"error": "<message>"}`, and the collector closes the
-connection after it. The 413 message names the limit. The checks come after
+Each reply is `{"error": "<message>"}`, or the
+[error envelope](collector-contract.md#errors) with the code
+`payload_too_large`, `length_required` or `invalid_request` when the request
+sends `Agent-Strace-Contract: 1`. The collector closes the connection after
+it. The 413 message names the limit. The checks come after
 the `Origin` and `--auth-key` checks, so a request without the key still gets
 401 or 403 first. Send `Content-Length: 0` with a POST that has no body.
 
