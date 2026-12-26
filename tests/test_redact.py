@@ -331,6 +331,13 @@ class TestAssignments(unittest.TestCase):
             "+DB_PASSWORD=hunter2",
             "-DB_PASSWORD=hunter2",
             "     1\tDB_PASSWORD=hunter2",
+            # A removed diff line, as cat -n or Claude Code prints a patch.
+            "     2\t-DB_PASSWORD=hunter2",
+            "     2\u2192-DB_PASSWORD=hunter2",
+            "\\n     2\\t-DB_PASSWORD=hunter2",
+            # The JSON-escaped arrow of a line number.
+            '{"text": "\\n     5\\u2192API_TOKEN=hunter2"}',
+            '{"text": "\\n     5\\u2192-API_TOKEN=hunter2"}',
             ".env:3:DB_PASSWORD=hunter2",
             '$env:API_TOKEN="hunter2"',
             'x = "a TOKEN="hunter2',
@@ -344,6 +351,10 @@ class TestAssignments(unittest.TestCase):
             "spring.datasource.password=hunter2",
             "client-secret=hunter2",
             "     1→password=hunter2",
+            "     2\t-password=hunter2",
+            "     2→-spring.datasource.password=hunter2",
+            # Only the line prefix may come before the escaped arrow.
+            '{"text": "\\n     5\\u2192password=hunter2"}',
             "config.ini:3:password=hunter2",
             "//registry.npmjs.org/:_authToken=hunter2",
             "export db_password=hunter2",
@@ -387,6 +398,10 @@ class TestAssignments(unittest.TestCase):
 
     def test_options_that_are_not_assignments_are_kept(self):
         for text in (
+            # A shell splits words only at a space, a tab or a line break.
+            "\v--password=hunter2",
+            "\f--password=hunter2",
+            "\u00a0--password=hunter2",
             "usage: tool [--password=PASSWORD]",
             "(--password=x)",
             "a x--password=y",
@@ -512,6 +527,45 @@ class TestAssignments(unittest.TestCase):
             redact_value(f"GITHUB_TOKEN=os.getenv('GITHUB_TOKEN', '{token}')"),
             f"GITHUB_TOKEN=os.getenv('GITHUB_TOKEN', '{redaction_marker('github-token')}')",
         )
+
+    def test_assignments_inside_a_command_are_read(self):
+        for text in (
+            "TOKEN=$(env API_KEY=hunter2 gettoken)",
+            "TOKEN=$(docker run -e API_KEY=hunter2 img mint)",
+            "TOKEN={{ API_KEY=hunter2 }}",
+            "TOKEN=<a API_KEY=hunter2 >",
+            "TOKEN=`env API_KEY=hunter2 gettoken`",
+            # Its values end at the closing text.
+            "TOKEN=$(env API_KEY=hunter2)",
+            'TOKEN=$(env API_KEY="hunter2)',
+            # A lead in the command counts.
+            "TOKEN=$(env db_password=hunter2 gettoken)",
+            # The command in quotes, or in a default.
+            'export TOKEN="$(docker run -e API_KEY=hunter2 img mint)"',
+            'TOKEN="$(env API_KEY=hunter2 gettoken)".',
+            "TOKEN=${TOKEN:-$(env API_KEY=hunter2 gettoken)}",
+            'TOKEN="$(env API_KEY=hunter2 $(cat f))"',
+            # The closing text is looked for to the end of the line, so a
+            # marker longer than the value cannot push it out of reach.
+            "TOKEN=$(a API_KEY=hunter2 " + "b " * 120 + ")",
+            "TOKEN=$(a API_KEY=hunter2 " + "b " * 2000 + ")",
+        ):
+            with self.subTest(text=text):
+                self.assert_redacted(text)
+        for text in (
+            "TOKEN=$(env FOO=bar gettoken)",
+            "TOKEN=$(env API_KEY=$API_KEY gettoken)",
+            'TOKEN="$(env API_KEY=$(cat f) gettoken)"',
+            "TOKEN=$(a " + "b " * 2000 + ")",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+        # In a command inside a command without quotes, the first ) closes
+        # the outer one, so the inner command is cut short.
+        text = "TOKEN=$(env API_KEY=$(cat f) x)"
+        redacted = redact_value(text)
+        self.assertEqual(redacted, f"TOKEN=$(env API_KEY={self.MARKER} f) x)")
+        self.assertEqual(redact_value(redacted), redacted)
 
     def test_a_value_that_starts_like_code_after_a_string_is_empty(self):
         # The quote after "=" may close a string, so what follows is code or
@@ -691,6 +745,11 @@ class TestAssignments(unittest.TestCase):
             "PASSWORD: is stored in vault",
             "| DB_PASSWORD | hunter2 |",
             "grep -n password: config.yml",
+            # A "-" in a line is not a diff marker.
+            "x -API_TOKEN=hunter2",
+            "a b -password=hunter2",
+            "     2\tx -API_TOKEN=hunter2",
+            "a\\u2192password=hunter2",
         ):
             with self.subTest(text=text):
                 self.assert_kept(text)
@@ -1787,6 +1846,15 @@ class TestPatternCost(unittest.TestCase):
             "system properties": " -Dtoken=x" * (n // 10),
             "option prefixes in code": "(--token=x" * (n // 10),
             "Environment leads": "Environment=a_token=x " * (n // 22),
+            # The text inside a command that closes at the end is scanned
+            # again, in ranges that nest at most once for each closing text.
+            "assignments in a command": "TOKEN=$(env A_TOKEN=x " * (n // 22) + ")",
+            "nested commands": "TOKEN=$(a TOKEN=<b TOKEN={{c TOKEN=`d " * (n // 39) + "` }} > )",
+            "commands closed far on": ("TOKEN=$(a " + "b " * 500 + ")") * (n // 1011),
+            "removed lines after line numbers": "\n     2\t-A_TOKEN=x" * (n // 19),
+            "escaped arrows": "\\n     5\\u2192A_TOKEN=x" * (n // 25),
+            "dashes in a line": " -A_TOKEN=x" * (n // 11),
+            "escaped arrows in a line": "a\\u2192a_token=x" * (n // 16),
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -1820,6 +1888,7 @@ class TestPatternCost(unittest.TestCase):
             "parameter defaults": "TOKEN=" + "${a:-" * 64_000,
             "opened value": "TOKEN=<" + "a" * 320_000,
             "opened value cut by a space": "TOKEN=<a" + " " * 320_000,
+            "command closed at the end": "TOKEN=$(a " + "b" * 320_000 + ")",
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -1848,7 +1917,6 @@ HELPER_REGEXES = {
         "_ASSIGNMENT_LEAD", "_ENV_NAME", "_LINE_PREFIX", "_MAPPING_PREFIX", "_ASSIGNMENT_VALUE",
         "_BARE_RUN", "_JSON_ESCAPE", "_QUERY_SEPARATOR", "_AFTER_STRING", "_NO_ASSIGNMENT_SECRET",
         "_PARAMETER_DEFAULT", "_LINE_END", "_CODE_VALUE", "_OPENED_VALUE", "_AFTER_CLOSER",
-        "_LINE_BREAK",
     ),
 }
 

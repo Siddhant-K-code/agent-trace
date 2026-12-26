@@ -543,9 +543,10 @@ _ENV_NAME_AFTER = "\"'`#\u2192"
 _ESCAPED_SPACES = ("\\n", "\\r", "\\t")
 # A name of any case can also follow one of these option prefixes, as in
 # mysql --password=x or java -Dspring.datasource.password=x, when the prefix
-# starts the text or follows a JSON escape for white space or one of
-# _OPTION_AFTER. None of those can end a value without quotes, so a value
-# redacted before the option cannot take its prefix away.
+# starts the text or follows a JSON escape for a line break or a tab, or one
+# of _OPTION_AFTER: a space, a tab, a line break, a quote, a backtick or =. A
+# shell splits words only at a space, a tab or a line break, so other white
+# space before -- does not start an option.
 _OPTION_PREFIXES = ("--", "-D")
 _OPTION_AFTER = " \t\r\n\"'`="
 _LINE_PREFIX = re.compile(r"(?:[ \t]*" + _PEM_NUMBER + r")?[+-]?")
@@ -596,14 +597,16 @@ _NO_ASSIGNMENT_SECRET = re.compile(
 # A command or template that makes the value, or a placeholder in <>:
 # $(...), `...`, ${{ ... }}, {{ ... }} or <...>. Its closing text ends the
 # value, with punctuation after it as after a marker. In a value without
-# quotes, which a space or a quote cuts off, it may instead come later on the
-# line, up to _CLOSER_WINDOW characters on, as in TOKEN=$(gh auth token): the
-# scan then goes on after it, so a second run reads the same text.
+# quotes, which a space or a quote cuts off, it may instead come first later
+# on the line, before a real line break, as in TOKEN=$(gh auth token): the
+# scan then goes on after it. The text inside, from the opening text, or from
+# the end of a value without quotes that closes later, to the closing text,
+# is scanned as text of its own whose values end at the closing text, so
+# TOKEN=$(env API_KEY=x gettoken) redacts x. Redacting a value inside adds
+# no closing text, quote or line break, so a second run reads the same.
 _OPENED_VALUE = re.compile(r"\$\(|`|\$?\{\{|<")
 _CLOSERS = {"$(": ")", "`": "`", "${{": "}}", "{{": "}}", "<": ">"}
 _AFTER_CLOSER = re.compile(r"[.,;:!?)]*")
-_LINE_BREAK = re.compile(r"[\r\n]")
-_CLOSER_WINDOW = 256
 # What follows a quote that closes a string, not a value in quotes: code,
 # as in "export TOKEN=" + token, or the next item of a list or object, as in
 # "export TOKEN=", "next". It reads only the value, so a second run over
@@ -664,27 +667,27 @@ def _name_start(text: str, end: int, chars: str) -> int | None:
     """Return where the name that ends at end starts, or None.
 
     The name is the run of chars before end. It may follow a JSON escape for
-    a line break or a tab, as in "\\nNAME"; an option prefix, -- or -D, as in
-    --password=x or -Dspring.datasource.password=x (see _OPTION_PREFIXES); or
-    a "-" that starts a line, as in a removed diff line. It must start with a
-    letter or "_".
+    a line break or a tab, as in "\\nNAME", or the JSON-escaped arrow of a
+    Claude Code line number, as in "5\\u2192NAME"; an option prefix, -- or
+    -D, as in --password=x or -Dspring.datasource.password=x (see
+    _OPTION_PREFIXES); or a "-" diff marker at the start of a line, after an
+    optional cat -n or Claude Code line number (see _LINE_PREFIX), as in a
+    removed diff line. It must start with a letter or "_".
     """
     low = max(0, end - _NAME_LENGTH - 2)
     run = text[low:end]
     start = end - (len(run) - len(run.rstrip(chars)))
     if start > 0 and text.startswith(_ESCAPED_SPACES, start - 1):
         start += 1
+    elif start > 0 and text.startswith("\\u2192", start - 1):
+        start += 5
     if text.startswith(_OPTION_PREFIXES, start) and (
         start == 0
         or text[start - 1] in _OPTION_AFTER
         or (start > 1 and text.startswith(_ESCAPED_SPACES, start - 2))
     ):
         start += 2
-    elif text.startswith("-", start) and (
-        start == 0
-        or text[start - 1] in "\r\n"
-        or (start > 1 and text.startswith(("\\n", "\\r"), start - 2))
-    ):
+    elif text.startswith("-", start) and _starts_line(text, start, _LINE_PREFIX):
         start += 1
     if start == end or end - start > _NAME_LENGTH or text[start] not in _NAME_FIRST:
         return None
@@ -706,20 +709,46 @@ def _starts_line(text: str, start: int, prefix: re.Pattern[str]) -> bool:
     return line >= 0 and prefix.fullmatch(text, line, start) is not None
 
 
-def _kept_value_end(text: str, begin: int, end: int, bare: bool) -> int | None:
+class _NextText:
+    """Find the next place of a text at or after a position, remembering it.
+
+    The scan asks from positions that do not go back, so a search that found
+    nothing, or found a place still ahead, answers the next ask too: each
+    text is read about once, however long a line is.
+    """
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.known: dict[str, tuple[int, int]] = {}
+
+    def find(self, needle: str, start: int) -> int:
+        """Return where needle next starts at or after start, or -1."""
+        known = self.known.get(needle)
+        if known is not None and known[0] <= start and (known[1] < 0 or known[1] >= start):
+            return known[1]
+        found = self.text.find(needle, start)
+        self.known[needle] = (start, found)
+        return found
+
+
+def _kept_value_end(
+    text: str, begin: int, end: int, bare: bool, endpos: int, finder: _NextText
+) -> tuple[int, int, int] | None:
     """Return where the value from begin to end ends if it is not a secret.
 
-    Return None for a secret. A value without quotes (bare) that an
-    _OPENED_VALUE form opens may end at its closing text later on the line.
+    Return None for a secret. Otherwise return where the value ends and the
+    span of the text inside it to scan on its own (empty if none). A value
+    without quotes (bare) that an _OPENED_VALUE form opens may end at its
+    closing text later on the line, before endpos.
     """
     stop = end
     # The value itself, then up to _DEFAULT_DEPTH defaults inside it.
     for _ in range(_DEFAULT_DEPTH + 1):
         if begin == end or _NO_ASSIGNMENT_SECRET.fullmatch(text, begin, end) is not None:
-            return stop
+            return stop, stop, stop
         opened = _OPENED_VALUE.match(text, begin, end)
         if opened is not None:
-            return _closed_value_end(text, opened, end, stop, bare)
+            return _closed_value_end(text, opened, end, stop, bare, endpos, finder)
         default = _PARAMETER_DEFAULT.fullmatch(text, begin, end)
         if default is None:
             return None
@@ -730,25 +759,36 @@ def _kept_value_end(text: str, begin: int, end: int, bare: bool) -> int | None:
 
 
 def _closed_value_end(
-    text: str, opened: re.Match[str], end: int, stop: int, bare: bool
-) -> int | None:
-    """Return where a value that opened ends, after its closing text, or None.
+    text: str,
+    opened: re.Match[str],
+    end: int,
+    stop: int,
+    bare: bool,
+    endpos: int,
+    finder: _NextText,
+) -> tuple[int, int, int] | None:
+    """Return where a value that opened ends, and the text inside, or None.
 
-    The closing text ends the value at end, with punctuation after it. A value
-    without quotes that stops at stop may close later on the line instead.
+    The closing text ends the value at end, with punctuation after it: the
+    text inside runs from the opening text to the last closing text. A value
+    without quotes that stops at stop may instead close first later on the
+    line, before endpos: the text inside then runs from stop to it.
     """
     closer = _CLOSERS[opened.group()]
     last = text.rfind(closer, opened.end(), end)
     if last >= 0 and _AFTER_CLOSER.fullmatch(text, last + len(closer), end) is not None:
-        return stop
+        return stop, opened.end(), last
     if not bare:
         return None
-    limit = min(len(text), stop + _CLOSER_WINDOW)
-    line_break = _LINE_BREAK.search(text, stop, limit)
-    if line_break is not None:
-        limit = line_break.start()
-    found = text.find(closer, stop, limit)
-    return None if found < 0 else found + len(closer)
+    limit = endpos
+    for line_break in ("\n", "\r"):
+        found = finder.find(line_break, stop)
+        if 0 <= found < limit:
+            limit = found
+    found = finder.find(closer, stop)
+    if found < 0 or found + len(closer) > limit:
+        return None
+    return found + len(closer), stop, found
 
 
 def _stands_alone(text: str, start: int, name: str, floor: int) -> bool:
@@ -785,13 +825,15 @@ def _stands_alone(text: str, start: int, name: str, floor: int) -> bool:
 
 
 def _read_assignment(
-    text: str, head: re.Match[str], floor: int
-) -> tuple[int, int, int, bool] | None:
+    text: str, head: re.Match[str], floor: int, endpos: int, finder: _NextText
+) -> tuple[int, int, int, bool, int, int] | None:
     """Read the assignment that head ends, after the value that ends at floor.
 
     Return None when head does not end an assignment to a sensitive name.
     Otherwise return where the value starts and ends, where the assignment
-    ends (after a closing quote), and whether the value is a secret.
+    ends (after a closing quote or closing text), whether the value is a
+    secret, and the span of the text inside a kept value to scan on its own.
+    The value ends by endpos.
     """
     mapping = head.lastgroup == "colon"
     if head.lastgroup == "setx":
@@ -809,48 +851,52 @@ def _read_assignment(
             return None
     elif head.lastgroup != "setx" and not _stands_alone(text, start, name, floor):
         return None
-    value = _ASSIGNMENT_VALUE.match(text, head.end())
+    value = _ASSIGNMENT_VALUE.match(text, head.end(), endpos)
     kind = value.lastgroup
     begin, end = value.span(kind)
     after = value.end()
     if kind == "bare":
-        end = after = _bare_value_end(text, begin, end)
+        end = after = _bare_value_end(text, begin, end, endpos)
     elif text.endswith(text[value.start() : begin].lstrip("$"), 0, start) or (
-        _AFTER_STRING.match(text, begin)
+        _AFTER_STRING.match(text, begin, endpos)
     ):
         # The quote closes a string that opened before the name, as in
         # "TOKEN=" in a JSON list or "export TOKEN=" + token in code: the
         # value is empty.
-        return begin, begin, begin, False
-    kept_end = _kept_value_end(text, begin, end, kind == "bare")
-    if kept_end is not None:
-        return begin, end, max(after, kept_end), False
+        return begin, begin, begin, False, begin, begin
+    kept = _kept_value_end(text, begin, end, kind == "bare", endpos, finder)
+    if kept is not None:
+        kept_end, inside, inside_end = kept
+        return begin, end, max(after, kept_end), False, inside, inside_end
     # A NAME: value value is the rest of the line, and is not a comment or code.
     secret = not mapping or (
-        _LINE_END.match(text, after) is not None
+        _LINE_END.match(text, after, endpos) is not None
         and not (
             kind == "bare"
             and (text.startswith("#", begin) or _CODE_VALUE.fullmatch(text, begin, end))
         )
     )
-    return begin, end, after, secret
+    return begin, end, after, secret, after, after
 
 
-def _bare_value_end(text: str, begin: int, end: int) -> int:
-    """Return where a value without quotes ends, from the end of its first run."""
+def _bare_value_end(text: str, begin: int, end: int, endpos: int) -> int:
+    """Return where a value without quotes ends, from the end of its first run.
+
+    It ends by endpos.
+    """
     url = False
     checked = begin
-    while text.startswith(("\\", "&"), end):
+    while end < endpos and text.startswith(("\\", "&"), end):
         if text[end] == "\\":
-            if _JSON_ESCAPE.match(text, end):
+            if _JSON_ESCAPE.match(text, end, endpos):
                 break
         else:
             if not url:
                 url = text.find("://", checked, end) >= 0
                 checked = end
-            if not url and _QUERY_SEPARATOR.match(text, end):
+            if not url and _QUERY_SEPARATOR.match(text, end, endpos):
                 break
-        end = _BARE_RUN.match(text, end + 1).end()
+        end = _BARE_RUN.match(text, end + 1, endpos).end()
     return end
 
 
@@ -861,22 +907,30 @@ class _AssignmentPattern(SecretPattern):
     The regex finds candidates; code checks each one. A candidate whose name
     is not sensitive does not use up its value, so an assignment inside the
     value is still found. One that is uses up its value, kept or not, so a
-    second run over the output reads the same values.
+    second run over the output reads the same values. The text inside a
+    command, template or placeholder that a kept value opens and closes is
+    scanned on its own, with values that end at its closing text.
     """
 
     def _spans(self, text: str):
-        pos = floor = 0
+        return self._range_spans(text, 0, len(text), 0, _NextText(text))
+
+    def _range_spans(self, text: str, pos: int, endpos: int, floor: int, finder: _NextText):
         while True:
-            head = self.pattern.search(text, pos)
+            head = self.pattern.search(text, pos, endpos)
             if head is None:
                 return
             pos = head.end()
-            found = _read_assignment(text, head, floor)
+            found = _read_assignment(text, head, floor, endpos, finder)
             if found is None:
                 continue
-            begin, end, after, secret = found
+            begin, end, after, secret, inside, inside_end = found
             if secret:
                 yield begin, end
+            elif inside < inside_end:
+                # A lead in the kept value before the text inside stays, so
+                # it may count.
+                yield from self._range_spans(text, inside, inside_end, begin, finder)
             pos = floor = max(pos, after)
 
     def found_in(self, value: str) -> bool:
