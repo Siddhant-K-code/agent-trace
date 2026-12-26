@@ -278,12 +278,41 @@ class TestShellSplit(unittest.TestCase):
         ):
             with self.subTest(label):
                 text = shell_split._rewrite(command, fold=True)
-                self.assertLess(_peak(lambda: shell_split._shorten(text)), 4 * len(command))
+                self.assertLess(_peak(lambda: shell_split._shorten(text, "\ue001")), 4 * len(command))
         # The whole split: rewriting the text first takes about 9 bytes a
         # character here, as on main.
         shell_split._last_lexed = None
         command = f'cat "{"x" * size}" > o'
         self.assertLess(_peak(lambda: split_tokens(command)), 16 * len(command))
+        shell_split._last_lexed = None
+
+    def test_a_long_word_with_private_use_characters(self):
+        # A stand-in is marked with a private-use character the command does
+        # not hold, from U+E001 to U+F8FF, so holding some does not slow it.
+        word = "x" * 500_000 + "\ue001" + "x" * 500_000
+        all_but_last = "".join(map(chr, range(0xE001, 0xF8FF)))
+        for label, command, value in (
+            ("U+E001 in the word", f'cat "{word}" > o', word),
+            ("every mark but U+F8FF, in the word", f'cat "{all_but_last}{word}" > o',
+             all_but_last + word),
+            ("every mark but U+F8FF, elsewhere", f'echo {all_but_last}; cat "{word}" > o', word),
+        ):
+            with self.subTest(label):
+                shell_split._last_lexed = None
+                started = time.perf_counter()
+                tokens, parsed = split_tokens(command)
+                self.assertLess(time.perf_counter() - started, 2.0)
+                self.assertEqual((tokens[-4:], parsed), (["cat", value, ">", "o"], True))
+        self.assertEqual(shell_split._free_mark(all_but_last), "\uf8ff")
+        self.assertEqual(shell_split._free_mark("x" * 10 + "\ue000"), "\ue001")
+        # A command that holds all 6,399 is split without the pass, to the same words.
+        every = all_but_last + "\uf8ff"
+        self.assertIsNone(shell_split._free_mark(every))
+        command = f'echo {every}; cat "{"y" * 5000}" > o'
+        shell_split._last_lexed = None
+        with patch.object(shell_split, "_shorten", side_effect=AssertionError("shortened")):
+            self.assertEqual(split_tokens(command),
+                             (["echo", every, ";", "cat", "y" * 5000, ">", "o"], True))
         shell_split._last_lexed = None
 
     def test_long_words_split_as_shlex_does(self):

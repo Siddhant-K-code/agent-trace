@@ -548,6 +548,29 @@ class TestRepoTrees(unittest.TestCase):
                          ("main", False))
         self.assertEqual(trees.accepted, set())
 
+    def test_tracked_directories_are_read_when_a_step_needs_them(self):
+        calls: list[int] = []
+
+        def tracked():
+            calls.append(1)
+            return {"src"}
+
+        place = _place(cwd="/review/checkout", start="main")
+        # At a tree's root, in the session's own directory, and outside the tree.
+        trees = self.trees([(100.0, GitStep("branch", "/review/checkout", branch="a"), place),
+                            (101.0, GitStep("branch", "", branch="b"), place),
+                            (102.0, GitStep("branch", "/review", branch="c"), place),
+                            (103.0, GitStep("branch", "/elsewhere", branch="d"), place)],
+                           tracked=tracked)
+        self.assertEqual(trees.branch_at(trees.own_tree(place), 150.0, place), ("b", True))
+        self.assertEqual(calls, [])
+        # Two steps inside the tree: read once, and both count.
+        trees = self.trees([(100.0, GitStep("branch", "/review/checkout/src", branch="e"), place),
+                            (101.0, GitStep("branch", "/review/checkout/src", branch="f"), place)],
+                           tracked=tracked)
+        self.assertEqual(trees.branch_at(trees.own_tree(place), 150.0, place), ("f", True))
+        self.assertEqual(calls, [1])
+
     def test_a_step_in_a_tracked_directory_counts(self):
         tracked = tracked_directories(["src/a.py", "src/pkg/b.py", "vendor/lib", "README.md"])
         # vendor/lib is a submodule: one tracked path, so not a directory here.

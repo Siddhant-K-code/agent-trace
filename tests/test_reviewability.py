@@ -75,6 +75,7 @@ from agent_trace.coverage_report import read_coverage
 from agent_trace.review_note import NOTE_LEAD, NOTES_REF, TRUST_TEXT, report_with_note
 from agent_trace.line_attribution import NOTES_REF as GIT_AI_REF
 from agent_trace.store import TraceStore
+from agent_trace import reviewability as reviewability_module
 
 try:
     import _escapes
@@ -3096,6 +3097,11 @@ class TestFileOverlapLinking(_StoreCase):
         b.save(end=False)
         with self.subTest(case="on the PR branch"):
             self.assertEqual(self.link(changed=changed), [LinkedSession("untimed00001", "branch")])
+        # Another session's earlier switch in the same checkout does not move it.
+        self.worker("older0000001", ("bash", "git switch main"), start=HEAD_TIME - 3600,
+                    branch="main")
+        with self.subTest(case="after another session's switch"):
+            self.assertEqual(self.link(changed=changed), [LinkedSession("untimed00001", "branch")])
 
     def test_a_start_stored_as_zero_with_timed_events(self):
         # The stored start is 0.0, which reads back as the time the session
@@ -3246,6 +3252,39 @@ class TestFileOverlapLinking(_StoreCase):
                             start=HEAD_TIME - 600, branch="main", cwd=repo)
                 self.assertEqual(self.link(changed=changed),
                                  [LinkedSession("author000001", kind)])
+
+    def test_the_tracked_files_are_read_once_and_only_when_needed(self):
+        # git ls-files runs the first time a git step in a subdirectory of a
+        # session's tree is resolved, and at most once per review.
+        repo = str(self.repo)
+        calls: list[list[str]] = []
+        real = reviewability_module._git_output
+
+        def counting(args, cwd):
+            calls.append(list(args))
+            return real(args, cwd)
+
+        def review(changed):
+            linked = self.link(changed=changed)
+            build_report(self.store, linked, Threshold(), branch=BRANCH, changed_files=changed)
+            return linked
+
+        with patch.object(reviewability_module, "_git_output", counting):
+            self.worker("plain0000001", ("bash", f"git switch {BRANCH}"),
+                        ("edit", f"{repo}/src/auth.py"), start=HEAD_TIME - 600, branch="main",
+                        cwd=repo)
+            self.assertEqual(review(pr_changed_files(self.range)),
+                             [LinkedSession("plain0000001", "file_overlap")])
+            self.assertNotIn(["ls-files", "-z"], calls)
+            # Two sessions that ran git in src: one read, and their steps count.
+            self.store = TraceStore(str(Path(self.tmp.name) / "subdirectory"))
+            for number in (1, 2):
+                self.worker(f"author00000{number}", ("bash", f"cd src && git checkout -b {BRANCH}"),
+                            ("edit", f"{repo}/src/auth.py"), start=HEAD_TIME - 600 + number,
+                            branch="main", cwd=repo)
+            linked = review(pr_changed_files(self.range))
+        self.assertEqual([item.link for item in linked], ["file_overlap"])
+        self.assertEqual(calls.count(["ls-files", "-z"]), 1)
 
     def test_a_call_workdir_in_a_recorded_worktree(self):
         # Started on main; added a worktree on another branch, then, in a

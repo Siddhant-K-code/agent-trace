@@ -1962,21 +1962,38 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> PRFiles | N
     return PRFiles(paths, _pr_window(spec, cwd))
 
 
+class _TrackedDirectories:
+    """The directories that hold a tracked file of the checkout at *root*,
+    from the root. ``git ls-files`` runs the first time they are asked for,
+    and only once."""
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self._found: frozenset[str] | None = None
+
+    def __call__(self) -> frozenset[str]:
+        if self._found is None:
+            files = _git_output(["ls-files", "-z"], self.root) or ""
+            self._found = tracked_directories(path for path in files.split("\0") if path)
+        return self._found
+
+
 @dataclass(frozen=True)
 class _Checkout:
     """The repository the review runs in: its root, its remotes as
     ``host/owner/repo``, ``(path, branch)`` of each worktree git lists, and
-    each directory that holds a tracked file, from the root."""
+    a function that returns each directory that holds a tracked file, from
+    the root."""
 
     root: str
     remotes: frozenset[str]
     worktrees: tuple[tuple[str, str | None], ...] = ()
-    tracked: frozenset[str] = frozenset()
+    tracked: Callable[[], frozenset[str]] = frozenset
 
 
 def _checkout(cwd: str | Path, *, tracked: bool = False) -> _Checkout:
-    """Read the checkout at *cwd*; with *tracked*, also the directories its
-    tracked files are in."""
+    """Read the checkout at *cwd*; with *tracked*, it can also read the
+    directories its tracked files are in, when they are first needed."""
     root = (_git_output(["rev-parse", "--show-toplevel"], str(cwd)) or "").strip()
     raw = _git_output(["config", "--get-regexp", r"^remote\..*\.url$"], str(cwd)) or ""
     remotes = set()
@@ -1986,11 +2003,9 @@ def _checkout(cwd: str | Path, *, tracked: bool = False) -> _Checkout:
         if identity:
             remotes.add(identity)
     worktrees = tuple(listed_worktrees(str(cwd))) if root else ()
-    directories: frozenset[str] = frozenset()
     if root and tracked:
-        files = _git_output(["ls-files", "-z"], root) or ""
-        directories = tracked_directories(path for path in files.split("\0") if path)
-    return _Checkout(root, frozenset(remotes), worktrees, directories)
+        return _Checkout(root, frozenset(remotes), worktrees, _TrackedDirectories(root))
+    return _Checkout(root, frozenset(remotes), worktrees)
 
 
 def _real(path: str) -> str:

@@ -29,7 +29,7 @@ import posixpath
 import re
 from collections import deque
 from dataclasses import dataclass
-from typing import Iterable, NamedTuple, Sequence
+from typing import Callable, Iterable, NamedTuple, Sequence
 
 from .shell_split import _FD_MARK, _lex, _operators, is_break, is_operator
 
@@ -703,10 +703,12 @@ class RepoTrees:
 
     Built from the review checkout (its root, its remotes, ``git worktree
     list`` and the directories :func:`tracked_directories` gives) and the
-    git steps that :meth:`record` is given. A worktree or a clone that a
-    session added counts from the time of that step, and only when it
-    belongs to this repository: a worktree added from a directory in one of
-    its working trees, or a clone of one of its remotes.
+    git steps that :meth:`record` is given. *tracked* is those directories,
+    or a function that returns them, called the first time a git step in a
+    directory inside a session's tree needs them, and only then. A worktree
+    or a clone that a session added counts from the time of that step, and
+    only when it belongs to this repository: a worktree added from a
+    directory in one of its working trees, or a clone of one of its remotes.
     """
 
     def __init__(
@@ -714,12 +716,13 @@ class RepoTrees:
         root: str = "",
         remotes: Iterable[str] = (),
         listed: Sequence[tuple[str, str | None]] = (),
-        tracked: Iterable[str] = (),
+        tracked: Iterable[str] | Callable[[], Iterable[str]] = (),
     ) -> None:
         self._cache: dict[str, tuple[str, str]] = {}
-        # Directories that hold a tracked file, from the root; and folded, for Windows.
-        self._tracked = frozenset(tracked)
-        self._tracked_folded = frozenset(path.casefold() for path in self._tracked)
+        # Directories that hold a tracked file, from the root; and folded, for
+        # Windows. Read when :meth:`_tracked_directories` first needs them.
+        self._tracked_source = tracked
+        self._tracked: tuple[frozenset[str], frozenset[str]] | None = None
         self.root = self._forms(root)[1] if root else ""
         self.remotes = frozenset(remotes)
         # (forms, branch) of each worktree git lists, and the checkout.
@@ -743,6 +746,14 @@ class RepoTrees:
         # The numbers :meth:`record` returned for the steps in this repository.
         self.accepted: set[int] = set()
         self._pending: list[tuple[float, int, GitStep, SessionPlace]] = []
+
+    def _tracked_directories(self) -> tuple[frozenset[str], frozenset[str]]:
+        """The directories that hold a tracked file, as given and casefolded."""
+        if self._tracked is None:
+            source = self._tracked_source
+            found = frozenset(source() if callable(source) else source)
+            self._tracked = (found, frozenset(path.casefold() for path in found))
+        return self._tracked
 
     def _forms(self, path: str) -> tuple[str, str]:
         found = self._cache.get(path)
@@ -868,14 +879,16 @@ class RepoTrees:
             return None
         if place.cwd and key == self._forms(place.cwd)[1]:
             return self.own_tree(place)
-        found = self._deepest(directory, when) if self._tracked else None
+        found = self._deepest(directory, when)
         if found and found[1] and found[0] == self.own_tree(place):
-            # A submodule is one tracked path, never a directory holding one.
+            # Only such a step reads the tracked files. A submodule is one
+            # tracked path, never a directory holding one.
+            tracked, folded = self._tracked_directories()
             if _WINDOWS.match(found[0]):
-                tracked = found[1].casefold() in self._tracked_folded
+                inside = found[1].casefold() in folded
             else:
-                tracked = found[1] in self._tracked
-            if tracked:
+                inside = found[1] in tracked
+            if inside:
                 return found[0]
         return None
 

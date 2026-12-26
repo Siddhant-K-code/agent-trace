@@ -430,8 +430,11 @@ def _rewrite(command: str, fold: bool) -> str:
 # this is read by :func:`_shorten` in one pass, and shlex sees a short stand-in
 # for it, and puts the word's value back in the tokens.
 _LONG_WORD = 4096
-# Starts each stand-in. Text that already holds it is not shortened.
-_STAND_IN = "\ue001"
+# A stand-in is a number between two copies of a private-use character that
+# the text does not hold, from U+E001 to U+F8FF (U+E000 is _FD_MARK). Only
+# text that holds all 6,399 of them is not shortened.
+_MARKS = range(0xE001, 0xF900)
+_MARK_RUN = re.compile("[\ue001-\uf8ff]+")
 # Words as shlex reads them here: split at whitespace " \t\r" and
 # PUNCTUATION, with posix quotes and escapes. Each pattern repeats a single
 # character class, for which ``re`` keeps no state per character; a repeated
@@ -535,9 +538,22 @@ def _word_value(text: str, pos: int, end: int) -> str:
     return "".join(chunks)
 
 
-def _shorten(text: str) -> tuple[str, dict[str, str]] | None:
+def _free_mark(text: str) -> str | None:
+    """Return a character of :data:`_MARKS` that *text* does not hold, or
+    None when it holds every one. One pass over *text*, none for ASCII."""
+    used: set[str] = set()
+    if not text.isascii():
+        for run in _MARK_RUN.finditer(text):
+            used.update(run.group())
+            if len(used) == len(_MARKS):
+                return None
+    return next(mark for mark in map(chr, _MARKS) if mark not in used)
+
+
+def _shorten(text: str, mark: str) -> tuple[str, dict[str, str]] | None:
     """Return *text* with each word over :data:`_LONG_WORD` replaced by a
-    stand-in, and the token each stand-in is for.
+    stand-in made with *mark*, which *text* does not hold, and the token each
+    stand-in is for.
 
     None when a quote or an escape in *text* never ends, so shlex would raise.
     One pass, in time and memory linear in *text*.
@@ -555,7 +571,7 @@ def _shorten(text: str) -> tuple[str, dict[str, str]] | None:
         except _Unclosed:
             return None
         if end - pos > _LONG_WORD:
-            stand_in = f"{_STAND_IN}{len(values)}{_STAND_IN}"
+            stand_in = f"{mark}{len(values)}{mark}"
             values[stand_in] = _word_value(text, pos, end)
             pieces.extend((text[last:pos], stand_in))
             last = end
@@ -589,8 +605,9 @@ def _lex_text(command: str) -> _Lexed:
     text = _rewrite(strip_heredocs(command.replace("\r\n", "\n")), fold=True)
     values: dict[str, str] = {}
     shortened = text
-    if len(text) > _LONG_WORD and _STAND_IN not in text:
-        found = _shorten(text)
+    mark = _free_mark(text) if len(text) > _LONG_WORD else None
+    if mark is not None:
+        found = _shorten(text, mark)
         if found is None:
             return _Lexed(command, tuple(_plain_split(text)), False)
         shortened, values = found

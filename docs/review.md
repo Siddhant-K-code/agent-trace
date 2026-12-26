@@ -93,8 +93,11 @@ counts as a file change for validation staleness.
 Commands are split into words the way a POSIX shell quotes them, after
 heredoc bodies and comments are dropped. A word longer than 4,096 characters,
 such as a long quoted string, is read in one pass, so it cannot slow the
-split or hide the rest of the command. A command with a quote that never
-closes is not read for paths.
+split or hide the rest of the command. The pass marks the words it reads
+with a private-use character from U+E001 to U+F8FF that the command does
+not contain. A command that contains all 6,399 of them is split without the
+pass: it gives the same words, but a long word in it is slow to split. A
+command with a quote that never closes is not read for paths.
 
 Shell reads count as file reads for grounding: file operands of `cat`,
 `head`, `tail`, `less`, `more`, `nl`, and `wc` (option words and values such
@@ -978,11 +981,13 @@ value longer than 4,096 characters, and a command longer than 1 MiB.
 
 A git command counts only at the root of a working tree of this repository,
 in the session's own directory, or in a directory inside the working tree
-the session started in that holds a file the review checkout tracks (`git
-ls-files`), such as `src` in `cd src && git checkout -b fix`. One run in any
-other directory, such as a submodule, a clone nested in the checkout, or a
-directory above the tree, is skipped. Directories are compared with symlinks
-resolved, so a tracked name that links out of the tree does not count.
+the session started in that holds a file the review checkout tracks, such
+as `src` in `cd src && git checkout -b fix`. The review runs `git ls-files`
+for that the first time it finds such a command, and at most once. One run
+in any other directory, such as a submodule, a clone nested in the checkout,
+or a directory above the tree, is skipped. Directories are compared with
+symlinks resolved, so a tracked name that links out of the tree does not
+count.
 
 A write on the PR branch is a write to the PR. A write on another branch that
 a git command or `git worktree list` names is not. A write whose only branch
