@@ -34,7 +34,7 @@
           },
           "verification_uri": {
             "$type": "string",
-            "$pattern": "^(https://|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])[:/])"
+            "$pattern": "^(https://|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?([/?#]|$))"
           },
           "expires_in": {
             "$type": "integer"

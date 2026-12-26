@@ -580,6 +580,7 @@ class _FakeSignInReceiver(ReceiverUnderTest):
 _VERIFICATION_URIS = {
     "http-public-uri": "http://receiver.example/device",
     "http-loopback-lookalike": "http://localhost.receiver.example/device",
+    "http-userinfo-lookalike": "http://localhost:8080@receiver.example/device",
     "http-on-localhost": "http://localhost:8080/device",
     "http-on-127": "http://127.0.0.1/device",
     "http-on-ipv6-loopback": "http://[::1]:8080/device",
@@ -772,6 +773,7 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
         "cacheable-device-code": "sign-in-flow",
         "http-public-uri": "sign-in-flow",
         "http-loopback-lookalike": "sign-in-flow",
+        "http-userinfo-lookalike": "sign-in-flow",
         "loose-machine-name": "sign-in-invalid-machine-name",
         "dollar-machine-name": "sign-in-invalid-machine-name",
         "no-slow-down": "sign-in-poll-too-fast",
