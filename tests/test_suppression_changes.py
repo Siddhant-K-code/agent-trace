@@ -226,3 +226,34 @@ class TestSuppressionEvidence(unittest.TestCase):
         )
         events[1].redacted = True
         self.assertEqual(suppression_evidence(events, results, passed), [])
+
+    def test_cypress_it_skip_is_suppression_evidence(self):
+        diff = (
+            "@@ -1,1 +1,2 @@\n"
+            " function login() {}\n"
+            '+it.skip("login test", () => {});\n'
+        )
+        events, results, _ = _edit_events(
+            diff,
+            path="cypress/e2e/login.cy.ts",
+        )
+        passed = {0: ("passed", 0, "")}
+
+        self.assertEqual(
+            suppression_evidence(events, results, passed),
+            [
+                (
+                    0,
+                    {
+                        "file": "cypress/e2e/login.cy.ts",
+                        "line": 2,
+                        "kind": "skip",
+                        "marker": ".skip(",
+                    },
+                )
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
