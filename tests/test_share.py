@@ -630,8 +630,11 @@ class TestShareDryRun(unittest.TestCase):
         for value in secrets:
             self.assertNotIn(value, html)
         full_html = render_html(self.store, session_id, include_content=True)
-        for value in secrets:
-            self.assertIn(value, full_html)
+        self.assertIn("/sentinel/mcp-repo-9a1c", full_html)
+        # Full content still goes through redaction: the option keeps its
+        # name and loses its value.
+        self.assertIn("--token=[REDACTED:sensitive]", full_html)
+        self.assertNotIn("sentinel-token-3d7b", full_html)
 
         code, out, err = self._run(session_id, "--dry-run", "--format", "json")
         self.assertEqual((code, err), (0, ""))

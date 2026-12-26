@@ -504,10 +504,19 @@ _ASSIGNMENT = re.compile(
     r"(?P<setx>" + _NAME + r")(?=[ \t])" + _AFTER_TAIL.format(after="") + r"[ \t]+"
 )
 # A shell word that sets a variable, with up to four flags, or an option
-# that takes NAME=value, just before a name. Each alternative starts with
-# its word, so a search skips the characters that cannot start one.
+# that takes NAME=value, or the Environment= line of a systemd unit, just
+# before a name. Each alternative starts with its word, so a search skips the
+# characters that cannot start one.
 _LEAD_WORDS = ("export", "declare", "typeset", "local", "readonly", "set", "env")
-_LEAD_OPTIONS = ("-e", "--env", "--build-arg", "--set", "--set-string", "--from-literal")
+_LEAD_OPTIONS = (
+    "-e",
+    "--env",
+    "--build-arg",
+    "--set",
+    "--set-string",
+    "--from-literal",
+    "Environment",
+)
 _ASSIGNMENT_LEAD = re.compile(
     "|".join(
         [
@@ -532,6 +541,13 @@ _LEAD_WINDOW = 48
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _ENV_NAME_AFTER = "\"'`#\u2192"
 _ESCAPED_SPACES = ("\\n", "\\r", "\\t")
+# A name of any case can also follow one of these option prefixes, as in
+# mysql --password=x or java -Dspring.datasource.password=x, when the prefix
+# starts the text or follows a JSON escape for white space or one of
+# _OPTION_AFTER. None of those can end a value without quotes, so a value
+# redacted before the option cannot take its prefix away.
+_OPTION_PREFIXES = ("--", "-D")
+_OPTION_AFTER = " \t\r\n\"'`="
 _LINE_PREFIX = re.compile(r"(?:[ \t]*" + _PEM_NUMBER + r")?[+-]?")
 # The characters that can end a line prefix or an _ASSIGNMENT_LEAD, besides
 # the escapes in _ESCAPED_SPACES and an escaped arrow.
@@ -560,24 +576,34 @@ _JSON_ESCAPE = re.compile(r"\\[nrt\"']")
 _QUERY_SEPARATOR = re.compile(r"&(?=" + _NAME + "=)")
 # A value that is not a secret: a shell variable or a marker, after an
 # optional scheme such as Bearer, as header-option keeps; a marker with the
-# punctuation after it; a command or template that makes the value ($(...),
-# `...`, ${{ ... }}, {{ ... }}, %NAME%); a shell parameter that must be set,
-# ${NAME:?message}, whose message is never the value (the closing brace may
-# be missing, as for a default); a lookup (os.environ, os.getenv,
+# punctuation after it; a Windows variable (%NAME%); a shell parameter that
+# must be set, ${NAME:?message}, whose message is never the value (the closing
+# brace may be missing, as for a default); a lookup (os.environ, os.getenv,
 # process.env) with no white space, quote or backtick after it, as a value
-# without quotes is; a placeholder in <> or {}, as in an f-string, #{} in
-# Ruby, or %s, %d, %r and %(name)s as printf-style formatting fills in; a
-# mask; or a boolean or null.
+# without quotes is; a placeholder in {}, as in an f-string, #{} in Ruby, or
+# %s, %d and %r, with an optional (name), as printf-style formatting fills in;
+# a mask; or a boolean or null. _OPENED_VALUE has the forms with closing text.
 _NO_ASSIGNMENT_SECRET = re.compile(
     _NO_HEADER_SECRET.pattern
     + r"|\[REDACTED(?::[a-z-]+)?\][.,;:!?)]*"
-    + r"|(?:\$\(|`|\$?\{\{|<).*|%\w+%"
+    + r"|%\w+%"
     + r"|\$\{\w+:?\?[^}]*\}?"
     + r"|(?:os\.(?:environ|getenv)|process\.env)\b[^\s\"'`]*"
     + r"|#?\{[^{}]*\}|%(?:\([\w.]+\))?[sdr]"
     + r"|\*+"
     + r"|(?i:true|false|yes|no|on|off|null|none)|[01]"
 )
+# A command or template that makes the value, or a placeholder in <>:
+# $(...), `...`, ${{ ... }}, {{ ... }} or <...>. Its closing text ends the
+# value, with punctuation after it as after a marker. In a value without
+# quotes, which a space or a quote cuts off, it may instead come later on the
+# line, up to _CLOSER_WINDOW characters on, as in TOKEN=$(gh auth token): the
+# scan then goes on after it, so a second run reads the same text.
+_OPENED_VALUE = re.compile(r"\$\(|`|\$?\{\{|<")
+_CLOSERS = {"$(": ")", "`": "`", "${{": "}}", "{{": "}}", "<": ">"}
+_AFTER_CLOSER = re.compile(r"[.,;:!?)]*")
+_LINE_BREAK = re.compile(r"[\r\n]")
+_CLOSER_WINDOW = 256
 # What follows a quote that closes a string, not a value in quotes: code,
 # as in "export TOKEN=" + token, or the next item of a list or object, as in
 # "export TOKEN=", "next". It reads only the value, so a second run over
@@ -593,12 +619,18 @@ _DEFAULT_DEPTH = 4
 # After a YAML value: the end of the line, or a comment.
 _LINE_END = re.compile(r"[ \t]*(?:[\r\n]|\\[nr]|\Z)|[ \t]+#")
 # A YAML-shaped line whose value is not there: code, as a property that ends
-# in "," or ";" in JavaScript or TypeScript, or a type annotation in Python or
-# TypeScript; or YAML that puts the value elsewhere, as a block scalar header
-# (|, |-, >-, >+2) with the value on the lines below, null (~) or an alias
-# (*name).
+# in "," or ";" in JavaScript or TypeScript, made of word characters, ".",
+# "$", "!", "?", parentheses and brackets (process.env.API_KEY!, or
+# z.string(),); a type annotation in Python or TypeScript: str, string,
+# String, bytes, int, float, bool, boolean, number, dict, list, Any,
+# SecretStr, or Optional, Union, Annotated, Mapped, List, Dict, list or dict
+# with [...] (also after typing.); or YAML that puts the value elsewhere, as a
+# block scalar header (|, |-, >-, >+2) with the value on the lines below, null
+# (~) or an alias to an anchor name (*db_password).
 _CODE_VALUE = re.compile(
-    r".*[,;]|str|string|String|bytes|int|bool|SecretStr|[|>][-+0-9]{0,2}|~|\*[^\s*]+"
+    r"[\w.$!?()\[\]]*[,;]|str|string|String|bytes|int|float|bool|boolean|number|dict|list|Any"
+    r"|SecretStr|(?:typing\.)?(?:Optional|Union|Annotated|Mapped|List|Dict|list|dict)\[.*\]"
+    r"|[|>][-+0-9]{0,2}|~|\*[A-Za-z_][\w-]*"
 )
 _NAME_SEPARATORS = str.maketrans("", "", "_-.")
 # Names that end in a sensitive key name but whose value is public: git
@@ -632,15 +664,23 @@ def _name_start(text: str, end: int, chars: str) -> int | None:
     """Return where the name that ends at end starts, or None.
 
     The name is the run of chars before end. It may follow a JSON escape for
-    a line break or a tab, as in "\\nNAME", or a "-" that starts a line, as
-    in a removed diff line. It must start with a letter or "_".
+    a line break or a tab, as in "\\nNAME"; an option prefix, -- or -D, as in
+    --password=x or -Dspring.datasource.password=x (see _OPTION_PREFIXES); or
+    a "-" that starts a line, as in a removed diff line. It must start with a
+    letter or "_".
     """
     low = max(0, end - _NAME_LENGTH - 2)
     run = text[low:end]
     start = end - (len(run) - len(run.rstrip(chars)))
     if start > 0 and text.startswith(_ESCAPED_SPACES, start - 1):
         start += 1
-    if text.startswith("-", start) and (
+    if text.startswith(_OPTION_PREFIXES, start) and (
+        start == 0
+        or text[start - 1] in _OPTION_AFTER
+        or (start > 1 and text.startswith(_ESCAPED_SPACES, start - 2))
+    ):
+        start += 2
+    elif text.startswith("-", start) and (
         start == 0
         or text[start - 1] in "\r\n"
         or (start > 1 and text.startswith(("\\n", "\\r"), start - 2))
@@ -666,33 +706,67 @@ def _starts_line(text: str, start: int, prefix: re.Pattern[str]) -> bool:
     return line >= 0 and prefix.fullmatch(text, line, start) is not None
 
 
-def _is_kept_value(text: str, begin: int, end: int) -> bool:
-    """Check that the value from begin to end is not a secret."""
+def _kept_value_end(text: str, begin: int, end: int, bare: bool) -> int | None:
+    """Return where the value from begin to end ends if it is not a secret.
+
+    Return None for a secret. A value without quotes (bare) that an
+    _OPENED_VALUE form opens may end at its closing text later on the line.
+    """
+    stop = end
     # The value itself, then up to _DEFAULT_DEPTH defaults inside it.
     for _ in range(_DEFAULT_DEPTH + 1):
         if begin == end or _NO_ASSIGNMENT_SECRET.fullmatch(text, begin, end) is not None:
-            return True
+            return stop
+        opened = _OPENED_VALUE.match(text, begin, end)
+        if opened is not None:
+            return _closed_value_end(text, opened, end, stop, bare)
         default = _PARAMETER_DEFAULT.fullmatch(text, begin, end)
         if default is None:
-            return False
+            return None
         begin = default.start("default")
         if begin < end and text[end - 1] == "}":
             end -= 1
-    return False
+    return None
+
+
+def _closed_value_end(
+    text: str, opened: re.Match[str], end: int, stop: int, bare: bool
+) -> int | None:
+    """Return where a value that opened ends, after its closing text, or None.
+
+    The closing text ends the value at end, with punctuation after it. A value
+    without quotes that stops at stop may close later on the line instead.
+    """
+    closer = _CLOSERS[opened.group()]
+    last = text.rfind(closer, opened.end(), end)
+    if last >= 0 and _AFTER_CLOSER.fullmatch(text, last + len(closer), end) is not None:
+        return stop
+    if not bare:
+        return None
+    limit = min(len(text), stop + _CLOSER_WINDOW)
+    line_break = _LINE_BREAK.search(text, stop, limit)
+    if line_break is not None:
+        limit = line_break.start()
+    found = text.find(closer, stop, limit)
+    return None if found < 0 else found + len(closer)
 
 
 def _stands_alone(text: str, start: int, name: str, floor: int) -> bool:
     """Check that what comes before the name at start makes it an assignment.
 
-    A name of any case may start a line, follow a ":" or follow
-    _ASSIGNMENT_LEAD. A name in capitals may also follow white space or one
-    of _ENV_NAME_AFTER. This keeps keyword arguments and code, as in
-    connect(password=password).
+    A name of any case may start a line, follow a ":", follow an option
+    prefix (_OPTION_PREFIXES) or follow _ASSIGNMENT_LEAD. A name in capitals
+    may also follow white space or one of _ENV_NAME_AFTER. This keeps keyword
+    arguments and code, as in connect(password=password).
 
     The lead starts at or after floor, where the last value the scan used up
     ends. A lead inside that value, as the end of TOKEN=***--set, is gone once
     the value is redacted, so a second run would read the name differently.
     """
+    if start > 1 and text.startswith(_OPTION_PREFIXES, start - 2):
+        # _name_start read the name after an option prefix: a "-" is a name
+        # character, so it stops just after one only when it skipped it.
+        return True
     before = text[start - 1] if start else "\n"
     escaped = text.endswith(_ESCAPED_SPACES, 0, start)
     if before == ":" or (
@@ -748,13 +822,17 @@ def _read_assignment(
         # "TOKEN=" in a JSON list or "export TOKEN=" + token in code: the
         # value is empty.
         return begin, begin, begin, False
-    secret = not _is_kept_value(text, begin, end)
-    if mapping and secret:
-        # The value is the rest of the line, and is not a comment or code.
-        secret = _LINE_END.match(text, after) is not None and not (
+    kept_end = _kept_value_end(text, begin, end, kind == "bare")
+    if kept_end is not None:
+        return begin, end, max(after, kept_end), False
+    # A NAME: value value is the rest of the line, and is not a comment or code.
+    secret = not mapping or (
+        _LINE_END.match(text, after) is not None
+        and not (
             kind == "bare"
             and (text.startswith("#", begin) or _CODE_VALUE.fullmatch(text, begin, end))
         )
+    )
     return begin, end, after, secret
 
 

@@ -365,9 +365,39 @@ class TestAssignments(unittest.TestCase):
             "kubectl run x --env API_TOKEN=hunter2",
             "kubectl create secret generic db --from-literal=password=hunter2",
             "kubectl create secret generic db --from-literal=DB_PASSWORD=hunter2",
+            # An optional quote after the lead.
+            'docker run -e "db_password=hunter2" img',
+            "export 'api_token=hunter2'",
+            # A name after -- or -D, in any case.
+            "mysql -u root --password=hunter2 db",
+            "kubectl --token=hunter2 get pods",
+            "docker login -u me --password=hunter2",
+            "java -Dspring.datasource.password=hunter2 -jar app.jar",
+            "mvn -DDB_PASSWORD=hunter2 test",
+            "JAVA_OPTS=-Ddb.password=hunter2",
+            '["mysql", "--password=hunter2"]',
+            '"cmd": "mysql \\\\\\n--password=hunter2"',
+            # A systemd unit.
+            "Environment=API_TOKEN=hunter2",
+            "Environment=db_password=hunter2",
+            'Environment="API_TOKEN=hunter2"',
         ):
             with self.subTest(text=text):
                 self.assert_redacted(text)
+
+    def test_options_that_are_not_assignments_are_kept(self):
+        for text in (
+            "usage: tool [--password=PASSWORD]",
+            "(--password=x)",
+            "a x--password=y",
+            "--token-file=/run/token",
+            "--max-tokens=5",
+            'mysql --password="$MYSQL_PWD" db',
+            "-Dfile.encoding=UTF-8",
+            "Environment=PATH=/usr/bin",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
 
     def test_json_text(self):
         for text in (
@@ -416,6 +446,15 @@ class TestAssignments(unittest.TestCase):
             ("TOKEN=${T:-${X:?}}hunter2", "${T:-${X:?}}hunter2"),
             # A lookup is kept only as one word.
             ('API_KEY="os.environ hunter2"', "os.environ hunter2"),
+            # A command, template or placeholder must end in its closing text.
+            ('DB_PASSWORD="<abc>hunter2"', "<abc>hunter2"),
+            ('DB_PASSWORD="`hunter2"', "`hunter2"),
+            ('DB_PASSWORD="{{hunter2"', "{{hunter2"),
+            ("TOKEN=${TOKEN:-$(cmd)}hunter2", "${TOKEN:-$(cmd)}hunter2"),
+            ("TOKEN=${TOKEN:-<x>}hunter2", "${TOKEN:-<x>}hunter2"),
+            ("TOKEN=$(hunter2", "$(hunter2"),
+            # Only spaces or tabs before code make the value empty.
+            ('export PASSWORD="\v+hunter2"', "\v+hunter2"),
             ("TOKEN=changeme", "changeme"),
             ("TOKEN=12345", "12345"),
             ("DATABASE_URL=sqlserver://h?user=sa&pwd=hunter2", "sqlserver://h?user=sa&pwd=hunter2"),
@@ -440,9 +479,17 @@ class TestAssignments(unittest.TestCase):
                 "TOKEN=a SECRET=b",
                 f"TOKEN={self.MARKER} SECRET={self.MARKER}",
             ),
+            # A JSON-escaped value also ends at a bare quote.
+            ('TOKEN=\\"hunter2"def\\"', f'TOKEN=\\"{self.MARKER}"def\\"'),
+            # A value in double quotes ends at the end of its line.
+            ('TOKEN="hunter2\nmore"', f'TOKEN="{self.MARKER}\nmore"'),
+            # The scan goes on after the closing text of a command.
+            ("TOKEN=$(echo x) API_KEY=hunter2", f"TOKEN=$(echo x) API_KEY={self.MARKER}"),
+            ("TOKEN=<a b> API_KEY=hunter2", f"TOKEN=<a b> API_KEY={self.MARKER}"),
         ):
             with self.subTest(text=text):
                 self.assertEqual(redact_value(text), want)
+                self.assertEqual(redact_value(want), want)
 
     def test_a_token_with_its_own_pattern_keeps_its_marker(self):
         token = "ghp" + "_" + "A" * 36
@@ -518,6 +565,29 @@ class TestAssignments(unittest.TestCase):
                 self.assert_kept(text)
         self.assert_redacted("  DB_PASSWORD: hunter2\n  DB_HOST: db")
 
+    def test_yaml_code_is_kept(self):
+        for text in (
+            "    API_KEY: Optional[str]",
+            "    API_TOKEN: typing.Optional[str]",
+            "    API_KEY: list[str]",
+            "    API_KEY: Any",
+            "    API_KEY: float",
+            "    API_KEY: dict",
+            "    PASSWORD: Mapped[str]",
+            "  API_KEY: number",
+            "  API_KEY: boolean",
+            "  API_KEY: process.env.API_KEY!,",
+            "  API_KEY: z.string(),",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+        # A value that only starts like an alias or ends like a property.
+        for text in ("  DB_PASSWORD: *x9!Qs#2", "  DB_PASSWORD: pa%ss,"):
+            with self.subTest(text=text):
+                redacted = redact_value(text)
+                self.assertEqual(redacted, "  DB_PASSWORD: " + self.MARKER)
+                self.assertEqual(redact_value(redacted), redacted)
+
     def test_long_names(self):
         self.assert_redacted("A" * 122 + "_TOKEN=hunter2")
         self.assert_kept("A" * 123 + "_TOKEN=hunter2")
@@ -570,6 +640,13 @@ class TestAssignments(unittest.TestCase):
             "const TOKEN=process.env.TOKEN",
             'TOKEN="process.env.TOKEN"',
             "TOKEN=`cat token.txt`",
+            'TOKEN="`cat token.txt`"',
+            "TOKEN=$(cat ~/.token | tr -d '\\n') ./run",
+            'TOKEN="$(gh auth token)".',
+            "TOKEN=%(token)d",
+            "TOKEN=%(a.b)s",
+            'export PASSWORD=")',
+            "Set API_KEY=<your-key>.",
             "TOKEN=<your-token>",
             "TOKEN=%TOKEN%",
             "TOKEN={{ token }}",
@@ -1699,6 +1776,17 @@ class TestPatternCost(unittest.TestCase):
             ": run": ":" * n,
             "nested parameter defaults": "TOKEN=" + "${a:-" * (n // 5),
             "quoted parameter defaults": 'TOKEN="' + "${a:-" * (n // 5),
+            # Each value opens and a space cuts it, so the closing text is
+            # looked for later on the line.
+            "unclosed placeholders": "TOKEN=<a " * (n // 9),
+            "unclosed commands": "TOKEN=$(a " * (n // 10),
+            "unclosed templates": "TOKEN={{a " * (n // 10),
+            "placeholders closed far on": ("TOKEN=<a " + "b" * 250 + ">") * (n // 260),
+            "unclosed placeholder defaults": "TOKEN=${a:-<b " * (n // 14),
+            "option prefixes": " --token=x" * (n // 10),
+            "system properties": " -Dtoken=x" * (n // 10),
+            "option prefixes in code": "(--token=x" * (n // 10),
+            "Environment leads": "Environment=a_token=x " * (n // 22),
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -1730,6 +1818,8 @@ class TestPatternCost(unittest.TestCase):
             "mapping value": "TOKEN: " + "a" * 320_000,
             "mapping value with spaces": "TOKEN: a" + " " * 320_000,
             "parameter defaults": "TOKEN=" + "${a:-" * 64_000,
+            "opened value": "TOKEN=<" + "a" * 320_000,
+            "opened value cut by a space": "TOKEN=<a" + " " * 320_000,
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -1757,7 +1847,8 @@ HELPER_REGEXES = {
     "env-assignment": (
         "_ASSIGNMENT_LEAD", "_ENV_NAME", "_LINE_PREFIX", "_MAPPING_PREFIX", "_ASSIGNMENT_VALUE",
         "_BARE_RUN", "_JSON_ESCAPE", "_QUERY_SEPARATOR", "_AFTER_STRING", "_NO_ASSIGNMENT_SECRET",
-        "_PARAMETER_DEFAULT", "_LINE_END", "_CODE_VALUE",
+        "_PARAMETER_DEFAULT", "_LINE_END", "_CODE_VALUE", "_OPENED_VALUE", "_AFTER_CLOSER",
+        "_LINE_BREAK",
     ),
 }
 
