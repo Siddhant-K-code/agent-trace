@@ -35,6 +35,7 @@ from agent_trace.server import (
     ERROR_CODES,
     REQUEST_ID_HEADER,
     SESSION_UNREADABLE,
+    _no_line_breaks,
     cmd_server,
     contract_version_from,
     new_request_id,
@@ -568,7 +569,8 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
 
     def start_request(self) -> str:
         self.request_id = (
-            request_id_from(self.headers.get_all(REQUEST_ID_HEADER) or []) or new_request_id()
+            _no_line_breaks(request_id_from(self.headers.get_all(REQUEST_ID_HEADER) or []))
+            or new_request_id()
         )
         return urlparse(self.path).path.rstrip("/")
 
