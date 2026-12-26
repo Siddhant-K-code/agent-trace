@@ -2675,8 +2675,14 @@ class TestEveryErrorStatusHasACode(unittest.TestCase):
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in {"_send_json", "_refuse_body"}
+                and (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"_send_json", "_refuse_body"}
+                    # read_request_body raises BodyRefused, and _read_body
+                    # answers it with _refuse_body(refusal.status, ...).
+                    or isinstance(node.func, ast.Name)
+                    and node.func.id == "BodyRefused"
+                )
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and isinstance(node.args[0].value, int)
