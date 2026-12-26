@@ -152,7 +152,7 @@ from .session_worktrees import (
     git_steps,
     listed_worktrees,
     real_path,
-    relative_inside,
+    tracked_directories,
 )
 from .assertion_changes import assertion_notice
 from . import test_transitions
@@ -1886,7 +1886,8 @@ _MAX_NOT_WRITTEN = 50
 # A write counts for the PR from this long before its earliest commit to this
 # long after its latest one: the work before the first commit, and clock skew.
 _WINDOW_BEFORE = 24 * 3600
-_WINDOW_AFTER = 10 * 60
+# An hour after the last commit leaves room for a recording clock that runs ahead.
+_WINDOW_AFTER = 60 * 60
 
 
 class PRFiles(tuple):
@@ -1895,7 +1896,7 @@ class PRFiles(tuple):
     A tuple of paths. ``window`` is ``(start, end)`` in seconds since the
     epoch: when a session's write can be part of the PR. It runs from 24
     hours before the earliest author or committer time of the PR's commits
-    to 10 minutes after the latest committer time, and is None when git
+    to an hour after the latest committer time, and is None when git
     cannot read those times.
     """
 
@@ -1912,10 +1913,10 @@ def _checkout_for(changed_files: Sequence[str], cwd: str | Path) -> _Checkout:
     """The checkout at *cwd*, read once for the :class:`PRFiles` of one review."""
     cache = getattr(changed_files, "_checkouts", None)
     if not isinstance(cache, dict):
-        return _checkout(cwd)
+        return _checkout(cwd, tracked=True)
     key = str(cwd)
     if key not in cache:
-        cache[key] = _checkout(cwd)
+        cache[key] = _checkout(cwd, tracked=True)
     return cache[key]
 
 
@@ -1964,14 +1965,18 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> PRFiles | N
 @dataclass(frozen=True)
 class _Checkout:
     """The repository the review runs in: its root, its remotes as
-    ``host/owner/repo``, and ``(path, branch)`` of each worktree git lists."""
+    ``host/owner/repo``, ``(path, branch)`` of each worktree git lists, and
+    each directory that holds a tracked file, from the root."""
 
     root: str
     remotes: frozenset[str]
     worktrees: tuple[tuple[str, str | None], ...] = ()
+    tracked: frozenset[str] = frozenset()
 
 
-def _checkout(cwd: str | Path) -> _Checkout:
+def _checkout(cwd: str | Path, *, tracked: bool = False) -> _Checkout:
+    """Read the checkout at *cwd*; with *tracked*, also the directories its
+    tracked files are in."""
     root = (_git_output(["rev-parse", "--show-toplevel"], str(cwd)) or "").strip()
     raw = _git_output(["config", "--get-regexp", r"^remote\..*\.url$"], str(cwd)) or ""
     remotes = set()
@@ -1981,7 +1986,11 @@ def _checkout(cwd: str | Path) -> _Checkout:
         if identity:
             remotes.add(identity)
     worktrees = tuple(listed_worktrees(str(cwd))) if root else ()
-    return _Checkout(root, frozenset(remotes), worktrees)
+    directories: frozenset[str] = frozenset()
+    if root and tracked:
+        files = _git_output(["ls-files", "-z"], root) or ""
+        directories = tracked_directories(path for path in files.split("\0") if path)
+    return _Checkout(root, frozenset(remotes), worktrees, directories)
 
 
 def _real(path: str) -> str:
@@ -2158,7 +2167,7 @@ def _written_paths(events: list[TraceEvent]) -> list[str]:
     return list(dict.fromkeys(path for _, path in _timed_writes(events)))
 
 
-def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
+def _repository_match(meta: SessionMeta, checkout: _Checkout, trees: RepoTrees) -> bool | None:
     """True when the session ran in this repository, False when it ran in another.
 
     The session's recorded ``git_repo`` remote or ``working_dir`` decides.
@@ -2168,7 +2177,8 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     none of this checkout's remotes but has the same repository name, such
     as a fork, is not known to be another repository. A working directory
     inside this checkout or another worktree git lists for it is this
-    repository. None means unknown.
+    repository; *trees*, built from *checkout*, says which those are. None
+    means unknown.
     """
     attribution = usable_object(meta.attribution)
     remote = attribution.get("git_repo")
@@ -2179,11 +2189,8 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     names = {remote_name.rsplit("/", 1)[-1] for remote_name in checkout.remotes}
     if identity and names and identity.rsplit("/", 1)[-1] not in names:
         return False
-    if isinstance(working_dir, str) and working_dir and checkout.root:
-        if relative_inside(working_dir, checkout.root) is not None:
-            return True
-        if any(relative_inside(working_dir, path) is not None for path, _ in checkout.worktrees):
-            return True
+    if isinstance(working_dir, str) and working_dir and checkout.root and trees.is_listed(working_dir):
+        return True
     return None
 
 
@@ -2216,9 +2223,11 @@ def link_by_changed_files(
       recorded any branch when *branch* is an unresolved merge queue branch.
 
     A session recorded in another repository is skipped. A stronger link
-    wins, then more files, then the start closest to the head commit.
+    wins, then more files, then the start closest to the head commit. Only a
+    ``file_overlap`` session replaces a ``branch`` link.
 
-    When no session wrote one of the files, ``branch_unverified`` (weak)
+    When no session wrote one of the files, or a ``branch`` link has only a
+    weak replacement, ``branch_unverified`` (weak)
     links each session whose recorded git command put a working tree of
     this repository on the PR branch in the window, or, when none did, each
     session of a ``branch`` link. A session
@@ -2275,7 +2284,8 @@ def link_by_changed_files(
         key = (rank, -len(found.files), distance, -(started or 0.0), session_id)
         if best is None or key < best[0]:
             best = (key, LinkedSession(session_id, link, found.files))
-    if best is not None:
+    # Only a strong candidate replaces sessions recorded on the PR branch.
+    if best is not None and (kinds != {"branch"} or best[0][0] == 0):
         return [best[1]]
     if moved:
         return [LinkedSession(session_id, "branch_unverified", frozenset())
@@ -2360,34 +2370,42 @@ class _LinkContext:
         self.queue = merge_queue_pull_request(branch) is not None
         self.branch = branch
         self.known_branch = "" if branch == "HEAD" or self.queue else branch
-        self.trees = RepoTrees(self.checkout.root, self.checkout.remotes, self.checkout.worktrees)
+        self.trees = RepoTrees(
+            self.checkout.root, self.checkout.remotes, self.checkout.worktrees, self.checkout.tracked,
+        )
 
     def in_window(self, when: float | None, data: _SessionData | None = None) -> bool:
         """True when *when* is in the PR's window, or the window is not known.
 
         An unusable *when* (None) is placed by the session's span, from *data*.
+        A session with no span, which has no usable event time, is not placed
+        in time, so its writes count, as they did before the window.
         """
         if self.window is None:
             return True
         if when is None:
             span = data.span if data is not None else None
-            return span is not None and span[0] <= self.window[1] and span[1] >= self.window[0]
+            return span is None or (span[0] <= self.window[1] and span[1] >= self.window[0])
         return self.window[0] <= when <= self.window[1]
 
     def add(self, meta: SessionMeta, events: list[TraceEvent]) -> _SessionData:
         attribution = usable_object(meta.attribution)
         start = str(attribution.get("git_branch", "") or "")
         cwd = _session_cwd(events) or _absolute_cwd(attribution.get("working_dir"))
-        match = _repository_match(meta, self.checkout)
+        match = _repository_match(meta, self.checkout, self.trees)
         times = sorted(when for when in map(_event_time, events) if when is not None)
-        started = usable_time(meta.started_at) or (times[0] if times else None)
-        ended = usable_time(meta.ended_at) or (times[-1] if times else started)
-        span = (started, max(started, ended or started)) if started else None
+        # The session's start and end count only when an event has a usable
+        # time. An import of a file with no times stores a start of 0.0, which
+        # reads back as the time the session is loaded.
+        started = (usable_time(meta.started_at) or times[0]) if times else None
+        ended = (usable_time(meta.ended_at) or times[-1]) if times else None
+        span = (started, max(started, ended or started)) if started is not None else None
         place = SessionPlace(meta.session_id, cwd.replace("\\", "/"), start, match is True,
-                             started or None)
+                             started)
         # Each event's writes, then its git steps: one shell command is lexed once.
         write_cwd = _session_cwd(events)
         unapplied = _unapplied_patches(events)
+        outcomes, _ = _call_outcomes(events)
         writes: list[tuple[float | None, str]] = []
         steps: list[tuple[float, int, GitStep]] = []
         for index, event in enumerate(events):
@@ -2396,9 +2414,10 @@ class _LinkContext:
             if when is None or not _is_shell_call(event) or _is_apply_patch(event):
                 continue
             directory = _call_directory(event, place.cwd)
-            if directory is None:
+            # A call that failed may not have made its git steps.
+            if directory is None or outcomes.get(index, ("",))[0] == "failed":
                 continue
-            for step in git_steps(_command_text(event), directory):
+            for step in git_steps(_command_text(event), directory, branch=self.known_branch):
                 steps.append((when, self.trees.record(when, step, place), step))
         return _SessionData(meta, place, match, tuple(writes), tuple(steps), tuple(times), span)
 
@@ -3215,14 +3234,16 @@ def coverage_from_args(args: argparse.Namespace, *, prog: str) -> CoverageReport
 def _write_times(events: Sequence[TraceEvent]) -> Iterable[tuple[float, str]]:
     """Yield when each write in a session finished and the path it wrote.
 
-    Paths are relative to the session's working directory when inside it,
-    as :func:`_validation` records them.
+    When the result's time is not usable (see :func:`_event_time`), the
+    call's own time is used: the write finished no earlier. A write with
+    neither is left out. Paths are relative to the session's working
+    directory when inside it, as :func:`_validation` records them.
     """
     cwd = _session_cwd(list(events))
     _, results = _call_outcomes(events)
     unapplied = _unapplied_patches(list(events))
     for index, event in enumerate(events):
-        when = usable_time(events[results.get(index, index)].timestamp)
+        when = _event_time(events[results.get(index, index)]) or _event_time(event)
         if when is None:
             continue
         if _is_apply_patch(event):

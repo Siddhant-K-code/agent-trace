@@ -27,6 +27,7 @@ import errno
 import os
 import posixpath
 import re
+from collections import deque
 from dataclasses import dataclass
 from typing import Iterable, NamedTuple, Sequence
 
@@ -242,7 +243,9 @@ def _clone(words: Sequence[str], directory: str, variables: dict[str, str]) -> G
     return GitStep("clone", directory, root, branch, remote)
 
 
-def _checkout(words: Sequence[str], directory: str, variables: dict[str, str]) -> GitStep | None:
+def _checkout(
+    words: Sequence[str], directory: str, variables: dict[str, str], pr_branch: str,
+) -> GitStep | None:
     options, operands = _options(words, _CHECKOUT_VALUES)
     created, branch = _named(options, variables, "-b", "-B", "--orphan")
     if created:
@@ -251,8 +254,19 @@ def _checkout(words: Sequence[str], directory: str, variables: dict[str, str]) -
         return GitStep("branch", directory, branch="")
     if operands == ["-"]:
         return GitStep("branch", directory)
-    # ``git checkout NAME`` may restore a file of that name: not read.
-    return None
+    if (len(operands) != 1 or "--" in words
+            or any(name in options for name in ("-p", "--patch", "--pathspec-from-file"))):
+        return None
+    # ``git checkout NAME`` may restore a file or folder named NAME instead.
+    # So NAME is the branch only when it is the PR branch, and unknown
+    # otherwise; a name no branch can have (``.``, ``./x``, ``/x``, a glob)
+    # is a path.
+    name = operands[0]
+    if name.startswith((".", "/")) or any(char in name for char in "*?[\\"):
+        return None
+    expanded = _expand(name, variables)
+    named = _branch(expanded) if expanded else None
+    return GitStep("branch", directory, branch=named if named and named == pr_branch else None)
 
 
 def _switch(words: Sequence[str], directory: str, variables: dict[str, str]) -> GitStep | None:
@@ -285,7 +299,9 @@ def _gh_checkout(words: Sequence[str], directory: str, variables: dict[str, str]
 _GIT_VALUES = frozenset({"-c", "--namespace", "--config-env", "--super-prefix", "--exec-path"})
 
 
-def _git_step(words: Sequence[str], base: str | None, variables: dict[str, str]) -> GitStep | None:
+def _git_step(
+    words: Sequence[str], base: str | None, variables: dict[str, str], pr_branch: str = "",
+) -> GitStep | None:
     """Read one ``git ...`` or ``gh pr checkout`` command run in *base*."""
     if base is None:
         return None
@@ -320,7 +336,7 @@ def _git_step(words: Sequence[str], base: str | None, variables: dict[str, str])
     if command == "clone":
         return _clone(rest, directory, variables)
     if command == "checkout":
-        return _checkout(rest, directory, variables)
+        return _checkout(rest, directory, variables, pr_branch)
     if command == "switch":
         return _switch(rest, directory, variables)
     return None
@@ -359,8 +375,12 @@ def _command_start(words: list[str]) -> tuple[list[str], list[tuple[str, str]], 
     return words[index:], assignments, depth
 
 
-def git_steps(command: str, cwd: str = "") -> list[GitStep]:
+def git_steps(command: str, cwd: str = "", *, branch: str = "") -> list[GitStep]:
     """Return the git steps in one shell command run in *cwd*, in order.
+
+    *branch* is the PR branch. ``git checkout NAME`` puts the working tree on
+    it when NAME is that branch; any other NAME gives an unknown branch, since
+    NAME may be a file it restores.
 
     ``cd DIR`` moves later steps when DIR is absolute or relative to a known
     directory, after ``$NAME`` and ``${NAME}`` are filled in from plain
@@ -414,7 +434,7 @@ def git_steps(command: str, cwd: str = "") -> list[GitStep]:
                 if command_words[0] in _RUNNERS:
                     variables.clear()
         else:
-            step = _git_step(command_words, base, variables)
+            step = _git_step(command_words, base, variables, branch)
             if step is not None:
                 steps.append(step)
 
@@ -492,67 +512,110 @@ def _parent(path: str, root: str) -> str:
     return parent if len(parent) > len(root.rstrip("/")) else root
 
 
+def _absolute_target(target: str) -> bool:
+    """True when a link target starts again from a root: ``/`` on POSIX, and on
+    Windows a drive or UNC path."""
+    if _ON_WINDOWS:
+        return bool(_DRIVE.match(target)) or target.startswith("/")
+    return target.startswith("/")
+
+
 def _resolve(value: str) -> str:
-    """Resolve symlinks in *value*, an absolute path from :func:`_plain`, as
-    ``os.path.realpath`` would, one component at a time.
+    """Resolve symlinks in *value*, an absolute path from :func:`_plain`, one
+    component at a time.
+
+    On POSIX this is what ``os.path.realpath`` gives on Python 3.14: ``..``
+    climbs out of the path resolved so far, a missing component is kept as
+    written while the walk goes on, and a link in a loop is kept as written
+    while the rest is resolved. (Python 3.10's ``realpath`` stops resolving
+    at such a link.) On Windows, ``..`` is read as text first, in the path
+    and in each link target, as ``ntpath.realpath`` does.
 
     A component that is not local (see :func:`_local`) is never looked up,
-    and a link to such a place is not followed: the rest of the path is then
-    kept as written. So a symlink in a checkout cannot make a review reach
-    another host. A missing component, and anything below it, is kept as
-    written, as ``realpath`` does.
+    and a link whose target is not local is not followed: the rest of the
+    path is then kept as written, so a symlink in a checkout cannot make a
+    review reach another host.
     """
-    # Not normalized first: ``link/..`` is the parent of the link's target.
-    # Each component is checked on the way, so ``/x/../net`` stops at /net.
+    # On POSIX not normalized first: ``link/..`` is the parent of the link's
+    # target. Each component is checked on the way, so ``/x/../net`` stops at /net.
     if len(value) > _MAX_RESOLVED or not _local(_join("", value)):
         return _join("", value)
+    if _ON_WINDOWS:
+        value = _join("", value)
     root = value[:3] if _DRIVE.match(value) else "/"
-    pending = [part for part in value[len(root):].split("/") if part]
+    pending: deque[str | tuple[str]] = deque(part for part in value[len(root):].split("/") if part)
     resolved = root
-    hops = 0
+    # How many trailing components of *resolved* do not exist: no link is
+    # looked up below a missing one, and each ``..`` climbs back one.
+    missing = 0
+    # Each link's resolved target, or None while it is being resolved.
+    seen: dict[str, str | None] = {}
+    budget = _MAX_RESOLVED
     while pending:
-        part = pending.pop(0)
+        part = pending.popleft()
+        if isinstance(part, tuple):
+            # The target of the link part[0] is now resolved.
+            seen[part[0]] = resolved
+            continue
+        budget -= 1
+        if budget < 0:
+            return _join("", "/".join([resolved, *(p for p in pending if isinstance(p, str))]))
         if part == ".":
             continue
         if part == "..":
             resolved = _parent(resolved, root)
+            missing = max(0, missing - 1)
             continue
         candidate = f"{resolved}{part}" if resolved.endswith("/") else f"{resolved}/{part}"
+        if missing:
+            resolved, missing = candidate, missing + 1
+            continue
         if not _local(candidate):
-            return _join("", "/".join([candidate, *pending]))
+            return _join("", "/".join([candidate, *(p for p in pending if isinstance(p, str))]))
+        if candidate in seen:
+            cached = seen[candidate]
+            # A loop leaves the link as it is; a resolved link is reused.
+            resolved = candidate if cached is None else cached
+            continue
         try:
             target = os.readlink(candidate)
         except OSError as error:
-            if error.errno in (errno.ENOENT, errno.ENOTDIR):
-                # Missing: nothing below it can be a link.
-                return _join("", "/".join([candidate, *pending]))
             resolved = candidate
+            if error.errno in (errno.ENOENT, errno.ENOTDIR):
+                missing = 1
             continue
         except ValueError:
-            return _join("", "/".join([candidate, *pending]))
-        hops += 1
-        target = _plain(target)
-        if hops > 40 or len(target) > _MAX_RESOLVED:
-            return _join("", "/".join([candidate, *pending]))
-        if target.startswith("/") or _DRIVE.match(target):
-            target = _join("", target)
-            if not _local(target):
-                return _join("", "/".join([candidate, *pending]))
-            root = target[:3] if _DRIVE.match(target) else "/"
-            resolved = root
-            pending = [part for part in target[len(root):].split("/") if part] + pending
+            return _join("", "/".join([candidate, *(p for p in pending if isinstance(p, str))]))
+        if _ON_WINDOWS:
+            target = _plain(target)
+        if len(target) > _MAX_RESOLVED:
+            return _join("", "/".join([candidate, *(p for p in pending if isinstance(p, str))]))
+        if _ON_WINDOWS:
+            # Windows joins a relative target to the link's directory and reads .. as text.
+            target = _join(resolved, target)
+        if _absolute_target(target):
+            # Checked as text for safety; walked as written.
+            if not _local(_join("", target)):
+                return _join("", "/".join([candidate, *(p for p in pending if isinstance(p, str))]))
+            new_root = target[:3] if _DRIVE.match(target) else "/"
+            resolved, missing = new_root, 0
+            parts = target[len(new_root):].split("/")
+            root = new_root
         else:
-            pending = [part for part in target.split("/") if part] + pending
+            parts = target.split("/")
+        seen[candidate] = None
+        pending.appendleft((candidate,))
+        pending.extendleft(reversed([part for part in parts if part]))
     return resolved
 
 
 def real_path(path: str) -> str:
     """Return absolute *path* with ``/`` separators and symlinks resolved, or "".
 
-    Like ``os.path.realpath``, but a UNC or device path, a path under
-    ``/net`` or ``/Network``, on Windows any path but a drive path, and
-    anything a link points to there, is kept as written instead of looked up.
-    "" for a path that is not absolute.
+    Like ``os.path.realpath`` (see :func:`_resolve`), but a UNC or device
+    path, a path under ``/net`` or ``/Network``, on Windows any path but a
+    drive path, and anything a link points to there, is kept as written
+    instead of looked up. "" for a path that is not absolute.
     """
     value = _plain(path)
     if not (value.startswith("/") or _DRIVE.match(value)):
@@ -612,7 +675,7 @@ def relative_inside(path: str, root: str) -> str | None:
 class SessionPlace:
     """Where one session ran: its directory, the branch it started on,
     whether it is known to be in the review's repository, and when it
-    started (None when not known)."""
+    started (None when no event of the session has a usable time)."""
 
     session_id: str
     cwd: str
@@ -638,11 +701,12 @@ class Located:
 class RepoTrees:
     """The working trees of the repository a review runs in, over time.
 
-    Built from the review checkout (its root, its remotes and ``git worktree
-    list``) and the git steps that :meth:`record` is given. A worktree or a
-    clone that a session added counts from the time of that step, and only
-    when it belongs to this repository: a worktree added from a directory in
-    one of its working trees, or a clone of one of its remotes.
+    Built from the review checkout (its root, its remotes, ``git worktree
+    list`` and the directories :func:`tracked_directories` gives) and the
+    git steps that :meth:`record` is given. A worktree or a clone that a
+    session added counts from the time of that step, and only when it
+    belongs to this repository: a worktree added from a directory in one of
+    its working trees, or a clone of one of its remotes.
     """
 
     def __init__(
@@ -650,8 +714,12 @@ class RepoTrees:
         root: str = "",
         remotes: Iterable[str] = (),
         listed: Sequence[tuple[str, str | None]] = (),
+        tracked: Iterable[str] = (),
     ) -> None:
         self._cache: dict[str, tuple[str, str]] = {}
+        # Directories that hold a tracked file, from the root; and folded, for Windows.
+        self._tracked = frozenset(tracked)
+        self._tracked_folded = frozenset(path.casefold() for path in self._tracked)
         self.root = self._forms(root)[1] if root else ""
         self.remotes = frozenset(remotes)
         # (forms, branch) of each worktree git lists, and the checkout.
@@ -663,6 +731,7 @@ class RepoTrees:
         if self.root and all(forms[1] != self.root for forms, _ in self.listed):
             self.listed.insert(0, (self._forms(root), None))
         self._listed_branch = {forms[1]: branch for forms, branch in self.listed}
+        self._listed_keys = frozenset(key.rstrip("/") for key in self._listed_branch)
         # Each tree's key, and since when it counts: always, for a listed one.
         self._since: dict[str, float] = dict.fromkeys(self._listed_branch, float("-inf"))
         # (since, forms) of each working tree a session added.
@@ -680,6 +749,18 @@ class RepoTrees:
         if found is None:
             found = self._cache[path] = _forms(path)
         return found
+
+    def is_listed(self, path: str) -> bool:
+        """True when *path* is the checkout, a worktree git lists, or inside one.
+
+        As :func:`relative_inside` with each of them, but each path is
+        resolved once per review, and *path* is looked up by its parents.
+        """
+        key = self._forms(path)[1].rstrip("/") if self._listed_keys else ""
+        if not key:
+            return False
+        parts = key.split("/")
+        return any("/".join(parts[:size]) in self._listed_keys for size in range(len(parts), 0, -1))
 
     def record(self, when: float, step: GitStep, place: SessionPlace) -> int:
         """Queue one git step of a session and return its number.
@@ -728,7 +809,8 @@ class RepoTrees:
         in or another tree git lists, is not a new working tree.
         """
         forms = self._forms(step.root)
-        if not forms[1] or re.fullmatch(r"/|[a-z]:/|//[^/]*/?[^/]*", forms[1]):
+        # Not ``//[^/]*/?[^/]*``, which backtracks for a time quadratic in a long first part.
+        if not forms[1] or re.fullmatch(r"/|[a-z]:/|//[^/]*(?:/[^/]*)?", forms[1]):
             return False
         if step.directory:
             inside = _inside(self._forms(step.directory), forms)
@@ -768,11 +850,11 @@ class RepoTrees:
     def _tree_of(self, directory: str, when: float, place: SessionPlace) -> str | None:
         """The key of the working tree of this repository a git step in *directory* is for.
 
-        That is a tree whose root *directory* is, or the session's own tree
-        when *directory* is the session's own directory and the session is
-        known to be in this repository. Any other directory, such as a
-        submodule or a nested clone inside a tree, or a directory above one,
-        gives None.
+        That is a tree whose root *directory* is, or the session's own tree,
+        when the session is known to be in this repository and *directory* is
+        the session's own directory or a directory inside its tree that holds
+        a tracked file. Any other directory, such as a submodule or a nested
+        clone inside a tree, or a directory above one, gives None.
         """
         if not directory:
             return self.own_tree(place) if place.in_repository else None
@@ -782,8 +864,19 @@ class RepoTrees:
         since = self._since.get(key)
         if since is not None and since <= when:
             return key
-        if place.in_repository and place.cwd and key == self._forms(place.cwd)[1]:
+        if not place.in_repository:
+            return None
+        if place.cwd and key == self._forms(place.cwd)[1]:
             return self.own_tree(place)
+        found = self._deepest(directory, when) if self._tracked else None
+        if found and found[1] and found[0] == self.own_tree(place):
+            # A submodule is one tracked path, never a directory holding one.
+            if _WINDOWS.match(found[0]):
+                tracked = found[1].casefold() in self._tracked_folded
+            else:
+                tracked = found[1] in self._tracked
+            if tracked:
+                return found[0]
         return None
 
     def locate(self, path: str, when: float | None, place: SessionPlace) -> Located | None:
@@ -817,7 +910,9 @@ class RepoTrees:
         nothing says it and ``""`` for a detached HEAD.
 
         In the session's own tree, a step another session ran before this
-        one started says nothing: the branch it started on is newer.
+        one started says nothing: the branch it started on is newer. Nor does
+        any step of another session when this one has no usable time, so its
+        start branch is its branch there.
         """
         own = tree == self.own_tree(place)
         history = self._history.get(tree)
@@ -826,9 +921,8 @@ class RepoTrees:
             index = len(times) if when is None else bisect.bisect_right(times, when)
             if index:
                 latest = index - 1
-                stale = (
-                    own and place.started_at is not None
-                    and times[latest] < place.started_at and owners[latest] != place.session_id
+                stale = own and owners[latest] != place.session_id and (
+                    place.started_at is None or times[latest] < place.started_at
                 )
                 if not stale:
                     return names[latest], True
@@ -839,24 +933,37 @@ class RepoTrees:
         return None, False
 
 
+def tracked_directories(paths: Iterable[str]) -> frozenset[str]:
+    """Return each directory that holds a file in *paths*, as a path from the root.
+
+    *paths* are from ``git ls-files``, ``/``-separated. A submodule is listed
+    as one path, so it is never one of these directories.
+    """
+    found: set[str] = set()
+    for path in paths:
+        parts = path.split("/")[:-1]
+        for size in range(len(parts), 0, -1):
+            directory = "/".join(parts[:size])
+            if directory in found:
+                break
+            found.add(directory)
+    return frozenset(found)
+
+
 def listed_worktrees(cwd: str) -> list[tuple[str, str | None]]:
     """Return ``(path, branch)`` for each worktree of the repository at *cwd*.
 
     The branch is ``""`` for a detached HEAD and None when git does not name
-    one. [] when git cannot list them.
+    one. [] when git cannot list them, also before git 2.36, which has no
+    ``-z``: without it a newline in a worktree path could forge a record.
     """
     from .external_evidence import _git
 
     out = _git(["worktree", "list", "--porcelain", "-z"], cwd)
-    separator = "\0"
-    if out is None:
-        # git before 2.36 has no -z.
-        out = _git(["worktree", "list", "--porcelain"], cwd)
-        separator = "\n"
     found: list[tuple[str, str | None]] = []
     path = ""
     branch: str | None = None
-    for line in (out or "").split(separator) + [""]:
+    for line in (out or "").split("\0") + [""]:
         if line.startswith("worktree "):
             path, branch = line[len("worktree "):], None
         elif line.startswith("branch "):
@@ -879,4 +986,5 @@ __all__ = [
     "path_key",
     "real_path",
     "relative_inside",
+    "tracked_directories",
 ]

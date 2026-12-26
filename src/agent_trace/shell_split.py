@@ -426,38 +426,117 @@ def _rewrite(command: str, fold: bool) -> str:
     return "".join(out)
 
 
-# shlex takes time quadratic in the length of one word, so text longer than
-# this, after heredoc bodies are dropped, is split plainly and not parsed.
-_MAX_LEXED = 128 * 1024
+# shlex takes time quadratic in the length of one word. So a word longer than
+# this is read by :func:`_shorten` in one pass, and shlex sees a short stand-in
+# for it, and puts the word's value back in the tokens.
+_LONG_WORD = 4096
+# Starts each stand-in. Text that already holds it is not shortened.
+_STAND_IN = "\ue001"
+# One word as shlex reads one here (whitespace " \t\r", PUNCTUATION, posix
+# quotes and escapes), a run of separators, or the first character of a quote
+# or escape that never ends, where shlex raises ValueError.
+_SHELL_PIECE = re.compile(
+    r"""((?:[^ \t\r;&|()<>\n'"\\]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+)|[ \t\r;&|()<>\n]+|(.)""",
+    re.DOTALL,
+)
+# The parts of one word: a plain run, '...', "..." and \x.
+_WORD_PART = re.compile(r"""[^'"\\]+|'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)""", re.DOTALL)
+# In "...", shlex drops the backslash only before " and \.
+_QUOTED_ESCAPE = re.compile(r"\\(.)", re.DOTALL)
+
+
+class _Lexed(NamedTuple):
+    command: str
+    tokens: tuple[str, ...]
+    parsed: bool
+
+
 # The last command :func:`_lex` read and its result. A shell call's writes
 # and its git steps read the same command one after the other.
-_last_lexed: tuple[str, tuple[str, ...], bool] | None = None
+_last_lexed: _Lexed | None = None
+
+
+def _word_value(word: str) -> str:
+    """Return the token shlex gives for one :data:`_SHELL_PIECE` word."""
+    out: list[str] = []
+    for match in _WORD_PART.finditer(word):
+        single, double, escaped = match.groups()
+        if single is not None:
+            out.append(single)
+        elif double is not None:
+            out.append(_QUOTED_ESCAPE.sub(
+                lambda m: m.group(1) if m.group(1) in '"\\' else m.group(0), double,
+            ))
+        elif escaped is not None:
+            out.append(escaped)
+        else:
+            out.append(match.group(0))
+    return "".join(out)
+
+
+def _shorten(text: str) -> tuple[str, dict[str, str]] | None:
+    """Return *text* with each word over :data:`_LONG_WORD` replaced by a
+    stand-in, and the token each stand-in is for.
+
+    None when a quote or an escape in *text* never ends, so shlex would raise.
+    """
+    pieces: list[str] = []
+    values: dict[str, str] = {}
+    last = 0
+    for match in _SHELL_PIECE.finditer(text):
+        word, unclosed = match.groups()
+        if unclosed is not None:
+            return None
+        if word is not None and len(word) > _LONG_WORD:
+            stand_in = f"{_STAND_IN}{len(values)}{_STAND_IN}"
+            values[stand_in] = _word_value(word)
+            pieces.extend((text[last:match.start()], stand_in))
+            last = match.end()
+    if not values:
+        return text, values
+    pieces.append(text[last:])
+    return "".join(pieces), values
+
+
+def _plain_split(text: str) -> list[str]:
+    return re.findall(r"[^\s;&|()<>]+|[;&|()<>\n]+", text)
 
 
 def _lex(command: str) -> tuple[list[str], bool]:
     """Tokenize like :func:`split_tokens`, keeping :data:`_FD_MARK` on fd words."""
+    lexed = _lexed(command)
+    return list(lexed.tokens), lexed.parsed
+
+
+def _lexed(command: str) -> _Lexed:
     global _last_lexed
     last = _last_lexed
-    if last is not None and last[0] == command:
-        return list(last[1]), last[2]
-    tokens, parsed = _lex_text(command)
-    _last_lexed = (command, tuple(tokens), parsed)
-    return tokens, parsed
+    if last is None or last.command != command:
+        last = _last_lexed = _lex_text(command)
+    return last
 
 
-def _lex_text(command: str) -> tuple[list[str], bool]:
+def _lex_text(command: str) -> _Lexed:
     """Tokenize *command* for :func:`_lex`, which keeps the last result."""
     text = _rewrite(strip_heredocs(command.replace("\r\n", "\n")), fold=True)
-    if len(text) > _MAX_LEXED:
-        return re.findall(r"[^\s;&|()<>]+|[;&|()<>\n]+", text), False
-    lexer = shlex.shlex(text, posix=True, punctuation_chars=PUNCTUATION)
+    values: dict[str, str] = {}
+    shortened = text
+    if len(text) > _LONG_WORD and _STAND_IN not in text:
+        found = _shorten(text)
+        if found is None:
+            return _Lexed(command, tuple(_plain_split(text)), False)
+        shortened, values = found
+    lexer = shlex.shlex(shortened, posix=True, punctuation_chars=PUNCTUATION)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
-        return list(lexer), True
+        tokens = list(lexer)
     except ValueError:
-        return re.findall(r"[^\s;&|()<>]+|[;&|()<>\n]+", text), False
+        return _Lexed(command, tuple(_plain_split(text)), False)
+    if values:
+        tokens = [values.get(token, token) for token in tokens]
+    return _Lexed(command, tuple(tokens), True)
 
 
 def split_tokens(command: str) -> tuple[list[str], bool]:

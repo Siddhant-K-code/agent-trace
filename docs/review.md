@@ -90,6 +90,12 @@ shown, never the command. Writes made by `sed -i`, `cp`, `mv`, or an
 interpreter such as `python -c` are not detected. A redirect target also
 counts as a file change for validation staleness.
 
+Commands are split into words the way a POSIX shell quotes them, after
+heredoc bodies and comments are dropped. A word longer than 4,096 characters,
+such as a long quoted string, is read in one pass, so it cannot slow the
+split or hide the rest of the command. A command with a quote that never
+closes is not read for paths.
+
 Shell reads count as file reads for grounding: file operands of `cat`,
 `head`, `tail`, `less`, `more`, `nl`, and `wc` (option words and values such
 as `-n 20` are skipped) and `<` input redirect targets, with the same `cd`
@@ -892,14 +898,18 @@ reads them before it trusts a `branch`, `commit_time` or `latest` link:
 
 A write counts only when it was made while the PR was made: from 24 hours
 before the earliest author or committer time of the PR's commits
-(`git log A..B`) to 10 minutes after the latest committer time. A session
-that wrote files with the same names days before is not linked. When git
-cannot read the commit times, a write counts whenever it was made.
+(`git log A..B`) to an hour after the latest committer time, which leaves
+room for a recording clock that runs ahead. A session that wrote files with
+the same names days before is not linked. When git cannot read the commit
+times, a write counts whenever it was made.
 
 A write without a usable time, including the `0` that
 [`import`](commands.md#import) records for a time it cannot read, is placed
 by the session's start and end times, else by its first and last usable
-event times. A session with no usable time at all has no write in the window.
+event times. A session with no usable event time at all, such as an import
+of a file that has no times, is not placed in time: its writes count
+whatever the window, as they would without one. Its recorded start and end
+are not used then, since an import stores them as `0`.
 
 #### Where a session wrote
 
@@ -919,7 +929,9 @@ An absolute path counts only when it is inside a working tree of this
 repository, so a file with the same name in another repository never
 matches. The working trees are:
 
-- this checkout, and every worktree `git worktree list` shows for it;
+- this checkout, and every worktree `git worktree list` shows for it. The
+  list is read only with `-z`, so before git 2.36 no other worktree is
+  read: in the line form, a newline in a worktree path could forge a record;
 - a worktree a session added with `git worktree add`, run in one of these
   trees, from the time of that command;
 - a clone a session made with `git clone` of one of this checkout's remotes
@@ -941,8 +953,15 @@ The branch a write was made on comes from the first of these that names it:
    `--detach`, `git switch NAME`, `-c`, `-C` or `--detach`, and
    `gh pr checkout --branch`. One that does not say the branch, such as
    `git switch -`, `git checkout -` or `gh pr checkout 12`, leaves it unknown.
-   In the working tree a session started in, a command another session ran
-   before it started does not count;
+   A plain `git checkout NAME` may restore a file named NAME instead, so it
+   gives the PR branch when NAME is the PR branch, and an unknown branch
+   otherwise; a NAME no branch can have, such as `.`, `./src`, a glob, or
+   anything after `--`, is a file restore and changes nothing. A command in a
+   call whose recorded result says it failed is skipped. In the working tree
+   a session started in, a command another session ran before it started
+   does not count, since the branch the session started on is newer; for a
+   session with no usable time, no other session's command counts there. In
+   any other working tree it counts: nothing newer says that tree's branch;
 2. the session's recorded branch, for the working tree it started in;
 3. the branch `git worktree list` shows, for a worktree other than this
    checkout.
@@ -956,9 +975,12 @@ command substitution sets: the git commands after it are skipped. So is a
 value longer than 4,096 characters, and a command longer than 1 MiB.
 
 A git command counts only at the root of a working tree of this repository,
-or in the session's own directory. One run in any other directory, such as
-a submodule, a clone nested in the checkout, or a directory above it, is
-skipped.
+in the session's own directory, or in a directory inside the working tree
+the session started in that holds a file the review checkout tracks (`git
+ls-files`), such as `src` in `cd src && git checkout -b fix`. One run in any
+other directory, such as a submodule, a clone nested in the checkout, or a
+directory above the tree, is skipped. Directories are compared with symlinks
+resolved, so a tracked name that links out of the tree does not count.
 
 A write on the PR branch is a write to the PR. A write on another branch that
 a git command or `git worktree list` names is not. A write whose only branch
@@ -987,9 +1009,12 @@ A `branch` link stands, for all its sessions, when one of them wrote a
 changed file. Otherwise, of the sessions that wrote at least one changed
 file, a `file_overlap` link wins, then `file_overlap_unverified`, then
 `file_overlap_other_branch`. Within each, the session that wrote the most
-changed files wins, then the one closest to the head commit.
+changed files wins, then the one closest to the head commit. A `branch` link
+is replaced only by a `file_overlap` session: when the best is weaker, the
+sessions on the PR branch stay, as `branch_unverified` below.
 
-When no session wrote a changed file:
+When no session wrote a changed file, or a `branch` link has only a weak
+replacement:
 
 - each session whose git command put a working tree of this repository on
   the PR branch in the PR's window is linked `branch_unverified`;

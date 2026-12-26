@@ -271,17 +271,19 @@ target branch the CI system names: `GITHUB_BASE_REF` on GitHub, or the GitLab,
 Bitbucket, Azure Pipelines or Gerrit variable listed in
 [how sessions are linked](review.md#how-sessions-are-linked). A session found
 by branch or only by commit time must have written one of them while the PR
-was made: from 24 hours before its first commit to 10 minutes after its last.
+was made: from 24 hours before its first commit to an hour after its last.
 A write counts in this checkout, a worktree `git worktree list` shows, or a
 worktree or clone of this repository that the session's git commands made,
 and not on another branch those commands name. A branch link stands when one
 of its sessions wrote a changed file. Otherwise the session that wrote the
 most is linked by `file_overlap` when it wrote them on the PR branch or was
 recorded in this repository, and by the weak `file_overlap_unverified` when
-its repository is not known. Sessions recorded in another repository are
+its repository is not known; only a `file_overlap` session replaces a branch
+link. Sessions recorded in another repository are
 skipped. With no overlap, a session on the PR branch is linked by the weak
 `branch_unverified`; otherwise the report has no session, unless the
-time-linked session's capture shows no file writes. Scope lists the
+time-linked session's capture shows no file writes and it has an event in
+the PR's window. Scope lists the
 changed files no linked session wrote as `facts.pr_files_not_written` (at most
 50, with `facts.pr_files_not_written_count`). JSON
 has a top-level `evidence`: `linked`, `weak` (a weak session link caps every

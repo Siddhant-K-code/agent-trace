@@ -1,14 +1,19 @@
 """Tests for shell command splitting used by validation classifiers."""
 
 import os
+import random
+import shlex
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from agent_trace import shell_split
 from agent_trace.review import is_test_argv, is_test_command
 from agent_trace.shell_split import (
+    changed_paths,
     command_segments,
     is_break,
     is_literal_word,
@@ -215,6 +220,65 @@ class TestShellSplit(unittest.TestCase):
         tokens, parsed = split_tokens("pytest -k 'oops")
         self.assertFalse(parsed)
         self.assertEqual(tokens[0], "pytest")
+
+    def test_a_long_word_does_not_hide_the_rest_of_the_command(self):
+        pad = "x" * (130 * 1024)
+        command = f"echo '{pad}' > out.txt && rm -f .claude/settings.json"
+        started = time.perf_counter()
+        self.assertEqual(write_targets(command), ["out.txt"])
+        self.assertEqual([change.path for change in changed_paths(command)],
+                         ["out.txt", ".claude/settings.json"])
+        tokens, parsed = split_tokens(command)
+        self.assertTrue(parsed)
+        self.assertEqual(tokens, ["echo", pad, ">", "out.txt", "&&", "rm", "-f", ".claude/settings.json"])
+        # One word of a megabyte, plain or built from many quoted parts.
+        for word in ("y" * 1_000_000, "a'b'\"c\"\\d" * 100_000):
+            self.assertEqual(write_targets(f"cat {word} > o.txt && tee -a log"), ["o.txt", "log"])
+        self.assertLess(time.perf_counter() - started, 2.0)
+
+    def test_a_long_word_keeps_its_value(self):
+        long = "b" * 5000
+        command = f"echo a'{long}'\"c\\\"d\\e\"\\ f; ls"
+        # As in the shell, the escaped space joins f to the word.
+        self.assertEqual(split_tokens(command), (["echo", f"a{long}c\"d\\e f", ";", "ls"], True))
+        # A quote that never closes still falls back, without running shlex.
+        started = time.perf_counter()
+        tokens, parsed = split_tokens("echo '" + "x" * 1_000_000)
+        self.assertFalse(parsed)
+        self.assertEqual(tokens[0], "echo")
+        self.assertLess(time.perf_counter() - started, 2.0)
+
+    def test_long_words_split_as_shlex_does(self):
+        # With every word over 2 characters shortened first, the tokens are
+        # what shlex gives for the whole text.
+        rng = random.Random(944)
+        pieces = ["a", "b", " ", "'", '"', "\\", ";", ">", "&", "|", "(", "\n", "\t", "$", "x y",
+                  "''", '""', "\\'", '\\"', "\\\\", "\x0b", "#", "2>", "$'\\''", "<<"]
+        with patch.object(shell_split, "_LONG_WORD", 2):
+            for _ in range(3000):
+                command = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+                text = shell_split._rewrite(shell_split.strip_heredocs(command), fold=True)
+                lexer = shlex.shlex(text, posix=True, punctuation_chars=shell_split.PUNCTUATION)
+                lexer.whitespace = " \t\r"
+                lexer.whitespace_split = True
+                lexer.commenters = ""
+                try:
+                    expected = (list(lexer), True)
+                except ValueError:
+                    expected = (shell_split._plain_split(text), False)
+                shell_split._last_lexed = None
+                with self.subTest(command=command):
+                    self.assertEqual(shell_split._lex(command), expected)
+
+    def test_a_long_command_of_short_words_is_read(self):
+        # shlex is quadratic in one word's length, not the command's.
+        started = time.perf_counter()
+        command = ": " + "pad " * 33_000 + "; rm .claude/settings.json"
+        self.assertEqual([change.path for change in changed_paths(command)], [".claude/settings.json"])
+        command = "a " * 500_000 + "> o.txt"
+        self.assertTrue(split_tokens(command)[1])
+        self.assertEqual(write_targets(command), ["o.txt"])
+        self.assertLess(time.perf_counter() - started, 5.0)
 
     def test_operator_and_break(self):
         self.assertTrue(is_operator(">"))
