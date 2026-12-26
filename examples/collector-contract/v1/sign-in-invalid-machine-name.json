@@ -1,6 +1,6 @@
 {
   "name": "sign-in-invalid-machine-name",
-  "summary": "POST /auth/device gets 400 for a body that is not an object, or a machine_name that is missing, empty, over 64 characters, not a string or has other characters, with or without Agent-Strace-Contract. One of 64 allowed characters is accepted.",
+  "summary": "POST /auth/device gets 400 for a body that is not an object, or a machine_name that is missing, empty, over 64 characters, not a string or has other characters, such as a line break, a control or format character or a letter outside ASCII, with or without Agent-Strace-Contract. One of 64 allowed characters is accepted.",
   "requires": [
     "device-sign-in"
   ],
@@ -97,6 +97,90 @@
         },
         "json": {
           "machine_name": "laptop/1"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/device",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "machine_name": "laptop\n"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/device",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "machine_name": "work\u202elaptop"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/device",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "machine_name": "caf\u00e9"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/device",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "machine_name": "laptop\u0007"
         }
       },
       "response": {

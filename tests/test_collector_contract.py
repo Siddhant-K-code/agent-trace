@@ -613,9 +613,13 @@ class _FakeSignInHandler(BaseHTTPRequestHandler):
 
     def device(self, body) -> None:
         name = body.get("machine_name") if isinstance(body, dict) else None
-        valid = isinstance(name, str) and (
-            self.receiver.quirk == "loose-machine-name" or _MACHINE_NAME.fullmatch(name)
-        )
+        if self.receiver.quirk == "dollar-machine-name":
+            # $ also matches before a final line break, so "laptop\n" passes.
+            valid = isinstance(name, str) and re.match(r"^[A-Za-z0-9._-]{1,64}$", name)
+        else:
+            valid = isinstance(name, str) and (
+                self.receiver.quirk == "loose-machine-name" or _MACHINE_NAME.fullmatch(name)
+            )
         if not valid:
             self.fail(
                 400, "invalid_request",
@@ -724,6 +728,7 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
         "http-public-uri": "sign-in-flow",
         "http-loopback-lookalike": "sign-in-flow",
         "loose-machine-name": "sign-in-invalid-machine-name",
+        "dollar-machine-name": "sign-in-invalid-machine-name",
         "no-slow-down": "sign-in-poll-too-fast",
         "slow-down-by-10": "sign-in-slow-down",
         "no-expiry": "sign-in-expired",
