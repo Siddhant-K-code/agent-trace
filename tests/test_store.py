@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -2427,6 +2428,38 @@ class TestAppendEventOnce(unittest.TestCase):
         self.assertEqual(
             [json.loads(line)["seq"] for line in self.events_file.read_text().splitlines()],
             [1, 2],
+        )
+
+    @unittest.skipIf(os.name == "nt", "st_ctime_ns is the creation time on Windows")
+    def test_a_same_size_rewrite_that_puts_the_mtime_back_is_read_again(self):
+        # A tool that rewrites in place and restores the mtime, such as
+        # cp -p, touch -r or rsync -t --inplace, still moves the ctime.
+        index = EventIndex()
+        for seq in (1, 2, 3):
+            self.assertTrue(self.store.append_event("once", self.event(seq), index=index))
+        index.read(self.events_file)  # the index has read every line
+        before = os.stat(self.events_file)
+        data = self.events_file.read_bytes()
+        self.assertEqual(data.count(b'"seq":3'), 1)
+        with open(self.events_file, "r+b") as handle:
+            handle.write(data.replace(b'"seq":3', b'"seq":4'))
+        # Linux stamps files from a clock that ticks every few milliseconds,
+        # so put the mtime back until the ctime has moved past the read's.
+        for _ in range(500):
+            os.utime(self.events_file, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = os.stat(self.events_file)
+            if after.st_ctime_ns != before.st_ctime_ns:
+                break
+            time.sleep(0.01)
+        self.assertEqual(
+            (after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns)
+        )
+        self.assertNotEqual(after.st_ctime_ns, before.st_ctime_ns)
+        self.assertTrue(self.store.append_event("once", self.event(3), index=index))
+        self.assertFalse(self.store.append_event("once", self.event(4), index=index))
+        self.assertEqual(
+            [json.loads(line)["seq"] for line in self.events_file.read_text().splitlines()],
+            [1, 2, 4, 3],
         )
 
     def test_a_seq_after_a_lone_cr_is_written_once(self):

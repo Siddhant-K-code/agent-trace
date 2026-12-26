@@ -714,14 +714,14 @@ class StreamIndex:
     """
 
     __slots__ = (
-        "ident", "size", "mtime_ns", "done", "check", "count", "seqs",
+        "ident", "size", "stamp", "done", "check", "count", "seqs",
         "last_digest", "has_text", "not_utf8", "tail",
     )
 
     def __init__(self, ident: tuple[int, int] | None = None) -> None:
         self.ident = ident  # (st_dev, st_ino) of the file read
         self.size = -1  # bytes read, the tail included; -1 before any read
-        self.mtime_ns = -1
+        self.stamp = (-1, -1)  # (st_mtime_ns, st_ctime_ns) when read
         self.done = 0
         self.check = b""  # digest of the _INDEX_CHECK_BYTES before done
         self.count = 0  # events load_events reads before done
@@ -778,20 +778,24 @@ class StreamIndex:
 
         The same file grew, or did not change at all. Another file at the
         path, such as one an atomic rewrite put there, a shorter file, a
-        file of the same size that was written since, or a change in the
-        bytes just before ``done`` returns False.
+        file of the same size that was written since, as its mtime or ctime
+        shows, or a change in the bytes just before ``done`` returns False.
         """
         if (info.st_dev, info.st_ino) != self.ident:
             return False
         if info.st_size == self.size:
-            return info.st_mtime_ns == self.mtime_ns
+            # A tool that rewrites in place and puts the mtime back, such as
+            # cp -p, touch -r or rsync -t --inplace, still moves the ctime:
+            # POSIX sets it on every write and on utime. On Windows
+            # st_ctime_ns is the creation time, so only the mtime counts.
+            return (info.st_mtime_ns, info.st_ctime_ns) == self.stamp
         if info.st_size < self.size:
             return False
         return self._check_digest(handle) == self.check
 
     def read_on(self, handle: BinaryIO, info: os.stat_result) -> None:
         """Read the bytes after ``done``, which ``continues`` approved."""
-        if info.st_size == self.size and info.st_mtime_ns == self.mtime_ns:
+        if info.st_size == self.size and (info.st_mtime_ns, info.st_ctime_ns) == self.stamp:
             return
         handle.seek(self.done)
         last_text = None
@@ -826,7 +830,7 @@ class StreamIndex:
                 _line_digest(text) if text else "", has_text, not_utf8, readable, seqs
             )
         self.size = self.done + len(tail)
-        self.mtime_ns = info.st_mtime_ns
+        self.stamp = (info.st_mtime_ns, info.st_ctime_ns)
         self.check = self._check_digest(handle)
 
 
@@ -836,9 +840,10 @@ class EventIndex:
     The collector asks it, for one events.ndjson, how many lines read as
     events, which seq values they hold, and the prev_hash of the next line.
     The first read of a stream reads all of it. A later read reads only the
-    bytes appended since, unless the file was replaced, got shorter, or
-    changed in the bytes before the point where the last read stopped; then
-    it reads the whole file again. So a program that writes the store, such
+    bytes appended since, unless the file was replaced, got shorter, kept
+    its size but was written since, as its mtime or ctime shows, or changed
+    in the bytes before the point where the last read stopped; then it reads
+    the whole file again. So a program that writes the store, such
     as a hook or ``agent-strace tenant``, never leaves it stale, and nothing
     is stored besides events.ndjson.
 
