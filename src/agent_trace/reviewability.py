@@ -146,6 +146,7 @@ from .assertion_changes import assertion_notice
 from . import test_transitions
 from .runner_summary import NoPass, output_text, retry_notice, summary_evidence
 from .suppression_changes import suppression_evidence
+from .numeric_changes import confirmed_diffs, numeric_changes
 from .session_outcome import retry_evidence, tool_result_status as _result_status
 from .validation_commands import (
     _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
@@ -241,6 +242,8 @@ class Finding:
         default_factory=dict, repr=False, compare=False,
     )
 
+    numeric_sources: tuple[tuple[str, float], ...] = field(default=(), repr=False, compare=False)
+
     @property
     def label(self) -> str:
         return FINDING_LABELS[self.name]
@@ -264,6 +267,7 @@ class Threshold:
     min_confidence: str = "medium"
     findings: tuple[str, ...] = FINDINGS
     source: str = "default"
+    numeric_paths: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def fails(self, finding: Finding) -> bool:
         return (
@@ -668,7 +672,7 @@ def _strip_yaml_comment(raw: str) -> str:
     return raw
 
 
-def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
+def _parse_review_yaml(text: str, path: Path, *, _nested: bool = False) -> dict[str, Any]:
     """Parse the top-level ``review:`` block of a YAML file.
 
     Supports ``key: value``, ``key: [a, b]``, and block lists of ``- item``.
@@ -698,6 +702,7 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
         return {}
 
     result: dict[str, Any] = {}
+    numeric_lines: list[str] = []
     key_indent: int | None = None
     open_key: str | None = None
     for number, line in block:
@@ -711,10 +716,14 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
             if not match:
                 raise ReviewConfigError(f"{where}: expected 'key: value' in the review block")
             key, raw = match.group(1), match.group(2)
+            if _nested and key != "paths":
+                raise ReviewConfigError(f"{where}: unknown review.numeric setting {key!r}")
             if key in result:
                 raise ReviewConfigError(f"{where}: duplicate review setting {key!r}")
             result[key] = _yaml_scalar(raw, where)
             open_key = key if not raw.strip() else None
+        elif indent > key_indent and open_key == "numeric":
+            numeric_lines.append(line)
         elif indent > key_indent and open_key and body.startswith("- "):
             item = _yaml_scalar(body[2:], where)
             if not isinstance(item, str):
@@ -723,6 +732,8 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
             result[open_key] = (current or []) + [item]
         else:
             raise ReviewConfigError(f"{where}: unsupported structure in the review block")
+    if numeric_lines:
+        result["numeric"] = _parse_review_yaml("review:\n" + "\n".join(numeric_lines), path, _nested=True)
     return result
 
 
@@ -762,11 +773,11 @@ def _review_values(config_path: str | None) -> tuple[dict[str, Any], str]:
             raise ReviewConfigError(f"could not read {path}: {exc}") from exc
         if values:
             source = str(path)
-    unknown = set(values) - {"fail_on", "min_confidence", "findings", *DISCLOSURE_KEYS}
+    unknown = set(values) - {"fail_on", "min_confidence", "findings", "numeric", *DISCLOSURE_KEYS}
     if unknown:
         raise ReviewConfigError(
             f"unknown review setting {sorted(unknown)[0]!r}; use fail_on, min_confidence, "
-            "findings, disclosure, disclosure_patterns, or disclosure_sources"
+            "findings, numeric, disclosure, disclosure_patterns, or disclosure_sources"
         )
     return values, source
 
@@ -795,7 +806,15 @@ def load_threshold(
     if any(flag is not None for flag in (fail_on, min_confidence, findings)):
         source = "flags" if source == "default" else f"{source} + flags"
 
+    numeric = values.get("numeric", {})
+    if not isinstance(numeric, dict) or set(numeric) - {"paths"}:
+        raise ReviewConfigError("review.numeric must be a mapping containing only paths")
+    paths = numeric.get("paths", [])
+    if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() for path in paths):
+        raise ReviewConfigError("review.numeric.paths must be a list of nonempty glob strings")
+
     return Threshold(
+        numeric_paths=tuple(paths),
         fail_on=_parse_fail_on(values["fail_on"]) if "fail_on" in values else threshold.fail_on,
         min_confidence=(
             _parse_confidence(values["min_confidence"])
@@ -1154,6 +1173,26 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
     )
     status = "partial" if grounded_count else "missing"
     return Finding("scope", status, confidence, source, detail, facts)
+
+
+def _with_numeric(
+    finding: Finding, sessions: Sequence[_Session], paths: tuple[str, ...],
+) -> Finding:
+    facts: list[dict[str, Any]] = []
+    sources: list[tuple[str, float]] = []
+    for session in sessions:
+        cwd = _session_cwd(session.events)
+        outcomes, results = _call_outcomes(session.events)
+        for done, path, diff in confirmed_diffs(
+            session.events, results, outcomes, cwd, _unapplied_patches(session.events),
+        ):
+            for fact in numeric_changes(path, diff, paths):
+                facts.append({**fact, "file": _display_path(path)})
+                when = usable_time(session.events[done].timestamp)
+                sources.append((path, when if when is not None else float("inf")))
+    if not facts:
+        return finding
+    return replace(finding, facts={**finding.facts, "numeric": facts}, numeric_sources=tuple(sources))
 
 
 def _ordered(sessions: Sequence[_Session]) -> list[_Session]:
@@ -2175,7 +2214,7 @@ def build_report(
         _with_tickets(
             assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
         ),
-        _with_pr_files(scope, sessions, changed_files),
+        _with_numeric(_with_pr_files(scope, sessions, changed_files), sessions, threshold.numeric_paths),
         assess_validation(sessions, ci, changed_files=changed_files, external=external),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
@@ -2211,6 +2250,20 @@ def review_session_findings(store: TraceStore, session_id: str) -> tuple[Finding
 def _scope_paths(finding: Finding) -> list[str]:
     paths = finding.facts.get("ungrounded") or []
     return [str(path) for path in paths]
+
+
+def _numeric_lines(finding: Finding) -> list[str]:
+    entries = finding.facts.get("numeric") or []
+    lines = []
+    for entry in entries[:_PATH_PREVIEW]:
+        location = f"{entry['file']}:{entry['start_line']}-{entry['end_line']}"
+        tested = ""
+        if "covered" in entry:
+            tested = {True: ", file executed", False: ", file not executed", None: ", coverage unknown"}[entry["covered"]]
+        lines.append(f"{location} ({entry['rule']}{tested})")
+    if len(entries) > _PATH_PREVIEW:
+        lines.append(f"+{len(entries) - _PATH_PREVIEW} more")
+    return lines
 
 
 def _scope_reads(finding: Finding) -> list[str]:
@@ -2438,6 +2491,8 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  Not named or read: {', '.join(inert(path) for path in shown)}{more}\n")
+        if numeric := _numeric_lines(finding):
+            w(f"  Numeric/time-zone changes (warning only): {', '.join(inert(line) for line in numeric)}\n")
         reads = _scope_reads(finding)
         if reads:
             shown = reads[:_PATH_PREVIEW]
@@ -2624,6 +2679,10 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" Not named or read: {shown}{more}"
+        if numeric := _numeric_lines(finding):
+            detail += " Numeric/time-zone changes (warning only): " + ", ".join(
+                f"`{_code_cell(line)}`" for line in numeric
+            )
         reads = _scope_reads(finding)
         if reads:
             shown = ", ".join(f"`{_code_cell(entry)}`" for entry in reads[:_PATH_PREVIEW])
@@ -2917,13 +2976,33 @@ def with_coverage(
         _written_after(report, coverage, changed, root)
         if coverage.state == "read" and changed else []
     )
+    per_file: dict[str, bool | None] = {}
     facts = compare_coverage(
         coverage, changed, changed_from=changed_from,
         relative=lambda path: _repo_path(path, root) if root else "", newer=newer,
         repo_files=_repo_files(root) if coverage.state == "read" else None,
+        per_file=per_file,
     )
+
+    def with_numeric_coverage(finding: Finding) -> Finding:
+        entries = finding.facts.get("numeric")
+        if not isinstance(entries, list) or len(entries) != len(finding.numeric_sources):
+            return finding
+        # Use the original comparison's results, where all changed paths were
+        # available to resolve ambiguous report paths.
+        index = _SuffixIndex(changed or ())
+        annotated = []
+        for entry, (path, when) in zip(entries, finding.numeric_sources):
+            covered = None
+            matches = _pr_files_written([path], changed or (), root, index)
+            if (len(matches) == 1 and facts["state"] == "compared"
+                    and coverage.mtime is not None and when <= coverage.mtime):
+                covered = per_file.get(next(iter(matches)))
+            annotated.append({**entry, "covered": covered})
+        return replace(finding, facts={**finding.facts, "numeric": annotated})
+
     findings = tuple(
-        apply_coverage(finding, facts) if finding.name == "validation" else finding
+        apply_coverage(finding, facts) if finding.name == "validation" else with_numeric_coverage(finding)
         for finding in report.findings
     )
     return replace(report, findings=findings)

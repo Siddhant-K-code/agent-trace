@@ -616,6 +616,7 @@ def compare_coverage(
     relative: Callable[[str], str] | None = None,
     newer: Iterable[str] = (),
     repo_files: Iterable[str] | None = None,
+    per_file: dict[str, bool | None] | None = None,
 ) -> dict[str, Any]:
     """Return the ``coverage`` facts for the validation finding.
 
@@ -628,6 +629,10 @@ def compare_coverage(
     rooted against; see :func:`_match`.
     """
     sources = sorted({path for path in changed or () if is_source_path(path)})
+    if per_file is not None:
+        # The optional caller-owned map is not part of the public JSON.
+        per_file.clear()
+        per_file.update(dict.fromkeys(sources))
     stale = sorted(set(newer))
     facts: dict[str, Any] = {
         "state": "compared",
@@ -663,8 +668,12 @@ def compare_coverage(
                 facts["no_statements"] += 1
             elif measured.executed == 0:
                 zero.append(path)
+                if per_file is not None:
+                    per_file[path] = False
             else:
                 facts["covered"] += 1
+                if per_file is not None:
+                    per_file[path] = True
         facts.update(zero=zero[:MAX_LISTED], zero_count=len(zero))
     facts.update(unknown=unknown[:MAX_LISTED], unknown_count=len(unknown))
     return facts
