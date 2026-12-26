@@ -18,6 +18,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from .masked_exit import shell_script
 from .shell_split import segment_words
 
 
@@ -175,7 +176,8 @@ _PYPI_REQUIREMENT = re.compile(
 _PYPI_DIRECT = re.compile(rf"(?P<name>{_PLAIN})(?:\[[A-Za-z0-9._, -]*\])?\s*@\s*(?P<url>[a-z+]+://.+)", re.DOTALL)
 _URL = re.compile(r"(?:git\+)?[a-z]+://|git@[^/]+:")
 _NPM_HOSTS = {"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org"}
-_ARCHIVE = re.compile(r"\.(?:tar\.gz|tgz|tar\.bz2|zip|whl|gem|crate)$")
+# ``-1.0-py3-none-any.whl``: the version and what follows it in the name of an archive.
+_ARCHIVE = re.compile(r"(?:-v?[0-9]+\.[0-9][^/]*)?\.(?:tar\.gz|tgz|tar\.bz2|zip|whl|gem|crate)$")
 
 
 def _host(url: str) -> str:
@@ -317,6 +319,9 @@ def _arguments(rest: list[str], manager: _Manager) -> tuple[list[str], dict[str,
                 plain.append(word)
             continue
         option, joined, value = word.partition("=")
+        # ``-iURL``
+        if word[:2] in manager.index and word[2:]:
+            option, joined, value = word[:2], "=", word[2:].removeprefix("=")
         takes_value = option in manager.index or option in manager.values or option in _SOURCES
         if takes_value and not joined:
             value = rest[index] if index < len(rest) else ""
@@ -336,15 +341,29 @@ _NO_INSTALL = frozenset({"--dry-run", "--help", "-h"})
 _SOURCES = frozenset({"--git", "--github", "--path"})
 
 
+# Commands that run the rest of the line, and the options of ``sudo`` whose value is the next word.
+_PREFIXES = frozenset({"sudo", "env", "command", "time", "nohup"})
+_SUDO_VALUES = frozenset({"-u", "--user", "-g", "--group"})
+
+
 def _installs(words: list[str]) -> Iterator[InstallTarget]:
     environment: dict[str, str] = {}
+    prefixed = False
     while words:
         assignment = _ENV_ASSIGN.fullmatch(words[0])
         if assignment:
             environment[assignment[1]] = assignment[2]
-        elif words[0] not in ("sudo", "env", "command", "time", "nohup"):
+        elif prefixed and words[0] in _SUDO_VALUES:
+            words = words[1:]
+        elif words[0] not in _PREFIXES and not (prefixed and words[0].startswith("-")):
             break
+        else:
+            prefixed = True
         words = words[1:]
+    script = shell_script(words)
+    if script is not None:
+        yield from install_targets(script)
+        return
     found = _manager_words(words) if words else None
     if found is None:
         return

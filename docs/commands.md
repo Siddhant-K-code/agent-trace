@@ -524,7 +524,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.148.0
+  - uses: Siddhant-K-code/agent-trace@v0.149.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -1263,6 +1263,7 @@ these.
 - Letter case counts. For a branch such as `fix/pay-1432`, write `(?i)PAY-\d+`.
 - Name your projects. `[A-Z]+-\d+` also finds `UTF-8` and `SHA-256`.
 - Only the IDs are kept from the prompt, and secrets are redacted before the search. With `--metadata-only` or a remote collector (`AGENT_STRACE_ENDPOINT`), hooks search only the branch. `record` and `record-http` see no prompts.
+- [`review --commits`](review.md#tickets) searches the commit subjects with the same patterns.
 - A search that takes more than 5 seconds is stopped. A pattern that cannot be used is skipped. Both print a line on stderr.
 
 A `meta.json` written by an older collector can hold a start time or end time
@@ -2422,6 +2423,23 @@ claims made from such an exit code without reading the output (see
 saturation, or other lint findings increase after a detected compaction.
 
 `--strict` exits 1 on any WARN or ERROR. Configure rules via `.agent-strace-lint.json`.
+
+`tool-loop` fires when one agent calls the same tool with the same arguments
+`threshold` (default 5) or more times in a row. `Read` calls of different files
+do not count as a loop. The results and errors of those calls do not end the
+run; any other event of that agent does. Each subagent, by its `agent_id`, has
+its own run. Earlier versions also ended a run at each result.
+
+To compare only the `tool_name`, so that 5 `Read` calls of different files count
+too, use `{"tool-loop": {"match": "name"}}`. The default is `"arguments"`.
+
+Some sessions have a model response before every call, which still ends the run:
+those recorded by the Codex and OpenCode hooks, and imported Claude Code
+transcripts. `tool-loop` does not fire for them.
+
+To change the threshold or turn the rule off, use
+`{"tool-loop": {"threshold": 10}}` or `{"tool-loop": {"enabled": false}}` in
+`.agent-strace-lint.json`.
 
 `budget-proximity` compares the session's `agent-strace cost` total, at the
 default model, with the `budget_dollars` or `max_cost_dollars` in its
@@ -4284,7 +4302,7 @@ The header counts only the sessions with prompt or model content. A session with
 ### `server`
 ```
 agent-strace server [--port N] [--host HOST] [--storage DIR] [--auth-key KEY]
-                     [--allow-host NAME] [--dashboard]
+                     [--allow-host NAME] [--max-body-bytes N] [--dashboard]
 agent-strace server keygen
 ```
 Start a server-side event collector. See [server.md](server.md).
@@ -4297,6 +4315,9 @@ Start a server-side event collector. See [server.md](server.md).
 | `--dashboard` | Serve the session list and evidence review at `/`; non-loopback binding requires `--auth-key` |
 | `--auth-key KEY` | Require `Authorization: Bearer KEY` on all requests (also read from `AGENT_STRACE_AUTH_KEY`) |
 | `--allow-host NAME` | Also accept GET requests whose `Host` is `NAME`, on any port. Repeatable. For a tunnel, forwarded port or reverse proxy that passes its own name. Exact match, no wildcards. No effect with `--auth-key` or on a non-loopback bind |
+| `--max-body-bytes N` | Largest POST body the server reads, in bytes: a whole number above 0 (default: `$AGENT_STRACE_MAX_BODY_BYTES`, else 16777216, which is 16 MiB). A larger `Content-Length` gets 413 before any of the body is read |
+
+A POST without `Content-Length`, or with `Transfer-Encoding` such as `chunked`, gets 411, and a `Content-Length` that is not decimal digits gets 400. The server closes the connection after each of these replies ([server.md](server.md#request-body-limit)).
 
 To refuse requests from web pages, the server answers 403 to any POST with an `Origin` header and, on a loopback bind without `--auth-key`, to any GET whose `Host` is not `localhost`, an IP address or an `--allow-host` name ([server.md](server.md#local-evidence-review)).
 

@@ -159,6 +159,41 @@ A shell call that only runs `echo "Entire-Session-Intent: <goal>"`, which
 [Entire](#review-prs-from-entire-users) has agents run to state the session's
 goal, is not counted as a shell command.
 
+Validation also reports **Test files** when it can identify a changed or
+executed test file. For example, edit `src/x.py` and `tests/test_x.py` in the
+same session and run `pytest tests/test_x.py`. A successful run adds one
+`same_session` test file. Test-first work counts too. This is context for a
+reviewer and never changes the gate.
+
+The JSON finding's `facts.independence` and the change record's
+`evidence.testing.facts.independence` count files in four groups.
+They omit filenames, test names and command output.
+
+- `existing`: a named test ran, with no linked write or change in the
+  supplied PR file list. Without a file list, this stays `unknown`.
+- `same_session`: one session wrote both files and a recorded run identifies
+  the test after those edits.
+- `separate_session`: disjoint linked sessions wrote the test and code, or
+  external line attribution identifies a human-only test change. This describes
+  authorship and does not establish that a separate test passed.
+- `unknown`: insufficient or conflicting evidence, including a changed test
+  with no identified writer.
+
+Matching first looks for a corresponding filename in the same package,
+such as `x.test.ts` and `x.ts`. For tests under `tests/`, `test/` or
+`__tests__/`, a unique source with the same stem and extension can also
+match across packages. For example, `tests/test_x.py` matches
+`src/pkg/x.py`. Go tests stay within their package. The fallback considers
+same-extension code in the corresponding package. Matching does not trace imports.
+
+When a session runs below the repository root, a recorded path such as
+`src/x.test.ts` counts as `packages/api/src/x.test.ts` if that is the only
+changed path with that suffix. Ambiguous suffixes keep their recorded paths.
+
+Run evidence comes from pytest result lines, a single explicit
+successful pytest file target, or Jest/Vitest file results. A broad command
+alone cannot identify individual files.
+
 An explicit outcome requires one result recorded after the call, with
 an explicit exit code, a boolean `success` or `ok` flag, `is_error: true`,
 a [failure status](production.md#session-root-status), or an error event.
@@ -302,7 +337,7 @@ Read are `pip install`, `uv add`, `uv pip install`, `poetry add`, `pdm add`,
 `bundle add`, with their short forms. Not listed: packages that a file names, as
 in `pip install -r requirements.txt` or `npm ci`, a local path, a dry run, a name
 from a shell variable, one-off runs such as `npx` and `uvx`, and an install made
-by a script. A registry set in a config file is not read either. A prompt that
+by a script file. A registry set in a config file is not read either. A prompt that
 uses a package's name as an ordinary word, such as `is`, counts as naming it.
 
 ### Changes to the files that control capture
@@ -602,7 +637,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -759,7 +794,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -916,7 +951,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -982,7 +1017,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -1202,7 +1237,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1336,7 +1371,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1386,7 +1421,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1524,7 +1559,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.148.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.149.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -1616,7 +1651,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.148.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.149.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -1675,7 +1710,7 @@ artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 | Field | Holds |
 |---|---|
 | `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. Its source branch is the pull request's head branch that review read to link sessions (see [merge queues](#merge-queues)). When review did not read it, because the API call failed or `--branch` was given, it is the queue's branch, and `limits` says so. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
-| `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
+| `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, its [`tickets`](#tickets), and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
 | `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. With `--approvals`, the GitHub pull request's approvals as they were when the record was written: see [approvals](#approvals). |
 | `gate` | result, exit code, threshold and failing findings, plus the cognitive debt and disclosure results when those checks are on |
@@ -1707,6 +1742,31 @@ refused before either is written, and if a rename still fails after the other
 file was replaced, that file gets its previous content back. The two flags
 cannot name the same file. On a file system that ignores case, such as the
 macOS and Windows defaults, names that differ only in case are the same file.
+
+#### Tickets
+
+An audit often starts from the ticket that a change implements. Each session
+lists the [ticket IDs it was given](commands.md#list) as `tickets`, with where
+each was found: `env`, `branch` or `prompt`. The list is empty when the session
+has none, and `null` for a session from a review note or from Entire, which do
+not hold them.
+
+`tickets` in the facts of `evidence.request` holds the tickets of all linked
+sessions, each ID once. With `--commits RANGE`, `review` also searches the
+subject of each commit in the range, up to 1,000 characters, with the
+`tickets.patterns` of the config file in the working directory. An ID found only
+there has the source `commit`:
+
+```json
+"tickets": [
+  {"id": "PAY-1432", "source": "branch"},
+  {"id": "PAY-1440", "source": "commit"}
+]
+```
+
+The fact is left out when no ID was found, and holds at most 100. It does not
+change the finding's status. `review --format json` has it too. An ID is only a
+join key: nothing checks that the ticket exists.
 
 #### Keeping the change record
 
@@ -1764,7 +1824,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.148.0
+      - uses: Siddhant-K-code/agent-trace@v0.149.0
         with:
           review-attest: "true"
 ```

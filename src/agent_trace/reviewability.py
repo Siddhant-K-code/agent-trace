@@ -82,6 +82,7 @@ from .external_evidence import (
     AGENT_CLAUDE_CODE,
     AGENT_COPILOT_CLOUD,
     AGENT_NAMES,
+    MAX_COMMITS,
     NOT_GRADED,
     SOURCE_AGENT_AUTHOR,
     SOURCE_AGENT_COAUTHOR,
@@ -94,6 +95,7 @@ from .external_evidence import (
     ExternalEvidenceError,
     _git as _git_output,
     external_from_args,
+    read_commits,
     signal_lines,
 )
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
@@ -132,6 +134,7 @@ from .pr_comment import (
     select_sessions_with_link,
     session_file_activity,
 )
+from .test_independence import Independence
 from .runner_log import RunnerLogs, logged_segment
 from .shell_split import write_targets
 from .session_paths import (
@@ -154,6 +157,14 @@ from .validation_commands import (
 )
 from .stated_purpose import describes_test, is_intent_marker, session_goal
 from .store import TraceStore, validate_stored_id
+from .tickets import (
+    MAX_CHANGE_TICKETS,
+    MAX_SUBJECT_CHARS,
+    find_tickets,
+    load_patterns,
+    merge_tickets,
+    recorded_tickets,
+)
 
 SCHEMA_VERSION = 1
 
@@ -1062,6 +1073,41 @@ def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
     return found
 
 
+def _commit_subject(message: str) -> str:
+    """Return the subject as git does: the first paragraph, on one line.
+
+    A long one is cut. Its author chooses the length, and the time limit of the
+    search does not bound the number of IDs found.
+    """
+    subject = re.split(r"\n[ \t]*\n", message.lstrip(), maxsplit=1)[0].replace("\n", " ")
+    if len(subject) > MAX_SUBJECT_CHARS:
+        # Not inside a word: half of an ID can be the ID of another ticket.
+        subject = subject[: MAX_SUBJECT_CHARS + 1].rpartition(" ")[0]
+    return subject
+
+
+def _with_tickets(
+    finding: Finding, tickets: Iterable[Any], external: ExternalEvidence | None
+) -> Finding:
+    """List the tickets of a change as a fact of the Request finding.
+
+    *tickets* holds the ``tickets`` of each linked session. With ``--commits``,
+    the patterns of the config file also search the subject of each commit in
+    the range, oldest first. An ID keeps the first source it was found in.
+    Without any ID the finding stays as it is.
+    """
+    merged = [ticket for listed in tickets for ticket in recorded_tickets(listed)]
+    patterns = load_patterns(".") if external is not None and external.commits else []
+    if patterns:
+        commits = read_commits(external.commits) or []
+        subjects = [_commit_subject(message) for *_, message in commits[:MAX_COMMITS]]
+        merged += find_tickets(patterns, reversed(subjects), "commit")
+    if not merged:
+        return finding
+    listed = merge_tickets([], merged, MAX_CHANGE_TICKETS)
+    return replace(finding, facts={**finding.facts, "tickets": listed})
+
+
 def assess_scope(sessions: Sequence[_Session]) -> Finding:
     if not sessions:
         return _inconclusive("scope", "No session is linked, so no file activity was found.")
@@ -1179,18 +1225,28 @@ def _is_write(event: TraceEvent) -> bool:
     )
 
 
-def assess_validation(sessions: Sequence[_Session], ci: CIResult | None = None) -> Finding:
+def assess_validation(
+    sessions: Sequence[_Session], ci: CIResult | None = None, *,
+    changed_files: Sequence[str] | None = None, external: ExternalEvidence | None = None,
+) -> Finding:
     """Grade the test and check runs in the sessions.
 
     The latest "tests passed" claim in assistant text is checked against the
     runs, and with *ci* against the CI state of the head commit. See
     :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
     """
-    finding, runs, claim, tool_calls = _validation(sessions)
+    index = _SuffixIndex(changed_files or ())
+    independence = Independence(index.ending_with)
+    finding, runs, claim, tool_calls = _validation(sessions, independence=independence)
     finding = apply_crosscheck(
         finding, runs, claim, tool_calls=tool_calls, ci=ci,
         described_test=_described_test(sessions),
     )
+    groups = independence.facts(changed_files, external)
+    if groups:
+        counts = ", ".join(f"{count} {name.replace('_', ' ')}" for name, count in groups.items())
+        finding = replace(finding, facts={**finding.facts, "independence": groups},
+                          detail=f"{finding.detail} Test files: {counts}.")
     # Runs are ordered by completion, which can differ from call order.
     return replace(finding, check_calls={
         run["label"]: (run["session_id"], run["call_index"]) for run in runs
@@ -1231,7 +1287,7 @@ def _described_test(sessions: Sequence[_Session]) -> bool:
 
 
 def _validation(
-    sessions: Sequence[_Session],
+    sessions: Sequence[_Session], *, independence: Independence | None = None,
 ) -> tuple[Finding, list[dict[str, Any]], Claim | None, int]:
     if not sessions:
         finding = _inconclusive("validation", "No session is linked, so no test runs were found.")
@@ -1248,6 +1304,7 @@ def _validation(
     for rank, session in enumerate(_ordered(sessions)):
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
+        first_run = len(runs)
         retries = retry_evidence(session.events, results)
         unapplied = _unapplied_patches(session.events)
         for edit_index, fact in suppression_evidence(
@@ -1368,6 +1425,9 @@ def _validation(
                     segment = logged_segment(command, shape.segments, shape.operators)
                     if _segment_label(segment) == (label, kind):
                         pending[index] = runs[-1], len(writes) - 1
+
+        if independence is not None:
+            independence.observe(session.session_id, session.events, results, outcomes, runs[first_run:])
 
         runners = {i: run["label"] for i, (run, _) in pending.items()}
         for index, summary in logs.summaries(session.events, runners, results, outcomes).items():
@@ -2162,9 +2222,11 @@ def build_report(
     sessions = _load_sessions(store, linked, matrix)
     scope = _with_external_scope(assess_scope(sessions), sessions, external)
     findings = (
-        assess_rationale(sessions),
+        _with_tickets(
+            assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
+        ),
         _with_pr_files(scope, sessions, changed_files),
-        assess_validation(sessions, ci),
+        assess_validation(sessions, ci, changed_files=changed_files, external=external),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
     )

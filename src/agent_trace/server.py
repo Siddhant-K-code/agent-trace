@@ -291,6 +291,59 @@ def _accept_names_html(values: Iterable[str]) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Request bodies
+# ---------------------------------------------------------------------------
+
+# The largest POST body the collector reads, in bytes, unless --max-body-bytes
+# or AGENT_STRACE_MAX_BODY_BYTES sets another. A hook or a Python integration
+# POSTs one event, and watch --stream-to POSTs up to --stream-batch-size
+# events (10 by default). A hook cuts a tool result to at most 100,000
+# characters, so a default batch of the largest results is at most about 12 MB
+# of JSON: a character outside the BMP is written as two \u escapes, 12 bytes.
+# 16 MiB holds that, with room on top for tool calls, which keep their whole
+# input, such as a file the agent writes.
+# The server handles one request at a time, so the limit also bounds the
+# memory that request bodies can take.
+DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_BODY_BYTES_ENV = "AGENT_STRACE_MAX_BODY_BYTES"
+
+_CONTENT_LENGTH = re.compile(r"[0-9]+")
+_LENGTH_REQUIRED = {"error": "Content-Length required: send the body with a Content-Length header"}
+_TRANSFER_ENCODING_REFUSED = {
+    "error": "Transfer-Encoding is not supported: send the body with a Content-Length header"
+}
+_BAD_CONTENT_LENGTH = {
+    "error": "invalid Content-Length: send one header with the body length in decimal digits"
+}
+_SHORT_BODY = {"error": "request body ended before Content-Length bytes arrived"}
+
+
+def max_body_bytes(value: str) -> int:
+    """Check one ``--max-body-bytes`` value: a whole number of bytes above 0.
+
+    Only ASCII digits count, so ``1e6``, ``+5``, ``5_000`` and ``16M`` are
+    refused. More than 18 digits, past an exabyte, is refused too.
+    """
+    text = value.strip()
+    digits = text.lstrip("0")
+    if not _CONTENT_LENGTH.fullmatch(text) or not digits or len(digits) > 18:
+        raise argparse.ArgumentTypeError(
+            f"invalid byte count {value!r}: give a whole number of bytes above 0, "
+            "such as 33554432 for 32 MiB"
+        )
+    return int(digits)
+
+
+def _too_large(limit: int) -> dict[str, str]:
+    return {
+        "error": (
+            f"request body too large: this collector accepts at most {limit} bytes "
+            "(set with --max-body-bytes)"
+        )
+    }
+
+
+# ---------------------------------------------------------------------------
 # HTTP request handler
 # ---------------------------------------------------------------------------
 
@@ -303,6 +356,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
     _auth_key: str  # empty string = no auth required
     _dashboard: bool = False  # serve web dashboard UI
     _allowed_hosts: frozenset[str] = frozenset()  # --allow-host names, lower case
+    _max_body_bytes: int = DEFAULT_MAX_BODY_BYTES  # --max-body-bytes
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Suppress default access log; write to stderr with our prefix
@@ -369,11 +423,55 @@ class CollectorHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length", 0))
-        if length:
-            return self.rfile.read(length)
-        return b""
+    def _read_body(self) -> bytes | None:
+        """Return the request body, or None after an error reply.
+
+        The length comes from one Content-Length header of ASCII digits, and
+        the decision is made before any of the body is read:
+
+        - Transfer-Encoding, such as chunked, gets 411, with or without a
+          Content-Length. The server does not decode it, and a request with
+          both can be read two ways.
+        - No Content-Length gets 411.
+        - More than one Content-Length, or one that is not digits, such as
+          ``-1``, ``+5``, ``5_0`` or ``0x10``, gets 400.
+        - A length over ``_max_body_bytes`` gets 413.
+        - A body that ends before the length gets 400.
+
+        Each refusal closes the connection, so a body left unread is never
+        parsed as the next request.
+        """
+        if "Transfer-Encoding" in self.headers:
+            return self._refuse_body(411, _TRANSFER_ENCODING_REFUSED)
+        values = self.headers.get_all("Content-Length") or []
+        if not values:
+            return self._refuse_body(411, _LENGTH_REQUIRED)
+        value = values[0].strip(" \t")
+        if len(values) > 1 or not _CONTENT_LENGTH.fullmatch(value):
+            return self._refuse_body(400, _BAD_CONTENT_LENGTH)
+        limit = self._max_body_bytes
+        digits = value.lstrip("0")
+        # A length with more digits than the limit is over it, so int() never
+        # sees a long one: it refuses those above 4300 digits.
+        if len(digits) > len(str(limit)) or int(digits or "0") > limit:
+            return self._refuse_body(413, _too_large(limit))
+        length = int(digits or "0")
+        body = self.rfile.read(length) if length else b""
+        if len(body) != length:
+            return self._refuse_body(400, _SHORT_BODY)
+        return body
+
+    def _refuse_body(self, status: int, data: dict) -> None:
+        """Answer an error for a body that was not read, and close the connection.
+
+        A client that already closed its end, as one whose body ended early
+        may have, gets no reply and leaves no traceback on stderr.
+        """
+        self.close_connection = True
+        try:
+            self._send_json(status, data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     # ------------------------------------------------------------------
     # GET
@@ -685,6 +783,8 @@ class CollectorHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path.rstrip("/")
         body = self._read_body()
+        if body is None:
+            return
 
         if path == "/events":
             self._handle_post_events(body)
@@ -804,8 +904,9 @@ def _make_handler(
     auth_key: str = "",
     dashboard: bool = False,
     allowed_hosts: Iterable[str] = (),
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
 ) -> type:
-    """Return a CollectorHandler subclass with store, lock, auth key, dashboard flag and allowed Host names injected."""
+    """Return a CollectorHandler subclass with store, lock, auth key, dashboard flag, allowed Host names and body limit injected."""
     class Handler(CollectorHandler):
         pass
     Handler.store = store
@@ -813,6 +914,7 @@ def _make_handler(
     Handler._auth_key = auth_key
     Handler._dashboard = dashboard
     Handler._allowed_hosts = frozenset(name.lower() for name in allowed_hosts)
+    Handler._max_body_bytes = max_body_bytes
     return Handler
 
 
@@ -827,6 +929,7 @@ def run_server(
     auth_key: str = "",
     dashboard: bool = False,
     allowed_hosts: Iterable[str] = (),
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
 ) -> None:
     """Start the collector server and block until interrupted.
 
@@ -834,7 +937,7 @@ def run_server(
     ``Authorization: Bearer <auth_key>`` or receive 401.
     When *dashboard* is True, the server also serves a browser-based UI at ``/``.
     *allowed_hosts* are the extra Host names a loopback server without a key
-    accepts on a GET.
+    accepts on a GET. A POST body over *max_body_bytes* gets 413 unread.
     """
     host = resolve_server_host(host, dashboard=dashboard, auth_key=auth_key)
     store = TraceStore(storage_dir)
@@ -845,6 +948,7 @@ def run_server(
         auth_key=auth_key,
         dashboard=dashboard,
         allowed_hosts=allowed_hosts,
+        max_body_bytes=max_body_bytes,
     )
 
     server = HTTPServer((host, port), handler_class)
@@ -853,6 +957,7 @@ def run_server(
     sys.stderr.write(
         f"[agent-strace server] listening on {host}:{port}{auth_note}\n"
         f"[agent-strace server] storage: {Path(storage_dir).resolve()}\n"
+        f"[agent-strace server] max body: {max_body_bytes} bytes per POST\n"
         f"[agent-strace server] health: http://{host}:{port}/health{dash_note}\n"
         f"\n"
         f"[agent-strace server] purpose : collect traces from remote agents\n"
@@ -912,6 +1017,15 @@ def cmd_server(args: argparse.Namespace) -> int:
         getattr(args, "auth_key", None)
         or os.environ.get("AGENT_STRACE_AUTH_KEY", "")
     ).strip()
+    # The flag wins over the env var, as --auth-key does.
+    body_limit = getattr(args, "max_body_bytes", None)
+    if body_limit is None:
+        env_limit = os.environ.get(MAX_BODY_BYTES_ENV, "").strip()
+        try:
+            body_limit = max_body_bytes(env_limit) if env_limit else DEFAULT_MAX_BODY_BYTES
+        except argparse.ArgumentTypeError as exc:
+            sys.stderr.write(f"Error: {MAX_BODY_BYTES_ENV}: {exc}\n")
+            return 1
     dashboard = getattr(args, "dashboard", False)
     try:
         host = resolve_server_host(
@@ -929,5 +1043,6 @@ def cmd_server(args: argparse.Namespace) -> int:
         auth_key=auth_key,
         dashboard=dashboard,
         allowed_hosts=getattr(args, "allow_host", None) or (),
+        max_body_bytes=body_limit,
     )
     return 0

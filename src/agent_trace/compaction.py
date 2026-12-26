@@ -611,25 +611,10 @@ def context_diff_for_compaction(
 
 
 def _tool_loop_count(events: list[TraceEvent], threshold: int) -> int:
-    count = 0
-    run_tool = ""
-    run_length = 0
-    for event in events + [TraceEvent(event_type=EventType.SESSION_END)]:
-        if event.event_type == EventType.TOOL_CALL:
-            tool = str(event.data.get("tool_name", ""))
-            if tool and tool == run_tool:
-                run_length += 1
-            else:
-                if run_length >= threshold:
-                    count += 1
-                run_tool = tool
-                run_length = 1 if tool else 0
-        else:
-            if run_length >= threshold:
-                count += 1
-            run_tool = ""
-            run_length = 0
-    return count
+    # Imported here to keep module imports acyclic.
+    from .lint import tool_runs
+
+    return sum(1 for tool, _, _, count in tool_runs(events) if tool and count >= threshold)
 
 
 # Lint rules the behavior diff does not compare: the compaction rule itself,

@@ -54,12 +54,15 @@ class TestInstallTargets(unittest.TestCase):
              "pypi.corp.example"),
             ("PIP_EXTRA_INDEX_URL=https://pypi.corp.example/s pip install lib", "lib", "registry", "pypi.corp.example"),
             ("uv add --index corp=https://pypi.corp.example/simple lib", "lib", "registry", "pypi.corp.example"),
+            ("pip install -ihttps://me:pw@pypi.corp.example/simple lib", "lib", "registry", "pypi.corp.example"),
             ("npm i lib --registry=https://npm.corp.example", "lib", "registry", "npm.corp.example"),
             ("GOPROXY=https://go.corp.example,direct go get x.example/lib", "x.example/lib", "registry",
              "go.corp.example"),
             ("pip install -e 'git+https://tok3n@git.example/team/lib.git@main#egg=lib'", "lib", "git", "git.example"),
             ("pip install 'lib @ git+ssh://git@git.example/team/other@v1'", "lib", "git", "git.example"),
             ("pip install 'https://files.example/a/lib.tar.gz?sig=s3cret'", "lib", "url", "files.example"),
+            ("pip install https://files.example/lib-1.0-py3-none-any.whl", "lib", "url", "files.example"),
+            ("npm i https://files.example/lib/-/lib-1.2.3.tgz", "lib", "url", "files.example"),
             ("npm i team/lib", "team/lib", "git", "github.com"),
             ("npm i gitlab:team/lib#main", "team/lib", "git", "gitlab.com"),
             ("npm i git@git.example:team/lib.git", "lib", "git", "git.example"),
@@ -90,6 +93,8 @@ class TestInstallTargets(unittest.TestCase):
             ("npm i a \\\n  b", ["a", "b"]),
             ("npm i a || npm i a --legacy-peer-deps", ["a"]),
             ("sudo env CI=1 pip install a", ["a"]),
+            ("sudo -H -u build pip install a", ["a"]),
+            ("cd web && bash -lc 'npm i a && npm i b'", ["a", "b"]),
         ):
             with self.subTest(command=command):
                 self.assertEqual([name for name, _ in named(command)], expected)
