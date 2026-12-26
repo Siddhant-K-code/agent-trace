@@ -30,7 +30,7 @@
         "headers": {
           "Content-Type": "application/x-ndjson"
         },
-        "text": "{\"event_type\":\"session_start\",\"timestamp\":1767225600,\"event_id\":\"contract-e1\",\"session_id\":\"contract-session-1\",\"data\":{\"source\":\"startup\"},\"seq\":1}\nnot json\n{\"event_type\":\"tool_call\",\"timestamp\":1767225601,\"event_id\":\"contract-bad\",\"session_id\":\"contract-session-1\",\"data\":[\"not\",\"an\",\"object\"]}\n"
+        "text": "{\"event_type\":\"session_start\",\"timestamp\":1767225600,\"event_id\":\"contract-e1\",\"session_id\":\"contract-session-1\",\"data\":{\"source\":\"startup\"},\"seq\":1}\nnot json\n{\"event_type\":\"tool_call\",\"timestamp\":1767225601,\"event_id\":\"contract-bad\",\"session_id\":\"contract-session-1\",\"data\":[\"not\",\"an\",\"object\"],\"seq\":2}\n"
       },
       "response": {
         "status": 202,
