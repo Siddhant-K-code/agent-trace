@@ -52,9 +52,9 @@ from .compaction import CompactionCheckpointWatcher
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
+    edited_paths as _edited_paths,
     event_arguments,
     event_paths as _event_paths,
-    is_edit as _is_edit,
     left_out_event_warning,
     left_out_otlp_limit_warning,
     left_out_timestamp_warning,
@@ -827,8 +827,8 @@ class NannyRule:
         """Return True if this rule's condition is satisfied.
 
         A ``file_path matches`` rule tests each path the event names (see
-        _event_paths), as given and resolved against *cwd*, the session's
-        working directory.
+        _event_paths), reads and every file a patch names included, as given
+        and resolved against *cwd*, the session's working directory.
         """
         if self.reads_paths and event:
             for path in _event_paths(event):
@@ -2276,8 +2276,10 @@ def check_event(
             state.session_cwd = _cwd
 
     # --- Track files modified (for nanny rules) ---
-    if _is_edit(event):
-        for _path in _event_paths(event):
+    # The call counts when it arrives, before its result, as audit checks it.
+    edited = _edited_paths(event)
+    if edited:
+        for _path in edited:
             state.files_modified_set.add(resolve_path(_path, state.session_cwd))
         state.files_modified = len(state.files_modified_set)
 
@@ -2372,14 +2374,14 @@ def check_event(
             violations.append(f"LoopWatcher: {loop_msg}")
 
     # --- Scope check (file edits) ---
-    if _is_edit(event):
+    if edited:
         scope_path = Path(config.scope_policy)
         if scope_path.exists():
             try:
                 from .audit import Policy, _glob_match
                 policy = Policy.load(scope_path)
                 if policy and policy.file_write_deny:
-                    for path in _event_paths(event):
+                    for path in edited:
                         resolved = resolve_path(path, state.session_cwd)
                         if not (
                             _glob_match(resolved, policy.file_write_deny)

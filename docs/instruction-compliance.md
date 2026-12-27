@@ -104,10 +104,16 @@ An event writes a file when it is one of these:
   `file_edit`, `insert`, `multiedit`, `notebookedit`, `patch`, `replace`,
   `search_replace`, `str_replace`, `str_replace_based_edit_tool`,
   `str_replace_editor`, `write`, `write_file` or `write_to_file`, in any
-  case. Each path argument counts. An `apply_patch` call whose arguments are
-  the patch text, as GitHub Copilot CLI stores them, writes each file the
-  patch adds, updates, deletes or moves to. A `str_replace_editor` or
+  case. Each path argument counts. A `str_replace_editor` or
   `str_replace_based_edit_tool` call whose `command` is `view` only reads.
+- An `apply_patch` or `patch` call also writes each file its patch adds,
+  updates, deletes or moves to, so a move writes both files. The patch text
+  can be the whole arguments, as GitHub Copilot CLI stores them, or a
+  `command`, `input`, `patch` or `patchText` argument, as a string or a list
+  of strings such as `["apply_patch", "<patch>"]`. A hooked Codex call uses
+  `command`, and OpenCode's `patch` tool uses `patchText`. A `command` list on
+  any other tool names no file. The call counts whatever its result says,
+  since this report covers recorded actions.
 
 Shell commands count as reads but never as writes. A file written by
 `echo x > RELEASE_NOTES.md` or `sed -i` does not meet a `file_write`.

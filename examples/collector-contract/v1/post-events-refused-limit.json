@@ -1,0 +1,599 @@
+{
+  "name": "post-events-refused-limit",
+  "summary": "With 101 refused lines, refused lists the first 100 and errors counts all 101; the lines around them are stored.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson"
+        },
+        "ndjson": [
+          {
+            "event_type": "session_start",
+            "timestamp": 1767225600,
+            "event_id": "contract-e1",
+            "session_id": "contract-session-1",
+            "data": {
+              "source": "startup"
+            },
+            "seq": 1
+          },
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          "not an event",
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-e2",
+            "session_id": "contract-session-1",
+            "data": {
+              "tool_name": "Bash"
+            },
+            "seq": 2
+          }
+        ]
+      },
+      "response": {
+        "status": 202,
+        "json": {
+          "accepted": 2,
+          "errors": 101,
+          "refused": [
+            {
+              "line": 2,
+              "code": "not_an_object"
+            },
+            {
+              "line": 3,
+              "code": "not_an_object"
+            },
+            {
+              "line": 4,
+              "code": "not_an_object"
+            },
+            {
+              "line": 5,
+              "code": "not_an_object"
+            },
+            {
+              "line": 6,
+              "code": "not_an_object"
+            },
+            {
+              "line": 7,
+              "code": "not_an_object"
+            },
+            {
+              "line": 8,
+              "code": "not_an_object"
+            },
+            {
+              "line": 9,
+              "code": "not_an_object"
+            },
+            {
+              "line": 10,
+              "code": "not_an_object"
+            },
+            {
+              "line": 11,
+              "code": "not_an_object"
+            },
+            {
+              "line": 12,
+              "code": "not_an_object"
+            },
+            {
+              "line": 13,
+              "code": "not_an_object"
+            },
+            {
+              "line": 14,
+              "code": "not_an_object"
+            },
+            {
+              "line": 15,
+              "code": "not_an_object"
+            },
+            {
+              "line": 16,
+              "code": "not_an_object"
+            },
+            {
+              "line": 17,
+              "code": "not_an_object"
+            },
+            {
+              "line": 18,
+              "code": "not_an_object"
+            },
+            {
+              "line": 19,
+              "code": "not_an_object"
+            },
+            {
+              "line": 20,
+              "code": "not_an_object"
+            },
+            {
+              "line": 21,
+              "code": "not_an_object"
+            },
+            {
+              "line": 22,
+              "code": "not_an_object"
+            },
+            {
+              "line": 23,
+              "code": "not_an_object"
+            },
+            {
+              "line": 24,
+              "code": "not_an_object"
+            },
+            {
+              "line": 25,
+              "code": "not_an_object"
+            },
+            {
+              "line": 26,
+              "code": "not_an_object"
+            },
+            {
+              "line": 27,
+              "code": "not_an_object"
+            },
+            {
+              "line": 28,
+              "code": "not_an_object"
+            },
+            {
+              "line": 29,
+              "code": "not_an_object"
+            },
+            {
+              "line": 30,
+              "code": "not_an_object"
+            },
+            {
+              "line": 31,
+              "code": "not_an_object"
+            },
+            {
+              "line": 32,
+              "code": "not_an_object"
+            },
+            {
+              "line": 33,
+              "code": "not_an_object"
+            },
+            {
+              "line": 34,
+              "code": "not_an_object"
+            },
+            {
+              "line": 35,
+              "code": "not_an_object"
+            },
+            {
+              "line": 36,
+              "code": "not_an_object"
+            },
+            {
+              "line": 37,
+              "code": "not_an_object"
+            },
+            {
+              "line": 38,
+              "code": "not_an_object"
+            },
+            {
+              "line": 39,
+              "code": "not_an_object"
+            },
+            {
+              "line": 40,
+              "code": "not_an_object"
+            },
+            {
+              "line": 41,
+              "code": "not_an_object"
+            },
+            {
+              "line": 42,
+              "code": "not_an_object"
+            },
+            {
+              "line": 43,
+              "code": "not_an_object"
+            },
+            {
+              "line": 44,
+              "code": "not_an_object"
+            },
+            {
+              "line": 45,
+              "code": "not_an_object"
+            },
+            {
+              "line": 46,
+              "code": "not_an_object"
+            },
+            {
+              "line": 47,
+              "code": "not_an_object"
+            },
+            {
+              "line": 48,
+              "code": "not_an_object"
+            },
+            {
+              "line": 49,
+              "code": "not_an_object"
+            },
+            {
+              "line": 50,
+              "code": "not_an_object"
+            },
+            {
+              "line": 51,
+              "code": "not_an_object"
+            },
+            {
+              "line": 52,
+              "code": "not_an_object"
+            },
+            {
+              "line": 53,
+              "code": "not_an_object"
+            },
+            {
+              "line": 54,
+              "code": "not_an_object"
+            },
+            {
+              "line": 55,
+              "code": "not_an_object"
+            },
+            {
+              "line": 56,
+              "code": "not_an_object"
+            },
+            {
+              "line": 57,
+              "code": "not_an_object"
+            },
+            {
+              "line": 58,
+              "code": "not_an_object"
+            },
+            {
+              "line": 59,
+              "code": "not_an_object"
+            },
+            {
+              "line": 60,
+              "code": "not_an_object"
+            },
+            {
+              "line": 61,
+              "code": "not_an_object"
+            },
+            {
+              "line": 62,
+              "code": "not_an_object"
+            },
+            {
+              "line": 63,
+              "code": "not_an_object"
+            },
+            {
+              "line": 64,
+              "code": "not_an_object"
+            },
+            {
+              "line": 65,
+              "code": "not_an_object"
+            },
+            {
+              "line": 66,
+              "code": "not_an_object"
+            },
+            {
+              "line": 67,
+              "code": "not_an_object"
+            },
+            {
+              "line": 68,
+              "code": "not_an_object"
+            },
+            {
+              "line": 69,
+              "code": "not_an_object"
+            },
+            {
+              "line": 70,
+              "code": "not_an_object"
+            },
+            {
+              "line": 71,
+              "code": "not_an_object"
+            },
+            {
+              "line": 72,
+              "code": "not_an_object"
+            },
+            {
+              "line": 73,
+              "code": "not_an_object"
+            },
+            {
+              "line": 74,
+              "code": "not_an_object"
+            },
+            {
+              "line": 75,
+              "code": "not_an_object"
+            },
+            {
+              "line": 76,
+              "code": "not_an_object"
+            },
+            {
+              "line": 77,
+              "code": "not_an_object"
+            },
+            {
+              "line": 78,
+              "code": "not_an_object"
+            },
+            {
+              "line": 79,
+              "code": "not_an_object"
+            },
+            {
+              "line": 80,
+              "code": "not_an_object"
+            },
+            {
+              "line": 81,
+              "code": "not_an_object"
+            },
+            {
+              "line": 82,
+              "code": "not_an_object"
+            },
+            {
+              "line": 83,
+              "code": "not_an_object"
+            },
+            {
+              "line": 84,
+              "code": "not_an_object"
+            },
+            {
+              "line": 85,
+              "code": "not_an_object"
+            },
+            {
+              "line": 86,
+              "code": "not_an_object"
+            },
+            {
+              "line": 87,
+              "code": "not_an_object"
+            },
+            {
+              "line": 88,
+              "code": "not_an_object"
+            },
+            {
+              "line": 89,
+              "code": "not_an_object"
+            },
+            {
+              "line": 90,
+              "code": "not_an_object"
+            },
+            {
+              "line": 91,
+              "code": "not_an_object"
+            },
+            {
+              "line": 92,
+              "code": "not_an_object"
+            },
+            {
+              "line": 93,
+              "code": "not_an_object"
+            },
+            {
+              "line": 94,
+              "code": "not_an_object"
+            },
+            {
+              "line": 95,
+              "code": "not_an_object"
+            },
+            {
+              "line": 96,
+              "code": "not_an_object"
+            },
+            {
+              "line": 97,
+              "code": "not_an_object"
+            },
+            {
+              "line": 98,
+              "code": "not_an_object"
+            },
+            {
+              "line": 99,
+              "code": "not_an_object"
+            },
+            {
+              "line": 100,
+              "code": "not_an_object"
+            },
+            {
+              "line": 101,
+              "code": "not_an_object"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1/events"
+      },
+      "response": {
+        "status": 200,
+        "ndjson": [
+          {
+            "event_type": "session_start",
+            "timestamp": 1767225600,
+            "event_id": "contract-e1",
+            "session_id": "contract-session-1",
+            "data": {
+              "source": "startup"
+            },
+            "seq": 1
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-e2",
+            "session_id": "contract-session-1",
+            "data": {
+              "tool_name": "Bash"
+            },
+            "seq": 2
+          }
+        ]
+      }
+    }
+  ]
+}

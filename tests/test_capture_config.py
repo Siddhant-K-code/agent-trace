@@ -130,6 +130,12 @@ class TestCaptureConfigChanges(unittest.TestCase):
         listed = _call("exec_command", cmd=["bash", "-lc", f"rm {SETTINGS}"])
         self.assertEqual(_found(listed), [(SETTINGS, 1)])
 
+    def test_padding_does_not_hide_a_change(self):
+        # 33,000 short words, then one long one: neither hides the removal.
+        for padding in (": " + "pad " * 33_000, "echo '" + "x" * 200_000 + "'"):
+            with self.subTest(padding=padding[:12]):
+                self.assertEqual(_found(_bash(f"{padding}; rm {SETTINGS}")), [(SETTINGS, 1)])
+
     def test_a_folder_that_is_removed_or_moved(self):
         for command, path in {
             "rm -rf .claude": ".claude",

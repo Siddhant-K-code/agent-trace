@@ -1738,6 +1738,36 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
                 self.assertNotIn(GITHUB_TOKEN[:12], event.data[field])
                 self.assert_redacted_once(event, err)
 
+    def test_values_nested_deep_keep_the_tool_result(self):
+        # Text that nests kept values 1200 levels deep, as in a file the agent
+        # reads, once ran redaction out of stack: the hook printed an error
+        # and the trace had the tool_call but no tool_result. Run the hooks as
+        # agent-strace runs them, each in a process of its own.
+        text = "TOKEN=" + "$(:TOKEN=" * 1200 + "x" + ")" * 1200
+        output = {"stdout": text, "stderr": "", "interrupted": False, "isImage": False}
+        env = _no_telemetry.without_telemetry(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(_SRC), env.get("PYTHONPATH")]))
+        call = {"session_id": self.session_id, "tool_name": "Bash", "tool_use_id": "nested1"}
+        for event, payload in (
+            ("pre-tool", {**call, "tool_input": {"command": "cat nested.txt"}}),
+            ("post-tool", {**call, "tool_response": output}),
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-m", "agent_trace.entry", "hook", event],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=120,
+            )
+            self.assertEqual((proc.returncode, proc.stderr), (0, ""), event)
+        events = TraceStore(self.tmpdir, redact=False).load_events(self.session_id)
+        calls = [e for e in events if e.event_type == EventType.TOOL_CALL]
+        results = [e for e in events if e.event_type == EventType.TOOL_RESULT]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].data["result"], _cut(_as_json(output), 1000))
+
 
 class TestHooksObjectOutput(unittest.TestCase):
     """A tool response sent as an object is stored as compact JSON, not a Python repr."""

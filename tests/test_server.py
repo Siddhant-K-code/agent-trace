@@ -27,6 +27,8 @@ from agent_trace.integrations._base import emit
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.server import (
     DEFAULT_MAX_BODY_BYTES,
+    REFUSAL_CODES,
+    REFUSED_LIMIT,
     CollectorHandler,
     _make_handler,
     cmd_server,
@@ -35,6 +37,7 @@ from agent_trace.server import (
     send_session_meta_to_endpoint,
 )
 from agent_trace.store import TraceStore
+from agent_trace.watch import EventStreamer, StreamConfig
 from http import HTTPStatus
 from http.server import HTTPServer
 
@@ -350,7 +353,10 @@ class TestPostEventsNonObjectData(unittest.TestCase):
                     _event_record(session_id, "evt-1", data)
                 )
                 self.assertEqual(status, 202)
-                self.assertEqual(resp, {"accepted": 0, "errors": 1})
+                self.assertEqual(resp, {
+                    "accepted": 0, "errors": 1,
+                    "refused": [{"line": 1, "code": "invalid_data"}],
+                })
                 self.assertFalse(self.store.session_exists(session_id))
                 self.assertIn(
                     "[server] Refused one tool_call event because its data is "
@@ -366,7 +372,10 @@ class TestPostEventsNonObjectData(unittest.TestCase):
                     _timed_record(session_id, "evt-1", timestamp)
                 )
                 self.assertEqual(status, 202)
-                self.assertEqual(resp, {"accepted": 0, "errors": 1})
+                self.assertEqual(resp, {
+                    "accepted": 0, "errors": 1,
+                    "refused": [{"line": 1, "code": "invalid_timestamp"}],
+                })
                 self.assertFalse((self.store.base_dir / session_id).exists())
                 lines = _without_access_log(stderr)
                 self.assertEqual(lines, [_TIMESTAMP_REFUSAL])
@@ -399,7 +408,9 @@ class TestPostEventsNonObjectData(unittest.TestCase):
             _event_record(session_id, "evt-3", {"tool_name": "third"}),
         )
         self.assertEqual(status, 202)
-        self.assertEqual(resp, {"accepted": 2, "errors": 1})
+        self.assertEqual(resp, {
+            "accepted": 2, "errors": 1, "refused": [{"line": 2, "code": "invalid_data"}],
+        })
         stored = self._stored(session_id)
         self.assertEqual([event["event_id"] for event in stored], ["evt-1", "evt-3"])
         self.assertEqual(
@@ -417,7 +428,9 @@ class TestPostEventsNonObjectData(unittest.TestCase):
             _timed_record(session_id, "evt-3", _GOOD_TIMESTAMP + 1),
         )
         self.assertEqual(status, 202)
-        self.assertEqual(resp, {"accepted": 2, "errors": 1})
+        self.assertEqual(resp, {
+            "accepted": 2, "errors": 1, "refused": [{"line": 2, "code": "invalid_timestamp"}],
+        })
         stored = self._stored(session_id)
         self.assertEqual([event["event_id"] for event in stored], ["evt-1", "evt-3"])
         self.assertEqual(
@@ -451,7 +464,9 @@ class TestPostEventsNonObjectData(unittest.TestCase):
             _event_record(session_id, "evt-2", _SECRET),
         )
         self.assertEqual(status, 202)
-        self.assertEqual(resp, {"accepted": 0, "errors": 2})
+        self.assertEqual(resp, {"accepted": 0, "errors": 2, "refused": [
+            {"line": 1, "code": "invalid_data"}, {"line": 2, "code": "invalid_data"},
+        ]})
         self.assertFalse((self.store.base_dir / session_id).exists())
         self.assertEqual(self.store.list_sessions(), [])
 
@@ -462,7 +477,9 @@ class TestPostEventsNonObjectData(unittest.TestCase):
             _timed_record(session_id, "evt-2", None),
         )
         self.assertEqual(status, 202)
-        self.assertEqual(resp, {"accepted": 0, "errors": 2})
+        self.assertEqual(resp, {"accepted": 0, "errors": 2, "refused": [
+            {"line": 1, "code": "invalid_timestamp"}, {"line": 2, "code": "invalid_timestamp"},
+        ]})
         self.assertFalse((self.store.base_dir / session_id).exists())
         self.assertEqual(self.store.list_sessions(), [])
 
@@ -481,6 +498,273 @@ class TestPostEventsNonObjectData(unittest.TestCase):
                 "[server] Refused one tool_call event because its data is a string, "
                 "not an object.",
             ],
+        )
+
+
+def _line(**fields) -> str:
+    """Return one POST /events line: a stored tool_call, with fields set or removed (None)."""
+    record = {"event_type": "tool_call", "timestamp": 1767225600, "session_id": "refused-lines",
+              "data": {"tool_name": "Bash"}}
+    record.update(fields)
+    return json.dumps({key: value for key, value in record.items() if value is not None})
+
+
+# The code this server never sends: the seq check is pending.
+_NOT_SENT = {"invalid_seq"}
+
+
+class TestPostEventsRefusedLines(unittest.TestCase):
+    """POST /events lists its refused lines by line number, seq and code."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = TraceStore(tmp.name, use_workspace_env=False)
+        server = HTTPServer(("127.0.0.1", 0), _make_handler(self.store, threading.Lock()))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_address[1]}"
+        self.sent: set[str] = set()
+
+    def post(self, body: str | bytes, headers: dict | None = None) -> tuple[int, dict, str]:
+        """POST *body* as is. Returns status, answer and the server's stderr."""
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            status, raw = _post(f"{self.base}/events", body, "application/x-ndjson", headers)
+        answer = json.loads(raw)
+        for entry in answer.get("refused", []):
+            self.sent.add(entry["code"])
+        return status, answer, stderr.getvalue()
+
+    def refused(self, *lines: str) -> list[dict]:
+        """POST *lines*, each refused, and return the refused list."""
+        status, answer, _ = self.post("".join(line + "\n" for line in lines))
+        self.assertEqual(status, 202, answer)
+        self.assertEqual((answer["accepted"], answer["errors"]), (0, len(lines)), answer)
+        return answer["refused"]
+
+    def tearDown(self):
+        self.assertLessEqual(self.sent, set(REFUSAL_CODES) - _NOT_SENT)
+
+    def test_each_refusal_gets_its_code_and_leaves_no_session(self):
+        deep = '{"event_type":"tool_call","timestamp":1.0,"session_id":"deep","data":'
+        for code, lines in (
+            ("invalid_json", ["not json", "{", '{"event_type": "tool_call"', "{'a': 1}"]),
+            ("not_an_object", ["[]", '["tool_call"]', '"text"', "3", "null", "true"]),
+            ("invalid_data", [_line(data=[1]), _line(data="text"), _line(data=0)]),
+            ("invalid_timestamp", [_line(timestamp="2026-01-01T00:00:00Z"),
+                                   _line(timestamp=1767225600000)]),
+            ("invalid_session_id", [
+                _line(session_id=None), _line(session_id=""), _line(session_id="a/b"),
+                _line(session_id=".."), _line(session_id="x" * 129), _line(session_id=12345),
+                _line(session_id=0), _line(session_id=True), _line(session_id=False),
+                _line(session_id=["refused-lines"]),
+                '{"event_type":"tool_call","timestamp":1.0,"session_id":null,"data":{}}',
+            ]),
+            ("invalid_event", [
+                _line(event_type=None), _line(event_type="not_an_event_type"),
+                _line(event_type=5), deep + "[" * 200 + "]" * 200 + "}",
+                deep + "[" * 100_000 + "]" * 100_000 + "}",
+                '{"event_type":"tool_call","timestamp":' + "1" * 5000 + "}",
+                _line(tenant_id=5), _line(tenant_id=" "), _line(tenant_id="t" * 257),
+                _line(tenant_id="team\x07a"),
+            ]),
+        ):
+            for line in lines:
+                with self.subTest(code=code, line=line[:60]):
+                    self.assertEqual(self.refused(line), [{"line": 1, "code": code}])
+        self.assertEqual(self.store.list_sessions(), [])
+        # A number, a boolean or null is not a session ID, so no session is
+        # named by its Python text.
+        for name in ("12345", "0", "True", "False", "None"):
+            self.assertFalse((self.store.base_dir / name).exists(), name)
+
+    def test_a_tenant_other_than_the_sessions_is_tenant_mismatch(self):
+        self.store.create_session(SessionMeta(session_id="tagged", tenant_id="team-a"))
+        status, answer, stderr = self.post("".join(line + "\n" for line in (
+            _line(session_id="tagged", tenant_id="team-b", seq=3),
+            _line(session_id="tagged", tenant_id=" team-a ", seq=4),
+            _line(session_id="tagged", seq=5),
+        )))
+        self.assertEqual((status, answer), (202, {
+            "accepted": 2, "errors": 1,
+            "refused": [{"line": 1, "seq": 3, "code": "tenant_mismatch"}],
+        }))
+        self.assertEqual(len(self.store.load_events("tagged")), 2)
+        self.assertIn("does not match session tenant", stderr)
+
+    def test_a_stored_session_that_cannot_take_the_line_is_session_unreadable(self):
+        not_utf8 = write_session_lines(self.store, [event_line(), b'{"event_type": "\xff"}'])
+        self.assertEqual(
+            self.refused(_line(session_id=not_utf8)),
+            [{"line": 1, "code": "session_unreadable"}],
+        )
+        corrupt = SessionMeta(session_id="corrupt-meta")
+        self.store.create_session(corrupt)
+        (self.store.base_dir / "corrupt-meta" / "meta.json").write_text("{", encoding="utf-8")
+        self.assertEqual(
+            self.refused(_line(session_id="corrupt-meta", tenant_id="team-a", seq=2)),
+            [{"line": 1, "seq": 2, "code": "session_unreadable"}],
+        )
+
+    def test_a_session_that_was_erased_is_invalid_event(self):
+        digest = hashlib.sha256(b"erased-session").hexdigest()
+        (self.store.base_dir / "tenant-deletions.ndjson").write_text(
+            json.dumps({"session_id_sha256": [digest]}) + "\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            self.refused(_line(session_id="erased-session")),
+            [{"line": 1, "code": "invalid_event"}],
+        )
+
+    def test_a_write_failure_is_internal_error_and_names_the_request(self):
+        secret_path = str(self.store.base_dir / "hidden" / "events.ndjson")
+        failure = PermissionError(13, "Permission denied", secret_path)
+        with mock.patch.object(self.store, "append_event", side_effect=failure):
+            status, answer, stderr = self.post(
+                _line(seq=7) + "\n", headers={"X-Request-Id": "store-fail-1"}
+            )
+        self.assertEqual((status, answer), (202, {
+            "accepted": 0, "errors": 1,
+            "refused": [{"line": 1, "seq": 7, "code": "internal_error"}],
+        }))
+        self.assertIn("[server] could not store an event (request store-fail-1): ", stderr)
+        self.assertNotIn(secret_path, json.dumps(answer))
+
+    def test_line_numbers_count_every_lf_line(self):
+        # U+2028, U+2029 and U+0085 are left raw inside a value: only LF ends
+        # a line. Lines 1, 3 and 5 are blank and count.
+        raw_separators = _line(data={"text": "SEP"}).replace("SEP", "a\u2028b\u2029c\u0085d")
+        body = (
+            "\n" + _line() + "\n\n" + "not json\r\n" + "   \n"
+            + raw_separators + "\n" + "[1]"
+        )
+        status, answer, _ = self.post(body)
+        self.assertEqual((status, answer), (202, {
+            "accepted": 2, "errors": 2,
+            "refused": [{"line": 4, "code": "invalid_json"}, {"line": 7, "code": "not_an_object"}],
+        }))
+
+    def test_only_json_white_space_makes_a_line_blank(self):
+        # Space, tab and CR are JSON white space: a line of only those is
+        # skipped and keeps its number. Other white space is not JSON, alone
+        # or around an event.
+        others = ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\xa0", "\u2028", "\u2029")
+        body = "".join(
+            [" \r\t\r\n", "\r\n", "\n"]
+            + [ws + "\n" for ws in others]
+            + [others[0] + _line() + "\n", _line() + others[-1] + "\n", " \t" + _line() + "\r\n"]
+        )
+        status, answer, _ = self.post(body)
+        self.assertEqual((status, answer["accepted"], answer["errors"]), (202, 1, 11))
+        self.assertEqual(
+            answer["refused"],
+            [{"line": number, "code": "invalid_json"} for number in range(4, 15)],
+        )
+        self.assertEqual(len(self.store.load_events("refused-lines")), 1)
+
+    def test_seq_is_listed_only_when_it_is_a_valid_one(self):
+        refused = self.refused(
+            _line(data=[], seq=1),
+            _line(data=[], seq=2**53 - 1),
+            *(_line(data=[], seq=value) for value in (0, -1, "1", 2.0, True, 2**53, [1], {})),
+            '{"event_type": "tool_call", "data": [], "seq": 1e0}',
+            '{"event_type": "not_an_event_type", "seq": 9}',
+            '[{"seq": 10}]',
+        )
+        self.assertEqual(
+            [entry.get("seq") for entry in refused],
+            [1, 2**53 - 1] + [None] * 9 + [9, None],
+        )
+
+    def test_the_list_stops_at_the_limit_and_errors_counts_every_line(self):
+        lines = []
+        for number in range(1, 151):
+            lines.append(_line(seq=number, data=[]))
+            if number % 50 == 0:
+                lines.append(_line(seq=1000 + number))
+        status, answer, _ = self.post("\n".join(lines))
+        self.assertEqual(status, 202)
+        self.assertEqual((answer["accepted"], answer["errors"]), (3, 150))
+        refused = answer["refused"]
+        self.assertEqual(len(refused), REFUSED_LIMIT)
+        self.assertEqual([entry["seq"] for entry in refused], list(range(1, 101)))
+        # Line 51 is the first stored line, so the 100th refused line is line 101.
+        self.assertEqual(refused[-1], {"line": 101, "seq": 100, "code": "invalid_data"})
+
+    def test_an_answer_without_refused_lines_has_no_refused(self):
+        for body in ("", "\n", _line() + "\n" + _line(seq=1) + "\n"):
+            with self.subTest(body=body[:20]):
+                status, answer, _ = self.post(body)
+                self.assertEqual(status, 200)
+                self.assertNotIn("refused", answer)
+                self.assertEqual(set(answer), {"accepted", "errors"})
+
+    def test_the_answer_holds_no_text_from_a_line(self):
+        self.store.create_session(SessionMeta(session_id="tagged", tenant_id="team-a"))
+        secret = "SECRET-LINE-TEXT"
+        status, answer, _ = self.post("".join(line + "\n" for line in (
+            f"not json {secret}",
+            json.dumps([secret]),
+            _line(data=[secret], event_id=secret),
+            _line(timestamp=secret),
+            _line(session_id=f"{secret}/x"),
+            _line(event_type=secret),
+            _line(session_id="tagged", tenant_id=secret),
+            _line(data=[], seq=secret),
+        )))
+        self.assertEqual((status, answer["errors"]), (202, 8))
+        self.assertNotIn(secret, json.dumps(answer))
+        for entry in answer["refused"]:
+            self.assertLessEqual(set(entry), {"line", "seq", "code"})
+
+
+class TestShippedClientsReadRefusedAnswers(unittest.TestCase):
+    """The hooks, the integrations and watch --stream-to read only the status."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = TraceStore(tmp.name, use_workspace_env=False)
+        server = HTTPServer(("127.0.0.1", 0), _make_handler(self.store, threading.Lock()))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    @staticmethod
+    def event(event_id: str, data: object) -> TraceEvent:
+        return TraceEvent(
+            event_type=EventType.TOOL_CALL, timestamp=1767225600.0,
+            event_id=event_id, session_id="shipped", data=data, tenant_id="",
+        )
+
+    def test_send_event_to_endpoint_still_counts_a_202_as_sent(self):
+        # A 202 now carries refused; the sender reads only the status, as before.
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            stored = send_event_to_endpoint(self.event("good", {"tool_name": "Bash"}), self.base)
+            refused = send_event_to_endpoint(self.event("bad", ["not", "an", "object"]), self.base)
+        self.assertEqual((stored, refused), (True, True))
+        self.assertNotIn("remote send failed", stderr.getvalue())
+        self.assertEqual([e.event_id for e in self.store.load_events("shipped")], ["good"])
+
+    def test_watch_stream_to_reports_no_failure_for_a_202(self):
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            streamer = EventStreamer(StreamConfig(
+                url=f"{self.base}/events", batch_size=3, flush_interval=60.0
+            ))
+            streamer.enqueue(self.event("first", {"tool_name": "Bash"}))
+            streamer.enqueue(self.event("refused", ["not", "an", "object"]))
+            streamer.enqueue(self.event("third", {"tool_name": "Bash"}))
+            streamer.stop()
+        self.assertNotIn("[stream]", stderr.getvalue())
+        self.assertEqual(
+            [e.event_id for e in self.store.load_events("shipped")], ["first", "third"]
         )
 
 
@@ -2009,6 +2293,19 @@ class TestRequestBodyLimit(_BodyLimitCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.stored(), ["metalimit"])
 
+    def test_expect_100_continue_gets_the_refusal_and_no_100(self):
+        # http.server answers Expect: 100-continue itself only on an HTTP/1.1
+        # handler, inside parse_request, before the Origin, --auth-key and
+        # body checks in do_POST. setUp runs every collector in this class as
+        # HTTP/1.0, so check that the real handler is HTTP/1.0 too.
+        self.assertEqual(CollectorHandler.protocol_version, "HTTP/1.0")
+        # _raw_post reads the first status line, so a 100 Continue before
+        # the 413 fails here.
+        headers = [("Content-Length", str(_LIMIT + 1)), ("Expect", "100-continue")]
+        reply = _raw_post(self.port, "/events", headers)
+        self.assertEqual(reply, (413, _too_large(_LIMIT)))
+        self.assertEqual(self.stored(), [])
+
     def test_one_byte_over_the_limit_gets_413_before_the_body_is_sent(self):
         # Nothing after the headers is sent, so a server that tried to read
         # the body would wait for it and _raw_post would time out.
@@ -2471,10 +2768,17 @@ class TestContractHeadersAndErrors(_ContractServerCase):
         status, _, body = self.request("GET", "/health", self.contract)
         self.assertEqual((status, body), (200, {"status": "ok", "sessions": 0}))
         line = TraceEvent(event_type=EventType.TOOL_CALL, session_id="okay").to_json()
-        status, _, body = self.request(
-            "POST", "/events", self.contract, (line + "\nnot json\n").encode()
-        )
-        self.assertEqual((status, body), (202, {"accepted": 1, "errors": 1}))
+        # The refused list is a new field, so it comes with or without the
+        # contract header.
+        for headers in (self.contract, self.auth):
+            with self.subTest(contract=headers is self.contract):
+                status, _, body = self.request(
+                    "POST", "/events", headers, (line + "\nnot json\n").encode()
+                )
+                self.assertEqual((status, body), (202, {
+                    "accepted": 1, "errors": 1,
+                    "refused": [{"line": 2, "code": "invalid_json"}],
+                }))
 
     def test_session_metadata_that_is_not_an_object_is_refused_plainly(self):
         for body in (b"[]", b'"text"', b"3", b"null"):
@@ -2769,11 +3073,15 @@ class TestDuplicateSafeEvents(_ContractServerCase):
                     status, _, reply = _contract_request(
                         self.port, "POST", "/events", self.contract, (line + "\n").encode()
                     )
-                self.assertEqual((status, reply), (202, {"accepted": 0, "errors": 1}))
+                # 5,000 digits are more than json.loads reads, so that line
+                # is refused as a line that does not parse, as invalid_event.
+                code = "invalid_seq" if len(text) < 5000 else "invalid_event"
+                self.assertEqual(
+                    (status, reply),
+                    (202, {"accepted": 0, "errors": 1, "refused": [{"line": 1, "code": code}]}),
+                )
                 # Refused lines never create the session.
                 self.assertFalse(self.store.session_exists(session_id))
-                # 5,000 digits are more than json.loads reads, so that line
-                # is refused as a line that does not parse.
                 if len(text) < 5000:
                     self.assertEqual(_without_access_log(stderr.getvalue()), [_SEQ_REFUSED])
         self.assertEqual(self.store.list_sessions(), [])
@@ -2783,7 +3091,10 @@ class TestDuplicateSafeEvents(_ContractServerCase):
             _seq_record("mixed", 1), _seq_record("mixed", "2"), _seq_record("mixed", 2),
             _seq_record("mixed", 1.0),
         )
-        self.assertEqual(self.post_events(batch), (202, {"accepted": 2, "errors": 2}))
+        refused = [{"line": 2, "code": "invalid_seq"}, {"line": 4, "code": "invalid_seq"}]
+        self.assertEqual(
+            self.post_events(batch), (202, {"accepted": 2, "errors": 2, "refused": refused})
+        )
         self.assertEqual(self.stored_seqs("mixed"), [1, 2])
 
     def test_the_largest_seq_is_stored_once(self):
@@ -2880,7 +3191,8 @@ class TestDuplicateSafeEvents(_ContractServerCase):
     def test_a_repeat_from_another_tenant_is_refused(self):
         self.post_events(_ndjson(_seq_record("tenanted", 1, tenant_id="team-a")))
         reply = self.post_events(_ndjson(_seq_record("tenanted", 1, tenant_id="team-b")))
-        self.assertEqual(reply, (202, {"accepted": 0, "errors": 1}))
+        refused = [{"line": 1, "seq": 1, "code": "tenant_mismatch"}]
+        self.assertEqual(reply, (202, {"accepted": 0, "errors": 1, "refused": refused}))
 
     def test_concurrent_posts_of_one_batch_store_each_seq_once(self):
         ports = [self.port, self.second_server()]
@@ -2968,8 +3280,14 @@ class TestEveryErrorStatusHasACode(unittest.TestCase):
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in {"_send_json", "_refuse_body"}
+                and (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"_send_json", "_refuse_body"}
+                    # read_request_body raises BodyRefused, and _read_body
+                    # answers it with _refuse_body(refusal.status, ...).
+                    or isinstance(node.func, ast.Name)
+                    and node.func.id == "BodyRefused"
+                )
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and isinstance(node.args[0].value, int)

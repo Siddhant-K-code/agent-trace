@@ -35,7 +35,9 @@ fixture and says why.
 
 - Clients send `Agent-Strace-Contract: 1`; receivers send the same header on
   every response.
-- Version 1 grows by adding: optional fields, endpoints and error codes.
+- Version 1 grows by adding optional request fields, response fields,
+  endpoints, and error or refusal codes. A receiver written before an
+  addition fails its fixtures.
   Removing, renaming or retyping a field needs version 2.
 
 ### Error envelope
@@ -76,6 +78,18 @@ so a client can resend a batch. `GET /sessions/<id>` returns `event_count` and
 `max_seq`, so a client can confirm an upload before it changes anything
 locally.
 
+### Refused lines
+
+A `POST /events` answer names its refused lines in `refused`: each by its
+line number in the body, with its `seq` when it has a valid one, and a
+public refusal code. `seq` alone cannot name a line, because a line without
+`seq` is stored each time it is sent and the hooks send none. An entry never
+holds text from the line, and the list stops at 100 entries, so a body of
+bad lines cannot make a large answer; `errors` still counts every refused
+line. A new response field breaks no reader, so `agent-strace server` sends
+it with or without `Agent-Strace-Contract`, and clients that do not know it
+ignore it.
+
 ### Deletion
 
 `DELETE /sessions/<id>` deletes one session. `DELETE /sessions` deletes every
@@ -106,5 +120,9 @@ Each follow-up removes the mark from its fixtures.
   reports those sessions as `schema_invalid` until the schema or the storage
   changes.
 - The contract and its fixtures change together. A test fails when the error
-  codes in the doc, the manifest and the server disagree, or when the doc
-  leaves out a fixture.
+  codes or the refusal codes in the doc, the manifest and the server
+  disagree, or when the doc leaves out a fixture.
+- `agent-strace server` does not offer sign-in, so the `device-sign-in`
+  fixtures run only against a fake receiver in
+  `tests/test_collector_contract.py`. That shows the fixtures and the runner
+  agree; a receiver that offers sign-in has to run them itself.

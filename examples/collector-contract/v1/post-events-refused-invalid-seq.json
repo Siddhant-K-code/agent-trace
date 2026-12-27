@@ -1,0 +1,149 @@
+{
+  "name": "post-events-refused-invalid-seq",
+  "summary": "A line refused for its seq is listed as invalid_seq, without the seq it sent.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson"
+        },
+        "ndjson": [
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-seq-good",
+            "session_id": "contract-session-1",
+            "data": {},
+            "seq": 1
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-seq-text",
+            "session_id": "contract-session-1",
+            "data": {},
+            "seq": "1"
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-seq-zero",
+            "session_id": "contract-session-1",
+            "data": {},
+            "seq": 0
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-seq-negative",
+            "session_id": "contract-session-1",
+            "data": {},
+            "seq": -1
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-seq-fraction",
+            "session_id": "contract-session-1",
+            "data": {},
+            "seq": 1.5
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-seq-boolean",
+            "session_id": "contract-session-1",
+            "data": {},
+            "seq": true
+          }
+        ]
+      },
+      "response": {
+        "status": 202,
+        "json": {
+          "accepted": 1,
+          "errors": 5,
+          "refused": [
+            {
+              "line": 2,
+              "seq": {
+                "$absent": true
+              },
+              "code": "invalid_seq"
+            },
+            {
+              "line": 3,
+              "seq": {
+                "$absent": true
+              },
+              "code": "invalid_seq"
+            },
+            {
+              "line": 4,
+              "seq": {
+                "$absent": true
+              },
+              "code": "invalid_seq"
+            },
+            {
+              "line": 5,
+              "seq": {
+                "$absent": true
+              },
+              "code": "invalid_seq"
+            },
+            {
+              "line": 6,
+              "seq": {
+                "$absent": true
+              },
+              "code": "invalid_seq"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1/events"
+      },
+      "response": {
+        "status": 200,
+        "ndjson": [
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-seq-good",
+            "session_id": "contract-session-1",
+            "data": {},
+            "seq": 1
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -315,6 +315,14 @@ class UnreadableEventLineError(RefusedSessionError):
     """A line of events.ndjson is not an event the store can read."""
 
 
+class TenantMismatchError(ValueError):
+    """An event to append has a tenant ID other than its session's.
+
+    It is a ValueError, so a caller that refuses the event handles it as
+    before. The collector reports it with its own refusal code.
+    """
+
+
 def refusal_reason(exc: BaseException) -> str:
     """Return the message of ``exc``, without the session if it is a refusal."""
     if isinstance(exc, CorruptSessionMetaError):
@@ -1762,7 +1770,7 @@ class TraceStore:
                 meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
                 if meta.tenant_id:
                     if event.tenant_id and event.tenant_id != meta.tenant_id:
-                        raise ValueError(
+                        raise TenantMismatchError(
                             f"event tenant {event.tenant_id!r} does not match "
                             f"session tenant {meta.tenant_id!r}"
                         )

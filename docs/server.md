@@ -141,7 +141,9 @@ invalid session ID, or has a `data` value that is not
 a JSON object: an array, a string (including `""`), a number, a boolean, or
 `null`. An event without `data` is stored with an empty object. The response is
 `{"accepted": N, "errors": M}`, where `errors` counts the lines that were not
-stored, with status 200 when every line was stored and 202 otherwise. An event refused for
+stored, with status 200 when every line was stored and 202 otherwise. A 202
+response also names the refused lines and why (see
+[Refused lines](#refused-lines)). An event refused for
 its `data` is not stored and does not create a session. The collector prints
 one line to stderr for it, naming the event type and the JSON type of `data`
 but never data values or event IDs:
@@ -255,6 +257,61 @@ Upgrade the collector before its clients. A v0.106.0 or older collector
 returns 400 for session metadata that contains `conversation_id`. See
 [production.md](production.md#version-skew).
 
+### Refused lines
+
+When the collector refuses lines of a `POST /events` body, its response
+lists them in `refused`, as the
+[collector contract](collector-contract.md#refused-lines) describes:
+
+```json
+{"accepted": 1, "errors": 2, "refused": [{"line": 2, "code": "invalid_json"}, {"line": 3, "seq": 2, "code": "invalid_data"}]}
+```
+
+- `line` is the line's number in the request body, counting from 1. Only LF
+  ends a line. A line that is empty or holds only spaces, tabs and CRs is
+  skipped, neither stored nor refused, but it keeps its number.
+- `seq` is there when the line has a `seq` that is a JSON integer from 1 to
+  2^53 - 1.
+- `refused` lists the first 100 refused lines, and `errors` counts them all.
+  A response with no refused line has no `refused`.
+- The list holds no text from the lines.
+- The collector sends `refused` with or without `Agent-Strace-Contract`. The
+  `agent-strace hook` commands, the Python integrations and
+  `watch --stream-to` read only the status, so they work as before: each
+  still counts a 202 as sent and prints nothing for it.
+
+| The line | `code` |
+|---|---|
+| is not JSON, such as a line with U+2028 outside its strings | `invalid_json` |
+| is JSON but not an object | `not_an_object` |
+| has no `session_id`, or one that is not a string of 1 to 128 characters from `A-Z a-z 0-9 . _ -`, such as a number, `true` or `null` | `invalid_session_id` |
+| has a `data` that is not an object | `invalid_data` |
+| has a `timestamp` that is not a Unix time in seconds | `invalid_timestamp` |
+| has a `seq` that is not a JSON integer from 1 to 2^53 - 1, such as `0`, `2.0` or `"1"` | `invalid_seq` |
+| has a `tenant_id` other than its session's | `tenant_mismatch` |
+| has no `event_type` or an unknown one, nests more than 128 levels, or has a `tenant_id` that is not a string, is only white space, is over 256 characters or holds a control character | `invalid_event` |
+| is for a session that `agent-strace tenant delete` erased, or whose directory or `meta.json` is a symlink | `invalid_event` |
+| is for a session whose stored files cannot be read, such as an `events.ndjson` with bytes that are not UTF-8, or a corrupt `meta.json` when the line has a `tenant_id` | `session_unreadable` |
+| could not be written, such as to a read-only storage directory | `internal_error` |
+
+For `internal_error`, the collector prints the cause to stderr with the
+request ID.
+
+Two kinds of line are handled differently from older collectors:
+
+- A line whose `session_id` is not a string, such as `12345`, `true`,
+  `false` or `null`, is refused and creates no session. Older collectors
+  named a session by the value's Python text, such as `12345`, `True` or
+  `None`, and then either stored the line there or left that session empty
+  and refused the line.
+- A line made of, or padded with, any of these 25 characters, which are
+  white space to Python but not to JSON, is refused as `invalid_json`:
+  U+000B, U+000C, U+001C to U+001F, U+0085, U+00A0, U+1680, U+2000 to
+  U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. Older collectors
+  removed them from both ends of a line: they skipped a line made of them,
+  and stored the event in a line padded with them. Inside a string and
+  between tokens they are handled as before.
+
 ### Resent batches and counts
 
 A `POST /events` line can carry `seq`: its line number in the client's own
@@ -276,9 +333,10 @@ session. The stderr line names the event type but never the value:
 [server] Refused one tool_call event because its seq is not an integer from 1 to 2^53 - 1.
 ```
 
-An integer of more than 4,300 digits is refused before its `seq` is checked,
-as a line that does not parse: Python's JSON parser does not read one that
-long. Its stderr line is the parse error, which does not quote the number.
+An integer of more than 4,300 digits is refused as `invalid_event` before its
+`seq` is checked, as a line that does not parse: Python's JSON parser does not
+read one that long. Its stderr line is the parse error, which does not quote
+the number.
 
 A repeat is checked like any other line first, so one that would be refused,
 such as one whose `tenant_id` differs from its session's, is refused, not
@@ -381,6 +439,10 @@ integrations and `watch` print a line on stderr for either and go on, and no
 event in that POST is stored, so one large event loses its whole `watch`
 batch. If that happens, raise the limit or send smaller `watch` batches with
 `--stream-batch-size`.
+
+[`record-http`](commands.md#record-http) reads a POST body by the same status
+rules, with its own `--max-body-bytes`. `AGENT_STRACE_MAX_BODY_BYTES` sets only the
+collector's limit.
 
 ---
 
