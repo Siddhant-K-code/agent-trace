@@ -68,7 +68,6 @@ try:
 except ImportError:  # a Python built without OpenSSL
     ssl = None  # type: ignore[assignment]
 
-from .audit import ChainVerifier
 from .capture_settings import (
     _MAX_CONFIG_BYTES,
     _YAML_NULLS,
@@ -82,21 +81,6 @@ from .fileutil import file_lock, write_atomic
 from .hooks import IMPLICIT_SESSION_SOURCE, metadata_only_data
 from .http_post import no_redirect_opener
 from .inert import inert
-from .login import (
-    KEY_MIN_LENGTH,
-    PUSH_FILE_VERSION,
-    REDACTED,
-    LoginError,
-    _has_key,
-    _UnreadablePushFile,
-    _usable_endpoint,
-    project_fallback,
-    push_file,
-    read_push_file,
-    receiver_text,
-    redact,
-    session_project,
-)
 from .models import (
     EventType,
     SessionMeta,
@@ -108,6 +92,10 @@ from .models import (
 )
 from .server import CONTRACT_HEADER, CONTRACT_VERSION, REQUEST_ID_HEADER, request_id_from
 from .store import TraceStore, _read_event_record, default_trace_dir
+
+# audit and login are imported in the functions that use them: a hook run
+# with --metadata-only imports this module for each event it streams
+# (stream_line), and those two take most of the time that import takes.
 
 PUSH_ENDPOINT_ENV = "AGENT_STRACE_PUSH_ENDPOINT"
 # The endpoint push uses when nothing names one. There is none: push sends
@@ -161,11 +149,6 @@ PUBLIC_ERROR_CODES = frozenset({
     "rate_limited", "quota_exceeded", "internal_error", "not_implemented", "unavailable",
 })
 _PRINTABLE_KEY = re.compile(r"[!-~]{1,4096}")
-# The shortest key push sends, login's minimum. push.json from an older
-# login, or written by hand, can hold a shorter one, such as a collector's
-# own --auth-key; as a secret to redact it would also turn common text such
-# as "dev" into [redacted].
-MIN_KEY_LENGTH = KEY_MIN_LENGTH
 # The JSON white space other than LF: a line of only these is blank.
 _BLANK = " \t\r"
 
@@ -409,6 +392,21 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
     URL raises PushError with exit code 2. Any other reason the run cannot
     send is in ``problem``, so ``--dry-run`` can show it and go on.
     """
+    # MIN_KEY_LENGTH is the shortest key push sends, login's minimum.
+    # push.json from an older login, or written by hand, can hold a shorter
+    # one, such as a collector's own --auth-key; as a secret to redact it
+    # would also turn common text such as "dev" into [redacted].
+    from .login import KEY_MIN_LENGTH as MIN_KEY_LENGTH
+    from .login import (
+        PUSH_FILE_VERSION,
+        LoginError,
+        _has_key,
+        _UnreadablePushFile,
+        _usable_endpoint,
+        push_file,
+        read_push_file,
+    )
+
     settings = Settings()
     path = push_file()
     try:
@@ -761,6 +759,8 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
     session's tenant_id is one a receiver may refuse: the collector contract
     says a client does not send those, and the counts could never match.
     """
+    from .audit import ChainVerifier
+
     session_id = meta.session_id
     omitted: Counter = Counter()
     body, tenant_id = _session_body(store, meta, omitted)
@@ -1030,10 +1030,14 @@ class _Answer:
 
     def request_label(self) -> str:
         """Return the request ID to show, with the key and anything in its shape redacted."""
+        from .login import redact
+
         return redact(self.request_id, self.secrets)
 
     def describe(self) -> str:
         """Return "HTTP 503 unavailable: message (request ID x)"."""
+        from .login import receiver_text, redact
+
         text = f"HTTP {self.status}"
         if self.code():
             text += f" {self.code()}"
@@ -1083,6 +1087,8 @@ _TLS_CUTS: tuple = (ssl.SSLEOFError, ssl.SSLZeroReturnError) if ssl is not None 
 
 def _classify(exc: BaseException, secrets_sent) -> _Network:
     """Return the _Network for an exception a request raised."""
+    from .login import receiver_text
+
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     detail = receiver_text(reason, secrets_sent) or type(reason).__name__
     if isinstance(reason, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError,
@@ -1192,6 +1198,8 @@ def _redact_output(text: str, secrets: frozenset) -> str:
     Only the secrets themselves: text that only looks like a key, such as a
     path with "ast_" in it, is a session's or the user's own and stays.
     """
+    from .login import REDACTED
+
     for secret in sorted((s for s in secrets if s), key=len, reverse=True):
         text = text.replace(secret, REDACTED)
     return text
@@ -1396,6 +1404,8 @@ class Uploader:
         code, or a refusal the answer does not list, stops the session: the
         line is not stored, so the counts could not match.
         """
+        from .login import receiver_text
+
         refused = answer.document.get("refused")
         entries = []
         if isinstance(refused, list):
@@ -1500,6 +1510,8 @@ def select_sessions(store: TraceStore, settings: Settings, ledger: dict) -> _Sel
     unchanged is up to date and is not read again. No events.ndjson is read
     here: plans() reads one session at a time.
     """
+    from .login import project_fallback, session_project
+
     selection = _Selection()
     try:
         sessions = store.list_sessions()

@@ -17,6 +17,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -736,6 +737,65 @@ class TestCollectorRoundTrip(StreamCase):
         plan = push.plan_session(TraceStore(self.traces, read_only=True),
                                  TraceStore(self.traces, read_only=True).load_meta(session_id), "project")
         self.assertEqual((plan.count, plan.max_seq), (0, 0))
+
+
+# ---------------------------------------------------------------------------
+# A hook that streams stays light
+# ---------------------------------------------------------------------------
+
+_MODULE_DUMP = (
+    "import atexit, os, sys\n"
+    "atexit.register(lambda: open(os.environ['MODULES_OUT'], 'w').write('\\n'.join(sorted(sys.modules))))\n"
+    "from agent_trace.entry import main\n"
+    "sys.exit(main())\n"
+)
+# What push imported for its upload path, which a hook that streams does not run.
+_UPLOAD_ONLY_MODULES = (
+    "agent_trace.login", "agent_trace.audit", "agent_trace.skills",
+    "getpass", "statistics", "decimal", "fractions",
+)
+
+
+class TestStreamingHookImports(unittest.TestCase):
+    def test_a_streaming_hook_imports_push_without_its_upload_modules(self):
+        collector = Collector(self)
+        root = Path(tempfile.mkdtemp(prefix="stream-imports-")).resolve()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        project = root / "project"
+        project.mkdir()
+        src = Path(__file__).resolve().parents[1] / "src"
+        env = {name: value for name, value in os.environ.items() if name not in ENV_CLEARED}
+        env.update({
+            "HOME": str(root),
+            "PYTHONPATH": os.pathsep.join(filter(None, (str(src), env.get("PYTHONPATH")))),
+            "AGENT_TRACE_DIR": str(root / "traces"),
+            "AGENT_STRACE_TELEMETRY_CONFIG": str(root / "telemetry.json"),
+            "AGENT_STRACE_ENDPOINT": collector.url,
+            "AGENT_STRACE_AUTH_KEY": KEY,
+            "MODULES_OUT": str(root / "modules.txt"),
+        })
+        tool = {"session_id": "streamimports001", "tool_name": "Bash", "tool_input": {"command": "ls"},
+                "tool_use_id": "t1"}
+        for event, data in (
+            ("session-start", {"session_id": "streamimports001", "source": "startup"}),
+            ("pre-tool", tool),
+            ("post-tool", {**tool, "tool_response": "ok"}),
+            ("session-end", {"session_id": "streamimports001", "reason": "exit"}),
+        ):
+            with self.subTest(event=event):
+                proc = subprocess.run(
+                    [sys.executable, "-c", _MODULE_DUMP, "hook", "--metadata-only", event],
+                    input=json.dumps({**data, "cwd": str(project)}), capture_output=True, text=True,
+                    cwd=project, env=env, timeout=60,
+                )
+                self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+                modules = set((root / "modules.txt").read_text().split())
+                self.assertIn("agent_trace.push", modules)
+                self.assertNotIn("agent_trace.cli", modules)
+                for name in _UPLOAD_ONLY_MODULES:
+                    self.assertNotIn(name, modules)
+        # Each event went to the collector.
+        self.assertEqual(json.loads(collector.get("/sessions/streamimports001"))["event_count"], 4)
 
 
 if __name__ == "__main__":

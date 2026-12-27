@@ -2475,7 +2475,7 @@ class TestKeyNeverShown(PushCase):
         self.assertIn("sess-dev-1", out)
         self.assertNotIn("[redacted]", out + err)
         # The shortest key push sends.
-        self.save_login("http://127.0.0.1:9", key="k" * push.MIN_KEY_LENGTH)
+        self.save_login("http://127.0.0.1:9", key="k" * login.KEY_MIN_LENGTH)
         with no_network():
             code, out, _err = self.run_push("--dry-run")
         self.assertNotIn("A push would stop", out)
