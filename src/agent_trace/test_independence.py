@@ -40,7 +40,7 @@ def _package(path: str) -> tuple[str, str]:
 
 def _stem(path: str) -> str:
     name = posixpath.splitext(posixpath.basename(path))[0]
-    return re.sub(r"(?:_test|_spec|\.test|\.spec|Test|Tests|Spec)$", "", name.removeprefix("test_"))
+    return re.sub(r"(?:_test|_spec|\.test|\.spec|\.cy|Test|Tests|Spec)$", "", name.removeprefix("test_"))
 
 
 class Independence:

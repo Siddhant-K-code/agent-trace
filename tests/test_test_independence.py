@@ -46,6 +46,16 @@ class TestIndependence(_StoreCase):
         self.assertEqual(fact["separate_session"], 1)
         self.assertEqual(fact["unknown"], 1)
 
+    def test_cypress_component_spec_pairs_with_its_source(self):
+        a = _Builder(self.store, "origin000020")
+        a.tool("Edit", file_path="ui/Button.tsx")
+        b = _Builder(self.store, "origin000021", start=2000)
+        b.tool("Edit", file_path="ui/Card.tsx")
+        b.tool("Edit", file_path="ui/Button.cy.tsx")
+        _, fact = self.review(a, b)
+        self.assertEqual(fact["separate_session"], 1)
+        self.assertEqual(fact["unknown"], 0)
+
     def test_no_guess_from_broad_run_or_missing_writer(self):
         b = _Builder(self.store, "origin000004")
         b.tool("Edit", file_path="src/x.py")
