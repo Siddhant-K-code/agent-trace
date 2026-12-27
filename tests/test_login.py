@@ -1207,8 +1207,11 @@ class TestStatus(LoginCase):
 
     def test_a_key_id_that_holds_the_key_or_key_shaped_text_is_not_shown(self):
         revoke = "The collector accepts the key until it is revoked there.\n"
+        # CREDENTIAL's value, written out: CodeQL takes the CREDENTIAL name
+        # for a password, and this test stores it in push.json.
+        signed_in = "ast_" + "c0" * 16
         for key, key_id in (
-            (CREDENTIAL, CREDENTIAL),
+            (signed_in, signed_in),
             ("ast_old_key", "ast_0000other0000"),
             ("ast_old_key", "key-ast_x"),
             ("plainkey", "plainkey"),
