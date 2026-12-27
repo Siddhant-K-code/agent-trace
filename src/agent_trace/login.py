@@ -243,10 +243,20 @@ def _usable_endpoint(value: object) -> str:
 
 
 def _saved_key_names(data: dict) -> tuple[str, str]:
-    """Return the saved endpoint and key_id, each "" when missing or unusable."""
+    """Return the saved endpoint and key_id, each "" when missing or unusable.
+
+    The collector chooses the key_id, so one that holds the key or text in
+    a key's shape is not shown.
+    """
     endpoint = _usable_endpoint(data.get("endpoint"))
-    key_id = data.get("key_id")
-    key_id = key_id if isinstance(key_id, str) and _KEY_ID.fullmatch(key_id) else ""
+    key_id, key = data.get("key_id"), data.get("key")
+    if (
+        not isinstance(key_id, str)
+        or not _KEY_ID.fullmatch(key_id)
+        or _KEY_SHAPE.search(key_id)
+        or (isinstance(key, str) and key and key in key_id)
+    ):
+        key_id = ""
     return endpoint, key_id
 
 

@@ -1299,7 +1299,8 @@ then stops.
 file, the collector when the saved endpoint is one `login` would take with
 `--endpoint`, without a trailing `/` as `login` saves it, and the `key_id`
 when it is 1 to 128 characters from `A-Z a-z 0-9 . _ -`, the
-[contract's](collector-contract.md#sign-in) rule:
+[contract's](collector-contract.md#sign-in) rule, and holds neither the key
+nor other text in the shape of a key:
 
 ```
 Logged in: this machine has the key key-4f1a9c for https://collector.example.com in /home/dev/.agent-strace/push.json.
@@ -1388,7 +1389,8 @@ Remove this machine's key from `~/.agent-strace/push.json`. `logout` keeps
 `projects`, so a later `login` starts with the same choices, and removes the
 file when there are none. It sends no request, so the collector accepts the
 key until it is revoked there. `logout` names the key's `key_id`, when
-`push.json` has one, to find it in the collector's list of keys. A `key`
+`push.json` has one that `login --status` would show, to find it in the
+collector's list of keys. A `key`
 that is not usable is removed the same way, and `logout` then says there is
 nothing to revoke. A `push.json` that cannot be read is removed. Without a
 `key` field, it leaves `push.json` as it is, prints

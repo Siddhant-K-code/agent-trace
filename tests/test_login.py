@@ -1205,6 +1205,50 @@ class TestStatus(LoginCase):
                     (code, out, err), (0, f"Logged in: this machine has a key in {self.push}.\n", ""),
                 )
 
+    def test_a_key_id_that_holds_the_key_or_key_shaped_text_is_not_shown(self):
+        revoke = "The collector accepts the key until it is revoked there.\n"
+        for key, key_id in (
+            (CREDENTIAL, CREDENTIAL),
+            ("ast_old_key", "ast_0000other0000"),
+            ("ast_old_key", "key-ast_x"),
+            ("plainkey", "plainkey"),
+        ):
+            with self.subTest(key_id=key_id):
+                self.write_push({
+                    "version": 1, "endpoint": "https://collector.example", "key": key, "key_id": key_id,
+                })
+                with no_network() as attempts:
+                    status = self.status()
+                    logout = self.logout()
+                self.assertEqual(attempts, [])
+                code, out, err = status
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("has a key for https://collector.example", out)
+                code, out, err = logout
+                self.assertEqual((code, err), (0, ""))
+                self.assertTrue(out.endswith(revoke), out)
+                for text in (status[1], logout[1]):
+                    self.assertNotIn(key_id, text)
+                    self.assertNotIn(key, text)
+                    self.assertIsNone(login._KEY_SHAPE.search(text), text)
+        # An empty key is in every string, so it hides no key_id.
+        self.assertEqual(login._saved_key_names({"key": "", "key_id": "key-1"}), ("", "key-1"))
+
+    def test_a_sign_in_answer_whose_key_id_is_the_key_is_never_shown(self):
+        url = start_echo(self, sign_in=True, status=200, token={"key_id": ECHO_KEY})
+        code, out, err = self.login(url, "--yes")
+        self.assertEqual(code, 0, err)
+        # It is saved as the collector sent it: push.json holds the key anyway.
+        self.assertEqual((self.saved()["key"], self.saved()["key_id"]), (ECHO_KEY, ECHO_KEY))
+        status = self.status()
+        logout = self.logout()
+        self.assertEqual(status, (0, f"Logged in: this machine has a key for {url} in {self.push}.\n", ""))
+        self.assertEqual(logout[0], 0, logout[2])
+        self.assertTrue(logout[1].endswith("The collector accepts the key until it is revoked there.\n"))
+        for text in (out, err, *status[1:], *logout[1:]):
+            self.assertNotIn(ECHO_KEY, text)
+            self.assertIsNone(login._KEY_SHAPE.search(text), text)
+
     def test_a_usable_endpoint_is_shown_whole_and_inert(self):
         base = "https://collector.example/"
         at_limit = base + "a" * (login.ENDPOINT_LIMIT - len(base))
