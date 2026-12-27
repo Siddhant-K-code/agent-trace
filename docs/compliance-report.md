@@ -115,11 +115,15 @@ such as `mcp__filesystem__write_file`. Any other MCP tool, such as
 `mcp__x__edit` or `mcp__x__bash`, is generic unless the network or
 inter-agent rules match it.
 
-`--policy` checks each call the way `agent-strace audit` does, and checks an
-MCP read or write tool as the tool it names. File write rules cover the tools
-`audit` counts as edits. File read rules cover only `Read`, `view`, `grep`
-and `glob`, and command and network rules cover only `Bash`. Other calls are
-`not_covered`.
+`--policy` checks each call the way [`agent-strace audit`](commands.md#audit)
+does, and checks an MCP read or write tool as the tool it names. File read
+rules cover every file read above, once for each local path it names,
+except a `get_file_contents` call, a URL such as `https://`, and the search
+pattern of an MCP `grep` or `glob`. File write rules cover the tools `audit`
+counts as edits. Command and network rules cover every code execution call
+above, except a `task` call and an `execute` or `python` call with no
+`command` or `cmd` argument. Other calls, a `file_write` call among them,
+are `not_covered`.
 
 ## Privacy and integrity
 

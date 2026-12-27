@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from .audit import _extract_urls
-from .event_data import edited_paths, is_edit, object_field, require_object_event_data, str_field
+from .audit import _extract_urls, policy_check
+from .event_data import require_object_event_data
 from .inert import inert
 from .models import EventType
 from .store import TraceStore
@@ -132,6 +132,10 @@ POLICY_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL})
 def observe_session(store: TraceStore, session_id: str) -> dict:
     """Return raw observations from a single session.
 
+    Each tool call counts as the read, write or command that ``audit``
+    checks in it (see :func:`~agent_trace.audit.policy_check`), so a policy
+    generated from a session allows that session.
+
     Raises NonObjectEventDataError, naming the session, when a tool_call
     event's data is not an object.
     """
@@ -147,22 +151,19 @@ def observe_session(store: TraceStore, session_id: str) -> dict:
     for event in events:
         if event.event_type != EventType.TOOL_CALL:
             continue
-        name = str_field(event.data, "tool_name", "").lower()
-        args = object_field(event.data, "arguments", {}) or {}
+        rule, _tool, values = policy_check(event)
 
-        if name in ("read", "view", "grep", "glob"):
-            path = str(
-                args.get("file_path") or args.get("path") or args.get("pattern") or ""
-            ).strip()
-            if path and not path.startswith("/proc") and not path.startswith("/sys"):
-                files_read.append(path)
+        if rule == "read":
+            for value in values:
+                path = value.strip()
+                if path and not path.startswith("/proc") and not path.startswith("/sys"):
+                    files_read.append(path)
 
-        elif is_edit(event):
-            files_written.extend(path.strip() for path in edited_paths(event) if path.strip())
+        elif rule == "write":
+            files_written.extend(path.strip() for path in values if path.strip())
 
-        elif name == "bash":
-            cmd = str(args.get("command", "")).strip()
-            if cmd:
+        elif rule == "command":
+            for cmd in values:
                 commands.append(cmd)
                 network_hosts.extend(_extract_urls(cmd))
 

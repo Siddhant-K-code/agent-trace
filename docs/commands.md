@@ -4145,11 +4145,55 @@ policy audit and exits 1.
 }
 ```
 
+Tool names are matched without regard to case. An MCP tool,
+`mcp__<server>__<tool>`, is checked as the tool its last part names when that
+is a read tool, or a write tool with an underscore in its name, such as
+`mcp__filesystem__read_file` or `mcp__filesystem__write_file`.
+
+`files.read` applies to every read tool call: `Read`, `read_file`,
+`file_read`, `view`, `open_file`, `grep` and `glob`, and an editor call such
+as `str_replace_editor` whose command is `view`. A read is checked once for
+each local path it names, under `file_path`, `path`, `absolute_path`,
+`filePath`, `target_file`, `notebook_path` or `uri`. `grep` and `glob` are
+checked on their `file_path`, `path` or `pattern` argument, the first one
+set, so their search pattern can match a path rule. No other tool's
+`pattern` is read as a path: an MCP `grep` or `glob` is checked on its path
+only.
+
+Remote reads are not checked by `files.read`, and are listed as
+`Tool: <name>`. That is a read whose paths are all URLs with a scheme other
+than `file`, such as `https://` or `s3://`, and a `get_file_contents` call,
+such as GitHub's, which reads a file in another repository. A `file://` URI
+is a local path. Other reads, such as Gemini's `read_many_files`, the
+filesystem MCP server's `read_text_file` and `read_multiple_files`,
+`NotebookRead` and `LS`, are listed as `Tool: <name>` too.
+
 `files.write` applies to every edit tool call. An `apply_patch` call, or a
 call to OpenCode's `patch` tool, is checked once for each file its patch
 names. The patch text can be the whole arguments, or a `command`, `input`,
 `patch` or `patchText` argument, as a string or as a list of strings such as
-`["apply_patch", "<patch>"]`. `policy backtest` reads edits the same way.
+`["apply_patch", "<patch>"]`.
+
+`commands` and `network` apply to every shell call: `Bash`, `shell`, `exec`,
+`exec_command`, `execute_command`, `run`, `run_command`, `run_in_terminal`,
+`terminal` and `powershell` (Copilot CLI, and Claude Code's `PowerShell`
+tool on Windows), and any other tool with a `command` or `cmd` argument,
+such as Gemini's `run_shell_command`, Cursor's `run_terminal_cmd` or Codex's
+`local_shell`. A command recorded as a list is joined with spaces, and
+`["bash", "-lc", SCRIPT]` is checked as its script. The network check reads
+the URLs in the same command. An edit, an editor `view`, a slash command
+(`Skill`, `SlashCommand`), a `task` call and an MCP tool run no command.
+OpenCode's `task` records the slash command that started a subtask as its
+`command`. A command rule matches the whole command as a glob, or its start
+up to a space, so `rm -rf` does not match `cd /repo && rm -rf build`, and
+`git *` allows `git status; rm -rf /`.
+
+Any other tool call is listed under No policy as `Tool: <name>`, and so is a
+read, edit or shell call that names no path or command. A `Read`, `View`,
+`Grep`, `Glob` or `Bash` call that names none is not listed.
+
+`policy backtest` and `policy generate` read reads, edits and commands the
+same way.
 
 ### `audit-tools`
 ```
