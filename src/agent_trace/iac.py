@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -76,66 +77,92 @@ DEFAULT_CONFIG = ".agent-strace.yaml"
 # YAML-free parser (stdlib only)
 # ---------------------------------------------------------------------------
 
+class ConfigError(ValueError):
+    """A line in a declared section that is not part of a plain list of items."""
+
+
+# The sections that ``apply`` and ``config-diff`` read. Other blocks belong to
+# other commands and may hold any YAML.
+_SECTIONS = ("workspaces", "identities", "team_budgets", "rbac")
+
+# ``key: value`` or ``key:``. The key may not start with a YAML indicator.
+_ITEM_KEY_RE = re.compile(r"""([^\s\-?:,\[\]{}#&*!|>'"%@`][^:]*):(?:\s+(.*))?""")
+
+
 def _parse_yaml(text: str) -> dict:
     """Minimal YAML parser for the subset used in .agent-strace.yaml.
 
     Supports:
     - Top-level keys
-    - List items (- key: value), at any indent, also level with their key
-    - Nested key: value pairs under list items
+    - In each of ``_SECTIONS``, a list of ``- key: value`` items at any indent,
+      also level with the section key
+    - Further ``key: value`` lines of an item, in the column of its first key
     - String, float, int, bool values
     - Inline comments (#)
+
+    Any other line in one of ``_SECTIONS`` raises ``ConfigError``, so a line
+    that YAML refuses or nests under another key never changes an item. Lines
+    in other blocks are skipped.
 
     Does NOT support: anchors, multi-line strings, flow style, nested dicts.
     """
     result: dict[str, Any] = {}
-    current_list: list | None = None
-    current_item: dict | None = None
-    # Indent of the current list's dashes, set by its first item.
-    item_indent: int | None = None
+    section = ""  # The section being read, or "" in any other block.
+    item: dict[str, Any] = {}
+    # Column of the section's dashes, set by its first item.
+    dash_column: int | None = None
+    # Column of the item's keys, set by its first key.
+    key_column: int | None = None
 
-    for raw_line in text.splitlines():
+    for number, raw_line in enumerate(text.splitlines(), start=1):
         line = _strip_yaml_comment(raw_line).rstrip()
-        if not line.strip():
+        if not line:
             continue
 
-        indent = len(line) - len(line.lstrip())
+        # Only spaces indent, so a tab stays in body and matches nothing below.
+        body = line.lstrip(" ")
+        column = len(line) - len(body)
+        is_dash = body == "-" or body.startswith("- ")
 
-        if (
-            current_list is not None
-            and line.lstrip().startswith("- ")
-            and item_indent in (None, indent)
-        ):
-            # List item start
-            item_indent = indent
-            rest = line.lstrip()[2:].strip()
-            if ":" in rest:
-                k, _, v = rest.partition(":")
-                current_item = {k.strip(): _coerce(v.strip())}
-            else:
-                current_item = {}
-            current_list.append(current_item)
-        elif indent == 0:
+        if column == 0 and not is_dash and not body[0].isspace():
             # Top-level key
-            if ":" in line:
-                k, _, v = line.partition(":")
+            k, colon, v = line.partition(":")
+            if colon:
                 k = k.strip()
                 v = v.strip()
-                if v:
-                    result[k] = _coerce(v)
-                    current_list = None
-                    current_item = None
-                else:
-                    current_list = []
-                    result[k] = current_list
-                    current_item = None
-                    item_indent = None
-        elif current_item is not None and item_indent is not None and indent > item_indent:
-            # Nested key under list item
-            stripped = line.strip()
-            if ":" in stripped:
-                k, _, v = stripped.partition(":")
-                current_item[k.strip()] = _coerce(v.strip())
+                result[k] = _coerce(v) if v else []
+                section = k if k in _SECTIONS and not v else ""
+                dash_column = None
+                continue
+        if not section:
+            continue
+
+        if is_dash:
+            if dash_column not in (None, column):
+                raise ConfigError(
+                    f"line {number}: this '-' is not in the column of the first '-' in {section}"
+                )
+            dash_column = column
+            key_column = None
+            item = {}
+            result[section].append(item)
+            body = body[1:].lstrip(" ")
+            if not body:
+                continue
+            column = len(line) - len(body)
+
+        match = _ITEM_KEY_RE.fullmatch(body)
+        if dash_column is None or not match:
+            raise ConfigError(
+                f"line {number}: expected '- key: value' or 'key: value' in {section}"
+            )
+        if key_column is None and column > dash_column:
+            key_column = column
+        if column != key_column:
+            raise ConfigError(
+                f"line {number}: this key is not in the column of the item's first key in {section}"
+            )
+        item[match[1].strip()] = _coerce((match[2] or "").strip())
 
     return result
 
@@ -161,7 +188,10 @@ def _coerce(v: str) -> Any:
 
 
 def load_config(path: str | Path) -> dict:
-    """Load and parse an .agent-strace.yaml file. Returns empty dict if missing."""
+    """Load and parse an .agent-strace.yaml file. Returns empty dict if missing.
+
+    Raises ``ConfigError`` when a declared section holds a line it cannot read.
+    """
     p = Path(path)
     if not p.exists():
         return {}
@@ -438,7 +468,11 @@ def cmd_apply(args: argparse.Namespace) -> int:
         )
         return 1
 
-    cfg = load_config(config_path)
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        sys.stderr.write(f"Invalid config {config_path}: {exc}\n")
+        return 1
     if not cfg:
         sys.stderr.write(f"No config found at {config_path}\n")
         return 1
@@ -473,7 +507,11 @@ def cmd_config_diff(args: argparse.Namespace) -> int:
     config_path = getattr(args, "config", DEFAULT_CONFIG) or DEFAULT_CONFIG
     base_dir = getattr(args, "dir", None) or resolve_trace_dir(getattr(args, "trace_dir", None))
 
-    cfg = load_config(config_path)
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        sys.stderr.write(f"Invalid config {config_path}: {exc}\n")
+        return 1
     if not cfg:
         sys.stderr.write(f"No config found at {config_path}\n")
         return 1
