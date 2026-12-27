@@ -167,9 +167,12 @@ The rules also apply to the exported session metadata. In `attribution`,
 `actor_id`, `engineer_id`, `user_id`, `git_author`, and `os_user` are
 replaced with `<user>`, `git_author_email` with `<email>`, and `hostname`
 with `<hostname>`. Empty and null fields are preserved. Elsewhere, in events
-and metadata, home paths, user names and hostnames are matched against the
-machine that runs the export, so a session recorded on another machine can
-keep them, for example in `working_dir`.
+and metadata, the same recorded values are replaced as whole words (the host
+name in any case, the others as recorded), and `/Users/<os_user>` and
+`/home/<os_user>` become `~`, so it does not matter
+which machine runs the export. Values shorter than 3 characters are only
+replaced in `attribution` and in those two paths. Home paths, user names and
+hostnames of the machine that runs the export are replaced too.
 
 Add custom patterns via `.agent-strace/anonymize.yaml`:
 
@@ -330,7 +333,7 @@ at once, for example a hook and a CLI command:
 
 | File | Contents |
 |---|---|
-| `~/.agent-strace/auth.json` | Per-server CLI tokens from `agent-strace auth login` |
+| `~/.agent-strace/auth.json` | Per-server CLI tokens from the deprecated `agent-strace auth login`. Only the deprecated `auth` commands read it, and `login` does not move its tokens to `push.json`. An existing file is left in place and is safe to delete |
 | `~/.agent-strace/push.json` | This machine's collector key and project choices from `agent-strace login`, mode `0600`, lock wait 2 s |
 | `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, current analytics session, and whether the research invite was shown (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |
 | `.agent-traces/rbac.json` | RBAC assignments |

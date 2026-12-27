@@ -42,7 +42,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import math
 import os
 import re
 import sys
@@ -69,6 +68,7 @@ from .global_scope import (
     user_scope_skip_reason,
 )
 from .models import (
+    MAX_EVENT_DEPTH,
     EventType,
     SessionMeta,
     TraceEvent,
@@ -506,6 +506,9 @@ def _get_remote_endpoint() -> str:
 
 def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
     """Write an event to local store or remote collector, depending on env."""
+    if event.nests_too_deep():
+        # Its data object is level 2. Only what the store would refuse is cut.
+        _cut_deep_values(event.data, depth=2, limit=MAX_EVENT_DEPTH)
     metadata_only = _HOOK_METADATA_ONLY.get()
     if metadata_only:
         event.data, omitted = metadata_only_data(event.data)
@@ -900,15 +903,60 @@ def _clear_pending_calls(store: TraceStore, session_id: str, provider: str = "cl
                 _write_pending_calls(kept, provider, path=shared)
 
 
+# The deepest a hook payload may nest, the payload object being level 1. The
+# redactor, repr and json.dumps recurse, and on 3.12 and later json.loads
+# parses text far deeper than they can, so deeper values are cut as soon as
+# the payload is read. _write_event then cuts an event that still nests more
+# than MAX_EVENT_DEPTH levels, the most the store writes, to that depth.
+_MAX_PAYLOAD_DEPTH = 2 * MAX_EVENT_DEPTH
+# Stands in for each object or array that is cut.
+NESTED_TOO_DEEPLY = "[NESTED TOO DEEPLY]"
+
+
+def _cut_deep_values(node: dict | list, depth: int = 1, limit: int = _MAX_PAYLOAD_DEPTH) -> None:
+    """Replace each object or array nested too deeply with NESTED_TOO_DEEPLY.
+
+    That is each one deeper than ``limit`` levels, ``node`` being level
+    ``depth``. ``node`` is changed in place. The walk uses a stack, not
+    recursion.
+    """
+    stack: list[tuple[Any, int]] = [(node, depth)]
+    while stack:
+        node, depth = stack.pop()
+        for slot, child in node.items() if isinstance(node, dict) else enumerate(node):
+            if isinstance(child, (dict, list)):
+                if depth < limit:
+                    stack.append((child, depth + 1))
+                else:
+                    node[slot] = NESTED_TOO_DEEPLY
+
+
 def _read_stdin() -> dict:
-    """Read JSON from stdin (provided by Claude Code)."""
+    """Read the hook payload, a JSON object, from stdin.
+
+    Input that is empty, that stdin cannot decode or that is not JSON reads
+    as an empty payload, and so does JSON that json.loads cannot parse (too
+    deep, or an integer with more digits than int() reads) or that is not an
+    object. Each object or array nested more than _MAX_PAYLOAD_DEPTH levels
+    becomes NESTED_TOO_DEEPLY, and _write_event cuts an event that still
+    nests too deeply to store, so the event records the rest of the payload.
+    """
+    if sys.stdin is None:
+        # Python sets it to None when the hook runs with stdin closed.
+        return {}
     try:
         data = sys.stdin.read()
         if not data.strip():
             return {}
-        return json.loads(data)
-    except (json.JSONDecodeError, OSError):
+        payload = json.loads(data)
+    except (ValueError, RecursionError, OSError):
         return {}
+    if not isinstance(payload, dict):
+        # _normalise_payload copies the payload with dict(), which raises
+        # for most other values and turns a list of pairs into an object.
+        return {}
+    _cut_deep_values(payload)
+    return payload
 
 
 def _should_redact() -> bool:
@@ -1473,10 +1521,9 @@ def _opencode_model_request(data: dict) -> dict:
     if usage is not None:
         data["token_usage"] = usage
     cost = data.get("cost")
-    if (
-        isinstance(cost, (int, float)) and not isinstance(cost, bool)
-        and math.isfinite(cost) and cost >= 0
-    ):
+    # usable_number, not math.isfinite: an int too large for a float raises
+    # OverflowError there, before the hook's handlers catch errors.
+    if usable_number(cost) is not None:
         data["cost_usd"] = cost
     error = data.get("error")
     if isinstance(error, dict):
