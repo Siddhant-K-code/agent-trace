@@ -788,10 +788,13 @@ To run a fixture:
     - `json` matches the body; `ndjson` matches the list of non-empty body
       lines, each parsed as JSON. Each line must also have `event_type`,
       `event_id` and `timestamp`, and name no member twice in any object.
-    - A `200` answer to `GET /sessions` or `GET /sessions/<id>` is JSON that
-      names no member twice in any object, whether or not the step gives
-      `json`. Any other `application/json` answer that repeats a name, or is
-      not JSON, gets a warning, not a failure; the other checks still apply.
+    - A `200` answer to `GET /sessions` or `GET /sessions/<id>`, with or
+      without one trailing `/`, is JSON that names no member twice in any
+      object, whether or not the step gives `json`. Any other
+      `application/json` answer that repeats a name, or is not JSON, gets a
+      warning, not a failure; the other checks still apply.
+      `GET /sessions/<id>/events` answers NDJSON, whose lines the check above
+      covers, so a JSON answer there only warns.
     - With `"status_only": true`, check only `status` and skip steps 4 and 5. The
       step tests a framing error or a size limit that the receiver's HTTP
       stack may refuse in its own format (see [Transport](#transport)); a reply with the envelope

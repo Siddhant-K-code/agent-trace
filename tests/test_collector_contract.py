@@ -2159,10 +2159,12 @@ class TestOptionalRefusals(unittest.TestCase):
             "such as `2.1`",
             "Each line must also have `event_type`, `event_id` and `timestamp`, and name no"
             " member twice in any object.",
-            "- A `200` answer to `GET /sessions` or `GET /sessions/<id>` is JSON that names no"
-            " member twice in any object, whether or not the step gives `json`. Any other"
-            " `application/json` answer that repeats a name, or is not JSON, gets a warning, not a"
-            " failure; the other checks still apply.",
+            "- A `200` answer to `GET /sessions` or `GET /sessions/<id>`, with or without one"
+            " trailing `/`, is JSON that names no member twice in any object, whether or not the"
+            " step gives `json`. Any other `application/json` answer that repeats a name, or is not"
+            " JSON, gets a warning, not a failure; the other checks still apply."
+            " `GET /sessions/<id>/events` answers NDJSON, whose lines the check above covers, so a"
+            " JSON answer there only warns.",
             "| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse),"
             " sorted and fixed for version 1:",
         ):
@@ -2558,11 +2560,19 @@ class _JsonStub(BaseHTTPRequestHandler):
         ("GET", "/sessions/nested"): (200, '{"session_id":"s","attribution":{"user":"u","user":"v"}}'),
         ("GET", "/sessions"): (200, '[{"session_id":"s"},{"session_id":"t","session_id":"t"}]'),
         ("GET", "/sessions/not-json"): (200, "{"),
+        # A receiver treats one trailing / as absent (see Transport).
+        ("GET", "/sessions/repeated/"): (200, '{"session_id":"s","agent_name":"a","agent_name":"b"}'),
         # Answers that are not session reads: an error envelope, even from a
         # session's path, another GET and a POST answer.
         ("GET", "/sessions/whole-error"): (404, _ENVELOPE % ""),
         ("GET", "/sessions/in-an-error"): (404, _ENVELOPE % '"message":"n",'),
         ("GET", "/health"): (200, '{"status":"ok","status":"ok"}'),
+        ("GET", "/not-json"): (200, "{"),
+        # A session's events are NDJSON lines, which the NDJSON check covers,
+        # so a JSON answer there is not a session read.
+        ("GET", "/sessions/s/events"): (200, '{"session_id":"s","session_id":"s"}'),
+        # Nor is any status but 200.
+        ("GET", "/sessions/partial"): (206, '{"session_id":"s","session_id":"s"}'),
         ("POST", "/sessions"): (200, '{"session_id":"s","status":"ok","status":"ok"}'),
     }
 
@@ -2611,11 +2621,15 @@ class TestReadBackRule(unittest.TestCase):
             ("GET", "/sessions/nested"): ("fails", repeats([(("attribution", "user"), ["u", "v"])])),
             ("GET", "/sessions"): ("fails", repeats([((1, "session_id"), ["t", "t"])])),
             ("GET", "/sessions/not-json"): ("fails", not_json),
+            ("GET", "/sessions/repeated/"): ("fails", repeats([(("agent_name",), ["a", "b"])])),
             ("GET", "/sessions/whole-error"): ("passes", None),
             # Every other JSON answer should name each member once, so a
             # repeat there warns and the step passes.
             ("GET", "/sessions/in-an-error"): ("warns", repeats([(("error", "message"), ["m", "n"])])),
             ("GET", "/health"): ("warns", repeats([(("status",), ["ok", "ok"])])),
+            ("GET", "/not-json"): ("warns", not_json),
+            ("GET", "/sessions/s/events"): ("warns", repeats([(("session_id",), ["s", "s"])])),
+            ("GET", "/sessions/partial"): ("warns", repeats([(("session_id",), ["s", "s"])])),
             ("POST", "/sessions"): ("warns", repeats([(("status",), ["ok", "ok"])])),
         }
         self.assertEqual(set(_JsonStub.BODIES), set(expected))
