@@ -1333,6 +1333,7 @@ def _is_write(event: TraceEvent) -> bool:
 def assess_validation(
     sessions: Sequence[_Session], ci: CIResult | None = None, *,
     changed_files: Sequence[str] | None = None, external: ExternalEvidence | None = None,
+    root: str = "",
 ) -> Finding:
     """Grade the test and check runs in the sessions.
 
@@ -1341,7 +1342,7 @@ def assess_validation(
     :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
     """
     index = _SuffixIndex(changed_files or ())
-    independence = Independence(index.ending_with)
+    independence = Independence(index.ending_with, root)
     finding, runs, claim, tool_calls = _validation(sessions, independence=independence)
     finding = apply_crosscheck(
         finding, runs, claim, tool_calls=tool_calls, ci=ci,
@@ -2690,7 +2691,10 @@ def build_report(
         _with_numeric(
             _with_pr_files(scope, sessions, changed_files, linked, branch), sessions, threshold.numeric_paths,
         ),
-        assess_validation(sessions, ci, changed_files=changed_files, external=external),
+        assess_validation(
+            sessions, ci, changed_files=changed_files, external=external,
+            root=_checkout_for(changed_files, ".").root if changed_files else "",
+        ),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
     )

@@ -197,7 +197,13 @@ same-extension code in the corresponding package. Matching does not trace import
 
 When a session runs below the repository root, a recorded path such as
 `src/x.test.ts` counts as `packages/api/src/x.test.ts` if that is the only
-changed path with that suffix. Ambiguous suffixes keep their recorded paths.
+changed path with that suffix. If several packages have the same suffix,
+the session's working directory inside the checkout selects the changed file.
+For example, a run from `packages/api` counts the API test once and leaves
+the corresponding test in `packages/web` unknown. If the resolved path is
+absent from the change, the ambiguous record adds no file. With no known
+checkout or working directory, or a directory outside this checkout, the
+recorded path is kept.
 
 Run evidence comes from pytest result lines, a single explicit
 successful pytest file target, or Jest/Vitest file results. A broad command
