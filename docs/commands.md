@@ -1561,8 +1561,10 @@ keeps the confirmed `seq` for each endpoint and session;
   not be allowed to send to it.` only when at least one session got a 403,
   every session `push` tried to send got one, and no session was uploaded,
   up to date, streamed (see below), left out (in a project not turned on in
-  `push.json`, or one `push` cannot read) or held back (sent with another
-  tier, or with metadata rules this version does not use).
+  `push.json`, one `push` cannot read, or one the collector contract says a
+  client does not send, such as one whose ID or `tenant_id` the contract
+  does not accept) or held back (sent with another tier, or with metadata
+  rules this version does not use).
 
 One session that fails does not stop the others. A failed session stays
 `sending` in the ledger with its error code, and the next run sends it again.
