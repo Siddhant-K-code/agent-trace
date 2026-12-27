@@ -6,6 +6,7 @@ import http.client
 import json
 import math
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -25,6 +26,7 @@ from agent_trace.hooks import handle_session_end, handle_session_start
 from agent_trace.integrations._base import emit
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.server import (
+    DEFAULT_MAX_BODY_BYTES,
     CollectorHandler,
     _make_handler,
     cmd_server,
@@ -1906,6 +1908,792 @@ class TestSessionMetaIsStrictJson(unittest.TestCase):
                     CollectorClientError, "^collector returned invalid session metadata$"
                 ):
                     CollectorClient(base, self.KEY).list_sessions()
+
+
+# ---------------------------------------------------------------------------
+# The request body limit
+# ---------------------------------------------------------------------------
+
+_LIMIT = 4096
+_BAD_LENGTH = {
+    "error": "invalid Content-Length: send one header with the body length in decimal digits"
+}
+_NO_LENGTH = {
+    "error": "Content-Length required: send the body with a Content-Length header"
+}
+_TRANSFER_ENCODING = {
+    "error": "Transfer-Encoding is not supported: send the body with a Content-Length header"
+}
+_SHORT_BODY = {"error": "request body ended before Content-Length bytes arrived"}
+
+
+def _too_large(limit):
+    return {
+        "error": (
+            f"request body too large: this collector accepts at most {limit} bytes "
+            "(set with --max-body-bytes)"
+        )
+    }
+
+
+def _raw_post(port, path, headers, body=b"", *, end_body=False):
+    """POST with exactly these header lines and return (status, reply JSON).
+
+    The reply is read to the end of the connection, so a server that leaves
+    the connection open, or waits for a body that is never sent, fails the
+    test with a timeout. *body* is sent as is, whatever the headers say. With
+    *end_body*, the write side is shut after it, so the server sees the body
+    end while it can still reply.
+    """
+    head = f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+    head += "".join(f"{name}: {value}\r\n" for name, value in headers)
+    raw = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(head.encode("latin-1") + b"\r\n" + body)
+        if end_body:
+            sock.shutdown(socket.SHUT_WR)
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            raw += chunk
+    status_line, _, rest = raw.partition(b"\r\n")
+    _, _, payload = rest.partition(b"\r\n\r\n")
+    return int(status_line.split()[1]), json.loads(payload)
+
+
+def _padded_events_body(session_id, size):
+    """Return one event line for *session_id* padded with blank lines to *size* bytes."""
+    line = _event_body(session_id)
+    return line + b"\n" * (size - len(line))
+
+
+class _BodyLimitCase(unittest.TestCase):
+    """A collector on 127.0.0.1 that reads POST bodies up to _LIMIT bytes."""
+
+    protocol_version = "HTTP/1.0"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = TraceStore(tmp.name)
+        handler = _make_handler(self.store, threading.Lock(), max_body_bytes=_LIMIT)
+        handler.protocol_version = self.protocol_version
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        self.port = server.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def stored(self):
+        return sorted(meta.session_id for meta in self.store.list_sessions())
+
+
+class TestRequestBodyLimit(_BodyLimitCase):
+    def test_a_body_at_the_limit_is_stored(self):
+        body = _padded_events_body("atlimit", _LIMIT)
+        self.assertEqual(len(body), _LIMIT)
+        status, reply = _post(f"{self.base}/events", body, "application/x-ndjson")
+        self.assertEqual((status, json.loads(reply)), (200, {"accepted": 1, "errors": 0}))
+        self.assertEqual(self.stored(), ["atlimit"])
+
+    def test_session_meta_at_the_limit_is_stored(self):
+        meta = _session_body("metalimit")
+        body = meta + b" " * (_LIMIT - len(meta))
+        status, _ = _post(f"{self.base}/sessions", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.stored(), ["metalimit"])
+
+    def test_expect_100_continue_gets_the_refusal_and_no_100(self):
+        # http.server answers Expect: 100-continue itself only on an HTTP/1.1
+        # handler, inside parse_request, before the Origin, --auth-key and
+        # body checks in do_POST. setUp runs every collector in this class as
+        # HTTP/1.0, so check that the real handler is HTTP/1.0 too.
+        self.assertEqual(CollectorHandler.protocol_version, "HTTP/1.0")
+        # _raw_post reads the first status line, so a 100 Continue before
+        # the 413 fails here.
+        headers = [("Content-Length", str(_LIMIT + 1)), ("Expect", "100-continue")]
+        reply = _raw_post(self.port, "/events", headers)
+        self.assertEqual(reply, (413, _too_large(_LIMIT)))
+        self.assertEqual(self.stored(), [])
+
+    def test_one_byte_over_the_limit_gets_413_before_the_body_is_sent(self):
+        # Nothing after the headers is sent, so a server that tried to read
+        # the body would wait for it and _raw_post would time out.
+        for path in ("/events", "/sessions", "/no-such-route"):
+            with self.subTest(path=path):
+                reply = _raw_post(self.port, path, [("Content-Length", str(_LIMIT + 1))])
+                self.assertEqual(reply, (413, _too_large(_LIMIT)))
+        self.assertEqual(self.stored(), [])
+
+    def test_a_huge_length_gets_413(self):
+        # int() refuses a string of more than 4300 digits, so these must be
+        # judged by their digit count.
+        for value in (str(2 ** 64), "9" * 5000, "0" * 5000 + str(_LIMIT + 1)):
+            with self.subTest(digits=len(value)):
+                reply = _raw_post(self.port, "/events", [("Content-Length", value)])
+                self.assertEqual(reply, (413, _too_large(_LIMIT)))
+
+    def test_leading_zeros_and_blanks_around_the_length_are_accepted(self):
+        body = _event_body("zeros")
+        for value in ("0" * 5000 + str(len(body)), f" {len(body)} \t"):
+            with self.subTest(value=value[-8:]):
+                reply = _raw_post(self.port, "/events", [("Content-Length", value)], body)
+                self.assertEqual(reply, (200, {"accepted": 1, "errors": 0}))
+        self.assertEqual(self.stored(), ["zeros"])
+
+    def test_a_length_that_is_not_digits_gets_400(self):
+        # int() reads "+5", "5_0" and " 5" as numbers. The old reader then
+        # waited for a body that is never sent here.
+        for value in ("abc", "-1", "+5", "5_0", "0x10", "1.5", "1e3", "", "5, 5", "\xb2"):
+            with self.subTest(value=value):
+                reply = _raw_post(self.port, "/events", [("Content-Length", value)])
+                self.assertEqual(reply, (400, _BAD_LENGTH))
+        self.assertEqual(self.stored(), [])
+
+    def test_two_lengths_get_400_even_when_they_agree(self):
+        body = _event_body("twolengths")
+        headers = [("Content-Length", str(len(body)))] * 2
+        self.assertEqual(_raw_post(self.port, "/events", headers), (400, _BAD_LENGTH))
+        self.assertEqual(self.stored(), [])
+
+    def test_a_post_without_a_length_gets_411(self):
+        for path in ("/events", "/sessions"):
+            with self.subTest(path=path):
+                self.assertEqual(_raw_post(self.port, path, []), (411, _NO_LENGTH))
+
+    def test_transfer_encoding_gets_411_with_or_without_a_length(self):
+        for headers in (
+            [("Transfer-Encoding", "chunked")],
+            [("Transfer-Encoding", "chunked"), ("Content-Length", "5")],
+            [("Content-Length", "5"), ("Transfer-Encoding", "gzip, chunked")],
+            [("transfer-encoding", "identity")],
+        ):
+            with self.subTest(headers=headers):
+                reply = _raw_post(self.port, "/events", headers)
+                self.assertEqual(reply, (411, _TRANSFER_ENCODING))
+
+    def test_a_chunked_event_is_not_stored(self):
+        line = _event_body("chunked")
+        body = b"%x\r\n%s\r\n0\r\n\r\n" % (len(line), line)
+        reply = _raw_post(self.port, "/events", [("Transfer-Encoding", "chunked")], body)
+        self.assertEqual(reply, (411, _TRANSFER_ENCODING))
+        self.assertEqual(self.stored(), [])
+
+    def test_a_body_that_ends_early_gets_400_and_stores_nothing(self):
+        # The complete event line in front is not stored either.
+        body = _event_body("early") + b'{"session_id": "early'
+        reply = _raw_post(
+            self.port, "/events", [("Content-Length", str(len(body) + 50))],
+            body, end_body=True,
+        )
+        self.assertEqual(reply, (400, _SHORT_BODY))
+        self.assertEqual(self.stored(), [])
+
+    def test_auth_and_origin_are_still_checked_first(self):
+        handler = _make_handler(
+            self.store, threading.Lock(), auth_key=_RULE_KEY, max_body_bytes=_LIMIT
+        )
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        over = ("Content-Length", str(_LIMIT + 1))
+        self.assertEqual(_raw_post(port, "/events", [over])[0], 401)
+        self.assertEqual(
+            _raw_post(port, "/events", [over, ("Origin", "https://attacker.test")]),
+            (403, json.loads(_ORIGIN_REFUSED)),
+        )
+        self.assertEqual(
+            _raw_post(port, "/events", [over, ("Authorization", f"Bearer {_RULE_KEY}")]),
+            (413, _too_large(_LIMIT)),
+        )
+
+    def test_the_hook_sender_reports_a_refused_event(self):
+        event = TraceEvent(
+            event_type=EventType.TOOL_CALL,
+            session_id="toobig",
+            data={"tool_name": "Write", "arguments": {"content": "x" * (2 * _LIMIT)}},
+        )
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.assertFalse(send_event_to_endpoint(event, self.base))
+        self.assertIn("[agent-strace] remote send failed", err.getvalue())
+        self.assertEqual(self.stored(), [])
+
+
+class TestBodyRefusalsCloseKeepAliveConnections(_BodyLimitCase):
+    """An HTTP/1.1 handler keeps a connection open, so only the refusal closes it."""
+
+    protocol_version = "HTTP/1.1"
+
+    def test_an_accepted_body_leaves_the_connection_open(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        sockets = []
+        for session_id in ("keptone", "kepttwo"):
+            conn.request("POST", "/events", _event_body(session_id))
+            response = conn.getresponse()
+            self.assertEqual((response.status, response.will_close), (200, False))
+            response.read()
+            sockets.append(conn.sock)
+        self.assertIs(sockets[0], sockets[1])
+        self.assertEqual(self.stored(), ["keptone", "kepttwo"])
+
+    def test_each_refusal_closes_the_connection(self):
+        # _raw_post reads to the end of the connection and times out on one
+        # left open, as this handler would leave it without the refusal.
+        keep_alive = ("Connection", "keep-alive")
+        for headers, status in (
+            ([("Content-Length", str(_LIMIT + 1))], 413),
+            ([("Content-Length", "abc")], 400),
+            ([], 411),
+            ([("Transfer-Encoding", "chunked")], 411),
+        ):
+            with self.subTest(headers=headers):
+                reply = _raw_post(self.port, "/events", [*headers, keep_alive])
+                self.assertEqual(reply[0], status)
+
+
+class TestMaxBodyBytesFlag(unittest.TestCase):
+    """--max-body-bytes and AGENT_STRACE_MAX_BODY_BYTES through the parser and cmd_server."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.storage = tmp.name
+
+    def _run(self, argv, env=None):
+        """Run cmd_server with run_server mocked; return (rc, stderr, run)."""
+        args = build_parser().parse_args(["server", "--storage", self.storage, *argv])
+        err = io.StringIO()
+        with mock.patch.dict(os.environ), \
+                mock.patch("agent_trace.server.run_server") as run, \
+                redirect_stderr(err):
+            os.environ.pop("AGENT_STRACE_AUTH_KEY", None)
+            os.environ.pop("AGENT_STRACE_MAX_BODY_BYTES", None)
+            os.environ.update(env or {})
+            rc = cmd_server(args)
+        return rc, err.getvalue(), run
+
+    def test_the_default_is_16_mib(self):
+        self.assertEqual(DEFAULT_MAX_BODY_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(CollectorHandler._max_body_bytes, DEFAULT_MAX_BODY_BYTES)
+        store, _ = _make_store()
+        self.assertEqual(
+            _make_handler(store, threading.Lock())._max_body_bytes, DEFAULT_MAX_BODY_BYTES
+        )
+        rc, err, run = self._run([])
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(run.call_args.kwargs["max_body_bytes"], DEFAULT_MAX_BODY_BYTES)
+
+    def test_the_default_holds_a_default_watch_batch_of_the_largest_tool_results(self):
+        from agent_trace.capture_settings import MAX_CHARS
+        from agent_trace.watch import StreamConfig
+
+        # JSON writes a character outside the BMP as two 6-byte \u escapes,
+        # the most bytes any character takes.
+        output = "\U0001F600" * MAX_CHARS
+        events = [
+            TraceEvent(
+                event_type=EventType.TOOL_RESULT,
+                session_id="batch",
+                data={"tool_name": "Bash", "output": output},
+            )
+            for _ in range(StreamConfig().batch_size)
+        ]
+        body = "\n".join(event.to_json() for event in events).encode("utf-8")
+        self.assertGreater(len(body), 12 * MAX_CHARS * len(events))
+        self.assertLess(len(body), DEFAULT_MAX_BODY_BYTES)
+
+    def test_the_flag_and_the_env_var_set_the_limit(self):
+        env = "AGENT_STRACE_MAX_BODY_BYTES"
+        for argv, environ, expected in (
+            (["--max-body-bytes", "100"], {}, 100),
+            (["--max-body-bytes", "007"], {}, 7),
+            ([], {env: "200"}, 200),
+            ([], {env: " 300 "}, 300),
+            ([], {env: ""}, DEFAULT_MAX_BODY_BYTES),
+            # The flag wins, as --auth-key does over AGENT_STRACE_AUTH_KEY.
+            (["--max-body-bytes", "100"], {env: "200"}, 100),
+            (["--max-body-bytes", "100"], {env: "not-a-number"}, 100),
+        ):
+            with self.subTest(argv=argv, environ=environ):
+                rc, err, run = self._run(argv, environ)
+                self.assertEqual((rc, err), (0, ""))
+                self.assertEqual(run.call_args.kwargs["max_body_bytes"], expected)
+
+    def test_values_that_are_not_a_positive_whole_number_exit_2(self):
+        for value in (
+            "0", "000", "-1", "abc", "1.5", "1e6", "16M", "+5", "5_000", "", " ", "9" * 19,
+        ):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    build_parser().parse_args(["server", "--max-body-bytes", value])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("argument --max-body-bytes: invalid byte count", err.getvalue())
+
+    def test_a_bad_env_value_stops_the_start(self):
+        for value in ("0", "abc", "16M", "-5"):
+            with self.subTest(value=value):
+                rc, err, run = self._run([], {"AGENT_STRACE_MAX_BODY_BYTES": value})
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    err,
+                    f"Error: AGENT_STRACE_MAX_BODY_BYTES: invalid byte count {value!r}: "
+                    "give a whole number of bytes above 0, such as 33554432 for 32 MiB\n",
+                )
+                run.assert_not_called()
+
+    def test_the_flag_changes_the_limit_of_a_running_server(self):
+        args = build_parser().parse_args([
+            "server", "--port", "0", "--host", "127.0.0.1",
+            "--storage", self.storage, "--max-body-bytes", "300",
+        ])
+        servers = []
+        started = threading.Event()
+
+        class RecordingServer(HTTPServer):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                servers.append(self)
+                started.set()
+
+        stderr = io.StringIO()
+        for patcher in (
+            mock.patch("agent_trace.server.HTTPServer", RecordingServer),
+            mock.patch.dict(os.environ),
+            mock.patch("sys.stderr", stderr),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop("AGENT_STRACE_AUTH_KEY", None)
+        os.environ["AGENT_STRACE_MAX_BODY_BYTES"] = "100000"
+        thread = threading.Thread(target=cmd_server, args=(args,), daemon=True)
+        thread.start()
+        self.assertTrue(started.wait(5))
+        server = servers[0]
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+
+        self.assertEqual(
+            _raw_post(port, "/events", [("Content-Length", "301")]), (413, _too_large(300))
+        )
+        body = _padded_events_body("flagged", 300)
+        status, reply = _post(f"http://127.0.0.1:{port}/events", body, "application/x-ndjson")
+        self.assertEqual((status, json.loads(reply)), (200, {"accepted": 1, "errors": 0}))
+        self.assertTrue(TraceStore(self.storage).session_exists("flagged"))
+        self.assertIn("[agent-strace server] max body: 300 bytes per POST\n", stderr.getvalue())
+
+
+# ---------------------------------------------------------------------------
+# Wire contract: request IDs, contract version and the error envelope
+# ---------------------------------------------------------------------------
+
+def _contract_request(port, method, path, headers=None, body=None):
+    """Send one request; return (status, headers, parsed JSON body or bytes)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        raw = response.read()
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = raw
+        return response.status, response.headers, parsed
+    finally:
+        conn.close()
+
+
+class TestRequestIdHelpers(unittest.TestCase):
+    def test_request_id_from_echoes_one_usable_value(self):
+        from agent_trace.server import request_id_from
+
+        for value in ("a", "req-1", "4bf92f35-77b3-4da6-a3ce-929d0e0e4736",
+                      "abc.DEF_123:x/y+z=", "r" * 128, " padded\t"):
+            with self.subTest(value=value):
+                self.assertEqual(request_id_from([value]), value.strip(" \t"))
+        for values in ([], [""], ["r" * 129], ["has space"], ["quote\""],
+                       ["café"], ["a", "b"], ["semi;colon"],
+                       ["abc\n"], ["abc\r"], ["abc\r\nSet-Cookie: x=1"], ["abc\x85"],
+                       ["abc\x00"], ["abc\u2028"]):
+            with self.subTest(values=values):
+                self.assertEqual(request_id_from(values), "")
+
+    def test_no_line_breaks_refuses_cr_and_lf(self):
+        from agent_trace.server import _no_line_breaks
+
+        for value in ("abc", "", "4bf92f35-77b3-4da6-a3ce-929d0e0e4736", "a b\x85"):
+            with self.subTest(value=value):
+                self.assertEqual(_no_line_breaks(value), value)
+        for value in ("a\rb", "a\nb", "abc\r\nSet-Cookie: x=1", "\n", "\r"):
+            with self.subTest(value=value):
+                self.assertEqual(_no_line_breaks(value), "")
+
+    def test_new_request_id_is_32_hex_and_unique(self):
+        from agent_trace.server import new_request_id, request_id_from
+
+        first, second = new_request_id(), new_request_id()
+        self.assertRegex(first, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(first, second)
+        self.assertEqual(request_id_from([first]), first)
+
+    def test_contract_version_from(self):
+        from agent_trace.server import CONTRACT_VERSION, contract_version_from
+
+        self.assertEqual(contract_version_from(["1"]), 1)
+        self.assertEqual(contract_version_from([" 1 "]), 1)
+        self.assertEqual(contract_version_from(["2"]), CONTRACT_VERSION)
+        for values in ([], ["0"], [""], ["v1"], ["1.0"], ["-1"], ["٣"],
+                       ["1", "1"], ["1234567"]):
+            with self.subTest(values=values):
+                self.assertEqual(contract_version_from(values), 0)
+
+
+class _ContractServerCase(unittest.TestCase):
+    """A collector with a key and the dashboard, and helpers for its replies."""
+
+    KEY = "ast_" + "ab" * 16
+
+    def setUp(self):
+        self.store, self.tmpdir = _make_store()
+        server = HTTPServer(
+            ("127.0.0.1", 0),
+            _make_handler(self.store, threading.Lock(), auth_key=self.KEY, dashboard=True),
+        )
+        self.port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.auth = {"Authorization": f"Bearer {self.KEY}"}
+        self.contract = {**self.auth, "Agent-Strace-Contract": "1"}
+
+    def request(self, method, path, headers=None, body=None):
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            return _contract_request(self.port, method, path, headers, body)
+
+    def assert_envelope(self, reply, status, code, message=None):
+        got_status, headers, body = reply
+        self.assertEqual(got_status, status)
+        self.assertEqual(set(body), {"error"})
+        self.assertEqual(set(body["error"]), {"code", "message", "request_id"})
+        self.assertEqual(body["error"]["code"], code)
+        self.assertEqual(body["error"]["request_id"], headers["X-Request-Id"])
+        if message is not None:
+            self.assertEqual(body["error"]["message"], message)
+
+
+class TestContractHeadersAndErrors(_ContractServerCase):
+    """Every response carries a request ID; errors use the envelope on request."""
+
+    def test_every_route_echoes_the_request_id_and_names_the_contract(self):
+        session = SessionMeta(session_id="contractseed", agent_name="probe")
+        self.store.create_session(session)
+        for method, path in (
+            ("GET", "/health"), ("GET", "/sessions"), ("GET", "/sessions/contractseed"),
+            ("GET", "/sessions/contractseed/events"), ("GET", "/"),
+            ("GET", "/api/sessions"), ("GET", "/no-such-route"),
+        ):
+            with self.subTest(path=path):
+                status, headers, _ = self.request(
+                    method, path, {**self.auth, "X-Request-Id": "probe-42"}
+                )
+                self.assertIn(status, (200, 404))
+                self.assertEqual(headers.get_all("X-Request-Id"), ["probe-42"])
+                self.assertEqual(headers["Agent-Strace-Contract"], "1")
+
+    def test_a_missing_or_unusable_request_id_is_replaced(self):
+        seen = set()
+        for headers in ({}, {"X-Request-Id": "has space"}, {"X-Request-Id": "r" * 129}):
+            with self.subTest(headers=headers):
+                _, reply_headers, _ = self.request("GET", "/health", {**self.auth, **headers})
+                value = reply_headers["X-Request-Id"]
+                self.assertRegex(value, r"^[0-9a-f]{32}$")
+                seen.add(value)
+        self.assertEqual(len(seen), 3)
+
+    def test_http_server_errors_carry_a_request_id(self):
+        # http.server answers a method without a handler itself.
+        status, headers, _ = self.request("PUT", "/sessions", {"X-Request-Id": "put-1"})
+        self.assertEqual(status, 501)
+        self.assertEqual(headers["X-Request-Id"], "put-1")
+
+    def test_errors_keep_the_old_body_without_the_contract_header(self):
+        reply = self.request("GET", "/sessions/nosuch", self.auth)
+        self.assertEqual(reply[0], 404)
+        self.assertEqual(reply[2], {"error": "session not found: nosuch"})
+        self.assertEqual(self.request("GET", "/sessions")[2], {"error": "Unauthorized"})
+
+    def test_errors_use_the_envelope_with_the_contract_header(self):
+        self.assert_envelope(
+            self.request("GET", "/sessions/nosuch", {**self.contract, "X-Request-Id": "e-1"}),
+            404, "not_found", "session not found: nosuch",
+        )
+        self.assert_envelope(
+            self.request("GET", "/sessions", {"Agent-Strace-Contract": "1"}),
+            401, "unauthorized", "Unauthorized",
+        )
+        self.assert_envelope(
+            self.request(
+                "POST", "/sessions",
+                {**self.contract, "Origin": "https://example.test"}, b"{}",
+            ),
+            403, "forbidden",
+            "POST with an Origin header refused: browser requests are not accepted",
+        )
+        self.assert_envelope(
+            self.request("POST", "/sessions", self.contract, b"{}"),
+            400, "invalid_request", "session_id required",
+        )
+
+    def test_tenant_change_is_a_conflict(self):
+        body = json.dumps({"session_id": "tenanted", "tenant_id": "team-a"}).encode()
+        self.assertEqual(self.request("POST", "/sessions", self.contract, body)[0], 200)
+        other = json.dumps({"session_id": "tenanted", "tenant_id": "team-b"}).encode()
+        self.assert_envelope(
+            self.request("POST", "/sessions", self.contract, other), 409, "conflict"
+        )
+
+    def test_a_stored_session_the_server_cannot_read_is_session_unreadable(self):
+        unreadable = write_session_lines(self.store, [event_line(), "{"])
+        self.assert_envelope(
+            self.request("GET", f"/sessions/{unreadable}/events", self.contract),
+            400, "session_unreadable",
+        )
+
+    def test_an_ambiguous_prefix_is_invalid_request(self):
+        for session_id in ("aaaa111100000001", "aaaa222200000002"):
+            self.store.create_session(SessionMeta(session_id=session_id))
+        for path in ("/sessions/aaaa", "/sessions/aaaa/events"):
+            with self.subTest(path=path):
+                self.assert_envelope(
+                    self.request("GET", path, self.contract), 400, "invalid_request"
+                )
+
+    def test_success_bodies_do_not_change(self):
+        status, _, body = self.request("GET", "/health", self.contract)
+        self.assertEqual((status, body), (200, {"status": "ok", "sessions": 0}))
+        line = TraceEvent(event_type=EventType.TOOL_CALL, session_id="okay").to_json()
+        status, _, body = self.request(
+            "POST", "/events", self.contract, (line + "\nnot json\n").encode()
+        )
+        self.assertEqual((status, body), (202, {"accepted": 1, "errors": 1}))
+
+    def test_session_metadata_that_is_not_an_object_is_refused_plainly(self):
+        for body in (b"[]", b'"text"', b"3", b"null"):
+            with self.subTest(body=body):
+                reply = self.request("POST", "/sessions", self.auth, body)
+                self.assertEqual(
+                    reply[:3:2], (400, {"error": "session metadata must be a JSON object"})
+                )
+
+    def test_a_storage_failure_is_a_500_that_names_no_path(self):
+        secret_path = os.path.join(self.tmpdir, "hidden", "meta.json")
+        failure = PermissionError(13, "Permission denied", secret_path)
+        stderr = io.StringIO()
+        body = json.dumps({"session_id": "diskfull", "agent_name": "probe"}).encode()
+        with mock.patch.object(self.store, "create_session", side_effect=failure), \
+                mock.patch("sys.stderr", stderr):
+            reply = _contract_request(
+                self.port, "POST", "/sessions", {**self.contract, "X-Request-Id": "disk-1"}, body
+            )
+        self.assert_envelope(
+            reply, 500, "internal_error", "the collector could not store the session"
+        )
+        self.assertNotIn(secret_path, json.dumps(reply[2]))
+        self.assertIn("request disk-1", stderr.getvalue())
+        self.assertIn(secret_path, stderr.getvalue())
+        with mock.patch.object(self.store, "create_session", side_effect=failure), \
+                mock.patch("sys.stderr", io.StringIO()):
+            legacy = _contract_request(self.port, "POST", "/sessions", self.auth, body)
+        self.assertEqual(
+            legacy[:3:2], (500, {"error": "the collector could not store the session"})
+        )
+
+
+
+def _raw_exchange(port, request: bytes, *, end: bool = False) -> bytes:
+    """Send *request* bytes as they are and return every byte of the reply.
+
+    With *end*, the write side is shut after the request, so a server that
+    reads headers after an HTTP/0.9 request line, as Python before 3.14
+    does, sees them end.
+    """
+    raw = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request)
+        if end:
+            sock.shutdown(socket.SHUT_WR)
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            raw += chunk
+    return raw
+
+
+class TestContractErrorsFromHttpServerAndBodies(_ContractServerCase):
+    """http.server's own errors and the body checks follow the contract too."""
+
+    def test_unsupported_methods_get_the_envelope_with_the_contract_header(self):
+        for method in ("PUT", "PATCH", "OPTIONS", "DELETE"):
+            with self.subTest(method=method):
+                reply = self.request(method, "/sessions", {**self.contract, "X-Request-Id": "m-1"})
+                self.assert_envelope(
+                    reply, 501, "not_implemented", f"Unsupported method ({method!r})"
+                )
+                self.assertEqual(reply[1]["Content-Type"], "application/json")
+                self.assertEqual(reply[1]["X-Request-Id"], "m-1")
+                self.assertEqual(reply[1]["Connection"], "close")
+
+    def test_head_gets_the_status_without_a_body(self):
+        status, headers, body = self.request("HEAD", "/sessions", self.contract)
+        self.assertEqual((status, body), (501, b""))
+        self.assertEqual(headers["Content-Type"], "application/json")
+
+    def test_unsupported_methods_keep_the_html_page_without_the_header(self):
+        for headers in (self.auth, {**self.auth, "Agent-Strace-Contract": "0"}):
+            with self.subTest(headers=headers):
+                status, reply_headers, body = self.request("PUT", "/sessions", headers)
+                self.assertEqual(status, 501)
+                self.assertTrue(reply_headers["Content-Type"].startswith("text/html"))
+                self.assertIn(b"Unsupported method ('PUT')", body)
+
+    def test_errors_before_the_headers_keep_the_html_page(self):
+        # The request names the contract, but http.server refuses its
+        # headers (more than 100) before it has parsed any of them.
+        filler = b"".join(b"X-Filler-%d: x\r\n" % n for n in range(100))
+        with mock.patch("sys.stderr", io.StringIO()):
+            reply = _raw_exchange(
+                self.port,
+                b"GET /health HTTP/1.0\r\nAgent-Strace-Contract: 1\r\n" + filler + b"\r\n",
+            )
+        self.assertTrue(reply.startswith(b"HTTP/1.0 431 "), reply[:60])
+        self.assertIn(b"\r\nContent-Type: text/html", reply)
+        self.assertIn(b"Too many headers", reply)
+        self.assertRegex(reply.decode("latin-1"), r"\r\nX-Request-Id: [0-9a-f]{32}\r\n")
+
+        # 505 comes before the headers too. 3.13.15+ and 3.14.7+ send it with a
+        # status line; 3.12 and older, and earlier 3.13 and 3.14 releases, send
+        # the page alone.
+        with mock.patch("sys.stderr", io.StringIO()):
+            reply = _raw_exchange(
+                self.port, b"GET /health HTTP/9.9\r\nAgent-Strace-Contract: 1\r\n\r\n"
+            )
+        self.assertIn(b"<!DOCTYPE HTML", reply)
+        self.assertIn(b"Invalid HTTP version (9.9)", reply)
+        self.assertNotIn(b"application/json", reply)
+
+    def test_http_0_9_gets_the_old_body(self):
+        with mock.patch("sys.stderr", io.StringIO()):
+            reply = _raw_exchange(self.port, b"GET /health\r\n", end=True)
+        self.assertEqual(reply, b'{"error": "Unauthorized"}')
+
+    def test_body_refusals_use_the_envelope_with_the_contract_header(self):
+        cases = (
+            ({"Transfer-Encoding": "chunked"}, 411, "length_required"),
+            ({"Transfer-Encoding": "chunked", "Content-Length": "0"}, 411, "length_required"),
+            ({"Content-Length": "1099511627776"}, 413, "payload_too_large"),
+            ({"Content-Length": "12x"}, 400, "invalid_request"),
+            ({"Content-Length": "-1"}, 400, "invalid_request"),
+        )
+        for path in ("/events", "/sessions"):
+            for extra, status, code in cases:
+                with self.subTest(path=path, headers=extra):
+                    reply = self.request("POST", path, {**self.contract, **extra})
+                    self.assert_envelope(reply, status, code)
+                    legacy = self.request("POST", path, {**self.auth, **extra})
+                    self.assertEqual(legacy[0], status)
+                    self.assertEqual(
+                        legacy[2], {"error": reply[2]["error"]["message"]}
+                    )
+        self.assertEqual(self.store.list_sessions(), [])
+
+    def test_an_update_to_a_corrupt_session_is_session_unreadable(self):
+        self.store.create_session(SessionMeta(session_id="corruptmeta", agent_name="probe"))
+        (Path(self.tmpdir) / "corruptmeta" / "meta.json").write_text("{", encoding="utf-8")
+        body = json.dumps({"session_id": "corruptmeta", "tool_calls": 1}).encode()
+        reply = self.request("POST", "/sessions", self.contract, body)
+        self.assert_envelope(reply, 400, "session_unreadable")
+        self.assertTrue(
+            reply[2]["error"]["message"].startswith("session corruptmeta has a corrupt meta.json")
+        )
+        legacy = self.request("POST", "/sessions", self.auth, body)
+        self.assertEqual(legacy[:3:2], (400, {"error": reply[2]["error"]["message"]}))
+
+    def test_hostile_request_ids_never_split_the_reply(self):
+        key = self.KEY.encode()
+        cases = (
+            b"X-Request-Id: abc\rSet-Cookie: x=1\r\n",
+            b"X-Request-Id: abc\r\n Set-Cookie: x=1\r\n",
+            b"X-Request-Id: abc\nSet-Cookie: x=1\n",
+            b"X-Request-Id: abc\x00def\r\n",
+            b"X-Request-Id: abc\x85\r\n",
+            b"X-Request-Id: %0d%0aSet-Cookie:%20x=1\r\n",
+            # Over the 128-character limit, under http.server's line limit,
+            # so the server reads the whole request before it answers.
+            b"X-Request-Id: " + b"r" * 5000 + b"\r\n",
+        )
+        for line in cases:
+            for path in (b"/health", b"/sessions/nosuch"):
+                with self.subTest(line=line[:40], path=path):
+                    request = (
+                        b"GET " + path + b" HTTP/1.0\r\nAuthorization: Bearer " + key + b"\r\n"
+                        b"Agent-Strace-Contract: 1\r\n" + line + b"\r\n"
+                    )
+                    with mock.patch("sys.stderr", io.StringIO()):
+                        reply = _raw_exchange(self.port, request)
+                    head, _, body = reply.partition(b"\r\n\r\n")
+                    lines = head.split(b"\r\n")
+                    for header in lines:
+                        self.assertNotIn(b"\r", header)
+                        self.assertNotIn(b"\n", header)
+                        self.assertFalse(header.lower().startswith(b"set-cookie"), header)
+                    ids = [h for h in lines if h.lower().startswith(b"x-request-id:")]
+                    self.assertEqual(len(ids), 1, lines)
+                    value = ids[0].split(b":", 1)[1].strip().decode("ascii")
+                    self.assertRegex(value, r"^[A-Za-z0-9._:/+=-]{1,128}$")
+                    status = int(lines[0].split()[1])
+                    self.assertEqual(status, 404 if path == b"/sessions/nosuch" else 200)
+                    if path == b"/sessions/nosuch":
+                        self.assertEqual(json.loads(body)["error"]["request_id"], value)
+
+
+class TestEveryErrorStatusHasACode(unittest.TestCase):
+    def test_literal_error_statuses_in_server_py_are_in_error_codes(self):
+        import ast
+        import agent_trace.server as server_module
+
+        tree = ast.parse(Path(server_module.__file__).read_text(encoding="utf-8"))
+        statuses = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"_send_json", "_refuse_body"}
+                    # read_request_body raises BodyRefused, and _read_body
+                    # answers it with _refuse_body(refusal.status, ...).
+                    or isinstance(node.func, ast.Name)
+                    and node.func.id == "BodyRefused"
+                )
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, int)
+                and node.args[0].value >= 400
+            ):
+                statuses.add(node.args[0].value)
+        self.assertTrue({400, 401, 403, 404, 409, 411, 413, 500} <= statuses, statuses)
+        self.assertEqual(statuses - set(server_module.ERROR_CODES), set())
+        # http.server sends 501 itself, after the headers, for a method
+        # without a handler.
+        self.assertIn(int(HTTPStatus.NOT_IMPLEMENTED), server_module.ERROR_CODES)
 
 
 if __name__ == "__main__":

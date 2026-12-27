@@ -1,0 +1,29 @@
+{
+  "name": "post-sessions-not-an-object",
+  "summary": "POST /sessions with a JSON value that is not an object is refused.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": [
+          "contract-session-1"
+        ]
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

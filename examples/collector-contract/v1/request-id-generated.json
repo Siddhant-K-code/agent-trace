@@ -1,0 +1,60 @@
+{
+  "name": "request-id-generated",
+  "summary": "Without a usable X-Request-Id, a receiver makes its own and sends it back.",
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/health",
+        "headers": {
+          "X-Request-Id": null
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "X-Request-Id": {
+            "$type": "string",
+            "$pattern": "^[A-Za-z0-9._:/+=-]{1,128}$"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/health",
+        "headers": {
+          "X-Request-Id": "has spaces in it"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "X-Request-Id": {
+            "$type": "string",
+            "$pattern": "^[A-Za-z0-9._:/+=-]{1,128}$"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/health",
+        "headers": {
+          "X-Request-Id": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "X-Request-Id": {
+            "$type": "string",
+            "$pattern": "^[A-Za-z0-9._:/+=-]{1,128}$"
+          }
+        }
+      }
+    }
+  ]
+}

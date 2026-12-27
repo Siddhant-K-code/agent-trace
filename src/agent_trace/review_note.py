@@ -1179,7 +1179,7 @@ def add_note_arguments(parser: argparse.ArgumentParser, *, publish: bool) -> Non
         parser.add_argument(
             "--publish-note", dest="publish_note", action="store_true",
             help=f"write the findings to a git note on HEAD in {NOTES_REF} "
-                 "(needs a session named or matched by branch)",
+                 "(needs a session named, or matched by branch and that wrote the PR's files)",
         )
     parser.add_argument(
         "--from-note", dest="from_note", action="store_true",

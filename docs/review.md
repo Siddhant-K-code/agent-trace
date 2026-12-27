@@ -36,7 +36,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Finding | What it checks | Source |
 |---|---|---|
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
-| Scope | Files written vs files a prompt named or the session read | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
+| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
 | Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
 | Stewardship | Human turns, interventions after the agent started, approval decisions | `user_prompt` events, approval requests, recorded permission modes |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
@@ -89,6 +89,15 @@ write evidence, scope is low confidence, the detail says so, and
 shown, never the command. Writes made by `sed -i`, `cp`, `mv`, or an
 interpreter such as `python -c` are not detected. A redirect target also
 counts as a file change for validation staleness.
+
+Commands are split into words the way a POSIX shell quotes them, after
+heredoc bodies and comments are dropped. A word longer than 4,096 characters,
+such as a long quoted string, is read in one pass, so it cannot slow the
+split or hide the rest of the command. The pass marks the words it reads
+with a private-use character from U+E001 to U+F8FF that the command does
+not contain. A command that contains all 6,399 of them is split without the
+pass: it gives the same words, but a long word in it is slow to split. A
+command with a quote that never closes is not read for paths.
 
 Shell reads count as file reads for grounding: file operands of `cat`,
 `head`, `tail`, `less`, `more`, `nl`, and `wc` (option words and values such
@@ -158,6 +167,41 @@ comments are skipped, so text written to a file is never read as a test run.
 A shell call that only runs `echo "Entire-Session-Intent: <goal>"`, which
 [Entire](#review-prs-from-entire-users) has agents run to state the session's
 goal, is not counted as a shell command.
+
+Validation also reports **Test files** when it can identify a changed or
+executed test file. For example, edit `src/x.py` and `tests/test_x.py` in the
+same session and run `pytest tests/test_x.py`. A successful run adds one
+`same_session` test file. Test-first work counts too. This is context for a
+reviewer and never changes the gate.
+
+The JSON finding's `facts.independence` and the change record's
+`evidence.testing.facts.independence` count files in four groups.
+They omit filenames, test names and command output.
+
+- `existing`: a named test ran, with no linked write or change in the
+  supplied PR file list. Without a file list, this stays `unknown`.
+- `same_session`: one session wrote both files and a recorded run identifies
+  the test after those edits.
+- `separate_session`: disjoint linked sessions wrote the test and code, or
+  external line attribution identifies a human-only test change. This describes
+  authorship and does not establish that a separate test passed.
+- `unknown`: insufficient or conflicting evidence, including a changed test
+  with no identified writer.
+
+Matching first looks for a corresponding filename in the same package,
+such as `x.test.ts` and `x.ts`. For tests under `tests/`, `test/` or
+`__tests__/`, a unique source with the same stem and extension can also
+match across packages. For example, `tests/test_x.py` matches
+`src/pkg/x.py`. Go tests stay within their package. The fallback considers
+same-extension code in the corresponding package. Matching does not trace imports.
+
+When a session runs below the repository root, a recorded path such as
+`src/x.test.ts` counts as `packages/api/src/x.test.ts` if that is the only
+changed path with that suffix. Ambiguous suffixes keep their recorded paths.
+
+Run evidence comes from pytest result lines, a single explicit
+successful pytest file target, or Jest/Vitest file results. A broad command
+alone cannot identify individual files.
 
 An explicit outcome requires one result recorded after the call, with
 an explicit exit code, a boolean `success` or `ok` flag, `is_error: true`,
@@ -274,6 +318,37 @@ literal-path rules above apply. `bash -n` and `node --check` only check a
 script and do not count. A script run through another command, such as
 `uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
 result says it failed does not count as a write.
+
+### Packages the session installed
+
+Agents add packages nobody asked for, and a name can be one that does not exist
+or that someone else registered. Scope lists the packages the session's install
+commands name under `Packages the session installed`, with `not named in a
+prompt` when no earlier prompt has the name, `from HOST` when the package does
+not come from the default registry, and `failed` when every install of it
+failed. Each one is in `facts.installed_packages`:
+
+| Field | Holds |
+|---|---|
+| `name`, `version` | as written in the command. `version` is empty when the command gives none. |
+| `ecosystem`, `manager` | `pypi`, `npm`, `cargo`, `go` or `rubygems`, and the tool, such as `pip` or `pnpm` |
+| `source`, `host` | `registry`, `git` or `url`, and the host when it is not the default registry. `unknown` when the command sets another source without a host to read, such as `--index-url "$INDEX"` or a local folder. Never a path, user name or token from the URL. |
+| `named_in_prompt` | whether an earlier prompt from a person has the name as a whole word |
+| `turn` | how many prompts came before the command. `null` in a subagent. |
+| `result` | `passed`, `failed` or `unknown`. A shell call that also runs other commands gives `unknown`, unless it is an `&&` chain that passed. |
+| `session_id`, `event_id` | the shell call |
+
+It does not change Scope's status, so no check result changes.
+
+Read are `pip install`, `uv add`, `uv pip install`, `poetry add`, `pdm add`,
+`pipenv install`, `npm install`, `pnpm add`, `yarn add`, `bun add`,
+`cargo add`, `cargo install`, `go get`, `go install`, `gem install` and
+`bundle add`, with their short forms. Not listed: packages that a file names, as
+in `pip install -r requirements.txt` or `npm ci`, a local path, a download link
+that does not end in a file name, a dry run, a name from a shell variable,
+one-off runs such as `npx` and `uvx`, and an install made by a script file. A
+registry set in a config file is not read either. A prompt that uses a package's
+name as an ordinary word, such as `is`, counts as naming it.
 
 ### Changes to the files that control capture
 
@@ -408,6 +483,48 @@ label, and the detail names the run it followed, even if a later run
 passes. Prose files (`.md`, `.mdx`, `.rst`, `.txt`) are skipped, and
 `.skip(` and `.only(` count only in test files. The patterns live in one
 table in `suppression_changes.py`, so new markers are one entry.
+
+### Numeric and time-zone changes
+
+Scope reports warning-only hints for rounding, number-type switches, scaling
+near conversions, and time handling in two captured edit shapes: a completed
+Claude Code `Edit` with a complete matching `structuredPatch` result, or a
+successful single-file `apply_patch` update with a complete line-numbered
+unified diff. Whole-file writes, new files, multiple-file patches, `MultiEdit`,
+`NotebookEdit`, replace-all edits, unnumbered patch commands, and truncated
+or redacted evidence give no hint. The result capture limit
+(`capture.tool_output_chars`) can omit structured edits even when they succeed. JSON puts the hints in `facts.numeric` as file, start and end line,
+and a fixed rule label. JSON keeps the first 50 distinct locations and
+`facts.numeric_count` counts all distinct locations. Text and Markdown show a short preview. No code text
+is copied into the finding and the warning does not change the review gate.
+
+These are lexical hints, not findings that a bug exists. Unrecorded edits,
+failed or redacted edits, and edits without usable diff coordinates are not
+guessed. Silence is not evidence of no numeric change. Paths outside the session
+working directory are excluded. Line locations refer to recorded edits, not
+necessarily the final checkout. Type switches are recognized within the same
+diff hunk; lexical hints may match strings or trailing comments.
+
+To restrict the warnings to selected code, set case-sensitive path globs in
+`.agent-strace.yaml` (omitting the list or using an empty list checks all
+supported paths). Globs match normalized paths relative to each session's
+working directory; `*` can also match a slash. For a session started in
+`backend/`, use `src/**`, not `backend/src/**`:
+
+```yaml
+review:
+  numeric:
+    paths:
+      - "src/payments/**"
+      - "db/*.sql"
+```
+
+With `--coverage FILE`, each warning also has a `covered` field: `true` when
+a later coverage report shows the file executed, `false` when it shows zero
+executed lines, or `null` when coverage is stale, missing, or ambiguous. This
+is file-level evidence, not proof that the changed lines were tested. It does
+not alter the Scope status or confidence. The hints are available in reviews
+built from linked sessions, not historical review notes.
 
 ### Check test claims against CI
 
@@ -572,7 +689,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.149.0
+      - uses: Siddhant-K-code/agent-trace@v0.150.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -729,7 +846,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.149.0
+      - uses: Siddhant-K-code/agent-trace@v0.150.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -742,10 +859,11 @@ The MCP `review` tool takes the same report as its `coverage` argument.
 | Link | Meaning |
 |---|---|
 | `explicit` | Session IDs were named on the command line |
-| `branch` | The session's recorded git branch matches the PR branch |
-| `file_overlap` | No branch match. The session wrote files the PR changes, and it was recorded in this repository. |
+| `branch` | The session's recorded git branch matches the PR branch. When the PR's [changed files](#the-prs-changed-files) are known, one of these sessions also wrote one of them while the PR was made. |
+| `file_overlap` | No `branch` link stands. The session wrote files the PR changes while the PR was made, on the PR branch or in a session recorded in this repository. |
 | `file_overlap_other_branch` | As `file_overlap`, but the session was recorded on another branch |
 | `file_overlap_unverified` | The session wrote files the PR changes, but its repository and branch are not known |
+| `branch_unverified` | The session was on the PR branch, by its recorded branch or a git command it ran, but no session wrote a file the PR changes while the PR was made |
 | `commit_time` | No branch match. The session closest to the head commit time was used. |
 | `latest` | No branch or commit to match. The latest session was used. |
 | `note` | No session. The [review note](#review-notes) on the head commit was used. |
@@ -781,8 +899,9 @@ Azure branch values may be `refs/heads/NAME` (Azure Repos) or a bare name
 abbreviated `BITBUCKET_COMMIT`, which git expands, so that commit must be in
 the clone.
 
-`commit_time`, `latest`, `file_overlap_other_branch` and
-`file_overlap_unverified` are weak session links. Every finding's confidence is capped at `low`, and a `present` evidence
+`commit_time`, `latest`, `file_overlap_other_branch`,
+`file_overlap_unverified` and `branch_unverified` are weak session links.
+Every finding's confidence is capped at `low`, and a `present` evidence
 result becomes `partial`, so a weak session link cannot fail the default
 threshold. `note_rewritten`, `note_commit` and `note_patch_id` are weak note
 links: evidence confidence drops to `low` and a `present` evidence result
@@ -794,9 +913,10 @@ strongly linked session stands behind, use [strict links](#strict-links).
 
 ### The PR's changed files
 
-A session found by time alone may belong to another pull request. When the
-check knows the files the PR changes, it reads them before it trusts a
-`commit_time` or `latest` link:
+A session found by branch or by time alone may belong to another pull
+request: a reviewer that checked the PR branch out, or an earlier session on a
+branch name used again. When the check knows the files the PR changes, it
+reads them before it trusts a `branch`, `commit_time` or `latest` link:
 
 - With `--commits A..B` (or `A...B`), the changed files are
   `git diff --name-only A...B`: what the PR adds or modifies since the merge
@@ -808,22 +928,114 @@ check knows the files the PR changes, it reads them before it trusts a
 - Otherwise, or when git cannot read them, the files are unknown and links
   work as above.
 
-The newest 200 sessions in the trace directory are read. Paths each one
-wrote (edit tools, Codex `apply_patch` changes and shell redirection,
-relative to the session's working directory) are compared with the
-repository paths. An `apply_patch` call whose result says it failed or was
-declined wrote nothing, and does not count as a write after the last test
-run either. `.` and `..` are resolved first, and a path that leaves
-the working directory, such as `../README.md`, is made absolute against it.
-An absolute path counts only when it is inside this checkout, so a file with
-the same name in another repository never matches.
+#### The PR's window
+
+A write counts only when it was made while the PR was made: from 24 hours
+before the earliest author or committer time of the PR's commits
+(`git log A..B`) to an hour after the latest committer time, which leaves
+room for a recording clock that runs ahead. A session that wrote files with
+the same names days before is not linked. When git cannot read the commit
+times, a write counts whenever it was made.
+
+A write without a usable time, including the `0` that
+[`import`](commands.md#import) records for a time it cannot read, is placed
+by the session's start and end times, else by its first and last usable
+event times. A start later than every usable event time, such as a start
+stored as `0`, which reads back as the time the session is loaded, gives
+way to the first usable event time. A session
+with no usable event time at all, such as an import of a file that has no
+times, is not placed in time: its writes count whatever the window, as they
+would without one. Its recorded start and end are not used then, since an
+import stores them as `0`.
+
+#### Where a session wrote
+
+The newest 200 sessions in the trace directory are read, and every session a
+`branch` link names. Paths each one wrote (edit tools, each file an
+`apply_patch` or OpenCode `patch` call's patch names, Codex `apply_patch`
+changes and shell redirection, relative to the session's working directory)
+are compared with the repository paths. The patch text can be the whole
+arguments, or a `command`, `input`, `patch` or `patchText` argument, as a
+string or a list of strings. An `apply_patch` or `patch` call whose result
+says it failed or was declined wrote nothing, and does not count as a write
+after the last test run either. `.` and `..` are resolved first, and a path
+that leaves the working directory, such as `../README.md`, is made absolute
+against it.
+
+An absolute path counts only when it is inside a working tree of this
+repository, so a file with the same name in another repository never
+matches. The working trees are:
+
+- this checkout, and every worktree `git worktree list` shows for it. The
+  list is read only with `-z`, so before git 2.36 no other worktree is
+  read: in the line form, a newline in a worktree path could forge a record;
+- a worktree a session added with `git worktree add`, run in one of these
+  trees, from the time of that command;
+- a clone a session made with `git clone` of one of this checkout's remotes
+  (compared as `host/owner/repo`), from the time of that command.
+
+Paths are compared with symlinks resolved, `/private/var`, `/private/tmp`
+and `/private/etc` the same as `/var`, `/tmp` and `/etc` (macOS), and Windows
+paths without regard to case. `\\?\C:\x` is `C:\x`, and `\\?\UNC\host\share`
+is `\\host\share`. A path that could make the machine reach another host
+is compared as written, never looked up: a UNC path, a path under `/net` or
+`/Network` (where macOS mounts hosts on demand), on Windows anything but a
+drive path, and anything a symlink points to there.
+
+The branch a write was made on comes from the first of these that names it:
+
+1. the last git command run in that working tree before the write:
+   `git worktree add` (`-b`, `-B`, `--detach`, or the branch git names after
+   the path), `git clone -b`, `git checkout -b`, `-B`, `--orphan` or
+   `--detach`, `git switch NAME`, `-c`, `-C` or `--detach`, and
+   `gh pr checkout --branch`. One that does not say the branch, such as
+   `git switch -`, `git checkout -` or `gh pr checkout 12`, leaves it unknown.
+   A plain `git checkout NAME` may restore a file named NAME instead, so it
+   gives the PR branch when NAME is the PR branch, and an unknown branch
+   otherwise; a NAME no branch can have, such as `.`, `./src`, a glob, or
+   anything after `--`, is a file restore and changes nothing. A command in a
+   call whose recorded result says it failed is skipped. In the working tree
+   a session started in, a command another session ran before it started
+   does not count, since the branch the session started on is newer; for a
+   session with no usable time, no other session's command counts there. In
+   any other working tree it counts: nothing newer says that tree's branch;
+2. the session's recorded branch, for the working tree it started in;
+3. the branch `git worktree list` shows, for a worktree other than this
+   checkout.
+
+Shell commands are read, not run, so only some of what changes the
+directory is followed: the call's own `workdir` or `cwd` when it is absolute,
+`cd DIR`, `git -C DIR`, and a `NAME=value` used later as `$NAME` or
+`${NAME}`. After `pushd`, `popd`, `cd -`, `eval`, `source` or `.`, the
+directory is unknown, and so is one that only a loop, a condition or a
+command substitution sets: the git commands after it are skipped. So is a
+value longer than 4,096 characters, and a command longer than 1 MiB.
+
+A git command counts only at the root of a working tree of this repository,
+in the session's own directory, or in a directory inside the working tree
+the session started in that holds a file the review checkout tracks, such
+as `src` in `cd src && git checkout -b fix`. The review runs `git ls-files`
+for that the first time it finds such a command, and at most once. One run
+in any other directory, such as a submodule, a clone nested in the checkout,
+or a directory above the tree, is skipped. Directories are compared with
+symlinks resolved, so a tracked name that links out of the tree does not
+count.
+
+A write on the PR branch is a write to the PR. A write on another branch that
+a git command or `git worktree list` names is not. A write whose only branch
+is the session's recorded branch still counts, as before: the session may
+have changed branch in a way its capture does not show. A detached `HEAD` or
+an unknown branch counts, and does not confirm the session.
+
+#### Which link wins
 
 Whether a session belongs to this repository comes from its recorded
 `git_repo` remote and `working_dir`:
 
 - A remote that matches one of this checkout's remotes (compared as
   `host/owner/repo`, so SSH and HTTPS URLs match), or a working directory
-  inside this checkout, makes the overlap `file_overlap`. So does a recorded
+  inside this checkout or a worktree `git worktree list` shows, makes the
+  overlap `file_overlap`. So does a write on the PR branch, or a recorded
   branch equal to the PR branch.
 - A session recorded on another branch is `file_overlap_other_branch`.
 - A remote with a repository name that none of this checkout's remotes has
@@ -832,24 +1044,38 @@ Whether a session belongs to this repository comes from its recorded
 - Anything else, such as no recorded remote or a fork with the same
   repository name, is `file_overlap_unverified`.
 
-Of the sessions that wrote at least one changed file, a `file_overlap` link
-wins, then `file_overlap_unverified`, then `file_overlap_other_branch`. Within
-each, the session that wrote the most changed files wins, then the one closest
-to the head commit.
+A `branch` link stands, for all its sessions, when one of them wrote a
+changed file. Otherwise, of the sessions that wrote at least one changed
+file, a `file_overlap` link wins, then `file_overlap_unverified`, then
+`file_overlap_other_branch`. Within each, the session that wrote the most
+changed files wins, then the one closest to the head commit. A `branch` link
+is replaced only by a `file_overlap` session: when the best is weaker, the
+sessions on the PR branch stay, as `branch_unverified` below.
 
-When no session wrote a changed file, a `commit_time` or `latest` session
-stays linked, still weak, only if it is among the sessions read, its capture
-shows no file writes (for example, every edit went through a shell command
-the capture cannot read), and it was not recorded in another repository.
+When no session wrote a changed file, or a `branch` link has only a weak
+replacement:
+
+- each session whose git command put a working tree of this repository on
+  the PR branch in the PR's window is linked `branch_unverified`;
+- if none did, every session of a `branch` link is linked
+  `branch_unverified`;
+- a `commit_time` or `latest` session stays linked, still weak, only if it is
+  among the sessions read, its capture shows no file writes (for example,
+  every edit went through a shell command the capture cannot read), it has an
+  event in the PR's window, and it was not recorded in another repository.
+
 Otherwise the link is dropped and the report has no session. Named sessions
-and branch matches are kept as they are.
+are kept as they are.
 
 The Scope finding then lists the changed files no linked session wrote, in
 text and markdown as "Changed in the PR, not written by a linked session" (5
 paths, then a count) and in JSON as `facts.pr_files_not_written`, with
 `facts.pr_files` the number of changed files. JSON lists at most 50 paths;
-`facts.pr_files_not_written_count` is the full count. With no linked
-session, every changed file is listed. It does not change Scope's status. A
+`facts.pr_files_not_written_count` is the full count. A write counts as it
+does for the link, including for a named session: in the PR's window, in a
+working tree of this repository, and not on another branch a git command
+names. With no linked session, every changed file is listed. It does not
+change Scope's status. A
 PR that changes more than 10,000 files is treated as one whose files are
 unknown.
 
@@ -858,8 +1084,10 @@ unknown.
 `--strict-links` reviews only agent-trace sessions with a strong link: named
 on the command line (`explicit`), matched by branch (`branch`), or that wrote
 the PR's changed files in this repository (`file_overlap`). A session linked
-by `commit_time`, `latest`, `file_overlap_other_branch` or
-`file_overlap_unverified` is refused. The report lists it as refused and does
+by `commit_time`, `latest`, `file_overlap_other_branch`,
+`file_overlap_unverified` or `branch_unverified` is refused. A session on the
+PR branch that wrote none of its files, such as a reviewer that checked the
+branch out, is `branch_unverified`. The report lists it as refused and does
 not review it, and JSON adds `strict_links: true` and `refused_sessions`, each
 with `session_id` and `link`. With `--entire` or `--from-note`, the Entire
 checkpoints or the review note are then read in its place, as when no session
@@ -886,7 +1114,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.149.0
+      - uses: Siddhant-K-code/agent-trace@v0.150.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -952,7 +1180,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.149.0
+      - uses: Siddhant-K-code/agent-trace@v0.150.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -990,14 +1218,18 @@ review:
     - partial
   min_confidence: medium        # low, medium, high
   findings: [rationale, validation]
+  numeric:
+    paths: ["src/payments/**"]   # optional warning filter
 ```
 
 `.agent-strace.yml` and `.agent-strace.json` also work. `--fail-on`,
 `--min-confidence`, `--findings`, and `--config` override the file.
 
 The config fails closed. An empty or null value, an empty list, an unknown key,
-a nested mapping, or any YAML the parser does not support is an error (exit
-`2`). Only the literal value `none`, on its own, turns failures off.
+a nested mapping other than `review.numeric`, or any unsupported YAML is
+an error (exit `2`). The optional `review.numeric.paths` accepts an empty list to
+check all supported paths. Only the literal value `none`, on its own, turns
+failures off.
 
 Exit codes: `0` pass, `1` threshold, cognitive debt or disclosure check
 failed, `2` bad config or unknown session.
@@ -1077,8 +1309,8 @@ line, and put template instructions in an HTML comment so they never match.
 - A session linked `explicit`, `branch` or `file_overlap`, or read from an
   Entire checkpoint with [`--entire`](commands.md#entire-checkpoints-in-review)
   (`entire_checkpoint`). Sessions found by a weak link (`commit_time`,
-  `latest`, `file_overlap_other_branch` or `file_overlap_unverified`) are
-  listed and not counted.
+  `latest`, `file_overlap_other_branch`, `file_overlap_unverified` or
+  `branch_unverified`) are listed and not counted.
 - With `--from-note`, a session in the [review note](#review-notes) on the
   head commit. Sessions in a note found by a weak link are listed and not
   counted.
@@ -1172,7 +1404,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.149.0
+      - uses: Siddhant-K-code/agent-trace@v0.150.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1306,7 +1538,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.149.0
+      - uses: Siddhant-K-code/agent-trace@v0.150.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1356,7 +1588,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.149.0
+      - uses: Siddhant-K-code/agent-trace@v0.150.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1494,7 +1726,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.149.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.150.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -1586,7 +1818,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.149.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.150.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -1759,7 +1991,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.149.0
+      - uses: Siddhant-K-code/agent-trace@v0.150.0
         with:
           review-attest: "true"
 ```
@@ -2010,7 +2242,9 @@ HEAD in `refs/notes/agent-strace`. The note holds:
   hash-chain state.
 
 It does not hold prompt or tool content. Only sessions named on the command
-line or matched by branch are published. A weak link is refused with exit `2`.
+line or matched by branch are published. A weak link is refused with exit `2`,
+including a branch match whose sessions wrote none of the PR's files
+(`branch_unverified`); name the session to publish it.
 Add `--commits origin/main..HEAD` to record the commits the review covered.
 Publish again after new commits. A plain `git push` does not push notes, and
 GitHub does not show them.

@@ -12,6 +12,7 @@ tool output. It reports counts, fixed labels, and display-safe file paths.
 from __future__ import annotations
 
 import argparse
+import bisect
 import html
 import json
 import os
@@ -76,6 +77,7 @@ from .event_data import (
     is_redacted,
     require_object_event_data,
     require_usable_timestamps,
+    tool_arguments,
 )
 from .external_evidence import (
     AGENT_AIDER,
@@ -100,6 +102,7 @@ from .external_evidence import (
 )
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
+from .installed_packages import UNKNOWN_HOST, InstallTarget, first_named, install_targets, shell_scripts
 from .models import (
     EventType,
     SessionMeta,
@@ -109,6 +112,7 @@ from .models import (
     usable_time,
 )
 from .capture_config import capture_config_changes
+from .masked_exit import call_command
 from .own_scripts import own_script_runs
 from .read_context import format_read_summary
 from .pr_comment import (
@@ -132,19 +136,31 @@ from .pr_comment import (
     select_sessions_with_link,
     session_file_activity,
 )
+from .test_independence import Independence
 from .runner_log import RunnerLogs, logged_segment
 from .shell_split import write_targets
 from .session_paths import (
+    absolute_cwd as _absolute_cwd,
     command_text as _command_text,
     is_shell_call as _is_shell_call,
     normalise_path as _normalise_path,
     session_cwd as _session_cwd,
     shell_writes as _shell_writes,
 )
+from .session_worktrees import (
+    GitStep,
+    RepoTrees,
+    SessionPlace,
+    git_steps,
+    listed_worktrees,
+    real_path,
+    tracked_directories,
+)
 from .assertion_changes import assertion_notice
 from . import test_transitions
 from .runner_summary import NoPass, output_text, retry_notice, summary_evidence
 from .suppression_changes import suppression_evidence
+from .numeric_changes import confirmed_diffs, numeric_changes
 from .session_outcome import retry_evidence, tool_result_status as _result_status
 from .validation_commands import (
     _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
@@ -185,6 +201,10 @@ LINK_LABELS = {
     "file_overlap_unverified": (
         "session wrote files the PR changes, but its repository and branch are not known"
     ),
+    "branch_unverified": (
+        "session was on the PR branch, but wrote none of the files the PR changes "
+        "while it was made"
+    ),
     "commit_time": "closest session start to the head commit time (no branch match)",
     "latest": "latest session (no branch or commit to match)",
     "note": "review note on the head commit",
@@ -218,6 +238,7 @@ EVIDENCE_STATES = ("linked", "weak", "none")
 _PACKET_TITLE_RE = re.compile(rb"<title>agent-trace: ([^<\r\n]{1,2048})</title>")
 _PERMISSION_MODE_RE = re.compile(r"^[A-Za-z][A-Za-z_-]{0,31}$")
 _PATH_PREVIEW = 5
+_MAX_NUMERIC = 50
 _SESSION_PREVIEW = 10
 
 class ReviewConfigError(ValueError):
@@ -239,6 +260,8 @@ class Finding:
     check_calls: Mapping[str, tuple[str, int]] = field(
         default_factory=dict, repr=False, compare=False,
     )
+
+    numeric_sources: tuple[tuple[str, float], ...] = field(default=(), repr=False, compare=False)
 
     @property
     def label(self) -> str:
@@ -263,6 +286,7 @@ class Threshold:
     min_confidence: str = "medium"
     findings: tuple[str, ...] = FINDINGS
     source: str = "default"
+    numeric_paths: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def fails(self, finding: Finding) -> bool:
         return (
@@ -293,6 +317,10 @@ class Threshold:
 class LinkedSession:
     session_id: str
     link: str
+    # The PR's changed files that linking found this session wrote, or None
+    # when linking did not read them. Scope uses it for the files no linked
+    # session wrote. Not part of equality or of any output.
+    written: frozenset[str] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -696,7 +724,14 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
     if not inside:
         return {}
 
+    return _parse_review_yaml_block(block, path)
+
+
+def _parse_review_yaml_block(
+    block: list[tuple[int, str]], path: Path, *, nested: bool = False,
+) -> dict[str, Any]:
     result: dict[str, Any] = {}
+    numeric_lines: list[tuple[int, str]] = []
     key_indent: int | None = None
     open_key: str | None = None
     for number, line in block:
@@ -710,10 +745,14 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
             if not match:
                 raise ReviewConfigError(f"{where}: expected 'key: value' in the review block")
             key, raw = match.group(1), match.group(2)
+            if nested and key != "paths":
+                raise ReviewConfigError(f"{where}: unknown review.numeric setting {key!r}")
             if key in result:
                 raise ReviewConfigError(f"{where}: duplicate review setting {key!r}")
             result[key] = _yaml_scalar(raw, where)
             open_key = key if not raw.strip() else None
+        elif indent > key_indent and open_key == "numeric":
+            numeric_lines.append((number, line))
         elif indent > key_indent and open_key and body.startswith("- "):
             item = _yaml_scalar(body[2:], where)
             if not isinstance(item, str):
@@ -722,6 +761,8 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
             result[open_key] = (current or []) + [item]
         else:
             raise ReviewConfigError(f"{where}: unsupported structure in the review block")
+    if numeric_lines:
+        result["numeric"] = _parse_review_yaml_block(numeric_lines, path, nested=True)
     return result
 
 
@@ -761,11 +802,11 @@ def _review_values(config_path: str | None) -> tuple[dict[str, Any], str]:
             raise ReviewConfigError(f"could not read {path}: {exc}") from exc
         if values:
             source = str(path)
-    unknown = set(values) - {"fail_on", "min_confidence", "findings", *DISCLOSURE_KEYS}
+    unknown = set(values) - {"fail_on", "min_confidence", "findings", "numeric", *DISCLOSURE_KEYS}
     if unknown:
         raise ReviewConfigError(
             f"unknown review setting {sorted(unknown)[0]!r}; use fail_on, min_confidence, "
-            "findings, disclosure, disclosure_patterns, or disclosure_sources"
+            "findings, numeric, disclosure, disclosure_patterns, or disclosure_sources"
         )
     return values, source
 
@@ -794,7 +835,15 @@ def load_threshold(
     if any(flag is not None for flag in (fail_on, min_confidence, findings)):
         source = "flags" if source == "default" else f"{source} + flags"
 
+    numeric = values.get("numeric", {})
+    if not isinstance(numeric, dict) or set(numeric) - {"paths"}:
+        raise ReviewConfigError("review.numeric must be a mapping containing only paths")
+    paths = numeric.get("paths", [])
+    if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() for path in paths):
+        raise ReviewConfigError("review.numeric.paths must be a list of nonempty glob strings")
+
     return Threshold(
+        numeric_paths=tuple(paths),
         fail_on=_parse_fail_on(values["fail_on"]) if "fail_on" in values else threshold.fail_on,
         min_confidence=(
             _parse_confidence(values["min_confidence"])
@@ -1027,6 +1076,70 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     return Finding("rationale", "missing", "high", source, detail, facts)
 
 
+def _install_result(command: str, outcome: tuple[str, int | None, str]) -> str:
+    """Return the result of the installs in a shell call with *outcome*.
+
+    As in Validation, the exit status is theirs only when the call is one
+    command or an ``&&`` chain that passed. That also holds for the script of
+    a ``bash -c``. ``!`` turns the exit status around, after ``time`` too.
+    """
+    for script in shell_scripts(command):
+        shape = _shell_shape(script)
+        if any(segment[0] == "!" or segment[0] == "time" and "!" in segment for segment in shape.segments):
+            return "unknown"
+        outcome = _attribute(shape, outcome)
+    return outcome[0]
+
+
+def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
+    """Return each package an install command named, with the prompt turn and result."""
+    # A subagent's prompts are written by its parent, not by a person.
+    roots = {session.session_id for session in sessions if not session.is_subagent}
+    calls: list[tuple[str, TraceEvent, int | None, str, list[InstallTarget]]] = []
+    for session in sessions:
+        outcomes: dict[int, tuple[str, int | None, str]] | None = None
+        turn = 0
+        for index, event in enumerate(session.events):
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event):
+                turn += 1
+            if not _is_shell_call(event) or _is_apply_patch(event):
+                continue
+            command = call_command(event)
+            targets = install_targets(command)
+            if not targets:
+                continue
+            if outcomes is None:
+                outcomes = _call_outcomes(session.events)[0]
+            result = _install_result(command, outcomes.get(index, ("unknown", None, "")))
+            calls.append((
+                session.session_id, event, turn if session.session_id in roots and turn else None, result, targets,
+            ))
+    named = first_named(
+        {target for *_, targets in calls for target in targets},
+        (
+            (event.timestamp, _prompt_text(event)) for session in sessions
+            if session.session_id in roots for event in session.events
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event)
+        ),
+    )
+    return [
+        {
+            "name": target.name,
+            "version": target.version,
+            "ecosystem": target.ecosystem,
+            "manager": target.manager,
+            "source": target.source,
+            "host": target.host,
+            "named_in_prompt": target in named and named[target] <= event.timestamp,
+            "turn": turn,
+            "result": result,
+            "session_id": session_id,
+            "event_id": event.event_id,
+        }
+        for session_id, event, turn, result, targets in calls for target in targets
+    ]
+
+
 def _commit_subject(message: str) -> str:
     """Return the subject as git does: the first paragraph, on one line.
 
@@ -1109,6 +1222,7 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         "file and edit tool events, shell redirection targets, "
         "prompt path mentions, file reads, shell read targets"
     )
+    installed = _installed_packages(sessions)
     shell_only = len(set(written) - explicit)
     if not written:
         facts: dict[str, Any] = {
@@ -1119,6 +1233,8 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         }
         if read_summaries:
             facts["reads"] = read_summaries
+        if installed:
+            facts["installed_packages"] = installed
         detail = "No file writes captured. The session may not have edited files."
         return Finding("scope", "inconclusive", "low", source, detail, facts)
     ungrounded = sorted(path for path, grounded in written.items() if not grounded)
@@ -1133,6 +1249,8 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         facts["reads"] = read_summaries
     if own_scripts:
         facts["executed_own_script"] = own_scripts
+    if installed:
+        facts["installed_packages"] = installed
     # Redirect targets are read from command text, not observed as writes, so
     # they never raise confidence above what explicit write events give.
     confidence = "medium" if explicit else "low"
@@ -1155,6 +1273,44 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
     return Finding("scope", status, confidence, source, detail, facts)
 
 
+def _with_numeric(
+    finding: Finding, sessions: Sequence[_Session], paths: tuple[str, ...],
+) -> Finding:
+    facts: list[dict[str, Any]] = []
+    sources: list[tuple[str, float]] = []
+    seen: dict[tuple[str, str, int, int, str], int | None] = {}
+    for session in sessions:
+        cwd = _session_cwd(session.events)
+        outcomes, results = _call_outcomes(session.events)
+        for done, path, diff in confirmed_diffs(
+            session.events, results, outcomes, cwd, _unapplied_patches(session.events),
+        ):
+            relative = posixpath.normpath(path)
+            if _is_absolute(path) or relative in (".", "..") or relative.startswith("../"):
+                continue
+            for fact in numeric_changes(relative, diff, paths):
+                key = (cwd, relative, int(fact["start_line"]), int(fact["end_line"]), str(fact["rule"]))
+                when = usable_time(session.events[done].timestamp)
+                timestamp = when if when is not None else float("inf")
+                if key in seen:
+                    index = seen[key]
+                    if index is not None:
+                        sources[index] = (relative, max(timestamp, sources[index][1]))
+                    continue
+                if len(facts) >= _MAX_NUMERIC:
+                    seen[key] = None
+                    continue
+                seen[key] = len(facts)
+                facts.append({**fact, "file": _display_path(relative)})
+                sources.append((relative, timestamp))
+    if not facts:
+        return finding
+    return replace(
+        finding, facts={**finding.facts, "numeric": facts, "numeric_count": len(seen)},
+        numeric_sources=tuple(sources),
+    )
+
+
 def _ordered(sessions: Sequence[_Session]) -> list[_Session]:
     """Sort sessions by start. A start that is not a usable time sorts as 0."""
     def key(item: _Session) -> tuple[float, str]:
@@ -1174,18 +1330,28 @@ def _is_write(event: TraceEvent) -> bool:
     )
 
 
-def assess_validation(sessions: Sequence[_Session], ci: CIResult | None = None) -> Finding:
+def assess_validation(
+    sessions: Sequence[_Session], ci: CIResult | None = None, *,
+    changed_files: Sequence[str] | None = None, external: ExternalEvidence | None = None,
+) -> Finding:
     """Grade the test and check runs in the sessions.
 
     The latest "tests passed" claim in assistant text is checked against the
     runs, and with *ci* against the CI state of the head commit. See
     :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
     """
-    finding, runs, claim, tool_calls = _validation(sessions)
+    index = _SuffixIndex(changed_files or ())
+    independence = Independence(index.ending_with)
+    finding, runs, claim, tool_calls = _validation(sessions, independence=independence)
     finding = apply_crosscheck(
         finding, runs, claim, tool_calls=tool_calls, ci=ci,
         described_test=_described_test(sessions),
     )
+    groups = independence.facts(changed_files, external)
+    if groups:
+        counts = ", ".join(f"{count} {name.replace('_', ' ')}" for name, count in groups.items())
+        finding = replace(finding, facts={**finding.facts, "independence": groups},
+                          detail=f"{finding.detail} Test files: {counts}.")
     # Runs are ordered by completion, which can differ from call order.
     return replace(finding, check_calls={
         run["label"]: (run["session_id"], run["call_index"]) for run in runs
@@ -1226,7 +1392,7 @@ def _described_test(sessions: Sequence[_Session]) -> bool:
 
 
 def _validation(
-    sessions: Sequence[_Session],
+    sessions: Sequence[_Session], *, independence: Independence | None = None,
 ) -> tuple[Finding, list[dict[str, Any]], Claim | None, int]:
     if not sessions:
         finding = _inconclusive("validation", "No session is linked, so no test runs were found.")
@@ -1243,6 +1409,7 @@ def _validation(
     for rank, session in enumerate(_ordered(sessions)):
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
+        first_run = len(runs)
         retries = retry_evidence(session.events, results)
         unapplied = _unapplied_patches(session.events)
         for edit_index, fact in suppression_evidence(
@@ -1363,6 +1530,9 @@ def _validation(
                     segment = logged_segment(command, shape.segments, shape.operators)
                     if _segment_label(segment) == (label, kind):
                         pending[index] = runs[-1], len(writes) - 1
+
+        if independence is not None:
+            independence.observe(session.session_id, session.events, results, outcomes, runs[first_run:])
 
         runners = {i: run["label"] for i, (run, _) in pending.items()}
         for index, summary in logs.summaries(session.events, runners, results, outcomes).items():
@@ -1780,13 +1950,65 @@ def _changed_files_spec(commits: str, cwd: str | Path = ".") -> str:
 
 # A PR that changes more files than this reads as unknown changed files.
 _MAX_PR_FILES = 10_000
-# The newest sessions read when a link by time is checked against the PR.
+# The newest sessions read when a link is checked against the PR.
 _MAX_LINK_SCAN = 200
 # Scope lists at most this many changed files that no linked session wrote.
 _MAX_NOT_WRITTEN = 50
+# A write counts for the PR from this long before its earliest commit to this
+# long after its latest one: the work before the first commit, and clock skew.
+_WINDOW_BEFORE = 24 * 3600
+# An hour after the last commit leaves room for a recording clock that runs ahead.
+_WINDOW_AFTER = 60 * 60
 
 
-def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, ...] | None:
+class PRFiles(tuple):
+    """The repository paths a pull request changes, from :func:`pr_changed_files`.
+
+    A tuple of paths. ``window`` is ``(start, end)`` in seconds since the
+    epoch: when a session's write can be part of the PR. It runs from 24
+    hours before the earliest author or committer time of the PR's commits
+    to an hour after the latest committer time, and is None when git
+    cannot read those times.
+    """
+
+    window: tuple[float, float] | None
+
+    def __new__(cls, paths: Iterable[str], window: tuple[float, float] | None = None) -> PRFiles:
+        files = super().__new__(cls, paths)
+        files.window = window
+        files._checkouts = {}
+        return files
+
+
+def _checkout_for(changed_files: Sequence[str], cwd: str | Path) -> _Checkout:
+    """The checkout at *cwd*, read once for the :class:`PRFiles` of one review."""
+    cache = getattr(changed_files, "_checkouts", None)
+    if not isinstance(cache, dict):
+        return _checkout(cwd, tracked=True)
+    key = str(cwd)
+    if key not in cache:
+        cache[key] = _checkout(cwd, tracked=True)
+    return cache[key]
+
+
+def _pr_window(spec: str, cwd: str | Path) -> tuple[float, float] | None:
+    """The time window of the commits in *spec* (``A...B``), as :class:`PRFiles` says."""
+    out = _git_output(["log", "--format=%at %ct", spec.replace("...", "..", 1), "--"], str(cwd))
+    starts: list[int] = []
+    ends: list[int] = []
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not all(part.isdigit() for part in parts):
+            continue
+        author, committer = int(parts[0]), int(parts[1])
+        starts.append(min(author, committer))
+        ends.append(committer)
+    if not starts:
+        return None
+    return float(min(starts) - _WINDOW_BEFORE), float(max(ends) + _WINDOW_AFTER)
+
+
+def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> PRFiles | None:
     """Return the repository paths the pull request adds or changes, or None.
 
     With ``--commits A..B`` (or ``A...B``) this is ``git diff A...B``.
@@ -1796,7 +2018,8 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, 
     job it is the event's ``base_sha...head_sha``.
     Deleted files are left out. None means the files are unknown: no range
     or base, another range form, a git failure, an empty diff, or more than
-    10,000 files.
+    10,000 files. The result is a :class:`PRFiles` tuple, whose ``window``
+    comes from ``git log A..B``.
     """
     spec = _changed_files_spec(commits, cwd)
     if not spec:
@@ -1805,20 +2028,43 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, 
         ["diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", spec, "--"], str(cwd)
     )
     paths = sorted({path for path in (out or "").split("\0") if path})
-    if len(paths) > _MAX_PR_FILES:
+    if len(paths) > _MAX_PR_FILES or not paths:
         return None
-    return tuple(paths) or None
+    return PRFiles(paths, _pr_window(spec, cwd))
+
+
+class _TrackedDirectories:
+    """The directories that hold a tracked file of the checkout at *root*,
+    from the root. ``git ls-files`` runs the first time they are asked for,
+    and only once."""
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self._found: frozenset[str] | None = None
+
+    def __call__(self) -> frozenset[str]:
+        if self._found is None:
+            files = _git_output(["ls-files", "-z"], self.root) or ""
+            self._found = tracked_directories(path for path in files.split("\0") if path)
+        return self._found
 
 
 @dataclass(frozen=True)
 class _Checkout:
-    """The repository the review runs in: its root and its remotes as ``host/owner/repo``."""
+    """The repository the review runs in: its root, its remotes as
+    ``host/owner/repo``, ``(path, branch)`` of each worktree git lists, and
+    a function that returns each directory that holds a tracked file, from
+    the root."""
 
     root: str
     remotes: frozenset[str]
+    worktrees: tuple[tuple[str, str | None], ...] = ()
+    tracked: Callable[[], frozenset[str]] = frozenset
 
 
-def _checkout(cwd: str | Path) -> _Checkout:
+def _checkout(cwd: str | Path, *, tracked: bool = False) -> _Checkout:
+    """Read the checkout at *cwd*; with *tracked*, it can also read the
+    directories its tracked files are in, when they are first needed."""
     root = (_git_output(["rev-parse", "--show-toplevel"], str(cwd)) or "").strip()
     raw = _git_output(["config", "--get-regexp", r"^remote\..*\.url$"], str(cwd)) or ""
     remotes = set()
@@ -1827,14 +2073,20 @@ def _checkout(cwd: str | Path) -> _Checkout:
         identity = _remote_identity(parts[1]) if len(parts) == 2 else ""
         if identity:
             remotes.add(identity)
-    return _Checkout(root, frozenset(remotes))
+    worktrees = tuple(listed_worktrees(str(cwd))) if root else ()
+    if root and tracked:
+        return _Checkout(root, frozenset(remotes), worktrees, _TrackedDirectories(root))
+    return _Checkout(root, frozenset(remotes), worktrees)
 
 
 def _real(path: str) -> str:
-    try:
-        return os.path.realpath(path)
-    except (OSError, ValueError):
-        return ""
+    """Return absolute *path* with symlinks resolved, or "".
+
+    A recorded path may name another host, as a UNC path or one under
+    ``/net`` does: :func:`agent_trace.session_worktrees.real_path` keeps such
+    a path as written instead of looking it up.
+    """
+    return real_path(path)
 
 
 def _inside(path: str, root: str) -> bool:
@@ -1922,6 +2174,74 @@ def _is_absolute(path: str) -> bool:
     return path.startswith("/") or bool(_WINDOWS_ABSOLUTE_RE.match(path))
 
 
+def _written_path(path: str, cwd: str) -> str:
+    """Return a written path with ``.`` and ``..`` resolved, or "" to leave it out."""
+    if not path or _is_absolute(path):
+        return path
+    value = posixpath.normpath(path)
+    if value == ".." or value.startswith("../"):
+        if not _is_absolute(cwd):
+            return ""
+        value = posixpath.normpath(f"{cwd.rstrip('/')}/{value}")
+    return "" if value == "." else value
+
+
+def _event_time(event: TraceEvent) -> float | None:
+    """The event's time, or None when it is not usable.
+
+    0.0 is not usable either: ``import`` records it for a time it cannot read.
+    """
+    return usable_time(event.timestamp) or None
+
+
+def _event_writes(event: TraceEvent, index: int, cwd: str, unapplied: set[int]) -> list[str]:
+    """The paths one event of a session wrote, as :func:`_timed_writes` says.
+
+    *index* is the event's place in the session, *cwd* the session's working
+    directory and *unapplied* the indexes of its ``apply_patch`` calls that
+    did not apply.
+    """
+    if _is_apply_patch(event):
+        if index in unapplied:
+            return []
+        paths = [_normalise_path(path, cwd) for path in _patch_targets(event)]
+    else:
+        paths = _file_activity([event], cwd)[1] + _shell_writes(event, cwd)
+    return [value for value in (_written_path(path, cwd) for path in paths) if value]
+
+
+def _timed_writes(events: list[TraceEvent]) -> list[tuple[float | None, str]]:
+    """Return each path a session wrote, with the time of the call that wrote it.
+
+    These are the writes of :func:`agent_trace.pr_comment.session_file_activity`,
+    one entry per call, with ``.`` and ``..`` resolved as :func:`_written_paths`
+    says. The time is None when the event's is not usable (see :func:`_event_time`).
+    """
+    cwd = _session_cwd(events)
+    unapplied = _unapplied_patches(events)
+    return [
+        (_event_time(event), path)
+        for index, event in enumerate(events)
+        for path in _event_writes(event, index, cwd, unapplied)
+    ]
+
+
+def _call_directory(event: TraceEvent, default: str) -> str | None:
+    """The directory a shell call ran in, as :class:`agent_trace.runner_log.RunnerLogs` reads it.
+
+    That is the call's own ``workdir`` or ``cwd`` argument when it has one,
+    else *default*, the session's directory. None when the call names a
+    directory that is not absolute.
+    """
+    args = tool_arguments(event)[0]
+    value = args.get("workdir", args.get("cwd"))
+    if value is None or value == "":
+        return default
+    if not isinstance(value, str) or "\x00" in value or not _absolute_cwd(value):
+        return None
+    return value.replace("\\", "/")
+
+
 def _written_paths(events: list[TraceEvent]) -> list[str]:
     """Return the paths a session wrote, with ``.`` and ``..`` resolved.
 
@@ -1930,33 +2250,10 @@ def _written_paths(events: list[TraceEvent]) -> list[str]:
     inside this checkout. It is left out when the working directory is not
     known.
     """
-    cwd = _session_cwd(events)
-    found: list[str] = []
-    for path in session_file_activity(events).written:
-        if _is_absolute(path):
-            found.append(path)
-            continue
-        value = posixpath.normpath(path)
-        if value == ".." or value.startswith("../"):
-            if not _is_absolute(cwd):
-                continue
-            value = posixpath.normpath(f"{cwd.rstrip('/')}/{value}")
-        if value != ".":
-            found.append(value)
-    return list(dict.fromkeys(found))
+    return list(dict.fromkeys(path for _, path in _timed_writes(events)))
 
 
-def _session_writes(store: TraceStore, session_id: str) -> list[str]:
-    """Return the paths a session wrote, or [] when its events cannot be read."""
-    try:
-        events = store.load_events(session_id)
-        require_object_event_data(events, session_id=session_id)
-        return _written_paths(events)
-    except (OSError, ValueError, TypeError):
-        return []
-
-
-def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
+def _repository_match(meta: SessionMeta, checkout: _Checkout, trees: RepoTrees) -> bool | None:
     """True when the session ran in this repository, False when it ran in another.
 
     The session's recorded ``git_repo`` remote or ``working_dir`` decides.
@@ -1964,7 +2261,10 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     another repository, even when the working directory is inside this
     checkout, as in a nested clone or a submodule. A remote that matches
     none of this checkout's remotes but has the same repository name, such
-    as a fork, is not known to be another repository. None means unknown.
+    as a fork, is not known to be another repository. A working directory
+    inside this checkout or another worktree git lists for it is this
+    repository; *trees*, built from *checkout*, says which those are. None
+    means unknown.
     """
     attribution = usable_object(meta.attribution)
     remote = attribution.get("git_repo")
@@ -1975,10 +2275,8 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     names = {remote_name.rsplit("/", 1)[-1] for remote_name in checkout.remotes}
     if identity and names and identity.rsplit("/", 1)[-1] not in names:
         return False
-    if isinstance(working_dir, str) and working_dir and checkout.root:
-        real_dir, real_root = _real(working_dir), _real(checkout.root)
-        if real_dir and real_root and _inside(real_dir, real_root):
-            return True
+    if isinstance(working_dir, str) and working_dir and checkout.root and trees.is_listed(working_dir):
+        return True
     return None
 
 
@@ -1990,74 +2288,287 @@ def link_by_changed_files(
     branch: str = "",
     cwd: str | Path = ".",
 ) -> list[LinkedSession]:
-    """Check a link made by time alone against the files the PR changes.
+    """Check a link by branch or by time against the files the PR changes.
 
-    Explicit and branch links are kept. When the link is ``commit_time`` or
-    ``latest`` and the changed files are known, the newest 200 sessions are
-    read, and the one that wrote the most of them is linked instead:
+    Explicit links are kept. When the changed files are known, the newest
+    200 sessions are read, with the sessions *linked* names. A write counts
+    for the PR only when it was made in the PR's time window (see
+    :class:`PRFiles`), in this repository, and not on another branch that a
+    recorded git command names (see :class:`_LinkContext`).
 
-    - ``file_overlap`` (strong) when the session's recorded remote or
-      working directory is this repository, or its recorded branch is the
-      PR branch;
+    A ``branch`` link stands when one of its sessions wrote one of the
+    files. Otherwise, as for a ``commit_time`` or ``latest`` link, the
+    session that wrote the most of them is linked instead:
+
+    - ``file_overlap`` (strong) when it wrote them on the PR branch, or when
+      its recorded remote or working directory is this repository, or its
+      recorded branch is the PR branch;
     - ``file_overlap_other_branch`` (weak) when it was recorded on another
       branch;
     - ``file_overlap_unverified`` (weak) otherwise, and for a session that
       recorded any branch when *branch* is an unresolved merge queue branch.
 
     A session recorded in another repository is skipped. A stronger link
-    wins, then more files, then the start closest to the head commit. When
-    no session wrote one of the files, a session linked by time stays
-    linked, still weak, only if it is among the sessions read, its capture
-    shows no file writes, and it was not recorded in another repository.
+    wins, then more files, then the start closest to the head commit. Only a
+    ``file_overlap`` session replaces a ``branch`` link.
+
+    When no session wrote one of the files, or a ``branch`` link has only a
+    weak replacement, ``branch_unverified`` (weak)
+    links each session whose recorded git command put a working tree of
+    this repository on the PR branch in the window, or, when none did, each
+    session of a ``branch`` link. A session
+    linked by time stays linked, still weak, only if it is among the
+    sessions read, its capture shows no file writes, it has an event in the
+    window, and it was not recorded in another repository.
     """
-    if changed_files is None or not linked or any(
-        item.link not in _TIME_LINKS for item in linked
-    ):
+    if changed_files is None or not linked:
+        return list(linked)
+    kinds = {item.link for item in linked}
+    if not kinds <= _TIME_LINKS | {"branch"}:
         return list(linked)
     head_time = head_commit_timestamp(cwd)
-    checkout = _checkout(cwd)
-    # A merge queue branch is never a session's recorded branch, so it says
-    # nothing about where a session was recorded, and cannot vouch for one
-    # recorded on any branch.
-    queue = merge_queue_pull_request(branch) is not None
-    known_branch = "" if branch == "HEAD" or queue else branch
-    index = _SuffixIndex(changed_files)
+    context = _LinkContext(changed_files, branch=branch, cwd=cwd)
+    listed = store.list_sessions()
+    # Every session a branch link names is read, even past the newest 200.
+    named = {item.session_id for item in linked if item.link == "branch"}
+    metas = listed[:_MAX_LINK_SCAN]
+    metas.extend(meta for meta in listed[_MAX_LINK_SCAN:] if meta.session_id in named)
+    sessions = [context.add(meta, _session_events(store, meta.session_id)) for meta in metas]
+    context.resolve()
+    writes = {data.place.session_id: context.pr_writes(data) for data in sessions}
+
+    if kinds == {"branch"} and any(writes[item.session_id].files for item in linked
+                                   if item.session_id in writes):
+        return [
+            replace(item, written=writes[item.session_id].files if item.session_id in writes
+                    else frozenset())
+            for item in linked
+        ]
     best: tuple[tuple[int, int, float, float, str], LinkedSession] | None = None
     # Sessions that may still stand for the PR when none wrote its files:
     # no file writes in their capture, and not recorded in another repository.
     unseen: set[str] = set()
-    for meta in store.list_sessions()[:_MAX_LINK_SCAN]:
-        writes = _session_writes(store, meta.session_id)
-        match = _repository_match(meta, checkout)
-        if match is False:
+    moved: list[str] = []
+    for data in sessions:
+        if data.match is False:
             continue
-        if not writes:
-            unseen.add(meta.session_id)
-        overlap = len(_pr_files_written(writes, changed_files, checkout.root, index))
-        if not overlap:
+        session_id = data.place.session_id
+        found = writes[session_id]
+        if not data.writes:
+            unseen.add(session_id)
+        if found.moved:
+            moved.append(session_id)
+        if not found.files:
             continue
-        recorded = str(usable_object(meta.attribution).get("git_branch", "") or "")
-        recorded = "" if recorded == "HEAD" else recorded
-        if recorded and known_branch and recorded != branch:
-            rank, link = 2, "file_overlap_other_branch"
-        elif queue and recorded:
-            rank, link = 1, "file_overlap_unverified"
-        elif match or (recorded and recorded == known_branch):
-            rank, link = 0, "file_overlap"
-        else:
-            rank, link = 1, "file_overlap_unverified"
-        started = usable_time(meta.started_at)
+        rank, link = context.rank(data, found)
+        started = usable_time(data.meta.started_at)
         distance = (
             abs(started - head_time)
             if started is not None and head_time is not None
             else float("inf")
         )
-        key = (rank, -overlap, distance, -(started or 0.0), meta.session_id)
+        key = (rank, -len(found.files), distance, -(started or 0.0), session_id)
         if best is None or key < best[0]:
-            best = (key, LinkedSession(meta.session_id, link))
-    if best is not None:
+            best = (key, LinkedSession(session_id, link, found.files))
+    # Only a strong candidate replaces sessions recorded on the PR branch.
+    if best is not None and (kinds != {"branch"} or best[0][0] == 0):
         return [best[1]]
-    return [item for item in linked if item.session_id in unseen]
+    if moved:
+        return [LinkedSession(session_id, "branch_unverified", frozenset())
+                for session_id in reversed(moved)]
+    if kinds == {"branch"}:
+        return [LinkedSession(item.session_id, "branch_unverified", frozenset())
+                for item in linked]
+    # A session linked by time with no event in the PR's window cannot stand for it.
+    active = {data.place.session_id for data in sessions if context.active(data)}
+    return [replace(item, written=frozenset()) for item in linked
+            if item.session_id in unseen and item.session_id in active]
+
+
+def _session_events(store: TraceStore, session_id: str) -> list[TraceEvent]:
+    """Return a session's events, or [] when they cannot be read."""
+    try:
+        events = store.load_events(session_id)
+        require_object_event_data(events, session_id=session_id)
+    except (OSError, ValueError, TypeError):
+        return []
+    return events
+
+
+@dataclass(frozen=True)
+class _SessionData:
+    """What linking reads from one session: where it ran, what it wrote, and
+    which of its git steps :class:`RepoTrees` took as this repository's."""
+
+    meta: SessionMeta
+    place: SessionPlace
+    match: bool | None
+    writes: tuple[tuple[float | None, str], ...]
+    steps: tuple[tuple[float, int, GitStep], ...]
+    # The usable event times, in order.
+    times: tuple[float, ...]
+    # When the session ran, from its start and end times, else its first and
+    # last usable event times; None when nothing says.
+    span: tuple[float, float] | None
+
+
+@dataclass(frozen=True)
+class _PRWrites:
+    """The PR's changed files one session wrote in the PR's window.
+
+    ``on_branch`` were written on the PR branch, ``other`` on another branch
+    that only the session's start branch says, and ``unknown`` where the
+    branch is not known. A write on another branch that a recorded git
+    command or ``git worktree list`` names is left out. ``moved`` is True
+    when one of the session's git steps put a working tree of this
+    repository on the PR branch in the window.
+    """
+
+    on_branch: frozenset[str] = frozenset()
+    other: frozenset[str] = frozenset()
+    unknown: frozenset[str] = frozenset()
+    moved: bool = False
+
+    @property
+    def files(self) -> frozenset[str]:
+        return self.on_branch | self.other | self.unknown
+
+
+class _LinkContext:
+    """Reads sessions' writes as writes to the pull request.
+
+    The review checkout, its worktrees and the git steps of the sessions
+    added (see :mod:`agent_trace.session_worktrees`) say which working tree
+    of this repository a write went to, as which repository path, and on
+    which branch. Call :meth:`add` for each session, then :meth:`resolve`,
+    then :meth:`pr_writes`.
+    """
+
+    def __init__(self, changed_files: Sequence[str], *, branch: str, cwd: str | Path) -> None:
+        self.changed = set(changed_files)
+        self.index = _SuffixIndex(changed_files)
+        window = getattr(changed_files, "window", None)
+        self.window: tuple[float, float] | None = window
+        self.checkout = _checkout_for(changed_files, cwd)
+        # A merge queue branch is never a session's recorded branch, so it says
+        # nothing about where a session was recorded, and cannot vouch for one
+        # recorded on any branch.
+        self.queue = merge_queue_pull_request(branch) is not None
+        self.branch = branch
+        self.known_branch = "" if branch == "HEAD" or self.queue else branch
+        self.trees = RepoTrees(
+            self.checkout.root, self.checkout.remotes, self.checkout.worktrees, self.checkout.tracked,
+        )
+
+    def in_window(self, when: float | None, data: _SessionData | None = None) -> bool:
+        """True when *when* is in the PR's window, or the window is not known.
+
+        An unusable *when* (None) is placed by the session's span, from *data*.
+        A session with no span, which has no usable event time, is not placed
+        in time, so its writes count, as they did before the window.
+        """
+        if self.window is None:
+            return True
+        if when is None:
+            span = data.span if data is not None else None
+            return span is None or (span[0] <= self.window[1] and span[1] >= self.window[0])
+        return self.window[0] <= when <= self.window[1]
+
+    def add(self, meta: SessionMeta, events: list[TraceEvent]) -> _SessionData:
+        attribution = usable_object(meta.attribution)
+        start = str(attribution.get("git_branch", "") or "")
+        cwd = _session_cwd(events) or _absolute_cwd(attribution.get("working_dir"))
+        match = _repository_match(meta, self.checkout, self.trees)
+        times = sorted(when for when in map(_event_time, events) if when is not None)
+        # The session's start and end count only when an event has a usable
+        # time. A start stored as 0.0, as an import of a file with no times
+        # stores it, reads back as the time the session is loaded, after all
+        # its events: the first event is the start then. A start before the
+        # last event is kept, since the session's start branch was read at it.
+        stored = usable_time(meta.started_at)
+        started = (times[0] if stored is None or stored > times[-1] else stored) if times else None
+        ended = (usable_time(meta.ended_at) or times[-1]) if times else None
+        span = (started, max(started, ended or started)) if started is not None else None
+        place = SessionPlace(meta.session_id, cwd.replace("\\", "/"), start, match is True,
+                             started)
+        # Each event's writes, then its git steps: one shell command is lexed once.
+        write_cwd = _session_cwd(events)
+        unapplied = _unapplied_patches(events)
+        outcomes, _ = _call_outcomes(events)
+        writes: list[tuple[float | None, str]] = []
+        steps: list[tuple[float, int, GitStep]] = []
+        for index, event in enumerate(events):
+            when = _event_time(event)
+            writes.extend((when, path) for path in _event_writes(event, index, write_cwd, unapplied))
+            if when is None or not _is_shell_call(event) or _is_apply_patch(event):
+                continue
+            directory = _call_directory(event, place.cwd)
+            # A call that failed may not have made its git steps.
+            if directory is None or outcomes.get(index, ("",))[0] == "failed":
+                continue
+            for step in git_steps(_command_text(event), directory, branch=self.known_branch):
+                steps.append((when, self.trees.record(when, step, place), step))
+        return _SessionData(meta, place, match, tuple(writes), tuple(steps), tuple(times), span)
+
+    def resolve(self) -> None:
+        self.trees.resolve()
+
+    def active(self, data: _SessionData) -> bool:
+        """True when the session has an event in the PR's window, or the window is not known.
+
+        A session with no usable event time is placed by its span.
+        """
+        if self.window is None:
+            return True
+        if not data.times:
+            return self.in_window(None, data)
+        first = bisect.bisect_left(data.times, self.window[0])
+        return first < len(data.times) and data.times[first] <= self.window[1]
+
+    def pr_writes(self, data: _SessionData) -> _PRWrites:
+        on_branch: set[str] = set()
+        other: set[str] = set()
+        unknown: set[str] = set()
+        if data.match is not False:
+            for when, path in data.writes:
+                if not self.in_window(when, data):
+                    continue
+                located = self.trees.locate(path, when, data.place)
+                if located is None:
+                    continue
+                if located.suffix:
+                    files = self.index.ending_with(located.path)
+                else:
+                    files = [located.path] if located.path in self.changed else []
+                if not files:
+                    continue
+                written, recorded = self.trees.branch_at(located.tree, when, data.place)
+                if not self.known_branch or not written:
+                    unknown.update(files)
+                elif written == self.known_branch:
+                    on_branch.update(files)
+                elif not recorded:
+                    other.update(files)
+        moved = bool(self.known_branch) and data.match is not False and any(
+            step.branch == self.known_branch and number in self.trees.accepted
+            and self.in_window(when)
+            for when, number, step in data.steps
+        )
+        return _PRWrites(frozenset(on_branch), frozenset(other), frozenset(unknown), moved)
+
+    def rank(self, data: _SessionData, found: _PRWrites) -> tuple[int, str]:
+        """The rank and link of a session that wrote *found*: a lower rank wins."""
+        if found.on_branch:
+            return 0, "file_overlap"
+        recorded = data.place.start_branch
+        recorded = "" if recorded == "HEAD" else recorded
+        if recorded and self.known_branch and recorded != self.branch:
+            return 2, "file_overlap_other_branch"
+        if self.queue and recorded:
+            return 1, "file_overlap_unverified"
+        if data.match or (recorded and recorded == self.known_branch):
+            return 0, "file_overlap"
+        return 1, "file_overlap_unverified"
 
 
 def link_sessions(
@@ -2070,8 +2581,9 @@ def link_sessions(
     """Resolve the sessions to review and how each one was linked.
 
     *changed_files* are the PR's changed paths from :func:`pr_changed_files`.
-    When given, a link by time alone is checked against them. With no
-    *branch*, the current branch is used for both steps.
+    When given, a link by branch or by time is checked against them (see
+    :func:`link_by_changed_files`). With no *branch*, the current branch is
+    used for both steps.
     """
     requested = [value for value in requested if value]
     if requested:
@@ -2098,7 +2610,8 @@ def strict_link_split(
 
     A session named on the command line, matched by branch, or found by
     ``file_overlap`` is kept. One linked by time, recorded on another branch,
-    or not known to be from this repository is refused.
+    on the PR branch without writing its files, or not known to be from this
+    repository is refused.
     """
     kept = [item for item in linked if item.link in _STRONG_LINKS]
     refused = tuple(item for item in linked if item.link not in _STRONG_LINKS)
@@ -2106,19 +2619,33 @@ def strict_link_split(
 
 
 def _with_pr_files(
-    finding: Finding, sessions: Sequence[_Session], changed_files: Sequence[str] | None
+    finding: Finding,
+    sessions: Sequence[_Session],
+    changed_files: Sequence[str] | None,
+    linked: Sequence[LinkedSession] = (),
+    branch: str = "",
 ) -> Finding:
     """List the PR's changed files that no linked session wrote, as facts.
 
     ``pr_files_not_written`` holds the first 50 paths and
     ``pr_files_not_written_count`` the full count. With no linked session,
-    every changed file is listed.
+    every changed file is listed. A write counts as :func:`link_by_changed_files`
+    says: the files linking found, or, for a session linked another way, its
+    writes in the PR's window, read the same way.
     """
     if changed_files is None:
         return finding
-    written = [path for session in sessions for path in _written_paths(session.events)]
-    root = _checkout(".").root if any(_is_absolute(path) for path in written) else ""
-    covered = _pr_files_written(written, changed_files, root)
+    found = {item.session_id: item.written for item in linked if item.written is not None}
+    covered: set[str] = set()
+    for files in found.values():
+        covered.update(files)
+    others = [session for session in sessions if session.session_id not in found]
+    if others:
+        context = _LinkContext(changed_files, branch=branch, cwd=".")
+        read = [context.add(session.meta, session.events) for session in others]
+        context.resolve()
+        for data in read:
+            covered.update(context.pr_writes(data).files)
     missing = [path for path in changed_files if path not in covered]
     facts = dict(finding.facts)
     facts["pr_files"] = len(changed_files)
@@ -2160,8 +2687,10 @@ def build_report(
         _with_tickets(
             assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
         ),
-        _with_pr_files(scope, sessions, changed_files),
-        assess_validation(sessions, ci),
+        _with_numeric(
+            _with_pr_files(scope, sessions, changed_files, linked, branch), sessions, threshold.numeric_paths,
+        ),
+        assess_validation(sessions, ci, changed_files=changed_files, external=external),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
     )
@@ -2198,6 +2727,21 @@ def _scope_paths(finding: Finding) -> list[str]:
     return [str(path) for path in paths]
 
 
+def _numeric_lines(finding: Finding) -> list[str]:
+    entries = finding.facts.get("numeric") or []
+    lines = []
+    for entry in entries[:_PATH_PREVIEW]:
+        location = f"{entry['file']}:{entry['start_line']}-{entry['end_line']}"
+        tested = ""
+        if "covered" in entry:
+            tested = {True: ", file executed", False: ", file not executed", None: ", coverage unknown"}[entry["covered"]]
+        lines.append(f"{location} ({entry['rule']}{tested})")
+    count = max(usable_count(finding.facts.get("numeric_count")), len(entries))
+    if count > _PATH_PREVIEW:
+        lines.append(f"+{count - _PATH_PREVIEW} more")
+    return lines
+
+
 def _scope_reads(finding: Finding) -> list[str]:
     reads = finding.facts.get("reads") or []
     return [str(entry) for entry in reads]
@@ -2209,6 +2753,27 @@ _OWN_SCRIPTS = "Written, then run in the session"
 def _own_scripts(finding: Finding) -> list[str]:
     runs = finding.facts.get("executed_own_script") or []
     return list(dict.fromkeys(str(run["path"]) for run in runs))
+
+
+_INSTALLED = "Packages the session installed"
+
+
+def _installed(finding: Finding, code: Callable[[str], str]) -> list[str]:
+    """Return each installed package with its notes. *code* renders a name or host."""
+    packages: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
+    for item in finding.facts.get("installed_packages") or []:
+        packages.setdefault((item["name"], item["ecosystem"], item["host"]), []).append(item)
+    listed = []
+    for (name, _ecosystem, host), items in packages.items():
+        notes = []
+        if host:
+            notes.append("from an unknown source" if host == UNKNOWN_HOST else f"from {code(host)}")
+        if not any(item["named_in_prompt"] for item in items):
+            notes.append("not named in a prompt")
+        if all(item["result"] == "failed" for item in items):
+            notes.append("failed")
+        listed.append(code(name) + (f" ({', '.join(notes)})" if notes else ""))
+    return listed
 
 
 _CONFIG_CHANGED = "Changed files that control capture"
@@ -2284,6 +2849,7 @@ _NO_SESSION_HEADLINE = "No session evidence"
 _NO_SESSION_TEXT = "No recorded agent session is linked to this change."
 _WEAK_TEXT = (
     "Weak link: the session was linked by time, recorded on another branch, "
+    "on the PR branch without writing its files, "
     "or not known to be from this repository. "
     "Every finding's confidence is capped at low."
 )
@@ -2423,6 +2989,8 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  Not named or read: {', '.join(inert(path) for path in shown)}{more}\n")
+        if numeric := _numeric_lines(finding):
+            w(f"  Numeric/time-zone changes (warning only): {', '.join(inert(line) for line in numeric)}\n")
         reads = _scope_reads(finding)
         if reads:
             shown = reads[:_PATH_PREVIEW]
@@ -2433,6 +3001,11 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  {_OWN_SCRIPTS}: {', '.join(inert(path) for path in shown)}{more}\n")
+        packages = _installed(finding, inert)
+        if packages:
+            shown = packages[:_PATH_PREVIEW]
+            more = f" (+{len(packages) - len(shown)} more)" if len(packages) > len(shown) else ""
+            w(f"  {_INSTALLED}: {', '.join(shown)}{more}\n")
         paths = _config_changed(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -2609,6 +3182,10 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" Not named or read: {shown}{more}"
+        if numeric := _numeric_lines(finding):
+            detail += " Numeric/time-zone changes (warning only): " + ", ".join(
+                f"`{_code_cell(line)}`" for line in numeric
+            )
         reads = _scope_reads(finding)
         if reads:
             shown = ", ".join(f"`{_code_cell(entry)}`" for entry in reads[:_PATH_PREVIEW])
@@ -2619,6 +3196,11 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_OWN_SCRIPTS}: {shown}{more}"
+        packages = _installed(finding, lambda text: f"`{_code_cell(text)}`")
+        if packages:
+            shown = ", ".join(packages[:_PATH_PREVIEW])
+            more = f" +{len(packages) - _PATH_PREVIEW} more" if len(packages) > _PATH_PREVIEW else ""
+            detail += f" {_INSTALLED}: {shown}{more}"
         paths = _config_changed(finding)
         if paths:
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
@@ -2726,7 +3308,8 @@ def add_link_arguments(parser: argparse.ArgumentParser) -> None:
         "--strict-links", dest="strict_links", action="store_true",
         help="review only sessions named, matched by branch, or that wrote the PR's files "
              "in this repository; refuse a session linked by time, recorded on another "
-             "branch, or not known to be from this repository",
+             "branch, on the PR branch without writing its files, or not known to be "
+             "from this repository",
     )
 
 
@@ -2771,14 +3354,16 @@ def coverage_from_args(args: argparse.Namespace, *, prog: str) -> CoverageReport
 def _write_times(events: Sequence[TraceEvent]) -> Iterable[tuple[float, str]]:
     """Yield when each write in a session finished and the path it wrote.
 
-    Paths are relative to the session's working directory when inside it,
-    as :func:`_validation` records them.
+    When the result's time is not usable (see :func:`_event_time`), the
+    call's own time is used: the write finished no earlier. A write with
+    neither is left out. Paths are relative to the session's working
+    directory when inside it, as :func:`_validation` records them.
     """
     cwd = _session_cwd(list(events))
     _, results = _call_outcomes(events)
     unapplied = _unapplied_patches(list(events))
     for index, event in enumerate(events):
-        when = usable_time(events[results.get(index, index)].timestamp)
+        when = _event_time(events[results.get(index, index)]) or _event_time(event)
         if when is None:
             continue
         if _is_apply_patch(event):
@@ -2902,13 +3487,33 @@ def with_coverage(
         _written_after(report, coverage, changed, root)
         if coverage.state == "read" and changed else []
     )
+    per_file: dict[str, bool | None] = {}
     facts = compare_coverage(
         coverage, changed, changed_from=changed_from,
         relative=lambda path: _repo_path(path, root) if root else "", newer=newer,
         repo_files=_repo_files(root) if coverage.state == "read" else None,
+        per_file=per_file,
     )
+
+    def with_numeric_coverage(finding: Finding) -> Finding:
+        entries = finding.facts.get("numeric")
+        if not isinstance(entries, list) or len(entries) != len(finding.numeric_sources):
+            return finding
+        # Use the original comparison's results, where all changed paths were
+        # available to resolve ambiguous report paths.
+        index = _SuffixIndex(changed or ())
+        annotated = []
+        for entry, (path, when) in zip(entries, finding.numeric_sources):
+            covered = None
+            matches = _pr_files_written([path], changed or (), root, index)
+            if (len(matches) == 1 and facts["state"] == "compared"
+                    and coverage.mtime is not None and when <= coverage.mtime):
+                covered = per_file.get(next(iter(matches)))
+            annotated.append({**entry, "covered": covered})
+        return replace(finding, facts={**finding.facts, "numeric": annotated})
+
     findings = tuple(
-        apply_coverage(finding, facts) if finding.name == "validation" else finding
+        apply_coverage(finding, facts) if finding.name == "validation" else with_numeric_coverage(finding)
         for finding in report.findings
     )
     return replace(report, findings=findings)

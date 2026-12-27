@@ -1,0 +1,96 @@
+{
+  "name": "post-events-batch",
+  "summary": "POST /events stores each line, and GET /sessions/<id>/events returns them with their seq.",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson"
+        },
+        "ndjson": [
+          {
+            "event_type": "session_start",
+            "timestamp": 1767225600,
+            "event_id": "contract-e1",
+            "session_id": "contract-session-1",
+            "data": {
+              "source": "startup"
+            },
+            "seq": 1
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-e2",
+            "session_id": "contract-session-1",
+            "data": {
+              "tool_name": "Bash"
+            },
+            "seq": 2
+          }
+        ]
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "accepted": 2,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1/events"
+      },
+      "response": {
+        "status": 200,
+        "ndjson": [
+          {
+            "event_type": "session_start",
+            "timestamp": 1767225600,
+            "event_id": "contract-e1",
+            "session_id": "contract-session-1",
+            "data": {
+              "source": "startup"
+            },
+            "seq": 1
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-e2",
+            "session_id": "contract-session-1",
+            "data": {
+              "tool_name": "Bash"
+            },
+            "seq": 2
+          }
+        ]
+      }
+    }
+  ]
+}

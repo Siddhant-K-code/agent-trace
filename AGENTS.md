@@ -22,6 +22,7 @@ pyproject.toml      Package config and optional extras
 - **Every new feature must have tests** in `tests/test_<module>.py`. Run `python -m unittest discover -s tests -v` to verify.
 - **Tests never send product telemetry.** `tests/_no_telemetry.py` turns it off in the test process and in every child it spawns, whatever the disclosure state. A test module that runs agent-strace imports it; a child env built from scratch goes through `without_telemetry()`. A test that exercises telemetry mocks `urlopen` or points `AGENT_STRACE_TELEMETRY_HOST` at a local server.
 - **OTLP export uses HTTP only** — no gRPC. Payloads are built as OTLP JSON; `otlp_proto.py` converts them to protobuf for `--protocol http/protobuf` with the stdlib only. See ADR-0006.
+- **`agent-strace server` stays a single-organization collector on NDJSON files.** Storage backends (databases, object stores), multi-organization hosting and new dashboards are out of scope for this repository. The existing `--dashboard` page, `--auth-key` and `tenant_id` tags stay and are maintained. This keeps the collector small and dependency-free. See ADR-0002, ADR-0003 and ADR-0012.
 
 ## Development workflow
 

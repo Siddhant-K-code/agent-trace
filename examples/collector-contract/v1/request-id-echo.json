@@ -1,0 +1,45 @@
+{
+  "name": "request-id-echo",
+  "summary": "A receiver that echoes request IDs sends a usable X-Request-Id back unchanged.",
+  "requires": [
+    "echo-request-id"
+  ],
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/health",
+        "headers": {
+          "X-Request-Id": "client-request-0001"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "X-Request-Id": "client-request-0001"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-missing",
+        "headers": {
+          "X-Request-Id": "4bf92f35-77b3-4da6-a3ce-929d0e0e4736"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "X-Request-Id": "4bf92f35-77b3-4da6-a3ce-929d0e0e4736"
+        },
+        "json": {
+          "error": {
+            "code": "not_found",
+            "request_id": "4bf92f35-77b3-4da6-a3ce-929d0e0e4736"
+          }
+        }
+      }
+    }
+  ]
+}

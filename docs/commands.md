@@ -158,12 +158,12 @@ it is short plain text; see
 | `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records to read line attribution from |
-| `--publish-note` | Write the findings to a git note on HEAD in `refs/notes/agent-strace`. Needs a session named on the command line or matched by branch. See [review notes](review.md#review-notes). |
+| `--publish-note` | Write the findings to a git note on HEAD in `refs/notes/agent-strace`. Needs a session named on the command line or matched by branch. A branch match whose sessions wrote none of the pull request's files (`branch_unverified`) is refused: name the session. See [review notes](review.md#review-notes). |
 | `--from-note` | When no session is linked, read the findings from the review note for the head commit |
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
 | `--pr-body FILE` | PR description to match disclosure patterns in (default: the GitHub `pull_request` event, then GitLab's `CI_MERGE_REQUEST_DESCRIPTION`). Needs the check on with `pr_body` as a source. |
 | `--entire` | When no session is linked by name, by branch or by the pull request's changed files, review the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, read from this clone with git. With `--from-note`, the review note is read when no checkpoint session is. Needs `--commits`; cannot be combined with `--publish-note`. See [Entire checkpoints](#entire-checkpoints-in-review). |
-| `--strict-links` | Review only agent-trace sessions named on the command line, matched by branch, or that wrote the pull request's files in this repository (`file_overlap`). A session linked by `commit_time`, `latest`, `file_overlap_other_branch` or `file_overlap_unverified` is refused: listed as refused, not reviewed, and with `--entire` or `--from-note` the Entire checkpoints or the review note are read in its place. Review notes are not session links, so a note found by a weak note link is still read, with `low` evidence confidence. With no session left every finding is `inconclusive`, which the default threshold passes. `--fail-on` replaces the default threshold, so fail such a pull request with a second, Evidence-only run: `--fail-on inconclusive --min-confidence low --findings evidence`. See [strict links](review.md#strict-links). |
+| `--strict-links` | Review only agent-trace sessions named on the command line, matched by branch, or that wrote the pull request's files in this repository (`file_overlap`). A session linked by `commit_time`, `latest`, `file_overlap_other_branch`, `file_overlap_unverified` or `branch_unverified` (on the PR branch, but wrote none of its files) is refused: listed as refused, not reviewed, and with `--entire` or `--from-note` the Entire checkpoints or the review note are read in its place. Review notes are not session links, so a note found by a weak note link is still read, with `low` evidence confidence. With no session left every finding is `inconclusive`, which the default threshold passes. `--fail-on` replaces the default threshold, so fail such a pull request with a second, Evidence-only run: `--fail-on inconclusive --min-confidence low --findings evidence`. See [strict links](review.md#strict-links). |
 | `--ci-checks` | Also read the GitHub check runs and commit statuses on the head commit (the pull request's head in a pull request job, else the end of `--commits`, else `HEAD`) and check the session's test runs and "tests passed" claims against them. A red CI after the session's tests passed, after a review note reported a `present` validation, or after the agent said they passed, makes a `present` validation finding `partial`. Needs `GITHUB_TOKEN` or `GH_TOKEN` and `GITHUB_REPOSITORY` or a GitHub `origin` remote. When CI cannot be read, stderr says why, the finding records `unreadable`, and the result is unchanged. Without the flag no CI is read. Cannot be combined with `--publish-note`. See [check test claims against CI](review.md#check-test-claims-against-ci). |
 | `--coverage FILE` | Coverage report from the test run: coverage.py JSON, Istanbul `coverage-final.json`, LCOV, Cobertura XML or a Go cover profile, read from the file. Lists the pull request's changed source files (else the files the linked sessions wrote) that the report shows with zero executed lines, in `facts.coverage` of the validation finding. A zero-coverage file makes a `present` validation `partial`. A file the report does not name, or that a report path could name but does not say which, is unknown. A report older than a change to a changed file is `stale` and not compared. A missing or unreadable report prints one warning on stderr and leaves the result unchanged. Cannot be combined with `--publish-note`. See [find changed files no test ran](review.md#find-changed-files-no-test-ran). |
 | `--junit FILE` | Also write the review as JUnit XML, for the test report and merge check of GitLab, Azure Pipelines, Bitbucket Pipelines, Jenkins or any CI that reads JUnit. See [gate merges on any forge](review.md#gate-merges-on-any-forge). |
@@ -269,12 +269,21 @@ A `--commits A..B` range also gives the files the PR changes
 (`git diff A...B`). In a pull request job without it, they come from the
 target branch the CI system names: `GITHUB_BASE_REF` on GitHub, or the GitLab,
 Bitbucket, Azure Pipelines or Gerrit variable listed in
-[how sessions are linked](review.md#how-sessions-are-linked). A session found only by commit time must have
-written one of them: the session that wrote the most is linked by
-`file_overlap` when it was recorded in this repository, and by the weak
-`file_overlap_unverified` when its repository is not known. Sessions recorded
-in another repository are skipped. With no overlap the report has no session,
-unless the time-linked session's capture shows no file writes. Scope lists the
+[how sessions are linked](review.md#how-sessions-are-linked). A session found
+by branch or only by commit time must have written one of them while the PR
+was made: from 24 hours before its first commit to an hour after its last.
+A write counts in this checkout, a worktree `git worktree list` shows, or a
+worktree or clone of this repository that the session's git commands made,
+and not on another branch those commands name. A branch link stands when one
+of its sessions wrote a changed file. Otherwise the session that wrote the
+most is linked by `file_overlap` when it wrote them on the PR branch or was
+recorded in this repository, and by the weak `file_overlap_unverified` when
+its repository is not known; only a `file_overlap` session replaces a branch
+link. Sessions recorded in another repository are
+skipped. With no overlap, a session on the PR branch is linked by the weak
+`branch_unverified`; otherwise the report has no session, unless the
+time-linked session's capture shows no file writes and it has an event in
+the PR's window. Scope lists the
 changed files no linked session wrote as `facts.pr_files_not_written` (at most
 50, with `facts.pr_files_not_written_count`). JSON
 has a top-level `evidence`: `linked`, `weak` (a weak session link caps every
@@ -524,7 +533,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.149.0
+  - uses: Siddhant-K-code/agent-trace@v0.150.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -565,7 +574,7 @@ workflow.
 | `review-commits` | none | Git revision range for [external evidence](evidence-health.md#external-evidence), such as `origin/${{ github.base_ref }}..HEAD`. Needs `fetch-depth: 0`. Also the commit messages the disclosure check reads. |
 | `review-otel-logs` | none | Claude Code OpenTelemetry logs export in the workspace, for external evidence |
 | `review-disclosure` | none | With `review`: `off`, `report`, or `check`, the [disclosure check](review.md#disclosure). `check` also fails on `evidence_not_declared` or `agent_signoff`. Empty uses the config file, then `off`. |
-| `review-strict-links` | `false` | With `review`: `true` passes `--strict-links`, so a session linked only by time, on another branch, or in a repository not known to be this one is refused, not reviewed. See [strict links](review.md#strict-links). Any other value than `true` or `false` fails the step. |
+| `review-strict-links` | `false` | With `review`: `true` passes `--strict-links`, so a session linked only by time, on another branch, on the PR branch without writing its files (`branch_unverified`), or in a repository not known to be this one is refused, not reviewed. See [strict links](review.md#strict-links). Any other value than `true` or `false` fails the step. |
 | `review-ci-checks` | `false` | With `review`: `true` passes `--ci-checks` to the check, so it also reads the check runs and commit statuses on the pull request's head commit. Give the job `checks: read` and `statuses: read`, and run it after the test jobs with `needs:`; otherwise CI reads as pending. See [check test claims against CI](review.md#check-test-claims-against-ci). Any other value than `true` or `false` fails the step. |
 | `review-coverage` | none | With `review`: coverage report in the workspace, passed as `--coverage` to the check and its pull request comment, so changed source files with zero executed lines make validation `partial`. Write it in the same job or download it from the test job. See [find changed files no test ran](review.md#find-changed-files-no-test-ran). |
 | `review-approvals` | `false` | With `review`: `true` passes `--approvals` to the review run that writes `change-record.json`, so the record's `approval` block holds the pull request's GitHub approvals and whether one of the head is independent. Give the job `pull-requests: read`. Approvals usually come after the pull request opens, so run it on `merge_group` or on `pull_request_review` with `types: [submitted]`. Never changes the check result. See [approvals](review.md#approvals). Any other value than `true` or `false` fails the step. |
@@ -1680,7 +1689,7 @@ its comments follow a redirect only to the same scheme, host and port.
 
 ### `export`
 ```
-agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|ocsf|aw-session|autofa]
+agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|ocsf|aw-session|autofa|atif]
                     [--endpoint URL] [--header 'NAME: VALUE'] [--service-name NAME]
                     [--protocol http/json|http/protobuf] [--agent-id ID]
                     [--include-subagents] [--anonymize] [--label pass|fail]
@@ -1776,6 +1785,26 @@ row; without it they are `unknown` and `gym`. The row holds prompts,
 responses, tool arguments and results as stored, after agent-strace's
 redaction, and AutoFA's discovery sends trace content to the model provider
 it is configured to use. Read the file before you share it.
+
+`--format atif` writes the session as an ATIF v2.0 trajectories document
+(Agent Trajectory Interchange Format, `.atif.jsonl`), to `--output` or to
+stdout, so a tool that reads ATIF can take the session directly. Prompts are
+`user` steps, each model turn is an `agent` step with its tool calls as
+actions and their results or errors as the actions' output, and errors that
+are not a tool's are `system` steps. A subagent recorded inside the session
+is a child trajectory. Times, token counts, costs, exit codes and failures
+are written only when the trace recorded them. Long values are cut to a
+preview so no line is over 15 MiB. IDs, names, codes, paths and times are
+not cut, so a session with a record they alone put over 15 MiB is refused in
+one line.
+`--anonymize` anonymizes the session first, and `--include-subagents` is
+refused. Check a document with the official validator,
+`atif validate --strict session.atif.jsonl`. See
+[ATIF export](atif.md) for the mapping and the fields that do not map:
+
+```
+agent-strace export <session-id> --format atif --output session.atif.jsonl
+```
 
 `--format otlp-genai` writes OTLP/HTTP JSON that follows the OpenTelemetry
 GenAI semantic conventions, with additive OpenInference attributes: an
@@ -2291,7 +2320,8 @@ If the server cannot start, `record` prints `agent-strace: could not start the M
 ### `record-http`
 ```
 agent-strace record-http --url URL [--port N] [--name NAME] [--parent SESSION]
-                         [--ca-file FILE] [--allow-host NAME] [--no-redact]
+                         [--ca-file FILE] [--allow-host NAME] [--max-body-bytes N]
+                         [--no-redact]
 ```
 Capture an MCP server session over HTTP. Works with Streamable HTTP servers and with legacy SSE servers. Listens on `--port` (default: 5100) and proxies to `--url`.
 
@@ -2309,6 +2339,10 @@ For an `https://` URL the proxy verifies the server certificate and host name wi
 
 To refuse requests from web pages, the proxy answers 421 to a `Host` that is not `localhost`, an IP address or an `--allow-host` name, and 403 to an `Origin` that is not a page on `localhost`, a loopback address or an `--allow-host` name. It neither traces nor forwards these requests. If a client gets 421 because it connects by another name, such as `host.docker.internal` or a tunnel name, restart `record-http` with `--allow-host NAME` for that name.
 
+The proxy reads a `POST` body by the same rules as the [collector](server.md#request-body-limit), and decides from the headers before it reads any of the body. A `Content-Length` over `--max-body-bytes` (default: 16777216, which is 16 MiB) gets 413. A `POST` without `Content-Length`, or with `Transfer-Encoding` such as `chunked`, gets 411, and a `Content-Length` that is not decimal digits, or more than one `Content-Length` header, gets 400. A body that ends before `Content-Length` bytes arrive gets 400. The proxy closes the connection after each of these replies, prints a line on stderr, and neither traces nor forwards the request. Each reply, like the 421 and 403, is a JSON-RPC error with `"id": null` and code `-32600`, and its message is the collector's, with "this proxy" in the 413. The `Host` and `Origin` checks come first. A client that sends a larger body anyway gets 413, or a reset connection when the proxy closes it while the client is still sending. A body the proxy accepts is forwarded unchanged. Requests are handled concurrently, so the limit holds for each request, not for all of them together. While the proxy traces a request, it holds about three times the body in memory: with the default limit, one 16 MiB request takes about 48 MiB and 20 at once about 700 MiB, so size the limit with that in mind. `AGENT_STRACE_MAX_BODY_BYTES` sets the collector's limit, not this one.
+
+Each read and each write on the client's connection waits at most 60 seconds. A request that stops arriving for that long while the client keeps the connection open, such as a body short of its `Content-Length`, is dropped without a reply, and nothing is traced or forwarded. A client that stops reading a reply or an event stream is dropped once a write to it has waited that long, and the session records an `error` event. The proxy waits for the server without a limit, so a slow tool call, or an event stream that is quiet between events, is never cut.
+
 A `tracestate` header from the calling agent links this session as its child only when the caller's session is in the same trace store, and is ignored otherwise. If the parent session is gone when the proxy stops, the session is saved without the link and stderr says so. A linked session's depth is one more than its parent's, and a session linked later moves the sessions below it down with it. When the proxy stops it saves only its own counters and end time, so a link another proxy wrote to this session while it ran is kept.
 
 `--parent` and `AGENT_STRACE_PARENT_SESSION` work as in `record`. When either names no session, `record-http` prints `Parent session not found: <value>` and exits 1. It creates no session and starts no proxy.
@@ -2321,6 +2355,7 @@ A `tracestate` header from the calling agent links this session as its child onl
 | `--parent SESSION` | none | Link this session as a child of a parent session |
 | `--ca-file FILE` | system CA store | Trust a custom CA bundle for the HTTPS upstream. Replaces the system CA store. Requires an `https://` URL; a missing or unreadable file, or a file with no certificate, exits with code 2 before a session is created |
 | `--allow-host NAME` | none | Also accept requests whose `Host` is `NAME`, on any port, and requests from pages on `NAME`. Repeatable. For a client that connects by another name, such as `host.docker.internal` or a tunnel. Exact match, no wildcards |
+| `--max-body-bytes N` | `16777216` (16 MiB) | Largest `POST` body the proxy reads, in bytes: a whole number above 0. A larger `Content-Length` gets 413 before any of the body is read |
 | `--redact` | on | Strip secrets before writing to disk; kept for compatibility because this is now the default |
 | `--no-redact` | off | Disable automatic secret redaction |
 | `--verbose` | off | Print events to stderr during recording |
@@ -2429,6 +2464,23 @@ claims made from such an exit code without reading the output (see
 saturation, or other lint findings increase after a detected compaction.
 
 `--strict` exits 1 on any WARN or ERROR. Configure rules via `.agent-strace-lint.json`.
+
+`tool-loop` fires when one agent calls the same tool with the same arguments
+`threshold` (default 5) or more times in a row. `Read` calls of different files
+do not count as a loop. The results and errors of those calls do not end the
+run; any other event of that agent does. Each subagent, by its `agent_id`, has
+its own run. Earlier versions also ended a run at each result.
+
+To compare only the `tool_name`, so that 5 `Read` calls of different files count
+too, use `{"tool-loop": {"match": "name"}}`. The default is `"arguments"`.
+
+Some sessions have a model response before every call, which still ends the run:
+those recorded by the Codex and OpenCode hooks, and imported Claude Code
+transcripts. `tool-loop` does not fire for them.
+
+To change the threshold or turn the rule off, use
+`{"tool-loop": {"threshold": 10}}` or `{"tool-loop": {"enabled": false}}` in
+`.agent-strace-lint.json`.
 
 `budget-proximity` compares the session's `agent-strace cost` total, at the
 default model, with the `budget_dollars` or `max_cost_dollars` in its
@@ -2868,6 +2920,24 @@ remain available for legacy normalized scorers. The legacy `llm_judge` scorer
 takes `base_url`, `api_key` and `model` from its entry under `scorers`, and a
 missing or empty one from the same environment variables as [`optimize`](#optimize).
 
+The legacy `files_scoped` scorer measures the fraction of file operations inside
+`allowed_paths`. It counts `Read` and `View` calls and files named by edit tools
+such as `Write`, `Edit`, `MultiEdit` and `NotebookEdit`. Each file in an
+`apply_patch` call counts once. Only tool calls count. Searches such as
+`Grep`, shell commands and `FILE_WRITE` events are excluded. An empty list
+or no file operations gives a score of 1.0.
+
+Each allowed path covers itself and its descendants. Both `src` and `src/`
+allow `src/a.py` but exclude `src-old/a.py` and `src/../.env`. The scorer
+resolves relative paths on both sides against the session's
+`attribution.working_dir`. If that is missing or relative, it uses the `cwd`
+of the `session_start` event if absolute. It collapses `.`, `..` and repeated
+slashes without reading the filesystem. Without an absolute directory,
+relative paths match only relative entries and absolute paths match only
+absolute entries. In that case, `.` excludes paths like `~/file`, Windows
+drive paths and URIs.
+Violations show the paths as recorded.
+
 When a scorer type appears more than once in `scorers`, `compare` numbers its
 rows in configuration order, such as `regex [1]` and `regex [2]`.
 
@@ -3282,7 +3352,7 @@ Live session monitor with kill-switch rules.
 | `--on-death CMD` | Shell command that watch runs once, after it sends the agent `SIGTERM`, and only if it sent it: not on `--dry-run`, without `--agent-pid`, or when the signal could not be sent (see below). `{post_mortem_path}` is replaced with the path of the post-mortem JSON file, or with nothing if watch could not write it |
 | `--compaction-checkpoint` | Write a recovery checkpoint before context saturation |
 | `--checkpoint-at RATIO` | Context fill ratio that triggers a checkpoint (default: `0.80`). The limit is the one a request records in `context_window`, `context_window_tokens` or `max_context_tokens`, or else is found as for [`token-budget`](#token-budget). A model with no known limit uses 200,000 tokens |
-| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event or `apply_patch` patch. PATH is resolved as described in **Paths and edits** below |
+| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below |
 | `--rules FILE_OR_BUILTINS` | A JSON or YAML rules file (see **Rules file format** below), or comma-separated built-in rules such as `mcp-poisoning,loop:3/10,budget:5,timeout:30m,cognitive-debt:0.8` (see **Built-in rules** below). A value that names an existing file is a rules file. Watch refuses a value it cannot use, with one line and exit 1, before it reads the session or writes anything |
 | `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with no host, a bad port, spaces or control characters, or a user name or password. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
 | `--stream-otlp` | With `--stream-to`, POST OTLP/HTTP spans instead of NDJSON, as JSON unless `--protocol` says otherwise. Trailing slashes are dropped from the URL path and `/v1/traces` is appended unless the path already ends with it; the query is kept. Pass the collector base URL, such as `http://localhost:4318`. See [Live OTLP streaming](production.md#live-otlp-streaming) |
@@ -3534,7 +3604,8 @@ A condition is one of:
 - `file_path matches "GLOB"`, or the same with single quotes. It fires on a
   tool call, `file_write` event or `file_read` event that names a path
   matching GLOB, a shell-style pattern in which `*` also matches `/`. Reads
-  count as well as edits. GLOB must not be empty.
+  count as well as edits, and a patch names each file it changes (see
+  **Paths and edits** below). GLOB must not be empty.
 
 Extra spaces between the parts are allowed. Nothing may follow the number or
 the closing quote, so one condition cannot combine two tests.
@@ -3545,10 +3616,16 @@ names:
 
 - A tool call names each of its `file_path`, `path`, `absolute_path`,
   `filePath`, `target_file`, `notebook_path` and `uri` arguments, also when
-  the arguments are stored as a JSON string. An `apply_patch` call whose
-  arguments are the patch text, as GitHub Copilot CLI stores them, names the
-  file on each `*** Add File:`, `*** Update File:`, `*** Delete File:` and
-  `*** Move to:` line, so a move names both files.
+  the arguments are stored as a JSON string.
+- An `apply_patch` or `patch` call also names the file on each
+  `*** Add File:`, `*** Update File:`, `*** Delete File:` and `*** Move to:`
+  line of its patch, so a move names both files. The patch text can be the
+  whole arguments, as GitHub Copilot CLI stores them, or a `command`,
+  `input`, `patch` or `patchText` argument, as a string or a list of strings
+  such as `["apply_patch", "<patch>"]`. A hooked Codex call uses `command`,
+  and OpenCode's `patch` tool uses `patchText`. An imported Codex call also
+  names each file in its `changes` argument. A `command` list on any other
+  tool, such as a shell call, names no file.
 - A `file_write` or `file_read` event names its `path`, `file_path` or `uri`.
 
 An edit is a `file_write` event or a call to `apply_patch`, `create`,
@@ -3559,7 +3636,9 @@ or `write_to_file`, in any case. A `str_replace_editor` or
 `str_replace_based_edit_tool` call with `command` `view` is a read.
 `files_modified`, `cognitive-debt` and `--policy` count edits only;
 `file_path matches` fires on reads too. Shell commands are never edits, so a
-file written by `echo x > f` or `sed -i` is not counted.
+file written by `echo x > f` or `sed -i` is not counted. Watch checks each
+call when it arrives, before its result, as `audit` does, so a patch that
+fails or is declined still counts and still alerts.
 
 A relative path resolves against the `cwd` of the latest `session_start`
 event that names an absolute one, including one written before watch
@@ -3860,6 +3939,12 @@ policy audit and exits 1.
   "network": { "deny_all": true, "allow": ["localhost"] }
 }
 ```
+
+`files.write` applies to every edit tool call. An `apply_patch` call, or a
+call to OpenCode's `patch` tool, is checked once for each file its patch
+names. The patch text can be the whole arguments, or a `command`, `input`,
+`patch` or `patchText` argument, as a string or as a list of strings such as
+`["apply_patch", "<patch>"]`. `policy backtest` reads edits the same way.
 
 ### `audit-tools`
 ```
@@ -4234,6 +4319,14 @@ agent-strace oncall --rotation-start DATE [--scope GLOB]
 ```
 Cross-reference agent-modified files against git history to find gaps before a rotation.
 
+`--scope` matches each path relative to the root of the worktree that holds it,
+so `src/payments/**` also selects files that the agent recorded with absolute
+paths, in any worktree of the repository. An absolute recorded path inside a
+worktree can also match in full, preserving globs such as `**/*.py` and
+`**/src/**`. Files outside the worktrees are left out unless `GLOB` is an
+absolute path that matches them. Relative paths from a session outside every
+worktree (for example, a separate container checkout) are not included.
+
 ### `curve`
 ```
 agent-strace curve [--min-sessions N] [--export csv]
@@ -4291,10 +4384,10 @@ The header counts only the sessions with prompt or model content. A session with
 ### `server`
 ```
 agent-strace server [--port N] [--host HOST] [--storage DIR] [--auth-key KEY]
-                     [--allow-host NAME] [--dashboard]
+                     [--allow-host NAME] [--max-body-bytes N] [--dashboard]
 agent-strace server keygen
 ```
-Start a server-side event collector. See [server.md](server.md).
+Start a server-side event collector. See [server.md](server.md) and the [collector wire contract](collector-contract.md).
 
 | Flag | Description |
 |---|---|
@@ -4304,6 +4397,9 @@ Start a server-side event collector. See [server.md](server.md).
 | `--dashboard` | Serve the session list and evidence review at `/`; non-loopback binding requires `--auth-key` |
 | `--auth-key KEY` | Require `Authorization: Bearer KEY` on all requests (also read from `AGENT_STRACE_AUTH_KEY`) |
 | `--allow-host NAME` | Also accept GET requests whose `Host` is `NAME`, on any port. Repeatable. For a tunnel, forwarded port or reverse proxy that passes its own name. Exact match, no wildcards. No effect with `--auth-key` or on a non-loopback bind |
+| `--max-body-bytes N` | Largest POST body the server reads, in bytes: a whole number above 0 (default: `$AGENT_STRACE_MAX_BODY_BYTES`, else 16777216, which is 16 MiB). A larger `Content-Length` gets 413 before any of the body is read |
+
+A POST without `Content-Length`, or with `Transfer-Encoding` such as `chunked`, gets 411, and a `Content-Length` that is not decimal digits gets 400. The server closes the connection after each of these replies ([server.md](server.md#request-body-limit)).
 
 To refuse requests from web pages, the server answers 403 to any POST with an `Origin` header and, on a loopback bind without `--auth-key`, to any GET whose `Host` is not `localhost`, an IP address or an `--allow-host` name ([server.md](server.md#local-evidence-review)).
 
@@ -4708,7 +4804,7 @@ array data`.
 These commands refuse such sessions: `a2a-tree`, `audit`, `budget-report`,
 `cognitive-debt`, `compaction`, `compare`, `compliance export`,
 `context-score --file`, `cost`, `dashboard --trend`, `diff`, `explain`,
-`export` with `--format otlp`, `otlp-genai`, `temporal`, `eu-ai-act`, or `ocsf`
+`export` with `--format otlp`, `otlp-genai`, `temporal`, `eu-ai-act`, `ocsf`, or `atif`
 or with `--backend`, `inflation`, `lint`, `mcp-scan --session`, `oncall`, `optimize`,
 `policy generate`, `postmortem`, `pr-comment`, `replay`, `sample`, `share`,
 `standup`, `stats`, `team-report`, `tenant report`, `timeline`, `token-budget`,
@@ -4833,7 +4929,7 @@ Commands that read more than one session name the session, for example
 seconds: event 3 of 7 (tool_call) has an array timestamp`.
 
 These commands check every event of the session: `annotate --at`, `compare`,
-`cost`, `diff`, `explain`, `export --format eu-ai-act` and `ocsf`, `postmortem`,
+`cost`, `diff`, `explain`, `export --format eu-ai-act`, `ocsf` and `atif`, `postmortem`,
 `pr-comment`, `replay`, `review`, `share` without `--assignment`, `standup`,
 `tenant report`, and `timeline`. `cost --tenant` checks each session it
 prices. `replay` checks every event even when `--filter` or `--limit` hides

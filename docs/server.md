@@ -2,28 +2,24 @@
 
 Run a central collector so agents in containers, CI, and serverless functions can send traces over the network — no local disk required.
 
-See [ADR-0012](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0012-server-side-event-collector.md) for design rationale.
+One collector serves one organization and stores its traces as NDJSON files, with no database. See [ADR-0012](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0012-server-side-event-collector.md) for design rationale.
 
 ---
 
-## Hosted collector
+## Local or remote collector
 
-> **Status: planned.** A managed `collector.agent-strace.dev` endpoint is on the roadmap. When available, it will implement the same API as `agent-strace server` — no client changes required.
->
-> Track design and implementation progress in [agent-trace issue #129](https://github.com/Siddhant-K-code/agent-trace/issues/129).
-
-Once live, the only change needed is the endpoint:
+Clients talk to every `agent-strace server` the same way. Moving from a collector on the same machine to one you run on another host changes only the endpoint and the key:
 
 ```bash
-# Self-hosted (today)
+# Collector on the same machine
 export AGENT_STRACE_ENDPOINT=http://localhost:4317
 
-# Hosted (when available, no other changes)
-export AGENT_STRACE_ENDPOINT=https://collector.agent-strace.dev
+# Collector you run on another host, started with --auth-key
+export AGENT_STRACE_ENDPOINT=https://collector.example.com
 export AGENT_STRACE_AUTH_KEY=ast_<your-key>
 ```
 
-The hosted endpoint will implement the same API documented below, with API key auth (see [Authentication](#authentication)) and a free tier for individual developers.
+Replace `collector.example.com` with a hostname you control. The server speaks plain HTTP, so put a TLS-terminating reverse proxy in front of it for an `https://` endpoint. See [Authentication](#authentication) for the key.
 
 ---
 
@@ -118,6 +114,19 @@ Any POST with an `Origin` header gets `403`. On a loopback address without
 `--auth-key`, a GET whose `Host` is not `localhost`, an IP address or an
 `--allow-host` name gets `403` too. See
 [Local evidence review](#local-evidence-review).
+
+The [collector wire contract](collector-contract.md) specifies these routes
+for any collector, with JSON fixtures to test one against. Every response
+carries an `X-Request-Id` header: the request's own when it sends one of 1 to
+128 characters from `A-Z a-z 0-9 . _ : / + = -`, a new one otherwise. Every
+response also carries `Agent-Strace-Contract: 1`. A request with the
+`Agent-Strace-Contract: 1` header gets an error as
+`{"error": {"code": "not_found", "message": "<message>", "request_id": "<id>"}}`,
+with the [public codes](collector-contract.md#codes). Without that header an
+error keeps the `{"error": "<message>"}` body this page describes, and the
+status is the same either way. When `POST /sessions` cannot write to the
+storage directory, it answers 500 with
+`the collector could not store the session` and prints the cause to stderr.
 
 `GET /health` answers `{"status": "ok", "sessions": N}`. With `--dashboard`, a
 request whose `Accept` header names `text/html`, as a browser's does, gets the
@@ -246,6 +255,49 @@ Upgrade the collector before its clients. A v0.106.0 or older collector
 returns 400 for session metadata that contains `conversation_id`. See
 [production.md](production.md#version-skew).
 
+### Request body limit
+
+The collector reads a POST body only when its length is known first, and
+refuses a body that is too large before it reads any of it. So one request
+cannot make the collector hold more than the limit in memory.
+
+| Request | Reply |
+|---|---|
+| `Content-Length` over the limit | `413` |
+| No `Content-Length` | `411` |
+| A `Transfer-Encoding` header, such as `chunked`, with or without `Content-Length` | `411` |
+| A `Content-Length` that is not decimal digits, such as `-1`, `+5` or `0x10`, or more than one `Content-Length` header | `400` |
+| A body that ends before `Content-Length` bytes arrive | `400`, and no event in it is stored |
+
+Each reply is `{"error": "<message>"}`, or the
+[error envelope](collector-contract.md#errors) with the code
+`payload_too_large`, `length_required` or `invalid_request` when the request
+sends `Agent-Strace-Contract: 1`. The collector closes the connection after
+it. The 413 message names the limit. The checks come after
+the `Origin` and `--auth-key` checks, so a request without the key still gets
+401 or 403 first. Send `Content-Length: 0` with a POST that has no body.
+
+The limit is 16 MiB (16777216 bytes) by default. Set another number of bytes
+with `--max-body-bytes N` or `AGENT_STRACE_MAX_BODY_BYTES=N`. The flag wins
+when both are set. The collector prints the limit when it starts, and refuses
+to start when `AGENT_STRACE_MAX_BODY_BYTES` is not a whole number above 0.
+
+The default leaves room for what the `agent-strace` clients send. A hook or a
+Python integration sends one event per POST, and `watch --stream-to` sends up
+to `--stream-batch-size` events (10 by default). A hook keeps at most 100,000
+characters of a tool result (see [`hook`](commands.md#hook)), but a tool call
+keeps its whole input, such as the text of a file the agent writes. A client
+that sends a larger body gets 413, or a reset connection when the collector
+closes it while the client is still sending. The hooks, the Python
+integrations and `watch` print a line on stderr for either and go on, and no
+event in that POST is stored, so one large event loses its whole `watch`
+batch. If that happens, raise the limit or send smaller `watch` batches with
+`--stream-batch-size`.
+
+[`record-http`](commands.md#record-http) reads a POST body by the same status
+rules, with its own `--max-body-bytes`. `AGENT_STRACE_MAX_BODY_BYTES` sets only the
+collector's limit.
+
 ---
 
 ## Multi-agent correlation
@@ -276,8 +328,7 @@ The key authorizes the entire collector instance; it is not scoped to a
 `tenant_id`. Treat one collector and storage root as one organization boundary,
 and run separate authenticated instances for organizations that must not access
 one another. Tenant filters are customer-level scoping inside that boundary,
-not an authorization mechanism. Managed multi-organization hosting is tracked
-separately in [issue #129](https://github.com/Siddhant-K-code/agent-trace/issues/129).
+not an authorization mechanism.
 
 ### Organization reports from a collector
 

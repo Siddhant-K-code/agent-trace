@@ -374,6 +374,111 @@ class TestPatchPaths(unittest.TestCase):
                 self.assertEqual(patch_paths(text), [])
 
 
+_TWO_FILE_PATCH = (
+    "*** Begin Patch\n*** Update File: src/app.py\n@@\n-a\n+b\n"
+    "*** Add File: src/new.py\n+x\n*** End Patch\n"
+)
+
+
+class TestPatchShapes(unittest.TestCase):
+    """edited_paths and patch_targets read every recorded patch shape."""
+
+    def test_each_shape_edits_every_file_the_patch_names(self):
+        from agent_trace.event_data import edited_paths, patch_targets
+
+        cases = (
+            ("apply_patch command string", "apply_patch", {"arguments": {"command": _TWO_FILE_PATCH}}),
+            ("apply_patch patch text", "apply_patch", {"arguments": _TWO_FILE_PATCH}),
+            ("apply_patch command list", "apply_patch",
+             {"arguments": {"command": ["apply_patch", _TWO_FILE_PATCH]}}),
+            ("apply_patch patchText", "apply_patch", {"arguments": {"patchText": _TWO_FILE_PATCH}}),
+            ("OpenCode patch tool", "patch", {"arguments": {"patchText": _TWO_FILE_PATCH}}),
+            ("patch tool with patch text", "patch", {"arguments": _TWO_FILE_PATCH}),
+        )
+        for label, tool_name, data in cases:
+            event = _tool_call({"tool_name": tool_name, **data})
+            with self.subTest(label):
+                self.assertEqual(edited_paths(event), ["src/app.py", "src/new.py"])
+                self.assertEqual(patch_targets(event), ["src/app.py", "src/new.py"])
+
+    def test_a_list_item_that_is_not_a_string_is_skipped(self):
+        from agent_trace.event_data import edited_paths, patch_texts
+
+        args = {"command": ["apply_patch", 7, None, {"x": 1}, ["nested"], _TWO_FILE_PATCH]}
+        event = _tool_call({"tool_name": "apply_patch", "arguments": args})
+        self.assertEqual(edited_paths(event), ["src/app.py", "src/new.py"])
+        self.assertEqual(list(patch_texts(args)), ["apply_patch", _TWO_FILE_PATCH])
+
+    def test_patch_texts_reads_each_key_in_order(self):
+        from agent_trace.event_data import patch_texts
+
+        args = {
+            "patchText": "d", "patch": ["c"], "input": "b", "command": ["a", 1],
+            "content": "not patch text",
+        }
+        self.assertEqual(list(patch_texts(args)), ["a", "b", "c", "d"])
+        self.assertEqual(list(patch_texts({"command": 5, "patchText": {"x": "y"}})), [])
+
+    def test_a_patch_call_with_only_a_path_edits_that_path(self):
+        from agent_trace.event_data import edited_paths
+
+        event = _tool_call({"tool_name": "patch", "arguments": {"filePath": "src/app.py"}})
+        self.assertEqual(edited_paths(event), ["src/app.py"])
+
+    def test_event_paths_names_every_file_in_each_patch_shape(self):
+        # Checks that read reads as well as edits, such as watch's file_path
+        # matches rule, see each file a patch names, both ends of a move too.
+        from agent_trace.event_data import event_paths
+
+        move = "*** Begin Patch\n*** Update File: src/old.py\n*** Move to: src/new.py\n@@\n-a\n+b\n*** End Patch\n"
+        cases = (
+            ("whole arguments", "apply_patch", move),
+            ("command string", "apply_patch", {"command": move}),
+            ("command list", "apply_patch", {"command": ["apply_patch", move]}),
+            ("apply_patch patchText", "apply_patch", {"patchText": move}),
+            ("OpenCode patch tool", "patch", {"patchText": move}),
+            ("tool name in another case", "Apply_Patch", {"command": move}),
+        )
+        for label, tool_name, arguments in cases:
+            event = _tool_call({"tool_name": tool_name, "arguments": arguments})
+            with self.subTest(label):
+                self.assertEqual(event_paths(event), ["src/old.py", "src/new.py"])
+
+    def test_event_paths_names_path_arguments_then_patch_files_then_changes(self):
+        from agent_trace.event_data import event_paths
+
+        arguments = {
+            "path": "a.py", "command": ["apply_patch", _TWO_FILE_PATCH],
+            "changes": {"b.py": {"update": {"move_path": "c.py"}}},
+        }
+        event = _tool_call({"tool_name": "apply_patch", "arguments": arguments})
+        self.assertEqual(event_paths(event), ["a.py", "src/app.py", "src/new.py", "b.py", "c.py"])
+
+    def test_a_list_command_names_patch_files_only_for_a_patch_tool(self):
+        from agent_trace.event_data import edited_paths, event_paths
+
+        arguments = {"command": ["apply_patch", _TWO_FILE_PATCH], "patchText": _TWO_FILE_PATCH}
+        patch = _tool_call({"tool_name": "apply_patch", "arguments": arguments})
+        self.assertEqual(event_paths(patch), ["src/app.py", "src/new.py"])
+        for tool_name in ("bash", "shell", "exec_command", "Write", "read"):
+            event = _tool_call({"tool_name": tool_name, "arguments": arguments})
+            with self.subTest(tool_name=tool_name):
+                self.assertEqual(event_paths(event), [])
+                self.assertEqual(edited_paths(event), [])
+
+    def test_edited_paths_takes_the_tool_name_to_use(self):
+        # Callers that read the tool name from another field, such as "tool",
+        # pass it in.
+        from agent_trace.event_data import edited_paths
+
+        event = _tool_call({"tool": "patch", "arguments": {"patchText": _TWO_FILE_PATCH}})
+        self.assertEqual(edited_paths(event), [])
+        self.assertEqual(edited_paths(event, "patch"), ["src/app.py", "src/new.py"])
+        self.assertEqual(edited_paths(event, "bash"), [])
+        write = _tool_call({"tool": "write", "arguments": {"file_path": "a.py"}})
+        self.assertEqual(edited_paths(write, "write"), ["a.py"])
+
+
 class TestChangePaths(unittest.TestCase):
     """change_paths reads both Codex change shapes, including move targets."""
 

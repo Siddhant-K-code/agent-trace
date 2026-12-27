@@ -1,0 +1,124 @@
+{
+  "name": "delete-sessions",
+  "summary": "DELETE /sessions?confirm=all removes every session the caller can list; without confirm=all it is refused.",
+  "pending": "agent-strace server does not yet serve DELETE /sessions/<id> and DELETE /sessions",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-2",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-2",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "DELETE",
+        "path": "/sessions"
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-1"
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-session-2"
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-2"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "DELETE",
+        "path": "/sessions?confirm=all"
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "deleted": 2
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions"
+      },
+      "response": {
+        "status": 200,
+        "json": []
+      }
+    },
+    {
+      "request": {
+        "method": "DELETE",
+        "path": "/sessions?confirm=all"
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "deleted": 0
+        }
+      }
+    }
+  ]
+}

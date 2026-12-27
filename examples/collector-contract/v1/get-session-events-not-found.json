@@ -1,0 +1,23 @@
+{
+  "name": "get-session-events-not-found",
+  "summary": "GET /sessions/<id>/events for an unknown ID answers 404.",
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sessions/contract-missing/events"
+      },
+      "response": {
+        "status": 404,
+        "json": {
+          "error": {
+            "code": "not_found",
+            "message": {
+              "$type": "string"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

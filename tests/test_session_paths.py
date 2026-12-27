@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -14,6 +15,7 @@ from agent_trace.session_paths import (
     cwd_forms,
     is_shell_call,
     normalise_path,
+    runs_command,
     session_cwd,
     shell_reads,
     shell_writes,
@@ -44,6 +46,12 @@ class TestSessionPaths(unittest.TestCase):
         self.assertEqual(cwd_forms("/tmp/a"), ("/tmp/a", "/private/tmp/a"))
         self.assertEqual(cwd_forms("/work/repo"), ("/work/repo",))
         self.assertEqual(cwd_forms(""), ())
+
+    def test_normalise_path_keeps_a_reserved_windows_name(self):
+        # Windows puts C:\repo\nul on the mount \\.\nul, so relpath raises.
+        error = ValueError("path is on mount")
+        with mock.patch("ntpath.relpath", side_effect=error):
+            self.assertEqual(normalise_path("C:\\repo\\nul", "C:\\repo"), "C:/repo/nul")
 
     def test_normalise_path(self):
         cwd = "/private/tmp/atdemo"
@@ -93,6 +101,34 @@ class TestSessionPaths(unittest.TestCase):
         self.assertEqual(command_text(call), "ls")
         self.assertTrue(is_shell_call(call))
         self.assertFalse(is_shell_call(_ev(EventType.TOOL_RESULT, command="ls")))
+
+    def test_runs_command_leaves_out_edits_views_slash_commands_and_mcp_tools(self):
+        def call(tool_name, **arguments):
+            return _ev(EventType.TOOL_CALL, tool_name=tool_name, arguments=arguments)
+
+        for event in (
+            call("exec_command", cmd="ls"),
+            call("run_shell_command", command="ls"),
+            call("container.exec", cmd=["bash", "-lc", "ls"]),
+            call("powershell"),
+        ):
+            with self.subTest(tool_name=event.data["tool_name"]):
+                self.assertTrue(runs_command(event))
+        for event in (
+            call("apply_patch", command=["apply_patch", "*** Update File: a.py"]),
+            call("str_replace_editor", command="view", path="a.py"),
+            call("str_replace_editor", command="create", path="a.py"),
+            call("Skill", command="/review"),
+            call("mcp__shell__run", command="ls"),
+            call("TodoWrite", todos=[]),
+        ):
+            with self.subTest(tool_name=event.data["tool_name"], arguments=event.data["arguments"]):
+                self.assertFalse(runs_command(event))
+        # A caller can pass the lower-cased tool name it read from elsewhere.
+        unnamed = _ev(EventType.TOOL_CALL, name="Bash", arguments={})
+        self.assertFalse(runs_command(unnamed))
+        self.assertTrue(runs_command(unnamed, "bash"))
+        self.assertTrue(is_shell_call(unnamed, "bash"))
 
     def test_shell_reads_and_writes_are_cwd_relative(self):
         cwd = "/private/tmp/atdemo"

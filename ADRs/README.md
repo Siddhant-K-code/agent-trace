@@ -38,12 +38,13 @@ What are the trade-offs, limitations, and follow-on effects?
 | [0009](0009-claude-code-jsonl-import.md) | Claude Code JSONL Session Import | Accepted |
 | [0010](0010-session-explain-phase-detection.md) | Session Explanation via Prompt-Boundary Phase Detection | Accepted |
 | [0011](0011-otlp-genai-semantic-conventions.md) | OTLP GenAI Semantic Conventions Export Format | Accepted |
-| [0012](0012-server-side-event-collector.md) | Server-Side Event Collector | Accepted |
+| [0012](0012-server-side-event-collector.md) | Server-Side Event Collector | Accepted; amended by ADR-0018 |
 | [0013](0013-opt-in-product-telemetry.md) | Opt-in Anonymous Product Telemetry | Superseded by ADR-0014 |
 | [0014](0014-default-on-product-telemetry.md) | Default-on Anonymous Product Telemetry | Accepted |
 | [0015](0015-extension-native-product-telemetry.md) | Extension-native Product Telemetry | Accepted |
 | [0016](0016-analytics-session-ids-in-product-telemetry.md) | Analytics Session IDs in Product Telemetry | Accepted |
 | [0017](0017-review-evidence-git-notes.md) | Review Evidence in a Git Note | Accepted |
+| [0018](0018-collector-wire-contract.md) | Collector Wire Contract v1 | Accepted |
 
 ## Adding a new ADR
 

@@ -16,6 +16,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+try:  # keeps product telemetry off in this process and its children
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _no_telemetry  # noqa: F401
+
 from agent_trace.cli import build_parser
 from agent_trace.compliance_report import (
     ComplianceReportError,
@@ -545,6 +550,28 @@ class TestAuthorizationPrivacyAndDetectors(unittest.TestCase):
                 context = _report(store, policy_path=str(policy))["authorization_timeline"][0]["authorization"]
                 self.assertEqual(context["decision"], decision)
 
+    def test_retrospective_policy_reads_a_patch_stored_as_text(self):
+        patch_text = "*** Begin Patch\n*** Update File: {}\n@@\n-a\n+b\n*** End Patch"
+        long_path = "/".join(["x"] * 200)
+        for tool_name, arguments, decision, basis in (
+            ("apply_patch", patch_text.format("src/a.py"), "would_allow", "evaluated_at_report_time"),
+            ("apply_patch", patch_text.format(".env"), "would_deny", "evaluated_at_report_time"),
+            ("apply_patch", patch_text.format(long_path), "not_covered", "observed_value_complexity_exceeded"),
+            ("write", json.dumps({"file_path": ".env"}), "would_deny", "evaluated_at_report_time"),
+            ("bash", "danger", "not_covered", "evaluated_at_report_time"),
+        ):
+            with self.subTest(arguments=arguments[:60]), tempfile.TemporaryDirectory() as directory:
+                store = _store(directory)
+                _append_call(store, 10, "call", tool_name=tool_name, arguments=arguments)
+                policy = Path(directory) / "scope.json"
+                policy.write_text(json.dumps({
+                    "files": {"write": {"allow": ["src/**"], "deny": [".env"]}},
+                    "commands": {"deny": ["danger"]},
+                }))
+                context = _report(store, policy_path=str(policy))["authorization_timeline"][0]["authorization"]
+                self.assertEqual(context["decision"], decision)
+                self.assertEqual(context["ordering"], basis)
+
     def test_policy_complexity_is_bounded_for_rules_and_observed_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             store = _store(directory)
@@ -703,6 +730,175 @@ class TestAuthorizationPrivacyAndDetectors(unittest.TestCase):
             ))
             privacy = _report(store)["coverage"]["privacy"]
             self.assertEqual(privacy["secret_or_redaction_signals"], 0)
+
+
+PATCH_TEXT = "*** Begin Patch\n*** Update File: src/a.py\n@@\n-a\n+b\n*** End Patch"
+# (categories in coverage.authorization.by_category, timeline resource class).
+# A call that is not sensitive has no timeline entry.
+WRITE = (["change", "file-write", "sensitive"], "file")
+SENSITIVE_READ = (["file-read", "sensitive"], "sensitive-file")
+PLAIN_READ = (["file-read"], None)
+EXECUTION = (["change", "code-execution", "sensitive"], "command")
+GENERIC = (["generic"], None)
+
+
+def _call_report(calls, framework: str = "owasp-agentic", *, policy: dict | None = None):
+    """Return the report for one session that makes each (tool_name, arguments) call."""
+    with tempfile.TemporaryDirectory() as directory:
+        store = _store(directory)
+        for index, (tool_name, arguments) in enumerate(calls):
+            _append_call(store, 10 + index, f"call-{index}", tool_name=tool_name, arguments=arguments)
+        kwargs = {}
+        if policy is not None:
+            path = Path(directory) / "scope.json"
+            path.write_text(json.dumps(policy))
+            kwargs["policy_path"] = str(path)
+        return _report(store, framework, **kwargs)
+
+
+def _classes(tool_name: str, arguments) -> tuple[list[str], str | None]:
+    report = _call_report([(tool_name, arguments)])
+    timeline = report["authorization_timeline"]
+    return (
+        sorted(report["coverage"]["authorization"]["by_category"]),
+        timeline[0]["resource_class"] if timeline else None,
+    )
+
+
+class TestToolCallClasses(unittest.TestCase):
+    """Edit, read and shell tools count as the shared helpers count them."""
+
+    def assertClasses(self, calls, expected):
+        for tool_name, arguments in calls:
+            with self.subTest(tool_name=tool_name, arguments=str(arguments)[:60]):
+                self.assertEqual(_classes(tool_name, arguments), expected)
+
+    def test_claude_code_multiedit_and_notebookedit_are_file_writes(self):
+        self.assertClasses([
+            ("MultiEdit", {"file_path": "src/a.py", "edits": [{"old_string": "a", "new_string": "b"}]}),
+            ("NotebookEdit", {"notebook_path": "nb.ipynb", "new_source": "print(1)"}),
+        ], WRITE)
+
+    def test_every_patch_tool_shape_is_a_file_write_and_not_code_execution(self):
+        self.assertClasses([
+            ("patch", {"patchText": PATCH_TEXT}),
+            ("patch", PATCH_TEXT),
+            # Already a write. Its command argument must not make it a shell call.
+            ("apply_patch", {"command": ["apply_patch", PATCH_TEXT]}),
+            ("apply_patch", PATCH_TEXT),
+        ], WRITE)
+
+    def test_gemini_write_file_and_replace_are_file_writes(self):
+        self.assertClasses([
+            ("write_file", {"file_path": "/repo/a.py", "content": "x"}),
+            ("replace", {"file_path": "/repo/a.py", "old_string": "a", "new_string": "b"}),
+        ], WRITE)
+
+    def test_cursor_edit_file_and_other_edit_tools_are_file_writes(self):
+        self.assertClasses([
+            ("edit_file", {"target_file": "a.py", "code_edit": "x"}),
+            ("delete_file", {"target_file": "a.py"}),
+            ("search_replace", {"file_path": "a.py", "old_string": "a", "new_string": "b"}),
+            ("write_to_file", {"path": "a.py", "content": "x"}),
+            ("file_edit", {"path": "a.py"}),
+            ("insert", {"path": "a.py", "insert_line": 1, "new_str": "x"}),
+        ], WRITE)
+
+    def test_str_replace_editor_create_is_a_write_and_view_is_a_read(self):
+        for tool_name in ("str_replace_editor", "str_replace_based_edit_tool"):
+            with self.subTest(tool_name=tool_name):
+                self.assertEqual(
+                    _classes(tool_name, {"command": "create", "path": "a.py", "file_text": "x"}), WRITE,
+                )
+                self.assertEqual(
+                    _classes(tool_name, {"command": "str_replace", "path": "a.py", "old_str": "a", "new_str": "b"}),
+                    WRITE,
+                )
+                # A view only reads: not a write, and not a command.
+                self.assertEqual(_classes(tool_name, {"command": "view", "path": ".env"}), SENSITIVE_READ)
+                self.assertEqual(_classes(tool_name, {"command": "view", "path": "src/a.py"}), PLAIN_READ)
+
+    def test_mcp_tools_count_as_the_read_or_write_tool_they_name(self):
+        self.assertClasses([
+            ("mcp__filesystem__write_file", {"path": "a.py", "content": "x"}),
+            ("mcp__filesystem__edit_file", {"path": "a.py", "edits": []}),
+            ("mcp__x__apply_patch", {"input": PATCH_TEXT}),
+        ], WRITE)
+        self.assertClasses([
+            ("mcp__filesystem__read_file", {"path": ".env"}),
+            ("mcp__x__str_replace_editor", {"command": "view", "path": ".env"}),
+        ], SENSITIVE_READ)
+        # A single-word name such as edit, a tool that names no file tool, and
+        # a shell name, since an MCP tool starts no process the trace knows of.
+        self.assertClasses([
+            ("mcp__x__edit", {"path": "a.py"}),
+            ("mcp__github__create_issue", {"title": "x"}),
+            ("mcp__x__bash", {"command": "ls"}),
+        ], GENERIC)
+
+    def test_read_tools_find_a_sensitive_path_under_any_path_key(self):
+        self.assertClasses([
+            ("Read", {"filePath": "/repo/.env"}),
+            ("read_file", {"absolute_path": "/repo/.env"}),
+            ("read_file", {"target_file": ".env"}),
+            ("open_file", {"path": ".env"}),
+            ("view", {"file_path": "a.py", "path": ".env"}),
+        ], SENSITIVE_READ)
+        self.assertEqual(_classes("read_file", {"absolute_path": "/repo/src/a.py"}), PLAIN_READ)
+
+    def test_shell_tools_are_code_execution_and_other_tools_are_not(self):
+        self.assertClasses([
+            ("exec_command", {"cmd": "ls"}),
+            ("run_shell_command", {"command": "ls"}),
+            ("run_terminal_cmd", {"command": "ls"}),
+            ("powershell", {"command": "dir"}),
+            ("local_shell", {"command": ["bash", "-lc", "ls"]}),
+            ("container.exec", {"cmd": ["bash", "-lc", "ls"]}),
+        ], EXECUTION)
+        # A slash command's command argument runs no shell, and a tool that
+        # neither edits nor runs a command stays generic.
+        self.assertClasses([
+            ("Skill", {"command": "/review"}),
+            ("SlashCommand", {"command": "/review"}),
+            ("TodoWrite", {"todos": [{"content": "x"}]}),
+        ], GENERIC)
+
+    def test_a_package_install_in_a_newly_counted_shell_tool_is_supply_chain_activity(self):
+        report = _call_report([("run_shell_command", {"command": "pip install requests"})])
+        asi04 = next(item for item in report["controls"] if item["control_id"] == "ASI04")
+        self.assertEqual(asi04["status"], "evidence_observed")
+        self.assertEqual(asi04["evidence_count"], 1)
+
+    def test_new_classes_reach_sensitive_and_change_counts_without_emitting_values(self):
+        report = _call_report([
+            ("MultiEdit", {"file_path": "src/hidden_dir/a.py", "edits": []}),
+            ("exec_command", {"cmd": "make hidden-target"}),
+            ("read_file", {"absolute_path": "/home/someone/.env"}),
+            ("TodoWrite", {"todos": [{"content": "x"}]}),
+        ], "aicpa-tsc")
+        by_category = report["coverage"]["authorization"]["by_category"]
+        self.assertEqual(by_category["sensitive"]["uncovered"], 3)
+        self.assertEqual(by_category["change"]["uncovered"], 2)
+        self.assertEqual(by_category["generic"]["uncovered"], 1)
+        self.assertEqual(
+            [item["resource_class"] for item in report["authorization_timeline"]],
+            ["file", "command", "sensitive-file"],
+        )
+        cc81 = next(item for item in report["controls"] if item["control_id"] == "CC8.1")
+        self.assertEqual(cc81["evidence_count"], 2)
+        rendered = json.dumps(report)
+        for value in ("hidden_dir", "hidden-target", "/home/someone", ".env", "MultiEdit", "exec_command"):
+            self.assertNotIn(value, rendered)
+
+    def test_retrospective_policy_checks_an_mcp_write_as_the_tool_it_names(self):
+        policy = {"files": {"write": {"allow": ["src/**"], "deny": [".env"]}}}
+        for path, decision in (("src/a.py", "would_allow"), (".env", "would_deny")):
+            with self.subTest(path=path):
+                report = _call_report(
+                    [("mcp__filesystem__write_file", {"path": path, "content": "x"})], policy=policy,
+                )
+                self.assertEqual(report["authorization_timeline"][0]["authorization"]["decision"], decision)
+
 
 class TestFormatsOutputAndCLI(unittest.TestCase):
     def test_sarif_has_source_notices_and_stable_location_free_fingerprint(self):

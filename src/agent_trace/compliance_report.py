@@ -29,12 +29,14 @@ from typing import Any, Iterable, TextIO
 
 from .approval import APPROVAL_STATES, DECIDED_STATES, PENDING, ApprovalRequest
 from .audit import Policy, _audit_event, _extract_urls, _is_sensitive
-from .event_data import edited_paths, str_field
+from .event_data import EDIT_TOOLS, edited_paths, event_paths, is_edit, is_editor_view, str_field
 from .fileutil import has_untrusted_symlink
 from .models import EventType, SessionMeta, TraceEvent
 from .correlation import correlate_tool_events
-from .read_context import pop_content_digests
+from .read_context import FILE_READ_TOOLS, pop_content_digests
 from .redact import contains_redaction_marker, redact_data
+from .session_paths import runs_command
+from .skills import READ_TOOLS
 from .store import TraceStore, resolve_trace_dir
 from .team_report import session_engineer_attribution
 from .tenancy import enumerate_trace_stores
@@ -112,6 +114,26 @@ _EXPLICIT_SIGNAL_NAMES = {
 _RECORDED_ALLOWED = {"allow", "allowed", "approve", "approved", "authorized"}
 _RECORDED_DENIED = {"deny", "denied", "reject", "rejected", "unauthorized"}
 _RECORDED_PENDING = {"pending", "requested", "awaiting_approval"}
+
+# Lower-cased names of tools that read files: the shared read tool sets, and
+# the search tools this report has always counted as reads. An editor call
+# whose command is "view" reads too (see is_editor_view).
+_READ_TOOLS = FILE_READ_TOOLS | READ_TOOLS | {"grep", "glob"}
+# Tools that write files besides those is_edit counts.
+_EXTRA_WRITE_TOOLS = frozenset({"file_write"})
+# Tools that run code besides those runs_command counts.
+_EXTRA_EXECUTION_TOOLS = frozenset({"execute", "python"})
+# Write tools that still count as the last part of an MCP tool name, such as
+# mcp__filesystem__write_file. Single words such as "edit" or "create" are
+# too common in other MCP tools to count there, as in cognitive-debt.
+_MCP_WRITE_TOOLS = frozenset(
+    name for name in EDIT_TOOLS | _EXTRA_WRITE_TOOLS if "_" in name
+)
+_NETWORK_TOOLS = frozenset({"fetch", "http", "request", "web", "web_fetch", "curl"})
+_INTER_AGENT_TOOLS = frozenset({
+    "agent", "task", "spawn_agent", "send_message", "followup_task",
+    "delegate", "subagent",
+})
 
 
 class ComplianceReportError(ValueError):
@@ -783,29 +805,48 @@ def _tool_data(event: TraceEvent) -> tuple[str, dict[str, Any]]:
     return name, arguments
 
 
+def _operation_name(name: str) -> str:
+    """Return the tool name that classifies a call to *name*.
+
+    *name* is lower-cased, as :func:`_tool_data` returns it. An MCP tool,
+    ``mcp__<server>__<tool>``, counts as its last part when that part is a
+    _READ_TOOLS tool, as hooks read it for read metadata (see read_context),
+    or a _MCP_WRITE_TOOLS tool. Any other name stays as given.
+    """
+    if name.startswith("mcp__") and "__" in name[5:]:
+        suffix = name.split("__")[-1]
+        if suffix in _READ_TOOLS or suffix in _MCP_WRITE_TOOLS:
+            return suffix
+    return name
+
+
 def _classify_operation(event: TraceEvent) -> tuple[set[str], str, bool, bool]:
+    """Return a tool call's categories, resource class, sensitivity and package flag.
+
+    A call is a file read when it calls a _READ_TOOLS tool or an editor with
+    the "view" command, and reads a sensitive file when any path it names
+    (see event_paths) is one. Otherwise it is a file write when is_edit
+    counts it, every patch tool included. It is code execution when it is
+    neither and runs_command counts it: a shell tool, or another tool with a
+    command argument that is not an edit, an editor view, a slash command or
+    an MCP tool. Only a code execution call's ``command`` argument is
+    checked for package installs.
+    """
     name, arguments = _tool_data(event)
-    file_path = str(arguments.get("file_path") or arguments.get("path") or "")
+    tool = _operation_name(name)
     command = str(arguments.get("command") or "")
-    read_names = {"read", "view", "grep", "glob", "file_read"}
-    write_names = {"write", "edit", "create", "apply_patch", "file_write"}
-    execution_names = {"bash", "shell", "exec", "execute", "terminal", "python"}
-    network_names = {"fetch", "http", "request", "web", "web_fetch", "curl"}
-    inter_agent_names = {
-        "agent", "task", "spawn_agent", "send_message", "followup_task",
-        "delegate", "subagent",
-    }
     supply_chain = False
     categories: set[str] = set()
-    if name in read_names:
+    if tool in _READ_TOOLS or is_editor_view(event, tool):
         categories.add("file-read")
-        resource = "sensitive-file" if file_path and _is_sensitive(file_path) else "file"
-    elif name in write_names:
+        sensitive_read = any(_is_sensitive(path) for path in event_paths(event, tool))
+        resource = "sensitive-file" if sensitive_read else "file"
+    elif is_edit(event, tool) or tool in _EXTRA_WRITE_TOOLS:
         categories.add("file-write")
         resource = "file"
     else:
         resource = "generic-resource"
-    if name in execution_names:
+    if tool in _EXTRA_EXECUTION_TOOLS or (not categories and runs_command(event, tool)):
         categories.add("code-execution")
         resource = "command"
         lowered = command.lower()
@@ -813,10 +854,10 @@ def _classify_operation(event: TraceEvent) -> tuple[set[str], str, bool, bool]:
             r"(?:^|[;&|]\s*)(?:pip|pip3|npm|pnpm|yarn|cargo|gem|go)\s+(?:install|add|get)\b",
             lowered,
         ))
-    if name in network_names or (command and _extract_urls(command)):
+    if name in _NETWORK_TOOLS or (command and _extract_urls(command)):
         categories.add("network")
         resource = "network-endpoint"
-    if name in inter_agent_names or any(token in name for token in ("agent", "delegate")):
+    if name in _INTER_AGENT_TOOLS or any(token in name for token in ("agent", "delegate")):
         categories.add("inter-agent")
         resource = "agent-channel"
     if not categories:
@@ -920,13 +961,20 @@ def _authorization(
             "call_before_request_before_decision", None,
         )
     if policy is not None:
-        _, arguments = _tool_data(event)
+        tool_name, arguments = _tool_data(event)
         observed_values = [
             str(arguments.get(key) or "")
             for key in ("file_path", "path", "pattern", "command")
         ]
         safe_event = copy.copy(event)
-        safe_event.data = {"tool_name": _tool_data(event)[0], "arguments": arguments}
+        raw = event.data.get("arguments")
+        # A patch can be stored as plain text, which still names its files.
+        # An MCP read or write tool is checked as the tool it names, as
+        # _classify_operation counts it.
+        safe_event.data = {
+            "tool_name": _operation_name(tool_name),
+            "arguments": raw if isinstance(raw, str) else arguments,
+        }
         observed_values.extend(edited_paths(safe_event))
         if any(
             len(value) > 8192
