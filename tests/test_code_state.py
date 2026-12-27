@@ -451,6 +451,33 @@ class TestUnavailable(RepoCase):
                 if name == "config":
                     self.git("config", "--remove-section", "filter.a")
 
+    @unittest.skipUnless(POSIX, "needs symlinks, FIFOs and /dev/zero")
+    def test_only_regular_files_are_copied_from_the_repository(self):
+        git_dir = self.repo / ".git"
+        index = (git_dir / "index").read_bytes()
+        for name in ("info/exclude", "info/attributes", "sharedindex.0", "index"):
+            path = git_dir / name
+            for kind, make in (("endless", lambda: path.symlink_to("/dev/zero")), ("fifo", lambda: os.mkfifo(path))):
+                with self.subTest(name=name, kind=kind):
+                    path.unlink(missing_ok=True)
+                    make()
+                    self.assertUnavailable("unsupported", self.capture())
+            path.unlink()
+        (git_dir / "index").write_bytes(index)
+        (self.tmp / "ignore").write_text("*.log\n")
+        (git_dir / "info" / "exclude").symlink_to(self.tmp / "ignore")
+        self.write("run.log", "ignored\n")
+        self.assertEqual(self.capture()["files"], [])
+
+    def test_a_large_file_is_not_copied(self):
+        size = (self.repo / ".git" / "index").stat().st_size
+        (self.repo / ".git" / "info" / "exclude").unlink(missing_ok=True)
+        with patch.object(code_state, "MAX_COPY", size):
+            self.assertIn("tree", self.capture())
+            # The limit is for all the copies together.
+            self.write(".git/info/exclude", "#")
+            self.assertUnavailable("unsupported", self.capture())
+
     def test_git_that_cannot_tell_whose_setting_it_is(self):
         old = tuple(arg.replace("--show-scope", "--no-such-option") for arg in code_state._LIST_SETTINGS)
         with patch.object(code_state, "_LIST_SETTINGS", old):
