@@ -114,7 +114,7 @@ confirmed does not count at another.
 | `meta_sha256` | string | SHA-256, as lowercase hex, of the session metadata that was sent, without the [contract session fields](collector-contract.md#session-fields): UTF-8 bytes of JSON with sorted keys, `", "` and `": "` as separators, and every character outside ASCII as a `\uXXXX` escape, as Python's `json.dumps(body, sort_keys=True)` writes it. When the local metadata gives another digest, the next run sends the metadata again. `""` before the first match. A client that computes it another way sends the metadata once more and nothing else |
 | `tier` | string | The `upload_tier` the lines were prepared for: `metadata` |
 | `sanitizer_version` | string | The version of the rules that prepared the lines after the ones in `earlier_rules`. For the metadata tier this is the version of push's metadata rules, `1` |
-| `earlier_rules` | array, optional | One object for each earlier version of the rules the session went with, oldest first: `sanitizer_version`, and `up_to_seq`, the `confirmed_seq` when the rules changed. Lines after it that an unfinished run sent may also be stored as that version, since the collector keeps the first copy of each `seq` |
+| `earlier_rules` | array, optional | One object for each earlier version of the rules the session went with, oldest first: `sanitizer_version`, and `up_to_seq`, the `confirmed_seq` when the rules changed |
 | `updated_at` | integer | When the entry was last written, in Unix seconds |
 | `error` | string, optional | Why the last run did not mark the session `uploaded`: a [public code](collector-contract.md#codes) the collector answered with, or one of the codes below. No other text from the collector is written |
 
@@ -135,15 +135,21 @@ Rules for a client:
   (`session_id`, `seq`) once: deleting it is how to send every session again.
   The counts are read only for a session that is sent, so a collector that
   lost an uploaded session gets it back only once the session changes.
+- The ledger records what the client confirmed. Lines that a run sent but
+  did not confirm, because it failed or was stopped, may be stored under that
+  run's rules, whatever `sanitizer_version` and `earlier_rules` say: the
+  collector keeps the first copy of each `seq`.
 - An entry with a missing field or a field of the wrong type counts as
   absent: the session is sent again from `seq` 1.
 - An entry whose `tier` is not the one the client prepares lines with is
-  left as it is, and the client sends nothing more of that session.
+  left as it is. It is up to date while it is `uploaded` with
+  `confirmed_bytes` bytes still in `events.ndjson`; once the session has new
+  lines, the client sends nothing more of it.
 - An entry from an earlier `sanitizer_version` that is `uploaded`, with
   `confirmed_bytes` bytes still in `events.ndjson`, is up to date. When the
   session has new lines, they go with the client's rules, and the entry gains
-  the earlier version in `earlier_rules`. An entry from a version the client
-  does not know gets nothing more.
+  the earlier version in `earlier_rules`. An entry from a later version, or
+  from one that is not a number without leading zeros, gets no new lines.
 - A JSON object with a `version` other than `1` stops the client before it
   sends anything, whatever else it holds, and is left as it is. Any other
   ledger that is not an object with `version` and `endpoints` is replaced,

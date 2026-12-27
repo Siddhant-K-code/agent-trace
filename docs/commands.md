@@ -1491,7 +1491,13 @@ uploaded session with no new lines stays up to date. A session's new lines go
 with the new rules: the collector keeps the first copy of each `seq`, so the
 lines it has cannot be replaced. The ledger's `earlier_rules` records up to
 which `seq` the earlier version went. A session sent with rules newer than
-this version knows is not sent.
+this version, or with a version it does not know, gets no new lines. The
+same holds for a session the ledger says went with another tier: up to date
+while it has no new lines, and then not sent.
+
+The ledger records what `push` confirmed. Lines that a run sent but did not
+confirm, because it failed or was stopped, may be stored under that run's
+rules, whatever `sanitizer_version` and `earlier_rules` say.
 
 **Endpoint.** The first of these wins: `--endpoint`, then
 `AGENT_STRACE_PUSH_ENDPOINT`, then `push.endpoint` in the config file of the
@@ -1517,7 +1523,9 @@ block of `key: value` lines with the URL on the `endpoint:` line (YAML).
 `push:` with nothing, `null`, `~` or `{}` after it names no endpoint.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
-streaming. Without a key in `push.json` it makes no network request. Text from
+streaming. Without a key in `push.json` it makes no network request, and a
+key shorter than 16 characters, which `login` does not get from a collector,
+stops it the same way. Text from
 the collector that `push` shows is one line of at most 200 characters, with
 the key and any text in a key's shape as `[redacted]`, and `push` never
 prints the key. The ledger keeps a collector's error code only when it is a

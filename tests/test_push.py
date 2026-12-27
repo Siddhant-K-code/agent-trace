@@ -859,12 +859,12 @@ class TestWait(PushCase):
         self.make_session("sess-0001", 3)
         self.make_session("sess-0002", 3)
         port, _storage = self.collector()
-        self.save_login(f"http://127.0.0.1:{port}", key="ast_wrong")
+        self.save_login(f"http://127.0.0.1:{port}", key="ast_wrong_key_0123456789")
         code, out, err = self.run_push()
         self.assertEqual(code, 1)
         self.assertIn("the collector refused this machine's key: HTTP 401 unauthorized", err)
         self.assertIn("Run agent-strace login again", err)
-        self.assertNotIn("ast_wrong", out + err)
+        self.assertNotIn("ast_wrong_key_0123456789", out + err)
 
     def test_a_403_stops_the_run(self):
         self.make_session("sess-0001", 3, started_at=NOW - 60)
@@ -1296,9 +1296,12 @@ class TestMetadataTier(PushCase):
         as_recorded = hooks._METADATA_KEYS - {hooks.CAPTURE_MODE_KEY, "hook_config"}
         section = COMMANDS_DOC.read_text(encoding="utf-8").split("### `push`", 1)[1].split("\n### ", 1)[0]
         notice = " ".join(login.CONSENT_NOTICE.split())
+        # The list itself, not the words anywhere: "agent provider" is not provider.
+        listed = notice.split("these data fields as recorded: ", 1)[1].split(". ", 1)[0]
+        head, last = listed.rsplit(" and ", 1)
+        self.assertEqual(set(head.split(", ")) | {last}, as_recorded)
         for name in sorted(as_recorded):
             with self.subTest(name=name):
-                self.assertRegex(notice, rf"\b{name}\b")
                 self.assertIn(f"`{name}`", section)
         for name in push.KEPT_META_FIELDS:
             self.assertIn(f"`{name}`", section)
@@ -1745,6 +1748,24 @@ class TestKeyNeverShown(PushCase):
             self.assertEqual(code, 0)
             self.assertNotIn(key, out + err)
 
+    def test_a_short_key_is_refused_and_not_redacted_from_the_output(self):
+        self.make_session("sess-dev-1", 1)
+        self.save_login("http://127.0.0.1:9", key="dev")
+        with no_network():
+            code, _out, err = self.run_push()
+            self.assertEqual(code, 1)
+            self.assertIn("is shorter than 16 characters; run agent-strace login again", err)
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("A push would stop: the key in ", out)
+        self.assertIn("sess-dev-1", out)
+        self.assertNotIn("[redacted]", out + err)
+        # The shortest key push sends.
+        self.save_login("http://127.0.0.1:9", key="k" * push.MIN_KEY_LENGTH)
+        with no_network():
+            code, out, _err = self.run_push("--dry-run")
+        self.assertNotIn("A push would stop", out)
+
     def test_the_output_filter_replaces_only_the_key(self):
         text = f"x {PLAIN_KEY} /home/dev/fast_api ast_like_text {PLAIN_KEY}"
         self.assertEqual(push._redact_output(text, frozenset({PLAIN_KEY, ""})),
@@ -1925,6 +1946,30 @@ class TestLedger(PushCase):
         self.assertIn("sess-0001  not sent: the ledger says it was sent with another tier", out)
         self.assertIsNone(stored_meta_or_none(port, "sess-0001"))
 
+    def test_an_unchanged_session_from_another_tier_is_up_to_date(self):
+        self.make_session("sess-0001", 3)
+        proxy, _port, _storage = self.proxied(forward)
+        size = (self.traces / "sess-0001" / "events.ndjson").stat().st_size
+        ledger = push.new_ledger()
+        ledger["endpoints"][proxy.url] = {"sessions": {"sess-0001": {
+            "confirmed_seq": 3, "confirmed_count": 3, "confirmed_bytes": size,
+            # The same rules version, so only the tier tells the digest apart.
+            "meta_sha256": "f" * 64, "status": "uploaded", "tier": "content",
+            "sanitizer_version": push.METADATA_RULES_VERSION, "updated_at": 1,
+        }}}
+        self.ledger_file.write_text(json.dumps(ledger))
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(proxy.seen, [])
+        self.assertIn("Done: 0 uploaded, 1 up to date, 0 not uploaded.", out)
+        # New lines would mix two tiers in one session, so they stay here.
+        self.add_events("sess-0001", 1, start=100)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertEqual(proxy.seen, [])
+        self.assertIn("sess-0001  not sent: the ledger says it was sent with another tier", out)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["tier"], "content")
+
     def test_an_unchanged_session_from_earlier_rules_is_up_to_date(self):
         self.make_session("sess-0001", 3)
         proxy, _port, _storage = self.proxied(forward)
@@ -1969,11 +2014,33 @@ class TestLedger(PushCase):
 
     def test_only_a_lower_version_number_is_earlier(self):
         with mock.patch.object(push, "METADATA_RULES_VERSION", "3"):
-            for version, older in (("2", True), ("0", True), ("3", False), ("10", False),
-                                   ("02", True), ("tag-1", False), ("", False), ("\u00b2", False),
-                                   ("1" * 5000, False), ("1\n", False)):
+            for version, order in (("2", -1), ("0", -1), ("3", 0), ("10", 1), ("999999999", 1),
+                                   ("02", None), ("03", None), ("x", None), ("tag-1", None),
+                                   ("", None), ("\u00b2", None), ("1" * 5000, None),
+                                   ("1" * 10, None), ("1\n", None), ("-1", None)):
                 with self.subTest(version=version[:12]):
-                    self.assertIs(push._older_rules(version), older)
+                    self.assertEqual(push._rules_order(version), order)
+                    self.assertIs(push._older_rules(version), order == -1)
+
+    def test_rules_push_does_not_know_are_not_called_newer(self):
+        for version in ("x", "01"):
+            with self.subTest(version=version):
+                self.fresh_store()
+                self.make_session("sess-0001", 3)
+                proxy, _port, _storage = self.proxied(forward)
+                ledger = push.new_ledger()
+                ledger["endpoints"][proxy.url] = {"sessions": {"sess-0001": {
+                    "confirmed_seq": 1, "confirmed_count": 1, "confirmed_bytes": 10,
+                    "meta_sha256": "", "status": "sending", "tier": "metadata",
+                    "sanitizer_version": version, "updated_at": 1,
+                }}}
+                self.ledger_file.write_text(json.dumps(ledger))
+                code, out, _err = self.run_push()
+                self.assertEqual(code, 1)
+                self.assertEqual(proxy.seen, [])
+                self.assertIn(f"sess-0001  not sent: the ledger names metadata rules {version}, "
+                              "which push does not know", out)
+                self.assertNotIn("newer", out)
 
     def test_a_session_from_newer_rules_gets_nothing_more(self):
         self.make_session("sess-0001", 3)

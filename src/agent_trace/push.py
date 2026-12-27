@@ -140,6 +140,10 @@ PUBLIC_ERROR_CODES = frozenset({
     "rate_limited", "quota_exceeded", "internal_error", "not_implemented", "unavailable",
 })
 _PRINTABLE_KEY = re.compile(r"[!-~]{1,4096}")
+# The shortest key push sends. login's keys (ast_...) are 36 characters; a
+# short one is no key a collector issued, and as a secret to redact it would
+# turn common text such as "dev" into [redacted].
+MIN_KEY_LENGTH = 16
 # The JSON white space other than LF: a line of only these is blank.
 _BLANK = " \t\r"
 
@@ -384,7 +388,7 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
         except ValueError as exc:
             raise PushError(f"the endpoint in {inert(path)} cannot be used: {exc}") from None
     key = data.get("key") if isinstance(data.get("key"), str) else ""
-    settings.secrets = frozenset({key}) if key else frozenset()
+    settings.secrets = frozenset({key}) if len(key) >= MIN_KEY_LENGTH else frozenset()
 
     named = _named_endpoint(args, root)
     if named is not None:
@@ -406,6 +410,11 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
         )
     elif not _PRINTABLE_KEY.fullmatch(key):
         settings.problem = f"the key in {inert(path)} is not printable ASCII; run agent-strace login again"
+    elif len(key) < MIN_KEY_LENGTH:
+        settings.problem = (
+            f"the key in {inert(path)} is shorter than {MIN_KEY_LENGTH} characters; "
+            "run agent-strace login again"
+        )
     elif not settings.endpoint:
         settings.problem = "no endpoint; run agent-strace login --endpoint URL"
     elif _canonical(settings.endpoint) != _canonical(saved):
@@ -1231,7 +1240,9 @@ class _Selection:
     unclear: int = 0
     up_to_date: int = 0
     other_tier: list[str] = field(default_factory=list)
+    # (session ID, version) of sessions sent with rules this version does not use.
     newer_rules: list[tuple[str, str]] = field(default_factory=list)
+    unknown_rules: list[tuple[str, str]] = field(default_factory=list)
 
 
 _UNLISTED = object()
@@ -1278,17 +1289,20 @@ def select_sessions(store: TraceStore, settings: Settings, ledger: dict) -> _Sel
             selection.unclear += 1
             continue
         entry = ledger_entry(ledger, settings.endpoint, meta.session_id) if settings.endpoint else None
-        if entry is not None and entry["tier"] != TIER_METADATA:
-            selection.other_tier.append(meta.session_id)
-            continue
         if entry is not None and entry["status"] == UPLOADED and _unchanged(store, meta, entry):
             selection.up_to_date += 1
             continue
+        if entry is not None and entry["tier"] != TIER_METADATA:
+            selection.other_tier.append(meta.session_id)
+            continue
         version = entry["sanitizer_version"] if entry is not None else METADATA_RULES_VERSION
-        if version != METADATA_RULES_VERSION and not _older_rules(version):
-            # Rules this agent-strace does not know: its lines would go with
-            # older ones than the lines before them.
+        order = _rules_order(version)
+        if order == 1:
+            # Its new lines would go with older rules than the lines before them.
             selection.newer_rules.append((meta.session_id, version))
+            continue
+        if order is None:
+            selection.unknown_rules.append((meta.session_id, version))
             continue
         selection.candidates.append(_Candidate(meta, project, entry))
     return selection
@@ -1315,20 +1329,31 @@ def plans(store: TraceStore, selection: _Selection):
         yield plan
 
 
-_RULES_VERSION = re.compile(r"[0-9]{1,9}")
+# A version of the metadata rules: a number as push writes it, without
+# leading zeros, short enough for int().
+_RULES_VERSION = re.compile(r"0|[1-9][0-9]{0,8}")
+
+
+def _rules_order(version: str) -> int | None:
+    """Return -1, 0 or 1 as *version* is older than, the same as or newer than
+    these rules, or None for a version that is not a number push writes."""
+    if not _RULES_VERSION.fullmatch(version):
+        return None
+    number, current = int(version), int(METADATA_RULES_VERSION)
+    return (number > current) - (number < current)
 
 
 def _older_rules(version: str) -> bool:
     """Tell whether *version* is an earlier version of the metadata rules than this one."""
-    return bool(_RULES_VERSION.fullmatch(version)) and int(version) < int(METADATA_RULES_VERSION)
+    return _rules_order(version) == -1
 
 
 def _unchanged(store: TraceStore, meta: SessionMeta, entry: dict) -> bool:
     """Tell, without reading events.ndjson, that nothing new is in it or in meta.json.
 
-    An entry from other rules has a digest of other rules, which cannot be
-    compared: the file's size alone tells, and new metadata goes with the
-    next new lines.
+    An entry from another tier or other rules has a digest of those rules,
+    which cannot be compared: the file's size alone tells, and new metadata
+    goes with the next new lines.
     """
     try:
         path = store._session_file(meta.session_id, "events.ndjson", "event stream")
@@ -1337,7 +1362,7 @@ def _unchanged(store: TraceStore, meta: SessionMeta, entry: dict) -> bool:
         return False
     if size != entry["confirmed_bytes"]:
         return False
-    if entry["sanitizer_version"] != METADATA_RULES_VERSION:
+    if entry["tier"] != TIER_METADATA or entry["sanitizer_version"] != METADATA_RULES_VERSION:
         return True
     return _meta_digest(metadata_tier_meta(meta, Counter())) == entry["meta_sha256"]
 
@@ -1373,6 +1398,11 @@ def _summary_tail(selection: _Selection, out) -> None:
         out.write(
             f"  {inert(session_id)}  not sent: it was sent with metadata rules {inert(version)}, "
             "newer than these; upgrade agent-strace\n"
+        )
+    for session_id, version in selection.unknown_rules:
+        out.write(
+            f"  {inert(session_id)}  not sent: the ledger names metadata rules "
+            f"{inert(version[:32])}, which push does not know\n"
         )
     for session_id, reason in selection.unreadable:
         out.write(f"  {inert(session_id)}  not sent: {reason}\n")
@@ -1539,7 +1569,8 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
                 done.append(f"  {inert(plan.session_id)}  {message}\n")
                 out.write(done[-1])
                 out.flush()
-            not_sent = len(selection.unreadable) + len(selection.other_tier) + len(selection.newer_rules)
+            not_sent = (len(selection.unreadable) + len(selection.other_tier)
+                        + len(selection.newer_rules) + len(selection.unknown_rules))
             out.write(
                 f"Done: {uploaded} uploaded, {selection.up_to_date} up to date, "
                 f"{failed + not_sent} not uploaded.\n"
