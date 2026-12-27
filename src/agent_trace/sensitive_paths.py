@@ -87,24 +87,30 @@ def _glob_match_recursive(path: str, pattern: str) -> bool:
 
 
 def _match_parts(path_parts: list[str], pat_parts: list[str]) -> bool:
-    """Recursively match path_parts against pat_parts."""
-    if not pat_parts:
-        return not path_parts
-    if not path_parts:
-        # Only match if remaining pattern is all **
-        return all(p == "**" for p in pat_parts)
+    """Match path_parts against pat_parts, where "**" matches zero or more parts.
 
-    if pat_parts[0] == "**":
-        # ** can match zero components (skip it) or one+ components (consume one path part)
-        return (
-            _match_parts(path_parts, pat_parts[1:])          # match zero
-            or _match_parts(path_parts[1:], pat_parts)        # match one, keep **
-        )
-
-    if fnmatch.fnmatch(path_parts[0], pat_parts[0]):
-        return _match_parts(path_parts[1:], pat_parts[1:])
-
-    return False
+    Each other part matches one path part with fnmatch. The match is built
+    from the last path part back, one row per part, so it takes time in
+    proportion to the two lengths multiplied and never recurses: a very deep
+    path or a pattern with many ``**`` stays fast.
+    """
+    n, m = len(path_parts), len(pat_parts)
+    # nxt[j]: whether path_parts[i + 1:] matches pat_parts[j:]. For the
+    # empty rest of the path, only a rest of the pattern that is all "**".
+    nxt = [False] * (m + 1)
+    nxt[m] = True
+    for j in range(m - 1, -1, -1):
+        nxt[j] = pat_parts[j] == "**" and nxt[j + 1]
+    for i in range(n - 1, -1, -1):
+        cur = [False] * (m + 1)
+        for j in range(m - 1, -1, -1):
+            if pat_parts[j] == "**":
+                # "**" matches no part here, or this part and maybe more.
+                cur[j] = cur[j + 1] or nxt[j]
+            else:
+                cur[j] = nxt[j + 1] and fnmatch.fnmatch(path_parts[i], pat_parts[j])
+        nxt = cur
+    return nxt[0]
 
 
 def is_sensitive_path(path: str) -> bool:

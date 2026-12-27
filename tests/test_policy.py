@@ -113,6 +113,14 @@ class TestObserveSession(unittest.TestCase):
             observe_session(store, sid)["files_written"], ["src/a.py", "src/b.py", "src/c.py"],
         )
 
+    def test_reads_of_proc_and_sys_are_left_out(self):
+        store, sid = _make_store_with_session([
+            _tool("read_file", path="/proc/self/status"),
+            _tool("Read", file_path="/sys/class/net/eth0/address"),
+            _tool("read_file", path="src/a.py"),
+        ])
+        self.assertEqual(observe_session(store, sid)["files_read"], ["src/a.py"])
+
     def test_bash_commands(self):
         events = [
             TraceEvent(event_type=EventType.TOOL_CALL, data={
@@ -372,6 +380,31 @@ class TestGeneratedPolicyMatchesOnlyWhatTheSessionsTouched(unittest.TestCase):
         for path, denied in (("[id]/d.tsx", 0), ("src/pkg/d.py", 0), ("i/d.tsx", 1)):
             with self.subTest(path):
                 self.assertEqual(len(self._denied(policy, [_tool("read", file_path=path)])), denied)
+
+    def test_a_policy_from_any_agent_allows_the_session_itself(self):
+        # Every read, write and shell tool that audit checks, not only Read,
+        # View, Grep, Glob, an edit and Bash.
+        store, sid, policy = self._policy([
+            _tool("read", filePath="src/a.py"),
+            _tool("read_file", absolute_path="/repo/docs/b.md"),
+            _tool("mcp__filesystem__read_file", path="notes.txt"),
+            _tool("str_replace_editor", command="view", path="README.md"),
+            _tool("mcp__filesystem__write_file", path="out/c.txt", content="x"),
+            _tool("exec_command", cmd="make test"),
+            _tool("shell", command=["bash", "-lc", "cargo build"]),
+            _tool("run_shell_command", command="curl https://api.example.com/x"),
+            _tool("powershell", command="Get-ChildItem"),
+        ])
+        self.assertEqual(
+            policy["files"]["read"]["allow"], ["/repo/docs/b.md", "README.md", "notes.txt", "src/a.py"],
+        )
+        self.assertEqual(policy["files"]["write"]["allow"], ["out/c.txt"])
+        self.assertEqual(policy["commands"]["allow"], ["Get-ChildItem", "cargo *", "curl *", "make *"])
+        self.assertEqual(policy["network"]["allow"], ["api.example.com"])
+        self.assertEqual(self._denied(policy, None, store, sid), [])
+        for event in (_tool("read_file", target_file=".env"), _tool("exec_command", cmd="rm -rf /")):
+            with self.subTest(event.data["tool_name"]):
+                self.assertEqual(len(self._denied(policy, [event])), 1)
 
     def test_patterns_that_did_not_come_from_a_trace_are_kept(self):
         policy = render_policy_json(_suggestion(
