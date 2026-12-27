@@ -654,7 +654,7 @@ class TestPostEventsRefusedLines(unittest.TestCase):
         # or around an event.
         others = ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\xa0", "\u2028", "\u2029")
         body = "".join(
-            [" \t\r\n", "\r\n", "\n"]
+            [" \r\t\r\n", "\r\n", "\n"]
             + [ws + "\n" for ws in others]
             + [others[0] + _line() + "\n", _line() + others[-1] + "\n", " \t" + _line() + "\r\n"]
         )
