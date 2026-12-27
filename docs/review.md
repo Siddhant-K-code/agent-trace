@@ -341,7 +341,9 @@ Not detected:
 - a review in a file that another call wrote, and a GraphQL query read from a
   file with `-F query=@q.graphql`
 - a review whose event is only in a request body, when the call sends more than
-  one body with `--input`: which request a body belongs to is not known
+  one body with `--input`: which request a body belongs to is not known. The same
+  goes for a call that also holds another event, such as `REQUEST_CHANGES`, and
+  for a file from `--input` that the call does not name before the request
 - GitLab's mutations with `glab api graphql`
 - an approval given with a comment such as `/approve`
 
