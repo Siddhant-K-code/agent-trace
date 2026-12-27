@@ -489,7 +489,8 @@ class TestCmdAnonymizeExport(unittest.TestCase):
                 patch("agent_trace.anonymize._get_username", return_value=user), \
                 patch("agent_trace.anonymize._get_hostname", return_value=host):
             args = self._make_args(store, meta.session_id, output=output)
-            self.assertEqual(cmd_anonymize_export(args, out=io.StringIO()), 0)
+            self.summary = io.StringIO()
+            self.assertEqual(cmd_anonymize_export(args, out=self.summary), 0)
         text = Path(output).read_text()
         return text, json.loads(text)
 
@@ -518,6 +519,7 @@ class TestCmdAnonymizeExport(unittest.TestCase):
                 )
                 self.assertEqual(exported["meta"]["attribution"]["working_dir"], "~/work/app")
                 self.assertEqual(exported["meta"]["command"], "claude --cwd ~/work/app")
+                self.assertIn("  5 home directory paths\n", self.summary.getvalue())
 
     def test_recorded_identity_leaves_other_words_alone(self):
         prompt = "malice alice_x Alicent; al is short; /home/alice2/x"
@@ -528,11 +530,33 @@ class TestCmdAnonymizeExport(unittest.TestCase):
 
     def test_recorded_identity_does_not_match_inside_a_marker(self):
         _, exported = self._export_alice(
-            "user on alice-mbp, alice@corp.example",
-            local=("/home/runner", "runner", "ci-host"), os_user="user", user_id="email",
+            "Alice Example (user) on alice-mbp, alice@corp.example",
+            local=("/home/runner", "runner", "ci-host"),
+            os_user="user", user_id="email", actor_id="hostname",
         )
         self.assertEqual(
-            exported["events"][1]["data"]["prompt"], "<user> on <hostname>, <email>"
+            exported["events"][1]["data"]["prompt"], "<user> (<user>) on <hostname>, <email>"
+        )
+
+    def test_local_rules_do_not_match_inside_a_recorded_marker(self):
+        for local in (("/home/user", "user", "box"), ("/home/x", "xyz", "hostname")):
+            with self.subTest(local=local):
+                _, exported = self._export_alice(
+                    "I'm Alice Example (alice) on alice-mbp", local=local,
+                )
+                self.assertEqual(
+                    exported["events"][1]["data"]["prompt"], "I'm <user> (<user>) on <hostname>"
+                )
+
+    def test_recorded_identity_edge_values(self):
+        _, exported = self._export_alice(
+            "ALICE wrote it; bob and bobby; Alice (QA) and Alice QA;   .",
+            local=("/home/runner", "runner", "ci-host"),
+            user_id="bob", git_author="Alice (QA)", actor_id="   ",
+        )
+        self.assertEqual(
+            exported["events"][1]["data"]["prompt"],
+            "ALICE wrote it; <user> and bobby; <user> and Alice QA;   .",
         )
 
     def test_empty_recorded_identity_fields_are_preserved(self):

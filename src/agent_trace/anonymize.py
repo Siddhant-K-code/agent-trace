@@ -92,7 +92,7 @@ _IDENTITY_MARKERS = {
     "git_author_email": ("<email>", "email addresses"),
 }
 _USER_MARKER = ("<user>", "username")
-# A recorded value such as "user" must not match inside a marker.
+# A recorded or local value such as "user" must not match inside a marker.
 _NOT_A_MARKER = r"(?!(?<=<)(?:user|hostname|email)>)"
 
 
@@ -162,7 +162,7 @@ def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
     hostname = _get_hostname()
     if hostname:
         rules.append(AnonymizationRule(
-            pattern=re.compile(re.escape(hostname)),
+            pattern=re.compile(_NOT_A_MARKER + re.escape(hostname)),
             replacement="<hostname>",
             description="hostname",
         ))
@@ -172,7 +172,7 @@ def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
     if username and len(username) >= 3:
         # Only replace when it looks like a standalone word to avoid false positives
         rules.append(AnonymizationRule(
-            pattern=re.compile(r"\b" + re.escape(username) + r"\b"),
+            pattern=re.compile(_NOT_A_MARKER + r"\b" + re.escape(username) + r"\b"),
             replacement="<user>",
             description="username",
         ))
