@@ -4255,8 +4255,27 @@ form remains an alias for `policy generate`.
 literal. `audit` reads every entry as a glob, so a `*`, `?` or `[` is written
 as `[*]`, `[?]` or `[[]`. A file such as `pages/[id].tsx` is then allowed as
 itself, and a host such as `*.example.com` from a command allows no
-subdomain. When 3 or more files sit under one top-level directory, they still
-become `dir/**`, and a command seen with arguments becomes `name *`.
+subdomain. When 3 or more relative paths that do not start with `./` sit
+under one top-level directory, such as `src/a.py`, `src/b.py` and `src/c.py`,
+they still become `dir/**` (here `src/**`), and a command seen with arguments
+becomes `name *`.
+
+Absolute, home, `..` and `./` paths are never collapsed and are kept as
+written. That is a path that starts with `/` or `\`, a drive such as `C:\` or
+`C:/`, a UNC share, a `file:` URI, `~` or `~user`, a path whose first
+directory is `..`, and a path that starts with `./`. Any other path whose
+first part starts with `~` or holds a colon, such as `~build/a.py` or
+`a:b/c.py`, is kept as written too. A session that read `/repo/a.py`,
+`/repo/b.py` and `/repo/c.py` gives those three paths, not a pattern for all
+of `/repo`, and one that read `./src/a.py`, `./src/b.py` and `./src/c.py`
+gives those three paths, since `audit` does not match `src/**` against them.
+
+Earlier versions wrote `//**` for 3 or more absolute paths. `audit` does not
+match `//**` against a path such as `/repo/a.py`, so that policy denied those
+paths in the session it came from. They wrote `src/**` for 3 or more
+`./src/` paths, which denied them in the same way. They could also write
+`~/**`, `../**` or `C:/**`, which allow more than the session touched.
+Generate such a policy again.
 
 Backtesting is read-only and uses the same matching semantics as `audit`; it
 never enforces a policy or contacts a remote service.
