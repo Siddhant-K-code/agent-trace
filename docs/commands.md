@@ -1976,7 +1976,8 @@ lines, as with any collector.
   without `seq`, since it has no line number in a local file. So `read.sha256`
   and `prev_hash` are left out, each `hook_config` file's `path` and `digest`
   become `[OMITTED]`, `source`, `reason`, `stop_reason` and `status` go only
-  as a short label, and a negative `duration_ms` is left out. The line names
+  as a short label (a `decision` event's `reason` never), and a negative
+  `duration_ms` is left out. The line names
   the session's `tenant_id` from `meta.json`, as `push`'s lines do.
 - The session metadata goes as `push`'s body, with `upload_tier: "metadata"`:
   `command`, `tickets`, `team` and `workspace_id` are left out, and in
@@ -1985,10 +1986,12 @@ lines, as with any collector.
 - An event or a session that `push` would not send is not sent, and the hook
   prints `agent-strace: event not sent to the collector: <reason>` or
   `agent-strace: session metadata not sent to the collector: <reason>` to
-  stderr. That is a session without a readable `meta.json` or with an ID
-  outside the [collector contract](collector-contract.md), and an event with
-  no usable timestamp or that names another session or another tenant than
-  its session's, which the store would not write.
+  stderr. That is a session without a readable `meta.json`, with an ID
+  outside the [collector contract](collector-contract.md), or with a
+  `tenant_id` a receiver [may refuse](collector-contract.md#bodies-and-lines-a-receiver-may-refuse),
+  and an event with no usable timestamp or `event_id`, or that names another
+  session or another tenant than its session's, which the store would not
+  write.
 
 Without `--metadata-only`, the hooks send each event and the session metadata
 as recorded, after secret redaction unless it is turned off.

@@ -496,6 +496,61 @@ class TestStreamedLineIsPushsLine(StreamCase):
         self.assertIn("event not sent to the collector: the event has no usable timestamp", self.errors.getvalue())
         self.assertIn("event not sent to the collector: the event names another session", self.errors.getvalue())
 
+    def test_a_line_without_event_id_is_not_streamed(self):
+        # The contract: a client does not send a line without event_id.
+        store = TraceStore(self.traces, redact=True)
+        store.create_session(SessionMeta(session_id="streamnoid000001", started_at=NOW, tenant_id=""))
+        wire = Wire(self)
+        token = hooks._HOOK_METADATA_ONLY.set(True)
+        try:
+            with wire.installed(), contextlib.redirect_stderr(self.errors):
+                for event_id in ("", "e1"):
+                    hooks._write_event(store, "streamnoid000001", TraceEvent(
+                        event_type=EventType.USER_PROMPT, timestamp=NOW, event_id=event_id,
+                        session_id="streamnoid000001", tenant_id="", data={"prompt": MARKER}))
+        finally:
+            hooks._HOOK_METADATA_ONLY.reset(token)
+        self.assertEqual([json.loads(line)["event_id"] for line in wire.lines], ["e1"])
+        self.assertIn("event not sent to the collector: the event has no event_id", self.errors.getvalue())
+
+    def test_a_session_whose_tenant_a_receiver_may_refuse_streams_nothing(self):
+        store = TraceStore(self.traces, redact=True)
+        for index, tenant in enumerate(("t" * 257, "team\x07a", "　 ")):
+            session_id = f"streamrefuse{index:04d}"
+            store.create_session(SessionMeta(session_id=session_id, started_at=NOW, tenant_id=""))
+            meta = self.traces / session_id / "meta.json"
+            meta.write_text(json.dumps({**json.loads(meta.read_text()), "tenant_id": tenant}), encoding="utf-8")
+            wire = Wire(self)
+            token = hooks._HOOK_METADATA_ONLY.set(True)
+            try:
+                with self.subTest(tenant=tenant), wire.installed(), contextlib.redirect_stderr(self.errors):
+                    hooks._write_session_meta(store, SessionMeta(session_id=session_id, tenant_id=""))
+                    hooks._write_event(store, session_id, TraceEvent(
+                        event_type=EventType.USER_PROMPT, timestamp=NOW, session_id=session_id,
+                        tenant_id="", data={"prompt": MARKER}))
+                    self.assertEqual((wire.lines, wire.bodies), ([], []))
+            finally:
+                hooks._HOOK_METADATA_ONLY.reset(token)
+        self.assertEqual(self.errors.getvalue().count("its tenant_id is not one the collector contract accepts"), 6)
+
+    def test_a_decision_reason_never_leaves(self):
+        store = TraceStore(self.traces, redact=True)
+        store.create_session(SessionMeta(session_id="streamdecide0001", started_at=NOW, tenant_id=""))
+        wire = Wire(self)
+        token = hooks._HOOK_METADATA_ONLY.set(True)
+        try:
+            with wire.installed():
+                for reason in ("cache", f"because {MARKER}"):
+                    hooks._write_event(store, "streamdecide0001", TraceEvent(
+                        event_type=EventType.DECISION, timestamp=NOW, session_id="streamdecide0001",
+                        tenant_id="", data={"choice": "use_cache", "reason": reason}))
+        finally:
+            hooks._HOOK_METADATA_ONLY.reset(token)
+        self.assertEqual([json.loads(line)["data"]["reason"] for line in wire.lines], ["[OMITTED]"] * 2)
+        lines = self.local_lines()["streamdecide0001"]
+        self.assertEqual([with_seq(sent, line.seq) for sent, line in zip(wire.lines, lines)],
+                         [line.text for line in lines])
+
     def test_streaming_reads_the_store_and_changes_nothing_in_it(self):
         wire = Wire(self)
         with wire.installed():
