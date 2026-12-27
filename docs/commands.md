@@ -1320,7 +1320,7 @@ It never prints the key, sends no request, takes no lock and creates nothing.
 | Exit code | Meaning |
 |---|---|
 | `0` | The key and the project choices are saved, also when Ctrl-C came after `push.json` was written, which `login` then says. With `--status`: the status was shown, logged in or not |
-| `1` | Nothing was saved, for example because the saved key was kept, the code expired or was denied, the collector refused the key or could not be reached, or `push.json` was locked. With `--status`: `~/.agent-strace` or `push.json` cannot be read, or is a symlink |
+| `1` | Nothing was saved, for example because the saved key was kept, the code expired or was denied, the collector refused the key or could not be reached, or `push.json` was locked, a symlink or not a regular file. With `--status`: `~/.agent-strace` or `push.json` cannot be read, or is a symlink or not a regular file |
 | `2` | `--endpoint` is missing or invalid, `--machine-name` is invalid, `--key-stdin` found a terminal or no usable key, or `--status` came with another option |
 | `130` | Stopped with Ctrl-C before `push.json` was written; nothing was saved |
 
@@ -1354,9 +1354,12 @@ It never prints the key, sends no request, takes no lock and creates nothing.
 The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`;
 an existing directory that others can read is set to `0700`. The file is
 written to a temporary file with mode `0600` and renamed over `push.json`.
-On Windows the file instead gets the access rules of its folder. Both
-commands refuse a symlinked `push.json` or `~/.agent-strace`. Neither
-prints the key, and nothing writes it to a log or a trace.
+On Windows the file instead gets the access rules of its folder. `login`,
+`logout` and `login --status` refuse a symlinked `push.json` or
+`~/.agent-strace`, and a `push.json` that is not a regular file, such as a
+FIFO or a directory. JSON nested too deep to parse counts as a `push.json`
+that cannot be read. None of them prints the key, and nothing writes it to a
+log or a trace.
 
 ### `logout`
 ```
@@ -1369,8 +1372,8 @@ key until it is revoked there. `logout` names the key's `key_id`, when
 `push.json` has one, to find it in the collector's list of keys. A `push.json` that cannot be read is
 removed. Without a saved key, it prints
 `Not logged in: this machine has no saved key.` and exits 0. It exits 1 when
-`~/.agent-strace` cannot be read, or `push.json` is locked or a symlink, or
-cannot be written or removed.
+`~/.agent-strace` cannot be read, or `push.json` is locked, a symlink or not
+a regular file, or cannot be written or removed.
 
 ---
 

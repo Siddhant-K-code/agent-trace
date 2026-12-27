@@ -1249,6 +1249,173 @@ class TestStatus(LoginCase):
         self.assertFalse(self.push.parent.exists())
 
 
+class TestNotARegularFile(LoginCase):
+    """A push.json that is a FIFO or a directory, or JSON nested too deep,
+    ends login, logout and login --status without a hang or a traceback,
+    and leaves the lock free."""
+
+    URL = "http://127.0.0.1:9"
+
+    def refused(self) -> str:
+        return f"Error: refusing to read {self.push}: not a regular file.\n"
+
+    def lock_file(self) -> Path:
+        return fileutil.lock_path_for(self.push)
+
+    def assert_lock_free(self):
+        with file_lock(self.push, timeout=1):
+            pass
+
+    # Calls read_push_file on each path while lstat says it is a regular
+    # file, as if each was put there between the lstat and the open.
+    CHANGED_AFTER_LSTAT = (
+        "import json, os, stat, sys\n"
+        "from pathlib import Path\n"
+        "from unittest import mock\n"
+        "from agent_trace import login\n"
+        "paths, real = set(sys.argv[1:]), os.lstat\n"
+        "def lstat(path, *args, **kwargs):\n"
+        "    if os.fspath(path) in paths:\n"
+        "        return os.stat_result((stat.S_IFREG | 0o600,) + (0,) * 9)\n"
+        "    return real(path, *args, **kwargs)\n"
+        "results = []\n"
+        "with mock.patch.object(os, 'lstat', lstat):\n"
+        "    for path in sys.argv[1:]:\n"
+        "        try:\n"
+        "            results.append(['returned', login.read_push_file(Path(path))])\n"
+        "        except login.LoginError as exc:\n"
+        "            results.append(['LoginError', str(exc)])\n"
+        "        except login._UnreadablePushFile:\n"
+        "            results.append(['unreadable', ''])\n"
+        "print(json.dumps(results))\n"
+    )
+
+    def child_env(self) -> dict:
+        env = without_telemetry({
+            key: value for key, value in os.environ.items()
+            if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
+        })
+        env.update({"PYTHONPATH": str(SRC_ROOT), "PYTHONIOENCODING": "utf-8"})
+        return env
+
+    def cli(self, *argv, stdin=""):
+        """Run agent-strace in a child process, so a hang fails the test, not the suite."""
+        return subprocess.run(
+            [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(self.traces), *argv],
+            input=stdin, capture_output=True, text=True, env=self.child_env(), timeout=30,
+        )
+
+    def test_each_is_refused_before_it_is_opened(self):
+        """The lstat refuses each first, so the refusal holds where the open
+        cannot tell: Windows has no O_NOFOLLOW and cannot open a directory."""
+        self.push.parent.mkdir(mode=0o700)
+        directory = self.push.parent / "directory"
+        directory.mkdir()
+        cases = {directory: f"refusing to read {directory}: not a regular file"}
+        if POSIX:
+            target = self.root / "target.json"
+            target.write_text(json.dumps({"version": 1, "key": "ast_old_key"}), encoding="utf-8")
+            fifo, link = self.push.parent / "fifo", self.push.parent / "link"
+            os.mkfifo(fifo, 0o600)
+            link.symlink_to(target)
+            cases[fifo] = f"refusing to read {fifo}: not a regular file"
+            cases[link] = f"refusing to read a symlinked {link}"
+        real_open = os.open
+
+        def guarded_open(path, *args, **kwargs):
+            if Path(path) in cases:
+                raise AssertionError(f"opened {path}")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(login.os, "open", guarded_open):
+            for path, message in cases.items():
+                with self.subTest(path=path.name):
+                    with self.assertRaises(login.LoginError) as raised:
+                        login.read_push_file(path)
+                    self.assertEqual(str(raised.exception), message)
+
+    @unittest.skipUnless(POSIX and hasattr(os, "mkfifo"), "FIFOs, O_NOFOLLOW and opening a directory are POSIX")
+    def test_each_put_there_after_the_lstat_is_refused_by_the_open(self):
+        """Runs in a child process, so an open that blocks on the FIFO fails
+        the test instead of hanging the suite."""
+        place = self.root / "place"
+        place.mkdir(mode=0o700)
+        target = self.root / "target.json"
+        target.write_text(json.dumps({"version": 1, "key": "ast_old_key"}), encoding="utf-8")
+        fifo, directory, link, missing = (place / name for name in ("fifo", "directory", "link", "missing"))
+        os.mkfifo(fifo, 0o600)
+        directory.mkdir()
+        link.symlink_to(target)
+        result = subprocess.run(
+            [sys.executable, "-c", self.CHANGED_AFTER_LSTAT, *map(str, (fifo, directory, link, missing))],
+            capture_output=True, text=True, env=self.child_env(), cwd=self.root, timeout=30,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), [
+            ["LoginError", f"refusing to read {fifo}: not a regular file"],
+            ["LoginError", f"refusing to read {directory}: not a regular file"],
+            ["LoginError", f"refusing to read a symlinked {link}"],
+            ["returned", None],
+        ])
+
+    @unittest.skipUnless(POSIX and hasattr(os, "mkfifo"), "FIFOs are POSIX")
+    def test_a_fifo_stops_each_command_at_once(self):
+        self.push.parent.mkdir(mode=0o700)
+        os.mkfifo(self.push, 0o600)
+        for argv, stdin, stderr in (
+            (("login", "--status"), "", self.refused()),
+            (("logout",), "", self.refused()),
+            (("login", "--endpoint", self.URL, "--key-stdin", "--yes"), "ast_old_key\n",
+             self.refused() + "Nothing was saved.\n"),
+        ):
+            with self.subTest(command=" ".join(argv[:2])):
+                result = self.cli(*argv, stdin=stdin)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", stderr))
+                self.assertTrue(stat.S_ISFIFO(os.lstat(self.push).st_mode))
+                if argv == ("login", "--status"):
+                    self.assertFalse(self.lock_file().exists())
+                self.assert_lock_free()
+
+    def test_a_directory_stops_each_command(self):
+        self.push.parent.mkdir(mode=0o700)
+        self.push.mkdir()
+        with no_network() as attempts:
+            status = self.run_command(["login", "--status"])
+            lock_made = self.lock_file().exists()
+            logout = self.logout()
+            self.assert_lock_free()
+            login_result = self.login(self.URL, "--key-stdin", "--yes", stdin="ast_old_key\n")
+            self.assert_lock_free()
+        self.assertEqual(attempts, [])
+        self.assertEqual(status, (1, "", self.refused()))
+        self.assertFalse(lock_made)
+        self.assertEqual(logout, (1, "", self.refused()))
+        self.assertEqual(login_result, (1, "", self.refused() + "Nothing was saved.\n"))
+        self.assertTrue(self.push.is_dir())
+
+    def test_json_nested_too_deep_is_an_unreadable_file(self):
+        self.push.parent.mkdir(mode=0o700)
+        self.push.write_text("[" * 200000, encoding="utf-8")
+        with no_network() as attempts:
+            status = self.run_command(["login", "--status"])
+            asked = self.login(self.URL, stdin="n\n")
+            self.assert_lock_free()
+            logout = self.logout()
+            self.assert_lock_free()
+        self.assertEqual(attempts, [])
+        self.assertEqual(status, (1, "", f"Error: {self.push} cannot be read.\n"))
+        code, out, err = asked
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"{self.push} cannot be read. Replace it? [y/N] ", out)
+        self.assertIn("Kept the saved key. Nothing changed.\n", out)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(logout, (0, (
+            f"Logged out: removed this machine's key from {self.push}.\n"
+            "The collector accepts the key until it is revoked there.\n"
+        ), ""))
+        self.assertFalse(self.push.exists())
+
+
 class TestNoNetwork(LoginCase):
     def test_no_command_here_connects_without_push_json(self):
         with no_network() as attempts:
