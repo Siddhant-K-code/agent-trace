@@ -131,7 +131,10 @@ Secret redaction is always on in this mode. `AGENT_TRACE_NO_REDACT` and
 
 The session's `meta.json` still holds the attribution agent-trace records for
 every session: OS user, hostname, process ancestry, git remote URL, branch,
-commit, and working directory. Treat traces as identifying data.
+commit, and working directory. Treat traces as identifying data. A collector
+the hooks stream to gets none of that text, nor the hook config files' names
+and digests, nor `read.sha256`: it gets what
+[`push`](commands.md#push) sends. See [`hook`](commands.md#hook).
 
 ## Install
 
@@ -192,8 +195,11 @@ make sure standard users cannot write to it.
 
 To send events to a central [collector](server.md) instead of each project's
 `.agent-traces/`, add an `env` object to each Copilot policy entry, for example
-`"env": {"AGENT_STRACE_ENDPOINT": "https://collector.example.com"}`. Remote
-events get the same metadata-only transform and redaction.
+`"env": {"AGENT_STRACE_ENDPOINT": "https://collector.example.com"}`. The
+hooks then send what [`push`](commands.md#push) sends under its metadata tier:
+each event as `push`'s line for it, without `seq`, and the session metadata as
+`push`'s body, with `upload_tier: "metadata"`. See
+[`hook`](commands.md#hook) for what that leaves out.
 
 ### 4. Remove per-user agent-trace hooks
 

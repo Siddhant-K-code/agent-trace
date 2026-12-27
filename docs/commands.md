@@ -1598,7 +1598,8 @@ once, with exit 1, and so does a saved endpoint that `login --endpoint` would
 not take, such as one over 2048 characters.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
-streaming. Without a key in `push.json` it makes no network request, and a
+streaming. Hooks run with `--metadata-only` stream with these rules: see
+[`hook`](#hook). Without a key in `push.json`, `push` makes no network request, and a
 key shorter than 16 characters stops it the same way: `push` does not send
 one, so get a longer key from the collector, then run `login` again. Text from
 the collector that `push` shows is one line of at most 200 characters, with
@@ -1953,6 +1954,33 @@ line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
 `read.url` with `[OMITTED]`. Secret redaction is always on, whatever
 `AGENT_TRACE_NO_REDACT` says, and each event records `"capture": "metadata-only"`.
 `setup --managed` uses it. See [Platform-team install](platform-install.md#metadata-only-capture).
+
+With `AGENT_STRACE_ENDPOINT` set, a `--metadata-only` hook sends the collector
+what [`push`](#push) sends under its metadata tier, so a collector that checks
+the tier by `push`'s rules accepts what the hooks stream. The local
+`meta.json` is written as without a collector, and the hooks write no event
+lines, as with any collector.
+
+- Each event goes as `push`'s line for the line the hook would have written,
+  without `seq`, since it has no line number in a local file. So `read.sha256`
+  and `prev_hash` are left out, each `hook_config` file's `path` and `digest`
+  become `[OMITTED]`, `source`, `reason`, `stop_reason` and `status` go only
+  as a short label, and a negative `duration_ms` is left out. The line names
+  the session's `tenant_id` from `meta.json`, as `push`'s lines do.
+- The session metadata goes as `push`'s body, with `upload_tier: "metadata"`:
+  `command`, `tickets`, `team` and `workspace_id` are left out, and in
+  `attribution` only `agent_provider` and `agent_version` keep their text. It
+  has no `local_chain_ok`, since there is no local copy of the lines to verify.
+- An event or a session that `push` would not send is not sent, and the hook
+  prints `agent-strace: event not sent to the collector: <reason>` or
+  `agent-strace: session metadata not sent to the collector: <reason>` to
+  stderr. That is a session without a readable `meta.json` or with an ID
+  outside the [collector contract](collector-contract.md), and an event with
+  no usable timestamp or that names another session or another tenant than
+  its session's, which the store would not write.
+
+Without `--metadata-only`, the hooks send each event and the session metadata
+as recorded, after secret redaction unless it is turned off.
 
 `--code-state` on `pre-tool` records the git state of the code as `code_state`
 when the tool call runs a test or check that `review` recognizes. The hook that

@@ -35,7 +35,7 @@ export AGENT_STRACE_ENDPOINT=http://collector:4317
 
 Only two producers read `AGENT_STRACE_ENDPOINT`:
 
-- The `agent-strace hook` commands that agent CLI hooks run (Claude Code, Codex, Gemini CLI, Cursor, and GitHub Copilot CLI; see [CLI hooks setup](setup.md#option-1-cli-hooks-recommended)). They send events and session metadata to the collector.
+- The `agent-strace hook` commands that agent CLI hooks run (Claude Code, Codex, Gemini CLI, Cursor, and GitHub Copilot CLI; see [CLI hooks setup](setup.md#option-1-cli-hooks-recommended)). They send events and session metadata to the collector. With `--metadata-only` they send what [`push`](commands.md#push) sends under its metadata tier, with `upload_tier: "metadata"` on the session; see [`hook`](commands.md#hook).
 - The Python framework integrations in `agent_trace.integrations` (see [integrations.md](integrations.md)). They send events only.
 
 Their POSTs do not follow redirects, so set the final URL.

@@ -1,0 +1,687 @@
+"""Tests for what ``hook --metadata-only`` streams (push.stream_session, push.stream_line).
+
+With AGENT_STRACE_ENDPOINT set, a ``--metadata-only`` hook writes no event
+lines: it sends each one to the collector. It sends the line ``push`` sends
+for the line it would have written, without ``seq``, and the session body
+``push`` sends. These tests run every hook event of every provider, replay
+the events the hooks made through the local path, and compare what
+``push.plan_session`` makes of those lines with what the hooks sent. The
+round trip runs against a real ``agent-strace server`` handler.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from collections import Counter
+from http.server import HTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+try:  # keeps product telemetry off in this process and its children
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _no_telemetry  # noqa: F401
+
+from agent_trace import cli, hooks, push
+from agent_trace import server as server_module
+from agent_trace.audit import verify_chain, verify_chain_lines
+from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.store import TraceStore
+
+# Text in a session's content that must never reach the collector. A label
+# key (source, reason, stop_reason, status) gets it after a space, so push's
+# label rule does not keep it either.
+MARKER = "CONTENT-MARKER-5b9e"
+KEY = "ast_" + "7c" * 16
+NOW = 1_800_000_000.0
+PROVIDERS = tuple(hooks._PROVIDER_AGENT)
+# Every event `agent-strace hook` handles, in the order a session runs them.
+# pre-tool comes twice: once before a result, once before a failure.
+SEQUENCE = (
+    "session-start", "user-prompt", "pre-tool", "post-tool", "pre-tool",
+    "post-tool-failure", "file-write", "post-model-request", "subagent-start",
+    "subagent-stop", "stop", "session-end",
+)
+# The event types those hooks record. llm_request, file_read and decision
+# come from other recorders.
+HOOK_EVENT_TYPES = frozenset(EventType) - {EventType.LLM_REQUEST, EventType.FILE_READ, EventType.DECISION}
+# Providers whose subagent is a session of its own, named by agent_id.
+CHILD_SESSION_PROVIDERS = frozenset({"copilot", "opencode"})
+HOOK_SETTINGS = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "agent-strace hook stop"}]}]}}
+# Each provider's hook settings file in a project, as hook_config finds it.
+PROJECT_HOOK_FILES = {
+    "claude": ".claude/settings.json",
+    "codex": ".codex/hooks.json",
+    "gemini": ".gemini/settings.json",
+    "cursor": ".cursor/hooks.json",
+    "copilot": ".github/hooks/agent-strace.json",
+    "opencode": ".opencode/plugins/agent-strace.js",
+}
+ENV_CLEARED = (
+    "AGENT_TRACE_DIR", "AGENT_TRACE_REDACT", "AGENT_TRACE_NO_REDACT", "AGENT_STRACE_NO_REDACT",
+    "AGENT_STRACE_ENDPOINT", "AGENT_STRACE_AUTH_KEY", "AGENT_STRACE_TENANT_ID",
+    "AGENT_STRACE_WORKSPACE", "AGENT_STRACE_TICKET", "AGENT_STRACE_ENRICH",
+    "AGENT_TRACE_SESSION_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME",
+    "COPILOT_HOME", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR",
+    "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY",
+    *(name for name in hooks._PROVIDER_ENV.values()),
+)
+
+
+def with_seq(streamed: str, seq: int) -> str:
+    """Return a streamed line as push writes it for line *seq*: seq is its last field."""
+    assert streamed.endswith("}") and '"seq"' not in streamed
+    return f'{streamed[:-1]},"seq":{seq}}}'
+
+
+def child_of(session_id: str) -> str:
+    """Return the session ID of the subagent a session's hooks name."""
+    return f"{session_id[:10]}-child"
+
+
+def payload(provider: str, event: str, session_id: str, cwd: Path, step: int) -> dict:
+    """Return a hook payload for *event* with MARKER in each content field."""
+    data = {"sessionId" if provider == "copilot" else "session_id": session_id}
+    child = child_of(session_id)
+    read_path = f"{cwd}/{MARKER}.py"
+    if event == "session-start":
+        data.update(source=f"startup {MARKER}", model="test-model", cwd=str(cwd),
+                    transcript_path=f"/home/{MARKER}/t.jsonl", permission_mode="default")
+    elif event == "user-prompt":
+        data.update(prompt=f"please read {MARKER}")
+    elif event == "pre-tool" and step < 4:
+        data.update(tool_name="Read", tool_use_id="tu-read", tool_input={"file_path": read_path, "limit": 5})
+    elif event == "post-tool":
+        data.update(tool_name="Read", tool_use_id="tu-read", tool_input={"file_path": read_path, "limit": 5},
+                    tool_response={"type": "text", "file": {"filePath": read_path, "content": "print(1)\n",
+                                                           "numLines": 1, "startLine": 1, "totalLines": 1}})
+    elif event == "pre-tool":
+        data.update(tool_name="Bash", tool_use_id="tu-bash",
+                    tool_input={"command": f"cat {MARKER}.csv", "timeout": 30})
+    elif event == "post-tool-failure":
+        data.update(tool_name="Bash", tool_use_id="tu-bash", tool_input={"command": f"cat {MARKER}.csv"},
+                    error=f"cat: {MARKER}.csv: No such file")
+    elif event == "file-write":
+        data.update(tool_name="Write", file_path=f"{cwd}/{MARKER}.txt", content=f"text {MARKER}",
+                    tool_input={"file_path": f"{cwd}/{MARKER}.txt", "content": f"text {MARKER}"})
+    elif event == "post-model-request":
+        data.update(model="test-model", status=f"done {MARKER}", turn_id="turn-1",
+                    message_id=f"msg {MARKER}", error=f"rate limited {MARKER}",
+                    token_usage={"input_tokens": 3, "output_tokens": 4, "total_tokens": 7, "note": MARKER})
+    elif event == "subagent-start":
+        data.update(agent_id=child, agent_type="explore", agent_name="helper", prompt=f"look for {MARKER}")
+    elif event == "subagent-stop":
+        data.update(agent_id=child, agent_type="explore", agent_name="helper",
+                    last_assistant_message=f"found {MARKER}", stop_reason=f"because {MARKER}",
+                    agent_transcript_path=f"/home/{MARKER}/sub.jsonl")
+    elif event == "stop":
+        data.update(last_assistant_message=f"done {MARKER}", stop_reason=f"because {MARKER}")
+    elif event == "session-end":
+        data.update(reason=f"exit {MARKER}", cwd=str(cwd), transcript_path=f"/home/{MARKER}/t.jsonl")
+    return data
+
+
+class Collector:
+    """agent-strace server's handler on a free port, keeping each request body it read."""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        self.storage = Path(tempfile.mkdtemp(prefix="stream-collector-")).resolve()
+        test.addCleanup(shutil.rmtree, self.storage, ignore_errors=True)
+        self.received: list[tuple[str, str, bytes]] = []
+        handler = server_module._make_handler(TraceStore(self.storage), threading.Lock(), auth_key=KEY)
+        received = self.received
+
+        class Recording(handler):
+            def _read_body(self):
+                body = super()._read_body()
+                if body is not None:
+                    received.append((self.command, self.path, body))
+                return body
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), Recording)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        test.addCleanup(self.httpd.server_close)
+        test.addCleanup(self.httpd.shutdown)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def get(self, path: str) -> bytes:
+        import urllib.request
+
+        request = urllib.request.Request(self.url + path, headers={"Authorization": f"Bearer {KEY}"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=10) as response:
+            return response.read()
+
+
+class StreamCase(unittest.TestCase):
+    """A fresh HOME and trace store, a project with each provider's hook settings, and a spy on the hooks."""
+
+    maxDiff = None
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="stream-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ENV_CLEARED:
+            os.environ.pop(name, None)
+        self.traces = self.root / "traces"
+        os.environ["AGENT_TRACE_DIR"] = str(self.traces)
+        os.environ["AGENT_STRACE_TICKET"] = f"T-{MARKER}"
+        # A git root above the project, so each hook settings file's path names
+        # the folder MARKER is in.
+        (self.root / "repo" / ".git").mkdir(parents=True)
+        self.cwd = self.root / "repo" / f"pkg {MARKER}"
+        for provider, name in PROJECT_HOOK_FILES.items():
+            path = self.cwd / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if name.endswith(".js"):
+                from agent_trace.opencode_setup import GENERATED_MARKER
+
+                path.write_text(f"// {GENERATED_MARKER}\n", encoding="utf-8")
+            else:
+                path.write_text(json.dumps(HOOK_SETTINGS), encoding="utf-8")
+        old = os.getcwd()
+        os.chdir(self.cwd)
+        self.addCleanup(os.chdir, old)
+        for target, value in (
+            ("_detect_os_user", f"user-{MARKER}"),
+            ("_detect_hostname", f"host-{MARKER}"),
+            ("_detect_process_ancestry", [f"shell-{MARKER}"]),
+            ("_detect_git_context", (f"https://git.example/{MARKER}.git", f"feature/{MARKER}", "abc1234")),
+        ):
+            patcher = mock.patch(f"agent_trace.attribution.{target}", return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # What the hooks give _write_event, before it changes the event.
+        self.made: list[tuple[TraceStore, str, TraceEvent]] = []
+        real_write = hooks._write_event
+        self.real_write = real_write
+
+        def spy(store, session_id, event):
+            self.made.append((store, session_id, copy.deepcopy(event)))
+            return real_write(store, session_id, event)
+
+        patcher = mock.patch.object(hooks, "_write_event", spy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.errors = io.StringIO()
+
+    def hook(self, args: list[str], data: dict) -> None:
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(data))), \
+                contextlib.redirect_stderr(self.errors):
+            try:
+                hooks.hook_main(args)
+            except SystemExit as exc:
+                self.fail(f"hook {args} exited {exc.code}: {self.errors.getvalue()}")
+
+    def run_session(self, provider: str, session_id: str, *, flags=("--metadata-only",)) -> dict[str, int]:
+        """Run every hook event of a session; return how many events each made.
+
+        Before the subagent starts, its own session sends a prompt, so it has
+        metadata without a session-start, and a Copilot or OpenCode subagent
+        start links it to its parent.
+        """
+        made = Counter()
+        for step, event in enumerate(SEQUENCE):
+            if event == "subagent-start":
+                child = child_of(session_id)
+                self.hook(["--provider", provider, *flags, "user-prompt"],
+                          payload(provider, "user-prompt", child, self.cwd, step))
+            before = len(self.made)
+            self.hook(["--provider", provider, *flags, event], payload(provider, event, session_id, self.cwd, step))
+            made[event] += len(self.made) - before
+        return made
+
+    def local_lines(self) -> dict[str, list[push.Line]]:
+        """Write the events the hooks made through the local path; return push's lines for them.
+
+        The replay is the local path the same hook takes without
+        AGENT_STRACE_ENDPOINT, into the same store, so its lines are the
+        lines a hook would have written.
+        """
+        token = hooks._HOOK_METADATA_ONLY.set(True)
+        try:
+            with mock.patch.dict(os.environ):
+                os.environ.pop("AGENT_STRACE_ENDPOINT", None)
+                for store, session_id, event in self.made:
+                    self.real_write(store, session_id, copy.deepcopy(event))
+        finally:
+            hooks._HOOK_METADATA_ONLY.reset(token)
+        store = TraceStore(self.traces, read_only=True)
+        sessions = {session_id for _store, session_id, _event in self.made}
+        return {sid: push.plan_session(store, store.load_meta(sid), "project").lines for sid in sessions}
+
+    def push_body(self, session_id: str) -> dict:
+        """Return the body push sends for the session now, less local_chain_ok."""
+        store = TraceStore(self.traces, read_only=True)
+        body = push.plan_session(store, store.load_meta(session_id), "project").body
+        self.assertIn("local_chain_ok", body)
+        return {name: value for name, value in body.items() if name != "local_chain_ok"}
+
+
+class Wire:
+    """Stands in for the two senders the hooks use under --metadata-only."""
+
+    def __init__(self, case: StreamCase) -> None:
+        self.case = case
+        self.lines: list[str] = []
+        self.bodies: list[tuple[dict, dict]] = []  # (sent, push's body at that moment)
+
+    def line(self, line, endpoint):
+        self.lines.append(line)
+        return True
+
+    def body(self, body, endpoint):
+        self.bodies.append((body, self.case.push_body(body["session_id"])))
+        return True
+
+    @contextlib.contextmanager
+    def installed(self):
+        def refuse(*args, **kwargs):
+            raise AssertionError("a --metadata-only hook used a sender that sends the event or meta as recorded")
+
+        with mock.patch.dict(os.environ, {"AGENT_STRACE_ENDPOINT": "https://collector.invalid"}), \
+                mock.patch("agent_trace.server.send_event_line_to_endpoint", self.line), \
+                mock.patch("agent_trace.server.send_session_body_to_endpoint", self.body), \
+                mock.patch("agent_trace.server.send_event_to_endpoint", refuse), \
+                mock.patch("agent_trace.server.send_session_meta_to_endpoint", refuse):
+            yield self
+
+
+# ---------------------------------------------------------------------------
+# A streamed line is push's line
+# ---------------------------------------------------------------------------
+
+
+class TestStreamedLineIsPushsLine(StreamCase):
+    def test_every_hook_event_of_every_provider_streams_pushs_line(self):
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                self.made.clear()
+                session_id = f"stream-{provider}-01"[:16]
+                wire = Wire(self)
+                with wire.installed():
+                    made = self.run_session(provider, session_id)
+                # Every hook event made an event, and each went out once.
+                self.assertEqual(sorted(made), sorted(set(SEQUENCE)))
+                self.assertEqual(sorted(name for name, count in made.items() if count == 0), [])
+                self.assertEqual(len(wire.lines), len(self.made))
+                types = {json.loads(line)["event_type"] for line in wire.lines}
+                self.assertEqual(types, {event_type.value for event_type in HOOK_EVENT_TYPES})
+                # Nothing was written to events.ndjson: the stream replaces it.
+                child = child_of(session_id)
+                for sid in (session_id, child):
+                    self.assertEqual((self.traces / sid / "events.ndjson").read_bytes(), b"")
+                expected = self.local_lines()
+                streamed: dict[str, list[str]] = {}
+                for line in wire.lines:
+                    streamed.setdefault(json.loads(line)["session_id"], []).append(line)
+                self.assertEqual(set(streamed), {session_id, child})
+                self.assertEqual(set(streamed), set(expected))
+                for sid, lines in expected.items():
+                    self.assertEqual(len(streamed[sid]), len(lines))
+                    for sent, local in zip(streamed[sid], lines):
+                        self.assertEqual(with_seq(sent, local.seq), local.text)
+                # Each session body is push's body for meta.json when it was sent:
+                # the start, the subagent's first event, and the end, and the
+                # link of a subagent that is a session of its own.
+                sent_for = Counter(sent["session_id"] for sent, _expected in wire.bodies)
+                links = 1 if provider in CHILD_SESSION_PROVIDERS else 0
+                self.assertEqual(sent_for, {session_id: 2, child: 1 + links})
+                for sent, expected_body in wire.bodies:
+                    self.assertEqual(sent, expected_body)
+                    self.assertEqual(sent["upload_tier"], "metadata")
+                    self.assertNotIn("local_chain_ok", sent)
+                    self.assertNotIn("command", sent)
+                linked = [sent for sent, _expected in wire.bodies if sent.get("parent_session_id")]
+                self.assertEqual([sent["parent_session_id"] for sent in linked], [session_id] * links)
+                for sid in (session_id, child):
+                    last = [sent for sent, _expected in wire.bodies if sent["session_id"] == sid][-1]
+                    self.assertEqual(last, self.push_body(sid))
+
+    def test_the_local_line_kept_what_push_leaves_out(self):
+        # The replay shows the hooks recorded these locally; the wire has none.
+        wire = Wire(self)
+        with wire.installed():
+            self.run_session("claude", "streamkept000001")
+        expected = self.local_lines()
+        store = TraceStore(self.traces, read_only=True)
+        local = [json.loads(line) for line in (self.traces / "streamkept000001" / "events.ndjson").read_text().splitlines()]
+        start = next(event for event in local if event["event_type"] == "session_start")
+        self.assertIn(MARKER, start["data"]["hook_config"][0]["path"])
+        self.assertIn(MARKER, start["data"]["source"])
+        result = next(event for event in local if event["event_type"] == "tool_result")
+        self.assertRegex(result["data"]["read"]["sha256"], "^[0-9a-f]{64}$")
+        self.assertTrue(all("prev_hash" in event for event in local[1:]))
+        meta = json.loads((self.traces / "streamkept000001" / "meta.json").read_text())
+        self.assertIn(MARKER, meta["command"])
+        self.assertIn(MARKER, meta["attribution"]["working_dir"])
+        self.assertIn(MARKER, json.dumps(meta["tickets"]))
+        sent = [json.loads(line) for line in wire.lines]
+        sent_start = next(event for event in sent if event["event_type"] == "session_start")
+        self.assertEqual(sent_start["data"]["hook_config"][0],
+                         {"path": "[OMITTED]", "digest": "[OMITTED]", "agent_strace": True})
+        self.assertEqual(sent_start["data"]["source"], "[OMITTED]")
+        sent_result = next(event for event in sent if event["event_type"] == "tool_result")
+        self.assertNotIn("sha256", sent_result["data"]["read"])
+        self.assertEqual(sent_result["data"]["read"]["bytes"], 9)
+        for event in sent:
+            self.assertNotIn("prev_hash", event)
+            self.assertNotIn("seq", event)
+        self.assertEqual(sum(len(lines) for lines in expected.values()), len(sent))
+        self.assertTrue(store.load_meta("streamkept000001").command)
+
+    def test_hook_events_list_covers_every_event_the_hook_takes(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), mock.patch.object(sys, "stdin", io.StringIO("{}")):
+            with self.assertRaises(SystemExit):
+                hooks.hook_main(["no-such-event"])
+        valid = errors.getvalue().split("Valid events: ", 1)[1].strip().split(", ")
+        self.assertEqual(sorted(valid), sorted(set(SEQUENCE)))
+
+    def test_a_negative_duration_is_dropped_as_push_drops_it(self):
+        store = TraceStore(self.traces, redact=True)
+        store.create_session(SessionMeta(session_id="streamdur0000001", started_at=NOW, tenant_id=""))
+        wire = Wire(self)
+        token = hooks._HOOK_METADATA_ONLY.set(True)
+        try:
+            with wire.installed():
+                for duration in (-5.0, 12.5, 0.0):
+                    hooks._write_event(store, "streamdur0000001", TraceEvent(
+                        event_type=EventType.TOOL_RESULT, timestamp=NOW, session_id="streamdur0000001",
+                        tenant_id="", duration_ms=duration, data={"tool_name": "Bash"}))
+        finally:
+            hooks._HOOK_METADATA_ONLY.reset(token)
+        sent = [json.loads(line) for line in wire.lines]
+        self.assertNotIn("duration_ms", sent[0])
+        self.assertEqual(sent[1]["duration_ms"], 12.5)
+        self.assertEqual(sent[2]["duration_ms"], 0.0)
+        lines = self.local_lines()["streamdur0000001"]
+        local = [json.loads(line) for line in (self.traces / "streamdur0000001" / "events.ndjson").read_text().splitlines()]
+        # The local line keeps it as recorded; push leaves it out.
+        self.assertEqual(local[0]["duration_ms"], -5.0)
+        for sent_line, line in zip(wire.lines, lines):
+            self.assertEqual(with_seq(sent_line, line.seq), line.text)
+
+    def test_the_line_names_the_sessions_tenant_as_push_does(self):
+        store = TraceStore(self.traces, redact=True)
+        store.create_session(SessionMeta(session_id="streamtenant0001", started_at=NOW, tenant_id="team-a"))
+        wire = Wire(self)
+        token = hooks._HOOK_METADATA_ONLY.set(True)
+        try:
+            with wire.installed(), contextlib.redirect_stderr(self.errors):
+                for tenant in ("", "team-a", "team-b"):
+                    hooks._write_event(store, "streamtenant0001", TraceEvent(
+                        event_type=EventType.USER_PROMPT, timestamp=NOW, session_id="streamtenant0001",
+                        tenant_id=tenant, data={"prompt": MARKER}))
+        finally:
+            hooks._HOOK_METADATA_ONLY.reset(token)
+        # The store would refuse the team-b event, so it is not sent.
+        self.assertEqual([json.loads(line)["tenant_id"] for line in wire.lines], ["team-a", "team-a"])
+        self.assertIn("names a tenant other than the session's", self.errors.getvalue())
+        self.made = self.made[:2]
+        lines = self.local_lines()["streamtenant0001"]
+        for sent_line, line in zip(wire.lines, lines):
+            self.assertEqual(with_seq(sent_line, line.seq), line.text)
+
+    def test_a_session_push_would_not_send_streams_nothing(self):
+        store = TraceStore(self.traces, redact=True)
+        # No meta.json, a corrupt one, and an ID outside the contract.
+        (self.traces / "streamnometa0001").mkdir(parents=True)
+        store.create_session(SessionMeta(session_id="streamcorrupt001", started_at=NOW, tenant_id=""))
+        (self.traces / "streamcorrupt001" / "meta.json").write_text("{not json", encoding="utf-8")
+        legacy = self.traces / "legacy id 1"
+        legacy.mkdir()
+        (legacy / "meta.json").write_text(json.dumps({"session_id": "legacy id 1", "started_at": NOW}))
+        (legacy / "events.ndjson").write_text("")
+        wire = Wire(self)
+        token = hooks._HOOK_METADATA_ONLY.set(True)
+        try:
+            with wire.installed(), contextlib.redirect_stderr(self.errors):
+                for session_id in ("streamnometa0001", "streamcorrupt001", "legacy id 1"):
+                    hooks._write_event(store, session_id, TraceEvent(
+                        event_type=EventType.USER_PROMPT, timestamp=NOW, session_id=session_id,
+                        tenant_id="", data={"prompt": MARKER}))
+                    hooks._write_session_meta(store, SessionMeta(session_id=session_id, tenant_id=""))
+        finally:
+            hooks._HOOK_METADATA_ONLY.reset(token)
+        self.assertEqual((wire.lines, wire.bodies), ([], []))
+        errors = self.errors.getvalue()
+        self.assertEqual(errors.count("agent-strace: event not sent to the collector:"), 3)
+        self.assertEqual(errors.count("agent-strace: session metadata not sent to the collector:"), 3)
+        self.assertIn("it has no meta.json", errors)
+        self.assertIn("meta.json cannot be read", errors)
+        self.assertIn("its ID is not one the collector contract accepts", errors)
+        self.assertNotIn(MARKER, errors)
+
+    def test_a_line_push_would_not_send_is_not_streamed(self):
+        store = TraceStore(self.traces, redact=True)
+        store.create_session(SessionMeta(session_id="streamtime000001", started_at=NOW, tenant_id=""))
+        wire = Wire(self)
+        token = hooks._HOOK_METADATA_ONLY.set(True)
+        try:
+            with wire.installed(), contextlib.redirect_stderr(self.errors):
+                for timestamp in (-1.0, NOW):
+                    hooks._write_event(store, "streamtime000001", TraceEvent(
+                        event_type=EventType.USER_PROMPT, timestamp=timestamp, session_id="streamtime000001",
+                        tenant_id="", data={"prompt": MARKER}))
+                # An event of another session than the one it is written to.
+                hooks._write_event(store, "streamtime000001", TraceEvent(
+                    event_type=EventType.USER_PROMPT, timestamp=NOW, session_id="streamother00001",
+                    tenant_id="", data={"prompt": MARKER}))
+        finally:
+            hooks._HOOK_METADATA_ONLY.reset(token)
+        self.assertEqual([json.loads(line)["timestamp"] for line in wire.lines], [NOW])
+        self.assertIn("event not sent to the collector: the event has no usable timestamp", self.errors.getvalue())
+        self.assertIn("event not sent to the collector: the event names another session", self.errors.getvalue())
+
+    def test_streaming_reads_the_store_and_changes_nothing_in_it(self):
+        wire = Wire(self)
+        with wire.installed():
+            self.hook(["--metadata-only", "session-start"], payload("claude", "session-start", "streamlocal00001", self.cwd, 0))
+        store = TraceStore(self.traces, redact=True)
+        files = {path: path.read_bytes() for path in self.traces.rglob("*") if path.is_file()}
+        token = hooks._HOOK_METADATA_ONLY.set(True)
+        try:
+            with wire.installed():
+                hooks._write_session_meta(store, store.load_meta("streamlocal00001"))
+                hooks._write_event(store, "streamlocal00001", TraceEvent(
+                    event_type=EventType.USER_PROMPT, timestamp=NOW, session_id="streamlocal00001",
+                    tenant_id="", data={"prompt": MARKER}))
+        finally:
+            hooks._HOOK_METADATA_ONLY.reset(token)
+        self.assertEqual(len(wire.lines), 2)
+        self.assertEqual(len(wire.bodies), 2)
+        self.assertEqual({path: path.read_bytes() for path in self.traces.rglob("*") if path.is_file()}, files)
+
+    def test_the_local_meta_json_is_what_the_hook_records_without_a_collector(self):
+        # meta.json keeps command, attribution and tickets in both modes.
+        with Wire(self).installed():
+            self.hook(["--metadata-only", "session-start"], payload("claude", "session-start", "streammeta000001", self.cwd, 0))
+        self.hook(["--metadata-only", "session-start"], payload("claude", "session-start", "localmeta0000001", self.cwd, 0))
+        streamed = json.loads((self.traces / "streammeta000001" / "meta.json").read_text())
+        local = json.loads((self.traces / "localmeta0000001" / "meta.json").read_text())
+        for document in (streamed, local):
+            for name in ("session_id", "conversation_id", "started_at"):
+                document.pop(name)
+            for name in ("pid", "ppid"):
+                document["attribution"].pop(name, None)
+        self.assertEqual(streamed, local)
+        self.assertIn(MARKER, streamed["command"])
+
+
+# ---------------------------------------------------------------------------
+# Without --metadata-only, streaming is as before
+# ---------------------------------------------------------------------------
+
+
+class TestWithoutMetadataOnly(StreamCase):
+    def test_the_event_and_the_meta_go_as_recorded(self):
+        sent_events, sent_meta = [], []
+        with mock.patch.dict(os.environ, {"AGENT_STRACE_ENDPOINT": "https://collector.invalid"}), \
+                mock.patch("agent_trace.server.send_event_to_endpoint",
+                           side_effect=lambda event, endpoint: sent_events.append(event) or True), \
+                mock.patch("agent_trace.server.send_session_meta_to_endpoint",
+                           side_effect=lambda meta, endpoint: sent_meta.append(meta) or True), \
+                mock.patch("agent_trace.push.stream_line", side_effect=AssertionError("push rules ran")), \
+                mock.patch("agent_trace.push.stream_session", side_effect=AssertionError("push rules ran")):
+            self.hook(["session-start"], payload("claude", "session-start", "streamfull000001", self.cwd, 0))
+            self.hook(["user-prompt"], payload("claude", "user-prompt", "streamfull000001", self.cwd, 1))
+        self.assertIsInstance(sent_meta[0], SessionMeta)
+        self.assertIn(MARKER, sent_meta[0].command)
+        self.assertEqual([event.event_type for event in sent_events], [EventType.SESSION_START, EventType.USER_PROMPT])
+        self.assertEqual(sent_events[1].data["prompt"], f"please read {MARKER}")
+        self.assertIn(MARKER, sent_events[0].data["hook_config"][0]["path"])
+
+    def test_the_wire_holds_the_same_bytes_as_before(self):
+        # send_event_to_endpoint and send_session_meta_to_endpoint post what
+        # they posted before: the event's JSON line, and meta.json's text.
+        posted = []
+
+        class Opener:
+            def open(self, request, timeout):
+                posted.append((request.full_url, request.data, dict(request.header_items())))
+                raise OSError("no network in this test")
+
+        meta = SessionMeta(session_id="streambytes00001", started_at=NOW, command=f"run {MARKER}", tenant_id="")
+        event = TraceEvent(event_type=EventType.USER_PROMPT, timestamp=NOW, session_id="streambytes00001",
+                           tenant_id="", data={"prompt": MARKER})
+        with mock.patch("agent_trace.http_post.no_redirect_opener", return_value=Opener()), \
+                mock.patch.dict(os.environ, {"AGENT_STRACE_AUTH_KEY": KEY}), \
+                contextlib.redirect_stderr(self.errors):
+            self.assertFalse(server_module.send_event_to_endpoint(event, "https://c.invalid/"))
+            self.assertFalse(server_module.send_session_meta_to_endpoint(meta, "https://c.invalid"))
+            self.assertFalse(server_module.send_event_line_to_endpoint('{"a":1}', "https://c.invalid"))
+            self.assertFalse(server_module.send_session_body_to_endpoint({"session_id": "s"}, "https://c.invalid"))
+        self.assertEqual([(url, data) for url, data, _headers in posted], [
+            ("https://c.invalid/events", (event.to_json() + "\n").encode()),
+            ("https://c.invalid/sessions", meta.to_json().encode()),
+            ("https://c.invalid/events", b'{"a":1}\n'),
+            ("https://c.invalid/sessions", b'{"session_id": "s"}'),
+        ])
+        for _url, _data, headers in posted:
+            self.assertEqual(headers["Authorization"], f"Bearer {KEY}")
+        self.assertEqual([headers["Content-type"] for _url, _data, headers in posted],
+                         ["application/x-ndjson", "application/json"] * 2)
+
+
+# ---------------------------------------------------------------------------
+# No content reaches the collector, and agent-strace server round-trips
+# ---------------------------------------------------------------------------
+
+
+class TestCollectorRoundTrip(StreamCase):
+    def setUp(self):
+        super().setUp()
+        self.collector = Collector(self)
+        os.environ["AGENT_STRACE_ENDPOINT"] = self.collector.url
+        os.environ["AGENT_STRACE_AUTH_KEY"] = KEY
+        self.sent: list[str] = []
+        real = server_module.send_event_line_to_endpoint
+
+        def keep(line, endpoint):
+            self.sent.append(line)
+            return real(line, endpoint)
+
+        patcher = mock.patch("agent_trace.server.send_event_line_to_endpoint", keep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_no_content_reaches_the_collector(self):
+        # The workspace names the store's folder, so only this test sets it.
+        with mock.patch.dict(os.environ, {"AGENT_STRACE_WORKSPACE": f"ws-{MARKER}"}):
+            for provider in PROVIDERS:
+                self.run_session(provider, f"wire-{provider}-01"[:16])
+            store = TraceStore(self.traces, read_only=True)
+            metas = [store.load_meta(f"wire-{provider}-01"[:16]) for provider in PROVIDERS]
+        self.assertGreater(len(self.collector.received), len(PROVIDERS) * len(SEQUENCE))
+        for _method, path, body in self.collector.received:
+            self.assertNotIn(MARKER.encode(), body, path)
+        for path in self.collector.storage.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(MARKER.encode(), path.read_bytes(), path)
+        # The marker was there to leave: the local store holds it.
+        for meta in metas:
+            self.assertIn(MARKER, meta.command)
+            self.assertIn(MARKER, meta.workspace_id)
+            self.assertIn(MARKER, meta.attribution["os_user"])
+            self.assertIn(MARKER, json.dumps(meta.tickets))
+
+    def test_the_collector_stores_what_was_sent_and_verify_passes(self):
+        for provider in PROVIDERS:
+            self.made.clear()
+            self.sent.clear()
+            parent = f"trip-{provider}-01"[:16]
+            self.run_session(provider, parent)
+            expected = self.local_lines()
+            for session_id in (parent, child_of(parent)):
+                with self.subTest(provider=provider, session=session_id):
+                    self.check_round_trip(session_id, expected[session_id])
+            # A subagent that is a session of its own is linked at the collector too.
+            child = json.loads(self.collector.get(f"/sessions/{child_of(parent)}"))
+            linked = provider in CHILD_SESSION_PROVIDERS
+            self.assertEqual(child.get("parent_session_id"), parent if linked else None)
+
+    def check_round_trip(self, session_id: str, lines: list[push.Line]) -> None:
+        sent = [line for line in self.sent if json.loads(line)["session_id"] == session_id]
+        self.assertEqual([with_seq(line, local.seq) for line, local in zip(sent, lines)],
+                         [local.text for local in lines])
+        exported = self.collector.get(f"/sessions/{session_id}/events").decode().splitlines()
+        stored = [json.loads(line) for line in exported]
+        # The collector chains the lines it stores: each is the line sent, with
+        # the collector's prev_hash, in the order sent.
+        self.assertEqual([{k: v for k, v in event.items() if k != "prev_hash"} for event in stored],
+                         [json.loads(line) for line in sent])
+        self.assertNotIn("prev_hash", stored[0])
+        self.assertTrue(verify_chain_lines(exported, session_id=session_id).ok)
+        self.assertTrue(verify_chain(TraceStore(self.collector.storage), session_id).ok)
+        args = cli.build_parser().parse_args(["--trace-dir", str(self.collector.storage), "verify", session_id])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.cmd_verify(args), 0, out.getvalue())
+        # No line has seq, so the collector stored each once, as sent.
+        meta = json.loads(self.collector.get(f"/sessions/{session_id}"))
+        self.assertEqual((meta["event_count"], meta["max_seq"]), (len(sent), 0))
+        self.assertEqual(meta["upload_tier"], "metadata")
+        self.assertNotIn("local_chain_ok", meta)
+        self.assertNotIn("command", meta)
+        self.assertEqual(meta["attribution"]["working_dir"], "[OMITTED]")
+        # The last body the collector read for the session is push's.
+        bodies = [json.loads(body) for _method, path, body in self.collector.received if path == "/sessions"]
+        self.assertEqual([body for body in bodies if body["session_id"] == session_id][-1],
+                         self.push_body(session_id))
+
+    def test_push_after_streaming_finds_the_streamed_lines_and_does_not_confirm(self):
+        # The hooks wrote no lines, so push has none to send. The collector
+        # has the streamed ones, without seq, so its count is higher.
+        session_id = "streamthenpush01"
+        self.run_session("claude", session_id)
+        stored = json.loads(self.collector.get(f"/sessions/{session_id}"))
+        self.assertGreater(stored["event_count"], 0)
+        plan = push.plan_session(TraceStore(self.traces, read_only=True),
+                                 TraceStore(self.traces, read_only=True).load_meta(session_id), "project")
+        self.assertEqual((plan.count, plan.max_seq), (0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,7 +31,10 @@ files are never changed.
 
 Without a key in push.json, push makes no network call. It sends the key
 only to the endpoint push.json saved it for. It never reads
-AGENT_STRACE_ENDPOINT, which switches the hooks to live streaming.
+AGENT_STRACE_ENDPOINT, which switches the hooks to live streaming. Under
+``hook --metadata-only`` the hooks stream with these rules: stream_session
+gives the session body they send and stream_line each event line, which goes
+without ``seq``.
 """
 
 from __future__ import annotations
@@ -555,7 +558,7 @@ def metadata_tier_meta(meta: SessionMeta, omitted: Counter, written: dict | None
     return body
 
 
-def metadata_tier_event(record: dict, seq: int, session_id: str, tenant_id: str,
+def metadata_tier_event(record: dict, seq: int | None, session_id: str, tenant_id: str,
                         omitted: Counter) -> str:
     """Return one local event line as the metadata tier sends it, with ``seq``.
 
@@ -566,6 +569,8 @@ def metadata_tier_event(record: dict, seq: int, session_id: str, tenant_id: str,
     ``read.sha256`` is dropped and each ``hook_config`` file keeps only its
     non-string values. ``prev_hash`` and fields this version does not know
     are left out. *omitted* counts what is left out or replaced, by field.
+    A *seq* of None leaves ``seq`` out: a line a hook streams has no line
+    number in a local file.
     """
     data = record.get("data")
     data = data if isinstance(data, dict) else {}
@@ -625,7 +630,8 @@ def metadata_tier_event(record: dict, seq: int, session_id: str, tenant_id: str,
         redacted=record.get("redacted") is True,
         tenant_id=tenant_id,
     )
-    setattr(event, "_unknown_fields", {"seq": seq})
+    if seq is not None:
+        setattr(event, "_unknown_fields", {"seq": seq})
     return event.to_json()
 
 
@@ -667,20 +673,39 @@ def _meta_digest(body: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _send_line(text: str, number: int, session_id: str, tenant_id: str, omitted: Counter) -> str:
-    """Return line *number* of events.ndjson as the metadata tier sends it, or raise _Unreadable."""
+def _send_line(text: str, number: int | None, session_id: str, tenant_id: str, omitted: Counter) -> str:
+    """Return line *number* of events.ndjson as the metadata tier sends it, or raise _Unreadable.
+
+    A *number* of None is a line a hook streams (stream_line): it goes
+    without ``seq``.
+    """
+    where = "the event" if number is None else f"line {number} of events.ndjson"
     record, problem = _read_event_record(text.rstrip("\r"))
     if problem:
-        raise _Unreadable(f"line {number} of events.ndjson {problem}")
+        raise _Unreadable(f"{where} {problem}")
     named = record.get("session_id")
     if named not in (None, "", session_id):
-        raise _Unreadable(f"line {number} of events.ndjson names another session")
+        raise _Unreadable(f"{where} names another session")
     if usable_time(record.get("timestamp")) is None:
-        raise _Unreadable(f"line {number} of events.ndjson has no usable timestamp")
+        raise _Unreadable(f"{where} has no usable timestamp")
     try:
         return metadata_tier_event(record, number, session_id, tenant_id, omitted)
     except (TypeError, ValueError) as exc:
-        raise _Unreadable(f"line {number} of events.ndjson cannot be sent: {inert(exc)}") from None
+        raise _Unreadable(f"{where} cannot be sent: {inert(exc)}") from None
+
+
+def _session_body(store: TraceStore, meta: SessionMeta, omitted: Counter) -> tuple[dict, str]:
+    """Return the session metadata the metadata tier sends, and the tenant each line names.
+
+    The metadata is without the contract fields. Raises _Unreadable when
+    the session cannot go: its ID is not one the contract accepts, or its
+    meta.json cannot be read.
+    """
+    if not _CONTRACT_SESSION_ID.fullmatch(meta.session_id):
+        raise _Unreadable("its ID is not one the collector contract accepts")
+    body = metadata_tier_meta(meta, omitted, meta_as_written(store, meta.session_id))
+    # Each line names the session's tenant as the body sends it, or none.
+    return body, body.get("tenant_id", "")
 
 
 def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionPlan:
@@ -695,12 +720,8 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
     it, and the counts could never match.
     """
     session_id = meta.session_id
-    if not _CONTRACT_SESSION_ID.fullmatch(session_id):
-        raise _Unreadable("its ID is not one the collector contract accepts")
     omitted: Counter = Counter()
-    body = metadata_tier_meta(meta, omitted, meta_as_written(store, session_id))
-    # Each line names the session's tenant as the body sends it, or none.
-    tenant_id = body.get("tenant_id", "")
+    body, tenant_id = _session_body(store, meta, omitted)
     lines: list[Line] = []
     chain = ChainVerifier()
     size = 0
@@ -767,6 +788,54 @@ def batches(lines: list[Line], max_lines: int = BATCH_LINES, max_bytes: int = BA
 
 def _body(lines: list[Line]) -> bytes:
     return "".join(line.text + "\n" for line in lines).encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# What hook --metadata-only streams to AGENT_STRACE_ENDPOINT
+# ---------------------------------------------------------------------------
+
+
+class NotSent(Exception):
+    """The metadata tier does not send this session or line. The text says why."""
+
+
+def stream_session(store: TraceStore, session_id: str) -> tuple[dict, str]:
+    """Return the POST /sessions body a ``--metadata-only`` hook streams, and the tenant its lines name.
+
+    The body is the one push sends for the session's meta.json in *store*,
+    with ``upload_tier: "metadata"`` and without ``local_chain_ok``: a hook
+    that streams writes no event lines, so there is no local copy to verify.
+    Raises NotSent when push would not send the session.
+    """
+    try:
+        meta = store.load_meta(session_id)
+    except FileNotFoundError:
+        raise NotSent("it has no meta.json") from None
+    except (OSError, TypeError, ValueError) as exc:
+        raise NotSent(f"meta.json cannot be read: {inert(exc)}") from None
+    try:
+        body, tenant_id = _session_body(store, meta, Counter())
+    except _Unreadable as exc:
+        raise NotSent(str(exc)) from None
+    return {**body, "upload_tier": TIER_METADATA}, tenant_id
+
+
+def stream_line(store: TraceStore, session_id: str, event: TraceEvent) -> str:
+    """Return a ``--metadata-only`` hook's event as push sends its line, without ``seq``.
+
+    *event* is the one the hook would append to events.ndjson. The result is
+    push's line for it, naming the tenant push names, and without ``seq``,
+    since the line has no number in a local file. Raises NotSent when push
+    would not send the session or the line, and for an event that names a
+    tenant other than the session's, which the store would not write.
+    """
+    _body, tenant_id = stream_session(store, session_id)
+    if event.tenant_id and tenant_id and event.tenant_id != tenant_id:
+        raise NotSent("the event names a tenant other than the session's")
+    try:
+        return _send_line(event.to_json(), None, session_id, tenant_id, Counter())
+    except _Unreadable as exc:
+        raise NotSent(str(exc)) from None
 
 
 # ---------------------------------------------------------------------------
