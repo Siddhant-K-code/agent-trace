@@ -1962,8 +1962,9 @@ class TestOptionalRefusals(unittest.TestCase):
         self.assertIn(
             "- Version 1 may also require a receiver to name each member once in every object it"
             " answers, as [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already"
-            " asks, and [I-JSON (RFC 7493)](https://www.rfc-editor.org/rfc/rfc7493#section-2.3)"
-            " requires, of the names in a JSON object: in every JSON answer, error envelopes included"
+            " asks of the names in a JSON object, and [I-JSON (RFC"
+            " 7493)](https://www.rfc-editor.org/rfc/rfc7493#section-2.3) requires it of its"
+            " messages: in every JSON answer, error envelopes included"
             " (see [Transport](#transport)), and in every stored line [GET"
             " /sessions/<id>/events](#get-sessionsevents) answers. A receiver that stores a body"
             " or line that repeats a name keeps one of its values.",
