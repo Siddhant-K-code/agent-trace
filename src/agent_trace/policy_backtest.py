@@ -25,8 +25,9 @@ from .audit import (
     _extract_urls,
     _glob_match,
     _host_matches,
+    policy_check,
 )
-from .event_data import edited_paths, event_id_of, is_edit
+from .event_data import event_id_of
 from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_time
 from .store import TraceStore
@@ -370,42 +371,24 @@ def _effective_rule(event: TraceEvent, policy: Policy) -> str | None:
     because they fall outside an allow-list are intentionally uncovered: no
     explicit pattern matched them.
     """
-    tool_name = str(event.data.get("tool_name", "")).lower()
-    args = event.data.get("arguments", {}) or {}
+    rule, _tool, values = policy_check(event)
 
-    if tool_name in ("read", "view", "grep", "glob"):
-        path = str(
-            args.get("file_path")
-            or args.get("path")
-            or args.get("pattern")
-            or ""
-        )
-        if not path:
-            return None
-        return (
-            _first_path_rule(path, "files.read", "deny", policy.file_read_deny)
-            or _first_path_rule(path, "files.read", "allow", policy.file_read_allow)
-        )
-
-    if is_edit(event):
-        paths = edited_paths(event)
-        for path in paths:
-            deny_rule = _first_path_rule(path, "files.write", "deny", policy.file_write_deny)
+    if rule in ("read", "write"):
+        scope = f"files.{rule}"
+        deny = policy.file_read_deny if rule == "read" else policy.file_write_deny
+        allow = policy.file_read_allow if rule == "read" else policy.file_write_allow
+        for path in values:
+            deny_rule = _first_path_rule(path, scope, "deny", deny)
             if deny_rule:
                 return deny_rule
-        allow_rules = [
-            _first_path_rule(path, "files.write", "allow", policy.file_write_allow)
-            for path in paths
-        ]
+        allow_rules = [_first_path_rule(path, scope, "allow", allow) for path in values]
         # One path outside the allow-list denies the whole call, by no explicit rule.
         return allow_rules[0] if allow_rules and all(allow_rules) else None
 
-    if tool_name != "bash":
+    if rule != "command" or not values:
         return None
 
-    command = str(args.get("command", "")).strip()
-    if not command:
-        return None
+    command = values[0]
 
     network_fallback: str | None = None
     if policy.network_deny_all:
@@ -450,8 +433,9 @@ def _evaluate_call(
 
     data = event.data
     arguments = data.get("arguments", {})
-    # A patch can be stored as plain text, which still names its files.
-    if arguments is not None and not isinstance(arguments, Mapping) and not edited_paths(event):
+    # A patch can be stored as plain text, which still names its files, and
+    # an arguments object as JSON text.
+    if arguments is not None and not isinstance(arguments, Mapping) and not policy_check(event).values:
         tool_name = str(data.get("tool_name", "?"))
         return CallEvaluation(
             session_id=session_id,

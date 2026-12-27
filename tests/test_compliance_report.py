@@ -827,6 +827,7 @@ class TestToolCallClasses(unittest.TestCase):
         self.assertClasses([
             ("mcp__filesystem__read_file", {"path": ".env"}),
             ("mcp__x__str_replace_editor", {"command": "view", "path": ".env"}),
+            ("mcp__search__grep", {"pattern": "x", "path": ".env"}),
         ], SENSITIVE_READ)
         # A single-word name such as edit, a tool that names no file tool, and
         # a shell name, since an MCP tool starts no process the trace knows of.
@@ -898,6 +899,65 @@ class TestToolCallClasses(unittest.TestCase):
                     [("mcp__filesystem__write_file", {"path": path, "content": "x"})], policy=policy,
                 )
                 self.assertEqual(report["authorization_timeline"][0]["authorization"]["decision"], decision)
+
+    _READ_AND_COMMAND_POLICY = {
+        "files": {"read": {"allow": ["src/**"], "deny": [".env"]}},
+        "commands": {"allow": ["pytest"], "deny": ["rm -rf"]},
+    }
+
+    def _authorization(self, tool_name, arguments):
+        report = _call_report([(tool_name, arguments)], policy=self._READ_AND_COMMAND_POLICY)
+        return report["authorization_timeline"][0]["authorization"]
+
+    def test_retrospective_policy_checks_every_read_and_shell_tool(self):
+        for tool_name, arguments, decision in (
+            ("exec_command", {"cmd": "rm -rf build"}, "would_deny"),
+            ("local_shell", {"command": ["bash", "-lc", "pytest -q"]}, "would_allow"),
+            ("run_shell_command", {"command": "rm -rf build"}, "would_deny"),
+            ("powershell", {"command": "pytest"}, "would_allow"),
+            ("PowerShell", {"command": "rm -rf build"}, "would_deny"),
+            ("read_file", {"absolute_path": "/repo/.env"}, "would_deny"),
+            # The timeline lists sensitive calls only, such as a key file.
+            ("open_file", {"path": "src/server.pem"}, "would_allow"),
+            ("str_replace_editor", {"command": "view", "path": ".env"}, "would_deny"),
+            ("mcp__filesystem__read_file", {"path": ".env"}, "would_deny"),
+        ):
+            with self.subTest(tool_name=tool_name, arguments=arguments):
+                self.assertEqual(self._authorization(tool_name, arguments)["decision"], decision)
+
+    def test_retrospective_policy_runs_no_command_for_an_mcp_tool(self):
+        # The file-write category makes the call sensitive, so it is in the
+        # timeline. Its command argument is not a shell command.
+        authorization = self._authorization(
+            "mcp__x__file_write", {"path": "a.txt", "command": "rm -rf build"},
+        )
+        self.assertEqual(authorization["decision"], "not_covered")
+
+    def test_retrospective_policy_reads_a_search_pattern_of_grep_and_glob_only(self):
+        # A call that names no path is not in the timeline, but the
+        # coverage counts take its decision.
+        for tool_name, arguments, would_deny in (
+            ("Grep", {"pattern": ".env"}, 1),
+            ("mcp__search__grep", {"pattern": ".env"}, 0),
+            ("mcp__search__glob", {"pattern": ".env"}, 0),
+        ):
+            with self.subTest(tool_name=tool_name):
+                report = _call_report([(tool_name, arguments)], policy=self._READ_AND_COMMAND_POLICY)
+                self.assertEqual(report["coverage"]["authorization"]["retrospective_outcomes"],
+                                 {"would_allow": 0, "would_deny": would_deny})
+
+    def test_retrospective_policy_bounds_every_path_and_command_it_checks(self):
+        long_path = "/".join(["x"] * 200 + [".env"])
+        for tool_name, arguments in (
+            ("read_file", {"target_file": long_path}),
+            ("read_file", {"absolute_path": long_path}),
+            ("exec_command", {"cmd": "x" * 9000}),
+            ("shell", {"command": ["bash", "-lc", "x" * 9000]}),
+        ):
+            with self.subTest(tool_name=tool_name, arguments=str(arguments)[:40]):
+                authorization = self._authorization(tool_name, arguments)
+                self.assertEqual(authorization["decision"], "not_covered")
+                self.assertEqual(authorization["ordering"], "observed_value_complexity_exceeded")
 
 
 class TestFormatsOutputAndCLI(unittest.TestCase):

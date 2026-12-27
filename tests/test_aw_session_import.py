@@ -976,7 +976,7 @@ class TestRunOutcome(_ImportCase):
         end = self._end([
             self._from("safe_output.execution", {
                 "type": "create_issue", "status": "failed", "errorCode": "forbidden",
-                "url": "https://github.com/octo/repo/issues/2‮",
+                "url": "https://github.com/octo/repo/issues/2\u202e",
             }, "safe_output", "safe_outputs", "safe-output-executions.jsonl"),
             self._from("safe_output.execution", {
                 "type": "create_issue", "status": "success",

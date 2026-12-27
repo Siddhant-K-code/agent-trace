@@ -220,6 +220,23 @@ is already bad gets 400 unless it fixes every bad field. An update cannot fix
 a bad value in a key the collector does not know. A refused update changes
 nothing, the tenant tag included.
 
+The collector contract lets a collector refuse a few more
+[bodies and lines](collector-contract.md#bodies-and-lines-a-receiver-may-refuse).
+Of those, this collector refuses a bad `tenant_id`, a line without
+`event_type`, and on a create the name `_unknown_fields`. That create gets
+400 `_unknown_fields is a reserved key`. It measures a `tenant_id` after
+trimming white space from both ends, as Python's `str.strip()` does, and
+stores the trimmed value. It refuses one that is then empty, more than 256
+characters long or holding a character of Unicode category Cc, so
+`"x" * 256 + " "` is stored as 256 characters and `"\tteam\t"` as `team`.
+This applies to a session's `tenant_id` and to a line's. It stores the rest: it keeps the last value of
+a repeated name, treats any other top-level name that starts with `_`, and
+one that differs from a field only in letter case, such as `TENANT_ID`, as a
+key it does not know, and fills in a missing `event_id` with an ID it makes
+and a missing `timestamp` with the current time. An update ignores
+`_unknown_fields`, as it ignores every key that is not a metadata field, and
+a `POST /events` line keeps it.
+
 GET session IDs are URL-decoded as one containment-safe path component, so
 legacy IDs containing spaces, Unicode, or more than 128 characters remain
 readable. POST routes retain the strict 1–128 character ASCII policy for new

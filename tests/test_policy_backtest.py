@@ -239,6 +239,45 @@ class TestPolicyBacktest(PolicyBacktestTestCase):
         self.assertIn("blocked-session", text)
 
 
+class TestEveryReadAndShellToolIsAttributed(PolicyBacktestTestCase):
+    """A read or shell call of any agent is evaluated as ``audit`` evaluates
+    it and attributed to the rule that decided it."""
+
+    def test_reads_and_commands_of_other_agents_match_their_rules(self):
+        policy = self.write_policy("every-tool.json", {
+            "files": {"read": {"allow": ["src/**"], "deny": [".env"]}},
+            "commands": {"allow": ["git *"], "deny": ["rm -rf *"]},
+        })
+        self.add_session("every-tool", NOW, [
+            _tool("exec_command", cmd="rm -rf build"),
+            _tool("shell", command=["bash", "-lc", "git status"]),
+            _tool("run_shell_command", command="make all"),
+            _tool("read_file", absolute_path="/repo/.env"),
+            _tool("mcp__filesystem__read_file", path="src/a.py"),
+            _tool("str_replace_editor", command="view", path="src/b.py"),
+            # One path outside the allow-list denies the call, by no explicit rule.
+            _tool("view", file_path="src/a.py", path="README.md"),
+            _tool("mcp__x__bash", command="rm -rf build"),
+            TraceEvent(event_type=EventType.TOOL_CALL, timestamp=NOW,
+                       data={"tool_name": "read_file", "arguments": json.dumps({"path": ".env"})}),
+        ])
+        report = backtest_policy(self.store, policy, days=None, now=NOW)
+        self.assertEqual(
+            [(call.action, call.verdict, call.rule_key) for call in report.calls],
+            [
+                ("Ran: rm -rf build", "denied", "commands.deny.0"),
+                ("Ran: git status", "allowed", "commands.allow.0"),
+                ("Ran: make all", "denied", None),
+                ("Read /repo/.env", "denied", "files.read.deny.0"),
+                ("Read src/a.py", "allowed", "files.read.allow.0"),
+                ("Read src/b.py", "allowed", "files.read.allow.0"),
+                ("Read README.md", "denied", None),
+                ("Tool: mcp__x__bash", "allowed", None),
+                ("Read .env", "denied", "files.read.deny.0"),
+            ],
+        )
+
+
 class TestNetworkBacktest(PolicyBacktestTestCase):
     def test_network_rules_are_attributed_once_per_call(self):
         policy = self.write_policy("network.json", {

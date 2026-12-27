@@ -416,10 +416,24 @@ class TestEveryEditToolIsAFileWrite(unittest.TestCase):
             [("Write src/a.ipynb", "allowed", False)],
         )
 
-    def test_an_editor_view_is_not_a_write(self):
+    def test_an_editor_view_is_a_read_and_not_a_write(self):
         self.assertEqual(
             self._entries("str_replace_based_edit_tool", command="view", path=".env"),
-            [("Tool: str_replace_based_edit_tool", "no_policy", False)],
+            [("Read .env", "no_policy", True)],
+        )
+
+    def test_an_mcp_write_tool_is_checked_as_the_tool_it_names(self):
+        self.assertEqual(
+            self._entries("mcp__filesystem__write_file", path=".env", content="x"),
+            [("Write .env", "denied", True)],
+        )
+        self.assertEqual(
+            self._entries("mcp__filesystem__edit_file", path="src/a.py", edits=[]),
+            [("Write src/a.py", "allowed", False)],
+        )
+        # A single-word name such as edit is too common in other MCP tools.
+        self.assertEqual(
+            self._entries("mcp__x__edit", path=".env"), [("Tool: mcp__x__edit", "no_policy", False)],
         )
 
 
@@ -465,6 +479,318 @@ class TestAuditCommandChecksOpenCodePatches(unittest.TestCase):
         self.assertIn("Write .env", result.stdout)
         self.assertIn("Write .github/workflows/ci.yml", result.stdout)
         self.assertNotIn("No violations found", result.stdout)
+
+
+_EVERY_RULE = {
+    "files": {"read": {"allow": ["src/**"], "deny": [".env"]}},
+    "commands": {"allow": ["pytest", "git *"], "deny": ["rm -rf"]},
+    "network": {"deny_all": True, "allow": ["localhost"]},
+}
+
+# (label, tool name, arguments for a path): every read tool the shared
+# definitions know, as each agent records it.
+READ_TOOL_CASES = [
+    ("OpenCode read", "read", lambda p: {"filePath": p}),
+    ("Gemini read_file", "read_file", lambda p: {"absolute_path": p}),
+    ("Cursor read_file", "read_file", lambda p: {"target_file": p}),
+    ("file_read", "file_read", lambda p: {"path": p}),
+    ("open_file", "open_file", lambda p: {"path": p}),
+    ("MCP read_file", "mcp__filesystem__read_file", lambda p: {"path": p}),
+    ("MCP read_file, server name with an underscore", "mcp__my_fs__read_file", lambda p: {"path": p}),
+    ("MCP read_file, server name with two parts", "mcp__a__b__read_file", lambda p: {"path": p}),
+    ("MCP read_file, upper case", "MCP__FS__READ_FILE", lambda p: {"path": p}),
+    ("MCP read_file by uri", "mcp__fs__read_file", lambda p: {"uri": p}),
+    ("str_replace_editor view", "str_replace_editor", lambda p: {"command": "view", "path": p}),
+    ("str_replace_based_edit_tool view", "str_replace_based_edit_tool", lambda p: {"command": "view", "path": p}),
+    ("MCP editor view", "mcp__x__str_replace_editor", lambda p: {"command": "view", "path": p}),
+    ("arguments stored as JSON text", "read_file", lambda p: json.dumps({"path": p})),
+]
+
+# (label, tool name, arguments for a command): every shell tool the shared
+# definitions know, as each agent records it.
+SHELL_TOOL_CASES = [
+    ("Codex exec_command", "exec_command", lambda c: {"cmd": c}),
+    ("Codex exec_command, imported", "exec_command", lambda c: {"command": c}),
+    ("Codex shell", "shell", lambda c: {"command": ["bash", "-lc", c]}),
+    ("Codex local_shell", "local_shell", lambda c: {"command": ["bash", "-lc", c]}),
+    ("Codex container.exec", "container.exec", lambda c: {"cmd": ["bash", "-lc", c]}),
+    ("Gemini run_shell_command", "run_shell_command", lambda c: {"command": c}),
+    ("Cursor run_terminal_cmd", "run_terminal_cmd", lambda c: {"command": c}),
+    ("Copilot powershell", "powershell", lambda c: {"command": c}),
+    ("Claude Code PowerShell on Windows", "PowerShell", lambda c: {"command": c, "description": "d"}),
+    ("Cline execute_command", "execute_command", lambda c: {"command": c}),
+    ("Bash with a list command", "Bash", lambda c: {"command": c.split()}),
+]
+
+
+class TestEveryReadAndShellToolIsChecked(unittest.TestCase):
+    """files.read, commands and network apply to every read and shell tool
+    the shared definitions know, not only Read, View, Grep, Glob and Bash."""
+
+    def _entries(self, tool_name, arguments, policy=_EVERY_RULE):
+        report = _audited([_make_event(EventType.TOOL_CALL, 1.0, "sess1",
+                                       tool_name=tool_name, arguments=arguments)], policy)
+        return [(e.action, e.verdict, e.sensitive) for e in report.entries]
+
+    def test_each_read_tool_is_denied_and_allowed_by_files_read(self):
+        for label, tool_name, arguments in READ_TOOL_CASES:
+            with self.subTest(label):
+                self.assertEqual(self._entries(tool_name, arguments(".env")),
+                                 [("Read .env", "denied", True)])
+                self.assertEqual(self._entries(tool_name, arguments("src/a.py")),
+                                 [("Read src/a.py", "allowed", False)])
+                self.assertEqual(self._entries(tool_name, arguments("README.md")),
+                                 [("Read README.md", "denied", False)])
+
+    def test_each_read_tool_flags_a_sensitive_file_without_a_policy(self):
+        for label, tool_name, arguments in READ_TOOL_CASES:
+            with self.subTest(label):
+                self.assertEqual(self._entries(tool_name, arguments("/repo/.env"), policy=None),
+                                 [("Read /repo/.env", "no_policy", True)])
+
+    def test_a_read_is_checked_once_for_each_path_it_names(self):
+        self.assertEqual(
+            self._entries("view", {"file_path": "src/a.py", "path": ".env"}),
+            [("Read src/a.py", "allowed", False), ("Read .env", "denied", True)],
+        )
+
+    def test_each_shell_tool_is_denied_and_allowed_by_commands(self):
+        for label, tool_name, arguments in SHELL_TOOL_CASES:
+            with self.subTest(label):
+                self.assertEqual(self._entries(tool_name, arguments("rm -rf build")),
+                                 [("Ran: rm -rf build", "denied", False)])
+                self.assertEqual(self._entries(tool_name, arguments("pytest tests")),
+                                 [("Ran: pytest tests", "allowed", False)])
+                self.assertEqual(self._entries(tool_name, arguments("make all")),
+                                 [("Ran: make all", "denied", False)])
+
+    def test_each_shell_tool_is_checked_by_network(self):
+        for label, tool_name, arguments in SHELL_TOOL_CASES:
+            with self.subTest(label):
+                self.assertEqual(
+                    self._entries(tool_name, arguments("curl https://evil.example/x")),
+                    [("Network access evil.example", "denied", False)],
+                )
+                self.assertEqual(
+                    self._entries(tool_name, arguments("git fetch http://localhost/r")),
+                    [("Network access localhost", "allowed", False),
+                     ("Ran: git fetch http://localhost/r", "allowed", False)],
+                )
+
+    def test_a_call_that_runs_no_command_or_reads_no_file_stays_generic(self):
+        for tool_name, arguments in (
+            ("Skill", {"command": "/review"}),
+            ("SlashCommand", {"command": "/review"}),
+            # An MCP tool starts no process the trace knows of.
+            ("mcp__x__bash", {"command": "rm -rf build"}),
+            # A search pattern of a tool other than Grep or Glob is not a path.
+            ("search_file_content", {"pattern": ".env"}),
+            ("read_file", {"pattern": ".env"}),
+            # An MCP search tool's pattern is a search pattern too.
+            ("mcp__search__grep", {"pattern": ".env"}),
+            ("mcp__search__glob", {"pattern": "**/.env"}),
+            # OpenCode's task tool records the slash command that started it.
+            ("task", {"description": "d", "prompt": "p", "subagent_type": "general", "command": "review"}),
+            # An MCP write tool is not a shell call, whatever its arguments.
+            ("mcp__x__file_write", {"path": "a.txt", "command": "rm -rf build"}),
+            # Not an MCP tool name: it has no server part.
+            ("mcp__read_file", {"path": ".env"}),
+            ("TodoWrite", {"todos": []}),
+        ):
+            with self.subTest(tool_name=tool_name, arguments=arguments):
+                self.assertEqual(self._entries(tool_name, arguments),
+                                 [(f"Tool: {tool_name}", "no_policy", False)])
+
+    def test_an_mcp_search_tool_is_checked_on_the_path_it_names(self):
+        self.assertEqual(self._entries("mcp__search__grep", {"pattern": "x", "path": ".env"}),
+                         [("Grep .env", "denied", True)])
+
+    def test_a_command_is_checked_without_its_surrounding_space(self):
+        self.assertEqual(self._entries("exec_command", {"cmd": "  rm -rf build  "}),
+                         [("Ran: rm -rf build", "denied", False)])
+        self.assertEqual(self._entries("exec_command", {"cmd": "   "}),
+                         [("Tool: exec_command", "no_policy", False)])
+        self.assertEqual(self._entries("Bash", {"command": "   "}), [])
+
+    def test_a_very_deep_path_is_checked_without_recursing(self):
+        # A "**" rule that the path does not match. Main raised
+        # RecursionError here for Read.
+        path = "/".join(["d"] * 1200 + ["a.py"])
+        policy = {"files": {"read": {"deny": ["**/.env", "**/x/**"]}}}
+        for tool_name, arguments in (("Read", {"file_path": path}), ("read_file", {"path": path})):
+            with self.subTest(tool_name=tool_name):
+                self.assertEqual(self._entries(tool_name, arguments, policy),
+                                 [(f"Read {path}", "allowed", False)])
+
+    def test_a_remote_read_is_not_checked_by_the_local_file_rules(self):
+        for tool_name, arguments in (
+            # A file in another repository.
+            ("get_file_contents", {"owner": "o", "repo": "r", "path": ".env"}),
+            ("mcp__github__get_file_contents", {"owner": "o", "repo": "r", "path": "src/a.py"}),
+            # A URL with a scheme other than file, under any path key.
+            ("mcp__resources__read_file", {"uri": "https://example.com/.env"}),
+            ("read_file", {"path": "s3://bucket/.env"}),
+            ("view", {"path": "HTTPS://Example.com/src/a.py"}),
+            ("Read", {"file_path": " gs://bucket/.env"}),
+        ):
+            for policy in (_EVERY_RULE, None):
+                with self.subTest(tool_name=tool_name, arguments=arguments, policy=bool(policy)):
+                    self.assertEqual(self._entries(tool_name, arguments, policy),
+                                     [(f"Tool: {tool_name}", "no_policy", False)])
+
+    def test_a_read_checks_its_local_paths_and_leaves_out_its_urls(self):
+        self.assertEqual(
+            self._entries("view", {"file_path": "src/a.py", "uri": "https://example.com/.env"}),
+            [("Read src/a.py", "allowed", False)],
+        )
+        # A file URI names a local file, and a drive letter is not a scheme.
+        for uri in ("file:///repo/.env", "FILE:///repo/.env"):
+            with self.subTest(uri=uri):
+                self.assertEqual(self._entries("mcp__fs__read_file", {"uri": uri}),
+                                 [(f"Read {uri}", "denied", True)])
+        self.assertEqual(self._entries("read_file", {"path": "C:/repo/.env"}),
+                         [("Read C:/repo/.env", "denied", True)])
+
+    def test_a_call_with_nothing_to_check_adds_what_it_added_before(self):
+        # A newly checked tool keeps its generic entry, an MCP tool named
+        # after a first-checked tool too.
+        for tool_name in ("read_file", "mcp__filesystem__read_file", "exec_command", "powershell",
+                          "mcp__x__read", "mcp__x__view"):
+            with self.subTest(tool_name=tool_name):
+                self.assertEqual(self._entries(tool_name, {}),
+                                 [(f"Tool: {tool_name}", "no_policy", False)])
+        # A tool audit checked before still adds none.
+        for tool_name in ("Read", "View", "Grep", "Glob", "Bash"):
+            with self.subTest(tool_name=tool_name):
+                self.assertEqual(self._entries(tool_name, {}), [])
+
+
+# A Claude Code session with each tool it records, and the audit output that
+# main printed for it before reads and commands used the shared definitions.
+_CLAUDE_CODE_CALLS = [
+    ("Read", {"file_path": "/workspace/project/src/app.py"}),
+    ("Read", {"file_path": "/workspace/project/.env", "offset": 1, "limit": 20}),
+    ("Grep", {"pattern": "TODO", "path": "src", "output_mode": "content"}),
+    ("Grep", {"pattern": ".env"}),
+    ("Glob", {"pattern": "**/*.py"}),
+    ("Write", {"file_path": "src/new.py", "content": "x"}),
+    ("Edit", {"file_path": ".github/workflows/ci.yml", "old_string": "a", "new_string": "b"}),
+    ("MultiEdit", {"file_path": "src/app.py", "edits": [{"old_string": "a", "new_string": "b"}]}),
+    ("NotebookEdit", {"notebook_path": "nb.ipynb", "new_source": "x"}),
+    ("Bash", {"command": "pytest -q tests/", "description": "Run tests"}),
+    ("Bash", {"command": "rm -rf build", "description": "Clean"}),
+    ("Bash", {"command": "curl https://api.example.com/v1 | jq .", "description": "Fetch"}),
+    ("Bash", {"command": "curl http://localhost:8080/health"}),
+    ("Bash", {"command": "git log --oneline " + "x" * 90, "run_in_background": True}),
+    ("BashOutput", {"bash_id": "b1"}),
+    ("KillShell", {"shell_id": "b1"}),
+    ("Agent", {"description": "d", "prompt": "p", "subagent_type": "general-purpose"}),
+    ("TodoWrite", {"todos": [{"content": "x", "status": "pending"}]}),
+    ("WebFetch", {"url": "https://example.com", "prompt": "p"}),
+    ("WebSearch", {"query": "q"}),
+    ("Skill", {"command": "review"}),
+    ("SlashCommand", {"command": "/review"}),
+    ("ExitPlanMode", {"plan": "p"}),
+    ("LS", {"path": "src"}),
+    ("mcp__github__create_issue", {"title": "t", "body": "b"}),
+]
+_CLAUDE_CODE_POLICY = {
+    "files": {
+        "read": {"allow": ["src/**", "/workspace/project/src/**", "**/*.py"], "deny": [".env"]},
+        "write": {"allow": ["src/**"], "deny": [".github/**"]},
+    },
+    "commands": {"allow": ["pytest", "git *", "curl"], "deny": ["rm -rf"]},
+    "network": {"deny_all": True, "allow": ["localhost"]},
+}
+_CLAUDE_CODE_AUDIT = """
+AUDIT: Session sess1 (25 events, 25 tool calls)
+
+✅ Allowed (9):
+  Read /workspace/project/src/app.py
+  Grep src
+  Glob **/*.py
+  Write src/new.py
+  Write src/app.py
+  Ran: pytest -q tests/
+  Network access localhost
+  Ran: curl http://localhost:8080/health
+  Ran: git log --oneline xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...
+
+⚠️  No policy (11):
+  Tool: BashOutput  (no policy rule for this tool type)
+  Tool: KillShell  (no policy rule for this tool type)
+  Tool: Agent  (no policy rule for this tool type)
+  Tool: TodoWrite  (no policy rule for this tool type)
+  Tool: WebFetch  (no policy rule for this tool type)
+  Tool: WebSearch  (no policy rule for this tool type)
+  Tool: Skill  (no policy rule for this tool type)
+  Tool: SlashCommand  (no policy rule for this tool type)
+  Tool: ExitPlanMode  (no policy rule for this tool type)
+  Tool: LS  (no policy rule for this tool type)
+  Tool: mcp__github__create_issue  (no policy rule for this tool type)
+
+❌ Violations (6):
+  Read /workspace/project/.env  ← denied by files.read.deny
+  Grep .env  ← denied by files.read.deny
+  Write .github/workflows/ci.yml  ← denied by files.write.deny
+  Write nb.ipynb  ← not in files.write.allow
+  Ran: rm -rf build  ← denied by commands.deny
+  Network access api.example.com  ← denied by network.deny_all
+
+🔐 Sensitive files accessed (3):
+  Read /workspace/project/.env  (event #2)
+  Grep .env  (event #4)
+  Write .github/workflows/ci.yml  (event #7)
+
+"""
+
+
+class TestClaudeCodeOutputIsUnchanged(unittest.TestCase):
+    """Reads and commands now use the shared definitions. The output for the
+    tools Claude Code records stays byte for byte what it was."""
+
+    def test_a_varied_claude_code_session_prints_what_it_printed_before(self):
+        events = [_make_event(EventType.TOOL_CALL, float(i), "sess1", tool_name=name, arguments=args)
+                  for i, (name, args) in enumerate(_CLAUDE_CODE_CALLS, start=1)]
+        self.assertEqual(_render_audit(_audited(events, _CLAUDE_CODE_POLICY)), _CLAUDE_CODE_AUDIT)
+
+
+class TestAuditCommandChecksEveryReadAndShellTool(unittest.TestCase):
+    """``agent-strace audit --policy`` exits 1 for a denied Codex command or Gemini read."""
+
+    def test_a_denied_command_or_read_of_another_agent_fails_the_audit(self):
+        session = "f5f5f5f5f5f5f5f5"
+        with tempfile.TemporaryDirectory() as tmp:
+            traces = Path(tmp) / "traces"
+            store = TraceStore(str(traces), redact=False)
+            store.create_session(SessionMeta(session_id=session, agent_name="codex", started_at=0.0))
+            for tool_name, arguments in (
+                ("exec_command", {"cmd": "rm -rf build"}),
+                ("read_file", {"absolute_path": "/repo/.env"}),
+            ):
+                store.append_event(session, _make_event(
+                    EventType.TOOL_CALL, 1.0, session, tool_name=tool_name, arguments=arguments,
+                ))
+            policy = _write_policy({"files": {"read": {"deny": [".env"]}},
+                                    "commands": {"deny": ["rm -rf"]}}, tmp)
+            env = without_telemetry({
+                key: value for key, value in os.environ.items()
+                if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
+            })
+            env["HOME"] = tmp
+            env["PYTHONPATH"] = os.pathsep.join(
+                item for item in (str(_SRC), env.get("PYTHONPATH", "")) if item
+            )
+            result = subprocess.run(
+                [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(traces),
+                 "audit", session, "--policy", policy],
+                capture_output=True, text=True, encoding="utf-8", env=env, cwd=tmp, timeout=120,
+            )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Ran: rm -rf build  ← denied by commands.deny", result.stdout)
+        self.assertIn("Read /repo/.env  ← denied by files.read.deny", result.stdout)
+        self.assertNotIn("Tool: exec_command", result.stdout)
+        self.assertNotIn("Tool: read_file", result.stdout)
 
 
 class TestNetworkAccessCheck(unittest.TestCase):

@@ -298,7 +298,7 @@ class TestHealthPill(unittest.TestCase):
 
 class TestEscaping(unittest.TestCase):
     def test_esc_escapes_markup_and_line_separators(self):
-        self.assertEqual(esc('<a href="x"> '), "&lt;a href=&quot;x&quot;&gt;&#8232;")
+        self.assertEqual(esc('<a href="x">\u2028'), "&lt;a href=&quot;x&quot;&gt;&#8232;")
 
     def test_trace_values_are_text_everywhere(self):
         events = [

@@ -27,6 +27,8 @@ from agent_trace.ci_crosscheck import CIResult
 from agent_trace.cli import build_parser, cmd_verify
 from agent_trace.models import EventType, TraceEvent
 from agent_trace.pr_comment import COMMENT_MARKER, cmd_pr_comment
+from agent_trace.dependency_changes import DependencyChanges, PackageChange
+from agent_trace.installed_packages import InstallTarget
 from agent_trace.review_note import (
     MAX_COMMITS,
     MAX_NOTE_BYTES,
@@ -50,6 +52,7 @@ from agent_trace.review_note import (
 from agent_trace.reviewability import (
     FINDINGS,
     LinkedSession,
+    PRFiles,
     Threshold,
     build_report,
     cmd_review,
@@ -242,6 +245,19 @@ class TestReportFromNote(unittest.TestCase):
         out = io.StringIO()
         format_text(report, out)
         return out.getvalue(), render_markdown(report)
+
+    def test_the_dependency_changes_come_from_the_commits(self):
+        added = PackageChange("requirements.txt", None, InstallTarget("flask", "==3.0.0", "pypi", ""))
+        with patch(
+            "agent_trace.reviewability.dependency_changes", return_value=DependencyChanges((added,), 1),
+        ) as read:
+            report = report_from_note(
+                _evidence(), Threshold(), branch=BRANCH, changed_files=PRFiles(["requirements.txt"], None, "main...b"),
+            )
+        read.assert_called_once_with("main...b", ".")
+        text, _ = self.render(report)
+        # The note does not hold the prompts, so nothing says whether one names it.
+        self.assertIn("Dependencies changed: flask ==3.0.0 added\n", text)
 
     def test_findings_say_the_author_reported_them(self):
         report = report_from_note(_evidence(), Threshold(), branch=BRANCH)
