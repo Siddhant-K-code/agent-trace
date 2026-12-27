@@ -74,6 +74,7 @@ from .http_post import no_redirect_opener
 from .inert import inert
 from .login import (
     PUSH_FILE_VERSION,
+    REDACTED,
     LoginError,
     _UnreadablePushFile,
     project_fallback,
@@ -111,6 +112,9 @@ MAX_ANSWER_BYTES = 64 * 1024
 
 # Tries of one request after a dropped connection or a 500, 502 or 504.
 MAX_ATTEMPTS = 5
+# Tries of a one-line POST /events that the collector resets: a line over its
+# body limit is reset every time, so it is sent once more, not MAX_ATTEMPTS times.
+ONE_LINE_RESET_ATTEMPTS = 2
 BACKOFF_BASE = 1.0
 BACKOFF_MAX = 60.0
 # A 429 or 503 makes the run wait, as long as the collector asks. One wait
@@ -126,6 +130,15 @@ NOT_SERVED_STATUSES = frozenset({404, 405, 501})
 # A session ID the contract accepts.
 _CONTRACT_SESSION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _ERROR_CODE = re.compile(r"[a-z_]{1,64}")
+# The contract's public error codes (collector-contract.md#codes). The ledger
+# keeps a collector's code only when it is one of these, so no other text the
+# collector sends lands in the file.
+PUBLIC_ERROR_CODES = frozenset({
+    "invalid_request", "session_unreadable", "authorization_pending", "slow_down",
+    "expired_token", "access_denied", "unauthorized", "forbidden", "not_found",
+    "method_not_allowed", "conflict", "length_required", "payload_too_large",
+    "rate_limited", "quota_exceeded", "internal_error", "not_implemented", "unavailable",
+})
 _PRINTABLE_KEY = re.compile(r"[!-~]{1,4096}")
 # The JSON white space other than LF: a line of only these is blank.
 _BLANK = " \t\r"
@@ -199,6 +212,8 @@ class Settings:
     # AGENT_STRACE_PUSH_ENDPOINT, "push.endpoint in <file>" or "push.json".
     source: str = ""
     key: str = field(default="", repr=False)
+    # push.json's key whenever it has one, sent or not: the output never shows it.
+    secrets: frozenset = field(default=frozenset(), repr=False)
     # Why the run cannot send, or "" when it can.
     problem: str = ""
     projects: dict = field(default_factory=dict)
@@ -369,6 +384,7 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
         except ValueError as exc:
             raise PushError(f"the endpoint in {inert(path)} cannot be used: {exc}") from None
     key = data.get("key") if isinstance(data.get("key"), str) else ""
+    settings.secrets = frozenset({key}) if key else frozenset()
 
     named = _named_endpoint(args, root)
     if named is not None:
@@ -472,8 +488,11 @@ def metadata_tier_event(record: dict, seq: int, session_id: str, tenant_id: str,
     data = data if isinstance(data, dict) else {}
     sent, _changed = metadata_only_data(data)
     read = sent.get("read")
-    if isinstance(read, dict) and "sha256" in read:
-        sent["read"] = {k: v for k, v in read.items() if k != "sha256"}
+    if isinstance(read, dict):
+        # agent-strace writes numbers here and a summary flag of true. Any
+        # other value, even under a key metadata_only_data keeps, could hold
+        # content, so it goes by the omit rule. A hash could confirm a guessed file.
+        sent["read"] = {k: _omit_value(v) for k, v in read.items() if k != "sha256"}
     hook_files = sent.get("hook_config")
     if isinstance(hook_files, list):
         # Each hook settings file keeps whether an agent-strace hook is in it.
@@ -690,8 +709,8 @@ def read_ledger(path: Path, err, *, dry_run: bool = False) -> dict:
             err.write(f"Warning: {inert(path)} cannot be read; a push would start a new one.\n")
         else:
             err.write(
-                f"Warning: {inert(path)} cannot be read; starting a new one. Sessions are "
-                "sent again, and the collector stores each line once.\n"
+                f"Warning: {inert(path)} cannot be read; starting a new one "
+                "(the collector stores each line once).\n"
             )
         return new_ledger()
     return data
@@ -719,6 +738,19 @@ def ledger_entry(ledger: dict, endpoint: str, session_id: str) -> dict | None:
         if not isinstance(entry.get(name), str):
             return None
     return entry
+
+
+def earlier_rules(entry: dict | None) -> list[dict]:
+    """Return the entry's ``earlier_rules``: each {sanitizer_version, up_to_seq} that is usable."""
+    found = entry.get("earlier_rules") if entry is not None else None
+    if not isinstance(found, list):
+        return []
+    return [
+        {"sanitizer_version": item["sanitizer_version"], "up_to_seq": item["up_to_seq"]}
+        for item in found
+        if isinstance(item, dict) and isinstance(item.get("sanitizer_version"), str)
+        and _count(item.get("up_to_seq")) is not None
+    ]
 
 
 def _set_entry(ledger: dict, endpoint: str, session_id: str, entry: dict) -> None:
@@ -767,6 +799,15 @@ class _Answer:
     def code(self) -> str:
         code = self.error().get("code")
         return code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else ""
+
+    def public_code(self) -> str:
+        """Return the code for the ledger: a public contract code, or http_<status>."""
+        code = self.code()
+        return code if code in PUBLIC_ERROR_CODES else f"http_{self.status}"
+
+    def request_label(self) -> str:
+        """Return the request ID to show, with the key and anything in its shape redacted."""
+        return redact(self.request_id, self.secrets)
 
     def describe(self) -> str:
         """Return "HTTP 503 unavailable: message (request ID x)"."""
@@ -912,7 +953,7 @@ class _Waiter:
         if seconds > MAX_WAIT or self.waited + seconds > RUN_WAIT:
             raise PushError(
                 f"the collector answered {answer.describe()} and asks to wait {seconds} s. "
-                "Nothing was lost: the next agent-strace push goes on from here"
+                "Nothing was lost: the next push goes on from here"
             )
         self._sleep(seconds, f"The collector answered {answer.describe()}")
 
@@ -920,6 +961,35 @@ class _Waiter:
 # ---------------------------------------------------------------------------
 # One run
 # ---------------------------------------------------------------------------
+
+
+def _redact_output(text: str, secrets: frozenset) -> str:
+    """Return *text* with each of *secrets* as [redacted].
+
+    Only the secrets themselves: text that only looks like a key, such as a
+    path with "ast_" in it, is a session's or the user's own and stays.
+    """
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        text = text.replace(secret, REDACTED)
+    return text
+
+
+class _Redacting:
+    """A text stream that never writes the key: the last guard before the terminal.
+
+    Every message that holds collector text redacts it where it is made;
+    this catches one that a later change forgets to.
+    """
+
+    def __init__(self, stream) -> None:
+        self.stream = stream
+        self.secrets: frozenset = frozenset()
+
+    def write(self, text: str) -> int:
+        return self.stream.write(_redact_output(text, self.secrets))
+
+    def flush(self) -> None:
+        self.stream.flush()
 
 
 def _key_refused(answer: _Answer) -> PushError:
@@ -940,14 +1010,15 @@ class Uploader:
     # -- requests ------------------------------------------------------------
 
     def call(self, method: str, path: str, *, body: bytes | None = None,
-             content_type: str = "", may_split: bool = False) -> _Answer:
+             content_type: str = "", may_split: bool = False, one_line: bool = False) -> _Answer:
         """Send one request, and retry it as the contract says.
 
         A 429 or 503 waits as long as the collector asks and does not count
         as a failure. A dropped connection or a 500, 502 or 504 is tried
         MAX_ATTEMPTS times in all, with backoff. With *may_split*, a reset
         raises _Split at once instead: the body may be over the collector's
-        limit, which Python's HTTP client shows as a reset, not a 413.
+        limit, which Python's HTTP client shows as a reset, not a 413. With
+        *one_line*, a reset is tried ONE_LINE_RESET_ATTEMPTS times in all.
         """
         failures = 0
         while True:
@@ -959,7 +1030,7 @@ class Uploader:
                 if not exc.retry:
                     raise PushError(f"could not reach the collector: {exc}") from None
                 failures += 1
-                if failures >= MAX_ATTEMPTS:
+                if failures >= (ONE_LINE_RESET_ATTEMPTS if exc.reset and one_line else MAX_ATTEMPTS):
                     raise
                 self.waiter.backoff(failures, f"Could not reach the collector ({exc})")
                 continue
@@ -1000,7 +1071,7 @@ class Uploader:
             raise PushError(f"could not reach the collector: {exc}") from None
         self._check_answer(answer, "POST /sessions")
         if answer.status != 200:
-            raise _SessionFailed(answer.code() or f"http_{answer.status}",
+            raise _SessionFailed(answer.public_code(),
                                  f"the collector refused its metadata: {answer.describe()}")
 
     def counts(self, session_id: str) -> tuple[int, int]:
@@ -1014,7 +1085,7 @@ class Uploader:
         if answer.status == 404:
             raise _SessionFailed("not_found", f"the collector has no such session: {answer.describe()}")
         if answer.status != 200:
-            raise _SessionFailed(answer.code() or f"http_{answer.status}",
+            raise _SessionFailed(answer.public_code(),
                                  f"could not read the collector's counts: {answer.describe()}")
         if not isinstance(answer.document, dict):
             raise _SessionFailed("unexpected_answer",
@@ -1023,9 +1094,8 @@ class Uploader:
         max_seq = _count(answer.document.get("max_seq"))
         if count is None or max_seq is None:
             raise PushError(
-                "the collector does not report event_count and max_seq on GET /sessions/<id>, "
-                "so push cannot confirm an upload or resend a batch safely. push needs a "
-                "collector that stores each (session, seq) once; nothing more was sent"
+                "the collector does not report event_count and max_seq, so push cannot "
+                "confirm uploads; nothing more was sent"
             )
         return count, max_seq
 
@@ -1034,7 +1104,7 @@ class Uploader:
         body = _body(lines)
         try:
             answer = self.call("POST", "/events", body=body, content_type="application/x-ndjson",
-                               may_split=len(lines) > 1)
+                               may_split=len(lines) > 1, one_line=len(lines) == 1)
         except _Split:
             self._split(session_id, lines)
             return
@@ -1043,7 +1113,7 @@ class Uploader:
                 raise _SessionFailed(
                     "connection_reset",
                     f"the collector closed the connection on the line with seq {lines[0].seq} "
-                    f"({len(body)} bytes), maybe because it is over its body limit: {exc}",
+                    f"({len(body)} bytes), maybe over its body limit: {exc}",
                 ) from None
             raise PushError(f"could not reach the collector: {exc}") from None
         self._check_answer(answer, "POST /events")
@@ -1057,7 +1127,7 @@ class Uploader:
                 f"body limit: {answer.describe()}",
             )
         if answer.status not in (200, 202):
-            raise _SessionFailed(answer.code() or f"http_{answer.status}",
+            raise _SessionFailed(answer.public_code(),
                                  f"the collector refused a batch: {answer.describe()}")
         if not isinstance(answer.document, dict):
             raise _SessionFailed("unexpected_answer",
@@ -1067,7 +1137,7 @@ class Uploader:
         if accepted is None or errors is None or accepted + errors != len(lines):
             raise _SessionFailed(
                 "unexpected_answer",
-                f"the collector's answer to a batch of {len(lines)} lines does not count them: "
+                f"the collector's answer to a batch of {_plural(len(lines), 'line')} does not count them: "
                 f"{answer.describe()}",
             )
         if errors == 0:
@@ -1100,22 +1170,24 @@ class Uploader:
         if not entries or len(entries) != errors:
             raise _SessionFailed(
                 "refused",
-                f"the collector refused {errors} of {len(lines)} lines without saying which: "
+                f"the collector refused {errors} of {_plural(len(lines), 'line')} without saying which: "
                 f"{answer.describe()}",
             )
         final = [(line, code) for line, code in entries if code != "internal_error"]
         if final:
-            named = ", ".join(f"seq {line.seq} ({receiver_text(code)})" for line, code in final[:5])
+            named = ", ".join(
+                f"seq {line.seq} ({receiver_text(code, answer.secrets)})" for line, code in final[:5]
+            )
             more = f" and {len(final) - 5} more" if len(final) > 5 else ""
             raise _SessionFailed("refused", f"the collector refused {named}{more}")
         again = [line for line, _code in entries]
         if attempt >= MAX_ATTEMPTS:
             raise _SessionFailed(
                 "internal_error",
-                f"the collector failed to store {len(again)} lines {MAX_ATTEMPTS} times "
-                f"(request ID {answer.request_id or 'none'})",
+                f"the collector failed to store {_plural(len(again), 'line')} {MAX_ATTEMPTS} times "
+                f"(request ID {answer.request_label() or 'none'})",
             )
-        self.waiter.backoff(attempt, f"The collector failed to store {len(again)} lines")
+        self.waiter.backoff(attempt, f"The collector failed to store {_plural(len(again), 'line')}")
         self.post_events(session_id, again, attempt + 1)
 
     # -- one session -----------------------------------------------------------
@@ -1156,13 +1228,26 @@ class _Selection:
     unreadable: list[tuple[str, str]] = field(default_factory=list)
     off: int = 0
     unlisted: int = 0
+    unclear: int = 0
     up_to_date: int = 0
     other_tier: list[str] = field(default_factory=list)
+    newer_rules: list[tuple[str, str]] = field(default_factory=list)
+
+
+_UNLISTED = object()
+_UNCLEAR = object()
 
 
 def _choice(projects: dict, project: str) -> object:
-    choice = projects.get(project)
-    return choice.get("upload") if isinstance(choice, dict) else None
+    """Return the project's upload choice: True, False, _UNLISTED, or what else push.json holds.
+
+    login writes {"upload": true} or {"upload": false}; any other shape is
+    no choice push can act on.
+    """
+    if project not in projects:
+        return _UNLISTED
+    choice = projects[project]
+    return choice.get("upload", _UNCLEAR) if isinstance(choice, dict) else _UNCLEAR
 
 
 def select_sessions(store: TraceStore, settings: Settings, ledger: dict) -> _Selection:
@@ -1186,17 +1271,24 @@ def select_sessions(store: TraceStore, settings: Settings, ledger: dict) -> _Sel
         if choice is False:
             selection.off += 1
             continue
-        if choice is not True:
+        if choice is _UNLISTED:
             selection.unlisted += 1
             continue
+        if choice is not True:
+            selection.unclear += 1
+            continue
         entry = ledger_entry(ledger, settings.endpoint, meta.session_id) if settings.endpoint else None
-        if entry is not None and (entry["tier"], entry["sanitizer_version"]) != (
-            TIER_METADATA, METADATA_RULES_VERSION,
-        ):
+        if entry is not None and entry["tier"] != TIER_METADATA:
             selection.other_tier.append(meta.session_id)
             continue
         if entry is not None and entry["status"] == UPLOADED and _unchanged(store, meta, entry):
             selection.up_to_date += 1
+            continue
+        version = entry["sanitizer_version"] if entry is not None else METADATA_RULES_VERSION
+        if version != METADATA_RULES_VERSION and not _older_rules(version):
+            # Rules this agent-strace does not know: its lines would go with
+            # older ones than the lines before them.
+            selection.newer_rules.append((meta.session_id, version))
             continue
         selection.candidates.append(_Candidate(meta, project, entry))
     return selection
@@ -1223,16 +1315,31 @@ def plans(store: TraceStore, selection: _Selection):
         yield plan
 
 
+_RULES_VERSION = re.compile(r"[0-9]{1,9}")
+
+
+def _older_rules(version: str) -> bool:
+    """Tell whether *version* is an earlier version of the metadata rules than this one."""
+    return bool(_RULES_VERSION.fullmatch(version)) and int(version) < int(METADATA_RULES_VERSION)
+
+
 def _unchanged(store: TraceStore, meta: SessionMeta, entry: dict) -> bool:
-    """Tell, without reading events.ndjson, that nothing new is in it or in meta.json."""
+    """Tell, without reading events.ndjson, that nothing new is in it or in meta.json.
+
+    An entry from other rules has a digest of other rules, which cannot be
+    compared: the file's size alone tells, and new metadata goes with the
+    next new lines.
+    """
     try:
         path = store._session_file(meta.session_id, "events.ndjson", "event stream")
         size = path.stat().st_size if path.exists() else 0
     except (OSError, ValueError):
         return False
-    return size == entry["confirmed_bytes"] and _meta_digest(
-        metadata_tier_meta(meta, Counter())
-    ) == entry["meta_sha256"]
+    if size != entry["confirmed_bytes"]:
+        return False
+    if entry["sanitizer_version"] != METADATA_RULES_VERSION:
+        return True
+    return _meta_digest(metadata_tier_meta(meta, Counter())) == entry["meta_sha256"]
 
 
 def _plural(count: int, word: str) -> str:
@@ -1248,6 +1355,11 @@ def _skipped_lines(selection: _Selection) -> list[str]:
             f"{_plural(selection.unlisted, 'session')} in projects login has not listed "
             "(run agent-strace login to choose)"
         )
+    if selection.unclear:
+        lines.append(
+            f"{_plural(selection.unclear, 'session')} in projects whose choice is not true or false "
+            "(run agent-strace login to choose)"
+        )
     return lines
 
 
@@ -1256,9 +1368,11 @@ def _summary_tail(selection: _Selection, out) -> None:
     if skipped:
         out.write("Not sent: " + "; ".join(skipped) + ".\n")
     for session_id in selection.other_tier:
+        out.write(f"  {inert(session_id)}  not sent: the ledger says it was sent with another tier\n")
+    for session_id, version in selection.newer_rules:
         out.write(
-            f"  {inert(session_id)}  not sent: the ledger says it was sent with another tier "
-            "or rules version\n"
+            f"  {inert(session_id)}  not sent: it was sent with metadata rules {inert(version)}, "
+            "newer than these; upgrade agent-strace\n"
         )
     for session_id, reason in selection.unreadable:
         out.write(f"  {inert(session_id)}  not sent: {reason}\n")
@@ -1277,8 +1391,7 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
         out.write("Endpoint: none\n")
     if settings.problem:
         out.write(f"A push would stop: {settings.problem}.\n")
-    out.write("Tier: metadata (event types, timing, IDs, tool names, models and counts; "
-              "every other value is left out or [OMITTED])\n")
+    out.write("Tier: metadata. --show prints each body and line as it would be sent.\n")
     total_lines = 0
     total_bytes = 0
     omitted: Counter = Counter()
@@ -1331,6 +1444,14 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         "confirmed_seq": 0, "confirmed_count": 0, "confirmed_bytes": 0,
         "meta_sha256": "", "status": SENDING,
     }
+    # Lines after the confirmed seq go with these rules; the entry says up to
+    # which seq the earlier ones were used.
+    earlier = earlier_rules(entry)
+    if entry is not None and entry["sanitizer_version"] != METADATA_RULES_VERSION:
+        earlier.append({"sanitizer_version": entry["sanitizer_version"], "up_to_seq": start})
+    record.pop("earlier_rules", None)
+    if earlier:
+        record["earlier_rules"] = earlier
     record.update(tier=TIER_METADATA, sanitizer_version=METADATA_RULES_VERSION)
     try:
         count, max_seq = uploader.upload(plan, start)
@@ -1344,7 +1465,9 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         # before, so what the ledger says it confirmed no longer holds.
         lost = count < plan.count or max_seq < plan.max_seq
         if lost:
+            # The whole session goes again, all with these rules.
             record.update(confirmed_seq=0, confirmed_count=0, confirmed_bytes=0, meta_sha256="")
+            record.pop("earlier_rules", None)
         _set_entry(ledger, endpoint, plan.session_id, record)
         return False, (
             f"not uploaded: the collector has {_plural(count, 'event')} up to seq {max_seq}, "
@@ -1361,6 +1484,8 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         "sanitizer_version": METADATA_RULES_VERSION,
         "updated_at": int(time.time()),
     }
+    if earlier:
+        record["earlier_rules"] = earlier
     _set_entry(ledger, endpoint, plan.session_id, record)
     sent = plan.count - sum(1 for line in plan.lines if line.seq <= start)
     return True, f"uploaded: {_plural(plan.count, 'event')} confirmed ({sent} sent in this run)"
@@ -1368,7 +1493,7 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
 
 def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=None) -> int:
     """Run ``agent-strace push``. Tests pass their own *clock* and *opener*."""
-    out, err = sys.stdout, sys.stderr
+    out, err = _Redacting(sys.stdout), _Redacting(sys.stderr)
     dry_run = bool(getattr(args, "dry_run", False))
     show = bool(getattr(args, "show", False))
     done: list[str] = []
@@ -1376,6 +1501,7 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
         if show and not dry_run:
             raise PushError("--show needs --dry-run", EXIT_USAGE)
         settings = load_settings(args, Path.cwd())
+        out.secrets = err.secrets = settings.secrets
         if settings.problem and not dry_run:
             raise PushError(settings.problem)
         trace_dir = str(getattr(args, "trace_dir", None) or default_trace_dir())
@@ -1413,7 +1539,7 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
                 done.append(f"  {inert(plan.session_id)}  {message}\n")
                 out.write(done[-1])
                 out.flush()
-            not_sent = len(selection.unreadable) + len(selection.other_tier)
+            not_sent = len(selection.unreadable) + len(selection.other_tier) + len(selection.newer_rules)
             out.write(
                 f"Done: {uploaded} uploaded, {selection.up_to_date} up to date, "
                 f"{failed + not_sent} not uploaded.\n"

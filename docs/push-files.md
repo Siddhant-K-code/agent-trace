@@ -113,9 +113,10 @@ confirmed does not count at another.
 | `confirmed_bytes` | integer | The bytes of `events.ndjson` the confirmed lines cover, up to the end of the last full line. While the file keeps this size and the metadata is unchanged, a run does not read the file again |
 | `meta_sha256` | string | SHA-256, as lowercase hex, of the session metadata that was sent, without the [contract session fields](collector-contract.md#session-fields): UTF-8 bytes of JSON with sorted keys, `", "` and `": "` as separators, and every character outside ASCII as a `\uXXXX` escape, as Python's `json.dumps(body, sort_keys=True)` writes it. When the local metadata gives another digest, the next run sends the metadata again. `""` before the first match. A client that computes it another way sends the metadata once more and nothing else |
 | `tier` | string | The `upload_tier` the lines were prepared for: `metadata` |
-| `sanitizer_version` | string | The version of the rules that prepared the lines. For the metadata tier this is the version of push's metadata rules, `1` |
+| `sanitizer_version` | string | The version of the rules that prepared the lines after the ones in `earlier_rules`. For the metadata tier this is the version of push's metadata rules, `1` |
+| `earlier_rules` | array, optional | One object for each earlier version of the rules the session went with, oldest first: `sanitizer_version`, and `up_to_seq`, the `confirmed_seq` when the rules changed. Lines after it that an unfinished run sent may also be stored as that version, since the collector keeps the first copy of each `seq` |
 | `updated_at` | integer | When the entry was last written, in Unix seconds |
-| `error` | string, optional | Why the last run did not mark the session `uploaded`: a [public code](collector-contract.md#codes) the collector answered with, or one of the codes below |
+| `error` | string, optional | Why the last run did not mark the session `uploaded`: a [public code](collector-contract.md#codes) the collector answered with, or one of the codes below. No other text from the collector is written |
 
 | Code | Meaning |
 |---|---|
@@ -125,18 +126,24 @@ confirmed does not count at another.
 | `payload_too_large` | A one-line batch is over the collector's body limit |
 | `unexpected_answer` | A 2xx answer to `POST /events` or `GET /sessions/<id>` is not a JSON object, or the answer to `POST /events` does not count the lines of the batch |
 | `not_found` | The collector has no such session after the upload |
-| `http_<status>` | An error answer without a code, such as `http_500` |
+| `http_<status>` | An error answer without a public code, such as `http_500` |
 
 Rules for a client:
 
 - The collector's counts are the record, not the ledger. A ledger that is
   lost or emptied costs one more upload, since the collector stores each
-  (`session_id`, `seq`) once.
+  (`session_id`, `seq`) once: deleting it is how to send every session again.
+  The counts are read only for a session that is sent, so a collector that
+  lost an uploaded session gets it back only once the session changes.
 - An entry with a missing field or a field of the wrong type counts as
   absent: the session is sent again from `seq` 1.
-- An entry whose `tier` or `sanitizer_version` is not the one the client
-  prepares lines with is left as it is, and the client sends nothing more of
-  that session, so one session never mixes two sets of rules.
+- An entry whose `tier` is not the one the client prepares lines with is
+  left as it is, and the client sends nothing more of that session.
+- An entry from an earlier `sanitizer_version` that is `uploaded`, with
+  `confirmed_bytes` bytes still in `events.ndjson`, is up to date. When the
+  session has new lines, they go with the client's rules, and the entry gains
+  the earlier version in `earlier_rules`. An entry from a version the client
+  does not know gets nothing more.
 - A JSON object with a `version` other than `1` stops the client before it
   sends anything, whatever else it holds, and is left as it is. Any other
   ledger that is not an object with `version` and `endpoints` is replaced,
@@ -144,6 +151,8 @@ Rules for a client:
 - An entry that says `uploaded`, whose `events.ndjson` still has
   `confirmed_bytes` bytes and whose metadata gives the same `meta_sha256`, is
   up to date without reading the file: event files are only appended to.
+  Digests made with other rules do not compare, so for such an entry the
+  size alone tells.
 - A writer holds an exclusive lock on `push-ledger.json.lock` for its whole
   run, and writes the ledger after each session, to a temporary file with
   mode `0600` that it renames over `push-ledger.json`.

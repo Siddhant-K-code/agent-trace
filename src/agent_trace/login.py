@@ -53,10 +53,18 @@ from .store import TraceStore, default_trace_dir
 # The notice login shows before the projects step. It is one constant, so
 # the text changes in one place.
 CONSENT_NOTICE = (
-    "agent-strace push uploads the sessions of the projects left on to this collector: "
-    "event types, timing, IDs, tool names, models and counts. Every other value is left out "
-    "or sent as [OMITTED]. "
-    "It sends nothing until you run it."
+    "agent-strace push uploads the sessions of the projects left on to this collector, "
+    "only when you run it. It sends each session's IDs (the conversation ID too), tenant, "
+    "times, counts, depth, trace flags, redaction flag, agent name, agent provider and version, "
+    "upload tier and whether its hash chain verifies, and each event's type, time, IDs, line "
+    "number, duration and redaction flag, a capture: metadata-only marker, and these data "
+    "fields as recorded: mode, provider, source, model, "
+    "permission_mode, redaction, tool_name, tool_use_id, turn_id, hook_event, hook_event_name, "
+    "stop_reason, reason, status, duration_ms, agent_id, agent_type, agent_name, "
+    "child_session_id, child_link, token_usage, input_tokens, output_tokens and total_tokens. "
+    "Anywhere else, a number, true, false or null goes as recorded, text as [OMITTED], an "
+    "object as its key names and a list empty. The session's command, tickets, team and "
+    "workspace stay here. agent-strace push --dry-run --show prints what would be sent."
 )
 
 PUSH_FILE_NAME = "push.json"

@@ -31,7 +31,7 @@ from pathlib import Path
 from unittest import mock
 
 import agent_trace
-from agent_trace import cli, push
+from agent_trace import cli, hooks, login, push
 from agent_trace import server as server_module
 from agent_trace.audit import verify_chain
 from agent_trace.models import EventType, SessionMeta, TraceEvent
@@ -51,6 +51,10 @@ FIXTURES = REPO / "examples" / "push-files" / "v1"
 MACHINE_KEY = "ast_" + "5e" * 16
 # Text in a session's content that must never leave the machine.
 MARKER = "CONTENT-MARKER-7f3a"
+# Keys without the ast_ shape, which redact() would hide by its shape alone.
+# The second is also a valid error code: [a-z_]{1,64}.
+PLAIN_KEY = "plainSecretKey0123456789"
+LOWER_KEY = "lowercasekeyonlyabcdef"
 NOW = 1_800_000_000.0
 
 
@@ -111,14 +115,15 @@ class Seen:
         return [json.loads(line)["seq"] for line in self.body.decode().splitlines() if line.strip()]
 
 
-def http_answer(status: int, document: object, headers: dict | None = None) -> bytes:
+def http_answer(status: int, document: object, headers: dict | None = None,
+                request_id: str = "proxy-answer") -> bytes:
     body = json.dumps(document).encode()
     reason = {202: "Accepted", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
               413: "Payload Too Large", 429: "Too Many Requests", 500: "Internal Server Error",
               501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable",
               504: "Gateway Timeout"}.get(status, "OK")
     lines = [f"HTTP/1.1 {status} {reason}", "Content-Type: application/json",
-             f"Content-Length: {len(body)}", "X-Request-Id: proxy-answer",
+             f"Content-Length: {len(body)}", f"X-Request-Id: {request_id}",
              "Agent-Strace-Contract: 1", "Connection: close"]
     lines += [f"{name}: {value}" for name, value in (headers or {}).items()]
     return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
@@ -386,11 +391,17 @@ class PushCase(unittest.TestCase):
     def collector(self, **kwargs) -> tuple[int, Path]:
         return start_collector(self, **kwargs)
 
-    def proxied(self, decide, **kwargs) -> tuple[FaultProxy, int, Path]:
-        port, storage = self.collector(**kwargs)
+    def proxied(self, decide, *, key=MACHINE_KEY, **kwargs) -> tuple[FaultProxy, int, Path]:
+        port, storage = self.collector(auth_key=key, **kwargs)
         proxy = FaultProxy(self, port, decide)
-        self.save_login(proxy.url)
+        self.save_login(proxy.url, key=key)
         return proxy, port, storage
+
+    def fresh_store(self):
+        """Point the test at a new, empty trace store."""
+        self.traces = Path(tempfile.mkdtemp(prefix="push-traces-", dir=self.root))
+        self.store = TraceStore(self.traces, redact=False)
+        self.ledger_file = self.traces / push.LEDGER_FILE
 
 
 # ---------------------------------------------------------------------------
@@ -708,6 +719,28 @@ class TestSplit(PushCase):
                               r"collector closed the connection on the line with seq 1)")
         self.assertIn("sess-small-01  uploaded", out)
         self.assertNotEqual(self.entry(f"http://127.0.0.1:{port}", "sess-huge-001")["status"], "uploaded")
+
+
+    def test_a_line_that_is_reset_alone_is_sent_once_more_only(self):
+        self.make_session("sess-0001")
+        self.add_events("sess-0001", 1)
+        # The metadata tier keeps key names, so this line stays large.
+        self.store.append_event("sess-0001", TraceEvent(
+            event_type=EventType.TOOL_CALL, timestamp=NOW + 1, session_id="sess-0001", tenant_id="",
+            data={"tool_name": "Write", "input": {f"key_{i:05d}": "v" for i in range(3000)}},
+        ))
+        self.add_events("sess-0001", 1, start=2)
+
+        def decide(seen, length):
+            return "reset" if seen.path == "/events" and length > 30_000 else "forward"
+
+        proxy, _port, _storage = self.proxied(decide)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("not uploaded: the collector closed the connection on the line with seq 2", out)
+        alone = [seen for seen in proxy.events_posts() if seen.seqs() == [2]]
+        self.assertEqual(len(alone), push.ONE_LINE_RESET_ATTEMPTS)
+        self.assertEqual(self.fake.sleeps, [1.0])
 
 
 # ---------------------------------------------------------------------------
@@ -1029,6 +1062,33 @@ class TestConfirmation(PushCase):
         self.assertEqual(self.fake.sleeps, [1])
         self.assert_stored_once(port, "sess-0001", 6)
 
+    def test_lines_that_keep_failing_with_internal_error_fail_their_session(self):
+        self.make_session("sess-0001", 1, started_at=NOW - 60)
+        self.make_session("sess-0002", 2)
+
+        def failing(response):
+            return rewrite_json(response, lambda d: {
+                "accepted": 0, "errors": 1, "refused": [{"line": 1, "seq": 1, "code": "internal_error"}]})
+
+        posts = []
+
+        def decide(seen, _length):
+            # sess-0001 is older, so it goes first: its tries are the first posts.
+            # Without the limit, the try after them would be stored and confirmed.
+            if seen.path == "/events" and len(posts) < push.MAX_ATTEMPTS:
+                posts.append(seen)
+                return ("rewrite", failing)
+            return "forward"
+
+        proxy, _port, _storage = self.proxied(decide)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertEqual(len(posts), push.MAX_ATTEMPTS)
+        self.assertEqual(self.fake.sleeps, [1, 2, 4, 8])
+        self.assertIn("sess-0001  not uploaded: the collector failed to store 1 line 5 times", out)
+        self.assertIn("sess-0002  uploaded", out)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["error"], "internal_error")
+
     def test_a_refusal_without_a_list_stops_its_session(self):
         self.make_session("sess-0001", 4)
         older = http_answer(202, {"accepted": 3, "errors": 1})
@@ -1066,6 +1126,10 @@ class TestConfirmation(PushCase):
         self.make_session("sess-0001", 10)
         proxy, _port, _storage = self.proxied(forward)
         self.assertEqual(self.run_push()[0], 0)
+        ledger = self.ledger()
+        ledger["endpoints"][proxy.url]["sessions"]["sess-0001"]["earlier_rules"] = [
+            {"sanitizer_version": "0", "up_to_seq": 4}]
+        self.ledger_file.write_text(json.dumps(ledger))
         # The same endpoint now has a collector without the session.
         proxy.upstream, _storage = self.collector()
         self.add_events("sess-0001", 2, start=100)
@@ -1076,6 +1140,8 @@ class TestConfirmation(PushCase):
         entry = self.entry(proxy.url, "sess-0001")
         self.assertEqual((entry["status"], entry["confirmed_seq"], entry["confirmed_bytes"]),
                          ("sending", 0, 0))
+        # All of it goes again with these rules, so no earlier rules are left.
+        self.assertNotIn("earlier_rules", entry)
         code, out, err = self.run_push()
         self.assertEqual(code, 0, err)
         self.assertIn("12 events confirmed (12 sent in this run)", out)
@@ -1211,6 +1277,31 @@ class TestMetadataTier(PushCase):
                     {"event_type": "session_start", "timestamp": NOW, "data": {"hook_config": value}},
                     1, "sess-0001", "", push.Counter())
                 self.assertEqual(json.loads(line)["data"]["hook_config"], sent)
+
+    def test_read_keeps_numbers_and_flags_and_omits_the_rest(self):
+        line = push.metadata_tier_event(
+            {"event_type": "tool_result", "timestamp": NOW, "data": {"read": {
+                "summary": [MARKER], "bytes": 5, "start_line": "12", "total_lines": {"x": MARKER},
+                "sha256": "d" * 64, "end_line": None}}},
+            1, "sess-0001", "", push.Counter())
+        self.assertEqual(json.loads(line)["data"]["read"], {
+            "summary": [], "bytes": 5, "start_line": "[OMITTED]", "total_lines": {"x": "[OMITTED]"},
+            "end_line": None})
+        line = push.metadata_tier_event(
+            {"event_type": "tool_result", "timestamp": NOW, "data": {"read": {"summary": True}}},
+            1, "sess-0001", "", push.Counter())
+        self.assertIs(json.loads(line)["data"]["read"]["summary"], True)
+
+    def test_the_notice_and_the_docs_name_every_field_sent_as_recorded(self):
+        as_recorded = hooks._METADATA_KEYS - {hooks.CAPTURE_MODE_KEY, "hook_config"}
+        section = COMMANDS_DOC.read_text(encoding="utf-8").split("### `push`", 1)[1].split("\n### ", 1)[0]
+        notice = " ".join(login.CONSENT_NOTICE.split())
+        for name in sorted(as_recorded):
+            with self.subTest(name=name):
+                self.assertRegex(notice, rf"\b{name}\b")
+                self.assertIn(f"`{name}`", section)
+        for name in push.KEPT_META_FIELDS:
+            self.assertIn(f"`{name}`", section)
 
     def test_kept_attribution_keys_keep_only_strings(self):
         meta = SessionMeta(session_id="sess-0001", started_at=NOW, tenant_id="",
@@ -1575,6 +1666,105 @@ class TestEndpointOrder(PushCase):
         self.assertNotIn(MACHINE_KEY, self.ledger_file.read_text())
 
 
+class TestKeyNeverShown(PushCase):
+    """A collector that echoes the key in every field push prints or stores."""
+
+    def scenarios(self, key):
+        def error(status, code=None, **extra):
+            body = {"error": {"code": code or key, "message": f"refused {key}", "request_id": key, **extra}}
+            return ("answer", http_answer(status, body, request_id=key))
+
+        refused = ("answer", http_answer(202, {"accepted": 0, "errors": 1, "refused": [
+            {"line": 1, "seq": 1, "code": key}]}, request_id=key))
+        internal = ("answer", http_answer(202, {"accepted": 0, "errors": 1, "refused": [
+            {"line": 1, "seq": 1, "code": "internal_error"}]}, request_id=key))
+        as_string = ("answer", http_answer(400, {"error": f"refused {key}"}, request_id=key))
+        return {
+            # name: (path that gets the answer, the answer, how many times, the ledger's error)
+            "refused code": ("/events", refused, None, "refused"),
+            "internal_error request ID": ("/events", internal, None, "internal_error"),
+            "error code on POST /events": ("/events", error(400), None, "http_400"),
+            "error code on a 500": ("/events", error(500), None, "http_500"),
+            "error code on POST /sessions": ("/sessions", error(409), None, "http_409"),
+            "error code on GET": ("GET", error(400), None, "http_400"),
+            "error as a string": ("/sessions", as_string, None, "http_400"),
+            "message on a 503": ("/events", error(503, "unavailable", retry_after=1), 2, None),
+            "message on a 413": ("/events", error(413, "payload_too_large"), None, "payload_too_large"),
+            "message on a 401": ("/sessions", error(401, "unauthorized"), None, "stop"),
+        }
+
+    def run_scenario(self, key, name, path, answer, times):
+        self.fresh_store()
+        self.make_session("sess-0001", 1)
+        answered = []
+
+        def decide(seen, _length):
+            if (seen.method == "GET" if path == "GET" else seen.method == "POST" and seen.path == path):
+                if times is None or len(answered) < times:
+                    answered.append(seen)
+                    return answer
+            return "forward"
+
+        proxy, _port, _storage = self.proxied(decide, key=key)
+        code, out, err = self.run_push()
+        self.assertTrue(answered, name)
+        ledger = self.ledger_file.read_text() if self.ledger_file.exists() else ""
+        return proxy, code, out, err, ledger
+
+    def check(self, key, filtered):
+        for name, (path, answer, times, kept) in self.scenarios(key).items():
+            with self.subTest(key=key, scenario=name, output_filter=filtered):
+                proxy, code, out, err, ledger = self.run_scenario(key, name, path, answer, times)
+                for where, text in (("stdout", out), ("stderr", err), ("ledger", ledger)):
+                    self.assertNotIn(key, text, where)
+                self.assertIn("[redacted]", out + err)
+                if kept == "stop":
+                    self.assertEqual(code, 1)
+                    self.assertIn("refused this machine's key", err)
+                elif kept is not None:
+                    self.assertEqual(self.entry(proxy.url, "sess-0001")["error"], kept)
+                else:
+                    self.assertEqual(code, 0, err)
+
+    def test_no_answer_field_shows_the_key(self):
+        for key in (PLAIN_KEY, LOWER_KEY):
+            self.check(key, filtered=True)
+
+    def test_each_message_redacts_the_key_where_it_is_made(self):
+        # The output filter is the last guard; without it, no message may hold the key either.
+        with mock.patch.object(push, "_redact_output", lambda text, secrets: text):
+            for key in (PLAIN_KEY, LOWER_KEY):
+                self.check(key, filtered=False)
+
+    def test_show_and_the_dry_run_never_show_the_key(self):
+        for key in (PLAIN_KEY, LOWER_KEY):
+            self.make_session("sess-0001", 1)
+            self.save_login("http://127.0.0.1:9", key=key)
+            with no_network():
+                code, out, err = self.run_push("--dry-run", "--show")
+            self.assertEqual(code, 0)
+            self.assertNotIn(key, out + err)
+
+    def test_the_output_filter_replaces_only_the_key(self):
+        text = f"x {PLAIN_KEY} /home/dev/fast_api ast_like_text {PLAIN_KEY}"
+        self.assertEqual(push._redact_output(text, frozenset({PLAIN_KEY, ""})),
+                         "x [redacted] /home/dev/fast_api ast_like_text [redacted]")
+        stream = io.StringIO()
+        filtered = push._Redacting(stream)
+        filtered.secrets = frozenset({LOWER_KEY})
+        filtered.write(f"key {LOWER_KEY}\n")
+        self.assertEqual(stream.getvalue(), "key [redacted]\n")
+
+    def test_push_writes_through_the_filter(self):
+        self.make_session("sess-0001", 1)
+        port, _storage = self.collector(auth_key=PLAIN_KEY)
+        self.save_login(f"http://127.0.0.1:{port}", key=PLAIN_KEY)
+        with mock.patch.object(push, "_push_one", lambda *a: (False, f"not uploaded: {PLAIN_KEY}")):
+            code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  not uploaded: [redacted]", out)
+
+
 def stored_meta_or_none(port, session_id):
     try:
         return stored_meta(port, session_id)
@@ -1613,6 +1803,28 @@ class TestProjects(PushCase):
         self.save_login(f"http://127.0.0.1:{port}", projects={str(self.root): {"upload": True}})
         self.assertEqual(self.run_push()[0], 0)
         self.assertIsNotNone(stored_meta_or_none(port, "sess-0001"))
+
+    def test_a_relative_working_directory_belongs_to_the_stores_directory(self):
+        self.make_session("sess-0001", 1, project="src/app")
+        port, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{port}",
+                        projects={str(self.root): {"upload": True}, "src/app": {"upload": False}})
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIsNotNone(stored_meta_or_none(port, "sess-0001"))
+
+    def test_a_choice_that_is_not_true_or_false_is_not_called_unlisted(self):
+        self.make_session("sess-yes-001", 1)
+        self.make_session("sess-bare-01", 1, project=str(self.root / "src" / "bare"))
+        port, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{port}", projects={
+            self.project: {"upload": "yes"}, str(self.root / "src" / "bare"): True})
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 0)
+        self.assertIn("Not sent: 2 sessions in projects whose choice is not true or false "
+                      "(run agent-strace login to choose).", out)
+        self.assertNotIn("has not listed", out)
+        self.assertIsNone(stored_meta_or_none(port, "sess-yes-001"))
 
 
 # ---------------------------------------------------------------------------
@@ -1712,6 +1924,100 @@ class TestLedger(PushCase):
         self.assertEqual(code, 1)
         self.assertIn("sess-0001  not sent: the ledger says it was sent with another tier", out)
         self.assertIsNone(stored_meta_or_none(port, "sess-0001"))
+
+    def test_an_unchanged_session_from_earlier_rules_is_up_to_date(self):
+        self.make_session("sess-0001", 3)
+        proxy, _port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        # Earlier rules made another digest of the same metadata.
+        ledger = self.ledger()
+        ledger["endpoints"][proxy.url]["sessions"]["sess-0001"]["meta_sha256"] = "f" * 64
+        self.ledger_file.write_text(json.dumps(ledger))
+        proxy.seen.clear()
+        with mock.patch.object(push, "METADATA_RULES_VERSION", "2"):
+            code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(proxy.seen, [])
+        self.assertIn("Done: 0 uploaded, 1 up to date, 0 not uploaded.", out)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["sanitizer_version"], "1")
+
+    def test_new_lines_after_earlier_rules_go_with_these_and_the_ledger_says_so(self):
+        self.make_session("sess-0001", 10)
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        self.add_events("sess-0001", 2, start=100)
+        proxy.seen.clear()
+        with mock.patch.object(push, "METADATA_RULES_VERSION", "2"):
+            code, out, err = self.run_push()
+            self.add_events("sess-0001", 1, start=200)
+            self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([seen.seqs() for seen in proxy.events_posts()], [[11, 12], [13]])
+        entry = self.entry(proxy.url, "sess-0001")
+        self.assertEqual((entry["status"], entry["sanitizer_version"], entry["confirmed_seq"]),
+                         ("uploaded", "2", 13))
+        self.assertEqual(entry["earlier_rules"], [{"sanitizer_version": "1", "up_to_seq": 10}])
+        self.assert_stored_once(port, "sess-0001", 13)
+
+    def test_only_usable_earlier_rules_are_read(self):
+        entry = {"earlier_rules": [{"sanitizer_version": "1", "up_to_seq": 3, "note": "x"}, "junk",
+                                   {"sanitizer_version": 2, "up_to_seq": 1},
+                                   {"sanitizer_version": "2", "up_to_seq": -1}]}
+        self.assertEqual(push.earlier_rules(entry), [{"sanitizer_version": "1", "up_to_seq": 3}])
+        self.assertEqual(push.earlier_rules({"earlier_rules": "1"}), [])
+        self.assertEqual(push.earlier_rules(None), [])
+
+    def test_only_a_lower_version_number_is_earlier(self):
+        with mock.patch.object(push, "METADATA_RULES_VERSION", "3"):
+            for version, older in (("2", True), ("0", True), ("3", False), ("10", False),
+                                   ("02", True), ("tag-1", False), ("", False), ("\u00b2", False),
+                                   ("1" * 5000, False), ("1\n", False)):
+                with self.subTest(version=version[:12]):
+                    self.assertIs(push._older_rules(version), older)
+
+    def test_a_session_from_newer_rules_gets_nothing_more(self):
+        self.make_session("sess-0001", 3)
+        self.make_session("sess-0002", 3)
+        proxy, _port, _storage = self.proxied(forward)
+        with mock.patch.object(push, "METADATA_RULES_VERSION", "2"):
+            self.assertEqual(self.run_push()[0], 0)
+        # Unchanged, it is up to date; with new lines, they are not sent.
+        self.add_events("sess-0002", 1, start=100)
+        proxy.seen.clear()
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertEqual(proxy.seen, [])
+        self.assertIn("Done: 0 uploaded, 1 up to date, 1 not uploaded.", out)
+        self.assertIn("sess-0002  not sent: it was sent with metadata rules 2, newer than these; "
+                      "upgrade agent-strace", out)
+
+    def test_a_collector_that_lost_an_unchanged_session_gets_it_once_the_ledger_is_gone(self):
+        self.make_session("sess-0001", 4)
+        proxy, _port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        proxy.upstream, _storage = self.collector()
+        # Unchanged: push does not ask the collector again.
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 0)
+        self.assertIn("1 up to date", out)
+        self.assertIsNone(stored_meta_or_none(proxy.upstream, "sess-0001"))
+        self.ledger_file.unlink()
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assert_stored_once(proxy.upstream, "sess-0001", 4)
+
+    def test_the_ledger_keeps_only_public_error_codes(self):
+        manifest = json.loads((REPO / "examples" / "collector-contract" / "v1" / "manifest.json").read_text())
+        self.assertEqual(push.PUBLIC_ERROR_CODES, frozenset(manifest["error_codes"]))
+        for code, kept in (("invalid_request", "invalid_request"), ("made_up_code", "http_400")):
+            with self.subTest(code=code):
+                self.fresh_store()
+                self.make_session("sess-0001", 1)
+                answer = http_answer(400, {"error": {"code": code, "message": "no", "request_id": "r"}})
+                proxy, _port, _storage = self.proxied(
+                    lambda seen, _n, answer=answer: ("answer", answer) if seen.path == "/events" else "forward")
+                self.assertEqual(self.run_push()[0], 1)
+                self.assertEqual(self.entry(proxy.url, "sess-0001")["error"], kept)
 
     def test_progress_is_kept_per_endpoint(self):
         self.make_session("sess-0001", 3)

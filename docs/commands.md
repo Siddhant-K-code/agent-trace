@@ -1377,25 +1377,43 @@ project is the working directory the session recorded, as `login` lists it.
 A project turned off at `login`, or one that `login` has not listed, such as
 one with no session in the 30 days before `login`, sends nothing; `push`
 says how many sessions it left out for each reason. To choose for a project
-`login` has not listed, run `login` again.
+`login` has not listed, run `login` again. A project whose `upload` in
+`push.json` is neither `true` nor `false` sends nothing either, and is
+counted apart.
 
-**What is sent: the metadata tier.** Event types, timing, IDs, tool names,
-models and token counts. Every other value in an event's `data` becomes
-`[OMITTED]`, as with `hook --metadata-only`; an object keeps only its key
-names and a list becomes empty. On top of that, `push`:
+**What is sent: the metadata tier.** Exactly this, and the two fields
+`push` adds below:
 
-- drops `read.sha256`, since a hash can confirm a guessed file;
-- turns the `path` and `digest` of each `hook_config` file of a session start
-  into `[OMITTED]`, for the same reason, and keeps whether an agent-strace hook
-  is in it;
-- leaves out the session's `command`, `tickets`, `team` and `workspace_id`;
-- turns each value in `attribution` into `[OMITTED]` by the same rule, such as
-  the working directory, the OS user and the git author, except the strings
-  `agent_provider` and `agent_version`;
-- leaves out `prev_hash`, since the collector chains the lines it stores, and
-  any event or session field this version does not know.
+- Of each session, for `POST /sessions`: `session_id`, `started_at`,
+  `ended_at`, `agent_name`, `tool_calls`, `llm_requests`, `errors`,
+  `total_tokens`, `total_duration_ms`, `parent_session_id`,
+  `parent_event_id`, `depth`, `trace_id`, `parent_span_id`, `trace_flags`,
+  `redacted`, `tenant_id` and `conversation_id`, as recorded. In
+  `attribution`, `agent_provider` and `agent_version` go as recorded when
+  they are strings, and every other value goes by the rule below: the working
+  directory, the OS user and the git author become `[OMITTED]`, and a number
+  such as a process ID goes as recorded. `command`, `tickets`, `team`,
+  `workspace_id` and fields this version does not know are left out.
+- Of each event, for `POST /events`: `event_type`, `timestamp`, `event_id`,
+  `parent_id`, `duration_ms` and `redacted`, the session's `session_id` and
+  `tenant_id`, and `seq`. In `data`, these keys go as recorded, as with
+  `hook --metadata-only`: `mode`, `provider`, `source`, `model`,
+  `permission_mode`, `redaction`, `tool_name`, `tool_use_id`, `turn_id`,
+  `hook_event`, `hook_event_name`, `stop_reason`, `reason`, `status`,
+  `duration_ms`, `agent_id`, `agent_type`, `agent_name`, `child_session_id`,
+  `child_link`, `token_usage`, `input_tokens`, `output_tokens` and
+  `total_tokens`, with `capture: "metadata-only"` added. Every value in `read`
+  and in each `hook_config` file goes by the rule below, so `read` keeps its
+  numbers and the `summary` flag, and a hook settings file keeps whether an
+  agent-strace hook is in it. `read.sha256` is left out, since a hash can
+  confirm a guessed file, and so is `prev_hash`, since the collector chains the
+  lines it stores, and any event field this version does not know.
+- The rule for every other value: a number, `true`, `false` or `null` goes as
+  recorded; a string becomes `[OMITTED]`, and an empty one stays empty; an
+  object keeps only its key names, each with `[OMITTED]`; a list becomes
+  empty.
 
-The session also carries `upload_tier: "metadata"` and `local_chain_ok`, the
+`push` adds `upload_tier: "metadata"` to the session, and `local_chain_ok`, the
 result of [`verify`](#verify) on the full lines of `events.ndjson` as `push`
 read them (see
 [Session fields](collector-contract.md#session-fields)). Nothing in the trace
@@ -1446,7 +1464,8 @@ format.
   splits the batch in two halves and sends each at once. Python's HTTP client
   sends the whole body before it reads the answer, so a collector that
   refuses a body over its limit can look like a reset instead of a 413. A
-  one-line batch that still gets one fails that session.
+  one-line batch that gets a reset is sent once more; a second reset, or a
+  413, fails that session.
 - Lines refused with `internal_error` are sent again alone, with the same
   backoff. Any other [refusal code](collector-contract.md#refusal-codes), or a
   refusal the answer does not list, fails the session: that line is not
@@ -1456,9 +1475,23 @@ format.
 
 One session that fails does not stop the others. A failed session stays
 `sending` in the ledger with its error code, and the next run sends it again.
-When the collector has fewer events, or a lower `max_seq`, than the local file,
-it has lost lines it confirmed before: the ledger forgets what it confirmed,
-and the next run sends the whole session again.
+
+**When the collector lost a session.** `push` reads the collector's counts
+only for a session it sends: one with new lines or new metadata. When the
+collector then has fewer events, or a lower `max_seq`, than the local file,
+the ledger forgets what it confirmed, and the next run sends the whole
+session. An uploaded session that has not changed is not checked again, so a
+collector that lost it gets it back only once it changes. To send every
+session again, delete `push-ledger.json` in the trace store: the collector
+stores each (`session_id`, `seq`) once, so nothing is stored twice.
+
+**When the metadata rules change.** The ledger records the version of the
+rules each session went with. After an upgrade that changes them, an
+uploaded session with no new lines stays up to date. A session's new lines go
+with the new rules: the collector keeps the first copy of each `seq`, so the
+lines it has cannot be replaced. The ledger's `earlier_rules` records up to
+which `seq` the earlier version went. A session sent with rules newer than
+this version knows is not sent.
 
 **Endpoint.** The first of these wins: `--endpoint`, then
 `AGENT_STRACE_PUSH_ENDPOINT`, then `push.endpoint` in the config file of the
@@ -1484,7 +1517,11 @@ block of `key: value` lines with the URL on the `endpoint:` line (YAML).
 `push:` with nothing, `null`, `~` or `{}` after it names no endpoint.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
-streaming. Without a key in `push.json` it makes no network request. It never
+streaming. Without a key in `push.json` it makes no network request. Text from
+the collector that `push` shows is one line of at most 200 characters, with
+the key and any text in a key's shape as `[redacted]`, and `push` never
+prints the key. The ledger keeps a collector's error code only when it is a
+[public code](collector-contract.md#codes), and otherwise `http_<status>`. It never
 follows a redirect, sends `Agent-Strace-Contract: 1`, and uses no proxy for an
 `http` endpoint, as `login` does.
 
