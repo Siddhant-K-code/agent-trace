@@ -1215,6 +1215,12 @@ class _Redacting:
         self.stream.flush()
 
 
+_REFUSED_EVERY_SESSION = (
+    "The collector answered HTTP 403 to every session in this run, "
+    "so this machine's key may not be allowed to send to it.\n"
+)
+
+
 def _key_refused(answer: _Answer) -> PushError:
     return PushError(
         f"the collector refused this machine's key: {answer.describe()}. "
@@ -1229,6 +1235,8 @@ class Uploader:
         self.client = client
         self.waiter = _Waiter(clock, err)
         self.counts_checked = False
+        # Sessions a 403 failed in this run; each 403 ends its session.
+        self.refused_for_key = 0
 
     # -- requests ------------------------------------------------------------
 
@@ -1284,6 +1292,7 @@ class Uploader:
         if answer.status == 401:
             raise _key_refused(answer)
         if answer.status == 403:
+            self.refused_for_key += 1
             raise _SessionFailed(answer.public_code(),
                                  f"the collector refused this session for this key: {answer.describe()}")
         if 300 <= answer.status < 400:
@@ -1801,6 +1810,10 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
                 f"{failed + not_sent} not uploaded.\n"
             )
             _summary_tail(selection, out)
+            if (uploader.refused_for_key and uploader.refused_for_key == failed
+                    and not (uploaded or selection.up_to_date or not_sent)):
+                # Every session in the run got a 403, as with a key that may not send at all.
+                out.write(_REFUSED_EVERY_SESSION)
             return 0 if failed + not_sent == 0 else 1
     except KeyboardInterrupt:
         out.write("\n")
