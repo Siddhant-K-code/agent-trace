@@ -108,3 +108,7 @@ Each follow-up removes the mark from its fixtures.
 - The contract and its fixtures change together. A test fails when the error
   codes in the doc, the manifest and the server disagree, or when the doc
   leaves out a fixture.
+- `agent-strace server` does not offer sign-in, so the `device-sign-in`
+  fixtures run only against a fake receiver in
+  `tests/test_collector_contract.py`. That shows the fixtures and the runner
+  agree; a receiver that offers sign-in has to run them itself.
