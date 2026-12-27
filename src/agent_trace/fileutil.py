@@ -17,9 +17,10 @@ trusted, such as ``/tmp`` and ``/var`` on macOS.  A cloned repository or an
 unpacked archive creates links owned by the current user, so those are never
 trusted.
 
-``split_lf_lines`` splits JSON Lines text at LF only. ``str.splitlines`` also
-splits at U+2028, U+2029 and U+0085, which JSON allows raw inside a string, so
-it can cut one record in two.
+``split_lf_lines`` splits JSON Lines text, and recorded diffs and patches, at
+LF only. ``str.splitlines`` also splits at U+2028, U+2029 and U+0085, which JSON
+allows raw inside a string, so it can cut one record in two. A form feed or one
+of those inside a source line would cut a diff row in two the same way.
 """
 
 from __future__ import annotations
@@ -350,7 +351,7 @@ def fsync_directory(path: str | Path) -> None:
 
 
 def split_lf_lines(text: str) -> list[str]:
-    """Split JSON Lines text at LF only, for any reader of JSON Lines.
+    """Split text at LF only: JSON Lines, and recorded diffs and patches.
 
     Each line loses one trailing CR, so CRLF text gives the same lines as LF
     text. A final LF does not add an empty line, so ``""`` gives ``[]`` and

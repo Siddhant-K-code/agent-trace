@@ -57,6 +57,10 @@ class TestAssertionChanges(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertIsNone(_pytest(**args))
 
+    def test_context_line_with_a_form_feed(self):
+        diff = REMOVE.replace("-77,2 +77", "-76,3 +76,2").replace("@@ def test_log():\n", "@@\n \f\n")
+        self.assertEqual(_pytest(diff), "removed")
+
     def test_pytest_class_and_parameter_ids_still_need_the_exact_failing_frame(self):
         for node in ("TestLog::test_log", "test_log[empty]", "TestLog::test_log[empty input]"):
             with self.subTest(node=node):

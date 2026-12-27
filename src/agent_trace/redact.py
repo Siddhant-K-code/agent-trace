@@ -25,6 +25,8 @@ Patterns detected:
   - Basic-auth URLs, JWTs, and hex strings of 40 or more characters
   - URL parameters with a sensitive key name, such as ?api_key=* or
     ;password=* in a JDBC URL
+  - Tokens with nothing between them, as when two keys are printed
+    together: each gets its own marker
   - Headers with a sensitive name in a command, such as curl -H "x-api-key: *"
   - Values of assignments whose name ends in a sensitive key name, such as
     DATABASE_PASSWORD=* in a .env file, export GITHUB_TOKEN=* or
@@ -35,10 +37,12 @@ Works on nested dicts and lists. Redacts values, not keys.
 
 from __future__ import annotations
 
+import bisect
+import functools
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 REDACTED = "[REDACTED]"
 
@@ -92,39 +96,115 @@ def redaction_marker(kind: str) -> str:
     return f"[REDACTED:{kind}]"
 
 
+def _spliced(text: str, start: int, end: int, spans, marker: str) -> str:
+    """Return text from start to end with each of spans replaced by marker."""
+    parts = []
+    last = start
+    for begin, stop in spans:
+        parts += (text[last:begin], marker)
+        last = stop
+    parts.append(text[last:end])
+    return "".join(parts)
+
+
+def _hide_from_replace(replace, kind: str):
+    """Return the hide function of a pattern that gives a replace function.
+
+    The replacement is the match with markers in place of what they hide.
+    One that is not hides the whole match.
+    """
+    marker = redaction_marker(kind)
+
+    def hide(match: re.Match[str]) -> tuple[tuple[int, int], ...]:
+        whole = match.group(0)
+        replaced = replace(match, marker)
+        if replaced == whole:
+            return ()
+        parts = replaced.split(marker)
+        start, end = match.span()
+        head, tail = parts[0], parts[-1]
+        if len(parts) < 2 or len(head) + len(tail) > len(whole):
+            return ((start, end),)
+        if not (whole.startswith(head) and whole.endswith(tail)):
+            return ((start, end),)
+        spans = []
+        pos = start + len(head)
+        for part in parts[1:-1]:
+            found = match.string.find(part, pos + 1, end - len(tail))
+            if found < 0:
+                return ((start, end),)
+            spans.append((pos, found))
+            pos = found + len(part)
+        spans.append((pos, end - len(tail)))
+        return tuple(spans)
+
+    return hide
+
+
+def _replace_from_hide(hide):
+    """Return the replace function of a pattern that gives a hide function."""
+
+    def replace(match: re.Match[str], marker: str) -> str:
+        return _spliced(match.string, match.start(), match.end(), hide(match), marker)
+
+    return replace
+
+
 @dataclass(frozen=True)
 class SecretPattern:
-    """A secret regex and how to replace its matches.
+    """A secret regex and what it hides in each match.
 
-    ``literal`` skips the regex when the value lacks that text. ``replace``
-    builds the replacement for one match. It returns the match unchanged
-    when the match holds no secret.
+    ``literal`` skips the regex when the value lacks that text. ``hide``
+    returns the spans of one match that the marker replaces, in order, as
+    offsets in the whole string: none when the match holds no secret.
+    Without it, the marker replaces the whole match. ``starts`` lists the
+    texts that every match starts with, for a pattern that matches one
+    token: the scan for tokens next to each other finds tokens by them.
+
+    ``replace`` is the form before ``hide``: it builds the replacement for
+    one match from the marker. A pattern can give either one, and gets the
+    other from it.
     """
 
     kind: str
     pattern: re.Pattern[str]
     literal: str = ""
     replace: Callable[[re.Match[str], str], str] | None = None
+    hide: Callable[[re.Match[str]], tuple[tuple[int, int], ...]] | None = None
+    starts: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.hide is None and self.replace is not None:
+            object.__setattr__(self, "hide", _hide_from_replace(self.replace, self.kind))
+        elif self.replace is None and self.hide is not None:
+            object.__setattr__(self, "replace", _replace_from_hide(self.hide))
 
     def found_in(self, value: str) -> bool:
         if self.literal and self.literal not in value:
             return False
-        if self.replace is None:
+        if self.hide is None:
             return self.pattern.search(value) is not None
-        marker = redaction_marker(self.kind)
-        return any(
-            self.replace(match, marker) != match.group(0)
-            for match in self.pattern.finditer(value)
-        )
+        return any(self.hide(match) for match in self.pattern.finditer(value))
+
+    def hidden(self, value: str) -> list[tuple[int, int]]:
+        """Return the spans of value that redact replaces, in order."""
+        if self.literal and self.literal not in value:
+            return []
+        if self.hide is None:
+            return [match.span() for match in self.pattern.finditer(value)]
+        return [span for match in self.pattern.finditer(value) for span in self.hide(match)]
 
     def redact(self, value: str) -> str:
         if self.literal and self.literal not in value:
             return value
         marker = redaction_marker(self.kind)
-        replace = self.replace
-        if replace is None:
+        hide = self.hide
+        if hide is None:
             return self.pattern.sub(marker, value)
-        return self.pattern.sub(lambda match: replace(match, marker), value)
+        return self.pattern.sub(
+            lambda match: _spliced(match.string, match.start(), match.end(), hide(match), marker),
+            value,
+        )
 
 
 # A PEM label is words of uppercase letters and digits that end in PRIVATE
@@ -194,13 +274,12 @@ def _pem_body_end(text: str, pos: int, end: int) -> int:
         pos = line.end()
 
 
-def _replace_private_key(match: re.Match[str], marker: str) -> str:
+def _private_key_hidden(match: re.Match[str]) -> tuple[tuple[int, int], ...]:
     if match.group("end") is not None:
-        return marker
+        return (match.span(),)
     # No END line before the next BEGIN line: redact the key body and keep
     # the rest.
-    body_end = _pem_body_end(match.string, match.end("head"), match.end())
-    return marker + match.string[body_end : match.end()]
+    return ((match.start(), _pem_body_end(match.string, match.end("head"), match.end())),)
 
 
 _PEM_END_LINE = re.compile(r"-----END " + _PEM_LABEL + r"-----")
@@ -333,18 +412,14 @@ class _KeyTailPattern(SecretPattern):
     def found_in(self, value: str) -> bool:
         return next(_pem_tails(value), None) is not None
 
+    def hidden(self, value: str) -> list[tuple[int, int]]:
+        return list(_pem_tails(value))
+
     def redact(self, value: str) -> str:
-        marker = redaction_marker(self.kind)
-        parts = []
-        last = 0
-        for start, end in _pem_tails(value):
-            parts.append(value[last:start])
-            parts.append(marker)
-            last = end
-        if not parts:
+        spans = self.hidden(value)
+        if not spans:
             return value
-        parts.append(value[last:])
-        return "".join(parts)
+        return _spliced(value, 0, len(value), spans, redaction_marker(self.kind))
 
 
 # Each match takes the rest of its run, so the scan never starts again
@@ -356,11 +431,11 @@ _JWT = re.compile(
 )
 
 
-def _replace_jwt(match: re.Match[str], marker: str) -> str:
-    return marker if match.group(1) is not None else match.group(0)
+def _jwt_hidden(match: re.Match[str]) -> tuple[tuple[int, int], ...]:
+    return (match.span(),) if match.group(1) is not None else ()
 
 
-# The match starts at the start of the scheme run. The replace function
+# The match starts at the start of the scheme run. The hide function
 # redacts only when a URL scheme can start inside that run: an ASCII letter
 # at a word boundary, or an ASCII letter after "+", "." or "-". The user name
 # can be empty, as in the rediss://:password@host URLs of Redis.
@@ -371,15 +446,22 @@ _WORD_CHAR = re.compile(r"\w")
 _INNER_SCHEME_START = re.compile(r"[+.-][a-zA-Z]")
 
 
-def _replace_basic_auth(match: re.Match[str], marker: str) -> str:
+def _basic_auth_hidden(match: re.Match[str]) -> tuple[tuple[int, int], ...]:
     run = match.group(1)
     start = match.start()
     at_boundary = start == 0 or not _WORD_CHAR.match(match.string, start - 1)
     if (run[0].isascii() and run[0].isalpha() and at_boundary) or (
         _INNER_SCHEME_START.search(run)
     ):
-        return f"{run}://{marker}@"
-    return match.group(0)
+        # The user name and the password, between "://" and "@". Its own
+        # marker there stands for them already, so it hides nothing.
+        begin, end = match.end(1) + 3, match.end() - 1
+        if match.string[begin:end] != _BASIC_AUTH_MARKER:
+            return ((begin, end),)
+    return ()
+
+
+_BASIC_AUTH_MARKER = redaction_marker("basic-auth")
 
 
 # SQL Server puts a value with ";", a space or a quote in braces, where "}}" is
@@ -406,10 +488,11 @@ _SEMICOLON_VALUE = re.compile(_BRACED + r"[^;&\\]*|" + _SEMICOLON_PLAIN.pattern)
 _MARKER = re.compile(r"\[REDACTED:[a-z-]+\]")
 
 
-def _replace_url_parameters(match: re.Match[str], marker: str) -> str:
+def _url_parameters_hidden(match: re.Match[str]) -> tuple[tuple[int, int], ...]:
     url = match.group(0)
-    parts: list[str] = []
-    last = pos = 0
+    offset = match.start()
+    spans: list[tuple[int, int]] = []
+    pos = 0
     close = url.find("}")
     while parameter := _URL_PARAMETER.search(url, pos):
         # Go on right after the "=": the value of a parameter that is not
@@ -429,9 +512,9 @@ def _replace_url_parameters(match: re.Match[str], marker: str) -> str:
         value = values.match(url, pos)
         if value is None or _MARKER.fullmatch(value.group(0)):
             continue
-        parts += (url[last:pos], marker)
-        last = pos = value.end()
-    return "".join(parts) + url[last:]
+        spans.append((offset + pos, offset + value.end()))
+        pos = value.end()
+    return tuple(spans)
 
 
 # A header in a command, as in curl -H "Name: value" or wget --header='Name:
@@ -453,12 +536,12 @@ _NO_HEADER_SECRET = re.compile(
 )
 
 
-def _replace_header_option(match: re.Match[str], marker: str) -> str:
+def _header_option_hidden(match: re.Match[str]) -> tuple[tuple[int, int], ...]:
     if not _is_sensitive_key(match.group("name")) or _NO_HEADER_SECRET.fullmatch(
         match.group("value")
     ):
-        return match.group(0)
-    return match.group("head") + marker
+        return ()
+    return ((match.end("head"), match.end()),)
 
 
 def _last_word(key: str) -> str:
@@ -961,24 +1044,25 @@ class _AssignmentPattern(SecretPattern):
     def found_in(self, value: str) -> bool:
         return next(self._spans(value), None) is not None
 
-    def redact(self, value: str) -> str:
-        marker = redaction_marker(self.kind)
-        parts = []
-        last = 0
-        for start, end in self._spans(value):
-            parts += (value[last:start], marker)
-            last = end
-        if not parts:
-            return value
-        parts.append(value[last:])
-        return "".join(parts)
+    def hidden(self, value: str) -> list[tuple[int, int]]:
+        return list(self._spans(value))
 
+    def redact(self, value: str) -> str:
+        spans = self.hidden(value)
+        if not spans:
+            return value
+        return _spliced(value, 0, len(value), spans, redaction_marker(self.kind))
+
+
+# The scan for tokens next to each other reads hex strings on their own:
+# they have no prefix.
+_HEX_TOKEN = SecretPattern("hex-token", re.compile(r"[0-9a-f]{40,}"))
 
 # Regex patterns that match secret-looking values. Order matters: each one
 # runs on the output of the one before. tests/fixtures/redact/secret-patterns.json
 # lists each one with its cases for other implementations: change it with them.
 SECRET_PATTERNS = [
-    SecretPattern("private-key", _PRIVATE_KEY, replace=_replace_private_key),
+    SecretPattern("private-key", _PRIVATE_KEY, hide=_private_key_hidden),
     # Runs after the BEGIN pattern, so every END line left has no BEGIN line.
     _KeyTailPattern("private-key", _PEM_END_LINE),
     # Provider keys with a left boundary. They run before the patterns
@@ -988,10 +1072,12 @@ SECRET_PATTERNS = [
     # A letter, digit or "_" before the prefix stops a match. A "-" stops it
     # only before the short prefixes AIza, npm_, hf_, ASIA, hvs., hvb., hvr.,
     # xapp-, xwfp-, xoxe and SG.: the longer ones match after "-", as in
-    # x-sk_live_ or a removed diff line.
+    # x-sk_live_ or a removed diff line. A token right after another token
+    # is found by the scan for tokens next to each other (_token_runs).
     SecretPattern(
         "stripe-key",
         re.compile(r"[rs]k_(?<![A-Za-z0-9_][rs]k_)(?:live|test)_[0-9A-Za-z]{24,}"),
+        starts=("sk_live_", "sk_test_", "rk_live_", "rk_test_"),
     ),
     # Stripe documents only the sk_org prefix of organization keys, so one
     # short segment such as live_ may come before the body.
@@ -1000,15 +1086,18 @@ SECRET_PATTERNS = [
         re.compile(
             r"sk_org_(?<![A-Za-z0-9_]sk_org_)(?:[0-9A-Za-z]{1,10}_)?[0-9A-Za-z]{24,}"
         ),
+        starts=("sk_org_",),
     ),
     # Some webhook secrets are base64, so "+", "/" and "=" are part of them.
     SecretPattern(
         "stripe-webhook-secret",
         re.compile(r"whsec_(?<![A-Za-z0-9_]whsec_)[0-9A-Za-z+/]{32,}={0,2}"),
+        starts=("whsec_",),
     ),
     SecretPattern(
         "google-api-key",
         re.compile(r"AIza(?<![A-Za-z0-9_-]AIza)[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])"),
+        starts=("AIza",),
     ),
     # The prefixes in GitLab's token prefix table. "-" may come before them
     # so instance prefixes such as acme-glpat- match. CI/CD job tokens can be
@@ -1021,28 +1110,40 @@ SECRET_PATTERNS = [
             r"(?:eyJ[0-9A-Za-z_-]{10,}\.eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{20,}"
             r"|[0-9A-Za-z_-]{20,}(?:(?:\.[0-9a-z]{2})?\.[0-9a-z]{9}(?![0-9A-Za-z_]))?)"
         ),
+        starts=tuple(
+            "gl" + kind + "-"
+            for kind in (
+                "pat", "ptt", "dt", "rt", "rtr", "rct", "cbt", "ft", "imt", "agent",
+                "oas", "soat", "ffct", "wt",
+            )
+        ),
     ),
     SecretPattern(
         "npm-token",
         re.compile(r"npm_(?<![A-Za-z0-9_-]npm_)[0-9A-Za-z]{36}(?![0-9A-Za-z])"),
+        starts=("npm_",),
     ),
     SecretPattern(
         "huggingface-token",
         re.compile(r"hf_(?<![A-Za-z0-9_-]hf_)[0-9A-Za-z]{30,}"),
+        starts=("hf_",),
     ),
     SecretPattern(
         "docker-token",
         re.compile(
             r"dckr_(?<![A-Za-z0-9_]dckr_)(?:pat_[A-Za-z0-9_-]{27}|oat_[A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])"
         ),
+        starts=("dckr_pat_", "dckr_oat_"),
     ),
     SecretPattern(
         "aws-access-key",
         re.compile(r"ASIA(?<![A-Za-z0-9_-]ASIA)[0-9A-Z]{16}"),
+        starts=("ASIA",),
     ),
     SecretPattern(
         "vault-token",
         re.compile(r"hv(?<![A-Za-z0-9_-]hv)[sbr]\.[A-Za-z0-9_-]{24,}"),
+        starts=("hvs.", "hvb.", "hvr."),
     ),
     # Slack app-level, workflow, rotating app-level (xoxe.xapp-) and refresh
     # (xoxe-) tokens. All but the workflow ones need a digit after the prefix,
@@ -1053,18 +1154,22 @@ SECRET_PATTERNS = [
         re.compile(
             r"xoxe(?<![A-Za-z0-9_-]xoxe)(?:\.xapp)?-[0-9]-[A-Za-z0-9-]{20,}"
         ),
+        starts=("xoxe-", "xoxe.xapp-"),
     ),
     SecretPattern(
         "slack-token",
         re.compile(r"xapp-(?<![A-Za-z0-9_-]xapp-)[0-9]-[A-Za-z0-9-]{20,}"),
+        starts=("xapp-",),
     ),
     SecretPattern(
         "slack-token",
         re.compile(r"xwfp-(?<![A-Za-z0-9_-]xwfp-)[A-Za-z0-9-]{20,}"),
+        starts=("xwfp-",),
     ),
     SecretPattern(
         "pypi-token",
         re.compile(r"pypi-(?<![A-Za-z0-9_]pypi-)AgE[0-9A-Za-z_-]{50,}"),
+        starts=("pypi-AgE",),
     ),
     SecretPattern(
         "sendgrid-key",
@@ -1072,41 +1177,732 @@ SECRET_PATTERNS = [
             r"SG(?<![A-Za-z0-9_-]SG)\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"
         ),
         literal="SG.",
+        starts=("SG.",),
     ),
-    SecretPattern("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
+    SecretPattern(
+        "anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"), starts=("sk-ant-",)
+    ),
     # The lookbehind sits after "sk-" so the regex keeps its literal prefix.
     SecretPattern(
         "openai-key",
         re.compile(
             r"sk-(?<![A-Za-z0-9_-]sk-)(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{20,}"
         ),
+        starts=("sk-proj-", "sk-svcacct-", "sk-admin-", "sk-None-"),
     ),
-    SecretPattern("openai-key", re.compile(r"sk-[a-zA-Z0-9]{20,}")),
-    SecretPattern("github-token", re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}")),
-    SecretPattern("github-token", re.compile(r"github_pat_[a-zA-Z0-9_]{22,}")),
-    SecretPattern("slack-token", re.compile(r"xox[bpras]-[a-zA-Z0-9\-]{10,}")),
-    SecretPattern("aws-access-key", re.compile(r"AKIA[0-9A-Z]{16}")),
-    SecretPattern("bearer-token", re.compile(r"Bearer\s+[a-zA-Z0-9\-._~+/]+=*")),
+    SecretPattern("openai-key", re.compile(r"sk-[a-zA-Z0-9]{20,}"), starts=("sk-",)),
+    SecretPattern(
+        "github-token",
+        re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}"),
+        starts=("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+    ),
+    SecretPattern(
+        "github-token", re.compile(r"github_pat_[a-zA-Z0-9_]{22,}"), starts=("github_pat_",)
+    ),
+    SecretPattern(
+        "slack-token",
+        re.compile(r"xox[bpras]-[a-zA-Z0-9\-]{10,}"),
+        starts=("xoxb-", "xoxp-", "xoxr-", "xoxa-", "xoxs-"),
+    ),
+    SecretPattern("aws-access-key", re.compile(r"AKIA[0-9A-Z]{16}"), starts=("AKIA",)),
+    SecretPattern(
+        "bearer-token", re.compile(r"Bearer\s+[a-zA-Z0-9\-._~+/]+=*"), starts=("Bearer",)
+    ),
     SecretPattern(
         "connection-string",
         re.compile(r"(postgres|mysql|mongodb|redis|amqp)://[^\s]+"),
+        starts=("postgres://", "mysql://", "mongodb://", "redis://", "amqp://"),
     ),
     SecretPattern(
-        "basic-auth", _BASIC_AUTH, literal="://", replace=_replace_basic_auth
+        "basic-auth", _BASIC_AUTH, literal="://", hide=_basic_auth_hidden
     ),
-    SecretPattern("api-key", re.compile(r"key-[a-zA-Z0-9]{16,}")),
-    SecretPattern("token", re.compile(r"token-[a-zA-Z0-9]{16,}")),
-    SecretPattern("jwt", _JWT, replace=_replace_jwt),
-    SecretPattern("hex-token", re.compile(r"[0-9a-f]{40,}")),
+    SecretPattern("api-key", re.compile(r"key-[a-zA-Z0-9]{16,}"), starts=("key-",)),
+    SecretPattern("token", re.compile(r"token-[a-zA-Z0-9]{16,}"), starts=("token-",)),
+    SecretPattern("jwt", _JWT, hide=_jwt_hidden, starts=("eyJ",)),
+    _HEX_TOKEN,
     # These run last, so a token with a pattern of its own keeps that marker.
     SecretPattern(
-        "sensitive", _URL_REST, literal="://", replace=_replace_url_parameters
+        "sensitive", _URL_REST, literal="://", hide=_url_parameters_hidden
     ),
-    SecretPattern("sensitive", _HEADER_OPTION, replace=_replace_header_option),
+    SecretPattern("sensitive", _HEADER_OPTION, hide=_header_option_hidden),
     # A value that a pattern above redacted whole keeps its marker. One it
     # redacted in part gets this marker, as in a URL parameter.
     _AssignmentPattern("sensitive", _ASSIGNMENT),
 ]
+
+
+# Tokens next to each other.
+#
+# A token can sit right after another one, as when two values are printed
+# with nothing between them. The patterns run one after another and each one
+# checks the characters around a match, so the second token, or part of it,
+# can stay visible. Its prefix follows a letter or digit of the first token,
+# which a left boundary rejects. A token of fixed length, as of npm_, is
+# followed by the first character of the second token, which its right
+# boundary rejects. Or a long body, as of hf_, runs into the prefix of the
+# second token and stops at a character it does not allow.
+#
+# redact_value hides the union of two things, both read on the input: what
+# the patterns hide, and the tokens of each run of tokens next to each other.
+# _token_runs finds the runs. The first token of a run starts where its own
+# pattern lets it, each next one starts where the one before it ends, and the
+# last one ends where its own pattern lets it. _redact_tracked runs the
+# patterns as they run without runs, and notes the input text behind each
+# marker. _with_runs then builds the output: a stretch of hidden input with no
+# run token in it keeps the markers of the patterns, and one with a run token
+# gets one marker for each token and each marker of the patterns that reaches
+# past those before it. So a run can only hide more, and a scan that misses
+# a run hides what the patterns hide. Text shorter than _SHORTEST_RUN, or
+# where no prefix follows a character a token can end with and no hex
+# character follows a token with a right boundary, holds no run and goes
+# through the patterns alone.
+
+# Bearer tokens and connection strings count as tokens too. basic-auth has no
+# prefix: it is not read.
+_STARTS = frozenset(start for secret in SECRET_PATTERNS for start in secret.starts)
+# The prefixes with no shorter prefix at their start: every token with a
+# prefix starts with one of them.
+_FIRST_STARTS = tuple(
+    sorted(
+        start
+        for start in _STARTS
+        if not any(other != start and start.startswith(other) for other in _STARTS)
+    )
+)
+# The texts searched for to find them: one search costs about the same for
+# any text, so prefixes with the same first two characters share one, as do
+# connection strings, by their "://". Each is (text, the texts before or at
+# it that one of its prefixes needs, (prefix, offset of the text in it, index
+# in _FIRST_STARTS) for each prefix).
+def _anchors() -> tuple[tuple[str, tuple[str, ...], tuple[tuple[str, int, int], ...]], ...]:
+    groups: dict[str, list[tuple[str, int]]] = {}
+    for kind, first in enumerate(_FIRST_STARTS):
+        groups.setdefault("://" if "://" in first else first[:2], []).append((first, kind))
+    anchors = []
+    for key, members in sorted(groups.items()):
+        if key == "://":
+            anchor = key
+            # The last letter of the scheme.
+            needs = tuple(sorted({first[first.index(key) - 1] + key for first, _ in members}))
+        else:
+            anchor = os.path.commonprefix([first for first, _ in members])
+            needs = tuple(first for first, _ in members)
+        anchors.append(
+            (anchor, needs, tuple((first, first.index(anchor), kind) for first, kind in members))
+        )
+    return tuple(anchors)
+
+
+_ANCHORS = _anchors()
+# The prefixes that a token with a right boundary starts with. A hex string
+# after such a token can keep it from ending.
+_RIGHT_STARTS = frozenset(
+    first
+    for first in _FIRST_STARTS
+    for secret in SECRET_PATTERNS
+    if "(?![" in secret.pattern.pattern and any(s.startswith(first) for s in secret.starts)
+)
+# The characters a token can end with. A connection string can end with
+# any other one too, but it takes every token after it.
+_TOKEN_END = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.+/=~"
+)
+_HEX_DIGITS = "0123456789abcdef"
+_HEX_CHARS = frozenset(_HEX_DIGITS)
+# The first part of a JWT, alone or in a GitLab token, runs to its first ".".
+_JWT_PART = re.compile(r"[0-9A-Za-z_-]*")
+
+
+def _without_groups(source: str, opening: str, closing: str) -> str:
+    """Return a regex source without each group that starts with opening.
+
+    A group ends at the first closing after its opening: the lookarounds of
+    the token patterns hold no parentheses.
+    """
+    while (start := source.find(opening)) >= 0:
+        end = source.index(closing, start + len(opening)) + len(closing)
+        source = source[:start] + source[end:]
+    return source
+
+
+def _hex_start(text: str, low: int, end: int) -> int:
+    """Return where the run of hex digits that ends at end starts, not before low."""
+    chunk = text[low:end]
+    return end - (len(chunk) - len(chunk.rstrip(_HEX_DIGITS)))
+
+
+@dataclass(frozen=True, eq=False)
+class _Token:
+    """A token pattern as the scan for tokens next to each other reads it.
+
+    ``core`` is the pattern without its left boundary and ``loose`` without
+    either boundary. ``before`` matches a character before the start that
+    stops a match, or is None. ``bounded`` is set when a match has a fixed
+    length or a short range of lengths, and ``fixed`` when each match from
+    a place has one length. ``longest`` is the length of its longest
+    prefix. ``first_part`` and ``recordable`` say which span of a match
+    recorded gives: see there.
+    """
+
+    secret: SecretPattern
+    order: int
+    core: re.Pattern[str]
+    loose: re.Pattern[str]
+    before: re.Pattern[str] | None
+    bounded: bool
+    fixed: bool
+    longest: int
+    first_part: re.Pattern[str] | None
+    recordable: bool
+
+    @classmethod
+    def of(cls, secret: SecretPattern, order: int) -> _Token:
+        source = secret.pattern.pattern
+        core = _without_groups(source, "(?<![", ")")
+        loose = _without_groups(core, "(?![", "])")
+        before = None
+        lookbehind = source.find("(?<![")
+        if lookbehind >= 0:
+            before = re.compile(source[lookbehind + 4 : source.index("]", lookbehind + 5) + 1])
+        # A repeat with no upper limit: {n,}, or + or * after a class or a group.
+        bounded = re.search(r"\{\d+,\}|[)\]][+*]", loose) is None
+        # Every repeat is {n} and there is no choice: the length is fixed.
+        fixed = re.search(r"[?*+|]|\{\d+,", loose) is None
+        longest = max(map(len, secret.starts), default=0)
+        # A JWT, alone or in a GitLab token, has parts that end at a ".": a
+        # JWT that starts in a later part can run further. A Bearer value
+        # follows white space, which a value never holds: a Bearer token
+        # that starts in a value can only start at its end, and can run
+        # further. Any other body is one repeated set of characters.
+        first_part = _JWT_PART if "\\.eyJ" in loose else None
+        recordable = "\\s+" not in loose
+        return cls(
+            secret,
+            order,
+            re.compile(core),
+            re.compile(loose),
+            before,
+            bounded,
+            fixed,
+            longest,
+            first_part,
+            recordable,
+        )
+
+    def holds(self, match: re.Match[str] | None) -> bool:
+        """Check that a match of one of the regexes is a token."""
+        if match is None:
+            return False
+        hide = self.secret.hide
+        if hide is None:
+            return match.end() > match.start()
+        return match.end() > match.start() and bool(hide(match))
+
+    def starts_at(self, text: str, pos: int) -> bool:
+        """Check that the character before pos lets a token start at pos."""
+        return self.before is None or pos == 0 or self.before.match(text, pos - 1) is None
+
+    def recorded(self, text: str, match: re.Match[str]) -> tuple[int, int] | None:
+        """Return a span of match where a later match ends no later.
+
+        A match of this pattern from a later place in the span, with its
+        own prefix in the span, ends where match ends or sooner, or is no
+        token: it reads the same characters, or stops at one of the prefix
+        of match that its body does not take. For
+        a body of one repeated set of characters the span is the match.
+        For a JWT it is the first part. A GitLab token whose body is a JWT
+        can start in the first part of one whose body is not and end later.
+        The scan then misses it, but finds the JWT in it on its own. None
+        means no such span is known. The scan uses the span only to skip
+        places, so a wrong span can cost a run but cannot show a secret.
+        """
+        if not self.recordable:
+            return None
+        if self.first_part is not None:
+            return match.start(), self.first_part.match(text, match.start()).end()
+        return match.span()
+
+
+@dataclass(frozen=True)
+class _TokenTables:
+    """The token patterns as the scan reads them.
+
+    ``by_start`` holds, for each of _FIRST_STARTS, the tokens that start
+    with it, in the order the patterns run: each with its prefixes, or None
+    when that start is one of them. ``right`` holds, for each of
+    _RIGHT_STARTS, the tokens with a right boundary that start with it.
+    """
+
+    tokens: tuple[_Token, ...]
+    hex: _Token
+    by_start: tuple[tuple[tuple[_Token, tuple[str, ...] | None], ...], ...]
+    right: dict[str, tuple[_Token, ...]]
+
+
+@functools.cache
+def _token_tables() -> _TokenTables:
+    """Build the tables on first use: most texts never need them."""
+    tokens = tuple(
+        _Token.of(secret, order)
+        for order, secret in enumerate(SECRET_PATTERNS)
+        if secret.starts or secret is _HEX_TOKEN
+    )
+    by_start = tuple(
+        tuple(
+            (token, None if first in token.secret.starts else token.secret.starts)
+            for token in tokens
+            if any(start.startswith(first) for start in token.secret.starts)
+        )
+        for first in _FIRST_STARTS
+    )
+    right = {
+        first: tuple(
+            token
+            for token in tokens
+            if token.core.pattern != token.loose.pattern
+            and any(start.startswith(first) for start in token.secret.starts)
+        )
+        for first in _RIGHT_STARTS
+    }
+    hex_token = next(token for token in tokens if token.secret is _HEX_TOKEN)
+    return _TokenTables(tokens, hex_token, by_start, right)
+
+
+def _hex_after(text: str, pos: int, tokens: tuple[_Token, ...]) -> bool:
+    """Check that a hex character follows one of tokens at pos."""
+    for token in tokens:
+        if text.startswith(token.secret.starts, pos):
+            match = token.loose.match(text, pos)
+            if match is not None and match.end() < len(text) and text[match.end()] in _HEX_CHARS:
+                return True
+    return False
+
+
+def _token_places(text: str) -> tuple[list[int], list[int]] | None:
+    """Return each place in text where a prefix of a token starts, in order.
+
+    With the places comes the index in _FIRST_STARTS of the start at each.
+    None means no token in text can touch a token before it: no prefix
+    follows a character a token can end with, and no hex character follows
+    a token with a right boundary. Such a text holds no run.
+    """
+    found: list[int] = []
+    touching = False
+    kinds = len(_FIRST_STARTS)
+    for anchor, needs, members in _ANCHORS:
+        lead = len(needs[0]) - len(anchor) if anchor == "://" else 0
+        at = text.find(anchor)
+        while at >= 0:
+            if at < lead or not text.startswith(needs, at - lead):
+                at = text.find(anchor, at + 1)
+                continue
+            for first, offset, kind in members:
+                pos = at - offset
+                if pos < 0 or not text.startswith(first, pos):
+                    continue
+                found.append(pos * kinds + kind)
+                if not touching:
+                    if pos and text[pos - 1] in _TOKEN_END:
+                        touching = True
+                    elif first in _RIGHT_STARTS:
+                        touching = _hex_after(text, pos, _token_tables().right[first])
+                # The prefixes hold no shorter prefix: no other one starts here.
+                break
+            at = text.find(anchor, at + 1)
+    if not touching:
+        return None
+    found.sort()
+    return [value // kinds for value in found], [value % kinds for value in found]
+
+
+def _inside(last: tuple[int, int] | None, place: int, token: _Token) -> bool:
+    """Check that a match of token at place ends no later than a recorded one.
+
+    last is the span that _Token.recorded gave for that match, or None.
+    place must come after its start and leave room for a prefix before its
+    end. A pattern of fixed length or a short range of lengths ends later
+    from a later place, so it never counts.
+    """
+    return (
+        last is not None
+        and not token.bounded
+        and last[0] < place
+        and place + token.longest <= last[1]
+    )
+
+
+class _Piece(NamedTuple):
+    """A token of a run.
+
+    It spans start to end. own is where it ends with a space before it, or
+    None when it cannot end on its own.
+    """
+
+    start: int
+    end: int
+    token: _Token
+    own: int | None
+
+
+def _settled(pieces: list[_Piece]) -> list[_Piece]:
+    """Cut a run where one of its tokens would reach past its end alone.
+
+    A token that ends where the next one starts, and would reach further on
+    its own, keeps its own end instead, and the run ends there. After that
+    cut every token before it ends before the new end, so one pass is enough.
+    """
+    if pieces:
+        end = pieces[-1][1]
+        for index, (start, _, token, own) in enumerate(pieces):
+            if own is not None and own > end:
+                return pieces[:index] + [_Piece(start, own, token, own)]
+    return pieces
+
+
+class _RunScan:
+    """Find runs of tokens next to each other in one text."""
+
+    # How many places a token can start at are read inside one token, at
+    # most. The token ends on its own after that, which can only give a
+    # shorter run, and keeps the scan fast.
+    LIMIT = 1024
+
+    def __init__(self, text: str, places: list[int], kinds: list[int]) -> None:
+        self.text = text
+        self.places = places
+        self.kinds = kinds
+        self.tables = _token_tables()
+        # For each pattern, the span that recorded gave for its last match
+        # that was no token or that started no run: a match from inside it is
+        # none either and starts none.
+        self.seen: dict[_Token, tuple[int, int] | None] = {}
+
+    def tokens_at(self, index: int) -> list[_Token]:
+        """Return the token patterns with a prefix at a place, in their order.
+
+        index is the index of the place in places.
+        """
+        text = self.text
+        pos = self.places[index]
+        return [
+            token
+            for token, starts in self.tables.by_start[self.kinds[index]]
+            if starts is None or text.startswith(starts, pos)
+        ]
+
+    def next_start(self, pos: int) -> tuple[int, _Token] | None:
+        """Return the next place at or after pos where a token starts.
+
+        The token's own pattern must let it start there. Its end is not
+        checked: the token after it may be what keeps it from ending. A hex
+        string counts only where a prefix follows it: no other token can
+        touch it, as no prefix is made of hex characters alone.
+        """
+        text = self.text
+        places = self.places
+        hex_token = self.tables.hex
+        first = bisect.bisect_left(places, pos)
+        for index in range(first, len(places)):
+            start = places[index]
+            if start > pos and text[start - 1] in _HEX_CHARS:
+                low = pos if index == first else max(pos, places[index - 1] + 1)
+                begin = _hex_start(text, low, start)
+                if not _inside(self.seen.get(hex_token), begin, hex_token) and hex_token.holds(
+                    hex_token.loose.match(text, begin)
+                ):
+                    return begin, hex_token
+            for token in self.tokens_at(index):
+                if not token.starts_at(text, start) or _inside(self.seen.get(token), start, token):
+                    continue
+                match = token.loose.match(text, start)
+                if token.holds(match):
+                    return start, token
+                if match is not None:
+                    self.seen[token] = token.recorded(text, match)
+        return None
+
+    def run(self, start: int, token: _Token) -> list[_Piece]:
+        """Return the tokens of the run that starts at start.
+
+        A run of one token or none is no run.
+        """
+        text = self.text
+        first = start, token
+        first_match = None
+        pieces: list[_Piece] = []
+        alone = token.secret.pattern
+        closed = False
+        while True:
+            own_match = alone.match(text, start)
+            own = own_match.end() if token.holds(own_match) else None
+            loose_match = token.loose.match(text, start)
+            if not token.holds(loose_match):
+                break
+            if first_match is None:
+                first_match = loose_match
+            following = self._next(start, token, alone, own, loose_match.end())
+            if following is None:
+                if own is not None:
+                    pieces.append(_Piece(start, own, token, own))
+                    closed = True
+                break
+            pieces.append(_Piece(start, following[0], token, own))
+            start, token = following
+            alone = token.core
+        if not closed:
+            # The last token read cannot end. The run ends at the last token
+            # before it that can end on its own.
+            while pieces:
+                begin, _, piece, own = pieces.pop()
+                if own is not None:
+                    pieces.append(_Piece(begin, own, piece, own))
+                    break
+        pieces = _settled(pieces)
+        if len(pieces) < 2 and first_match is not None:
+            # A match of the same pattern from inside this token starts no
+            # run either.
+            self.seen[first[1]] = first[1].recorded(text, first_match)
+        return pieces
+
+    def _next(
+        self, start: int, token: _Token, alone: re.Pattern[str], own: int | None, loose: int
+    ) -> tuple[int, _Token] | None:
+        """Return where the token after the one at start starts, and its pattern.
+
+        The token at start ends there. That place is the first one up to
+        loose, where the token would end with neither boundary, where the
+        token can end and another token starts that runs past where the
+        token ends: its own end, or loose when it has none. alone is the
+        token's regex, own its own end or None.
+        """
+        text = self.text
+        if own == len(text):
+            return None
+        reach = loose if own is None else own
+        # For each pattern, the span that recorded gave for its last match
+        # here that did not reach past the token's end, or that started where
+        # the token could not end.
+        ended: dict[_Token, tuple[int, int] | None] = {}
+        places = self.places
+        index = bisect.bisect_left(places, start + 1)
+        stop = min(len(places), index + self.LIMIT)
+        while index < stop and (place := places[index]) <= loose:
+            index += 1
+            if token.fixed and place < loose:
+                # A token of fixed length ends only at loose.
+                continue
+            ends = None
+            if token.bounded:
+                # Only a place where the token can end counts. That is quick
+                # to see for a token of a short range of lengths.
+                ends = self._ends_at(start, place, token, alone)
+                if not ends:
+                    continue
+            for following in self.tokens_at(index - 1):
+                if _inside(ended.get(following), place, following):
+                    continue
+                match = following.loose.match(text, place)
+                if match is None:
+                    continue
+                if match.end() > reach and following.holds(match):
+                    if ends is None:
+                        ends = self._ends_at(start, place, token, alone)
+                    if ends:
+                        return place, following
+                ended[following] = following.recorded(text, match)
+        # A hex string has no prefix. It can follow a token of fixed length
+        # whose end it keeps from matching.
+        if own is None or own < loose:
+            hex_token = self.tables.hex
+            if hex_token.loose.match(text, loose) is not None and self._ends_at(
+                start, loose, token, alone
+            ):
+                return loose, hex_token
+        return None
+
+    def _ends_at(self, start: int, end: int, token: _Token, alone: re.Pattern[str]) -> bool:
+        """Check that the token at start can end at end."""
+        cut = alone.match(self.text, start, end)
+        return cut is not None and cut.end() == end and token.holds(cut)
+
+
+# No run is shorter: the shortest tokens, of Bearer tokens and connection
+# strings, are 8 characters. Most strings that hooks redact are shorter than
+# that or hold no prefix, so they cost one length check or the prefix search.
+_SHORTEST_RUN = 16
+
+
+def _token_runs(text: str, first: bool = False) -> list[list[tuple[int, int, str]]]:
+    """Return the runs of tokens next to each other in text, in order.
+
+    A run is two or more tokens, each (start, end, marker kind), where each
+    token starts where the one before it ends. first stops at the first run.
+    """
+    if len(text) < _SHORTEST_RUN:
+        return []
+    places = _token_places(text)
+    if places is None:
+        return []
+    scan = _RunScan(text, *places)
+    runs = []
+    pos = 0
+    while (found := scan.next_start(pos)) is not None:
+        start, token = found
+        pieces = scan.run(start, token)
+        if len(pieces) < 2:
+            # No run starts here, but one can start inside the token.
+            pos = start + 1
+            continue
+        runs.append([(begin, end, piece.secret.kind) for begin, end, piece, _ in pieces])
+        if first:
+            break
+        pos = pieces[-1][1]
+    return runs
+
+
+def _hide_spans(
+    output: str, pieces: list[list[int]], spans: list[tuple[int, int]], marker: str
+) -> tuple[str, list[list[int]]]:
+    """Replace each of spans in output with marker, and move the pieces.
+
+    pieces are as _redact_tracked returns them. A span that starts or ends
+    inside a piece leaves the rest of that piece, which then stands for no
+    input text.
+    """
+    size = len(marker)
+    pieces = list(pieces)
+    parts = []
+    moved = []
+    count = len(pieces)
+    index = 0
+    last = 0
+    # Where output text at last moves to, less last.
+    shift = 0
+
+    def input_at(pos: int) -> int:
+        # pos is in no piece: the input moves with the piece before it.
+        if index == 0:
+            return pos
+        _, stop, _, high = pieces[index - 1]
+        return pos - stop + high
+
+    for start, end in spans:
+        while index < count and pieces[index][1] <= start:
+            begin, stop, low, high = pieces[index]
+            moved.append([begin + shift, stop + shift, low, high])
+            index += 1
+        if index < count and pieces[index][0] < start:
+            begin, _, low, _ = pieces[index]
+            moved.append([begin + shift, start + shift, low, low])
+            low_input = low
+        else:
+            low_input = input_at(start)
+        while index < count and pieces[index][1] <= end:
+            index += 1
+        if index < count and pieces[index][0] < end:
+            _, stop, _, high = pieces[index]
+            pieces[index] = [end, stop, high, high]
+            high_input = high
+        else:
+            high_input = input_at(end)
+        parts += (output[last:start], marker)
+        moved.append([start + shift, start + shift + size, low_input, high_input])
+        shift += size - (end - start)
+        last = end
+    while index < count:
+        begin, stop, low, high = pieces[index]
+        moved.append([begin + shift, stop + shift, low, high])
+        index += 1
+    parts.append(output[last:])
+    return "".join(parts), moved
+
+
+def _redact_tracked(text: str) -> tuple[str, list[list[int]]]:
+    """Redact text with the text patterns alone, and note what they hide.
+
+    Returns the output, which is what redact_value gives for a text with no
+    run, and its pieces of inserted text in order, each [start, end, input
+    start, input end]: where the piece is in the output, and the input it
+    hides. The output between two pieces is input text. A piece that hides
+    no input is what is left of a marker that a later pattern hid in part.
+    """
+    output = text
+    pieces: list[list[int]] = []
+    for secret in SECRET_PATTERNS:
+        spans = secret.hidden(output)
+        if spans:
+            output, pieces = _hide_spans(output, pieces, spans, redaction_marker(secret.kind))
+    return output, pieces
+
+
+def _with_runs(
+    text: str, output: str, pieces: list[list[int]], runs: list[list[tuple[int, int, str]]]
+) -> str:
+    """Return the output of the patterns with the tokens of runs hidden too.
+
+    A stretch of input that the patterns or a run token hide, up to the next
+    character that neither hides, becomes markers. With no run token in it,
+    those are the markers of the patterns, as they are. With one, each run
+    token and each marker of the patterns in it is read in order of where its
+    input starts, the longer one first and a marker of the patterns before a
+    run token of the same input: it gets its marker when it reaches past all
+    read before it.
+    """
+    tokens = [token for run in runs for token in run]
+    hidden = sorted(
+        [(low, high, False) for _, _, low, high in pieces if low < high]
+        + [(start, end, True) for start, end, _ in tokens]
+    )
+    stretches: list[list] = []
+    for start, end, is_token in hidden:
+        if stretches and start <= stretches[-1][1]:
+            stretch = stretches[-1]
+            stretch[1] = max(stretch[1], end)
+            stretch[2] = stretch[2] or is_token
+        else:
+            stretches.append([start, end, is_token])
+    parts = []
+    pos = 0
+    index = 0
+    count = len(pieces)
+    next_token = 0
+    for low_stretch, high_stretch, has_token in stretches:
+        # A piece that hides no input before the stretch stays where it is.
+        while index < count and pieces[index][2] < low_stretch:
+            begin, stop, low, _ = pieces[index]
+            parts += (text[pos:low], output[begin:stop])
+            pos = low
+            index += 1
+        parts.append(text[pos:low_stretch])
+        first = index
+        while index < count and pieces[index][3] <= high_stretch:
+            index += 1
+        if not has_token:
+            parts.append(output[pieces[first][0] : pieces[index - 1][1]])
+        else:
+            read = [
+                (low, high, 0, output[begin:stop])
+                for begin, stop, low, high in pieces[first:index]
+                if low < high
+            ]
+            while next_token < len(tokens) and tokens[next_token][0] < high_stretch:
+                start, end, kind = tokens[next_token]
+                read.append((start, end, 1, redaction_marker(kind)))
+                next_token += 1
+            read.sort(key=lambda item: (item[0], -item[1], item[2]))
+            reach = low_stretch
+            for _, end, _, marker in read:
+                if end > reach:
+                    parts.append(marker)
+                    reach = end
+        pos = high_stretch
+    while index < count:
+        begin, stop, low, _ = pieces[index]
+        parts += (text[pos:low], output[begin:stop])
+        pos = low
+        index += 1
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 def _plain_key(key: str) -> str:
@@ -1124,19 +1920,31 @@ def _is_sensitive_key(key: str) -> bool:
 
 
 def _contains_secret(value: str) -> bool:
-    """Check if a string value matches any secret pattern."""
-    return any(secret.found_in(value) for secret in SECRET_PATTERNS)
+    """Check if a string value matches any secret pattern.
+
+    It agrees with redact_value: True exactly when that changes the value.
+    """
+    return any(secret.found_in(value) for secret in SECRET_PATTERNS) or bool(
+        _token_runs(value, first=True)
+    )
 
 
 def redact_value(value: str) -> str:
     """Redact secrets from a string value.
 
-    Replaces matched patterns with typed redaction markers inline.
+    Replaces matched patterns with typed redaction markers inline. The
+    tokens of a run of tokens next to each other are hidden too: see
+    "Tokens next to each other" above. Without such a run, the output is
+    that of the patterns alone.
     """
-    redacted = value
-    for secret in SECRET_PATTERNS:
-        redacted = secret.redact(redacted)
-    return redacted
+    runs = _token_runs(value)
+    if not runs:
+        redacted = value
+        for secret in SECRET_PATTERNS:
+            redacted = secret.redact(redacted)
+        return redacted
+    output, pieces = _redact_tracked(value)
+    return _with_runs(value, output, pieces, runs)
 
 
 def redact_data(data: Any, parent_key: str = "") -> Any:

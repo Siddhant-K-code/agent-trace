@@ -132,6 +132,17 @@ class TestAddedMarkers(unittest.TestCase):
         self.assertEqual(added_markers(PATH, "@@ -1 +1 @@\nnot-a-diff-line"), [])
         self.assertEqual(added_markers(PATH, "no hunks at all"), [])
 
+    def test_only_a_line_feed_ends_a_row(self):
+        for char in ("\f", "\v", "\x1c", "\x85", "\u2028", "\u2029"):
+            with self.subTest(char=char):
+                diff = f"@@ -1,2 +1,3 @@\n import os\n {char}\n+x = f('a{char}b')  # type: ignore\n"
+                self.assertEqual(
+                    [(fact["line"], fact["marker"]) for fact in added_markers(PATH, diff)],
+                    [(3, "# type: ignore")],
+                )
+        crlf = "@@ -1 +1,2 @@\r\n import os\r\n+x = f()  # noqa\r\n"
+        self.assertEqual([fact["line"] for fact in added_markers(PATH, crlf)], [2])
+
     def test_modified_and_moved_lines_keeping_marker_are_ignored(self):
         modified = (
             "@@ -10,1 +10,1 @@\n"
