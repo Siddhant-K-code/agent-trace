@@ -107,8 +107,9 @@ _DEVICE_CODE = re.compile(r"[!-~]{1,4096}")
 # (ast_...) are longer; a shorter one is too easy to guess.
 KEY_MIN_LENGTH = 16
 # A pasted key goes into the Authorization header, so it must be one header
-# token: printable ASCII without spaces, at least KEY_MIN_LENGTH long.
-_PASTED_KEY = re.compile(r"[!-~]{16,4096}")
+# token: printable ASCII without spaces, at least KEY_MIN_LENGTH long, so it
+# and the short-key message use one minimum.
+_PASTED_KEY = re.compile(rf"[!-~]{{{KEY_MIN_LENGTH},4096}}")
 _PRINTABLE_TOKEN = re.compile(r"[!-~]+")
 # Text in the shape of a key the contract makes, which login never prints.
 _KEY_SHAPE = re.compile(r"ast_[A-Za-z0-9._~+/-]+")
@@ -1110,6 +1111,12 @@ def run_login_status(args: argparse.Namespace) -> int:
     named = f"the key {key_id}" if key_id else "a key"
     where = f" for {inert(endpoint)}" if endpoint else ""
     out.write(f"Logged in: this machine has {named}{where} in {inert(path)}.\n")
+    if len(data["key"]) < KEY_MIN_LENGTH:
+        # An older login saved any key; push does not send this one.
+        out.write(
+            f"The key is shorter than {KEY_MIN_LENGTH} characters, which push does not send; "
+            "get a longer key from the collector, then run agent-strace login again.\n"
+        )
     return 0
 
 

@@ -1318,6 +1318,10 @@ Logged in: this machine has the key key-4f1a9c for https://collector.example.com
 
 Without a saved key it prints `Not logged in: this machine has no saved key.`
 It never prints the key, sends no request, takes no lock and creates nothing.
+A saved key shorter than 16 characters, which an older `login` saved but
+`push` does not send, gets a second line: `The key is shorter than 16
+characters, which push does not send; get a longer key from the collector,
+then run agent-strace login again.`
 `logout` and the question about a saved key name the endpoint and `key_id` by
 the same rules.
 
@@ -1439,8 +1443,9 @@ counted apart.
   `redacted`, `tenant_id` and `conversation_id`, as recorded, when each has
   its own type: a string for the IDs, `agent_name`, `tenant_id` and
   `trace_flags`, a whole number for the counts and `depth`, `true` or `false`
-  for `redacted`, and a finite number for the times and the duration. A
-  value of another type, or NaN, is left out. A text field goes only when
+  for `redacted`, and a finite number of 0 or more for the times and the
+  duration. A value of another type, NaN, an infinity or a negative number
+  is left out. A text field goes only when
   `meta.json` holds that string as written: an object, a list, a number or
   a bool there is left out, even under `parent_session_id`, which the store
   reads as text. Event lines name the session's `tenant_id` only when the

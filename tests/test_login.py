@@ -786,6 +786,14 @@ class TestKeyFallback(LoginCase):
                 self.assertEqual(self.requests, [])
                 self.assertNotIn("a b", err)
 
+    def test_the_key_rule_and_its_short_key_message_agree(self):
+        for length in range(1, login.KEY_MIN_LENGTH + 3):
+            key = "k" * length
+            with self.subTest(length=length):
+                self.assertEqual(bool(login._PASTED_KEY.fullmatch(key)), length >= login.KEY_MIN_LENGTH)
+                if length < login.KEY_MIN_LENGTH:
+                    self.assertIn(f"shorter than {login.KEY_MIN_LENGTH} characters", login._pasted_key_problem(key))
+
     def test_a_key_of_16_characters_is_saved(self):
         self.assertEqual(login.KEY_MIN_LENGTH, 16)
         url = f"http://127.0.0.1:{start_server(self, auth_key='k' * 16)}"
@@ -1186,8 +1194,21 @@ class TestStatus(LoginCase):
         self.assert_key_kept_private(saved["key"], out, err)
         self.assertEqual(self.home_files(), before)
 
+    def test_a_key_push_does_not_send_is_named_as_one(self):
+        # An older login saved a key of any length; push sends none under 16.
+        logged_in = f"Logged in: this machine has a key for https://collector.example in {self.push}.\n"
+        short = ("The key is shorter than 16 characters, which push does not send; "
+                 "get a longer key from the collector, then run agent-strace login again.\n")
+        for key, said in (("devkey12345", short), ("k" * 15, short), ("k" * 16, ""), ("ast_" + "c0" * 16, "")):
+            with self.subTest(length=len(key)):
+                self.write_push({"version": 1, "endpoint": "https://collector.example", "key": key})
+                with no_network() as attempts:
+                    code, out, err = self.status()
+                self.assertEqual((code, out, err, attempts), (0, logged_in + said, "", []))
+                self.assertNotIn(key, out)
+
     def test_takes_no_lock_and_writes_nothing(self):
-        self.write_push({"version": 1, "endpoint": "https://collector.example", "key": "ast_old_key"})
+        self.write_push({"version": 1, "endpoint": "https://collector.example", "key": "ast_old_key_000001"})
         before = self.home_files()
         code, out, err = self.status()
         self.assertEqual((code, err), (0, ""))
@@ -1211,7 +1232,7 @@ class TestStatus(LoginCase):
         ):
             with self.subTest(endpoint=repr(endpoint)[:40]):
                 self.write_push({
-                    "version": 1, "endpoint": endpoint, "key": "ast_old_key", "key_id": "key-1\x1b[2J",
+                    "version": 1, "endpoint": endpoint, "key": "ast_old_key_000001", "key_id": "key-1\x1b[2J",
                 })
                 code, out, err = self.status()
                 self.assertEqual(
@@ -1278,7 +1299,7 @@ class TestStatus(LoginCase):
             (base, base.rstrip("/")), (base + "a\x7fb", base + "a\\x7fb"),
         ):
             with self.subTest(endpoint=repr(endpoint)[:40]):
-                self.write_push({"version": 1, "endpoint": endpoint, "key": "ast_old_key"})
+                self.write_push({"version": 1, "endpoint": endpoint, "key": "ast_old_key_000001"})
                 code, out, err = self.status()
                 self.assertEqual((code, err), (0, ""))
                 self.assertEqual(out, f"Logged in: this machine has a key for {shown} in {self.push}.\n")
@@ -1367,7 +1388,7 @@ class TestStatus(LoginCase):
         home = self.root / "home\x1b[2J"
         push = home / ".agent-strace" / "push.json"
         push.parent.mkdir(parents=True, mode=0o700)
-        push.write_text(json.dumps({"version": 1, "key": "ast_old_key"}), encoding="utf-8")
+        push.write_text(json.dumps({"version": 1, "key": "ast_old_key_000001"}), encoding="utf-8")
         shown = str(push).replace(chr(27), chr(92) + "x1b")
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
             code, out, err = self.status()
