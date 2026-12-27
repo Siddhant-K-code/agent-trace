@@ -347,6 +347,10 @@ Not detected:
 - GitLab's mutations with `glab api graphql`
 - an approval given with a comment such as `/approve`
 
+A request body that names no event can still be read as an approval when the call
+also writes one that it does not send, as in
+`gh api … --input - <<< '{"body": "x"}'; echo '{"event": "APPROVE"}' > next.json`.
+
 ### Scripts the session wrote and ran
 
 `bash cleanup.sh` does not show what `cleanup.sh` does. When the session wrote
