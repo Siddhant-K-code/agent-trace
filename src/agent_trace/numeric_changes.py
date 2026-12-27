@@ -10,8 +10,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 
-from .assertion_changes import _HUNK, diff_rows, recorded_update
+from .assertion_changes import _HUNK, recorded_update
 from .event_data import MAX_ARGUMENT_CHARS, is_edit, is_redacted
+from .fileutil import split_lf_lines
 from .models import EventType, TraceEvent
 from .session_paths import normalise_path
 
@@ -70,7 +71,7 @@ def _hunks(diff: str) -> list[tuple[list[str], list[tuple[int, str]]]] | None:
     """Parse complete hunks with old and new coordinates, rejecting malformed diffs."""
     hunks: list[tuple[list[str], list[tuple[int, str]]]] = []
     old_left = new_left = line = 0
-    for row in diff_rows(diff):
+    for row in split_lf_lines(diff):
         header = _HUNK.fullmatch(row)
         if header:
             if old_left or new_left:

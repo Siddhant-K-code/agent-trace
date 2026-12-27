@@ -15,8 +15,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
-from .assertion_changes import _HUNK, codex_assertion_patch, diff_rows
+from .assertion_changes import _HUNK, codex_assertion_patch
 from .event_data import event_id_of
+from .fileutil import split_lf_lines
 from .models import EventType
 from .session_paths import normalise_path
 from .store import TraceStore
@@ -27,7 +28,7 @@ _MAX_BYTES = 8 * 1024 * 1024
 
 def _old_line(diff: object, edits: list[str]) -> int | None:
     """Require one complete hunk matching the hook's edit exactly, in place."""
-    rows = diff_rows(diff) if isinstance(diff, str) else []
+    rows = split_lf_lines(diff) if isinstance(diff, str) else []
     header = _HUNK.fullmatch(rows[0]) if rows else None
     if not header:
         return None

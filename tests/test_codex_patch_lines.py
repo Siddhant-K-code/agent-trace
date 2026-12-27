@@ -169,6 +169,12 @@ class TestCodexPatchLines(unittest.TestCase):
         self.write(diff=DIFF.replace("-6,2 +6 @@\n", "-5,3 +5,2 @@\n \f\n"))
         self.assertEqual(self.lines(), {CALL: 7})
 
+    def test_assertion_row_with_a_line_separator(self):
+        old = OLD.replace("== 1", "== len('a\u2028b')")
+        self.record(PATCH.replace(OLD, old))
+        self.write(diff=DIFF.replace(OLD, old))
+        self.assertEqual(self.lines(), {CALL: 7})
+
     def test_duplicate_hook_event_id(self):
         self.record()
         self.write()

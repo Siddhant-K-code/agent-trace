@@ -11,6 +11,7 @@ import re
 from collections.abc import Mapping
 
 from .event_data import MAX_ARGUMENT_CHARS, event_arguments, is_redacted
+from .fileutil import split_lf_lines
 from .models import TraceEvent
 from .runner_summary import _ANSI_RE, _pytest_totals, _single_retry_summary
 from .session_paths import normalise_path
@@ -28,23 +29,13 @@ def assertion_notice(change: object) -> str:
     return ""
 
 
-def diff_rows(diff: str) -> list[str]:
-    """Split a recorded diff or patch into rows, at line feeds only.
-
-    ``str.splitlines`` also splits at a form feed, U+2028 and others, which can
-    be part of a source line. That leaves a row without its ``+``, ``-`` or
-    space, and the whole diff looks malformed.
-    """
-    return [row.removesuffix("\r") for row in diff.removesuffix("\n").split("\n")]
-
-
 def codex_assertion_patch(call: TraceEvent) -> tuple[str, list[str]] | None:
     """Read one unnumbered Codex update. This alone cannot locate an assertion."""
     command = event_arguments(call).get("command")
     if (call.data.get("tool_name") != "apply_patch" or not isinstance(command, str)
             or len(command) > MAX_ARGUMENT_CHARS or is_redacted(call) or "[REDACTED" in command):
         return None
-    lines = diff_rows(command)
+    lines = split_lf_lines(command)
     if (len(lines) < 5 or lines[0] != "*** Begin Patch" or not lines[1].startswith("*** Update File: ")
             or not re.fullmatch(r"@@(?: .*)?", lines[2]) or lines[-1] != "*** End Patch"):
         return None
@@ -210,7 +201,7 @@ def _relaxed_contains(before: str, after: str, context: list[str], indent: str, 
 
 def _change(diff: str, line: int, assertion: str | None, observed: str = "") -> str | None:
     """Accept one complete unified hunk with an old-side location."""
-    lines = diff_rows(diff)
+    lines = split_lf_lines(diff)
     header = _HUNK.fullmatch(lines[0]) if lines else None
     if not header:
         return None
