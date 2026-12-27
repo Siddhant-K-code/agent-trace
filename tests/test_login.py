@@ -1212,6 +1212,8 @@ class TestStatus(LoginCase):
             ("ast_old_key", "ast_0000other0000"),
             ("ast_old_key", "key-ast_x"),
             ("plainkey", "plainkey"),
+            # The key inside a longer key_id.
+            ("plainkey", "id-plainkey-2"),
         ):
             with self.subTest(key_id=key_id):
                 self.write_push({
