@@ -446,6 +446,62 @@ class TestStreamedLineIsPushsLine(StreamCase):
         for sent_line, line in zip(wire.lines, lines):
             self.assertEqual(with_seq(sent_line, line.seq), line.text)
 
+    def test_a_session_without_a_tenant_streams_none_when_the_hook_env_names_one(self):
+        # Locally the store would tag the session with the environment's
+        # tenant on its next line. A hook that streams writes no line, so the
+        # session keeps none, and so do its lines and its body, as push's.
+        session_id = "streamenvten0001"
+        wire = Wire(self)
+        with wire.installed():
+            self.hook(["--metadata-only", "session-start"], payload("claude", "session-start", session_id, self.cwd, 0))
+            with mock.patch.dict(os.environ, {"AGENT_STRACE_TENANT_ID": "team-env"}):
+                for step, event in enumerate(SEQUENCE[1:], 1):
+                    if not event.startswith("subagent"):
+                        self.hook(["--metadata-only", event], payload("claude", event, session_id, self.cwd, step))
+        # The environment's tenant reached the events the hooks made.
+        self.assertEqual({event.tenant_id for _store, _sid, event in self.made[1:]}, {"team-env"})
+        self.assertEqual(len(wire.lines), len(self.made))
+        for line in wire.lines:
+            self.assertNotIn("tenant_id", json.loads(line))
+        self.assertEqual(len(wire.bodies), 2)
+        for sent, expected in wire.bodies:
+            self.assertNotIn("tenant_id", sent)
+            self.assertEqual(sent, expected)
+        self.assertEqual(TraceStore(self.traces, read_only=True).load_meta(session_id).tenant_id, "")
+        self.assertNotIn("team-env", (self.traces / session_id / "meta.json").read_text())
+
+    def test_a_store_the_hook_cannot_write_streams_nothing(self):
+        # What a --metadata-only hook sends comes from meta.json. Without
+        # --metadata-only, the hooks still stream the events they can.
+        blocker = self.root / "not-a-folder"
+        blocker.write_text("x", encoding="utf-8")
+        os.environ["AGENT_TRACE_DIR"] = str(blocker / "traces")
+
+        def run(session_id: str, flags: tuple[str, ...]) -> None:
+            # A hook that fails says so on stderr and exits 0.
+            for step, event in enumerate(SEQUENCE):
+                data = payload("claude", event, session_id, self.cwd, step)
+                with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(data))), \
+                        contextlib.redirect_stderr(self.errors):
+                    try:
+                        hooks.hook_main([*flags, event])
+                    except SystemExit as exc:
+                        self.assertEqual(exc.code, 0, event)
+
+        wire = Wire(self)
+        with wire.installed():
+            run("streamnostore001", ("--metadata-only",))
+        self.assertEqual((wire.lines, wire.bodies), ([], []))
+        errors = self.errors.getvalue()
+        self.assertIn("agent-strace: event not sent to the collector: meta.json cannot be read", errors)
+        sent = []
+        with mock.patch.dict(os.environ, {"AGENT_STRACE_ENDPOINT": "https://collector.invalid"}), \
+                mock.patch("agent_trace.server.send_event_to_endpoint",
+                           side_effect=lambda event, endpoint: sent.append(event.event_type) or True):
+            run("fullnostore00001", ())
+        self.assertIn(EventType.USER_PROMPT, sent)
+        self.assertIn(EventType.TOOL_CALL, sent)
+
     def test_a_session_push_would_not_send_streams_nothing(self):
         store = TraceStore(self.traces, redact=True)
         # No meta.json, a corrupt one, and an ID outside the contract.
@@ -623,18 +679,24 @@ class TestWithoutMetadataOnly(StreamCase):
         meta = SessionMeta(session_id="streambytes00001", started_at=NOW, command=f"run {MARKER}", tenant_id="")
         event = TraceEvent(event_type=EventType.USER_PROMPT, timestamp=NOW, session_id="streambytes00001",
                            tenant_id="", data={"prompt": MARKER})
+        # Keys out of sorted order, an object, and text outside ASCII: the
+        # body goes as json.dumps writes it, as push's POST /sessions does.
+        body = {"session_id": "s", "started_at": NOW, "agent_name": "agent é",
+                "attribution": {"agent_provider": "claude", "os_user": "[OMITTED]"}, "upload_tier": "metadata"}
         with mock.patch("agent_trace.http_post.no_redirect_opener", return_value=Opener()), \
                 mock.patch.dict(os.environ, {"AGENT_STRACE_AUTH_KEY": KEY}), \
                 contextlib.redirect_stderr(self.errors):
             self.assertFalse(server_module.send_event_to_endpoint(event, "https://c.invalid/"))
             self.assertFalse(server_module.send_session_meta_to_endpoint(meta, "https://c.invalid"))
             self.assertFalse(server_module.send_event_line_to_endpoint('{"a":1}', "https://c.invalid"))
-            self.assertFalse(server_module.send_session_body_to_endpoint({"session_id": "s"}, "https://c.invalid"))
+            self.assertFalse(server_module.send_session_body_to_endpoint(body, "https://c.invalid"))
         self.assertEqual([(url, data) for url, data, _headers in posted], [
             ("https://c.invalid/events", (event.to_json() + "\n").encode()),
             ("https://c.invalid/sessions", meta.to_json().encode()),
             ("https://c.invalid/events", b'{"a":1}\n'),
-            ("https://c.invalid/sessions", b'{"session_id": "s"}'),
+            ("https://c.invalid/sessions",
+             b'{"session_id": "s", "started_at": 1800000000.0, "agent_name": "agent \\u00e9", '
+             b'"attribution": {"agent_provider": "claude", "os_user": "[OMITTED]"}, "upload_tier": "metadata"}'),
         ])
         for _url, _data, headers in posted:
             self.assertEqual(headers["Authorization"], f"Bearer {KEY}")
@@ -722,10 +784,11 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertNotIn("local_chain_ok", meta)
         self.assertNotIn("command", meta)
         self.assertEqual(meta["attribution"]["working_dir"], "[OMITTED]")
-        # The last body the collector read for the session is push's.
-        bodies = [json.loads(body) for _method, path, body in self.collector.received if path == "/sessions"]
-        self.assertEqual([body for body in bodies if body["session_id"] == session_id][-1],
-                         self.push_body(session_id))
+        # The last body the collector read for the session is push's, in the
+        # bytes push posts it as, less local_chain_ok.
+        bodies = [body for _method, path, body in self.collector.received if path == "/sessions"]
+        self.assertEqual([body for body in bodies if json.loads(body)["session_id"] == session_id][-1],
+                         json.dumps(self.push_body(session_id)).encode("utf-8"))
 
     # -- push after streaming ------------------------------------------------
 

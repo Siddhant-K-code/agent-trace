@@ -201,6 +201,14 @@ each event as `push`'s line for it, without `seq`, and the session metadata as
 `push`'s body, with `upload_tier: "metadata"`. See
 [`hook`](commands.md#hook) for what that leaves out.
 
+The hooks build what they send from the session's local `meta.json`, so they
+still need a trace store they can write. If they cannot write it, a
+`--metadata-only` hook sends nothing to the collector and prints the reason to
+stderr, such as `agent-strace: event not sent to the collector: meta.json
+cannot be read: ...`. The hook exits 0 and the tool call goes on. Earlier
+versions still streamed most events in that case, such as each prompt and
+tool call, and hooks without `--metadata-only` still do.
+
 ### 4. Remove per-user agent-trace hooks
 
 Managed hooks run in addition to user hooks. A developer's own agent-trace hooks

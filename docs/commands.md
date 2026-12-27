@@ -2011,7 +2011,11 @@ lines, as with any collector.
   `tenant_id` a receiver [may refuse](collector-contract.md#bodies-and-lines-a-receiver-may-refuse),
   and an event with no usable timestamp or `event_id`, or that names another
   session or another tenant than its session's, which the store would not
-  write.
+  write. The hook still exits 0.
+- What goes is built from the local `meta.json`, so a hook that cannot write
+  the trace store sends nothing, and prints the reason to stderr. Earlier
+  versions still streamed most events in that case, such as each prompt and
+  tool call, and hooks without `--metadata-only` still do.
 
 A later `push` has none of a streamed session's lines to send: it names the
 session as streamed, and does not count it as a failure. See [`push`](#push).
