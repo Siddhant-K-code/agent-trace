@@ -497,23 +497,27 @@ def wait_for_key(
     """Poll POST /auth/token until the user acts; return the 200 answer.
 
     The client waits its interval before the first poll and between polls,
-    adds 5 seconds for each ``slow_down``, and doubles it after a timeout,
-    a connection error or a status the contract retries. No wait ends more
-    than the collector's ``interval`` after the code expires, so a long
-    backoff does not keep login waiting past ``expires_in``. After a retry,
-    login says how long it waits: the wait it then sleeps.
+    and adds 5 seconds for each ``slow_down``. After a timeout, a connection
+    error or a status the contract retries, it doubles the wait, or waits
+    ``retry_after`` when that is longer, and says how long it waits. The next
+    ``authorization_pending`` or ``slow_down`` brings back the interval. It
+    stops before a wait that would end after the code expires, since no poll
+    can follow that wait.
     """
     interval = device.interval
     deadline = clock.monotonic() + device.expires_in
     body = {"grant_type": DEVICE_GRANT, "device_code": device.device_code}
     retry = ""
+    wait = interval
     while True:
-        wait = min(interval, max(deadline - clock.monotonic(), 0) + device.interval)
+        if clock.monotonic() + wait > deadline:
+            # A poll after the wait would come after the code expires.
+            if retry:
+                err.write(f"{retry}; the code expires before the next try.\n")
+                err.flush()
+            raise LoginError(_EXPIRED)
         if retry:
-            if clock.monotonic() + wait > deadline:
-                err.write(f"{retry}; the code expires before the next try, so login stops in {round(wait)} s.\n")
-            else:
-                err.write(f"{retry}; trying again in {round(wait)} s.\n")
+            err.write(f"{retry}; trying again in {round(wait)} s.\n")
             err.flush()
             retry = ""
         clock.sleep(wait)
@@ -524,21 +528,23 @@ def wait_for_key(
         except _Unreachable as exc:
             if not exc.retry:
                 raise LoginError(f"could not reach the collector: {exc}") from None
-            interval *= 2
+            wait *= 2
             retry = f"Could not reach the collector ({exc})"
             continue
         if answer.status == 200:
             return answer
         if answer.status in RETRY_STATUSES:
             retry_after = answer.error().get("retry_after")
-            interval = max(interval * 2, retry_after if _whole_seconds(retry_after) else 0)
+            wait = max(wait * 2, retry_after if _whole_seconds(retry_after) else 0)
             retry = f"The collector answered {answer.describe()}"
             continue
         code = answer.code()
         if code == "authorization_pending":
+            wait = interval
             continue
         if code == "slow_down":
             interval += SLOW_DOWN_SECONDS
+            wait = interval
             continue
         if code == "expired_token":
             raise LoginError(_EXPIRED)

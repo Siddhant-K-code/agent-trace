@@ -1246,8 +1246,9 @@ has no default collector.
    poll and between polls, and adds 5 seconds after each `slow_down`. After a
    timeout, a refused or dropped connection, or a 429, 500, 502, 503 or 504,
    it doubles the wait, or waits `retry_after` when that is longer, and says
-   how long it waits. No wait ends more than `interval` seconds after the
-   code expires.
+   how long it waits. The next `authorization_pending` or `slow_down` brings
+   back `interval`. It stops before a wait that would end after the code
+   expires.
 3. It stops when the code expires, when the user denies it on the
    collector's page, on any other error, or on Ctrl-C.
 

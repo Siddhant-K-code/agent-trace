@@ -395,12 +395,12 @@ class TestDeviceSignIn(LoginCase):
 
     def test_stops_at_expires_in_when_the_receiver_never_expires_the_code(self):
         receiver, url = self.fake_receiver("no-expiry")
-        # 180 polls, then one wait that ends after the code expired.
-        fake = FakeTime(receiver, max_sleeps=900 // 5 + 1)
+        # 180 polls, and no wait that would end after the code expires.
+        fake = FakeTime(receiver, max_sleeps=900 // 5)
         code, out, err = self.login(url, "--yes", clock=fake.clock())
         self.assertEqual(code, 1)
         self.assertIn("the code expired before it was approved", err)
-        self.assertEqual(fake.now, 905)
+        self.assertEqual(fake.now, 900)
         self.assertEqual(self.requests.count(("POST", "/auth/token", False)), 900 // 5)
         self.assertFalse(self.push.exists())
 
@@ -459,17 +459,66 @@ class TestDeviceSignIn(LoginCase):
             code, out, err = self.login(url, "--yes", clock=fake.clock())
         self.assertEqual(code, 1)
         self.assertIn("Error: the code expired before it was approved; run agent-strace login again.", err)
-        # Doubled after each timeout, and the last wait cut to end one
-        # interval after the code expired at 900 s.
-        self.assertEqual(fake.sleeps, [5, 10, 20, 40, 80, 160, 320, 270])
-        self.assertLessEqual(fake.now, 905)
+        # Doubled after each timeout. The next wait, 640 s, would end after
+        # the code expires at 900 s, so login stops at 635 s.
+        self.assertEqual(fake.sleeps, [5, 10, 20, 40, 80, 160, 320])
+        self.assertEqual(fake.now, 635)
         # Each line names the wait login then sleeps.
         self.assertEqual(
             [line.rpartition("; ")[2] for line in err.splitlines() if line.startswith("Could not reach")],
             [f"trying again in {seconds} s." for seconds in (10, 20, 40, 80, 160, 320)]
-            + ["the code expires before the next try, so login stops in 270 s."],
+            + ["the code expires before the next try."],
         )
         self.assertFalse(self.push.exists())
+
+    def rate_limited_first_poll(self, retry_after):
+        """Answer the first POST /auth/token with a 429 that asks for *retry_after* seconds."""
+        original = urllib.request.OpenerDirector.open
+        polls = []
+
+        def rate_limited_open(opener, request, *args, **kwargs):
+            if request.full_url.endswith("/auth/token"):
+                polls.append(1)
+                if len(polls) == 1:
+                    headers = Message()
+                    headers["X-Request-Id"] = "req-429"
+                    body = json.dumps({"error": {
+                        "code": "rate_limited", "request_id": "req-429", "retry_after": retry_after,
+                    }}).encode()
+                    raise urllib.error.HTTPError(
+                        request.full_url, 429, "Too Many Requests", headers, io.BytesIO(body),
+                    )
+            return original(opener, request, *args, **kwargs)
+
+        return mock.patch.object(urllib.request.OpenerDirector, "open", rate_limited_open)
+
+    def test_a_retry_after_past_the_expiry_stops_before_the_wait(self):
+        receiver, url = self.fake_receiver()
+        fake = FakeTime(receiver)
+        with self.rate_limited_first_poll(3600):
+            code, out, err = self.login(url, "--yes", clock=fake.clock())
+        self.assertEqual(code, 1)
+        # The 3600 s wait would end after the code expires at 900 s, so login
+        # stops at 5 s instead of sleeping it.
+        self.assertEqual(fake.sleeps, [5])
+        self.assertIn(
+            "The collector answered HTTP 429 rate_limited (request ID req-429); the code expires before the next try.\n"
+            "Error: the code expired before it was approved; run agent-strace login again.\n",
+            err,
+        )
+        self.assertFalse(self.push.exists())
+
+    def test_the_interval_comes_back_after_a_long_retry_after(self):
+        receiver, url = self.fake_receiver()
+        with self.rate_limited_first_poll(600):
+            # The poll at 605 s is pending; the user approves just after it.
+            code, out, err, fake = self.sign_in(receiver, url, "--yes", approve_at=3)
+        self.assertEqual(code, 0, err)
+        # 600 s after the 429, then the interval again, not a wait that
+        # ends after the code expires.
+        self.assertEqual(fake.sleeps, [5, 600, 5])
+        self.assertIn("HTTP 429 rate_limited (request ID req-429); trying again in 600 s.", err)
+        self.assert_key_kept_private(self.saved()["key"], out, err)
 
     def test_ctrl_c_while_waiting(self):
         receiver, url = self.fake_receiver()
