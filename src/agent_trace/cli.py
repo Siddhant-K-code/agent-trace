@@ -4894,7 +4894,12 @@ def _escape_unencodable(error: UnicodeError) -> tuple[str, int]:
 def main() -> None:
     # A redirected stream on Windows is often cp1252, which lacks the rules and
     # check marks in reports. Escape those characters instead of crashing.
-    if getattr(sys.stdout, "errors", None) == "strict" and hasattr(sys.stdout, "reconfigure"):
+    # Keep UTF-8 strict so a missed lone surrogate still raises.
+    if (
+        getattr(sys.stdout, "errors", None) == "strict"
+        and hasattr(sys.stdout, "reconfigure")
+        and codecs.lookup(sys.stdout.encoding).name != "utf-8"
+    ):
         codecs.register_error("agent_strace_escape", _escape_unencodable)
         sys.stdout.reconfigure(errors="agent_strace_escape")
 
