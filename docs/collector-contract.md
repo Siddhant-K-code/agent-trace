@@ -43,17 +43,20 @@ This is contract version **1**.
   [GET /sessions/<id>/events](#get-sessionsevents) says what each stored
   line has, and [POST /events](#post-events) which lines are refused. A
   client sends `event_type`, `event_id` and `timestamp` on every line.
-- Version 1 also requires each session a receiver stores to read back with
-  one value for each name, in [GET /sessions](#get-sessions) and
-  [GET /sessions/<id>](#get-sessions_1), as
+- Version 1 may also require a receiver to name each member once in every
+  object it answers, as
   [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already asks
-  of the names in a JSON object. A receiver that stores a body that repeats
-  a name keeps one of its values.
+  of the names in a JSON object: in every JSON answer, error envelopes
+  included (see [Transport](#transport)), and in every stored line
+  [GET /sessions/<id>/events](#get-sessionsevents) answers. A receiver that
+  stores a body or line that repeats a name keeps one of its values.
 
 ## Transport
 
 - HTTP/1.1 or HTTP/1.0 with JSON bodies in UTF-8 (ADR-0006: no gRPC). Use
   HTTPS for anything that is not loopback.
+- Every JSON answer a receiver sends, error envelopes included, names each
+  member once in every object, and so does every line of an NDJSON answer.
 - The client is given a base URL, such as `https://collector.example.com`, and
   appends the paths below to it. A receiver treats one trailing `/` on a path
   as absent.
@@ -641,6 +644,9 @@ An error answer is JSON:
 | `request_id` | always | The response's `X-Request-Id` |
 | `retry_after` | with 429; with 503 when the receiver knows | Whole seconds to wait before retrying; the `Retry-After` header carries the same value |
 
+Like every JSON answer, the envelope names each member once (see
+[Transport](#transport)).
+
 A receiver sends this envelope to a request with `Agent-Strace-Contract: 1`,
 except in a framing refusal from its HTTP stack (see [Transport](#transport)).
 Without that header a receiver may send the older body
@@ -774,7 +780,7 @@ To run a fixture:
       lines, each parsed as JSON. Each line must also have `event_type`,
       `event_id` and `timestamp`, and name no member twice in any object.
     - Every `application/json` answer names no member twice in any object,
-      whether or not the step gives `json`.
+      whatever its status and whether or not the step gives `json`.
     - With `"status_only": true`, check only `status` and skip steps 4 and 5. The
       step tests a framing error or a size limit that the receiver's HTTP
       stack may refuse in its own format (see [Transport](#transport)); a reply with the envelope

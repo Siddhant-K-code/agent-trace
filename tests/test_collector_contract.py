@@ -1959,12 +1959,12 @@ class TestOptionalRefusals(unittest.TestCase):
             self.section("Version"),
         )
         self.assertIn(
-            "- Version 1 also requires each session a receiver stores to read back with one value"
-            " for each name, in [GET /sessions](#get-sessions) and [GET"
-            " /sessions/<id>](#get-sessions_1), as [RFC"
-            " 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already asks of the names"
-            " in a JSON object. A receiver that stores a body that repeats a name keeps one of"
-            " its values.",
+            "- Version 1 may also require a receiver to name each member once in every object it"
+            " answers, as [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already"
+            " asks of the names in a JSON object: in every JSON answer, error envelopes included"
+            " (see [Transport](#transport)), and in every stored line [GET"
+            " /sessions/<id>/events](#get-sessionsevents) answers. A receiver that stores a body"
+            " or line that repeats a name keeps one of its values.",
             self.section("Version"),
         )
         text = CONTRACT_DOC.read_text(encoding="utf-8")
@@ -2005,6 +2005,18 @@ class TestOptionalRefusals(unittest.TestCase):
             " exception: a receiver that stores a line without `event_id` or `timestamp`"
             " fills in the missing field",
             self.section("GET /sessions/<id>/events", "###"),
+        )
+
+    def test_docs_say_every_json_answer_names_each_member_once(self):
+        self.assertIn(
+            "- Every JSON answer a receiver sends, error envelopes included, names each member"
+            " once in every object, and so does every line of an NDJSON answer.",
+            self.section("Transport"),
+        )
+        self.assertIn(
+            "Like every JSON answer, the envelope names each member once (see"
+            " [Transport](#transport)).",
+            self.section("Errors"),
         )
 
     def test_docs_say_a_stored_session_names_each_member_once(self):
@@ -2091,8 +2103,8 @@ class TestOptionalRefusals(unittest.TestCase):
             "such as `2.1`",
             "Each line must also have `event_type`, `event_id` and `timestamp`, and name no"
             " member twice in any object.",
-            "- Every `application/json` answer names no member twice in any object, whether or"
-            " not the step gives `json`.",
+            "- Every `application/json` answer names no member twice in any object, whatever its"
+            " status and whether or not the step gives `json`.",
             "| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse),"
             " sorted and fixed for version 1:",
         ):
@@ -2477,22 +2489,28 @@ class _NdjsonStub(BaseHTTPRequestHandler):
 
 
 class _JsonStub(BaseHTTPRequestHandler):
-    """Answers GET /<name> with the JSON body BODIES names, and the contract headers."""
+    """Answers GET /<name> with the status and JSON body BODIES names, and the contract headers."""
 
     BODIES = {
-        "whole": '{"session_id":"s","attribution":{"user":"u"}}',
-        "whole-list": '[{"session_id":"s"},{"session_id":"t"}]',
-        "repeated": '{"session_id":"s","agent_name":"a","agent_name":"b"}',
-        "nested": '{"session_id":"s","attribution":{"user":"u","user":"v"}}',
-        "in-a-list": '[{"session_id":"s"},{"session_id":"t","session_id":"t"}]',
+        "whole": (200, '{"session_id":"s","attribution":{"user":"u"}}'),
+        "whole-list": (200, '[{"session_id":"s"},{"session_id":"t"}]'),
+        "whole-error": (404, '{"error":{"code":"not_found","message":"m",'
+                             '"request_id":"receiver-made-0001"}}'),
+        "repeated": (200, '{"session_id":"s","agent_name":"a","agent_name":"b"}'),
+        "nested": (200, '{"session_id":"s","attribution":{"user":"u","user":"v"}}'),
+        "in-a-list": (200, '[{"session_id":"s"},{"session_id":"t","session_id":"t"}]'),
+        # An error envelope is a JSON answer too.
+        "in-an-error": (404, '{"error":{"code":"not_found","message":"m","message":"n",'
+                             '"request_id":"receiver-made-0001"}}'),
     }
 
     def log_message(self, fmt, *args):  # noqa: ANN001
         pass
 
     def do_GET(self):
-        body = self.BODIES[self.path.strip("/")].encode("utf-8")
-        self.send_response(200)
+        status, text = self.BODIES[self.path.strip("/")]
+        body = text.encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header(REQUEST_ID_HEADER, "receiver-made-0001")
@@ -2511,11 +2529,11 @@ class TestReadBackRule(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         case = CollectorContractTest("test_health")
-        for name in _JsonStub.BODIES:
+        for name, (status, _) in _JsonStub.BODIES.items():
             # The step names no json matcher, so only the runner's own rule
             # can fail it.
             step = {"request": {"method": "GET", "path": f"/{name}"},
-                    "response": {"status": 200}}
+                    "response": {"status": status}}
             with self.subTest(body=name):
                 run = lambda step=step: case.run_step(  # noqa: E731
                     "f", 1, step, server.server_address[1], capabilities=frozenset()
