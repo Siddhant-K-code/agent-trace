@@ -2294,7 +2294,8 @@ HEAD in `refs/notes/agent-strace`. The note holds:
 - for each session, the event count, a SHA-256 of the event lines and the
   hash-chain state;
 - with [recorded code state](#check-which-code-the-tests-ran-on), how the
-  tested code compared with HEAD, and the pull request files that differ.
+  tested code compared with HEAD, the pull request files that differ, and how
+  many tested files HEAD does not have.
 
 It does not hold prompt or tool content. Only sessions named on the command
 line or matched by branch are published. A weak link is refused with exit `2`,

@@ -244,6 +244,22 @@ class TestResults(ReviewCase):
                 self.git("replace", self.git("rev-parse", replaced), self.git("rev-parse", replacement))
                 self.assertEqual(self.assertMatch("changed")["facts"]["code_state"]["changed"], ["price.py"])
                 self.git("replace", "-d", self.git("rev-parse", replaced))
+        # A tag in place of the commit, which git follows to the tested commit.
+        self.git("tag", "-a", "-m", "x", "tested", tested)
+        self.git("replace", "-f", head, self.git("rev-parse", "tested"))
+        self.git("update-ref", "refs/remotes/origin/HEAD", "main")
+        for commits in ("main..HEAD", "main..feat", ""):
+            with self.subTest(commits=commits):
+                self.assertEqual(self.assertMatch("changed", commits=commits)["facts"]["code_state"]["commit"], head)
+        _, err = self.run_cli("review", "--publish-note", "--commits", "main..HEAD")
+        self.assertIn("published the review note", err)
+        note = json.loads(self.git("notes", "--ref=agent-strace", "show", head))
+        self.assertEqual((note["head"], note["code_state"]["result"]), (head, "changed"))
+        self.git("replace", "-d", head)
+        # The commit the tests started from.
+        self.git("replace", "-f", "main", self.git("rev-parse", "tested"))
+        self.assertMatch("changed")
+        self.git("replace", "-d", "main")
         # History that says the pull request does not change the file.
         self.write("other.py", "2\n")
         self.commit()
@@ -602,11 +618,18 @@ class TestReviewNote(ReviewCase):
         state = self.check()
         self.commit("price.py")
         note = self.publish()
-        self.assertEqual(note["code_state"], {"result": "surroundings_changed"})
+        self.assertEqual(note["code_state"], {"result": "surroundings_changed", "not_in_commit": 1})
         text = json.dumps(note)
         for value in (state["tree"], state["base"], *(item["blob"] for item in state["files"]), "private-notes"):
             self.assertNotIn(value, text)
-        self.from_note("surroundings_changed")
+        finding = self.from_note("surroundings_changed")
+        self.assertEqual(finding["facts"]["code_state"]["not_in_commit"], 1)
+        self.assertIn("1 tested file is not in the commit", finding["detail"])
+        self.git("commit", "-q", "--allow-empty", "-m", "same files")
+        self.assertEqual(self.from_note("surroundings_changed")["facts"]["code_state"]["not_in_commit"], 1)
+        # The forgotten file is added, and the note does not say which version was tested.
+        self.commit()
+        self.assertNotIn("not_in_commit", self.from_note("changed")["facts"]["code_state"])
 
     def test_a_change_is_carried(self):
         self.check()
@@ -671,11 +694,13 @@ class TestReviewNote(ReviewCase):
     def test_a_note_is_checked_before_use(self):
         self.assertIsNone(_validate_code_state(None))
         self.assertEqual(_validate_code_state({"result": "exact", "later": 1}),
-                         {"result": "exact", "changed": [], "changed_count": 0})
+                         {"result": "exact", "changed": [], "changed_count": 0, "not_in_commit": 0})
         for bad in ([], {}, {"result": "ok"}, {"result": ["exact"]}, {"result": "changed", "changed": ["a\nb"]},
                     {"result": "changed", "changed": ["a"] * 51}, {"result": "changed", "changed": [1]},
                     {"result": "changed", "changed": ["a"], "changed_count": 0},
-                    {"result": "changed", "changed_count": True}):
+                    {"result": "changed", "changed_count": True},
+                    {"result": "surroundings_changed", "not_in_commit": -1},
+                    {"result": "surroundings_changed", "not_in_commit": "1"}):
             with self.subTest(bad=str(bad)[:60]), self.assertRaises(UnsupportedNote):
                 _validate_code_state(bad)
 

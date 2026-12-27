@@ -55,7 +55,7 @@ note when the trace directory has no session.
   | `commits` | `head` first, then the `--commits` range |
   | `sessions` | ID, link, event count, SHA-256 of the event lines, chain state |
   | `findings` | the five findings: status, confidence, source, detail, scope paths |
-  | `code_state` | optional: whether the tested code is the code in `head`, and up to 50 changed paths |
+  | `code_state` | optional: whether the tested code is the code in `head`, up to 50 changed paths, and how many tested files `head` does not have |
 
 - Text is clipped and made inert before it is written. Prompt and tool
   content are not copied; the detail is the same text the PR comment shows.

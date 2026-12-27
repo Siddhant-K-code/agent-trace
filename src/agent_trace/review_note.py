@@ -186,10 +186,13 @@ def _git_error(result: subprocess.CompletedProcess | None) -> str:
 
 
 def resolve_commit(rev: str, *, cwd: str | None = None) -> str:
-    """Return the full commit ID for *rev*, or "" when it is not a commit."""
+    """Return the full commit ID for *rev*, or "" when it is not a commit.
+
+    Replacement objects are ignored: one that is a tag would give another commit.
+    """
     if not rev or rev.startswith("-"):
         return ""
-    out = _git_text(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd=cwd)
+    out = _git_text(["--no-replace-objects", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd=cwd)
     sha = (out or "").strip()
     return sha if _OID_RE.fullmatch(sha) else ""
 
@@ -526,7 +529,10 @@ def _validate_code_state(value: Any) -> dict[str, Any] | None:
     count = value.get("changed_count", len(changed))
     if not _is_int(count) or not len(changed) <= count <= MAX_EVENT_COUNT:
         raise UnsupportedNote("the code_state changed_count is not a count")
-    return {"result": value["result"], "changed": changed, "changed_count": count}
+    missing = value.get("not_in_commit", 0)
+    if not _is_int(missing) or not 0 <= missing <= MAX_EVENT_COUNT:
+        raise UnsupportedNote("the code_state not_in_commit is not a count")
+    return {"result": value["result"], "changed": changed, "changed_count": count, "not_in_commit": missing}
 
 
 def _validate_sessions(value: Any) -> list[dict[str, Any]]:
@@ -681,6 +687,7 @@ def build_note(
                 "changed": [_clip(path, _LIMITS["path"]) for path in code_state["changed"]],
                 "changed_count": code_state["changed_count"],
             } if code_state["result"] == "changed" else {}),
+            **({"not_in_commit": code_state["not_in_commit"]} if code_state.get("not_in_commit") else {}),
         }} if code_state else {}),
     }
 

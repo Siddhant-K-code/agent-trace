@@ -443,6 +443,8 @@ def _from_note(finding: Finding, note: Mapping[str, Any], read_target: Any) -> F
         "result": state["result"], "commit": note["head"], "reported_by": "author",
         **({"changed": state["changed"], "changed_count": state["changed_count"]}
            if state["result"] == CHANGED else {}),
+        **({"not_in_commit": state["not_in_commit"]}
+           if state["result"] == SURROUNDINGS and state["not_in_commit"] else {}),
     }
     if state["result"] in (CHANGED, UNKNOWN):
         return _graded(finding, facts, "")
@@ -460,6 +462,7 @@ def _from_note(finding: Finding, note: Mapping[str, Any], read_target: Any) -> F
     elif target.files is None:
         reason = "no_pr_files"
     if target is None or diff is None or target.files is None:
+        facts.pop("not_in_commit", None)
         facts.update(result=UNKNOWN, reason=reason)
         where = f" in {_short(target)}" if target is not None else ""
         return _graded(finding, facts, (
@@ -468,6 +471,8 @@ def _from_note(finding: Finding, note: Mapping[str, Any], read_target: Any) -> F
     facts["commit"] = target.commit
     newer = {path for path in diff if not target.is_trace(path)}
     paths = newer & target.paths
+    if paths:
+        facts.pop("not_in_commit", None)
     if paths and target.combined:
         facts.update(result=UNKNOWN, reason="merge_queue")
         return _graded(finding, facts, (
