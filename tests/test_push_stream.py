@@ -841,6 +841,10 @@ class TestCollectorRoundTrip(StreamCase):
             for step, event in enumerate(events):
                 self.hook(["--metadata-only", event], payload("claude", event, session_id, self.cwd, step))
 
+    def stream(self, session_id: str, events: tuple[str, ...], first_step: int = 0) -> None:
+        for step, event in enumerate(events, first_step):
+            self.hook(["--metadata-only", event], payload("claude", event, session_id, self.cwd, step))
+
     def test_push_after_streaming_names_the_session_and_does_not_fail(self):
         # The hooks wrote no lines, so push has none to send, and the
         # collector's lines have no seq to confirm them by.
@@ -929,6 +933,21 @@ class TestCollectorRoundTrip(StreamCase):
         entry = self.ledger_entry(session_id)
         self.assertEqual((entry["status"], entry["error"]), ("sending", "count_mismatch"))
         self.assertNotIn("streamed_count", entry)
+
+    def test_a_streamed_entry_keeps_nothing_of_an_earlier_failed_run(self):
+        session_id = "streamafterfail1"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.login_for(session_id)
+        failed = push._SessionFailed("http_503", "the collector answered HTTP 503")
+        with mock.patch.object(push.Uploader, "upload", side_effect=failed):
+            code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.ledger_entry(session_id)["error"], "http_503")
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(self.ledger_entry(session_id)), [
+            "confirmed_bytes", "confirmed_count", "confirmed_seq", "meta_sha256", "sanitizer_version",
+            "status", "streamed_count", "tier", "updated_at"])
 
     def test_a_session_without_events_anywhere_is_uploaded_not_streamed(self):
         # No local lines and none at the collector: the counts match, at 0.
