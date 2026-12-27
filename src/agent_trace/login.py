@@ -589,8 +589,9 @@ class _Polling:
     lost: bool = False
     # A poll the collector may have served got no answer login could read,
     # and no access_denied came: the collector may have made a key, so login
-    # says to revoke one it lists. A pending answer does not clear this: a
-    # poll that timed out can still be served after it.
+    # says to revoke one it lists. That includes a 200, 500, 502, 503 or 504
+    # over 64 KiB, and Ctrl-C while a poll is in flight. A pending answer does
+    # not clear this: a poll that timed out can still be served after it.
     key_may_exist: bool = False
 
 
@@ -640,9 +641,14 @@ def wait_for_key(
             raise _code_ran_out(polling, _EXPIRED)
         try:
             answer = collector.request("POST", "/auth/token", body=body)
+        except KeyboardInterrupt:
+            # Ctrl-C while a poll is in flight: the collector may still serve it.
+            polling.key_may_exist = True
+            raise
         except _AnswerTooLarge as exc:
-            if exc.status == 200:
-                # A 200 holds the key, even one too large to read.
+            if exc.status == 200 or (exc.status in RETRY_STATUSES and exc.status != 429):
+                # A 200 holds the key, even one too large to read, and a 500,
+                # 502, 503 or 504 can come after the collector served the poll.
                 polling.key_may_exist = True
             raise
         except _Unreachable as exc:

@@ -636,6 +636,26 @@ class TestDeviceSignIn(LoginCase):
         self.assertTrue(err.endswith("Stopped. Nothing was saved.\n" + MAYBE), err)
         self.assertFalse(self.push.exists())
 
+    def test_ctrl_c_while_a_poll_is_in_flight_says_a_key_may_exist(self):
+        # The collector may still serve the poll that Ctrl-C cut off.
+        receiver, url = self.fake_receiver()
+        with self.scripted_polls("authorization_pending", KeyboardInterrupt()):
+            code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
+        self.assertEqual(code, 130)
+        self.assertTrue(err.endswith("Stopped. Nothing was saved.\n" + MAYBE), err)
+        self.assertFalse(self.push.exists())
+        # Ctrl-C in the first wait comes before any poll, so no key can exist.
+        receiver, url = self.fake_receiver()
+
+        def on_sleep(number, seconds):
+            if number == 1:
+                raise KeyboardInterrupt
+
+        with self.scripted_polls():
+            code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver, on_sleep).clock())
+        self.assertEqual(code, 130)
+        self.assertTrue(err.endswith("Stopped. Nothing was saved.\n"), err)
+
     def test_a_refusal_after_a_lost_answer_says_a_key_may_exist(self):
         for refusal, said in (("invalid_grant", "HTTP 400 invalid_grant"), ("invalid_request", "HTTP 400 invalid_request"),
                               ((401, "unauthorized"), "HTTP 401 unauthorized")):
@@ -682,13 +702,20 @@ class TestDeviceSignIn(LoginCase):
         self.assertTrue(err.endswith("Nothing was saved.\n" + MAYBE), err)
         self.assertNotIn(("GET", "/sessions", True), self.requests)
         self.assertFalse(self.push.exists())
-        # Another status holds no key, however large.
-        receiver, url = self.fake_receiver()
-        with self.scripted_polls((400, "invalid_grant", {"pad": "x" * 65536})):
-            code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
-        self.assertEqual(code, 1)
-        self.assertTrue(err.endswith(
-            "Error: the collector's answer to POST /auth/token is over 64 KiB.\nNothing was saved.\n"), err)
+        # A 500, 502, 503 or 504 can come after the collector served the poll,
+        # such as a proxy's error page. A refusal holds no key, however large.
+        for status, code_sent, ending in (
+            (500, "internal_error", MAYBE), (502, "unavailable", MAYBE), (503, "unavailable", MAYBE),
+            (504, "unavailable", MAYBE), (429, "rate_limited", ""), (400, "invalid_grant", ""),
+        ):
+            with self.subTest(status=status):
+                receiver, url = self.fake_receiver()
+                with self.scripted_polls((status, code_sent, {"pad": "x" * 65536})):
+                    code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
+                self.assertEqual(code, 1)
+                self.assertTrue(err.endswith(
+                    "Error: the collector's answer to POST /auth/token is over 64 KiB.\nNothing was saved.\n"
+                    + ending), err)
 
     def test_a_denial_after_a_lost_answer_says_no_key_was_made(self):
         # A denied code was never approved, so the lost answer held no key.
