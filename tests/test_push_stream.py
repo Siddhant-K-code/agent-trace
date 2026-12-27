@@ -845,6 +845,13 @@ class TestCollectorRoundTrip(StreamCase):
         for step, event in enumerate(events, first_step):
             self.hook(["--metadata-only", event], payload("claude", event, session_id, self.cwd, step))
 
+    def edit_meta(self, session_id: str, **fields) -> None:
+        """Change fields of the local meta.json, and nothing else."""
+        path = self.traces / session_id / "meta.json"
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        meta.update(fields)
+        path.write_text(json.dumps(meta), encoding="utf-8")
+
     def test_push_after_streaming_names_the_session_and_does_not_fail(self):
         # The hooks wrote no lines, so push has none to send, and the
         # collector's lines have no seq to confirm them by.
@@ -908,6 +915,11 @@ class TestCollectorRoundTrip(StreamCase):
         # reads the file again, and still has nothing to ask.
         with (self.traces / session_id / "events.ndjson").open("a", encoding="utf-8") as handle:
             handle.write("\n")
+        out, requests = run()
+        self.assertEqual(requests, [])
+        self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 streamed.\n", out)
+        # So does a change to a field of meta.json that push leaves out.
+        self.edit_meta(session_id, command="claude --resume")
         out, requests = run()
         self.assertEqual(requests, [])
         self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 streamed.\n", out)

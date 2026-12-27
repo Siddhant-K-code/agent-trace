@@ -1649,8 +1649,11 @@ confirmable: the collector has 8 events without seq, and this machine has
 none`) and counts it in the `Done:` line as streamed. It is not a failure.
 The ledger records it as `uploaded`, with the collector's count in
 `streamed_count`, so later runs send no request for it and count it as
-streamed again, until its `meta.json` or `events.ndjson` changes. Then `push`
-sends its metadata and reads its counts once more. A session with local event
+streamed again, until the metadata `push` sends for it changes or
+`events.ndjson` gains an event line. A change that adds neither sends
+nothing: a blank line in `events.ndjson`, or a field `push` leaves out, such
+as `command`, changing in `meta.json`. After a change that does, `push` sends
+its metadata and reads its counts once more. A session with local event
 lines that the collector also has streamed lines for is never confirmed: its
 count is higher, and it is not uploaded.
 
