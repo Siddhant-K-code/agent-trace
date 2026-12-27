@@ -1149,6 +1149,51 @@ class _FakeGitHub:
         return [request.full_url for request in self.requests]
 
 
+class _FactGitHub(_FakeGitHub):
+    def __init__(self):
+        self.old = "a" * 40
+        self.base = "b" * 40
+        self.timeline = [{"event": "ready_for_review", "created_at": self.at(10)}]
+        self.comments = [
+            {"user": _user("Alice"), "created_at": self.at(12), "body": "private inline"},
+            {"user": _user("Alice"), "created_at": self.at(21)},
+            {"user": _user("Bob"), "created_at": self.at(21)},
+        ]
+        self.files = [{"additions": 1, "deletions": 2}]
+        super().__init__(
+            [
+                {**_review("ALICE", "CHANGES_REQUESTED", self.old),
+                 "submitted_at": self.at(8), "body": "private feedback"},
+                {**_review("Bob", commit=self.old), "submitted_at": self.at(15)},
+                {**_review("alice"), "submitted_at": self.at(20), "body": "private approval"},
+                {**_review("Alice", "COMMENTED"), "submitted_at": self.at(22), "body": "later"},
+            ],
+            [{**_commit(), "sha": sha, "commit": {"committer": {"date": self.at(when)}}}
+             for sha, when in [(self.old, 4), (SHA, 16)]],
+        )
+        self.pull.update(base={"sha": self.base}, created_at=self.at(0),
+                         changed_files=2, additions=4, deletions=3)
+
+    @staticmethod
+    def at(minute):
+        return f"2026-01-01T10:{minute:02d}:00Z"
+
+    def __call__(self, request, timeout=None):
+        path = urllib.parse.urlsplit(request.full_url).path
+        if path.endswith("/issues/12/timeline"):
+            data = self.timeline
+        elif path.endswith("/pulls/12/comments"):
+            data = self.comments
+        elif path.endswith(f"/compare/{self.base}...{self.old}"):
+            data = {"files": self.files}
+        else:
+            return super().__call__(request, timeout)
+        self.requests.append(request)
+        if isinstance(data, Exception):
+            raise data
+        return _Response(json.dumps(data).encode())
+
+
 class TestApprovals(_Case):
     def setUp(self):
         super().setUp()
@@ -1167,6 +1212,138 @@ class TestApprovals(_Case):
         sessions = session_entries(report, self.store)
         read = read_github_approvals(change, opener=github)
         return build_change_record(report, sessions, change=change, approvals=read)
+
+    def test_comment_uses_only_facts_on_this_head(self):
+        from agent_trace.review_gate import approval_summary
+
+        record = self.record(_FactGitHub())
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "change-record.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(record, handle)
+            body = approval_summary(path, GITHUB_CHANGE)
+            self.assertIn("| `alice` | 4 | 7 | 2 | 3 | yes |", body)
+            self.assertNotIn("Bob", body)
+            self.assertNotIn("private", body)
+            for mismatch in ({"head_sha": MERGE_SHA}, {"id": "8"}, {"repository": "octo/other"}):
+                self.assertEqual(approval_summary(path, {**GITHUB_CHANGE, **mismatch}), "")
+            item = record["approval"]["approvals"][0]
+            item.update(comments="private", earlier_reviews=None)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(record, handle)
+            self.assertIn("| 2 | — | — |", approval_summary(path, GITHUB_CHANGE))
+            item["reviewer"] = "alice\n@someone"
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(record, handle)
+            self.assertEqual(approval_summary(path, GITHUB_CHANGE), "")
+        self.assertEqual(approval_summary(path, GITHUB_CHANGE), "")
+
+    def test_action_comment_reuses_record_without_a_second_api_read(self):
+        from agent_trace.pr_comment import cmd_pr_comment
+
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "record.json")
+            event = os.path.join(root, "event.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(self.record(_FactGitHub()), handle)
+            with open(event, "w", encoding="utf-8") as handle:
+                json.dump({"pull_request": {"number": 12, "head": {"sha": SHA}}}, handle)
+            args = build_parser().parse_args(["--trace-dir", root, "pr-comment", "--review", "--dry-run"])
+            env = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_PATH=event, GITHUB_REPOSITORY="octo/app",
+                       GITHUB_EVENT_NAME="pull_request_review")
+            for filename in ("", path):
+                out = io.StringIO()
+                with _ci_env(**env, AGENT_STRACE_APPROVAL_RECORD=filename), redirect_stdout(out), \
+                        patch("agent_trace.review_gate._request_json") as api:
+                    cmd_pr_comment(args)
+                api.assert_not_called()
+                self.assertEqual("Minutes to approve" in out.getvalue(), bool(filename))
+                self.assertNotIn("Bob", out.getvalue())
+
+    def test_incomplete_dates_and_invalid_counts_stay_unknown(self):
+        api = _FactGitHub()
+        api.pull["additions"] = True
+        api.comments.append({"user": _user("alice"), "created_at": "bad"})
+        api.commits[1]["commit"]["committer"]["date"] = api.at(30)
+        alice = self.record(api)["approval"]["approvals"][0]
+        for field in ("comments", "lines_changed", "minutes_to_approve"):
+            self.assertIsNone(alice[field])
+        self.assertEqual(alice["files_changed"], 2)
+
+    def test_inline_feedback_counts_only_once_published(self):
+        api = _FactGitHub()
+        api.reviews[-1]["id"] = 45
+        api.comments[0]["pull_request_review_id"] = 45
+        api.comments.append({"user": _user("Bob"), "created_at": api.at(11),
+                             "original_commit_id": "c" * 40})
+        alice, bob = self.record(api)["approval"]["approvals"]
+        self.assertEqual(alice["comments"], 2)
+        self.assertEqual(bob["comments"], 1)
+        self.assertTrue(bob["earlier_reviews"])
+
+    def test_shared_comparison_and_blank_reviews(self):
+        api = _FactGitHub()
+        api.reviews.extend([
+            {**_review("Carol", "COMMENTED", api.old), "submitted_at": api.at(14), "body": " "},
+            {**_review("Carol", commit=api.old), "submitted_at": api.at(19)},
+        ])
+        carol = self.record(api)["approval"]["approvals"][2]
+        self.assertEqual(carol["comments"], 0)
+        self.assertFalse(carol["earlier_reviews"])
+        self.assertEqual(carol["lines_changed"], 3)
+        self.assertEqual(sum("/compare/" in url for url in api.urls), 1)
+
+    def test_facts_follow_the_approved_commit_and_stop_at_submission(self):
+        api = _FactGitHub()
+        record = self.record(api)
+        alice, bob = record["approval"]["approvals"]
+        self.assertEqual(record["approval"]["independent"], "yes")
+        self.assertEqual(alice["minutes_to_approve"], 4)
+        self.assertEqual((alice["lines_changed"], alice["files_changed"]), (7, 2))
+        self.assertEqual(alice["comments"], 3)
+        self.assertTrue(alice["earlier_reviews"])
+        self.assertFalse(bob["on_head"])
+        self.assertEqual(bob["minutes_to_approve"], 5)
+        self.assertEqual((bob["lines_changed"], bob["files_changed"]), (3, 1))
+        self.assertEqual(bob["comments"], 0)
+        self.assertFalse(bob["earlier_reviews"])
+        self.assertNotIn("private", json.dumps(record))
+        self.assertEqual(sum("/compare/" in url for url in api.urls), 1)
+
+    def test_partial_facts_do_not_erase_approvals_or_report_zero(self):
+        api = _FactGitHub()
+        api.comments = OSError("private failure")
+        api.timeline = {"error": "private"}
+        api.files *= 300
+        block = self.record(api)["approval"]
+        alice, bob = block["approvals"]
+        self.assertEqual(block["independent"], "yes")
+        self.assertEqual(alice["lines_changed"], 7)
+        self.assertTrue(alice["earlier_reviews"])
+        self.assertIsNone(alice["minutes_to_approve"])
+        self.assertIsNone(bob["comments"])
+        self.assertIsNone(bob["lines_changed"])
+        self.assertIsNone(bob["files_changed"])
+        self.assertNotIn("private", json.dumps(block))
+
+    def test_only_readiness_before_the_decision_counts(self):
+        api = _FactGitHub()
+        api.timeline = [{"event": event, "created_at": api.at(minute)}
+                        for event, minute in [("converted_to_draft", 16),
+                                              ("ready_for_review", 18),
+                                              ("ready_for_review", 21)]]
+        alice, bob = self.record(api)["approval"]["approvals"]
+        self.assertEqual(alice["minutes_to_approve"], 2)
+        self.assertEqual(bob["minutes_to_approve"], 11)
+
+    def test_a_later_decision_replaces_the_approval_and_its_facts(self):
+        api = _FactGitHub()
+        api.reviews.append({**_review("Alice", "CHANGES_REQUESTED"), "submitted_at": api.at(25)})
+        api.reviews.append({**_review("Bob", "DISMISSED"), "submitted_at": api.at(26)})
+        block = self.record(api)["approval"]
+        self.assertEqual(block["approvals"], [])
+        self.assertNotIn("comments", block["changes_requested"][0])
+        self.assertEqual(len(api.urls), 3)
 
     def test_an_outside_approval_of_the_head_is_independent(self):
         github = _FakeGitHub([_review("reviewer1")], [_commit("author1", "web-flow")])

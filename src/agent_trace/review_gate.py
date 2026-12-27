@@ -731,6 +731,161 @@ def _unread(reason: str, detail: str = "") -> dict[str, Any]:
     return {"reason": reason, "detail": detail or APPROVAL_REASONS[reason]}
 
 
+def _time_of(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
+        return when.astimezone(timezone.utc) if when.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _minutes(
+    pull: dict, timeline: list | None, committed: datetime | None, submitted: datetime,
+) -> int | None:
+    if timeline is None or committed is None:
+        return None
+    ready = _time_of(pull.get("created_at"))
+    # Use the last transition as of this approval, not the current draft flag.
+    transitions = []
+    for event in timeline:
+        if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+            return None
+        kind = event.get("event")
+        if kind in ("ready_for_review", "converted_to_draft"):
+            when = _time_of(event.get("created_at"))
+            if when is None:
+                return None
+            transitions.append((when, kind))
+    transitions.sort(key=lambda item: item[0])
+    # A first transition to ready means the PR opened as a draft.
+    if (transitions and transitions[0][1] == "ready_for_review") or (not transitions and pull.get("draft")):
+        ready = None
+    for when, kind in transitions:
+        if when > submitted:
+            break
+        ready = when if kind == "ready_for_review" else None
+    if ready is None or submitted < max(ready, committed):
+        return None
+    return int((submitted - max(ready, committed)).total_seconds() // 60)
+
+
+def _is_count(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _lines_changed(diff: dict) -> int | None:
+    added, removed = diff.get("additions"), diff.get("deletions")
+    return added + removed if _is_count(added) and _is_count(removed) else None
+
+
+def _activity(
+    login: str, sha: str, submitted: datetime, reviews: list, comments: list | None,
+) -> tuple[int | None, bool | None]:
+    """Count public, submitted feedback only, including the approval itself."""
+    count, complete = 0, comments is not None
+    earlier = False if sha else None
+    submitted_reviews = {}
+    for review in reviews:
+        if not isinstance(review, dict) or (_login(review.get("user")) or "").lower() != login:
+            continue
+        when = _time_of(review.get("submitted_at"))
+        if _is_count(review.get("id")):
+            submitted_reviews[review["id"]] = when
+        if when is None or when > submitted:
+            continue
+        body = review.get("body")
+        if isinstance(body, str) and body.strip():
+            count += 1
+        other = _sha(review.get("commit_id"))
+        if when < submitted and review.get("state") in ("COMMENTED", "CHANGES_REQUESTED"):
+            if other and sha and other.lower() != sha:
+                earlier = True
+            elif not other and not earlier:
+                earlier = None
+    for comment in comments or ():
+        if not isinstance(comment, dict):
+            complete = False
+            continue
+        if (_login(comment.get("user")) or "").lower() != login:
+            continue
+        # A pending review can have inline comments written before approval
+        # but published later. Count them only once the review is submitted.
+        review_id = comment.get("pull_request_review_id")
+        if _is_count(review_id) and review_id in submitted_reviews:
+            published = submitted_reviews[review_id]
+            if published is None or published > submitted:
+                continue
+        when = _time_of(comment.get("created_at"))
+        if when is None:
+            complete = False
+        elif when <= submitted:
+            count += 1
+            original = _sha(comment.get("original_commit_id"))
+            if original and sha and original.lower() != sha and when < submitted:
+                earlier = True
+    return count if complete else None, earlier
+
+
+def _approval_facts(
+    decisions: dict, approved: dict[str, datetime], reviews: list, commits: list,
+    pull: dict, head: str, repo_url: str, number: str, token: str, opener: Callable | None,
+) -> None:
+    """Enrich the final approvals only. Missing optional evidence never loses a decision."""
+    if not approved:
+        return
+    errors = (_Unexpected, PRCommentError, OSError, ValueError, http.client.HTTPException, RecursionError)
+
+    def pages(path: str) -> list | None:
+        try:
+            rows, more = _github_pages(
+                f"{repo_url}/{path}?per_page={_PAGE_SIZE}", token, _REVIEW_PAGES, opener,
+            )
+            return None if more else rows
+        except errors:
+            return None
+
+    timeline = pages(f"issues/{number}/timeline")
+    comments = pages(f"pulls/{number}/comments")
+    dates = {}
+    for row in commits:
+        if isinstance(row, dict) and isinstance(row.get("commit"), dict):
+            committer = row["commit"].get("committer")
+            if isinstance(committer, dict) and _sha(row.get("sha")):
+                dates[row["sha"].lower()] = _time_of(committer.get("date"))
+
+    # The pull totals describe only its current head. Bound and share historical
+    # comparisons across reviewers. GitHub caps the comparison at 300 files.
+    base = _sha(pull["base"].get("sha")) if isinstance(pull.get("base"), dict) else None
+    sizes = {}
+    changed = pull.get("changed_files")
+    sizes[head.lower()] = (_lines_changed(pull), changed if _is_count(changed) else None)
+    for login, submitted in approved.items():
+        decision = decisions[login]
+        sha = (decision["commit_id"] or "").lower()
+        if sha and base and sha not in sizes and len(sizes) <= 10:
+            sizes[sha] = (None, None)
+            try:
+                diff = _request_json("GET", f"{repo_url}/compare/{base}...{sha}?per_page=1",
+                                     token, platform="github", opener=opener)
+            except errors:
+                diff = None
+            files = diff.get("files") if isinstance(diff, dict) else None
+            if isinstance(files, list) and len(files) < 300:
+                lines = [_lines_changed(f) if isinstance(f, dict) else None for f in files]
+                sizes[sha] = (sum(lines) if None not in lines else None, len(files))
+        lines, files_changed = sizes.get(sha, (None, None))
+        count, earlier = _activity(login, sha, submitted, reviews, comments)
+        decision["facts"] = {
+            "minutes_to_approve": _minutes(pull, timeline, dates.get(sha), submitted),
+            "lines_changed": lines,
+            "files_changed": files_changed,
+            "comments": count,
+            "earlier_reviews": earlier,
+        }
+
+
 def read_github_approvals(
     change: Mapping[str, Any], *, opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -744,7 +899,9 @@ def read_github_approvals(
     non-bot assignees, the logins its commits' ``Co-authored-by`` trailers may
     name, and the GitHub accounts those trailers name by noreply address,
     other than accounts GitHub reports as bots on the pull request. Commit
-    messages, trailer names and emails are not returned.
+    messages, trailer names and emails are not returned. For timed approvals,
+    optional facts summarize the approved diff, elapsed time and feedback.
+    Neither review nor comment text is returned.
 
     When nothing can be read, returns ``reason``, a key of
     :data:`APPROVAL_REASONS`, and ``detail`` for one warning line, which
@@ -794,6 +951,7 @@ def read_github_approvals(
     except (OSError, ValueError, http.client.HTTPException) as exc:
         return _unread("unreadable", f"GitHub API request failed: {post_error_detail(exc)}")
     decisions: dict[str, dict[str, Any]] = {}
+    approved: dict[str, datetime] = {}
     # GitHub lists reviews oldest first, so a later one replaces an earlier one.
     for review in reviews:
         if not isinstance(review, dict) or review.get("state") not in _DECISIVE_STATES:
@@ -807,6 +965,13 @@ def read_github_approvals(
             "state": review["state"],
             "commit_id": _sha(review.get("commit_id")),
         }
+        submitted = _time_of(review.get("submitted_at"))
+        if review["state"] == "APPROVED" and submitted is not None:
+            approved[reviewer.lower()] = submitted
+        else:
+            approved.pop(reviewer.lower(), None)
+    _approval_facts(decisions, approved, reviews, commits, pull, head_sha,
+                    f"{api}/repos/{repository}", number, token, opener)
     bot_author = _account_type(pull["user"]) == _BOT_TYPE
     # Every account GitHub reports as a bot, so a trailer naming one is not a person.
     agents = {_account_name(author)} | {
@@ -951,6 +1116,7 @@ def _approval(
             if bot_author:
                 approval["is_assignee"] = login in assignees
                 approval["is_coauthor"] = login in coauthors
+            approval.update(decision.get("facts", {}))
             approvals.append(approval)
         elif decision["state"] == "CHANGES_REQUESTED":
             changes_requested.append(
@@ -981,6 +1147,53 @@ def _approval(
         "truncated": bool(read["truncated"]),
         "join_on": join_on,
     }
+
+
+def approval_summary(path: str, change: Mapping[str, Any]) -> str:
+    """Render only facts on this head from the action's existing record."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return ""
+    if not isinstance(record, dict) or record.get("schema") != CHANGE_RECORD_SCHEMA:
+        return ""
+    block, source = record.get("approval"), record.get("change")
+    if not isinstance(block, dict) or not isinstance(source, dict) or not block.get("recorded"):
+        return ""
+    if change.get("forge") != "github" or not change.get("id") or not change.get("repository"):
+        return ""
+    if any(source.get(key) != change.get(key) for key in ("forge", "repository", "id", "head_sha")):
+        return ""
+    head = _sha(block.get("head_sha"))
+    if not head or (change.get("head_sha") or head) != head:
+        return ""
+    if not isinstance(block.get("approvals"), list):
+        return ""
+
+    def number(value: Any) -> str:
+        return str(value) if _is_count(value) else "—"
+
+    rows = []
+    for item in block["approvals"]:
+        if not isinstance(item, dict) or item.get("on_head") is not True:
+            continue
+        login = _login({"login": item.get("reviewer"), "type": item.get("reviewer_type")})
+        if not login or (_sha(item.get("commit_id")) or "").lower() != head.lower():
+            continue
+        if "minutes_to_approve" not in item:
+            continue
+        values = [number(item.get(k)) for k in ("minutes_to_approve", "lines_changed", "files_changed", "comments")]
+        earlier = item.get("earlier_reviews")
+        values.append("yes" if earlier is True else "no" if earlier is False else "—")
+        rows.append(f"| `{login}` | " + " | ".join(values) + " |")
+    if not rows:
+        return ""
+    return "\n".join([
+        "### Approvals on the reviewed head", "",
+        "| Reviewer | Minutes to approve | Lines changed | Files changed | Comments | Earlier reviews |",
+        "| --- | ---: | ---: | ---: | ---: | --- |", *rows,
+    ])
 
 
 def _approval_limits(
@@ -1409,6 +1622,7 @@ __all__ = [
     "JUNIT_SUITE",
     "GateOutputError",
     "add_gate_arguments",
+    "approval_summary",
     "build_change_record",
     "change_context",
     "read_github_approvals",
