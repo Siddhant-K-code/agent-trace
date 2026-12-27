@@ -1223,6 +1223,143 @@ Exit codes:
 | `1` | No session was read, because every checkpoint was missing, unreadable or held no agent session; the trace store could not be read, such as when `--trace-dir` is a file; or a session could not be written to the store, such as one that was erased |
 | `2` | No checkpoint ID or range, an invalid checkpoint ID, a path, `--discover`, `--enrich` or `--with-text` with `--entire`, `--commits` without `--entire`, or a `--commits` value that is empty or not a revision range, that git cannot read or that has more than 500 commits |
 
+### `login`
+```
+agent-strace login --endpoint URL [--machine-name NAME] [--yes]
+                   [--key-stdin] [--allow-insecure-http]
+```
+Sign this machine in to a collector and save its key in
+`~/.agent-strace/push.json`. No command uploads sessions with this key yet:
+only `login` and `logout` read `push.json`. The hooks send events to a
+collector only when `AGENT_STRACE_ENDPOINT` is set, with
+`AGENT_STRACE_AUTH_KEY`, as before. `--endpoint` is required, since `login`
+has no default collector.
+
+`login` gets the key from the collector's
+[sign-in](collector-contract.md#sign-in):
+
+1. It shows the machine name, then sends `POST /auth/device` with it. It
+   shows the page and the code the collector answers, and the page with the
+   code filled in when the collector sends one. It opens no browser and names
+   no sign-in service: the collector chooses that.
+2. It polls `POST /auth/token`. It waits `interval` seconds before the first
+   poll and between polls, and adds 5 seconds after each `slow_down`. After a
+   timeout, a refused or dropped connection, or a 429, 500, 502, 503 or 504,
+   it doubles the wait, or waits `retry_after` when that is longer, and says
+   how long it waits. The next `authorization_pending` or `slow_down` brings
+   back `interval`. It stops before a wait that would end after the code
+   expires.
+3. It stops when the code expires, when the user denies it on the
+   collector's page, on any other error, or on Ctrl-C.
+
+A collector that answers `POST /auth/device` with 401, 404, 405 or 501 does
+not offer sign-in. `agent-strace server` has none: it answers 401 when it has
+a key and 404 when it has none. `login` then asks for a key, such as one from
+`agent-strace server keygen`, and reads it without echo. After a 404, 405 or
+501 it shows the status and says to give a key if the collector needs one,
+since `agent-strace server` without a key accepts any key. `--key-stdin`
+reads the key from standard input instead and skips sign-in. A key is never
+taken as a flag value, which would leave it in the shell history.
+
+`login` then checks the key once with `GET /sessions`, and stops with the
+collector's answer if it is not `200`. Those are the only requests it makes.
+For an `http` endpoint it uses no proxy, so `http_proxy` cannot send the key
+to another host in clear text. For `https` it uses the proxy settings, as the
+hooks do.
+
+Text from the collector, such as an error message, is shown on one line
+without control characters and cut to 200 characters. The key, the
+`device_code` and any text in the shape of a key are shown as `[redacted]`.
+
+After the check, `login` shows a short notice, then lists the projects of
+the trace store (`--trace-dir`, see [Global options](#global-options)) that
+have a session started in the last 30 days, all on, and asks which to turn
+off. A session with no usable start time is listed too. A project is the
+working directory a session recorded; a session that recorded none belongs
+to the directory that holds the store. A project turned off at an earlier
+login starts off, and typing its number turns it back on. Enter keeps the
+list as shown.
+
+`login` writes the key and the project choices together at the end, so when
+it stops early, nothing is saved. When sign-in made a key that `login` did
+not save, `login` says so: the key works at the collector until it is revoked
+there, unless the key check refused it. When the collector's key answer
+cannot be used, `login` says the collector may have made a key.
+
+This machine has one key. When `push.json` already has one, or cannot be
+read, `login` asks before it replaces it, before it sends any request;
+`--yes` replaces it at once. `login` holds a lock on `push.json` from before
+its first request until it has written the file, and `logout` while it
+changes the file. Another `login` or `logout` waits 2 seconds for the lock,
+then stops.
+
+`login` is separate from the labs [`auth login --server`](#auth), which
+stores a pasted SSO token that expires after an hour, one per server, in
+`auth.json`, while `login` saves one key for this machine in `push.json`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--endpoint URL` | none | Collector base URL. Required. Plain HTTP is allowed only for loopback, unless `--allow-insecure-http` is given. The URL must be ASCII, with an international host name in its `xn--` form |
+| `--machine-name NAME` | the host name, cleaned | Name of this machine's key: 1 to 64 characters from `A-Z a-z 0-9 . _ -`. Sent with `POST /auth/device`, and saved. With `--key-stdin` nothing is sent, and the name is only saved. A name with any other character, such as a control or bidi character, is refused before any request. The default is the host name with each run of other characters replaced by `-`, without a leading or trailing `-` or `.`, and cut to 64 characters, or `machine` when nothing is left |
+| `--yes` | off | Replace a saved key without asking, and keep the project list as shown |
+| `--key-stdin` | off | Read the key from the first line of standard input instead of signing in. Refused when standard input is a terminal. The question about a saved key and the projects question, when `login` asks them, read the lines after it |
+| `--allow-insecure-http` | off | Allow plain HTTP to a collector that is not on loopback. The key then crosses the network unencrypted |
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The key and the project choices are saved, also when Ctrl-C came after `push.json` was written, which `login` then says |
+| `1` | Nothing was saved, for example because the saved key was kept, the code expired or was denied, the collector refused the key or could not be reached, or `push.json` was locked |
+| `2` | `--endpoint` is missing or invalid, `--machine-name` is invalid, or `--key-stdin` found a terminal or no usable key |
+| `130` | Stopped with Ctrl-C before `push.json` was written; nothing was saved |
+
+#### `push.json`
+
+```json
+{
+  "version": 1,
+  "endpoint": "https://collector.example.com",
+  "key": "ast_5c0f8e1d2b3a49768f0e1d2c3b4a5968",
+  "key_id": "key-4f1a9c",
+  "machine_name": "work-laptop",
+  "saved_at": 1798372800,
+  "projects": {
+    "/home/dev/src/app": {"upload": true},
+    "/home/dev/src/client-work": {"upload": false}
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `version` | `1`, the version of this format |
+| `endpoint` | The collector base URL from `--endpoint`, without a trailing `/` |
+| `key` | The key, sent as `Authorization: Bearer <key>` |
+| `key_id` | The key's ID in the collector's list of keys. Only for a key from sign-in |
+| `machine_name` | The machine name |
+| `saved_at` | When `login` saved the file, in Unix seconds |
+| `projects` | Each project directory `login` has listed, with `upload` set to `false` when the user turned it off and `true` otherwise. A directory that is not in `projects` was never listed, so the user has made no choice for it |
+
+The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`;
+an existing directory that others can read is set to `0700`. The file is
+written to a temporary file with mode `0600` and renamed over `push.json`.
+On Windows the file instead gets the access rules of its folder. Both
+commands refuse a symlinked `push.json` or `~/.agent-strace`. Neither
+prints the key, and nothing writes it to a log or a trace.
+
+### `logout`
+```
+agent-strace logout
+```
+Remove this machine's key from `~/.agent-strace/push.json`. `logout` keeps
+`projects`, so a later `login` starts with the same choices, and removes the
+file when there are none. It sends no request, so the collector accepts the
+key until it is revoked there. `logout` names the key's `key_id`, when
+`push.json` has one, to find it in the collector's list of keys. A `push.json` that cannot be read is
+removed. Without a saved key, it prints
+`Not logged in: this machine has no saved key.` and exits 0. It exits 1 when
+`~/.agent-strace` cannot be read, or `push.json` is locked or a symlink, or
+cannot be written or removed.
+
 ---
 
 <a id="understanding-sessions"></a>
@@ -4550,7 +4687,7 @@ security boundary and interpretation details.
 | `--anonymize` | Replace team/workspace and attributed identity labels with deterministic aliases local to this report |
 | `--model MODEL` | Bundled offline pricing model; default is `sonnet` |
 | `--output FILE`, `-o FILE` | Atomically write the complete report; symlinked destinations are refused |
-| `--endpoint URL` | Explicit collector base URL. This command never infers it from `AGENT_STRACE_ENDPOINT` |
+| `--endpoint URL` | Explicit collector base URL. This command never infers it from `AGENT_STRACE_ENDPOINT`. The URL must be ASCII, with an international host name in its `xn--` form |
 | `--auth-key-file FILE` | Read the collector bearer key from a file; otherwise use `AGENT_STRACE_AUTH_KEY` |
 | `--ca-file FILE` | Trust a custom CA bundle for the HTTPS collector. Replaces the system CA store |
 | `--allow-insecure-http` | Opt in to plain HTTP for a non-loopback collector |
