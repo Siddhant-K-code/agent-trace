@@ -981,6 +981,26 @@ class TestWait(PushCase):
         self.assertNotIn("to every session", out)
         self.assertEqual(proxy.seen, [])
 
+    def test_a_403_beside_a_session_left_out_by_project_does_not_blame_the_key(self):
+        # Every session push tried to send got a 403, but another one was not
+        # tried: its project is not turned on in push.json.
+        elsewhere = str(self.root / "other-project")
+        for name, choice in (("turned off", {elsewhere: {"upload": False}}),
+                             ("not listed", {}),
+                             ("neither true nor false", {elsewhere: {"upload": "yes"}})):
+            with self.subTest(name):
+                self.fresh_store()
+                self.make_session("sess-0001", 3)
+                self.make_session("sess-0002", 3, project=elsewhere)
+                proxy, _port, _storage = self.proxied(lambda seen, _length: ("answer", self.FORBIDDEN))
+                self.save_login(proxy.url, projects={self.project: {"upload": True}, **choice})
+                code, out, _err = self.run_push()
+                self.assertEqual(code, 1)
+                self.assertIn("sess-0001  not uploaded: the collector refused this session for this key", out)
+                self.assertIn("Not sent: 1 session in projects", out)
+                self.assertNotIn("to every session", out)
+                self.assertNotIn(b"sess-0002", b"".join(seen.body for seen in proxy.seen))
+
     def test_a_403_beside_another_outcome_does_not_blame_the_key(self):
         refused_metadata = http_answer(400, {"error": {"code": "invalid_request", "request_id": "r"}})
         for name, prepare, other in (
