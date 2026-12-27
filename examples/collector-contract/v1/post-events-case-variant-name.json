@@ -1,0 +1,103 @@
+{
+  "name": "post-events-case-variant-name",
+  "summary": "A receiver may refuse a POST /events line with a top-level name that differs from a contract field only in letter case, or store it.",
+  "may_refuse": "case-variant-name",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson"
+        },
+        "ndjson": [
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "event_id": "contract-e1",
+            "session_id": "contract-session-1",
+            "data": {},
+            "TENANT_ID": "contract-tenant"
+          }
+        ]
+      },
+      "outcomes": {
+        "stored": {
+          "response": {
+            "status": 200,
+            "json": {
+              "accepted": 1,
+              "errors": 0
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-1/events"
+              },
+              "response": {
+                "status": 200,
+                "ndjson": [
+                  {
+                    "event_type": "tool_call",
+                    "event_id": "contract-e1",
+                    "session_id": "contract-session-1"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "refused": {
+          "response": {
+            "status": 202,
+            "json": {
+              "accepted": 0,
+              "errors": 1,
+              "refused": [
+                {
+                  "line": 1,
+                  "code": "invalid_event"
+                }
+              ]
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-1/events"
+              },
+              "response": {
+                "status": 200,
+                "ndjson": []
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

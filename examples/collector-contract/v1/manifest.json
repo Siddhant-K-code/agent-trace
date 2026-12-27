@@ -45,6 +45,13 @@
     "echo-request-id": "The receiver echoes every usable X-Request-Id a client sends unchanged. A receiver that may replace one with an ID it generates, such as a value that looks like a credential, does not have it.",
     "device-sign-in": "The receiver offers sign-in: POST /auth/device and POST /auth/token. A runner for it approves or denies a user_code as the user would, and waits by sleeping or by moving a test receiver's clock forward."
   },
+  "optional_refusals": {
+    "repeated-name": "A body or line that repeats a member name. RFC 8259 leaves which value a parser keeps unpredictable.",
+    "reserved-name": "A body or line with a top-level name that starts with _, which is reserved for receivers' own fields.",
+    "case-variant-name": "A body or line with a top-level name that differs from a contract field only in letter case, such as TENANT_ID. Some stores bind column names without regard to case.",
+    "invalid-tenant-id": "A tenant_id that is longer than 256 characters, has a control character, or is only white space.",
+    "missing-event-field": "A POST /events line without event_type, event_id or timestamp."
+  },
   "fixtures": [
     "health.json",
     "request-id-echo.json",
@@ -79,6 +86,15 @@
     "post-events-refused-invalid-seq.json",
     "get-session-counts.json",
     "post-sessions-ignores-counts.json",
+    "post-sessions-repeated-name.json",
+    "post-events-repeated-name.json",
+    "post-sessions-reserved-name.json",
+    "post-events-reserved-name.json",
+    "post-sessions-case-variant-name.json",
+    "post-events-case-variant-name.json",
+    "post-sessions-invalid-tenant-id.json",
+    "post-events-invalid-tenant-id.json",
+    "post-events-missing-event-field.json",
     "delete-session.json",
     "delete-sessions.json",
     "delete-requires-auth.json",

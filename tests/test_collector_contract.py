@@ -8,11 +8,14 @@ reason until the server implements it.
 
 agent-strace server does not offer sign-in, so the fixtures that require
 ``device-sign-in`` also run against ``_FakeSignInReceiver``, a small
-receiver in this file whose clock moves only when a fixture waits.
+receiver in this file whose clock moves only when a fixture waits. The
+fixtures with ``may_refuse`` also run against ``_FakeStoreReceiver``, once
+refusing what they send and once storing it, since either passes.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import http.client
 import io
 import json
@@ -22,6 +25,7 @@ import secrets
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -29,6 +33,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 from agent_trace.cli import build_parser
+from agent_trace.models import SessionMeta, TraceEvent
 from agent_trace.server import (
     CONTRACT_HEADER,
     CONTRACT_VERSION,
@@ -61,8 +66,12 @@ SERVER_CAPABILITIES = frozenset({"echo-request-id"})
 SIGN_IN_CAPABILITIES = frozenset({"echo-request-id", "device-sign-in"})
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
-_FIXTURE_KEYS = {"name", "summary", "requires", "pending", "steps"}
+_FIXTURE_KEYS = {"name", "summary", "requires", "pending", "may_refuse", "steps"}
 _STEP_KEYS = {"request", "response"}
+_OUTCOME_STEP_KEYS = {"request", "outcomes"}
+# What a receiver may do with a body or line that a may_refuse fixture sends.
+_OUTCOMES = ("stored", "refused")
+_OUTCOME_KEYS = {"response", "then"}
 _USER_ACTIONS = {"approve", "deny"}
 _WAITS = {"interval", "expires_in"}
 _REQUEST_KEYS = {"method", "path", "headers", "json", "ndjson", "text"}
@@ -192,13 +201,14 @@ def fill_json(value, names: dict):
 
 
 def request_headers(
-    fixture: str, step: int, overrides: dict, saved: dict | None = None
+    fixture: str, step: int | str, overrides: dict, saved: dict | None = None
 ) -> list[tuple[str, str]]:
     """Return the header lines one step sends: the manifest's, then the step's.
 
     A step value of null leaves that header out, and a list sends one line
     for each item. {credential}, {fixture}, {step} and the names of values
-    saved by earlier steps are replaced.
+    saved by earlier steps are replaced. A step in an outcome's ``then`` is
+    numbered like "2.1".
     """
     names = {"credential": CREDENTIAL, "fixture": fixture, "step": step, **(saved or {})}
     merged = {name.lower(): (name, value) for name, value in MANIFEST["request_headers"].items()}
@@ -333,8 +343,12 @@ class _FixtureRunner:
 
     def run_fixture(
         self, fixture: dict, capabilities=SERVER_CAPABILITIES, start=None
-    ) -> None:
-        """Run *fixture* against a receiver from *start*, by default agent-strace server."""
+    ) -> list[str]:
+        """Run *fixture* against a receiver from *start*, by default agent-strace server.
+
+        Returns the outcome the receiver took at each step with outcomes, in
+        order: "stored" or "refused".
+        """
         missing = sorted(set(fixture.get("requires", [])) - set(capabilities))
         if missing:
             self.skipTest(f"needs {', '.join(missing)}, which this receiver does not have")
@@ -342,29 +356,82 @@ class _FixtureRunner:
             self.skipTest(f"pending: {fixture['pending']}")
         receiver = start(self) if start is not None else ReceiverUnderTest(start_server(self))
         state = FixtureState()
+        taken = []
         for number, step in enumerate(fixture["steps"], start=1):
             with self.subTest(step=number):
                 if "user" in step:
                     receiver.user(step["user"], state.saved["user_code"])
                 elif "wait" in step:
                     receiver.wait(state.wait_seconds(step["wait"]))
+                elif "outcomes" in step:
+                    taken.append(self.run_outcome_step(
+                        fixture["name"], number, step, receiver.port, capabilities, state
+                    ))
                 else:
                     self.run_step(
                         fixture["name"], number, step, receiver.port, capabilities, state
                     )
+        return taken
 
     def run_step(
-        self, name: str, number: int, step: dict, port: int,
+        self, name: str, number: int | str, step: dict, port: int,
         capabilities=SERVER_CAPABILITIES, state: FixtureState | None = None,
     ) -> None:
         if state is None:
             state = FixtureState()
-        request, expected = step["request"], step["response"]
+        request = step["request"]
+        response, body, headers = self.send_request(name, number, request, port, state)
+        self.check_response(request, step["response"], response, body, headers, capabilities, state)
+
+    def run_outcome_step(
+        self, name: str, number: int, step: dict, port: int,
+        capabilities=SERVER_CAPABILITIES, state: FixtureState | None = None,
+    ) -> str:
+        """Send a step with outcomes, check the outcome its status names, and return that name.
+
+        The receiver may store or refuse what the request sends. The two
+        outcomes have different statuses, so the response's status says
+        which one it took. That outcome's ``then`` steps check what it left.
+        """
+        if state is None:
+            state = FixtureState()
+        request = step["request"]
+        response, body, headers = self.send_request(name, number, request, port, state)
+        taken = [
+            outcome for outcome in _OUTCOMES
+            if step["outcomes"][outcome]["response"]["status"] == response.status
+        ]
+        self.assertTrue(
+            taken,
+            f"{request['method']} {request['path']}: status {response.status} is neither "
+            f"the stored nor the refused answer: {body[:500]!r}",
+        )
+        outcome = step["outcomes"][taken[0]]
+        self.check_response(
+            request, outcome["response"], response, body, headers, capabilities, state
+        )
+        for then_number, then_step in enumerate(outcome["then"], start=1):
+            self.run_step(
+                name, f"{number}.{then_number}", then_step, port, capabilities, state
+            )
+        return taken[0]
+
+    def send_request(
+        self, name: str, number: int | str, request: dict, port: int, state: FixtureState
+    ) -> tuple[http.client.HTTPResponse, bytes, list[tuple[str, str]]]:
+        """Send one step's request; return the response, its body and the headers sent."""
         headers = request_headers(name, number, request.get("headers", {}), state.saved)
         response, body = send(
             port, request["method"], request["path"], headers,
             request_body(request, state.saved),
         )
+        return response, body, headers
+
+    def check_response(
+        self, request: dict, expected: dict, response: http.client.HTTPResponse,
+        body: bytes, headers: list[tuple[str, str]], capabilities, state: FixtureState,
+    ) -> None:
+        """Check *response* to *request* against the fixture's *expected* response."""
         label = f"{request['method']} {request['path']}"
         self.assertEqual(response.status, expected["status"], f"{label}: {body[:500]!r}")
         if expected.get("status_only"):
@@ -848,6 +915,442 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
                     case.run_sign_in_fixture(fixture, quirk)
 
 
+# ---------------------------------------------------------------------------
+# A receiver that refuses or stores what a receiver may refuse
+# ---------------------------------------------------------------------------
+
+# The fields that the trace schema and the contract name. A top-level name
+# that differs from one of them only in letter case is a case-variant name.
+_CONTRACT_FIELDS = frozenset(
+    {f.name for f in dataclasses.fields(TraceEvent)}
+    | {f.name for f in dataclasses.fields(SessionMeta)}
+    | {"seq", "upload_tier", "research_opt_in", "local_chain_ok", "sanitizer",
+       "sanitizer_version"}
+)
+_SESSION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_EVENT_FIELDS = ("event_type", "event_id", "timestamp")
+
+
+class _RepeatedName(ValueError):
+    """A JSON object repeats a member name."""
+
+
+def _unique_names(pairs: list[tuple[str, object]]) -> dict:
+    if len({name for name, _ in pairs}) != len(pairs):
+        raise _RepeatedName("a member name is repeated")
+    return dict(pairs)
+
+
+def refusals_for(text: str, *, line: bool) -> set[str]:
+    """Return the names from the manifest's optional_refusals that apply to *text*.
+
+    *text* is one JSON object: a POST /sessions body, or with *line* one
+    POST /events line.
+    """
+    found = set()
+    try:
+        document = json.loads(text, object_pairs_hook=_unique_names)
+    except _RepeatedName:
+        found.add("repeated-name")
+        document = json.loads(text)
+    if any(name.startswith("_") for name in document):
+        found.add("reserved-name")
+    folded = {name.lower() for name in _CONTRACT_FIELDS}
+    if any(name not in _CONTRACT_FIELDS and name.lower() in folded for name in document):
+        found.add("case-variant-name")
+    tenant = document.get("tenant_id")
+    if isinstance(tenant, str) and tenant and (
+        len(tenant) > 256
+        or not tenant.strip()
+        or any(unicodedata.category(char) == "Cc" for char in tenant)
+    ):
+        found.add("invalid-tenant-id")
+    if line and not all(name in document for name in _EVENT_FIELDS):
+        found.add("missing-event-field")
+    return found
+
+
+class _FakeStoreReceiver(ReceiverUnderTest):
+    """A receiver that keeps sessions and events in memory, for the may_refuse fixtures.
+
+    With *refuses* it refuses every body or line that refusals_for names, and
+    without it stores them. *quirk* names one way it breaks the contract,
+    which a fixture must catch.
+    """
+
+    def __init__(self, port: int, refuses: bool, quirk: str | None) -> None:
+        super().__init__(port)
+        self.refuses = refuses
+        self.quirk = quirk
+        self.lock = threading.Lock()
+        self.sessions: dict[str, dict] = {}
+        self.events: dict[str, list[dict]] = {}
+
+    @classmethod
+    def start(
+        cls, test: unittest.TestCase, refuses: bool, quirk: str | None = None
+    ) -> _FakeStoreReceiver:
+        handler = type("Handler", (_FakeStoreHandler,), {})
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        receiver = cls(server.server_address[1], refuses, quirk)
+        handler.receiver = receiver
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        ).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        return receiver
+
+    def store_session(self, document: dict) -> None:
+        with self.lock:
+            self.sessions.setdefault(document["session_id"], {}).update(document)
+            self.events.setdefault(document["session_id"], [])
+
+    def store_event(self, event: dict) -> None:
+        with self.lock:
+            session_id = event["session_id"]
+            self.sessions.setdefault(session_id, {"session_id": session_id})
+            self.events.setdefault(session_id, []).append(event)
+
+
+class _FakeStoreHandler(BaseHTTPRequestHandler):
+    receiver: _FakeStoreReceiver
+
+    def log_message(self, fmt, *args):  # noqa: ANN001
+        pass
+
+    def answer(self, status: int, body: bytes, content_type: str = "application/json") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header(REQUEST_ID_HEADER, self.request_id)
+        self.send_header(CONTRACT_HEADER, str(CONTRACT_VERSION))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def answer_json(self, status: int, data) -> None:
+        self.answer(status, json.dumps(data).encode("utf-8"))
+
+    def fail(self, status: int, code: str, message: str) -> None:
+        self.answer_json(
+            status, {"error": {"code": code, "message": message, "request_id": self.request_id}}
+        )
+
+    def start_request(self) -> list[str] | None:
+        """Return the path's segments, or None after answering 401."""
+        self.request_id = (
+            _no_line_breaks(request_id_from(self.headers.get_all(REQUEST_ID_HEADER) or []))
+            or new_request_id()
+        )
+        if self.headers.get("Authorization") != f"Bearer {CREDENTIAL}":
+            self.fail(401, "unauthorized", "a key is required")
+            return None
+        return urlparse(self.path).path.rstrip("/").split("/")[1:]
+
+    def do_GET(self):
+        segments = self.start_request()
+        if segments is None:
+            return
+        found = segments[0] == "sessions" and (
+            len(segments) == 2 or (len(segments) == 3 and segments[2] == "events")
+        )
+        with self.receiver.lock:
+            meta = self.receiver.sessions.get(segments[1]) if found else None
+            events = list(self.receiver.events.get(segments[1], [])) if found else []
+        if meta is None:
+            self.fail(404, "not_found", "not found")
+        elif len(segments) == 2:
+            self.answer_json(200, meta)
+        else:
+            body = "".join(json.dumps(event) + "\n" for event in events)
+            self.answer(200, body.encode("utf-8"), "application/x-ndjson")
+
+    def do_POST(self):
+        segments = self.start_request()
+        if segments is None:
+            return
+        text = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8")
+        if segments == ["sessions"]:
+            self.post_session(text)
+        elif segments == ["events"]:
+            self.post_events(text)
+        else:
+            self.fail(404, "not_found", "not found")
+
+    def post_session(self, text: str) -> None:
+        try:
+            document = json.loads(text)
+        except ValueError:
+            document = None
+        if not (
+            isinstance(document, dict)
+            and isinstance(document.get("session_id"), str)
+            and _SESSION_ID.fullmatch(document["session_id"])
+        ):
+            self.fail(400, "invalid_request", "a JSON object with a valid session_id is required")
+            return
+        quirk = self.receiver.quirk
+        if self.receiver.refuses and refusals_for(text, line=False):
+            if quirk == "refused-body-stored":
+                self.receiver.store_session(document)
+            code = SESSION_UNREADABLE if quirk == "refused-body-wrong-code" else "invalid_request"
+            self.fail(400, code, "this receiver refuses the body")
+            return
+        if quirk != "stored-body-lost":
+            self.receiver.store_session(document)
+        self.answer_json(200, {"session_id": document["session_id"], "status": "ok"})
+
+    def post_events(self, text: str) -> None:
+        accepted, refused = 0, []
+        for number, line in enumerate(text.split("\n"), start=1):
+            line = line.strip(" \t\r")
+            if not line:
+                continue
+            code = self.store_line(line)
+            if code:
+                refused.append({"line": number, "code": code})
+            else:
+                accepted += 1
+        answer = {"accepted": accepted, "errors": len(refused)}
+        if refused:
+            answer["refused"] = refused
+        self.answer_json(202 if refused else 200, answer)
+
+    def store_line(self, line: str) -> str:
+        """Store one line and return "", or return its refusal code."""
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return "invalid_json"
+        if not isinstance(event, dict):
+            return "not_an_object"
+        session_id = event.get("session_id")
+        if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
+            return "invalid_session_id"
+        quirk = self.receiver.quirk
+        if self.receiver.refuses and refusals_for(line, line=True):
+            if quirk == "refused-line-stored":
+                self.receiver.store_event(event)
+            return "invalid_json" if quirk == "refused-line-wrong-code" else "invalid_event"
+        if quirk != "stored-line-lost":
+            self.receiver.store_event(event)
+        return ""
+
+
+def _optional_fixtures() -> list[dict]:
+    return [fixture for fixture in load_fixtures() if "may_refuse" in fixture]
+
+
+def _outcome_steps(fixture: dict) -> list[dict]:
+    return [step for step in fixture["steps"] if "outcomes" in step]
+
+
+class TestOptionalRefusals(unittest.TestCase):
+    """A may_refuse fixture passes whether the receiver refuses or stores, and catches mistakes."""
+
+    # What agent-strace server does at each step with outcomes. It keeps
+    # refusing a bad tenant_id, and storing what it stores today.
+    SERVER_OUTCOMES = {
+        "post-sessions-repeated-name": ["stored"],
+        "post-events-repeated-name": ["stored"],
+        "post-sessions-reserved-name": ["stored"],
+        "post-events-reserved-name": ["stored"],
+        "post-sessions-case-variant-name": ["stored"],
+        "post-events-case-variant-name": ["stored"],
+        "post-sessions-invalid-tenant-id": ["refused", "refused", "refused"],
+        "post-events-invalid-tenant-id": ["refused", "refused", "refused"],
+        # A line without event_type is refused. One without event_id or
+        # timestamp is stored with an ID the server makes or the time it
+        # stores the line.
+        "post-events-missing-event-field": ["refused", "stored", "stored"],
+    }
+
+    # A broken receiver: whether it refuses, and the path whose fixtures must
+    # catch it.
+    MISTAKES = {
+        "refused-body-stored": (True, "/sessions"),
+        "refused-body-wrong-code": (True, "/sessions"),
+        "stored-body-lost": (False, "/sessions"),
+        "refused-line-stored": (True, "/events"),
+        "refused-line-wrong-code": (True, "/events"),
+        "stored-line-lost": (False, "/events"),
+    }
+
+    def run_quietly(self, fixture: dict, start=None) -> list[str]:
+        """Run *fixture* and return its outcomes; the first failing step raises."""
+        # A case that is not running does not catch failures in subTest.
+        case = CollectorContractTest("run_fixture")
+        self.addCleanup(case.doCleanups)
+        return case.run_fixture(fixture, start=start)
+
+    def test_manifest_describes_each_optional_refusal(self):
+        self.assertTrue(MANIFEST["optional_refusals"])
+        for name, meaning in MANIFEST["optional_refusals"].items():
+            with self.subTest(refusal=name):
+                self.assertRegex(name, r"^[a-z0-9-]+$")
+                self.assertIsInstance(meaning, str)
+                self.assertTrue(meaning)
+
+    def test_the_readme_lists_each_optional_refusal(self):
+        readme = (FIXTURE_DIR.parent / "README.md").read_text(encoding="utf-8")
+        listed = set(re.findall(r"^\| `([a-z0-9-]+)` \|", readme, re.M))
+        self.assertEqual(listed, set(MANIFEST["optional_refusals"]))
+
+    def test_each_optional_refusal_is_tested_where_it_applies(self):
+        # A body and a line for each rule, except the event fields, which
+        # only a line has.
+        paths: dict[str, set[str]] = {}
+        for fixture in _optional_fixtures():
+            for step in _outcome_steps(fixture):
+                paths.setdefault(fixture["may_refuse"], set()).add(step["request"]["path"])
+        both = {"/sessions", "/events"}
+        self.assertEqual(paths, {
+            "repeated-name": both,
+            "reserved-name": both,
+            "case-variant-name": both,
+            "invalid-tenant-id": both,
+            "missing-event-field": {"/events"},
+        })
+        self.assertEqual(set(paths), set(MANIFEST["optional_refusals"]))
+
+    def test_each_step_sends_only_what_its_fixture_names(self):
+        for fixture in _optional_fixtures():
+            for number, step in enumerate(fixture["steps"], start=1):
+                if "outcomes" not in step:
+                    continue
+                with self.subTest(fixture=fixture["name"], step=number):
+                    request = step["request"]
+                    body = request_body(request).decode("utf-8")
+                    if request["path"] == "/sessions":
+                        self.assertEqual(refusals_for(body, line=False), {fixture["may_refuse"]})
+                    else:
+                        lines = [line for line in body.split("\n") if line]
+                        self.assertEqual(len(lines), 1)
+                        self.assertEqual(refusals_for(lines[0], line=True), {fixture["may_refuse"]})
+
+    def test_a_refusal_looks_as_the_contract_says(self):
+        # A refused body: 400 invalid_request, and the session is not there.
+        # A refused line: 202, counted in errors and listed as invalid_event,
+        # and not stored. A stored body or line: 200.
+        for fixture in _optional_fixtures():
+            for number, step in enumerate(fixture["steps"], start=1):
+                if "outcomes" not in step:
+                    continue
+                with self.subTest(fixture=fixture["name"], step=number):
+                    request = step["request"]
+                    stored, refused = (step["outcomes"][name] for name in _OUTCOMES)
+                    self.assertEqual(request["method"], "POST")
+                    self.assertEqual(stored["response"]["status"], 200)
+                    then = [s["response"] for s in refused["then"]]
+                    if request["path"] == "/sessions":
+                        self.assertEqual(refused["response"]["status"], 400)
+                        self.assertEqual(
+                            refused["response"]["json"]["error"]["code"], "invalid_request"
+                        )
+                        self.assertEqual([r["status"] for r in then], [404])
+                    else:
+                        self.assertEqual(request["path"], "/events")
+                        self.assertEqual(stored["response"]["json"]["errors"], 0)
+                        answer = refused["response"]["json"]
+                        self.assertEqual(refused["response"]["status"], 202)
+                        self.assertEqual(answer["errors"], 1)
+                        self.assertEqual(
+                            [entry["code"] for entry in answer["refused"]], ["invalid_event"]
+                        )
+                        self.assertEqual([(r["status"], r["ndjson"]) for r in then], [(200, [])])
+
+    def test_agent_strace_server_takes_the_pinned_outcomes(self):
+        fixtures = _optional_fixtures()
+        self.assertEqual(set(self.SERVER_OUTCOMES), {fixture["name"] for fixture in fixtures})
+        for fixture in fixtures:
+            with self.subTest(fixture=fixture["name"]):
+                self.assertEqual(self.run_quietly(fixture), self.SERVER_OUTCOMES[fixture["name"]])
+
+    def test_every_fixture_passes_on_a_receiver_that_refuses_and_one_that_stores(self):
+        for refuses, outcome in ((True, "refused"), (False, "stored")):
+            for fixture in _optional_fixtures():
+                with self.subTest(fixture=fixture["name"], outcome=outcome):
+                    taken = self.run_quietly(
+                        fixture,
+                        start=lambda test, refuses=refuses: _FakeStoreReceiver.start(test, refuses),
+                    )
+                    self.assertEqual(taken, [outcome] * len(_outcome_steps(fixture)))
+
+    def test_every_fixture_fails_on_each_mistake_on_its_path(self):
+        caught = set()
+        for quirk, (refuses, path) in self.MISTAKES.items():
+            for fixture in _optional_fixtures():
+                if path not in {step["request"]["path"] for step in _outcome_steps(fixture)}:
+                    continue
+                with self.subTest(quirk=quirk, fixture=fixture["name"]):
+                    with self.assertRaises(AssertionError):
+                        self.run_quietly(
+                            fixture,
+                            start=lambda test, refuses=refuses, quirk=quirk: (
+                                _FakeStoreReceiver.start(test, refuses, quirk)
+                            ),
+                        )
+                    caught.add(fixture["name"])
+        self.assertEqual(caught, {fixture["name"] for fixture in _optional_fixtures()})
+
+    def contract_text(self) -> str:
+        return " ".join(CONTRACT_DOC.read_text(encoding="utf-8").split())
+
+    def test_docs_say_what_a_receiver_may_refuse(self):
+        section = self.contract_text().split(
+            " ## Bodies and lines a receiver may refuse ", 1
+        )[1].split(" ## ", 1)[0]
+        for words in (
+            "A receiver may refuse a body or line that repeats a member name, has a top-level"
+            " name starting with `_` (reserved for receivers), or has a top-level name that"
+            " differs from a contract field only in letter case: 400 `invalid_request` for a"
+            " body, or a refused line counted in `errors`.",
+            "- a `tenant_id` that is longer than 256 characters, has a control character, or"
+            " is only white space;",
+            "- a line without `event_type`, `event_id` or `timestamp`.",
+            "A refused body changes nothing. A refused line is not stored, and `refused` lists"
+            " it with the code `invalid_event`. A receiver may instead store any of these",
+            "Every other field a receiver does not know is still accepted",
+            "[RFC 8259, section 4](https://www.rfc-editor.org/rfc/rfc8259#section-4)",
+            "A receiver may keep fields of its own under `_`",
+            "Some stores bind column names without regard to case",
+        ):
+            with self.subTest(words=words[:50]):
+                self.assertIn(words, section)
+
+    def test_docs_still_accept_every_other_unknown_field(self):
+        section = self.contract_text().split(" ### POST /sessions ", 1)[1].split(" ### ", 1)[0]
+        self.assertIn(
+            "A field the receiver does not know is accepted; a receiver may keep or drop it."
+            " The only names a receiver may refuse instead are those in [Bodies and lines a"
+            " receiver may refuse](#bodies-and-lines-a-receiver-may-refuse).",
+            section,
+        )
+
+    def test_docs_say_which_ones_agent_strace_server_refuses(self):
+        section = self.contract_text().split(" ## What agent-strace server implements ", 1)[1]
+        self.assertIn(
+            "it refuses a `tenant_id` that is longer than 256 characters, has a control"
+            " character or is only white space, and a line without `event_type`. It stores"
+            " the others:",
+            section,
+        )
+
+    def test_docs_describe_may_refuse_and_outcomes(self):
+        text = self.contract_text()
+        section = text.split(" ## Conformance fixtures ", 1)[1].split(" ## ", 1)[0]
+        for words in (
+            "| `optional_refusals` |",
+            "A fixture may also have `may_refuse`: a name from `optional_refusals`.",
+            "have `outcomes` in place of `response`: `stored` and `refused`",
+            "6. For a step with `outcomes`, steps 3 to 5 use the `response` of the outcome"
+            " whose `status` is the response's; a status that neither has fails the step.",
+            "such as `2.1`",
+        ):
+            with self.subTest(words=words[:50]):
+                self.assertIn(words, section)
+
+
 class TestFixtureFiles(unittest.TestCase):
     """The fixtures are well formed, so a typo cannot pass silently."""
 
@@ -881,6 +1384,12 @@ class TestFixtureFiles(unittest.TestCase):
                     self.assertIsInstance(fixture["requires"], list)
                     self.assertTrue(fixture["requires"])
                     self.assertLessEqual(set(fixture["requires"]), set(MANIFEST["capabilities"]))
+                # A fixture whose receiver may refuse or store names what in
+                # may_refuse, and only such a fixture has outcomes.
+                has_outcomes = any("outcomes" in step for step in fixture["steps"])
+                self.assertEqual("may_refuse" in fixture, has_outcomes)
+                if "may_refuse" in fixture:
+                    self.assertIn(fixture["may_refuse"], MANIFEST["optional_refusals"])
                 self.assertTrue(fixture["steps"])
                 for step in fixture["steps"]:
                     if "user" in step:
@@ -891,55 +1400,94 @@ class TestFixtureFiles(unittest.TestCase):
                         self.assertEqual(set(step), {"wait"})
                         self.assertIn(step["wait"], _WAITS)
                         continue
+                    if "outcomes" in step:
+                        self.check_outcome_step(step)
+                        continue
                     self.assertEqual(set(step), _STEP_KEYS)
-                    request, response = step["request"], step["response"]
-                    self.assertLessEqual(set(request), _REQUEST_KEYS)
-                    self.assertIn(request["method"], _METHODS)
-                    self.assertTrue(request["path"].startswith("/"))
-                    self.assertLessEqual(sum(key in request for key in _BODY_KEYS), 1)
-                    for value in request.get("headers", {}).values():
-                        if isinstance(value, list):
-                            self.assertTrue(value)
-                            self.assertTrue(all(isinstance(item, str) for item in value))
-                        else:
-                            self.assertTrue(value is None or isinstance(value, str))
-                    self.assertLessEqual(set(response), _RESPONSE_KEYS)
-                    if "status_only" in response:
-                        self.assertIs(response["status_only"], True)
-                        self.assertEqual(set(response), {"status", "status_only"})
-                        self.assertGreaterEqual(response["status"], 400)
-                    self.assertIsInstance(response["status"], int)
-                    self.assertLessEqual(sum(key in response for key in ("json", "ndjson")), 1)
-                    code = (
-                        response.get("json", {}).get("error", {}).get("code")
-                        if isinstance(response.get("json"), dict)
-                        else None
-                    )
-                    if isinstance(code, str):
-                        self.assertEqual(MANIFEST["error_codes"][code], response["status"])
-                    refused = (
-                        response["json"].get("refused")
-                        if isinstance(response.get("json"), dict)
-                        else None
-                    )
-                    if isinstance(refused, list):
-                        for entry in refused:
-                            code = entry["code"]
-                            if isinstance(code, str):
-                                self.assertIn(code, MANIFEST["refusal_codes"])
-                            else:
-                                # A matcher, for a line with two problems.
-                                self.assertTrue([
-                                    listed for listed in MANIFEST["refusal_codes"]
-                                    if not match(code, listed)
-                                ])
-                    if "save" in response:
-                        # A saved field is one the json matcher requires, so
-                        # the answer is checked to have it.
-                        self.assertIsInstance(response["save"], list)
-                        self.assertTrue(response["save"])
-                        self.assertIsInstance(response.get("json"), dict)
-                        self.assertLessEqual(set(response["save"]), set(response["json"]))
+                    self.check_request(step["request"])
+                    self.check_response_shape(step["response"])
+
+    def check_outcome_step(self, step: dict) -> None:
+        """A step with outcomes: a request, then a stored and a refused outcome.
+
+        Each outcome is a response and the steps that check what it left.
+        The two statuses differ, so a runner can tell which one it got.
+        """
+        self.assertEqual(set(step), _OUTCOME_STEP_KEYS)
+        self.check_request(step["request"])
+        outcomes = step["outcomes"]
+        self.assertEqual(set(outcomes), set(_OUTCOMES))
+        for name in _OUTCOMES:
+            with self.subTest(outcome=name):
+                outcome = outcomes[name]
+                self.assertEqual(set(outcome), _OUTCOME_KEYS)
+                self.check_response_shape(outcome["response"])
+                # A later step cannot tell which outcome saved a value, and
+                # a framing refusal is not one a receiver may choose.
+                self.assertNotIn("save", outcome["response"])
+                self.assertNotIn("status_only", outcome["response"])
+                self.assertIsInstance(outcome["then"], list)
+                self.assertTrue(outcome["then"])
+                for then_step in outcome["then"]:
+                    self.assertEqual(set(then_step), _STEP_KEYS)
+                    self.check_request(then_step["request"])
+                    self.check_response_shape(then_step["response"])
+                    self.assertNotIn("save", then_step["response"])
+                    self.assertNotIn("status_only", then_step["response"])
+        self.assertNotEqual(
+            outcomes["stored"]["response"]["status"], outcomes["refused"]["response"]["status"]
+        )
+
+    def check_request(self, request: dict) -> None:
+        self.assertLessEqual(set(request), _REQUEST_KEYS)
+        self.assertIn(request["method"], _METHODS)
+        self.assertTrue(request["path"].startswith("/"))
+        self.assertLessEqual(sum(key in request for key in _BODY_KEYS), 1)
+        for value in request.get("headers", {}).values():
+            if isinstance(value, list):
+                self.assertTrue(value)
+                self.assertTrue(all(isinstance(item, str) for item in value))
+            else:
+                self.assertTrue(value is None or isinstance(value, str))
+
+    def check_response_shape(self, response: dict) -> None:
+        self.assertLessEqual(set(response), _RESPONSE_KEYS)
+        if "status_only" in response:
+            self.assertIs(response["status_only"], True)
+            self.assertEqual(set(response), {"status", "status_only"})
+            self.assertGreaterEqual(response["status"], 400)
+        self.assertIsInstance(response["status"], int)
+        self.assertLessEqual(sum(key in response for key in ("json", "ndjson")), 1)
+        code = (
+            response.get("json", {}).get("error", {}).get("code")
+            if isinstance(response.get("json"), dict)
+            else None
+        )
+        if isinstance(code, str):
+            self.assertEqual(MANIFEST["error_codes"][code], response["status"])
+        refused = (
+            response["json"].get("refused")
+            if isinstance(response.get("json"), dict)
+            else None
+        )
+        if isinstance(refused, list):
+            for entry in refused:
+                code = entry["code"]
+                if isinstance(code, str):
+                    self.assertIn(code, MANIFEST["refusal_codes"])
+                else:
+                    # A matcher, for a line with two problems.
+                    self.assertTrue([
+                        listed for listed in MANIFEST["refusal_codes"]
+                        if not match(code, listed)
+                    ])
+        if "save" in response:
+            # A saved field is one the json matcher requires, so
+            # the answer is checked to have it.
+            self.assertIsInstance(response["save"], list)
+            self.assertTrue(response["save"])
+            self.assertIsInstance(response.get("json"), dict)
+            self.assertLessEqual(set(response["save"]), set(response["json"]))
 
     def test_every_placeholder_and_action_has_a_value(self):
         # A {name}, a user step or a wait uses only what an earlier step
@@ -960,18 +1508,23 @@ class TestFixtureFiles(unittest.TestCase):
                     if "wait" in step:
                         self.assertIn(step["wait"], saved)
                         continue
-                    request = step["request"]
-                    headers = [
-                        item
-                        for value in request.get("headers", {}).values()
-                        for item in (value if isinstance(value, list) else [value])
-                        if item is not None
+                    requests = [step["request"]] + [
+                        then_step["request"]
+                        for outcome in step.get("outcomes", {}).values()
+                        for then_step in outcome["then"]
                     ]
-                    used = {n for item in headers for n in _PLACEHOLDER.findall(item)}
-                    self.assertLessEqual(used, _BUILT_IN_NAMES | saved)
-                    strings = json.dumps(request.get("json"))
-                    self.assertLessEqual(set(_PLACEHOLDER.findall(strings)), saved)
-                    saved.update(step["response"].get("save", []))
+                    for request in requests:
+                        headers = [
+                            item
+                            for value in request.get("headers", {}).values()
+                            for item in (value if isinstance(value, list) else [value])
+                            if item is not None
+                        ]
+                        used = {n for item in headers for n in _PLACEHOLDER.findall(item)}
+                        self.assertLessEqual(used, _BUILT_IN_NAMES | saved)
+                        strings = json.dumps(request.get("json"))
+                        self.assertLessEqual(set(_PLACEHOLDER.findall(strings)), saved)
+                    saved.update(step.get("response", {}).get("save", []))
 
     def test_docs_list_the_same_error_codes(self):
         rows = re.findall(
@@ -1152,6 +1705,42 @@ class TestRunnerMarkers(unittest.TestCase):
         self.case.run_step("f", 1, step, self.port, capabilities=frozenset())
         with self.assertRaises(AssertionError):
             self.case.run_step("f", 1, step, self.port, capabilities=SERVER_CAPABILITIES)
+
+    def outcome_step(self, stored: dict, refused: dict, then=()) -> dict:
+        return {
+            "request": {"method": "GET", "path": "/health"},
+            "outcomes": {
+                "stored": {"response": stored, "then": list(then)},
+                "refused": {"response": refused, "then": []},
+            },
+        }
+
+    def run_outcome(self, step: dict, number: int = 1) -> str:
+        return self.case.run_outcome_step("f", number, step, self.port, capabilities=frozenset())
+
+    def test_an_outcome_step_checks_the_outcome_its_status_names(self):
+        ok = {"status": 200, "json": {"status": "ok"}}
+        self.assertEqual(self.run_outcome(self.outcome_step(ok, {"status": 400})), "stored")
+        self.assertEqual(self.run_outcome(self.outcome_step({"status": 400}, ok)), "refused")
+        with self.assertRaises(AssertionError):
+            self.run_outcome(self.outcome_step(
+                {"status": 200, "json": {"status": "down"}}, {"status": 400}
+            ))
+
+    def test_an_outcome_step_fails_on_a_status_neither_outcome_has(self):
+        with self.assertRaisesRegex(AssertionError, "neither the stored nor the refused"):
+            self.run_outcome(self.outcome_step({"status": 201}, {"status": 400}))
+
+    def test_an_outcome_step_runs_its_then_steps_numbered_after_it(self):
+        health = {"request": {"method": "GET", "path": "/health"},
+                  "response": {"status": 200, "json": {"status": "ok"}}}
+        step = self.outcome_step({"status": 200}, {"status": 400}, then=[health, health])
+        with mock.patch(f"{__name__}.request_headers", wraps=request_headers) as headers:
+            self.run_outcome(step, number=3)
+        self.assertEqual([call.args[1] for call in headers.call_args_list], [3, "3.1", "3.2"])
+        failing = dict(health, response={"status": 500})
+        with self.assertRaises(AssertionError):
+            self.run_outcome(self.outcome_step({"status": 200}, {"status": 400}, [health, failing]))
 
     def test_the_echo_fixture_requires_echo_request_id(self):
         fixture = json.loads((FIXTURE_DIR / "request-id-echo.json").read_text(encoding="utf-8"))

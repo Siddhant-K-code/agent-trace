@@ -220,6 +220,13 @@ is already bad gets 400 unless it fixes every bad field. An update cannot fix
 a bad value in a key the collector does not know. A refused update changes
 nothing, the tenant tag included.
 
+The collector contract lets a collector refuse a few more
+[bodies and lines](collector-contract.md#bodies-and-lines-a-receiver-may-refuse).
+Of those, this collector refuses only a bad `tenant_id` and a line without
+`event_type`. It stores the rest: it keeps the last value of a repeated
+name, and treats a top-level name that starts with `_` or differs from a
+field only in letter case, such as `TENANT_ID`, as a key it does not know.
+
 GET session IDs are URL-decoded as one containment-safe path component, so
 legacy IDs containing spaces, Unicode, or more than 128 characters remain
 readable. POST routes retain the strict 1–128 character ASCII policy for new
