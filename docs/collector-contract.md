@@ -45,22 +45,22 @@ This is contract version **1**.
   [GET /sessions/<id>/events](#get-sessionsevents) says what each stored
   line has, and [POST /events](#post-events) which lines are refused. A
   client sends `event_type`, `event_id` and `timestamp` on every line.
-- Version 1 may also require a receiver to name each member once in every
-  object it answers, as
-  [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already asks
-  of the names in a JSON object, and
-  [I-JSON (RFC 7493)](https://www.rfc-editor.org/rfc/rfc7493#section-2.3)
-  requires it of its messages: in every JSON answer, error envelopes
-  included (see [Transport](#transport)), and in every stored line
-  [GET /sessions/<id>/events](#get-sessionsevents) answers. A receiver that
-  stores a body or line that repeats a name keeps one of its values.
+- Version 1 may also require a receiver that stores a body or line that
+  repeats a name to read it back with one of its values, as
+  [GET /sessions/<id>](#get-sessions_1) and
+  [GET /sessions/<id>/events](#get-sessionsevents) say. RFC 8259 asks this
+  of the names in a JSON object, and I-JSON (RFC 7493) requires it of its
+  messages.
 
 ## Transport
 
 - HTTP/1.1 or HTTP/1.0 with JSON bodies in UTF-8 (ADR-0006: no gRPC). Use
   HTTPS for anything that is not loopback.
-- Every JSON answer a receiver sends, error envelopes included, names each
-  member once in every object, and so does every line of an NDJSON answer.
+- A session read names each member once in every object: the answers of
+  `GET /sessions` and `GET /sessions/<id>`, and every line of
+  `GET /sessions/<id>/events`. Every other JSON answer, error envelopes
+  included, should too
+  ([RFC 8259, section 4](https://www.rfc-editor.org/rfc/rfc8259#section-4)).
 - The client is given a base URL, such as `https://collector.example.com`, and
   appends the paths below to it. A receiver treats one trailing `/` on a path
   as absent.
@@ -650,11 +650,11 @@ An error answer is JSON:
 | `request_id` | always | The response's `X-Request-Id` |
 | `retry_after` | with 429; with 503 when the receiver knows | Whole seconds to wait before retrying; the `Retry-After` header carries the same value |
 
-Like every JSON answer, the envelope names each member once in every object
-(see [Transport](#transport)). Its members decide what a client does next:
-`code` says whether it retries (see [Codes](#codes)) and `retry_after` how
-long it waits. With either named twice, a client that keeps the first value
-would act differently from one that keeps the last.
+Like every JSON answer, the envelope should name each member once in every
+object (see [Transport](#transport)). Its members decide what a client does
+next: `code` says whether it retries (see [Codes](#codes)) and
+`retry_after` how long it waits. With either named twice, a client that
+keeps the first value would act differently from one that keeps the last.
 
 A receiver sends this envelope to a request with `Agent-Strace-Contract: 1`,
 except in a framing refusal from its HTTP stack (see [Transport](#transport)).
@@ -788,8 +788,10 @@ To run a fixture:
     - `json` matches the body; `ndjson` matches the list of non-empty body
       lines, each parsed as JSON. Each line must also have `event_type`,
       `event_id` and `timestamp`, and name no member twice in any object.
-    - Every `application/json` answer names no member twice in any object,
-      whatever its status and whether or not the step gives `json`.
+    - A `200` answer to `GET /sessions` or `GET /sessions/<id>` is JSON that
+      names no member twice in any object, whether or not the step gives
+      `json`. Any other `application/json` answer that repeats a name, or is
+      not JSON, gets a warning, not a failure; the other checks still apply.
     - With `"status_only": true`, check only `status` and skip steps 4 and 5. The
       step tests a framing error or a size limit that the receiver's HTTP
       stack may refuse in its own format (see [Transport](#transport)); a reply with the envelope

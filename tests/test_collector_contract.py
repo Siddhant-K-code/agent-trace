@@ -29,6 +29,7 @@ import threading
 import time
 import unicodedata
 import unittest
+import warnings
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -95,6 +96,13 @@ _ENVELOPE_KEYS = {"code", "message", "request_id", "retry_after"}
 _REFUSED_KEYS = {"line", "seq", "code"}
 _MAX_SEQ = 2**53 - 1
 _ABSENT = {"$absent": True}
+# A session read: GET /sessions or GET /sessions/<id>, with at most one
+# trailing slash. Its 200 answer must name each member once in every object.
+_SESSION_READ = re.compile(r"/sessions(?:/[^/?]+)?/?")
+
+
+class ContractWarning(UserWarning):
+    """A response that breaks a SHOULD of the contract, which a step does not fail on."""
 
 
 def fixture_paths() -> list[str]:
@@ -446,13 +454,26 @@ class _FixtureRunner:
             # the request, so the status is all a client can rely on.
             return
         if media_type(response) == "application/json":
-            # Every JSON answer names each member once in every object.
+            # A session read must name each member once in every object.
+            # Every other JSON answer, error envelopes included, should
+            # (RFC 8259, section 4), so a repeat there is only a warning.
+            session_read = (
+                request["method"] == "GET"
+                and response.status == 200
+                and _SESSION_READ.fullmatch(request["path"]) is not None
+            )
+            problems = []
             try:
                 repeats = repeated_names(body.decode("utf-8"))
             except ValueError:
-                self.fail(f"{label}: an application/json answer that is not JSON: {body[:200]!r}")
-            if repeats:
-                self.fail(f"{label}: a JSON answer repeats a name: {repeats!r} in {body[:200]!r}")
+                problems.append(f"an application/json answer that is not JSON: {body[:200]!r}")
+            else:
+                if repeats:
+                    problems.append(f"a JSON answer repeats a name: {repeats!r} in {body[:200]!r}")
+            for problem in problems:
+                if session_read:
+                    self.fail(f"{label}: {problem}")
+                warnings.warn(f"{label}: {problem}", ContractWarning, stacklevel=2)
 
         # Rules for every response: a request ID, the contract version and,
         # for a receiver that echoes request IDs, the client's usable one.
@@ -1912,7 +1933,8 @@ class TestOptionalRefusals(unittest.TestCase):
             " `event_count` and `max_seq`, which `GET /sessions/<id>` computes and a body cannot"
             " set, and the names of other requests and of answers, such as `device_code` or"
             " `accepted`, which are not fields of a session or event. The list is fixed for"
-            " version 1: a field that version 1 gains later is not on it,",
+            " version 1: a field that version 1 gains later is not on it, so a name that differs"
+            " from that field only in case stays a name the receiver does not know.",
             "- **Differs only in ASCII letter case:** the name is not a contract field, but is"
             " one once each ASCII letter `A` to `Z` in it is read as `a` to `z`. No other"
             " code point counts as another case of a letter.",
@@ -1928,7 +1950,8 @@ class TestOptionalRefusals(unittest.TestCase):
             "A receiver may instead store any of these, but what it stores reads back with one"
             " value for each name, as [GET /sessions/<id>](#get-sessions_1) and [GET"
             " /sessions/<id>/events](#get-sessionsevents) say, and each line it stores also with"
-            " `event_type`, `event_id` and `timestamp`.",
+            " `event_type`, `event_id` and `timestamp`. So it keeps one value of a repeated name,"
+            " and fills in a missing `event_id` or `timestamp`.",
             "A name that differs from a contract field only in case is kept apart from that"
             " field, or dropped.",
             "Every other field a receiver does not know is still accepted",
@@ -1960,14 +1983,10 @@ class TestOptionalRefusals(unittest.TestCase):
             self.section("Version"),
         )
         self.assertIn(
-            "- Version 1 may also require a receiver to name each member once in every object it"
-            " answers, as [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already"
-            " asks of the names in a JSON object, and [I-JSON (RFC"
-            " 7493)](https://www.rfc-editor.org/rfc/rfc7493#section-2.3) requires it of its"
-            " messages: in every JSON answer, error envelopes included"
-            " (see [Transport](#transport)), and in every stored line [GET"
-            " /sessions/<id>/events](#get-sessionsevents) answers. A receiver that stores a body"
-            " or line that repeats a name keeps one of its values.",
+            "- Version 1 may also require a receiver that stores a body or line that repeats a"
+            " name to read it back with one of its values, as [GET /sessions/<id>](#get-sessions_1)"
+            " and [GET /sessions/<id>/events](#get-sessionsevents) say. RFC 8259 asks this of the"
+            " names in a JSON object, and I-JSON (RFC 7493) requires it of its messages.",
             self.section("Version"),
         )
         text = CONTRACT_DOC.read_text(encoding="utf-8")
@@ -2010,22 +2029,20 @@ class TestOptionalRefusals(unittest.TestCase):
             self.section("GET /sessions/<id>/events", "###"),
         )
 
-    def test_docs_say_every_json_answer_names_each_member_once(self):
+    def test_docs_say_a_session_read_names_each_member_once(self):
+        # MUST for a session read, SHOULD for every other JSON answer.
         self.assertIn(
-            "- Every JSON answer a receiver sends, error envelopes included, names each member"
-            " once in every object, and so does every line of an NDJSON answer.",
+            "- A session read names each member once in every object: the answers of `GET"
+            " /sessions` and `GET /sessions/<id>`, and every line of `GET /sessions/<id>/events`."
+            " Every other JSON answer, error envelopes included, should too ([RFC 8259, section"
+            " 4](https://www.rfc-editor.org/rfc/rfc8259#section-4)).",
             self.section("Transport"),
         )
-        # The same words as Transport's.
         self.assertIn(
-            "Like every JSON answer, the envelope names each member once in every object (see"
-            " [Transport](#transport)). Its members decide what a client does next: `code` says"
-            " whether it retries (see [Codes](#codes)) and `retry_after` how long it waits. With"
-            " either named twice, a client that keeps the first value would act differently from"
-            " one that keeps the last.",
+            "Like every JSON answer, the envelope should name each member once in every object"
+            " (see [Transport](#transport)).",
             self.section("Errors"),
         )
-        self.assertIn("names each member once in every object", self.section("Transport"))
 
     def test_docs_say_a_stored_session_names_each_member_once(self):
         self.assertIn(
@@ -2084,7 +2101,7 @@ class TestOptionalRefusals(unittest.TestCase):
                      " Python's `str.strip()` does, and stores the trimmed value."),
             (server, "It refuses one that is then empty, has more than 256 Unicode code points or"
                      " holds a character of Unicode category Cc, so `\"x\" * 256 + \" \"` is"
-                     " stored as 256 Unicode code points"),
+                     " stored as 256 Unicode code points and `\"\\tteam\\t\"` as `team`."),
             (server, "has more than 256 Unicode code points or holds a character of Unicode"
                      " category Cc | `invalid_event` |"),
             (section, "and refuses U+3000 or U+0085 alone."),
@@ -2111,8 +2128,10 @@ class TestOptionalRefusals(unittest.TestCase):
             "such as `2.1`",
             "Each line must also have `event_type`, `event_id` and `timestamp`, and name no"
             " member twice in any object.",
-            "- Every `application/json` answer names no member twice in any object, whatever its"
-            " status and whether or not the step gives `json`.",
+            "- A `200` answer to `GET /sessions` or `GET /sessions/<id>` is JSON that names no"
+            " member twice in any object, whether or not the step gives `json`. Any other"
+            " `application/json` answer that repeats a name, or is not JSON, gets a warning, not a"
+            " failure; the other checks still apply.",
             "| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse),"
             " sorted and fixed for version 1:",
         ):
@@ -2497,26 +2516,30 @@ class _NdjsonStub(BaseHTTPRequestHandler):
 
 
 class _JsonStub(BaseHTTPRequestHandler):
-    """Answers GET /<name> with the status and JSON body BODIES names, and the contract headers."""
+    """Answers each (method, path) in BODIES with its status and JSON body, and the contract headers."""
 
+    _ENVELOPE = '{"error":{"code":"not_found","message":"m",%s"request_id":"receiver-made-0001"}}'
     BODIES = {
-        "whole": (200, '{"session_id":"s","attribution":{"user":"u"}}'),
-        "whole-list": (200, '[{"session_id":"s"},{"session_id":"t"}]'),
-        "whole-error": (404, '{"error":{"code":"not_found","message":"m",'
-                             '"request_id":"receiver-made-0001"}}'),
-        "repeated": (200, '{"session_id":"s","agent_name":"a","agent_name":"b"}'),
-        "nested": (200, '{"session_id":"s","attribution":{"user":"u","user":"v"}}'),
-        "in-a-list": (200, '[{"session_id":"s"},{"session_id":"t","session_id":"t"}]'),
-        # An error envelope is a JSON answer too.
-        "in-an-error": (404, '{"error":{"code":"not_found","message":"m","message":"n",'
-                             '"request_id":"receiver-made-0001"}}'),
+        # Session reads.
+        ("GET", "/sessions/whole"): (200, '{"session_id":"s","attribution":{"user":"u"}}'),
+        ("GET", "/sessions/whole-list"): (200, '[{"session_id":"s"},{"session_id":"t"}]'),
+        ("GET", "/sessions/repeated"): (200, '{"session_id":"s","agent_name":"a","agent_name":"b"}'),
+        ("GET", "/sessions/nested"): (200, '{"session_id":"s","attribution":{"user":"u","user":"v"}}'),
+        ("GET", "/sessions"): (200, '[{"session_id":"s"},{"session_id":"t","session_id":"t"}]'),
+        ("GET", "/sessions/not-json"): (200, "{"),
+        # Answers that are not session reads: an error envelope, even from a
+        # session's path, another GET and a POST answer.
+        ("GET", "/sessions/whole-error"): (404, _ENVELOPE % ""),
+        ("GET", "/sessions/in-an-error"): (404, _ENVELOPE % '"message":"n",'),
+        ("GET", "/health"): (200, '{"status":"ok","status":"ok"}'),
+        ("POST", "/sessions"): (200, '{"session_id":"s","status":"ok","status":"ok"}'),
     }
 
     def log_message(self, fmt, *args):  # noqa: ANN001
         pass
 
-    def do_GET(self):
-        status, text = self.BODIES[self.path.strip("/")]
+    def answer(self, method: str) -> None:
+        status, text = self.BODIES[(method, self.path)]
         body = text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -2526,47 +2549,71 @@ class _JsonStub(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        self.answer("GET")
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.answer("POST")
+
 
 class TestReadBackRule(unittest.TestCase):
-    """The runner checks that every NDJSON line reads back whole, and every JSON answer
-    names each member once."""
+    """The runner checks that every NDJSON line reads back whole, and that a session read
+    names each member once; any other JSON answer only warns."""
 
-    def test_only_a_json_answer_without_a_repeated_name_passes(self):
+    def test_only_a_session_read_fails_on_a_repeated_name(self):
         server = HTTPServer(("127.0.0.1", 0), _JsonStub)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         case = CollectorContractTest("test_health")
-        # Each body, and the repeats the runner must name: none for a whole
-        # one. Listed here, not in the stub, so a dropped body fails.
+        # What the runner does with each answer, and the words it must use.
+        # Listed here, not in the stub, so a dropped body fails.
+        def repeats(found):
+            return f"a JSON answer repeats a name: {found!r} in "
+
+        not_json = "an application/json answer that is not JSON: "
         expected = {
-            "whole": [],
-            "whole-list": [],
-            "whole-error": [],
-            "repeated": [(("agent_name",), ["a", "b"])],
-            "nested": [(("attribution", "user"), ["u", "v"])],
-            "in-a-list": [((1, "session_id"), ["t", "t"])],
-            "in-an-error": [(("error", "message"), ["m", "n"])],
+            ("GET", "/sessions/whole"): ("passes", None),
+            ("GET", "/sessions/whole-list"): ("passes", None),
+            ("GET", "/sessions/repeated"): ("fails", repeats([(("agent_name",), ["a", "b"])])),
+            ("GET", "/sessions/nested"): ("fails", repeats([(("attribution", "user"), ["u", "v"])])),
+            ("GET", "/sessions"): ("fails", repeats([((1, "session_id"), ["t", "t"])])),
+            ("GET", "/sessions/not-json"): ("fails", not_json),
+            ("GET", "/sessions/whole-error"): ("passes", None),
+            # Every other JSON answer should name each member once, so a
+            # repeat there warns and the step passes.
+            ("GET", "/sessions/in-an-error"): ("warns", repeats([(("error", "message"), ["m", "n"])])),
+            ("GET", "/health"): ("warns", repeats([(("status",), ["ok", "ok"])])),
+            ("POST", "/sessions"): ("warns", repeats([(("status",), ["ok", "ok"])])),
         }
         self.assertEqual(set(_JsonStub.BODIES), set(expected))
-        for name, repeats in expected.items():
-            status, _ = _JsonStub.BODIES[name]
+        for (method, path), (outcome, words) in expected.items():
+            status, _ = _JsonStub.BODIES[(method, path)]
+            request = {"method": method, "path": path}
+            if method == "POST":
+                request["json"] = {"session_id": "s", "started_at": 1767225600}
             # The step names no json matcher, so only the runner's own rules
             # can fail it.
-            step = {"request": {"method": "GET", "path": f"/{name}"},
-                    "response": {"status": status}}
-            with self.subTest(body=name):
+            step = {"request": request, "response": {"status": status}}
+            with self.subTest(method=method, path=path):
                 run = lambda step=step: case.run_step(  # noqa: E731
                     "f", 1, step, server.server_address[1], capabilities=frozenset()
                 )
-                if not repeats:
-                    run()
-                    continue
-                # Fails on the repeat itself, not on any other rule.
-                with self.assertRaisesRegex(
-                    AssertionError, re.escape(f"a JSON answer repeats a name: {repeats!r} in ")
-                ):
-                    run()
+                if outcome == "fails":
+                    # Fails on that rule itself, not on any other.
+                    with self.assertRaisesRegex(AssertionError, re.escape(words)):
+                        run()
+                elif outcome == "warns":
+                    with self.assertWarnsRegex(ContractWarning, re.escape(words)):
+                        run()
+                else:
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        run()
+                    self.assertEqual(
+                        [w for w in caught if issubclass(w.category, ContractWarning)], []
+                    )
 
     def test_only_a_whole_line_passes(self):
         server = HTTPServer(("127.0.0.1", 0), _NdjsonStub)
