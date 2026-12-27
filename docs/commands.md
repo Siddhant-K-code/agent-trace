@@ -1555,7 +1555,12 @@ keeps the confirmed `seq` for each endpoint and session;
   such as one a collector does not take for this key's tier, and logging in
   again would not change it. `push` names it (`not uploaded: the collector
   refused this session for this key: ...`), does not send it again in that
-  run, and goes on with the next session.
+  run, and goes on with the next session. The ledger keeps the 403's code,
+  such as `forbidden` or `quota_exceeded`. When every session in the run got
+  a 403, with none uploaded, up to date, or failed or left out for another
+  reason, the run ends with `The collector answered HTTP 403 to every
+  session in this run, so this machine's key may not be allowed to send to
+  it.`
 
 One session that fails does not stop the others. A failed session stays
 `sending` in the ledger with its error code, and the next run sends it again.
