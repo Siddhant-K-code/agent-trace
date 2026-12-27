@@ -20,7 +20,12 @@ from .entire_checkpoint import (
     FILES_TOUCHED_SOURCE,
     TIMESTAMP_SOURCES,
 )
-from .event_data import event_id_of, parent_id_of, require_object_event_data
+from .event_data import (
+    event_id_of,
+    parent_id_of,
+    require_object_event_data,
+    without_code_state,
+)
 from .external_evidence import is_checkpoint_id
 from .health import HealthReport, assess_session, load_capture_matrix
 from .models import EventType, SessionMeta, TraceEvent, usable_number, usable_text
@@ -578,7 +583,10 @@ def build_evidence_packet(
     source_annotations = tuple(load_annotations(store, session_id))
     behavior = _behavior_analysis(source_events)
     if include_content:
+        # Code state holds file paths and content hashes for local use only.
         selected_events = tuple(copy.copy(event) for event in source_events)
+        for event in selected_events:
+            event.data = without_code_state(event.data)
         selected_annotations = source_annotations
     else:
         selected_events, event_refs = _minimize_events(meta, source_events, behavior)

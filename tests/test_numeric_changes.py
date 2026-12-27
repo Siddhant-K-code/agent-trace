@@ -55,6 +55,13 @@ class TestNumericChanges(unittest.TestCase):
         for path in ("other/a.py", "src/a.md"):
             self.assertEqual(numeric_changes(path, diff, ("src/**",)), [])
 
+    def test_only_a_line_feed_ends_a_row(self):
+        for char in ("\f", "\u2028"):
+            with self.subTest(char=char):
+                self.assertEqual(numeric_changes("x.py", f"@@ -1,2 +1,3 @@\n a\n {char}\n+round(x)\n"), [
+                    {"file": "x.py", "start_line": 3, "end_line": 3, "rule": "rounding"},
+                ])
+
     def test_number_switch_does_not_cross_hunks(self):
         diff = "@@ -1 +1 @@\n-Decimal(x)\n+y\n@@ -5 +5 @@\n-z\n+float(x)"
         self.assertEqual(numeric_changes("x.py", diff), [])

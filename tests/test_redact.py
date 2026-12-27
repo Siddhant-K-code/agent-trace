@@ -139,6 +139,31 @@ class TestRedactValue(unittest.TestCase):
         self.assertNotIn("sk-abc", result)
 
 
+class TestPatternsBuiltWithReplace(unittest.TestCase):
+    """A pattern can still give replace, the form before hide."""
+
+    def test_a_pattern_with_replace_redacts_as_before(self):
+        def keep_prefix(match, marker):
+            return match.group(0)[:5] + marker
+
+        regex = re.compile(r"xtok_[A-Za-z0-9]{8,}")
+        text = "a " + "xtok" + "_Abcd1234efgh b"
+        for secret in (
+            redact_module.SecretPattern("custom-token", regex, "", keep_prefix),
+            redact_module.SecretPattern("custom-token", regex, replace=keep_prefix),
+        ):
+            self.assertEqual(secret.redact(text), "a xtok_[REDACTED:custom-token] b")
+            self.assertEqual(secret.hidden(text), [(7, 19)])
+            self.assertTrue(secret.found_in(text))
+
+    def test_a_pattern_with_hide_offers_replace(self):
+        jwt = next(secret for secret in SECRET_PATTERNS if secret.kind == "jwt")
+        marker = redaction_marker("jwt")
+        token = "eyJ" + "hbGciOiJIUzI1NiJ9" + ".eyJ" + "zdWIiOiIxMjM0In0" + "." + "dozjgNryP4J3jVmN"
+        self.assertEqual(jwt.replace(jwt.pattern.match(token), marker), marker)
+        self.assertEqual(jwt.replace(jwt.pattern.match("eyJ" + "short"), marker), "eyJshort")
+
+
 class TestUrlParameters(unittest.TestCase):
     MARKER = redaction_marker("sensitive")
 
@@ -218,6 +243,22 @@ class TestUrlParameters(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(redact_value(text), text)
                 self.assertFalse(_contains_secret(text))
+
+
+class TestCheckForASecret(unittest.TestCase):
+    def test_redacted_text_holds_no_secret(self):
+        # A second pass over redacted text: the check for a secret is true
+        # exactly when redaction changes the text.
+        for text in (
+            "https://[REDACTED:basic-auth]@host/",
+            "postgres://u:p@db/app then https://[REDACTED:basic-auth]@host/",
+            "x " + "https://u:" + "pw@host/ y",
+            "https://[REDACTED:npm-token]@host/",
+        ):
+            with self.subTest(text):
+                once = redact_value(text)
+                self.assertEqual(_contains_secret(once), redact_value(once) != once)
+                self.assertEqual(_contains_secret(text), once != text)
 
 
 class TestHeaderOptions(unittest.TestCase):
@@ -1499,6 +1540,648 @@ class TestProviderKeys(unittest.TestCase):
         })
 
 
+def joined(*parts):
+    return "".join(parts)
+
+
+ANY_MARKER = re.compile(r"\[REDACTED:[a-z-]+\]")
+
+# One token of each kind that can sit next to another, with its marker. Each
+# is built from parts, so no token is spelled out whole. The bodies end in a
+# digit, a lowercase or an uppercase letter, so the left boundary of the
+# next token sees each kind of character.
+NEXT_TOKENS = {
+    "stripe": ("stripe-key", joined("sk", "_live_", STRIPE_BODY)),
+    "stripe-org": ("stripe-key", joined("sk", "_org_", STRIPE_BODY)),
+    "whsec": ("stripe-webhook-secret", joined("wh", "sec_", "A1b2" * 8)),
+    "google": ("google-api-key", GOOGLE_KEY),
+    "gitlab": ("gitlab-token", joined("gl", "pat-", "Ab_-" * 5)),
+    "gitlab-routable": ("gitlab-token", joined("gl", "pat-", GITLAB_BODY, ".01.x1", "abcdefg")),
+    "npm": ("npm-token", NPM_KEY),
+    "hf": ("huggingface-token", HF_KEY),
+    "docker-pat": ("docker-token", joined("dckr", "_pat_", "A1b2_-" * 4, "xyz")),
+    "docker-oat": ("docker-token", joined("dckr", "_oat_", "A1b2" * 8)),
+    "asia": ("aws-access-key", joined("AS", "IA", "IOSFODNN7EXAMPLE")),
+    "vault": ("vault-token", joined("hv", "s.", "A1b2_-" * 4)),
+    "xoxe": ("slack-token", joined("xoxe", "-1-", "Ab12" * 6)),
+    "xapp": ("slack-token", joined("xapp", "-1-", "Ab12" * 6)),
+    "xwfp": ("slack-token", joined("xwfp", "-1-", "Ab12" * 6)),
+    "pypi": ("pypi-token", joined("pypi", "-AgE", "A1b2_" * 10)),
+    "sendgrid": (
+        "sendgrid-key", joined("SG", ".", "A1b2_-C3d4_-E5f6_-G7h8", ".", "aB1_-" * 8, "xyz")
+    ),
+    "anthropic": ("anthropic-key", joined("sk", "-ant-", "api03-", "Ab9" * 7)),
+    "openai-project": ("openai-key", joined("sk", "-proj-", "Ab9" * 7)),
+    "openai": ("openai-key", joined("sk", "-", "abc123def456ghi789jkl012")),
+    "github": ("github-token", joined("gh", "p_", "A1b2" * 9)),
+    "github-fine-grained": ("github-token", joined("github", "_pat_", STRIPE_BODY)),
+    "slack": ("slack-token", joined("xo", "xb-", "fake-test-token")),
+    "akia": ("aws-access-key", joined("AK", "IA", "IOSFODNN7EXAMPLE")),
+    "key": ("api-key", joined("key", "-", "A1b2" * 4)),
+    "token": ("token", joined("token", "-", "A1b2" * 4)),
+    "jwt": (
+        "jwt", joined("eyJ", "hbGciOiJIUzI1NiJ9", ".eyJ", "zdWIiOiIxMjM0In0", ".", "dozjgNryP4J3jVmN")
+    ),
+    "hex": ("hex-token", "0123456789abcdef" * 3),
+}
+
+
+def next_tokens(*names):
+    return "".join(NEXT_TOKENS[name][1] for name in names)
+
+
+def patterns_alone(text):
+    """Return what the patterns give for text, without the runs of tokens."""
+    for secret in SECRET_PATTERNS:
+        text = secret.redact(text)
+    return text
+
+
+def fixture_inputs():
+    with open(FIXTURE, encoding="utf-8") as f:
+        fixture = json.load(f)
+    cases = fixture["text_cases"] + fixture["adjacent_tokens"]["cases"]
+    return [case["input"] for case in cases] + [token for _, token in NEXT_TOKENS.values()]
+
+
+def glued_texts(seed, count):
+    """Yield texts of tokens next to each other, glued to other secrets."""
+    rng = random.Random(seed)
+    names = list(NEXT_TOKENS)
+    others = (
+        "DB_PASSWORD=hunter2pass",
+        "TOKEN=s3cr3tvalue",
+        "https://user:pw4321@host.example/",
+        "amqp://user:pw4321@db/q",
+        "Bearer s3cr3t.value",
+        "Authorization: Bearer s3cr3tTail",
+        "-H 'X-Api-Key: s3cr3tvalue'",
+        "?token=s3cr3tvalue&a=1",
+    )
+    fillers = ("", "", "", " ", "x", "abc", "-", ".", "_", "=", "Bearer", "token-", "key-", "eyJ", "0f")
+    for _ in range(count):
+        parts = []
+        for _ in range(rng.randint(1, 5)):
+            if rng.random() < 0.25:
+                parts.append(rng.choice(others))
+            else:
+                token = NEXT_TOKENS[rng.choice(names)][1]
+                if rng.random() < 0.2:
+                    # The start or the end of a token.
+                    cut = rng.randint(1, len(token) - 1)
+                    token = token[:cut] if rng.random() < 0.5 else token[cut:]
+                parts.append(token)
+            parts.append(rng.choice(fillers))
+        yield "".join(parts)
+
+
+def hidden_by_patterns(text):
+    """Return the output of the patterns alone and the indexes of text they hide.
+
+    Each character of the text keeps its index through the patterns, so this
+    does not use the offsets that redact_value keeps.
+    """
+    cells = [(char, index) for index, char in enumerate(text)]
+    for secret in SECRET_PATTERNS:
+        spans = secret.hidden("".join(char for char, _ in cells))
+        if not spans:
+            continue
+        marker = [(char, None) for char in redaction_marker(secret.kind)]
+        moved = []
+        last = 0
+        for start, end in spans:
+            moved += cells[last:start] + marker
+            last = end
+        cells = moved + cells[last:]
+    kept = {index for _, index in cells if index is not None}
+    return "".join(char for char, _ in cells), set(range(len(text))) - kept
+
+
+def shown_pattern(text, hidden):
+    """Return a regex for text with each stretch of hidden indexes as markers."""
+    parts = []
+    index = 0
+    while index < len(text):
+        stop = index
+        while stop < len(text) and stop not in hidden:
+            stop += 1
+        parts.append(re.escape(text[index:stop]))
+        index = stop
+        while stop < len(text) and stop in hidden:
+            stop += 1
+        if stop > index:
+            parts.append(r"(?:\[REDACTED:[a-z-]+\])+")
+        index = stop
+    return "".join(parts)
+
+
+def next_markers(*names):
+    return "".join(redaction_marker(NEXT_TOKENS[name][0]) for name in names)
+
+
+class TestTokensNextToEachOther(unittest.TestCase):
+    """A token right after another one is redacted too, with its own marker.
+
+    On main, the second token of such a pair was missed: its prefix followed
+    a letter or digit, the first token's fixed length ended on its first
+    character, or the first token's body ran into its prefix. redact_value
+    hides what the patterns hide and the tokens of each run, so a run can
+    only hide more.
+    """
+
+    def assert_redacted_whole(self, text, redacted):
+        self.assertEqual(ANY_MARKER.sub("", redacted), "", repr(text))
+
+    def test_each_token_alone(self):
+        for name, (kind, token) in NEXT_TOKENS.items():
+            with self.subTest(name):
+                self.assertEqual(redact_value(token), redaction_marker(kind))
+
+    def test_every_pair_is_redacted_whole_once(self):
+        # Each kind before each kind. The redaction keeps none of the text,
+        # a second run changes nothing, and found_in and redact_data agree.
+        failed = {}
+        for first in NEXT_TOKENS:
+            for second in NEXT_TOKENS:
+                text = next_tokens(first, second)
+                redacted = redact_value(text)
+                if (
+                    ANY_MARKER.sub("", redacted)
+                    or redact_value(redacted) != redacted
+                    or not _contains_secret(text)
+                    or redact_data({"output": text}) != {"output": redacted}
+                ):
+                    failed[first + " then " + second] = redacted
+        self.assertEqual(failed, {})
+
+    def test_tokens_get_a_marker_each(self):
+        for names in (
+            # The prefix of the second token follows a letter or digit.
+            ("hex", "hf"),
+            ("akia", "npm"),
+            ("asia", "hf"),
+            # The first token has a fixed length, and the next token stops
+            # its right boundary.
+            ("npm", "hf"),
+            ("google", "hex"),
+            ("sendgrid", "hex"),
+            ("docker-oat", "hex"),
+            # The body of the first token runs into the prefix of the next.
+            ("hf", "npm"),
+            ("gitlab", "jwt"),
+            ("gitlab-routable", "npm"),
+            ("slack", "stripe"),
+            ("pypi", "sendgrid"),
+            # The same kind twice, and more than two tokens.
+            ("npm", "npm"),
+            ("hf", "hf"),
+            ("key", "key"),
+            ("github", "github"),
+            ("vault", "vault"),
+            ("npm", "hf", "github"),
+            ("hex", "npm", "akia", "jwt"),
+        ):
+            with self.subTest(names):
+                self.assertEqual(redact_value(next_tokens(*names)), next_markers(*names))
+
+    def test_text_around_tokens_next_to_each_other_is_kept(self):
+        pair = next_tokens("npm", "hf")
+        markers = next_markers("npm", "hf")
+        for before, after in (
+            ('{"output": "', '"}'),
+            ("export A=1 ", " done"),
+            ("(", ")"),
+            ("echo ", " | wc -c"),
+        ):
+            with self.subTest(before):
+                self.assertEqual(redact_value(before + pair + after), before + markers + after)
+
+    def test_a_marker_that_covers_a_run_is_kept(self):
+        # The Bearer pattern takes the pair as its value, as it does without
+        # the run, so the output is that of the patterns alone.
+        pair = next_tokens("npm", "hf")
+        bearer = redaction_marker("bearer-token")
+        for text, expected in (
+            ("Bearer " + pair, bearer),
+            ("Authorization: Bearer " + pair + "\n", "Authorization: " + bearer + "\n"),
+        ):
+            with self.subTest(text):
+                self.assertEqual(redact_value(text), expected)
+                self.assertEqual(patterns_alone(text), expected)
+
+    def test_a_body_that_takes_the_next_token_whole_keeps_one_marker(self):
+        # hf_ takes letters and digits, so an AKIA key after it is part of
+        # its body, as when the two are apart from the rest.
+        self.assertEqual(redact_value(next_tokens("hf", "akia")), next_markers("hf"))
+
+    def test_tokens_next_to_each_other_after_a_word_are_kept(self):
+        # The first token still needs its own left boundary: after a letter,
+        # npm_ is inside a word, and so is what is glued to it.
+        for text in (
+            "x" + next_tokens("npm", "hf"),
+            "use_" + next_tokens("hf", "npm"),
+            next_tokens("npm") + "x",
+        ):
+            with self.subTest(text):
+                self.assertEqual(redact_value(text), text)
+                self.assertFalse(_contains_secret(text))
+
+    def test_words_with_prefixes_in_them_are_kept(self):
+        for text in (
+            "huggingface_hub.hf_hub_download(repo_id)",
+            "npm_config_cache=/tmp/npm_cache_dir",
+            "github_pat_pattern = re.compile(pattern_text)",
+            "risk-key-token-value",
+            "the ASIAN-AMERICAN section",
+            "SG.datasets.key-value",
+            "ghp_short_ghp_short",
+            "sk-ant-placeholder",
+        ):
+            with self.subTest(text):
+                self.assertEqual(redact_value(text), text)
+
+    def test_tokens_in_a_bearer_value(self):
+        self.assertEqual(
+            redact_value("Bearer " + next_tokens("hf", "npm")),
+            "Bearer " + next_markers("hf", "npm"),
+        )
+        self.assertEqual(
+            redact_value("Bearer " + next_tokens("hf")), "Bearer " + next_markers("hf")
+        )
+
+    def test_a_url_password_after_tokens_next_to_each_other(self):
+        # basic-auth runs before the patterns of key-, token-, JWTs and hex
+        # strings, so a token of those just before the scheme is left to
+        # them, and the password still gets its marker.
+        url = "https://user:pw@host.example/"
+        self.assertEqual(
+            redact_value(next_tokens("npm", "token") + url),
+            next_markers("npm", "token") + "://" + redaction_marker("basic-auth") + "@host.example/",
+        )
+        self.assertEqual(
+            redact_value(next_tokens("key") + url),
+            next_markers("key") + "://" + redaction_marker("basic-auth") + "@host.example/",
+        )
+
+    def test_a_connection_string_after_a_token(self):
+        self.assertEqual(
+            redact_value(next_tokens("hf") + "postgres://user:pw@db/app"),
+            next_markers("hf") + redaction_marker("connection-string"),
+        )
+
+    def test_a_token_whose_body_holds_tokens_next_to_each_other(self):
+        # The third part of the JWT would take the two tokens after it. The
+        # AKIA pattern runs first and ends the JWT, and the Slack token after
+        # the AKIA key is missed. The run of those two hides it too.
+        text = next_tokens("jwt", "akia", "xapp")
+        self.assertEqual(patterns_alone(text), next_markers("jwt", "akia") + NEXT_TOKENS["xapp"][1])
+        self.assertEqual(redact_value(text), next_markers("jwt", "akia", "xapp"))
+
+    def test_redact_data_flags_tokens_next_to_each_other(self):
+        text = next_tokens("npm", "hf")
+        self.assertEqual(
+            redact_data_with_status({"output": text}),
+            ({"output": next_markers("npm", "hf")}, True),
+        )
+
+    def test_random_runs_are_redacted_whole_once(self):
+        # Runs of tokens next to each other, with spaces between the runs.
+        rng = random.Random(11)
+        names = list(NEXT_TOKENS)
+        for _ in range(1500):
+            runs = [
+                next_tokens(*rng.choices(names, k=rng.randint(1, 4)))
+                for _ in range(rng.randint(1, 3))
+            ]
+            text = " ".join(runs)
+            redacted = redact_value(text)
+            self.assertEqual(ANY_MARKER.sub("", redacted).strip(" "), "", repr(text))
+            self.assertEqual(redact_value(redacted), redacted, repr(text))
+            self.assertTrue(_contains_secret(text), repr(text))
+
+    def test_tokens_apart_are_redacted_as_before(self):
+        # With a separator between every two tokens, each is redacted as it
+        # is alone, and no run is found.
+        rng = random.Random(12)
+        names = list(NEXT_TOKENS)
+        for _ in range(500):
+            picked = rng.choices(names, k=rng.randint(1, 5))
+            separators = [rng.choice(" \n\t,;\"'()[]{}<>|") for _ in picked]
+            text = "".join(NEXT_TOKENS[name][1] + sep for name, sep in zip(picked, separators))
+            expected = "".join(
+                redaction_marker(NEXT_TOKENS[name][0]) + sep for name, sep in zip(picked, separators)
+            )
+            self.assertEqual(redact_value(text), expected, repr(text))
+            self.assertEqual(redact_module._token_runs(text), [], repr(text))
+
+    def test_token_regexes_lose_only_their_boundaries(self):
+        tables = redact_module._token_tables()
+        samples = {}
+        for kind, token in NEXT_TOKENS.values():
+            samples.setdefault(kind, []).append(token)
+        for token in tables.tokens:
+            secret = token.secret
+            with self.subTest(secret.pattern.pattern):
+                features = regex_features(secret.pattern.pattern)
+                self.assertNotIn("lookbehind", regex_features(token.core.pattern))
+                self.assertEqual(regex_features(token.loose.pattern), set())
+                self.assertEqual(token.before is not None, "lookbehind" in features)
+                # Each sample of the kind that the pattern matches, the
+                # regexes without boundaries match the same way.
+                for sample in samples.get(secret.kind, ()):
+                    match = secret.pattern.fullmatch(sample)
+                    if match is not None:
+                        self.assertEqual(token.core.fullmatch(sample).span(), match.span())
+                        self.assertEqual(token.loose.fullmatch(sample).span(), match.span())
+
+    def test_every_token_pattern_lists_its_starts(self):
+        # The scan reads only the patterns with starts. A token pattern added
+        # without them is skipped with no error, and the fixture lists only
+        # what the scan reads, so this is the test that notices. A hex string
+        # has no prefix and is read on its own; basic-auth is no token.
+        first = next(order for order, secret in enumerate(SECRET_PATTERNS) if secret.starts)
+        hex_order = SECRET_PATTERNS.index(redact_module._HEX_TOKEN)
+        without = {secret.kind for secret in SECRET_PATTERNS[first : hex_order + 1] if not secret.starts}
+        self.assertEqual(without, {"basic-auth", "hex-token"})
+        # The private key patterns come before the first one: they are no tokens.
+        self.assertEqual({secret.kind for secret in SECRET_PATTERNS[:first]}, {"private-key"})
+
+    def test_every_match_of_a_token_pattern_starts_with_one_of_its_starts(self):
+        with open(FIXTURE, encoding="utf-8") as f:
+            inputs = [case["input"] for case in json.load(f)["text_cases"]]
+        inputs += [token for _, token in NEXT_TOKENS.values()]
+        for secret in SECRET_PATTERNS:
+            if not secret.starts:
+                continue
+            with self.subTest(secret.pattern.pattern):
+                for text in inputs:
+                    for match in secret.pattern.finditer(text):
+                        self.assertTrue(text.startswith(secret.starts, match.start()), text)
+
+    def test_what_other_patterns_hide_stays_hidden(self):
+        # A later token of a run loses its left boundary, so it can reach
+        # text that another pattern reads when the token does not: the prefix
+        # of the next token, a URL scheme, the value of a Bearer token, the
+        # name of an assignment. Each secret here is hidden without the runs,
+        # and stays hidden with them.
+        npm = joined("npm", "_", "A1b2C3d4" * 4, "E5f6")
+        hf = joined("hf", "_", "Ab12" * 8)
+        jwt = joined("eyJ", "hbGciOiJIUzI1NiJ9", ".eyJ", "zdWIiOiIxMjM0In0", ".")
+        gitlab_jwt = joined(
+            "gl", "cbt-", "eyJ", "Ab12Cd34Ef56", ".eyJ", "Gh78Ij90Kl12", ".", "Mn34Op56Qr78St90Uv12"
+        )
+        google = joined("AI", "za", "ds4pIKmpG1YooAe0gMQrk_nfiG80VxG-EnX")
+        for text, secret in (
+            # The token takes the prefix of the token after it.
+            (
+                joined("rk", "_live_", "Ab12" * 6, "key-", "joN4LjLbfKJQ93I", "gh", "p_", "Zz09" * 9),
+                "Zz09" * 9,
+            ),
+            (npm + joined("AS", "IA", "ABCDEFGHIJKL", "AK", "IA", "IOSFODNN7EXAMPLE"), "IOSFODNN7EXAMPLE"),
+            (hf + joined("token", "-", "jhCk7O7MjJ0xBw", "token", "-", "YFcJRew7ExRGEely5X"), "YFcJRew7ExRGEely5X"),
+            (
+                joined("xw", "fp-", "Ab12" * 6, "rk", "_live_", "Ab12" * 5, "Cd3", "Bearer abc.def-ghi="),
+                "abc.def-ghi",
+            ),
+            (npm + jwt + "dozjgNryP" + "Bearer s3cr3t.value", "s3cr3t.value"),
+            # A hex string that starts in the token and runs past it.
+            (
+                npm + joined("AS", "IA", "0123456789012345", "abcdef0123456789abcdef0123456789"),
+                "abcdef0123456789abcdef0123456789",
+            ),
+            # The token takes the scheme of a URL with a password.
+            (npm + joined("xa", "pp-1-", "Ab12Cd34Ef56Gh78", "amqp://user:pw@db.example/q"), "user:pw"),
+            (joined("wh", "sec_", "Ab12" * 8, "sk", "-", "tviMF6QNxAliL7Znx0", "http://:pw@host/"), ":pw@"),
+            ("postgres://u:p@db/app" + "Bearer\tabc=" + "hunter2pass", "hunter2pass"),
+            # The value of a Bearer token goes on after the tokens.
+            ("Authorization: Bearer " + npm + hf + ".s3cr3tTail-part", "s3cr3tTail-part"),
+            # A JWT in a GitLab token ends before a JWT that runs further.
+            (
+                joined("sk", "-ant-", "asivxwMO-llP6OM5mum0") + gitlab_jwt + jwt + "dozjgNryP4J3jVmNHl0w5N",
+                "dozjgNryP4J3jVmNHl0w5N",
+            ),
+            # The token takes the name of an assignment or a header option.
+            (npm + joined("hv", "s.", "Ab12" * 6, "DB_PASSWORD=hunter2pass"), "hunter2pass"),
+            ("Authorization: Bearer xBearer DB_PASSWORD=hunter2pass", "hunter2pass"),
+            (
+                google + joined("xa", "pp-1-", "P2UDUiV-By1djI76Nqsr9GGZIxujdxM", "TOKEN=")
+                + joined("dckr", "_pat_", "TSZ4DIfm4R8mU2yXhp1sldJQr-6x#"),
+                "TSZ4DIfm4R8mU2yXhp1sldJQr",
+            ),
+            (
+                joined("py", "pi-", "AgEnHIP16D5flypY4BEjnJoh7JT3HLjfI17o-TxQkUX9unyZXhuo8abc")
+                + "Bearer -H 'Authorization: s3cr3tvalue'",
+                "s3cr3tvalue",
+            ),
+            # A token that holds more than LIMIT prefixes.
+            (npm + joined("gl", "pat-") + joined("key", "-") * 1024 + "Bearer s3cr3t.value", "s3cr3t.value"),
+        ):
+            with self.subTest(text[:80]):
+                alone = patterns_alone(text)
+                self.assertNotIn(secret, alone)
+                self.assertNotIn(secret, redact_value(text))
+                self.assertTrue(_contains_secret(text))
+
+    def test_random_runs_hide_what_the_patterns_hide(self):
+        # Tokens next to each other, glued to text that other patterns read.
+        # A secret the patterns alone hide stays hidden with the runs.
+        rng = random.Random(13)
+        names = list(NEXT_TOKENS)
+        others = (
+            ("DB_PASSWORD=", "hunter2pass"),
+            ("TOKEN=", "s3cr3tvalue"),
+            ("https://user:", "pw4321@host.example/"),
+            ("amqp://user:", "pw4321@db/q"),
+            ("postgres://u:", "p4ss5678@db/app"),
+            ("Bearer ", "s3cr3t.value"),
+            ("Authorization: Bearer ", "s3cr3tTail-part"),
+        )
+        fillers = ("", "", "", "x", "abc", "-", ".", "_", "Bearer", "token-", "key-")
+        failed = {}
+        for _ in range(3000):
+            parts, secrets = [], []
+            for _ in range(rng.randint(2, 5)):
+                if rng.random() < 0.3:
+                    lead, secret = rng.choice(others)
+                    parts.append(lead + secret)
+                    secrets.append(secret)
+                else:
+                    token = NEXT_TOKENS[rng.choice(names)][1]
+                    parts.append(token)
+                    secrets.append(token[-10:])
+                parts.append(rng.choice(fillers))
+            text = "".join(parts)
+            alone = patterns_alone(text)
+            redacted = redact_value(text)
+            shown = [secret for secret in secrets if secret not in alone and secret in redacted]
+            if shown:
+                failed[text] = (redacted, shown)
+        self.assertEqual(failed, {})
+
+    def test_hidden_spans_are_what_redact_replaces(self):
+        # redact and found_in both come from hidden, so they cannot drift.
+        inputs = fixture_inputs() + list(glued_texts(21, 300))
+        for secret in SECRET_PATTERNS:
+            marker = redaction_marker(secret.kind)
+            with self.subTest(secret.pattern.pattern[:60]):
+                for text in inputs:
+                    spans = secret.hidden(text)
+                    last = 0
+                    for start, end in spans:
+                        self.assertLessEqual(last, start, text)
+                        self.assertLess(start, end, text)
+                        last = end
+                    self.assertLessEqual(last, len(text))
+                    self.assertEqual(
+                        redact_module._spliced(text, 0, len(text), spans, marker), secret.redact(text)
+                    )
+                    self.assertEqual(secret.found_in(text), bool(spans), text)
+
+    def test_tracked_output_is_that_of_the_patterns(self):
+        # The text between two markers is input text, and the markers stand
+        # for what the patterns hide.
+        for text in fixture_inputs() + list(glued_texts(22, 1000)):
+            output, pieces = redact_module._redact_tracked(text)
+            alone, hidden = hidden_by_patterns(text)
+            self.assertEqual(output, alone, text)
+            last_out = last_in = 0
+            covered = set()
+            for begin, stop, low, high in pieces:
+                self.assertLess(begin, stop, text)
+                self.assertLessEqual(low, high, text)
+                self.assertEqual(output[last_out:begin], text[last_in:low], text)
+                covered.update(range(low, high))
+                last_out, last_in = stop, high
+            self.assertEqual(output[last_out:], text[last_in:], text)
+            self.assertEqual(covered, hidden, text)
+
+    def test_markers_that_later_patterns_cut_keep_their_input(self):
+        # A later pattern can hide part of a marker. Random spans over random
+        # text, checked against characters that keep their index.
+        rng = random.Random(15)
+        for _ in range(3000):
+            text = "".join(rng.choice("ab-:[]") for _ in range(rng.randint(0, 30)))
+            output, pieces = text, []
+            cells = [(char, index) for index, char in enumerate(text)]
+            for _ in range(rng.randint(1, 4)):
+                marker = rng.choice(("[M]", "[REDACTED:x]", "#"))
+                count = min(len(output) + 1, 2 * rng.randint(0, 3))
+                points = sorted(rng.sample(range(len(output) + 1), count))
+                spans = [(a, b) for a, b in zip(points[::2], points[1::2]) if a < b]
+                output, pieces = redact_module._hide_spans(output, pieces, spans, marker)
+                moved, last = [], 0
+                for start, end in spans:
+                    moved += cells[last:start] + [(char, None) for char in marker]
+                    last = end
+                cells = moved + cells[last:]
+            self.assertEqual(output, "".join(char for char, _ in cells))
+            last_out = last_in = 0
+            covered = set()
+            for begin, stop, low, high in pieces:
+                self.assertLess(begin, stop)
+                self.assertLessEqual(low, high)
+                self.assertEqual([index for _, index in cells[last_out:begin]], list(range(last_in, low)))
+                self.assertEqual({index for _, index in cells[begin:stop]}, {None})
+                covered.update(range(low, high))
+                last_out, last_in = stop, high
+            self.assertEqual([index for _, index in cells[last_out:]], list(range(last_in, len(text))))
+            kept = {index for _, index in cells if index is not None}
+            self.assertEqual(covered, set(range(len(text))) - kept)
+
+    def test_no_run_is_shorter_than_the_shortest_run(self):
+        # The scan skips a shorter text, so every token must be at least
+        # half as long. A JWT is a token only with its group 1.
+        for token in redact_module._token_tables().tokens:
+            parsed = sre_parse.parse(token.loose.pattern)
+            shortest = parsed.getwidth()[0]
+            if token.secret.hide is not None:
+                self.assertIs(token.secret.hide, redact_module._jwt_hidden)
+                shortest = max(shortest, parsed.state.groupwidths[1][0])
+            with self.subTest(token.secret.pattern.pattern[:60]):
+                self.assertGreaterEqual(2 * shortest, redact_module._SHORTEST_RUN)
+        bearer = "Bearer x"
+        self.assertEqual(len(bearer + bearer), redact_module._SHORTEST_RUN)
+        self.assertEqual(len(redact_module._token_runs(bearer + bearer)), 1)
+
+    def test_a_run_ends_where_a_token_of_it_would_end_alone(self):
+        # A token that would reach past the end of its run on its own keeps
+        # its own end, and the run ends there. Runs only add to what is
+        # hidden, so this only hides more.
+        token = redact_module._token_tables().hex
+        piece = redact_module._Piece
+        settled = redact_module._settled
+        self.assertEqual(
+            settled([piece(0, 10, token, 30), piece(10, 20, token, None), piece(20, 25, token, 25)]),
+            [piece(0, 30, token, 30)],
+        )
+        self.assertEqual(
+            settled([piece(0, 10, token, 5), piece(10, 20, token, 40), piece(20, 25, token, 25)]),
+            [piece(0, 10, token, 5), piece(10, 40, token, 40)],
+        )
+        kept = [piece(0, 10, token, 8), piece(10, 20, token, 25), piece(20, 25, token, 25)]
+        self.assertEqual(settled(kept), kept)
+
+    def test_texts_without_runs_keep_the_output_of_the_patterns(self):
+        for text in fixture_inputs() + list(glued_texts(23, 1000)):
+            alone = patterns_alone(text)
+            tracked = redact_module._redact_tracked(text)
+            self.assertEqual(redact_module._with_runs(text, *tracked, []), alone, text)
+            if not redact_module._token_runs(text):
+                self.assertEqual(redact_value(text), alone, text)
+
+    def test_the_output_hides_what_the_patterns_or_a_run_hide(self):
+        # Over random glued texts: the text that is left is exactly the
+        # text that neither the patterns alone nor a run token hide, and each
+        # stretch between is markers only. So nothing the patterns hide is
+        # shown. found_in agrees, and a second pass shows nothing more.
+        for seed in range(1, 6):
+            for text in glued_texts(seed, 2000):
+                hidden = hidden_by_patterns(text)[1]
+                runs = redact_module._token_runs(text)
+                for run in runs:
+                    for start, end, _ in run:
+                        hidden.update(range(start, end))
+                redacted = redact_value(text)
+                self.assertIsNotNone(re.fullmatch(shown_pattern(text, hidden), redacted), text)
+                self.assertEqual(_contains_secret(text), redacted != text, text)
+                again = redact_value(redacted)
+                kept = ANY_MARKER.split(redacted)
+                for part in ANY_MARKER.split(again):
+                    self.assertTrue(any(part in piece for piece in kept), text)
+
+    def test_a_match_inside_a_recorded_one_ends_no_later(self):
+        # The scan skips a place inside a recorded match. A match from there
+        # ends no later, and is a token only when the recorded one is. The
+        # one exception is a GitLab token whose body is a JWT inside one whose
+        # body is not: the JWT in it is found on its own.
+        rng = random.Random(14)
+        words = ("eyJ", ".eyJ", ".", "-", "_", " ", "a1", "B2c3D4e5F6", "0f9e8d7c6b", "xyz", ".ab.", "+/=")
+        # Parts of JWTs, so a JWT can start in a later part of another.
+        words += ("eyJB2c3D4e5F6", ".eyJB2c3D4e5F6", ".B2c3D4e5F6a1")
+        for token in redact_module._token_tables().tokens:
+            parts = (token.secret.starts or ("0123456789abcdef",)) + words
+            with self.subTest(token.secret.pattern.pattern[:60]):
+                for _ in range(300):
+                    text = "".join(rng.choice(parts) for _ in range(rng.randint(4, 40)))
+                    for start in range(len(text)):
+                        match = token.loose.match(text, start)
+                        last = None if match is None else token.recorded(text, match)
+                        if last is None:
+                            continue
+                        for place in range(start + 1, len(text)):
+                            if not redact_module._inside(last, place, token):
+                                continue
+                            inner = token.loose.match(text, place)
+                            if not token.holds(inner):
+                                continue
+                            self.assertTrue(token.holds(match), text)
+                            if inner.end() > match.end():
+                                body = text.index("-", place) + 1
+                                outer_body = text.index("-", start) + 1
+                                self.assertEqual(token.secret.kind, "gitlab-token", text)
+                                self.assertTrue(text.startswith("eyJ", body), text)
+                                self.assertFalse(text.startswith("eyJ", outer_body), text)
+
 # Main's patterns before this change. On the inputs main handled, the new
 # patterns must give the same result.
 MAIN_PRIVATE_KEY = re.compile(
@@ -1658,8 +2341,10 @@ class TestPatternsMatchMain(unittest.TestCase):
         found = dict.fromkeys(main, 0)
         for _ in range(30000):
             text = "".join(rng.choice(pieces) for _ in range(rng.randrange(12)))
-            # A GitHub token glued to the next one is out of scope. The first
-            # match takes the start of the second, as on main.
+            # A GitHub token glued to the next one is out of scope here: this
+            # test reads the regexes alone, where the first match takes the
+            # start of the second, as on main. redact_value redacts both
+            # (TestTokensNextToEachOther).
             if GLUED_GITHUB_TOKENS.search(text):
                 continue
             for kind in main:
@@ -1790,6 +2475,51 @@ class TestPatternCost(unittest.TestCase):
             "option starts": "-aaaaaaaa " * (n // 10),
             "option spaces": "-H " + " " * n,
             "short Docker tokens": ("-dckr" + "_pat_" + "a" * 26 + " ") * (n // 37),
+        }
+        for name, text in shapes.items():
+            with self.subTest(name):
+                for check in (_contains_secret, redact_value):
+                    start = time.thread_time()
+                    check(text)
+                    self.assertLess(time.thread_time() - start, 1.0, check.__name__)
+
+    def test_tokens_next_to_each_other_finish_fast(self):
+        # About 1 MB each: long runs of tokens next to each other, runs cut
+        # by a word, tokens that hold prefixes, and bodies that take the
+        # start of the next token.
+        n = 1_000_000
+
+        def run(*names):
+            unit = next_tokens(*names)
+            return unit * (n // len(unit))
+
+        akia = joined("AK", "IA", "A" * 16)
+        shapes = {
+            "npm run": run("npm"),
+            "hf run": run("hf"),
+            "github run": run("github"),
+            "key- run": run("key"),
+            "AKIA run": run("akia"),
+            "Google key run": run("google"),
+            "JWT run": run("jwt"),
+            "sendgrid run": run("sendgrid"),
+            "vault run": run("vault"),
+            "mixed run": run(*NEXT_TOKENS),
+            "hex then npm": run("hex", "npm"),
+            "npm then hf": run("npm", "hf"),
+            "hf then npm": run("hf", "npm"),
+            "npm then a word": (NPM_KEY + "x") * (n // 41),
+            "runs cut by spaces": (next_tokens("npm", "hf") + " ") * (n // 77),
+            "Bearer values": ("Bearer " + next_tokens("npm", "hf")) * (n // 83),
+            "short token- bodies with AKIA": (
+                joined("token", "-", "aaa") + akia + "aaa"
+            ) * (n // 32),
+            "key- with AKIA": joined("key", "-") + (akia + "a") * (n // 21),
+            "JWT body with sk-ant-": joined("eyJ", "a" * 10, ".eyJ", "a" * 10, ".")
+            + joined("sk", "-ant-", "a" * 20) * (n // 27),
+            "sk-ant- with AIza": joined("sk", "-ant-") + joined("AI", "za", "sk", "-ant-") * (n // 11),
+            "URL after tokens": (next_tokens("key") + "https://u:p@h/") * (n // 34),
+            "GitLab suffix then npm": run("gitlab-routable", "npm"),
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -1955,6 +2685,9 @@ HELPER_REGEXES = {
         "_BARE_RUN", "_JSON_ESCAPE", "_QUERY_SEPARATOR", "_AFTER_STRING", "_NO_ASSIGNMENT_SECRET",
         "_PARAMETER_DEFAULT", "_LINE_END", "_CODE_VALUE", "_OPENED_VALUE", "_AFTER_CLOSER",
     ),
+    # Not a pattern: the scan for tokens next to each other, which the
+    # fixture describes under adjacent_tokens.
+    "adjacent-tokens": ("_JWT_PART",),
 }
 
 
@@ -2033,7 +2766,7 @@ class TestSecretPatternFixture(unittest.TestCase):
                 )
                 if type(secret) is not redact_module.SecretPattern:
                     logic = "scanner"
-                elif secret.replace is not None:
+                elif secret.hide is not None:
                     logic = "per-match"
                 else:
                     logic = "substitute"
@@ -2069,9 +2802,36 @@ class TestSecretPatternFixture(unittest.TestCase):
             with self.subTest(case["id"]):
                 self.assertEqual(redact_data(case["input"]), case["output"])
 
+    def test_adjacent_tokens_follow_the_code(self):
+        scan = self.fixture["adjacent_tokens"]
+        tokens = redact_module._token_tables().tokens
+        self.assertEqual(
+            scan["token_patterns"], [self.text_patterns[token.order]["id"] for token in tokens]
+        )
+        regexes = [getattr(redact_module, name).pattern for name in HELPER_REGEXES["adjacent-tokens"]]
+        for token in tokens:
+            regexes += [token.core.pattern, token.loose.pattern]
+            if token.before is not None:
+                regexes.append(token.before.pattern)
+        self.assertEqual(scan["regex_features"], sorted(set().union(*map(regex_features, regexes))))
+
+    def test_adjacent_token_cases(self):
+        cases = self.fixture["adjacent_tokens"]["cases"]
+        for case in cases:
+            with self.subTest(case["id"]):
+                self.assertEqual(redact_value(case["input"]), case["output"])
+                self.assertEqual(_contains_secret(case["input"]), case["redacted"])
+                self.assertEqual(case["redacted"], case["output"] != case["input"])
+                # Each redacted case needs the runs: the patterns alone give
+                # another output. Each kept case is kept by them too. A case
+                # where the runs change nothing goes in text_cases.
+                alone = patterns_alone(case["input"])
+                self.assertEqual(alone != case["output"], case["redacted"])
+        self.assertEqual({case["redacted"] for case in cases}, {True, False})
+
     def test_each_pattern_has_cases_both_ways(self):
         cases = self.fixture["text_cases"] + self.fixture["data_cases"]
-        ids = [case["id"] for case in cases]
+        ids = [case["id"] for case in cases + self.fixture["adjacent_tokens"]["cases"]]
         self.assertEqual(len(ids), len(set(ids)), "case ids repeat")
         seen = {(case["pattern"], case["redacted"]) for case in cases}
         for pattern in self.patterns:

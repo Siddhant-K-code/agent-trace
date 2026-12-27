@@ -31,11 +31,16 @@ import re
 import shutil
 import stat
 import sys
+import threading
 import time
 import unicodedata
 import uuid
+from array import array
+from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from typing import BinaryIO, NamedTuple
 
 from .fileutil import fsync_directory as _fsync_directory
 from .fileutil import lock_descriptor as _lock_descriptor
@@ -48,6 +53,7 @@ from .models import (
     SessionMeta,
     TraceEvent,
     event_nests_too_deep,
+    extra_fields,
     usable_time,
 )
 from .redact import redact_data_with_status, redaction_enabled
@@ -550,6 +556,373 @@ def _store_write_lock(base_dir: Path, storage_root: Path | None = None):
             yield
         finally:
             _unlock_file(lock_file)
+
+
+# ---------------------------------------------------------------------------
+# What a session's event stream holds, read once and then as it grows
+# ---------------------------------------------------------------------------
+
+# The largest seq the store counts: the largest integer that a JSON number
+# holds exactly in every language, 2^53 - 1.
+MAX_SEQ = 2**53 - 1
+
+# EventIndex compares this many bytes before the point where it stopped
+# reading, so a stream that changed there is read again from the start.
+_INDEX_CHECK_BYTES = 4096
+
+# A read keeps each seq lower than the highest so far and merges them into the
+# runs once it holds this many, or as many as there are runs if that is more.
+# A merge walks every run, so waiting for as many values as runs keeps the
+# work of all merges linear in the lines: a stream stored in falling order
+# costs a few merges, not a move of every run per line or a walk of every run
+# per fixed batch.
+_MERGE_BATCH = 65536
+
+# _SeqRuns.update inserts fewer values than this one at a time: moving the
+# runs takes less time than a merge, which walks them in Python.
+_FEW_VALUES = 256
+
+
+def stored_seq(value: object) -> int | None:
+    """Return ``value`` if it is a usable ``seq``, else None.
+
+    A usable seq is a JSON integer from 1 to MAX_SEQ. A bool, a float such
+    as ``2.0``, a string and null are not.
+    """
+    if type(value) is int and 1 <= value <= MAX_SEQ:
+        return value
+    return None
+
+
+class _SeqRuns:
+    """A set of seq values, kept as sorted runs of consecutive values.
+
+    A client numbers a session's lines 1, 2, 3 and so on, so its seqs are
+    usually one run. The set takes 16 bytes per run, not per value, and
+    ``starts[i]`` to ``ends[i]`` is run i. No two runs touch.
+    """
+
+    __slots__ = ("starts", "ends")
+
+    def __init__(self) -> None:
+        self.starts = array("q")
+        self.ends = array("q")
+
+    def __len__(self) -> int:
+        """Return the number of runs."""
+        return len(self.starts)
+
+    def __contains__(self, seq: int) -> bool:
+        i = bisect_right(self.starts, seq) - 1
+        return i >= 0 and seq <= self.ends[i]
+
+    @property
+    def highest(self) -> int:
+        """Return the largest value, or 0 for an empty set."""
+        return self.ends[-1] if self.ends else 0
+
+    def add(self, seq: int) -> None:
+        # Run i is the first that starts after seq; run i - 1 may hold it.
+        i = bisect_right(self.starts, seq)
+        if i and seq <= self.ends[i - 1]:
+            return
+        joins_left = i > 0 and self.ends[i - 1] == seq - 1
+        joins_right = i < len(self.starts) and self.starts[i] == seq + 1
+        if joins_left and joins_right:
+            self.ends[i - 1] = self.ends[i]
+            del self.starts[i]
+            del self.ends[i]
+        elif joins_left:
+            self.ends[i - 1] = seq
+        elif joins_right:
+            self.starts[i] = seq
+        else:
+            self.starts.insert(i, seq)
+            self.ends.insert(i, seq)
+
+    def update(self, values: list[int]) -> None:
+        """Add *values*, in any order, in time linear in the runs and the values.
+
+        add() moves every run after the one it inserts, so adding a long
+        falling sequence one value at a time takes quadratic time.
+        """
+        if len(values) < _FEW_VALUES:
+            for seq in values:
+                self.add(seq)
+            return
+        starts, ends = array("q"), array("q")
+
+        def push(low: int, high: int) -> None:
+            if ends and low <= ends[-1] + 1:
+                ends[-1] = max(ends[-1], high)
+            else:
+                starts.append(low)
+                ends.append(high)
+
+        old = 0
+        for seq in sorted(values):
+            while old < len(self.starts) and self.starts[old] <= seq:
+                push(self.starts[old], self.ends[old])
+                old += 1
+            push(seq, seq)
+        for rest in range(old, len(self.starts)):
+            push(self.starts[rest], self.ends[rest])
+        self.starts, self.ends = starts, ends
+
+
+def _line_facts(raw: bytes) -> tuple[str, bool, bool, int, tuple[int, ...]]:
+    """Return what one line of events.ndjson, without its LF, tells the index.
+
+    The facts are, in order: the text append_event hashes when the line is
+    the last one, whether the line holds more than whitespace, whether it is
+    not UTF-8, how many events load_events reads in it, and their usable seqs.
+    """
+    line = raw.decode("utf-8", "surrogateescape")
+    readable = 0
+    seqs: list[int] = []
+    # load_events reads with universal newlines, so a CR ends a line there
+    # too; JSON never holds a raw CR in a string. It strips the whole text,
+    # so the first and the last line lose whitespace that JSON does not
+    # allow, such as U+2028. A line in between keeps it and is unreadable,
+    # and then load_events reads no line of the session. Stripping each line
+    # gives the count that load_events reads whenever it reads the session.
+    for piece in line.split("\r"):
+        stripped = piece.strip()
+        if not stripped:
+            continue
+        record, problem = _read_event_record(stripped)
+        if not problem:
+            readable += 1
+            seq = stored_seq(record.get("seq"))
+            if seq is not None:
+                seqs.append(seq)
+    return line.rstrip("\r"), bool(line.strip()), is_not_utf8(line), readable, tuple(seqs)
+
+
+def _line_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+class _Tail(NamedTuple):
+    """The facts of a last line that has no LF yet, as _line_facts gives them."""
+
+    digest: str  # sha256 of the text append_event hashes, "" for none
+    has_text: bool
+    not_utf8: bool
+    readable: int  # events load_events reads in it
+    seqs: tuple[int, ...]  # their usable seq values
+
+
+class StreamIndex:
+    """What EventIndex knows of one events.ndjson.
+
+    The lines up to ``done``, the offset after the last LF read, are
+    counted. A last line without an LF, which a writer may still be writing,
+    is the tail: it counts until the stream grows, and is then read again.
+    """
+
+    __slots__ = (
+        "ident", "size", "stamp", "done", "check", "count", "seqs",
+        "last_digest", "has_text", "not_utf8", "tail",
+    )
+
+    def __init__(self, ident: tuple[int, int] | None = None) -> None:
+        self.ident = ident  # (st_dev, st_ino) of the file read
+        self.size = -1  # bytes read, the tail included; -1 before any read
+        self.stamp = (-1, -1)  # (st_mtime_ns, st_ctime_ns) when read
+        self.done = 0
+        self.check = b""  # digest of the _INDEX_CHECK_BYTES before done
+        self.count = 0  # events load_events reads before done
+        self.seqs = _SeqRuns()  # their usable seq values
+        self.last_digest = ""  # sha256 of the last line before done with text
+        self.has_text = False  # a line before done holds more than whitespace
+        self.not_utf8 = False  # a line before done is not UTF-8
+        self.tail: _Tail | None = None
+
+    @property
+    def event_count(self) -> int:
+        """Return the number of events load_events reads from the stream."""
+        return self.count + (self.tail.readable if self.tail is not None else 0)
+
+    @property
+    def max_seq(self) -> int:
+        """Return the highest usable seq of a line that reads as an event, or 0."""
+        tail_seqs = self.tail.seqs if self.tail is not None else ()
+        return max((self.seqs.highest, *tail_seqs))
+
+    @property
+    def has_bytes_not_utf8(self) -> bool:
+        """Return True when a line is not UTF-8, which append_event refuses."""
+        return self.not_utf8 or (self.tail is not None and self.tail.not_utf8)
+
+    @property
+    def prev_hash(self) -> str:
+        """Return the prev_hash that append_event gives an event appended now.
+
+        It is the one append_event computes from the whole stream: the
+        sha256 of the last line that holds more than CRs, without its
+        trailing CRs, or "" when the stream is only whitespace. A stream
+        that is not UTF-8 has none; append_event refuses it.
+        """
+        tail = self.tail
+        if tail is not None and tail.digest:
+            digest = tail.digest
+        else:
+            digest = self.last_digest
+        has_text = self.has_text or (tail is not None and tail.has_text)
+        return digest if has_text else ""
+
+    def holds(self, seq: int) -> bool:
+        """Return True when a line that reads as an event has this seq."""
+        return seq in self.seqs or (self.tail is not None and seq in self.tail.seqs)
+
+    def _check_digest(self, handle: BinaryIO) -> bytes:
+        start = max(0, self.done - _INDEX_CHECK_BYTES)
+        handle.seek(start)
+        return hashlib.sha256(handle.read(self.done - start)).digest()
+
+    def continues(self, handle: BinaryIO, info: os.stat_result) -> bool:
+        """Return True when the file still holds the bytes this index read.
+
+        The same file grew, or did not change at all. Another file at the
+        path, such as one an atomic rewrite put there, a shorter file, a
+        file of the same size that was written since, as its mtime or ctime
+        shows, or a change in the bytes just before ``done`` returns False.
+        """
+        if (info.st_dev, info.st_ino) != self.ident:
+            return False
+        if info.st_size == self.size:
+            # A tool that rewrites in place and puts the mtime back, such as
+            # cp -p, touch -r or rsync -t --inplace, still moves the ctime:
+            # POSIX sets it on every write and on utime. On Windows
+            # st_ctime_ns is the creation time, so only the mtime counts.
+            return (info.st_mtime_ns, info.st_ctime_ns) == self.stamp
+        if info.st_size < self.size:
+            return False
+        return self._check_digest(handle) == self.check
+
+    def read_on(self, handle: BinaryIO, info: os.stat_result) -> None:
+        """Read the bytes after ``done``, which ``continues`` approved."""
+        if info.st_size == self.size and (info.st_mtime_ns, info.st_ctime_ns) == self.stamp:
+            return
+        handle.seek(self.done)
+        last_text = None
+        tail = b""
+        lower: list[int] = []  # seqs below the highest, merged in batches
+        for raw in handle:
+            if not raw.endswith(b"\n"):
+                tail = raw
+                break
+            self.done += len(raw)
+            text, has_text, not_utf8, readable, seqs = _line_facts(raw[:-1])
+            if text:
+                last_text = text
+            self.has_text = self.has_text or has_text
+            self.not_utf8 = self.not_utf8 or not_utf8
+            self.count += readable
+            for seq in seqs:
+                if seq > self.seqs.highest:
+                    self.seqs.add(seq)
+                else:
+                    lower.append(seq)
+                    if len(lower) >= max(_MERGE_BATCH, len(self.seqs)):
+                        self.seqs.update(lower)
+                        lower = []
+        self.seqs.update(lower)
+        if last_text is not None:
+            self.last_digest = _line_digest(last_text)
+        self.tail = None
+        if tail:
+            text, has_text, not_utf8, readable, seqs = _line_facts(tail)
+            self.tail = _Tail(
+                _line_digest(text) if text else "", has_text, not_utf8, readable, seqs
+            )
+        self.size = self.done + len(tail)
+        self.stamp = (info.st_mtime_ns, info.st_ctime_ns)
+        self.check = self._check_digest(handle)
+
+
+class EventIndex:
+    """The event counts and seq values of session streams, kept between reads.
+
+    The collector asks it, for one events.ndjson, how many lines read as
+    events, which seq values they hold, and the prev_hash of the next line.
+    The first read of a stream reads all of it. A later read reads only the
+    bytes appended since, unless the file was replaced, got shorter, kept
+    its size but was written since, as its mtime or ctime shows, or changed
+    in the bytes before the point where the last read stopped; then it reads
+    the whole file again. So a program that writes the store, such
+    as a hook or ``agent-strace tenant``, never leaves it stale, and nothing
+    is stored besides events.ndjson.
+
+    At most *max_sessions* streams, holding at most *max_runs* runs of
+    consecutive seq values between them, are kept. The least recently read
+    stream goes first, and is read whole again the next time. The stream just
+    read is always kept: one with more runs than *max_runs* is kept alone,
+    until another stream is read, so a batch of lines for it reads it once.
+    """
+
+    def __init__(self, *, max_sessions: int = 1024, max_runs: int = 1_000_000) -> None:
+        if max_sessions < 1 or max_runs < 1:
+            raise ValueError("an event index keeps at least one session and one run")
+        self._max_sessions = max_sessions
+        self._max_runs = max_runs
+        self._streams: OrderedDict[str, StreamIndex] = OrderedDict()
+        self._runs = 0
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        """Return the number of streams kept."""
+        return len(self._streams)
+
+    @property
+    def runs(self) -> int:
+        """Return the number of seq runs kept, over all streams."""
+        return self._runs
+
+    def read(self, path: Path) -> StreamIndex:
+        """Return what the events.ndjson at *path* holds now.
+
+        A missing file holds nothing. *path* is not followed when it is a
+        symlink, and a FIFO or device there raises ValueError at once. To
+        decide what to write, call this with the store write lock held, and
+        write before the lock is released.
+        """
+        key = os.path.abspath(path)
+        with self._lock:
+            stream = self._streams.pop(key, None)
+            if stream is not None:
+                self._runs -= len(stream.seqs)
+            # O_NONBLOCK makes the open of a FIFO return at once instead of
+            # waiting for a writer. It changes nothing for a regular file.
+            flags = (
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            try:
+                descriptor = os.open(path, flags)
+            except FileNotFoundError:
+                return StreamIndex()
+            with os.fdopen(descriptor, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                # The caller checked the path, but another program can put a
+                # FIFO or a device there before the open.
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("event stream is not a regular file")
+                if stream is None or not stream.continues(handle, info):
+                    stream = StreamIndex((info.st_dev, info.st_ino))
+                stream.read_on(handle, info)
+            # The stream just read is kept even past the limits; the others go
+            # first. Reading it built its runs anyway, and dropping it would
+            # read it whole again for the next line of the same batch.
+            self._streams[key] = stream
+            self._runs += len(stream.seqs)
+            while len(self._streams) > 1 and (
+                len(self._streams) > self._max_sessions or self._runs > self._max_runs
+            ):
+                _, dropped = self._streams.popitem(last=False)
+                self._runs -= len(dropped.seqs)
+            return stream
 
 
 def _workspace_base(base_dir: str | Path, workspace_id: str) -> Path:
@@ -1319,7 +1692,24 @@ class TraceStore:
             ).touch()
             return d
 
-    def append_event(self, session_id: str, event: TraceEvent) -> None:
+    def append_event(
+        self,
+        session_id: str,
+        event: TraceEvent,
+        *,
+        index: EventIndex | None = None,
+    ) -> bool:
+        """Append *event* to the session's stream; return False if it is not written.
+
+        With *index*, the prev_hash that chains the event comes from the
+        index, which reads only the bytes appended since its last read,
+        instead of from a read of the whole stream. And an event whose
+        ``seq`` (see stored_seq) a line of the stream already has is not
+        written: False is returned. The check and the write hold one store
+        lock, so two writers never both store one seq. Every refusal raises
+        first, so an event that would be refused is refused as a repeat too.
+        """
+        seq = stored_seq(extra_fields(event).get("seq")) if index is not None else None
         _refuse_unwritable_event(event)
         try:
             session_id = validate_session_id(session_id)
@@ -1333,18 +1723,42 @@ class TraceStore:
             raise ValueError("event session ID does not match target session")
         event.session_id = session_id
         event.tenant_id = validate_optional_tenant_id(event.tenant_id)
+        f = self._session_file(session_id, "events.ndjson", "event stream")
         # The only supported empty→tagged metadata transition is tag_session,
         # which atomically updates historical events and records hash evidence.
+        tag_under_lock = False
         if event.tenant_id:
             if self._session_was_erased(session_id):
                 raise ValueError(f"session {session_id} was erased and cannot accept events")
             existing = self.load_meta(session_id)
             if not existing.tenant_id:
-                self.tag_session(session_id, event.tenant_id)
-        f = self._session_file(session_id, "events.ndjson", "event stream")
+                if index is not None and seq is not None:
+                    # A repeat of a stored line is not written, so it must not
+                    # tag the session either. The tag checks the seq under the
+                    # lock below, which the write holds too, so no writer can
+                    # store the seq between the check and the tag, or between
+                    # the tag and the write.
+                    tag_under_lock = True
+                else:
+                    self.tag_session(session_id, event.tenant_id)
+        if index is not None:
+            # The first read of a stream reads all of it. Doing it before the
+            # lock leaves the read under the lock only the bytes added since.
+            index.read(f)
         with self.write_lock():
             if self._session_was_erased(session_id):
                 raise ValueError(f"session {session_id} was erased and cannot accept events")
+            # Another writer may have tagged it since; the check below then
+            # refuses an event of another tenant, as a repeat or not. The
+            # store lock is not reentrant, so this takes tag_session's locked
+            # half rather than tag_session.
+            if tag_under_lock and not validate_optional_tenant_id(
+                self.load_meta(session_id).tenant_id
+            ):
+                if self._tag_session_locked(
+                    session_id, event.tenant_id, unless_held=(index, seq)
+                ) is None:
+                    return False
             # Session metadata is authoritative.  This prevents a changed
             # environment (or malformed remote event) from mixing tenants in
             # one session. An untagged legacy session adopts its first tag.
@@ -1361,6 +1775,9 @@ class TraceStore:
                             f"session tenant {meta.tenant_id!r}"
                         )
                     event.tenant_id = validate_tenant_id(meta.tenant_id)
+            stream = index.read(f) if index is not None else None
+            if stream is not None and seq is not None and stream.holds(seq):
+                return False
             self._redact_event(event)
             f.parent.mkdir(parents=True, exist_ok=True)
             # newline="\n" writes LF on every OS. It also turns off newline
@@ -1373,13 +1790,27 @@ class TraceStore:
                 # Compute the hash and append while holding one lock so a
                 # concurrent tenant-tag operation cannot split the chain.
                 if not event.prev_hash:
-                    fh.seek(0)
-                    text = fh.read()
-                    refuse_lines_not_utf8(session_id, text)
-                    last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1] if text.strip() else ""
-                    event.prev_hash = hashlib.sha256(last_line.encode()).hexdigest() if last_line else ""
+                    if stream is not None and not stream.has_bytes_not_utf8:
+                        event.prev_hash = stream.prev_hash
+                    else:
+                        fh.seek(0)
+                        text = fh.read()
+                        refuse_lines_not_utf8(session_id, text)
+                        last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1] if text.strip() else ""
+                        event.prev_hash = hashlib.sha256(last_line.encode()).hexdigest() if last_line else ""
                 fh.write(event.to_json() + "\n")
                 fh.flush()
+        return True
+
+    def stream_counts(self, session_id: str, index: EventIndex) -> tuple[int, int]:
+        """Return the session's event count and highest seq, read through *index*.
+
+        The count is the lines of events.ndjson that load_events reads as
+        events. The highest seq is that of such a line, or 0 when none has
+        one. A session without events.ndjson has (0, 0).
+        """
+        stream = index.read(self._session_file(session_id, "events.ndjson", "event stream"))
+        return stream.event_count, stream.max_seq
 
     def append_events(self, session_id: str, events: Iterable[TraceEvent]) -> None:
         """Append events in order under one lock and one read of the stream.
@@ -1970,74 +2401,103 @@ class TraceStore:
             raise corrupt
         return chosen
 
-    def tag_session(self, session_id: str, tenant_id: str) -> int:
+    def tag_session(
+        self,
+        session_id: str,
+        tenant_id: str,
+        *,
+        unless_held: tuple[EventIndex, int] | None = None,
+    ) -> int | None:
         """Assign *tenant_id* to a session and every persisted event.
 
         Returns the number of existing events tagged.  Retagging a session to
         a different tenant is rejected so a query boundary cannot be moved by
         accident.  The event hash chain is rebuilt while holding the same
         advisory lock used by append_event.
+
+        *unless_held*, an (index, seq) pair, is for append_event: when a line
+        of the stream, read through the index, already has the seq, nothing
+        is tagged and None is returned. The check holds the lock the tag
+        holds, so no writer can store the seq between the two.
         """
+        session_id = validate_stored_id(session_id, "stored session ID")
+        tenant_id = validate_tenant_id(tenant_id)
+        self._session_file(session_id, "events.ndjson", "event stream")
+        self._session_file(session_id, "meta.json", "session metadata")
+        with self.write_lock():
+            return self._tag_session_locked(session_id, tenant_id, unless_held=unless_held)
+
+    def _tag_session_locked(
+        self,
+        session_id: str,
+        tenant_id: str,
+        *,
+        unless_held: tuple[EventIndex, int] | None = None,
+    ) -> int | None:
+        """Do the work of tag_session. The caller holds the store write lock."""
         session_id = validate_stored_id(session_id, "stored session ID")
         tenant_id = validate_tenant_id(tenant_id)
         path = self._session_file(session_id, "events.ndjson", "event stream")
         meta_path = self._session_file(session_id, "meta.json", "session metadata")
-        with self.write_lock():
-            meta = self.load_meta(session_id)
-            meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
-            self._store_file("tenant-audit.ndjson", "tenant audit")
-            if meta.tenant_id and meta.tenant_id != tenant_id:
-                raise ValueError(
-                    f"session {session_id} is already assigned to tenant {meta.tenant_id!r}"
-                )
-            self._enforce_tag_tenant_links(meta, tenant_id)
-            # Read the bytes untranslated so a rollback restores them exactly,
-            # including CRLF endings written by older Windows versions.
-            raw_text = (
-                path.read_bytes().decode("utf-8", "surrogateescape")
-                if path.exists() else ""
+        if unless_held is not None:
+            index, seq = unless_held
+            if index.read(path).holds(seq):
+                return None
+        meta = self.load_meta(session_id)
+        meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+        self._store_file("tenant-audit.ndjson", "tenant audit")
+        if meta.tenant_id and meta.tenant_id != tenant_id:
+            raise ValueError(
+                f"session {session_id} is already assigned to tenant {meta.tenant_id!r}"
             )
-            refuse_lines_not_utf8(session_id, raw_text)
-            raw_lines = [line for line in _split_lf_lines(raw_text) if line]
-            for raw_line in raw_lines:
-                event = TraceEvent.from_json(raw_line)
-                if event.session_id and event.session_id != session_id:
-                    raise ValueError("event session ID does not match its directory")
-                event.tenant_id = validate_optional_tenant_id(event.tenant_id)
-                if event.tenant_id and event.tenant_id != tenant_id:
-                    raise ValueError(f"event {event.event_id} belongs to another tenant")
-            previous_terminal_hash = (
-                hashlib.sha256(raw_lines[-1].encode()).hexdigest() if raw_lines else ""
-            )
-            original_meta_text = meta_path.read_bytes().decode("utf-8")
-            operation_id = uuid.uuid4().hex
-            journal_dir = self._journal_dir()
-            journal_dir.mkdir(parents=True, exist_ok=True)
-            journal_path = journal_dir / f"tag-{operation_id}.json"
-            record = {
-                "operation": "tag_session",
-                "operation_id": operation_id,
-                "session_id": session_id,
-                "tenant_id": tenant_id,
-                "phase": "intent",
-                "previous_terminal_hash": previous_terminal_hash,
-            }
-            _write_atomic(journal_path, json.dumps(record, separators=(",", ":")))
-            try:
-                return self._complete_tag_journal_locked(journal_path, record)
-            except Exception:
-                # Once both trace files are durable, commit/committed phases
-                # are roll-forward only. This prevents a post-audit failure
-                # from rolling data back while leaving false audit evidence.
-                if record.get("phase") in {"commit", "committed"}:
-                    raise
-                # Pre-commit exceptions can safely restore the exact input.
-                _write_atomic(path, raw_text)
-                if meta_path.read_bytes().decode("utf-8") != original_meta_text:
-                    _write_atomic(meta_path, original_meta_text)
-                journal_path.unlink(missing_ok=True)
-                _fsync_directory(journal_path.parent)
+        self._enforce_tag_tenant_links(meta, tenant_id)
+        # Read the bytes untranslated so a rollback restores them exactly,
+        # including CRLF endings written by older Windows versions.
+        raw_text = (
+            path.read_bytes().decode("utf-8", "surrogateescape")
+            if path.exists() else ""
+        )
+        refuse_lines_not_utf8(session_id, raw_text)
+        raw_lines = [line for line in _split_lf_lines(raw_text) if line]
+        for raw_line in raw_lines:
+            event = TraceEvent.from_json(raw_line)
+            if event.session_id and event.session_id != session_id:
+                raise ValueError("event session ID does not match its directory")
+            event.tenant_id = validate_optional_tenant_id(event.tenant_id)
+            if event.tenant_id and event.tenant_id != tenant_id:
+                raise ValueError(f"event {event.event_id} belongs to another tenant")
+        previous_terminal_hash = (
+            hashlib.sha256(raw_lines[-1].encode()).hexdigest() if raw_lines else ""
+        )
+        original_meta_text = meta_path.read_bytes().decode("utf-8")
+        operation_id = uuid.uuid4().hex
+        journal_dir = self._journal_dir()
+        journal_dir.mkdir(parents=True, exist_ok=True)
+        journal_path = journal_dir / f"tag-{operation_id}.json"
+        record = {
+            "operation": "tag_session",
+            "operation_id": operation_id,
+            "session_id": session_id,
+            "tenant_id": tenant_id,
+            "phase": "intent",
+            "previous_terminal_hash": previous_terminal_hash,
+        }
+        _write_atomic(journal_path, json.dumps(record, separators=(",", ":")))
+        try:
+            return self._complete_tag_journal_locked(journal_path, record)
+        except Exception:
+            # Once both trace files are durable, commit/committed phases
+            # are roll-forward only. This prevents a post-audit failure
+            # from rolling data back while leaving false audit evidence.
+            if record.get("phase") in {"commit", "committed"}:
                 raise
+            # Pre-commit exceptions can safely restore the exact input.
+            _write_atomic(path, raw_text)
+            if meta_path.read_bytes().decode("utf-8") != original_meta_text:
+                _write_atomic(meta_path, original_meta_text)
+            journal_path.unlink(missing_ok=True)
+            _fsync_directory(journal_path.parent)
+            raise
 
     def annotations_path(self, session_id: str) -> Path:
         """Return the path to the annotations sidecar file."""

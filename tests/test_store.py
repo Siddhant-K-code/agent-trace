@@ -5,10 +5,13 @@ import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,15 +22,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import agent_trace
 from agent_trace.fileutil import lock_descriptor, unlock_descriptor
-from agent_trace.models import MAX_EVENT_DEPTH, EventType, SessionMeta, TraceEvent
+from agent_trace.models import MAX_EVENT_DEPTH, EventType, SessionMeta, TraceEvent, extra_fields
 from agent_trace.store import (
+    MAX_SEQ,
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
+    EventIndex,
     InvalidSessionIDError,
     SessionMismatchError,
     TraceStore,
     UnreadableEventLineError,
+    _SeqRuns,
     ensure_trace_dir_gitignore,
+    stored_seq,
 )
 
 try:
@@ -1988,6 +1995,683 @@ class TestRefusedSessionCommands(unittest.TestCase):
                 self.assertNotIn(OTHER_SESSION, result.stderr)
                 self.assertNotIn(OTHER_TENANT, result.stderr)
         self.assertEqual(tree_snapshot(root), before)
+
+
+# ---------------------------------------------------------------------------
+# Event index: stored seq values, counts and the next prev_hash
+# ---------------------------------------------------------------------------
+
+def seq_line(seq: object, **fields) -> str:
+    """Return one readable event line whose seq is ``seq``."""
+    return event_line(event_id=f"e{seq}", seq=seq, **fields)
+
+
+def whole_stream_prev_hash(text: str) -> str:
+    """Return the prev_hash append_event computes from a read of the whole stream."""
+    last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1] if text.strip() else ""
+    return hashlib.sha256(last_line.encode()).hexdigest() if last_line else ""
+
+
+# Streams with the line endings, blank lines, whitespace and unfinished last
+# lines that the hash and the counts must handle as a whole read does.
+_ODD_STREAMS = (
+    "", "\n", "\n\n", " ", " \n", "\r\n", "\r\n\r\n", "\r", "\r\r\n",
+    seq_line(1), seq_line(1) + "\n", seq_line(1) + "\r\n", seq_line(1) + "\r\r\n",
+    seq_line(1) + "\n\n\n", seq_line(1) + "\n \n", seq_line(1) + "\n\t\n",
+    seq_line(1) + "\n" + seq_line(2), seq_line(1) + "\n" + seq_line(2)[:20],
+    seq_line(1) + "\n\r", seq_line(1) + "\n\u2028", "\u2028" + seq_line(1) + "\n",
+    seq_line(1) + "\u2028\n", "\x85\n" + seq_line(1) + "\x85", "\n\n" + seq_line(1),
+    "{\n" + seq_line(1) + "\n", seq_line(1) + "\n{",
+)
+
+
+class TestStoredSeq(unittest.TestCase):
+    def test_a_seq_is_an_integer_from_1_to_2_to_the_53_minus_1(self):
+        self.assertEqual(MAX_SEQ, 2**53 - 1)
+        for value in (1, 2, MAX_SEQ):
+            with self.subTest(value=value):
+                self.assertEqual(stored_seq(value), value)
+        for value in (0, -1, MAX_SEQ + 1, 10**400, 1.0, 2.0, 1.5, float("nan"),
+                      float("inf"), True, False, "1", "", None, [1], {"seq": 1}):
+            with self.subTest(value=value):
+                self.assertIsNone(stored_seq(value))
+
+
+class TestSeqRuns(unittest.TestCase):
+    def test_consecutive_values_are_one_run(self):
+        runs = _SeqRuns()
+        for seq in range(1, 1001):
+            runs.add(seq)
+        self.assertEqual((len(runs), runs.highest), (1, 1000))
+        self.assertIn(1, runs)
+        self.assertIn(1000, runs)
+        self.assertNotIn(0, runs)
+        self.assertNotIn(1001, runs)
+
+    def test_runs_hold_what_a_set_holds(self):
+        rng = random.Random(42)
+        for _ in range(300):
+            runs, values = _SeqRuns(), set()
+            for _ in range(rng.randint(0, 60)):
+                seq = rng.randint(1, 80)
+                runs.add(seq)
+                values.add(seq)
+            self.assertEqual([seq for seq in range(82) if seq in runs], sorted(values))
+            self.assertEqual(runs.highest, max(values, default=0))
+            starts = [seq for seq in sorted(values) if seq - 1 not in values]
+            ends = [seq for seq in sorted(values) if seq + 1 not in values]
+            self.assertEqual((list(runs.starts), list(runs.ends)), (starts, ends))
+
+    def test_update_holds_what_a_set_holds(self):
+        rng = random.Random(7)
+        # Below and above the size update inserts one value at a time.
+        for size in (0, 1, 255, 256, 1000):
+            for _ in range(20):
+                runs, values = _SeqRuns(), set()
+                for seq in (rng.randint(1, 3 * size + 50) for _ in range(rng.randint(0, 30))):
+                    runs.add(seq)
+                    values.add(seq)
+                batch = [rng.randint(1, 3 * size + 50) for _ in range(size)]
+                runs.update(batch)
+                values.update(batch)
+                with self.subTest(size=size):
+                    ordered = sorted(values)
+                    starts = [seq for seq in ordered if seq - 1 not in values]
+                    ends = [seq for seq in ordered if seq + 1 not in values]
+                    self.assertEqual((list(runs.starts), list(runs.ends)), (starts, ends))
+
+    def test_the_largest_seq_fits(self):
+        runs = _SeqRuns()
+        for seq in (MAX_SEQ, 1, MAX_SEQ - 1):
+            runs.add(seq)
+        self.assertEqual((len(runs), runs.highest), (2, MAX_SEQ))
+        self.assertIn(MAX_SEQ - 1, runs)
+        self.assertNotIn(MAX_SEQ - 2, runs)
+
+
+class TestEventIndex(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.path = self.dir / "events.ndjson"
+
+    def write(self, path: Path, lines: list[str]) -> None:
+        path.write_text("".join(line + "\n" for line in lines), encoding="utf-8", newline="\n")
+
+    def append(self, path: Path, text: str) -> None:
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+
+    def counted_reads(self, index: EventIndex, path: Path):
+        """Return the stream and the number of lines this read parsed."""
+        import agent_trace.store as store_module
+
+        with patch.object(store_module, "_line_facts", wraps=store_module._line_facts) as facts:
+            stream = index.read(path)
+        return stream, facts.call_count
+
+    def test_a_missing_stream_holds_nothing_and_is_not_kept(self):
+        index = EventIndex()
+        stream = index.read(self.path)
+        self.assertEqual((stream.event_count, stream.max_seq, stream.prev_hash), (0, 0, ""))
+        self.assertFalse(stream.holds(1))
+        self.assertEqual(len(index), 0)
+
+    def test_counts_event_lines_and_the_highest_seq(self):
+        # A line without seq counts; a line that is not an event does not.
+        self.write(self.path, [seq_line(3), event_line(), seq_line(1), "{", "", seq_line(2)])
+        stream = EventIndex().read(self.path)
+        self.assertEqual((stream.event_count, stream.max_seq), (4, 3))
+        self.assertEqual([seq for seq in range(5) if stream.holds(seq)], [1, 2, 3])
+
+    def test_a_lone_cr_ends_a_line_as_load_events_reads_it(self):
+        store = TraceStore(str(self.dir / "store"))
+        store.create_session(SessionMeta(session_id="cr", started_at=1.0))
+        events_file = store._session_dir("cr") / "events.ndjson"
+        events_file.write_bytes((seq_line(1) + "\r" + seq_line(2) + "\n" + seq_line(3) + "\r").encode())
+        stream = EventIndex().read(events_file)
+        self.assertEqual(len(store.load_events("cr")), 3)
+        self.assertEqual((stream.event_count, stream.max_seq), (3, 3))
+        self.assertEqual([seq for seq in range(5) if stream.holds(seq)], [1, 2, 3])
+        # read_text(newline="") needs Python 3.13; this is the same text.
+        self.assertEqual(stream.prev_hash, whole_stream_prev_hash(events_file.read_bytes().decode("utf-8")))
+
+    def test_a_cr_outside_a_crlf_ends_a_line_wherever_it_is(self):
+        # load_events reads with universal newlines, so a CR outside a CRLF
+        # splits a line. append_event hashes the whole LF line.
+        cases = {
+            seq_line(1) + "\r" + seq_line(2) + "\n": (2, 2),
+            seq_line(1) + "\r" + seq_line(2): (2, 2),
+            seq_line(1) + "\r\r" + seq_line(3) + "\r\n": (2, 3),
+            seq_line(1) + "\r\n" + seq_line(2) + "\r": (2, 2),
+            seq_line(1) + "\r\n": (1, 1),
+        }
+        for text, counts in cases.items():
+            with self.subTest(text=text):
+                self.path.write_bytes(text.encode("utf-8"))
+                stream = EventIndex().read(self.path)
+                self.assertEqual((stream.event_count, stream.max_seq), counts)
+                self.assertTrue(stream.holds(1))
+                self.assertEqual(stream.prev_hash, whole_stream_prev_hash(text))
+
+    def test_a_seq_the_store_cannot_use_is_not_held(self):
+        values = ["1", 0, -1, 1.5, 2.0, True, None, 2**53, [1]]
+        self.write(self.path, [seq_line(value) for value in values])
+        stream = EventIndex().read(self.path)
+        self.assertEqual((stream.event_count, stream.max_seq), (len(values), 0))
+        self.assertFalse(any(stream.holds(seq) for seq in (1, 2, 2**53)))
+
+    def test_a_later_read_parses_only_the_appended_lines(self):
+        index = EventIndex()
+        self.write(self.path, [seq_line(seq) for seq in range(1, 51)])
+        _, parsed = self.counted_reads(index, self.path)
+        self.assertEqual(parsed, 50)
+        stream, parsed = self.counted_reads(index, self.path)
+        self.assertEqual((parsed, stream.event_count), (0, 50))
+        self.append(self.path, seq_line(51) + "\n" + seq_line(52) + "\n")
+        stream, parsed = self.counted_reads(index, self.path)
+        self.assertEqual(parsed, 2)
+        self.assertEqual((stream.event_count, stream.max_seq), (52, 52))
+
+    def test_a_stream_stored_in_falling_order_is_merged_not_inserted(self):
+        # One insert per line would move every run each time: quadratic.
+        import agent_trace.store as store_module
+
+        self.write(self.path, [seq_line(seq) for seq in range(4000, 0, -2)])
+        merged = []
+
+        def update(runs, values):
+            merged.append(len(values))
+            original_update(runs, values)
+
+        original_update = _SeqRuns.update
+        with patch.object(store_module, "_MERGE_BATCH", 500), patch.object(
+            _SeqRuns, "add", autospec=True, side_effect=_SeqRuns.add
+        ) as add, patch.object(_SeqRuns, "update", update):
+            stream = EventIndex().read(self.path)
+        self.assertEqual(add.call_count, 1)
+        # The seqs below the highest wait until there are 500 of them, or as
+        # many as the runs, so the merges walk the runs a few times in all.
+        self.assertEqual(merged, [500, 501, 998])
+        self.assertEqual((len(stream.seqs), stream.event_count, stream.max_seq), (2000, 2000, 4000))
+        self.assertTrue(stream.holds(2))
+        self.assertFalse(stream.holds(3))
+
+    def test_prev_hash_is_the_one_a_whole_read_gives(self):
+        for text in _ODD_STREAMS:
+            with self.subTest(text=text):
+                self.path.write_bytes(text.encode("utf-8"))
+                self.assertEqual(
+                    EventIndex().read(self.path).prev_hash, whole_stream_prev_hash(text)
+                )
+                # The same stream grown a few characters at a time, read
+                # after each write by one index.
+                index = EventIndex()
+                self.path.write_bytes(b"")
+                for end in range(0, len(text) + 3, 3):
+                    self.path.write_bytes(text[:end].encode("utf-8"))
+                    self.assertEqual(
+                        index.read(self.path).prev_hash, whole_stream_prev_hash(text[:end]),
+                        text[:end],
+                    )
+
+    def test_counts_match_load_events_for_every_stream_it_reads(self):
+        store = TraceStore(str(self.dir / "store"))
+        meta = SessionMeta(session_id="counted", started_at=1.0)
+        store.create_session(meta)
+        events_file = store._session_dir("counted") / "events.ndjson"
+        pieces = ["\n", "\r\n", "\r", " ", "\t\n", "\u2028", "\x85", "{", "\n\n",
+                  seq_line(1), seq_line(2), seq_line(3), event_line()]
+        rng = random.Random(3)
+        streams = list(_ODD_STREAMS) + [
+            "".join(rng.choice(pieces) for _ in range(rng.randint(1, 8))) for _ in range(500)
+        ]
+        read = 0
+        for text in streams:
+            events_file.write_bytes(text.encode("utf-8"))
+            try:
+                events = store.load_events("counted")
+            except UnreadableEventLineError:
+                continue
+            read += 1
+            with self.subTest(text=text):
+                stream = EventIndex().read(events_file)
+                seqs = [stored_seq(extra_fields(e).get("seq")) for e in events]
+                self.assertEqual(stream.event_count, len(events))
+                self.assertEqual(stream.max_seq, max([s for s in seqs if s] or [0]))
+                held = sorted({s for s in seqs if s})
+                self.assertEqual([s for s in (1, 2, 3) if stream.holds(s)], held)
+        self.assertGreater(read, 100)
+
+    def test_an_unfinished_last_line_counts_until_the_stream_grows(self):
+        index = EventIndex()
+        self.path.write_text(seq_line(1) + "\n" + seq_line(2), encoding="utf-8")
+        stream = index.read(self.path)
+        self.assertEqual((stream.event_count, stream.max_seq), (2, 2))
+        self.assertTrue(stream.holds(2))
+        # A writer has written half of the next line.
+        self.append(self.path, "\n" + seq_line(3)[:30])
+        stream = index.read(self.path)
+        self.assertEqual((stream.event_count, stream.max_seq), (2, 2))
+        self.assertFalse(stream.holds(3))
+        self.append(self.path, seq_line(3)[30:] + "\n")
+        stream = index.read(self.path)
+        self.assertEqual((stream.event_count, stream.max_seq), (3, 3))
+        self.assertEqual(stream.prev_hash, whole_stream_prev_hash(self.path.read_text()))
+
+    def test_a_replaced_stream_is_read_again(self):
+        index = EventIndex()
+        self.write(self.path, [seq_line(1), seq_line(2), seq_line(3)])
+        index.read(self.path)
+        # An atomic rewrite, as tag_session does: another file, larger.
+        replacement = self.dir / "replacement"
+        self.write(replacement, [seq_line(seq) for seq in (7, 8, 9, 10)])
+        os.replace(replacement, self.path)
+        stream = index.read(self.path)
+        self.assertEqual((stream.event_count, stream.max_seq), (4, 10))
+        self.assertFalse(stream.holds(1))
+        # A replacement that changes only a line more than 4 KiB before the
+        # end of the last read, and adds a line, is noticed by its inode.
+        filler = [event_line(event_id=f"f{n}") for n in range(60)]
+        self.write(self.path, [seq_line(1)] + filler)
+        index.read(self.path)
+        self.write(replacement, [seq_line(2)] + filler + [seq_line(3)])
+        os.replace(replacement, self.path)
+        stream = index.read(self.path)
+        self.assertEqual([seq for seq in range(5) if stream.holds(seq)], [2, 3])
+
+    def test_a_shorter_stream_is_read_again(self):
+        index = EventIndex()
+        self.write(self.path, [seq_line(1), seq_line(2)])
+        index.read(self.path)
+        os.truncate(self.path, 0)
+        self.append(self.path, seq_line(5) + "\n")
+        stream = index.read(self.path)
+        self.assertEqual((stream.event_count, stream.max_seq), (1, 5))
+        self.assertFalse(stream.holds(1))
+
+    def test_a_stream_rewritten_in_place_is_read_again(self):
+        # Same size and a new mtime: nothing was appended, so it changed.
+        index = EventIndex()
+        self.write(self.path, [seq_line(1), seq_line(2)])
+        index.read(self.path)
+        self.path.write_text(seq_line(3) + "\n" + seq_line(4) + "\n", encoding="utf-8")
+        info = self.path.stat()
+        os.utime(self.path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        stream = index.read(self.path)
+        self.assertEqual([seq for seq in range(6) if stream.holds(seq)], [3, 4])
+        # Larger, and different before the point the last read stopped.
+        self.path.write_text(
+            seq_line(5) + "\n" + seq_line(6) + "\n" + seq_line(7) + "\n", encoding="utf-8"
+        )
+        stream = index.read(self.path)
+        self.assertEqual([seq for seq in range(9) if stream.holds(seq)], [5, 6, 7])
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW") and hasattr(os, "symlink"), "needs O_NOFOLLOW")
+    def test_a_symlink_is_not_followed(self):
+        target = self.dir / "target.ndjson"
+        self.write(target, [seq_line(1)])
+        os.symlink(target, self.path)
+        with self.assertRaises(OSError):
+            EventIndex().read(self.path)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_a_fifo_is_refused_without_waiting_for_a_writer(self):
+        os.mkfifo(self.path)
+        outcome = []
+
+        def read():
+            try:
+                EventIndex().read(self.path)
+            except ValueError as exc:
+                outcome.append(str(exc))
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(5)
+        if reader.is_alive():
+            # Open the FIFO for writing so the blocked open returns.
+            try:
+                os.close(os.open(self.path, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+            reader.join(5)
+            self.fail("EventIndex.read waited for a writer to open the FIFO")
+        self.assertEqual(outcome, ["event stream is not a regular file"])
+
+    def test_the_least_recently_read_stream_is_dropped_first(self):
+        index = EventIndex(max_sessions=2)
+        paths = [self.dir / f"{name}.ndjson" for name in "abc"]
+        for path in paths:
+            self.write(path, [seq_line(1), seq_line(2)])
+        for path in (paths[0], paths[1], paths[0], paths[2]):
+            index.read(path)
+        self.assertEqual(len(index), 2)
+        # b was read least recently, so it is read whole again.
+        self.assertEqual(self.counted_reads(index, paths[0])[1], 0)
+        self.assertEqual(self.counted_reads(index, paths[1])[1], 2)
+
+    def test_the_run_limit_drops_streams(self):
+        index = EventIndex(max_runs=3)
+        first, second = self.dir / "first.ndjson", self.dir / "second.ndjson"
+        self.write(first, [seq_line(1), seq_line(3)])
+        self.write(second, [seq_line(5), seq_line(7)])
+        index.read(first)
+        self.assertEqual((len(index), index.runs), (1, 2))
+        index.read(second)
+        self.assertEqual((len(index), index.runs), (1, 2))
+        self.assertEqual(self.counted_reads(index, first)[1], 2)
+
+    def test_a_stream_with_more_runs_than_the_limit_is_kept_alone(self):
+        index = EventIndex(max_runs=2)
+        other = self.dir / "other.ndjson"
+        self.write(other, [seq_line(1)])
+        index.read(other)
+        self.write(self.path, [seq_line(1), seq_line(3), seq_line(5)])
+        stream = index.read(self.path)
+        self.assertEqual((stream.event_count, stream.max_seq), (3, 5))
+        self.assertTrue(stream.holds(3))
+        self.assertEqual((len(index), index.runs), (1, 3))
+        # The next line of the batch reads only what was appended.
+        self.append(self.path, seq_line(7) + "\n")
+        self.assertEqual(self.counted_reads(index, self.path)[1], 1)
+
+    def test_reading_another_stream_drops_one_over_the_limit(self):
+        index = EventIndex(max_runs=2)
+        self.write(self.path, [seq_line(1), seq_line(3), seq_line(5)])
+        index.read(self.path)
+        other = self.dir / "other.ndjson"
+        self.write(other, [seq_line(1)])
+        index.read(other)
+        self.assertEqual((len(index), index.runs), (1, 1))
+        stream, parsed = self.counted_reads(index, self.path)
+        self.assertEqual((parsed, stream.event_count), (3, 3))
+
+    def test_limits_below_one_are_refused(self):
+        for limits in ({"max_sessions": 0}, {"max_runs": 0}):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                EventIndex(**limits)
+
+
+_APPEND_ONCE_SCRIPT = """
+from agent_trace.models import TraceEvent
+from agent_trace.store import EventIndex, TraceStore
+store = TraceStore(sys.argv[2])
+index = EventIndex()
+session_id = sys.argv[3]
+lines = sys.argv[4].split("\\n")
+wait_for_start()
+written = 0
+for line in lines:
+    written += store.append_event(session_id, TraceEvent.from_json(line), index=index)
+print(written)
+"""
+
+
+class TestAppendEventOnce(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.store = TraceStore(tmp.name)
+        self.store.create_session(SessionMeta(session_id="once", started_at=1.0))
+        self.events_file = Path(tmp.name) / "once" / "events.ndjson"
+
+    def event(self, seq: object, **fields) -> TraceEvent:
+        return TraceEvent.from_json(seq_line(seq, session_id="once", **fields))
+
+    def test_a_stored_seq_is_written_once(self):
+        index = EventIndex()
+        self.assertTrue(self.store.append_event("once", self.event(1), index=index))
+        self.assertFalse(self.store.append_event("once", self.event(1), index=index))
+        self.assertTrue(self.store.append_event("once", self.event(2), index=index))
+        # A new index, as after a restart, reads what is stored.
+        self.assertFalse(self.store.append_event("once", self.event(2), index=EventIndex()))
+        self.assertEqual(
+            [json.loads(line)["seq"] for line in self.events_file.read_text().splitlines()],
+            [1, 2],
+        )
+
+    @unittest.skipIf(os.name == "nt", "st_ctime_ns is the creation time on Windows")
+    def test_a_same_size_rewrite_that_puts_the_mtime_back_is_read_again(self):
+        # A tool that rewrites in place and restores the mtime, such as
+        # cp -p, touch -r or rsync -t --inplace, still moves the ctime.
+        index = EventIndex()
+        for seq in (1, 2, 3):
+            self.assertTrue(self.store.append_event("once", self.event(seq), index=index))
+        index.read(self.events_file)  # the index has read every line
+        before = os.stat(self.events_file)
+        data = self.events_file.read_bytes()
+        self.assertEqual(data.count(b'"seq":3'), 1)
+        with open(self.events_file, "r+b") as handle:
+            handle.write(data.replace(b'"seq":3', b'"seq":4'))
+        # Linux stamps files from a clock that ticks every few milliseconds,
+        # so put the mtime back until the ctime has moved past the read's.
+        for _ in range(500):
+            os.utime(self.events_file, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = os.stat(self.events_file)
+            if after.st_ctime_ns != before.st_ctime_ns:
+                break
+            time.sleep(0.01)
+        self.assertEqual(
+            (after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns)
+        )
+        self.assertNotEqual(after.st_ctime_ns, before.st_ctime_ns)
+        self.assertTrue(self.store.append_event("once", self.event(3), index=index))
+        self.assertFalse(self.store.append_event("once", self.event(4), index=index))
+        self.assertEqual(
+            [json.loads(line)["seq"] for line in self.events_file.read_text().splitlines()],
+            [1, 2, 4, 3],
+        )
+
+    def test_a_seq_after_a_lone_cr_is_written_once(self):
+        stored = seq_line(1, session_id="once") + "\r" + seq_line(2, session_id="once") + "\n"
+        self.events_file.write_bytes(stored.encode("utf-8"))
+        for seq in (1, 2):
+            self.assertFalse(self.store.append_event("once", self.event(seq), index=EventIndex()))
+        self.assertEqual(self.events_file.read_bytes(), stored.encode("utf-8"))
+        self.assertEqual(len(self.store.load_events("once")), 2)
+
+    def test_appends_to_a_stream_over_the_run_limit_read_it_once(self):
+        # A stream that was not kept was read whole twice for each event.
+        import agent_trace.store as store_module
+
+        self.events_file.write_text(
+            "".join(seq_line(seq, session_id="once") + "\n" for seq in range(1, 20, 2)),
+            encoding="utf-8",
+        )
+        index = EventIndex(max_runs=4)
+        with patch.object(store_module, "_line_facts", wraps=store_module._line_facts) as facts:
+            for seq in (21, 23, 25):
+                self.assertTrue(self.store.append_event("once", self.event(seq), index=index))
+        # The 10 stored lines once, then each appended line once. The index
+        # reads before it writes, so it has not read seq 25 yet.
+        self.assertEqual(facts.call_count, 10 + 2)
+        self.assertEqual((len(index), index.runs), (1, 12))
+        self.assertFalse(self.store.append_event("once", self.event(25), index=index))
+
+    def test_without_an_index_every_event_is_written(self):
+        self.assertTrue(self.store.append_event("once", self.event(1)))
+        self.assertTrue(self.store.append_event("once", self.event(1)))
+        self.assertEqual(len(self.events_file.read_text().splitlines()), 2)
+
+    def test_a_line_without_a_usable_seq_is_written_each_time(self):
+        index = EventIndex()
+        for _ in range(2):
+            self.assertTrue(self.store.append_event(
+                "once", TraceEvent.from_json(event_line(session_id="once")), index=index
+            ))
+            self.assertTrue(self.store.append_event("once", self.event("1"), index=index))
+        self.assertEqual(len(self.events_file.read_text().splitlines()), 4)
+
+    def test_an_index_writes_the_bytes_a_whole_read_writes(self):
+        # The same events, from the same odd start, into two stores.
+        other_root = tempfile.TemporaryDirectory()
+        self.addCleanup(other_root.cleanup)
+        other = TraceStore(other_root.name)
+        other.create_session(SessionMeta(session_id="once", started_at=1.0))
+        start = (seq_line(100, session_id="once") + "\r\n\n \n").encode()
+        self.events_file.write_bytes(start)
+        (Path(other_root.name) / "once" / "events.ndjson").write_bytes(start)
+        index = EventIndex()
+        for seq in (1, 2, "none", 3, 4):
+            line = event_line(session_id="once", event_id=f"e{seq}")
+            if seq != "none":
+                line = seq_line(seq, session_id="once")
+            self.store.append_event("once", TraceEvent.from_json(line), index=index)
+            other.append_event("once", TraceEvent.from_json(line))
+        self.assertEqual(
+            self.events_file.read_bytes(),
+            (Path(other_root.name) / "once" / "events.ndjson").read_bytes(),
+        )
+
+    def test_an_index_does_not_read_the_whole_stream(self):
+        index = EventIndex()
+        self.store.append_event("once", self.event(1), index=index)
+        with patch("agent_trace.store.refuse_lines_not_utf8") as whole_read:
+            self.store.append_event("once", self.event(2), index=index)
+            whole_read.assert_not_called()
+            self.store.append_event("once", self.event(3))
+            whole_read.assert_called_once()
+
+    def test_a_stream_that_is_not_utf8_is_refused_with_an_index_too(self):
+        self.events_file.write_bytes(seq_line(1, session_id="once").encode() + b"\xff\n")
+        for index in (EventIndex(), None):
+            with self.subTest(index=index), self.assertRaises(UnreadableEventLineError):
+                self.store.append_event("once", self.event(2), index=index)
+
+    def test_a_repeat_does_not_tag_an_untagged_session(self):
+        index = EventIndex()
+        self.store.append_event("once", self.event(1), index=index)
+        before = self.events_file.read_bytes()
+        self.assertFalse(
+            self.store.append_event("once", self.event(1, tenant_id="team-a"), index=index)
+        )
+        self.assertEqual(self.store.load_meta("once").tenant_id, "")
+        self.assertEqual(self.events_file.read_bytes(), before)
+        # A new seq with a tenant tags it, as without an index.
+        self.assertTrue(
+            self.store.append_event("once", self.event(2, tenant_id="team-a"), index=index)
+        )
+        self.assertEqual(self.store.load_meta("once").tenant_id, "team-a")
+        self.assertFalse(self.store.append_event("once", self.event(1), index=index))
+
+    def test_tag_session_unless_held_checks_under_its_lock(self):
+        index = EventIndex()
+        self.assertFalse(index.read(self.events_file).holds(1))
+        other = TraceStore(self.root)
+        real_lock = self.store.write_lock
+        calls = []
+
+        def write_lock():
+            # A second collector stores seq 1 at the start of tag_session.
+            if not calls:
+                other.append_event("once", self.event(1), index=EventIndex())
+            calls.append(None)
+            return real_lock()
+
+        with patch.object(self.store, "write_lock", write_lock):
+            self.assertIsNone(self.store.tag_session("once", "team-a", unless_held=(index, 1)))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.store.load_meta("once").tenant_id, "")
+        self.assertEqual([event.tenant_id for event in self.store.load_events("once")], [""])
+        # A seq no line has tags the session as before.
+        self.assertEqual(self.store.tag_session("once", "team-a", unless_held=(index, 2)), 1)
+        self.assertEqual(self.store.load_meta("once").tenant_id, "team-a")
+
+    def race_another_store(self, session_id: str, before_lock: int):
+        """Race append_event against a second TraceStore on the same root.
+
+        This store appends a tagged seq 1, and the other stores an untagged
+        seq 1 just before this one takes its write lock for the
+        *before_lock*-th time. Return what append_event returned, how many
+        times it took the lock, the session's tenant and its stored events.
+        """
+        self.store.create_session(SessionMeta(session_id=session_id, started_at=1.0))
+        other = TraceStore(self.root)
+        real_lock = self.store.write_lock
+        calls = []
+
+        def write_lock():
+            calls.append(None)
+            if len(calls) == before_lock:
+                other.append_event(
+                    session_id,
+                    TraceEvent.from_json(seq_line(1, session_id=session_id)),
+                    index=EventIndex(),
+                )
+            return real_lock()
+
+        event = TraceEvent.from_json(seq_line(1, session_id=session_id, tenant_id="team-a"))
+        with patch.object(self.store, "write_lock", write_lock):
+            written = self.store.append_event(session_id, event, index=EventIndex())
+        return (
+            written, len(calls), self.store.load_meta(session_id).tenant_id,
+            self.store.load_events(session_id),
+        )
+
+    def test_a_seq_another_store_writes_before_any_lock_never_tags(self):
+        # Whichever lock the second store writes before, a repeat is not
+        # written and does not tag: the check, the tag and the write take one
+        # lock, so there is no gap between two of them to write in.
+        for before_lock in (1, 2, 3):
+            with self.subTest(before_lock=before_lock):
+                written, locks, tenant, stored = self.race_another_store(
+                    f"race{before_lock}", before_lock
+                )
+                self.assertEqual(len(stored), 1)
+                if before_lock <= locks:
+                    self.assertEqual((written, tenant, stored[0].tenant_id), (False, "", ""))
+                else:
+                    self.assertEqual(
+                        (written, tenant, stored[0].tenant_id), (True, "team-a", "team-a")
+                    )
+
+    def test_a_repeat_into_a_session_another_store_tagged_meanwhile_is_refused(self):
+        # Between this store's first look at the session and its lock, a
+        # second store tags the session for another tenant and stores seq 1.
+        # The repeat is refused for its tenant, as any repeat would be.
+        other = TraceStore(self.root)
+        real_lock = self.store.write_lock
+        calls = []
+
+        def write_lock():
+            if not calls:
+                other.tag_session("once", "team-b")
+                other.append_event("once", self.event(1, tenant_id="team-b"), index=EventIndex())
+            calls.append(None)
+            return real_lock()
+
+        with patch.object(self.store, "write_lock", write_lock):
+            with self.assertRaisesRegex(ValueError, "does not match session tenant 'team-b'"):
+                self.store.append_event(
+                    "once", self.event(1, tenant_id="team-a"), index=EventIndex()
+                )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            [event.tenant_id for event in self.store.load_events("once")], ["team-b"]
+        )
+
+    def test_a_repeat_from_another_tenant_is_refused(self):
+        index = EventIndex()
+        self.store.append_event("once", self.event(1, tenant_id="team-a"), index=index)
+        with self.assertRaisesRegex(ValueError, "does not match session tenant"):
+            self.store.append_event("once", self.event(1, tenant_id="team-b"), index=index)
+
+    def test_processes_racing_one_batch_store_each_seq_once(self):
+        lines = "\n".join(seq_line(seq, session_id="once") for seq in range(1, 31))
+        outputs = run_concurrently(
+            _APPEND_ONCE_SCRIPT, [[self.root, "once", lines] for _ in range(4)]
+        )
+        self.assertEqual(sum(int(out) for out in outputs), 30)
+        stored = self.events_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(sorted(json.loads(line)["seq"] for line in stored), list(range(1, 31)))
+        self.assertEqual(json.loads(stored[0]).get("prev_hash", ""), "")
+        for previous, line in zip(stored, stored[1:]):
+            self.assertEqual(
+                json.loads(line)["prev_hash"], hashlib.sha256(previous.encode()).hexdigest()
+            )
 
 
 if __name__ == "__main__":

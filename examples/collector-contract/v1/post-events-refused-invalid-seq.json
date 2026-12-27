@@ -1,7 +1,6 @@
 {
   "name": "post-events-refused-invalid-seq",
   "summary": "A line refused for its seq is listed as invalid_seq, without the seq it sent.",
-  "pending": "agent-strace server does not yet refuse a seq that is not an integer from 1",
   "steps": [
     {
       "request": {

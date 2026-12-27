@@ -40,6 +40,9 @@ keep v1. Renaming or removing a field, or changing what one means, moves to v2.
 - `text_cases`: `id`, `pattern`, `input`, `output`, `redacted` and an optional
   `note`. `input` and `output` are strings.
 - `data_cases`: the same fields, where `input` and `output` are JSON values.
+- `adjacent_tokens`: the rule for tokens next to each other, see below, with
+  its `cases`: `id`, `input`, `output`, `redacted` and an optional `note`, as
+  in `text_cases` without `pattern`.
 - `sensitive_keys`: the key names that `sensitive-key`, `url-parameter`,
   `header-option` and `env-assignment` use. `normalize` says how a key is
   compared with them, and `name_suffix` how a variable name is.
@@ -49,6 +52,7 @@ keep v1. Renaming or removing a field, or changing what one means, moves to v2.
 ```text
 for case in text_cases:  redact_text(case.input) == case.output
 for case in data_cases:  redact_data(case.input) == case.output
+for case in adjacent_tokens.cases:  redact_text(case.input) == case.output
 ```
 
 Run every pattern on every case, not only the case's own one. A case with
@@ -63,6 +67,33 @@ count code points, UTF-16 units or bytes depending on the language. The
 patterns also run one after another, so a later pattern's offsets are in text
 an earlier one changed. The output string means the same thing everywhere.
 Inputs are ASCII, except for the `→` line numbers of one private key case.
+
+## Tokens next to each other
+
+Two tokens can be printed with nothing between them. The patterns alone can
+then miss the second one: its prefix follows a letter or digit, which its left
+boundary rejects, the first token has a fixed length and the next character
+stops its right boundary, or the body of the first token runs into the prefix
+of the second. `adjacent_tokens` describes how redaction finds such runs of
+tokens and hides them on top of what the patterns hide. `description` gives
+the rule, and `token_patterns` lists the patterns whose matches it reads as
+tokens.
+
+The rule only adds to what is hidden. A character that the patterns alone hide
+stays hidden, and so does each token of a run. A stretch of hidden text with no
+run token in it keeps the markers of the patterns, so a text with no run gives
+the output of the patterns alone. `description` says which markers a stretch
+with a run token gets.
+
+`text_cases` and `data_cases` pass with or without the rule, so a port can add
+it later. Among them are runs that a pattern already hides whole, as in the
+value of a `Bearer` token, where the rule must keep the output of the patterns.
+The `adjacent_tokens` cases pass only with the rule: each redacted case gives
+another output with the patterns alone. `regex_features` of the rule lists the
+features of the regexes it builds from the token patterns, without their
+boundaries, and of its helper regexes. Where the cases do not decide what a
+port should do, `_token_runs` and `_with_runs` in `src/agent_trace/redact.py`
+are the reference.
 
 ## Confidence
 
@@ -129,3 +160,4 @@ scanners look for.
 Change the cases with the code. On a regex change, the test prints the new
 `python_regex` as a JSON string to paste in. A new pattern needs an entry at
 its place in `patterns`, and at least one redacted case and one kept case.
+A new pattern for one token with a prefix also joins `token_patterns`.
