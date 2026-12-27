@@ -2240,6 +2240,8 @@ class TestEventIndex(unittest.TestCase):
                 seqs = [stored_seq(extra_fields(e).get("seq")) for e in events]
                 self.assertEqual(stream.event_count, len(events))
                 self.assertEqual(stream.max_seq, max([s for s in seqs if s] or [0]))
+                held = sorted({s for s in seqs if s})
+                self.assertEqual([s for s in (1, 2, 3) if stream.holds(s)], held)
         self.assertGreater(read, 100)
 
     def test_an_unfinished_last_line_counts_until_the_stream_grows(self):
