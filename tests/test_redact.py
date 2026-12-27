@@ -291,6 +291,476 @@ class TestHeaderOptions(unittest.TestCase):
                 self.assertFalse(_contains_secret(text))
 
 
+class TestAssignments(unittest.TestCase):
+    MARKER = redaction_marker("sensitive")
+
+    def assert_redacted(self, text, value="hunter2"):
+        redacted = redact_value(text)
+        self.assertEqual(redacted, text.replace(value, self.MARKER, 1))
+        self.assertTrue(_contains_secret(text))
+        self.assertFalse(_contains_secret(redacted))
+        self.assertEqual(redact_value(redacted), redacted)
+
+    def assert_kept(self, text):
+        self.assertEqual(redact_value(text), text)
+        self.assertFalse(_contains_secret(text))
+
+    def test_env_lines(self):
+        for text in (
+            "DATABASE_PASSWORD=hunter2",
+            "export GITHUB_TOKEN=hunter2",
+            'export API_KEY="hunter2"',
+            'declare -x API_TOKEN="hunter2"',
+            "readonly DB_PASSWORD=hunter2",
+            "set API_TOKEN=hunter2",
+            "setx API_TOKEN hunter2",
+            'setx /M API_TOKEN "hunter2"',
+            "env DB_PASSWORD=hunter2 ./run",
+            "PGHOST=db PGPASSWORD=hunter2 psql",
+            "cd app && DB_PASSWORD=hunter2 npm test",
+            "MYSQL_PWD=hunter2",
+            "SMTP_PASS=hunter2",
+            "DJANGO_SECRET_KEY=hunter2",
+            "SECRET_KEY_BASE=hunter2",
+            "AWS_SECRET_ACCESS_KEY=hunter2",
+            "  - DB_PASSWORD=hunter2",
+            "`DB_PASSWORD=hunter2`",
+            'X="TOKEN=hunter2"',
+            "TOKEN=hunter2\nHOME=/root",
+            "# DB_PASSWORD=hunter2",
+            "+DB_PASSWORD=hunter2",
+            "-DB_PASSWORD=hunter2",
+            "     1\tDB_PASSWORD=hunter2",
+            # A removed diff line, as cat -n or Claude Code prints a patch.
+            "     2\t-DB_PASSWORD=hunter2",
+            "     2\u2192-DB_PASSWORD=hunter2",
+            "\\n     2\\t-DB_PASSWORD=hunter2",
+            # The JSON-escaped arrow of a line number.
+            '{"text": "\\n     5\\u2192API_TOKEN=hunter2"}',
+            '{"text": "\\n     5\\u2192-API_TOKEN=hunter2"}',
+            ".env:3:DB_PASSWORD=hunter2",
+            '$env:API_TOKEN="hunter2"',
+            'x = "a TOKEN="hunter2',
+        ):
+            with self.subTest(text=text):
+                self.assert_redacted(text)
+
+    def test_names_of_any_case(self):
+        for text in (
+            "password=hunter2",
+            "spring.datasource.password=hunter2",
+            "client-secret=hunter2",
+            "     1→password=hunter2",
+            "     2\t-password=hunter2",
+            "     2→-spring.datasource.password=hunter2",
+            # Only the line prefix may come before the escaped arrow.
+            '{"text": "\\n     5\\u2192password=hunter2"}',
+            "config.ini:3:password=hunter2",
+            "//registry.npmjs.org/:_authToken=hunter2",
+            "export db_password=hunter2",
+            "docker run --env=db_password=hunter2 img",
+            "docker build --build-arg npm_token=hunter2 .",
+            "helm install db --set auth.password=hunter2",
+            "helm install db --set-string auth.password=hunter2",
+            "jwt.signingkey=hunter2",
+        ):
+            with self.subTest(text=text):
+                self.assert_redacted(text)
+
+    def test_options(self):
+        for text in (
+            "docker run -e DB_PASSWORD=hunter2 -e FOO=bar img",
+            'docker run -e "FOO=" -e API_TOKEN=hunter2 img',
+            'docker run -e "FOO=1" -e API_TOKEN="hunter2" img',
+            'kubectl run x --env="API_TOKEN=hunter2"',
+            "kubectl run x --env API_TOKEN=hunter2",
+            "kubectl create secret generic db --from-literal=password=hunter2",
+            "kubectl create secret generic db --from-literal=DB_PASSWORD=hunter2",
+            # An optional quote after the lead.
+            'docker run -e "db_password=hunter2" img',
+            "export 'api_token=hunter2'",
+            # A name after -- or -D, in any case.
+            "mysql -u root --password=hunter2 db",
+            "kubectl --token=hunter2 get pods",
+            "docker login -u me --password=hunter2",
+            "java -Dspring.datasource.password=hunter2 -jar app.jar",
+            "mvn -DDB_PASSWORD=hunter2 test",
+            "JAVA_OPTS=-Ddb.password=hunter2",
+            '["mysql", "--password=hunter2"]',
+            '"cmd": "mysql \\\\\\n--password=hunter2"',
+            # A systemd unit.
+            "Environment=API_TOKEN=hunter2",
+            "Environment=db_password=hunter2",
+            'Environment="API_TOKEN=hunter2"',
+        ):
+            with self.subTest(text=text):
+                self.assert_redacted(text)
+
+    def test_options_that_are_not_assignments_are_kept(self):
+        for text in (
+            # A shell splits words only at a space, a tab or a line break.
+            "\v--password=hunter2",
+            "\f--password=hunter2",
+            "\u00a0--password=hunter2",
+            "usage: tool [--password=PASSWORD]",
+            "(--password=x)",
+            "a x--password=y",
+            "--token-file=/run/token",
+            "--max-tokens=5",
+            'mysql --password="$MYSQL_PWD" db',
+            "-Dfile.encoding=UTF-8",
+            "Environment=PATH=/usr/bin",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+
+    def test_json_text(self):
+        for text in (
+            '"Env": ["PATH=/usr/bin", "DB_PASSWORD=hunter2", "EMPTY_TOKEN="]',
+            '{"stdout": "PATH=/bin\\nDB_PASSWORD=hunter2\\nHOME=/root"}',
+            '{"stdout": "a\\tTOKEN=hunter2"}',
+            '{"cmd": "export TOKEN=\\"hunter2\\" && run"}',
+            '{"stdout": "[db]\\n     2\\tpassword=hunter2\\n"}',
+            '{"s": "A: 1\\nDB_PASSWORD: hunter2\\nB: 2"}',
+        ):
+            with self.subTest(text=text):
+                self.assert_redacted(text)
+
+    def test_yaml_mappings(self):
+        for text in (
+            "DB_PASSWORD: hunter2",
+            "  DB_PASSWORD: hunter2\n  DB_HOST: db",
+            "      DB_PASSWORD:  hunter2",
+            "  - API_TOKEN: hunter2",
+            '  API_TOKEN: "hunter2"',
+            "  API_TOKEN: 'hunter2'",
+            "  API_TOKEN: hunter2 # rotated monthly",
+            "+  API_TOKEN: hunter2",
+            "     1→API_TOKEN: hunter2",
+        ):
+            with self.subTest(text=text):
+                self.assert_redacted(text)
+
+    def test_the_whole_value_is_redacted(self):
+        for text, value in (
+            ('DB_PASSWORD="my pass"', "my pass"),
+            ("DB_PASSWORD='my pass'", "my pass"),
+            ("TOKEN=$'a\\nb'", "a\\nb"),
+            ('TOKEN="a\\"b"', 'a\\"b'),
+            ('TOKEN="unterminated', "unterminated"),
+            ("DB_PASSWORD=a&b", "a&b"),
+            ("DB_PASSWORD=a\\b", "a\\b"),
+            ("TOKEN=${TOKEN:-hunter2}", "${TOKEN:-hunter2}"),
+            ('TOKEN="${TOKEN:-${OTHER:-hunter2}}"', "${TOKEN:-${OTHER:-hunter2}}"),
+            ("TOKEN=${A:-${B:-${C:-${D:-hunter2}}}}", "${A:-${B:-${C:-${D:-hunter2}}}}"),
+            # Defaults are read four deep.
+            ("TOKEN=" + "${A:-" * 5 + "$B" + "}" * 5, "${A:-" * 5 + "$B" + "}" * 5),
+            # The message of ${NAME:?message} is never the value; text after it is.
+            ("TOKEN=${TOKEN:?}hunter2", "${TOKEN:?}hunter2"),
+            ("TOKEN=${TOKEN:?msg}hunter2", "${TOKEN:?msg}hunter2"),
+            ("TOKEN=${T:-${X:?}}hunter2", "${T:-${X:?}}hunter2"),
+            # A lookup is kept only as one word.
+            ('API_KEY="os.environ hunter2"', "os.environ hunter2"),
+            # A command, template or placeholder must end in its closing text.
+            ('DB_PASSWORD="<abc>hunter2"', "<abc>hunter2"),
+            ('DB_PASSWORD="`hunter2"', "`hunter2"),
+            ('DB_PASSWORD="{{hunter2"', "{{hunter2"),
+            ("TOKEN=${TOKEN:-$(cmd)}hunter2", "${TOKEN:-$(cmd)}hunter2"),
+            ("TOKEN=${TOKEN:-<x>}hunter2", "${TOKEN:-<x>}hunter2"),
+            ("TOKEN=$(hunter2", "$(hunter2"),
+            # Only spaces or tabs before code make the value empty.
+            ('export PASSWORD="\v+hunter2"', "\v+hunter2"),
+            ("TOKEN=changeme", "changeme"),
+            ("TOKEN=12345", "12345"),
+            ("DATABASE_URL=sqlserver://h?user=sa&pwd=hunter2", "sqlserver://h?user=sa&pwd=hunter2"),
+            (
+                "AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;"
+                "AccountName=a;AccountKey=abc==;EndpointSuffix=core.windows.net",
+                "DefaultEndpointsProtocol=https;"
+                "AccountName=a;AccountKey=abc==;EndpointSuffix=core.windows.net",
+            ),
+            ("GOOGLE_APPLICATION_CREDENTIALS=/home/u/key.json", "/home/u/key.json"),
+        ):
+            with self.subTest(text=text):
+                self.assert_redacted(text, value)
+
+    def test_what_follows_the_value_is_kept(self):
+        for text, want in (
+            ("TOKEN=hunter2 next", f"TOKEN={self.MARKER} next"),
+            ('TOKEN="hunter2" next', f'TOKEN="{self.MARKER}" next'),
+            ("q_token=hunter2&state=x", f"q_token={self.MARKER}&state=x"),
+            ("TOKEN=hunter2\\nNEXT=1", f"TOKEN={self.MARKER}\\nNEXT=1"),
+            (
+                "TOKEN=a SECRET=b",
+                f"TOKEN={self.MARKER} SECRET={self.MARKER}",
+            ),
+            # A JSON-escaped value also ends at a bare quote.
+            ('TOKEN=\\"hunter2"def\\"', f'TOKEN=\\"{self.MARKER}"def\\"'),
+            # A value in double quotes ends at the end of its line.
+            ('TOKEN="hunter2\nmore"', f'TOKEN="{self.MARKER}\nmore"'),
+            # The scan goes on after the closing text of a command.
+            ("TOKEN=$(echo x) API_KEY=hunter2", f"TOKEN=$(echo x) API_KEY={self.MARKER}"),
+            ("TOKEN=<a b> API_KEY=hunter2", f"TOKEN=<a b> API_KEY={self.MARKER}"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(redact_value(text), want)
+                self.assertEqual(redact_value(want), want)
+
+    def test_a_token_with_its_own_pattern_keeps_its_marker(self):
+        token = "ghp" + "_" + "A" * 36
+        self.assertEqual(
+            redact_value(f"GITHUB_TOKEN={token}"),
+            f"GITHUB_TOKEN={redaction_marker('github-token')}",
+        )
+        self.assertEqual(
+            redact_value(f"GITHUB_TOKEN: {token}"),
+            f"GITHUB_TOKEN: {redaction_marker('github-token')}",
+        )
+        # A value that a pattern redacted in part gets this marker.
+        self.assertEqual(
+            redact_value("DB_PASSWORD=pre" + "key-" + "a" * 16),
+            f"DB_PASSWORD={self.MARKER}",
+        )
+        # The fallback after a lookup is not read as the value, as
+        # docs/security.md says, but a token in it is still found.
+        self.assertEqual(
+            redact_value(f"GITHUB_TOKEN=os.getenv('GITHUB_TOKEN', '{token}')"),
+            f"GITHUB_TOKEN=os.getenv('GITHUB_TOKEN', '{redaction_marker('github-token')}')",
+        )
+
+    def test_assignments_inside_a_command_are_read(self):
+        for text in (
+            "TOKEN=$(env API_KEY=hunter2 gettoken)",
+            "TOKEN=$(docker run -e API_KEY=hunter2 img mint)",
+            "TOKEN={{ API_KEY=hunter2 }}",
+            "TOKEN=<a API_KEY=hunter2 >",
+            "TOKEN=`env API_KEY=hunter2 gettoken`",
+            # Its values end at the closing text.
+            "TOKEN=$(env API_KEY=hunter2)",
+            'TOKEN=$(env API_KEY="hunter2)',
+            # A lead in the command counts.
+            "TOKEN=$(env db_password=hunter2 gettoken)",
+            # The command in quotes, or in a default.
+            'export TOKEN="$(docker run -e API_KEY=hunter2 img mint)"',
+            'TOKEN="$(env API_KEY=hunter2 gettoken)".',
+            "TOKEN=${TOKEN:-$(env API_KEY=hunter2 gettoken)}",
+            'TOKEN="$(env API_KEY=hunter2 $(cat f))"',
+            # The closing text is looked for to the end of the line, so a
+            # marker longer than the value cannot push it out of reach.
+            "TOKEN=$(a API_KEY=hunter2 " + "b " * 120 + ")",
+            "TOKEN=$(a API_KEY=hunter2 " + "b " * 2000 + ")",
+            # The text inside is read up to four levels deep.
+            "TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:API_KEY=hunter2))))",
+            "TOKEN=<#TOKEN=<#TOKEN=<#TOKEN=<#API_KEY=hunter2>>>>",
+        ):
+            with self.subTest(text=text):
+                self.assert_redacted(text)
+        for text in (
+            "TOKEN=$(env FOO=bar gettoken)",
+            "TOKEN=$(env API_KEY=$API_KEY gettoken)",
+            'TOKEN="$(env API_KEY=$(cat f) gettoken)"',
+            "TOKEN=$(a " + "b " * 2000 + ")",
+            # Five levels deep is not read (_INSIDE_DEPTH).
+            "TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:API_KEY=hunter2)))))",
+            "TOKEN=<#TOKEN=<#TOKEN=<#TOKEN=<#TOKEN=<#API_KEY=hunter2>>>>>",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+        # In a command inside a command without quotes, the first ) closes
+        # the outer one, so the inner command is cut short.
+        text = "TOKEN=$(env API_KEY=$(cat f) x)"
+        redacted = redact_value(text)
+        self.assertEqual(redacted, f"TOKEN=$(env API_KEY={self.MARKER} f) x)")
+        self.assertEqual(redact_value(redacted), redacted)
+
+    def test_a_value_that_starts_like_code_after_a_string_is_empty(self):
+        # The quote after "=" may close a string, so what follows is code or
+        # the next item, not the value. A value that starts the same way is
+        # kept too, as docs/security.md says.
+        for text in (
+            'export PASSWORD=" ;hunter2"',
+            'export PASSWORD=" &hunter2"',
+            'export PASSWORD=") hunter2"',
+            'export PASSWORD=", hunter2"',
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+
+    def test_a_lead_inside_a_value_read_before_does_not_count(self):
+        # Redacting TOKEN's value removes the --set in it, so a second run
+        # would not read _authToken as an assignment, and would find the one
+        # inside its value. The first run reads it the same way.
+        inner = "x_token=" + self.MARKER
+        for text, want in (
+            (
+                'TOKEN=***--set _authToken="<k> \\n-x_token=hunter2"',
+                f'TOKEN={self.MARKER} _authToken="<k> \\n-{inner}"',
+            ),
+            # The quote that closes TOKEN's value is not the lead's.
+            (
+                "TOKEN=\"x --set \"_authToken='<k> \\n-x_token=hunter2'",
+                f"TOKEN=\"{self.MARKER}\"_authToken='<k> \\n-{inner}'",
+            ),
+        ):
+            with self.subTest(text=text):
+                redacted = redact_value(text)
+                self.assertEqual(redacted, want)
+                self.assertEqual(redact_value(redacted), redacted)
+        # A lead after the value counts.
+        self.assert_redacted("TOKEN=$X --set _authToken=hunter2")
+
+    def test_yaml_values_on_other_lines_are_kept(self):
+        # A block scalar header, null or an alias puts the value elsewhere:
+        # the marker would replace the header and leave the value.
+        for text in (
+            "  DB_PASSWORD: |\n    <set in CI>",
+            "  DB_PASSWORD: |-\n    <set in CI>",
+            "  DB_PASSWORD: >-\n    <set in CI>",
+            "  DB_PASSWORD: >+2\n      <set in CI>",
+            "  DB_PASSWORD: | # rotated\n    <set in CI>",
+            "  DB_PASSWORD: ~",
+            "  DB_PASSWORD: *db_password",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+        self.assert_redacted("  DB_PASSWORD: hunter2\n  DB_HOST: db")
+
+    def test_yaml_code_is_kept(self):
+        for text in (
+            "    API_KEY: Optional[str]",
+            "    API_TOKEN: typing.Optional[str]",
+            "    API_KEY: list[str]",
+            "    API_KEY: Any",
+            "    API_KEY: float",
+            "    API_KEY: dict",
+            "    PASSWORD: Mapped[str]",
+            "  API_KEY: number",
+            "  API_KEY: boolean",
+            "  API_KEY: process.env.API_KEY!,",
+            "  API_KEY: z.string(),",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+        # A value that only starts like an alias or ends like a property.
+        for text in ("  DB_PASSWORD: *x9!Qs#2", "  DB_PASSWORD: pa%ss,"):
+            with self.subTest(text=text):
+                redacted = redact_value(text)
+                self.assertEqual(redacted, "  DB_PASSWORD: " + self.MARKER)
+                self.assertEqual(redact_value(redacted), redacted)
+
+    def test_long_names(self):
+        self.assert_redacted("A" * 122 + "_TOKEN=hunter2")
+        self.assert_kept("A" * 123 + "_TOKEN=hunter2")
+
+    def test_names_that_are_not_secrets_are_kept(self):
+        for text in (
+            "TOKEN_COUNT=5",
+            "PASSWORD_MIN_LENGTH=12",
+            "MAX_TOKENS=4096",
+            "TOKENIZER=bpe",
+            "AUTHOR=jane",
+            "PWD=/home/user",
+            "OLDPWD=/home/user",
+            "SSH_ASKPASS=/usr/bin/ssh-askpass",
+            "POSTGRES_PASSWORD_FILE=/run/secrets/db",
+            "PRIMARY_KEY=id",
+            "SORT_KEY=name",
+            "SESSION_ID=abc",
+            "keyId=7",
+            # git config --list: the ID of a public key.
+            "user.name=Ann\nuser.signingkey=ABCDEF0123456789\ncommit.gpgsign=true",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+
+    def test_values_that_are_not_secrets_are_kept(self):
+        for text in (
+            "TOKEN=",
+            'TOKEN=""',
+            "TOKEN=$TOKEN",
+            'TOKEN="$TOKEN"',
+            "TOKEN=${TOKEN}",
+            "TOKEN=$(gh auth token) gh pr list",
+            'export GH_TOKEN="${GH_TOKEN:-$(gh auth token)}"',
+            "export GH_TOKEN=${GH_TOKEN:-$(gh auth token)}",
+            "TOKEN=${TOKEN:-}",
+            "TOKEN=${TOKEN:-${OTHER}}",
+            "TOKEN=${A:-${B:-${C:-${D:-$E}}}}",
+            "TOKEN=${TOKEN:?}",
+            "TOKEN=${TOKEN?}",
+            "TOKEN=${TOKEN:-${OTHER:?}}",
+            "TOKEN=${TOKEN:?missing token}",
+            'TOKEN="${TOKEN:?TOKEN is required}"',
+            'log.debug("API_KEY=%s", key)',
+            '"TOKEN=%(token)s SECRET=%r" % args',
+            "TOKEN=%d",
+            "API_KEY=os.environ['API_KEY']",
+            "API_KEY=os.environ.get('API_KEY')",
+            'API_KEY=os.getenv("API_KEY")',
+            "const TOKEN=process.env.TOKEN",
+            'TOKEN="process.env.TOKEN"',
+            "TOKEN=`cat token.txt`",
+            'TOKEN="`cat token.txt`"',
+            "TOKEN=$(cat ~/.token | tr -d '\\n') ./run",
+            'TOKEN="$(gh auth token)".',
+            "TOKEN=%(token)d",
+            "TOKEN=%(a.b)s",
+            'export PASSWORD=")',
+            "Set API_KEY=<your-key>.",
+            "TOKEN=<your-token>",
+            "TOKEN=%TOKEN%",
+            "TOKEN={{ token }}",
+            'f"API_KEY={key}"',
+            "GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}",
+            "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+            "GITHUB_TOKEN: ***",
+            "TOKEN=true",
+            "TOKEN=0",
+            "TOKEN=null",
+            "TOKEN=[REDACTED]",
+            "TOKEN=[REDACTED:github-token].",
+            "Set the TOKEN= variable first.",
+            'docker run -e "API_TOKEN=" -e B=1 img',
+            "      DB_PASSWORD:  <set to the key 'password' in secret 'db'>  Optional: false",
+            "  API_TOKEN: # set in CI",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+
+    def test_code_and_prose_are_kept(self):
+        for text in (
+            "    password = get_password()",
+            "conn = connect(host=h, password=password)",
+            "    password=password,",
+            "     1→    password=pw,",
+            "src/db.py:12:    password=password,",
+            "f(password=pw)",
+            "if TOKEN==x",
+            "TOKEN==abc",
+            "${TOKEN=default}",
+            # A quote after the "=" closes a string that opened before it.
+            'print("export TOKEN=" + token)',
+            'TOKEN=" + hunter2',
+            'cmd = "--env=API_TOKEN=" + token',
+            '"PATH=/bin\\nAPI_KEY=" + key + "\\n"',
+            '{"cmd": "export API_TOKEN=", "next": "x"}',
+            "SECRET_KEY: str",
+            "    API_KEY: string;",
+            "  API_KEY: process.env.API_KEY,",
+            "the password: is stored in vault",
+            "PASSWORD: is stored in vault",
+            "| DB_PASSWORD | hunter2 |",
+            "grep -n password: config.yml",
+            # A "-" in a line is not a diff marker.
+            "x -API_TOKEN=hunter2",
+            "a b -password=hunter2",
+            "     2\tx -API_TOKEN=hunter2",
+            "a\\u2192password=hunter2",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text)
+
+
 class TestRedactData(unittest.TestCase):
     def test_redact_by_key_name(self):
         data = {"username": "alice", "password": "secret123"}
@@ -363,6 +833,15 @@ class TestRedactData(unittest.TestCase):
         result = redact_data(data)
         self.assertEqual(result["AWS_SECRET_ACCESS_KEY"], redaction_marker("sensitive"))
         self.assertEqual(result["AWS_SESSION_TOKEN"], redaction_marker("sensitive"))
+
+    def test_key_names_that_env_vars_end_in(self):
+        for key in (
+            "secret_key", "secretKey", "SECRET_KEY", "access_key", "session_key",
+            "master_key", "encryption_key", "signing_key", "secret_key_base",
+        ):
+            with self.subTest(key=key):
+                result = redact_data({key: "hunter2"})
+                self.assertEqual(result[key], redaction_marker("sensitive"))
 
     def test_camel_case_key_names(self):
         for key in (
@@ -1319,6 +1798,108 @@ class TestPatternCost(unittest.TestCase):
                     check(text)
                     self.assertLess(time.thread_time() - start, 1.0, check.__name__)
 
+    def test_assignment_near_misses_finish_fast(self):
+        # About 1 MB each: candidates that are not assignments, names and
+        # leads that run long, and values that hold what ends another.
+        n = 1_000_000
+        shapes = {
+            "= run": "=" * n,
+            "== after names": "TOKEN==" * (n // 7),
+            "empty assignments": " TOKEN=" * (n // 7),
+            "names that end in key": " PRIMARY_KEY=1" * (n // 14),
+            "names in a query string": "://?" + "&token=a" * (n // 8),
+            "names after semicolons": ";password={" * (n // 11),
+            "kept values": "DB_PASSWORD=$X\n" * (n // 15),
+            "one long name": " " + "A" * n + "_TOKEN=a",
+            "long names": (" " + "A" * 127 + "_TOKEN=a") * (n // 136),
+            "lowercase names in a line": " a.token=x" * (n // 10),
+            "lowercase names after spaces": ("x" + " " * 120 + "a.token=x") * (n // 130),
+            "lead words": "export " * (n // 7),
+            "lead flags": "declare" + " -x" * (n // 3),
+            "lead words before names": "declare -x a.token=x " * (n // 21),
+            "setx run": "setx TOKEN " * (n // 11),
+            "setx flags": "setx /M TOKEN " * (n // 14),
+            "escaped line breaks": "\\n" * (n // 2),
+            "names after escaped line breaks": "\\nTOKEN=x" * (n // 9),
+            "removed lines": "\n-TOKEN=x" * (n // 9),
+            "numbered lines": "     1\u2192a.token=x\n" * (n // 17),
+            "line numbers": "1\u2192" * (n // 2) + "a.token=x",
+            "open double quotes": 'TOKEN="' * (n // 7),
+            "escaped quotes": 'TOKEN="<' + '\\"' * (n // 2),
+            "open JSON quotes": 'TOKEN=\\"' * (n // 8),
+            "open single quotes": "TOKEN='" * (n // 7),
+            "value escapes": "TOKEN=" + "\\n" * (n // 2),
+            "value ampersands": "TOKEN=" + "&a" * (n // 2),
+            "value query names": "TOKEN=" + ("&" + "a" * 127) * (n // 128),
+            "URL value ampersands": "TOKEN=x://" + "&a=" * (n // 3),
+            "mapping names in a line": " A_TOKEN: x" * (n // 11),
+            "mapping lines": "\nA_TOKEN: x" * (n // 11),
+            "mapping lines with more words": "\nA_TOKEN: x y" * (n // 13),
+            "mapping value with spaces": "A_TOKEN: x" + " " * n + "y",
+            "mapping indentation": ("\n" + " " * 120 + "A_TOKEN: x") * (n // 131),
+            "mapping names after spaces": (" " * 127 + "A_TOKEN: x") * (n // 137),
+            ": run": ":" * n,
+            "nested parameter defaults": "TOKEN=" + "${a:-" * (n // 5),
+            "quoted parameter defaults": 'TOKEN="' + "${a:-" * (n // 5),
+            # Each value opens and a space cuts it, so the closing text is
+            # looked for later on the line.
+            "unclosed placeholders": "TOKEN=<a " * (n // 9),
+            "unclosed commands": "TOKEN=$(a " * (n // 10),
+            "unclosed templates": "TOKEN={{a " * (n // 10),
+            "placeholders closed far on": ("TOKEN=<a " + "b" * 250 + ">") * (n // 260),
+            "unclosed placeholder defaults": "TOKEN=${a:-<b " * (n // 14),
+            "option prefixes": " --token=x" * (n // 10),
+            "system properties": " -Dtoken=x" * (n // 10),
+            "option prefixes in code": "(--token=x" * (n // 10),
+            "Environment leads": "Environment=a_token=x " * (n // 22),
+            # The text inside a command that closes at the end is scanned
+            # again, in ranges that nest up to four levels deep.
+            "assignments in a command": "TOKEN=$(env A_TOKEN=x " * (n // 22) + ")",
+            "nested commands": "TOKEN=$(a TOKEN=<b TOKEN={{c TOKEN=`d " * (n // 39) + "` }} > )",
+            "commands closed far on": ("TOKEN=$(a " + "b " * 500 + ")") * (n // 1011),
+            "removed lines after line numbers": "\n     2\t-A_TOKEN=x" * (n // 19),
+            "escaped arrows": "\\n     5\\u2192A_TOKEN=x" * (n // 25),
+            "dashes in a line": " -A_TOKEN=x" * (n // 11),
+            "escaped arrows in a line": "a\\u2192a_token=x" * (n // 16),
+            # Kept values that nest with no space to cut them: each level of
+            # text inside is read again, so without a cap 900 levels read the
+            # text 900 times.
+            "nested kept values": ("TOKEN=" + "$(:TOKEN=" * 900 + "x" + ")" * 900 + "\n") * (n // 9008),
+            "nested kept placeholders": ("TOKEN=" + "<#TOKEN=" * 900 + "x" + ">" * 900 + "\n") * (n // 8108),
+            "nested kept defaults": (
+                "TOKEN=" + "${a:-$(:TOKEN=" * 900 + "x" + ")}" * 900 + "\n"
+            ) * (n // 14408),
+            "1200 nested kept values": (
+                "TOKEN=" + "$(:TOKEN=" * 1200 + "x" + ")" * 1200 + "\n"
+            ) * (n // 12008),
+        }
+        # The guard is there to catch quadratic time, which on 1 MB takes far
+        # longer. The slowest shapes take about 0.25 s on a laptop, and a CI
+        # runner can be four times slower, so the limit is 2.0 s.
+        for name, text in shapes.items():
+            with self.subTest(name):
+                for check in (_contains_secret, redact_value):
+                    start = time.thread_time()
+                    check(text)
+                    self.assertLess(time.thread_time() - start, 2.0, check.__name__)
+
+    def test_values_nested_deep_need_little_stack(self):
+        # The text inside a kept value is read in a call of its own, one
+        # level deeper for each value that nests in it. 1200 levels ran out
+        # of stack before the cap (_INSIDE_DEPTH), in found_in, redact_value
+        # and redact_data.
+        for opening, closing in (
+            ("$(:TOKEN=", ")"),
+            ("<#TOKEN=", ">"),
+            ("${a:-$(:TOKEN=", ")}"),
+        ):
+            text = "TOKEN=" + opening * 1200 + "x" + closing * 1200
+            with self.subTest(opening):
+                self.assertFalse(_contains_secret(text))
+                self.assertEqual(redact_value(text), text)
+                self.assertEqual(redact_data({"output": text}), {"output": text})
+                self.assertEqual(redact_data_with_status([text]), ([text], False))
+
     def test_long_runs_need_little_memory(self):
         # 320K characters each. A regex that keeps state for each word or line
         # needs 25 MB or more here.
@@ -1333,6 +1914,18 @@ class TestPatternCost(unittest.TestCase):
             "header value": '-H "token: ' + "a" * 320_000,
             "header value with backslashes": '-H "token: ' + "\\" * 320_000,
             "header value without quotes": "-H token:" + "a" * 320_000,
+            "assignment value": "TOKEN=" + "a" * 320_000,
+            "assignment value with backslashes": "TOKEN=" + "\\a" * 160_000,
+            "quoted assignment value": 'TOKEN="' + "a" * 320_000,
+            "quoted assignment backslashes": 'TOKEN="' + "\\" * 320_000,
+            "JSON-quoted assignment value": 'TOKEN=\\"' + "a" * 320_000,
+            "single-quoted assignment value": "TOKEN='" + "a" * 320_000,
+            "mapping value": "TOKEN: " + "a" * 320_000,
+            "mapping value with spaces": "TOKEN: a" + " " * 320_000,
+            "parameter defaults": "TOKEN=" + "${a:-" * 64_000,
+            "opened value": "TOKEN=<" + "a" * 320_000,
+            "opened value cut by a space": "TOKEN=<a" + " " * 320_000,
+            "command closed at the end": "TOKEN=$(a " + "b" * 320_000 + ")",
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -1357,6 +1950,11 @@ HELPER_REGEXES = {
         "_URL_PARAMETER", "_QUERY_VALUE", "_SEMICOLON_PLAIN", "_SEMICOLON_VALUE", "_MARKER",
     ),
     "header-option": ("_NO_HEADER_SECRET",),
+    "env-assignment": (
+        "_ASSIGNMENT_LEAD", "_ENV_NAME", "_LINE_PREFIX", "_MAPPING_PREFIX", "_ASSIGNMENT_VALUE",
+        "_BARE_RUN", "_JSON_ESCAPE", "_QUERY_SEPARATOR", "_AFTER_STRING", "_NO_ASSIGNMENT_SECRET",
+        "_PARAMETER_DEFAULT", "_LINE_END", "_CODE_VALUE", "_OPENED_VALUE", "_AFTER_CLOSER",
+    ),
 }
 
 

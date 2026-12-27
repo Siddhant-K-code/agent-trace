@@ -292,7 +292,7 @@ class TestReadContextHooks(_HookTestBase):
             "session_id": "sess-meta",
             "tool_name": "Read",
             "tool_input": {"file_path": ".env"},
-            "tool_output": "SECRET=123\n",
+            "tool_output": "PLAIN_VALUE=hello\n",
         }
         with patch("sys.stdin", io.StringIO(json.dumps(secret_payload))):
             hook_main(["--metadata-only", "post-tool"])
@@ -550,7 +550,7 @@ class TestMcpResourcesReadProxy(unittest.TestCase):
             "result": {
                 "contents": [
                     {"uri": "file:///app/readme.md", "text": "hello"},
-                    {"uri": "file:///app/.env", "text": "DB_PASSWORD=plain_not_matched_by_regex"},
+                    {"uri": "file:///app/.env", "text": "DB_HOST=db"},
                 ]
             },
         }
@@ -558,7 +558,7 @@ class TestMcpResourcesReadProxy(unittest.TestCase):
         self.assertIsNotNone(ev)
         read = ev.data["read"]
         self.assertEqual(read["url"], "file:///app/readme.md")
-        expected_bytes = len(b"hello\nDB_PASSWORD=plain_not_matched_by_regex")
+        expected_bytes = len(b"hello\nDB_HOST=db")
         self.assertEqual(read["bytes"], expected_bytes)
         self.assertNotIn("sha256", read)
 

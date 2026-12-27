@@ -40,8 +40,9 @@ keep v1. Renaming or removing a field, or changing what one means, moves to v2.
 - `text_cases`: `id`, `pattern`, `input`, `output`, `redacted` and an optional
   `note`. `input` and `output` are strings.
 - `data_cases`: the same fields, where `input` and `output` are JSON values.
-- `sensitive_keys`: the key names that `sensitive-key`, `url-parameter` and
-  `header-option` use, and how a key is compared with them.
+- `sensitive_keys`: the key names that `sensitive-key`, `url-parameter`,
+  `header-option` and `env-assignment` use. `normalize` says how a key is
+  compared with them, and `name_suffix` how a variable name is.
 
 ## Running the cases
 
@@ -72,9 +73,10 @@ The code has no confidence field, so the file sorts the patterns by one rule:
   alone shows a credential.
 - `heuristic`: the match rests on context or on a shape that non-secrets
   share. That covers key names (`sensitive-key`, `url-parameter`,
-  `header-option`), URL shapes (`connection-string`, `basic-auth`), generic
-  shapes (`jwt`, `bearer-token`, `hex-token`, `api-key`, `token`), and the END
-  lines of a key cut before its BEGIN line (`private-key-tail`).
+  `header-option`), variable names (`env-assignment`), URL shapes
+  (`connection-string`, `basic-auth`), generic shapes (`jwt`, `bearer-token`,
+  `hex-token`, `api-key`, `token`), and the END lines of a key cut before its
+  BEGIN line (`private-key-tail`).
 
 ## Regex features
 
@@ -87,7 +89,7 @@ need code for these. The file is the reference; this table sums it up:
 | Features | Patterns |
 |---|---|
 | lookbehind | `stripe-key`, `stripe-organization-key`, `stripe-webhook-secret`, `huggingface-token`, `aws-temporary-access-key`, `vault-token`, `slack-rotating-token`, `slack-app-token`, `slack-workflow-token`, `pypi-token`, `openai-project-key`, `private-key-tail`, `basic-auth` |
-| lookahead, lookbehind | `google-api-key`, `gitlab-token`, `npm-token`, `docker-token`, `sendgrid-key` |
+| lookahead, lookbehind | `google-api-key`, `gitlab-token`, `npm-token`, `docker-token`, `sendgrid-key`, `env-assignment` |
 | lookahead | `private-key-block` |
 | backreference, lookahead | `url-parameter` |
 | backreference, conditional, lookahead, lookbehind | `header-option` |
