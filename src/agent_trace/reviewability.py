@@ -103,6 +103,7 @@ from .external_evidence import (
 from .dependency_changes import MAX_LISTED, dependency_changes
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
+from .forge_actions import ForgeAction, has_repeater, mcp_action, run_scripts, shell_actions
 from .installed_packages import (
     UNKNOWN_HOST,
     InstallTarget,
@@ -1084,14 +1085,15 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     return Finding("rationale", "missing", "high", source, detail, facts)
 
 
-def _install_result(command: str, outcome: tuple[str, int | None, str]) -> str:
-    """Return the result of the installs in a shell call with *outcome*.
+def _part_result(scripts: Iterable[str], outcome: tuple[str, int | None, str]) -> str:
+    """Return the result of the commands in a shell call with *outcome*.
 
-    As in Validation, the exit status is theirs only when the call is one
-    command or an ``&&`` chain that passed. That also holds for the script of
-    a ``bash -c``. ``!`` turns the exit status around, after ``time`` too.
+    *scripts* are the call and the scripts of each ``bash -c`` in it. As in
+    Validation, the exit status is theirs only when each is one command or an
+    ``&&`` chain that passed. ``!`` turns the exit status around, after
+    ``time`` too.
     """
-    for script in shell_scripts(command):
+    for script in scripts:
         shape = _shell_shape(script)
         if any(segment[0] == "!" or segment[0] == "time" and "!" in segment for segment in shape.segments):
             return "unknown"
@@ -1128,7 +1130,7 @@ def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
                 continue
             if outcomes is None:
                 outcomes = _call_outcomes(session.events)[0]
-            result = _install_result(command, outcomes.get(index, ("unknown", None, "")))
+            result = _part_result(shell_scripts(command), outcomes.get(index, ("unknown", None, "")))
             calls.append((
                 session.session_id, event, turn if session.session_id in roots and turn else None, result, targets,
             ))
@@ -1768,6 +1770,56 @@ def _validation(
     return finding, runs, claim, tool_calls
 
 
+def _forge_actions(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
+    """Return each approval and merge of a pull request that a tool call submitted."""
+    # A subagent's prompts are written by its parent, not by a person.
+    roots = {session.session_id for session in sessions if not session.is_subagent}
+    found: list[dict[str, Any]] = []
+    for session in sessions:
+        outcomes: dict[int, tuple[str, int | None, str]] | None = None
+        turn = 0
+        for index, event in enumerate(session.events):
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event):
+                turn += 1
+            if event.event_type != EventType.TOOL_CALL:
+                continue
+            command = ""
+            arguments = event.data.get("arguments")
+            if not isinstance(arguments, dict):
+                arguments = event.data.get("tool_input")
+            action = mcp_action(str(event.data.get("tool_name") or ""), arguments)
+            actions: list[ForgeAction] = [action] if action else []
+            if not actions and _is_shell_call(event) and not _is_apply_patch(event):
+                command = call_command(event)
+                actions = shell_actions(command)
+            if not actions:
+                continue
+            if outcomes is None:
+                outcomes = _call_outcomes(session.events)[0]
+            outcome = outcomes.get(index, ("unknown", None, ""))
+            result = outcome[0]
+            if command:
+                scripts = [script for script, _ in run_scripts(command)]
+                result = "unknown" if any(map(has_repeater, scripts)) else _part_result(scripts, outcome)
+            found.extend(
+                {
+                    "action": action.action,
+                    "forge": action.forge,
+                    "repository": action.repository,
+                    "number": action.number,
+                    "auto": action.auto,
+                    "admin": action.admin,
+                    "timestamp": event.timestamp,
+                    "turn": turn if session.session_id in roots and turn else None,
+                    "result": result,
+                    "session_id": session.session_id,
+                    "event_id": event.event_id,
+                }
+                for action in actions
+            )
+    return found
+
+
 def assess_stewardship(sessions: Sequence[_Session], store: TraceStore) -> Finding:
     if not sessions:
         return _inconclusive("stewardship", "No session is linked, so no human turns were found.")
@@ -1811,6 +1863,9 @@ def assess_stewardship(sessions: Sequence[_Session], store: TraceStore) -> Findi
         "permission_modes": sorted(modes),
     }
     source = "user_prompt events, approval requests, recorded permission modes"
+    if submitted := _forge_actions(sessions):
+        facts["forge_actions"] = submitted
+        source += ", shell and MCP tool calls"
     detail = (
         f"{_plural(turns, 'human turn')}, {interventions} after the first tool call, "
         f"{approved + denied} approval {'decision' if approved + denied == 1 else 'decisions'}"
@@ -2890,6 +2945,32 @@ def _dependency_lines(finding: Finding, code: Callable[[str], str]) -> list[tupl
     ) if items]
 
 
+_FORGE_ACTIONS = "Approvals and merges the session submitted"
+
+
+def _submitted(finding: Finding, code: Callable[[str], str]) -> list[str]:
+    """Return each approval and merge with its notes. *code* renders a pull request."""
+    actions: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    for item in finding.facts.get("forge_actions") or []:
+        key = tuple(item[name] for name in ("action", "forge", "repository", "number", "auto", "admin"))
+        actions.setdefault(key, []).append(item)
+    listed = []
+    for (action, forge, repository, number, auto, admin), items in actions.items():
+        mark = "#" if forge == "github" else "!"
+        name = repository + (f"{mark}{number}" if number else "")
+        notes = []
+        if auto:
+            notes.append("auto-merge")
+        if admin:
+            notes.append("as an administrator")
+        if not number:
+            notes.append("number not in the call")
+        if all(item["result"] == "failed" for item in items):
+            notes.append("failed")
+        listed.append(action + (f" {code(name)}" if name else "") + (f" ({', '.join(notes)})" if notes else ""))
+    return listed
+
+
 _CONFIG_CHANGED = "Changed files that control capture"
 
 
@@ -3122,6 +3203,11 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             w(f"  {_INSTALLED}: {', '.join(shown)}{more}\n")
         for label, items, more in _dependency_lines(finding, inert):
             w(f"  {label}: {items}{f' (+{more} more)' if more else ''}\n")
+        submitted = _submitted(finding, inert)
+        if submitted:
+            shown = submitted[:_PATH_PREVIEW]
+            more = f" (+{len(submitted) - len(shown)} more)" if len(submitted) > len(shown) else ""
+            w(f"  {_FORGE_ACTIONS}: {', '.join(shown)}{more}\n")
         paths = _config_changed(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -3319,6 +3405,11 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             detail += f" {_INSTALLED}: {shown}{more}"
         for label, items, more in _dependency_lines(finding, lambda text: f"`{_code_cell(text)}`"):
             detail += f" {label}: {items}{f' +{more} more' if more else ''}"
+        submitted = _submitted(finding, lambda text: f"`{_code_cell(text)}`")
+        if submitted:
+            shown = ", ".join(submitted[:_PATH_PREVIEW])
+            more = f" +{len(submitted) - _PATH_PREVIEW} more" if len(submitted) > _PATH_PREVIEW else ""
+            detail += f" {_FORGE_ACTIONS}: {shown}{more}"
         paths = _config_changed(finding)
         if paths:
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
