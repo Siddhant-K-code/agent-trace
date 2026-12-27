@@ -622,6 +622,20 @@ class TestDeviceSignIn(LoginCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.saved()["key_id"], "k" * 128)
 
+    def test_refuses_a_key_from_sign_in_that_push_would_not_send(self):
+        code, out, err = self.login(
+            start_echo(self, sign_in=True, status=200, token={"access_token": "ast_short1"}), "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: the collector's key is shorter than 16 characters, which push does not send.", err)
+        self.assertIn("The collector may have made a key for this sign-in; if it lists one, revoke it there.", err)
+        self.assertNotIn(("GET", "/sessions", True), self.requests)
+        self.assertFalse(self.push.exists())
+        # A key of 16 characters is long enough.
+        key = "ast_" + "k" * 12
+        code, out, err = self.login(start_echo(self, sign_in=True, status=200, token={"access_token": key}), "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.saved()["key"], key)
+
     def test_says_what_happened_to_the_key_sign_in_made(self):
         for status, message in (
             (401, "The collector refused the key it made for this sign-in; if it still lists it, revoke it there."),

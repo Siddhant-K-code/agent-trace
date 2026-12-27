@@ -47,8 +47,10 @@ import random
 import re
 import secrets
 import socket
+import stat
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -182,6 +184,14 @@ _COUNT_META = frozenset({"tool_calls", "llm_requests", "errors", "total_tokens",
 # session's source is the transcript's path, and log_decision's reason is the
 # agent's own words. They go only as a short label.
 LABEL_KEYS = frozenset({"source", "reason", "stop_reason", "status"})
+# The code points with the Unicode White_Space property, as collector-contract.md
+# lists them for a tenant_id a receiver may refuse.
+_WHITE_SPACE = frozenset(
+    [chr(code) for code in range(0x09, 0x0E)]
+    + [" ", "\x85", "\xa0", "\u1680"]
+    + [chr(code) for code in range(0x2000, 0x200B)]
+    + ["\u2028", "\u2029", "\u202f", "\u205f", "\u3000"]
+)
 _LABEL = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _OWN_LABELS = frozenset({IMPLICIT_SESSION_SOURCE})  # "no session-start"
 # Session fields the metadata tier leaves out: they can carry content or
@@ -399,6 +409,13 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
     settings = Settings()
     path = push_file()
     try:
+        # As login --status: the folder, not only push.json, must be this user's own.
+        folder_is_link = stat.S_ISLNK(os.lstat(path.parent).st_mode)
+    except OSError:
+        folder_is_link = False
+    if folder_is_link:
+        raise PushError(f"refusing to read a symlinked {inert(path.parent)}")
+    try:
         data = read_push_file(path)
     except LoginError as exc:
         raise PushError(str(exc)) from None
@@ -481,6 +498,20 @@ def _omit_value(value: object) -> object:
     if isinstance(value, list):
         return []
     return "[OMITTED]"
+
+
+def refusable_tenant_id(value: str) -> bool:
+    """Whether a receiver may refuse *value* as a tenant_id (collector-contract.md).
+
+    That is more than 256 code points, a character of general category Cc,
+    or only White_Space characters, all in the value as sent: unlike
+    store.validate_tenant_id, nothing is stripped first. "" is no tenant.
+    """
+    return value != "" and (
+        len(value) > 256
+        or any(unicodedata.category(char) == "Cc" for char in value)
+        or all(char in _WHITE_SPACE for char in value)
+    )
 
 
 def meta_as_written(store: TraceStore, session_id: str) -> dict:
@@ -570,6 +601,9 @@ def metadata_tier_event(record: dict, seq: int, session_id: str, tenant_id: str,
     data = record.get("data")
     data = data if isinstance(data, dict) else {}
     sent, _changed = metadata_only_data(data)
+    # log_decision's reason is the agent's own words even when it is one word.
+    if record.get("event_type") == EventType.DECISION.value and isinstance(sent.get("reason"), str) and sent["reason"]:
+        sent["reason"] = "[OMITTED]"
     for name, value in list(sent.items()):
         if name in ("read", "hook_config"):
             continue
@@ -677,6 +711,10 @@ def _send_line(text: str, number: int, session_id: str, tenant_id: str, omitted:
         raise _Unreadable(f"line {number} of events.ndjson names another session")
     if usable_time(record.get("timestamp")) is None:
         raise _Unreadable(f"line {number} of events.ndjson has no usable timestamp")
+    event_id = record.get("event_id")
+    if not isinstance(event_id, str) or not event_id:
+        # The contract: a client does not send a line without event_id.
+        raise _Unreadable(f"line {number} of events.ndjson has no event_id")
     try:
         return metadata_tier_event(record, number, session_id, tenant_id, omitted)
     except (TypeError, ValueError) as exc:
@@ -691,14 +729,18 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
     when it was opened, so only the lines to send are held, not the file.
     A blank line keeps its number, so ``seq`` stays the line number. Raises
     _Unreadable when a line is not an event this version can read, names
-    another session, or has no usable timestamp: the collector would refuse
-    it, and the counts could never match.
+    another session, or has no usable timestamp or ``event_id``, or when the
+    session's tenant_id is one a receiver may refuse: the collector contract
+    says a client does not send those, and the counts could never match.
     """
     session_id = meta.session_id
     if not _CONTRACT_SESSION_ID.fullmatch(session_id):
         raise _Unreadable("its ID is not one the collector contract accepts")
     omitted: Counter = Counter()
     body = metadata_tier_meta(meta, omitted, meta_as_written(store, session_id))
+    if body.get("tenant_id") and refusable_tenant_id(body["tenant_id"]):
+        # The contract: a client does not send a tenant_id a receiver may refuse.
+        raise _Unreadable("its tenant_id is not one the collector contract accepts")
     # Each line names the session's tenant as the body sends it, or none.
     tenant_id = body.get("tenant_id", "")
     lines: list[Line] = []

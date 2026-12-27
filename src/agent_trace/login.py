@@ -65,7 +65,8 @@ CONSENT_NOTICE = (
     "stop_reason, reason, status, duration_ms, agent_id, agent_type, agent_name, "
     "child_session_id, child_link, token_usage, input_tokens, output_tokens and total_tokens. "
     "Of those, source, reason, stop_reason and status go only as a short label such as "
-    "end_turn, and other text as [OMITTED]; one that holds an object sends its key names, with "
+    "end_turn, other text as [OMITTED], and a decision's reason as [OMITTED]; one that holds "
+    "an object sends its key names, with "
     "each value by the rule below, and one that holds a list sends it empty. Anywhere else, a "
     "number, true, false or null goes as recorded, text as [OMITTED], an object as its key "
     "names and a list empty. The session's command, tickets, team and workspace stay here. "
@@ -559,6 +560,10 @@ def _key_answer(answer: _Answer) -> tuple[str, str]:
     key = document.get("access_token")
     if not isinstance(key, str) or not _SIGN_IN_KEY.fullmatch(key):
         raise LoginError("the collector's key answer has no usable access_token")
+    if len(key) < KEY_MIN_LENGTH:
+        raise LoginError(
+            f"the collector's key is shorter than {KEY_MIN_LENGTH} characters, which push does not send"
+        )
     token_type = document.get("token_type")
     if not isinstance(token_type, str) or token_type.lower() != "bearer":
         raise LoginError("the collector's key answer is not a Bearer key")

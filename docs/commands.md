@@ -1271,7 +1271,9 @@ reads the key from standard input instead and skips sign-in. A key is never
 taken as a flag value, which would leave it in the shell history. A typed or
 piped key is 16 to 4096 printable ASCII characters without spaces: `push`
 does not send a shorter one, so `login` does not save one, and says to get a
-longer key from the collector.
+longer key from the collector. A key from sign-in shorter than 16 characters
+stops `login` the same way: it saves nothing, and says the collector may
+have made a key.
 
 `login` then checks the key once with `GET /sessions`, and stops with the
 collector's answer if it is not `200`. Those are the only requests it makes.
@@ -1468,7 +1470,9 @@ counted apart.
   `reason`, `stop_reason` and `status` go only as a short label: up to 64
   letters, digits, `_`, `.`, `:` or `-`, such as `end_turn`, or
   `no session-start`. Other text there becomes `[OMITTED]`, so an imported
-  session's transcript path and the reason given to `log_decision` stay here.
+  session's transcript path stays here, and a `decision` event's `reason`,
+  the words given to `log_decision`, goes as `[OMITTED]` even when it is one
+  word.
   One of these keys that holds an object sends its key names, with each value
   by the rule below, and one that holds a list sends it empty, so no text
   below a kept key leaves. Every value in `read`
@@ -1511,10 +1515,16 @@ file again: the hooks only append to it. `push` reads one session at a time.
 Only full lines go: bytes after the last line break, such as a line a hook
 is still writing, wait for the next run. A blank line keeps its number. A
 session with a line that is not an event `push` can read, that names another
-session or that has no usable timestamp is not sent, and `push` names the
-line. The ledger, `push-ledger.json` in the trace store, keeps the confirmed
-`seq` for each endpoint and session; [push-files.md](push-files.md) has its
-format.
+session, that has no usable timestamp, or whose `event_id` is missing, empty
+or not a string is not sent, and `push` names the line. Nor is a session
+whose `tenant_id`, as written, is one a receiver may refuse under the
+[contract](collector-contract.md#bodies-and-lines-a-receiver-may-refuse):
+more than 256 code points, one with a control character (category Cc), or
+only white space. `push` sends nothing of such a session, so no collector
+refuses it; each run names it with the reason (`not sent: ...`) and exits 1
+until the file is fixed. The ledger, `push-ledger.json` in the trace store,
+keeps the confirmed `seq` for each endpoint and session;
+[push-files.md](push-files.md) has its format.
 
 **Retries.**
 
@@ -1592,10 +1602,11 @@ block of `key: value` lines with the URL on the `endpoint:` line (YAML),
 and a YAML file with an explicit `? key`. `push:` with nothing, `null`, `~`
 or `{}` after it names no endpoint.
 
-`push` reads `push.json` as `login --status` does: a symlinked `push.json`,
-or one that is not a regular file, such as a FIFO or a directory, stops it at
-once, with exit 1, and so does a saved endpoint that `login --endpoint` would
-not take, such as one over 2048 characters.
+`push` reads `push.json` as `login --status` does: a symlinked
+`~/.agent-strace` or `push.json`, or a `push.json` that is not a regular
+file, such as a FIFO or a directory, stops it at once, with exit 1, and so
+does a saved endpoint that `login --endpoint` would not take, such as one
+over 2048 characters.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
 streaming. Without a key in `push.json` it makes no network request, and a
