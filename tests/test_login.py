@@ -520,6 +520,23 @@ class TestDeviceSignIn(LoginCase):
         self.assertIn("HTTP 429 rate_limited (request ID req-429); trying again in 600 s.", err)
         self.assert_key_kept_private(self.saved()["key"], out, err)
 
+    def test_a_sleep_that_overruns_the_expiry_stops_without_a_poll(self):
+        receiver, url = self.fake_receiver("no-expiry")
+
+        def on_sleep(number, seconds):
+            if number == 2:
+                return 1000  # the machine slept, and the wait ended at 1005 s
+            return None
+
+        fake = FakeTime(receiver, on_sleep)
+        code, out, err = self.login(url, "--yes", clock=fake.clock())
+        self.assertEqual(code, 1)
+        self.assertIn("Error: the code expired before it was approved; run agent-strace login again.", err)
+        # The poll at 5 s, and none after the code expired.
+        self.assertEqual(fake.sleeps, [5, 5])
+        self.assertEqual(self.requests.count(("POST", "/auth/token", False)), 1)
+        self.assertFalse(self.push.exists())
+
     def test_ctrl_c_while_waiting(self):
         receiver, url = self.fake_receiver()
 
