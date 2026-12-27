@@ -22,7 +22,8 @@ stay as they are. No file content is copied or stored.
 
 A hook runs outside the agent's sandbox. The repository's own git config can
 name commands that git would run here, such as a clean filter, and the agent can
-write that file. A repository that does so is ``unsupported``.
+write that file. A repository that does so is ``unsupported``. The config is read
+once, and the capture runs on that copy, so a later change to it has no effect.
 
 A capture runs on the agent's critical path. It never raises, and it gives up
 after ``TIME_LIMIT`` seconds.
@@ -81,12 +82,18 @@ _REPOSITORY_ENV = frozenset({
     "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",  # the only file "git config" reads, while other commands ignore it
 })
+_LIST_SETTINGS = ("config", "--show-scope", "--includes", "--list", "-z")
 # Settings that name a command the capture could run: filters, the extensions
 # that Git LFS runs in its own filter, and the hooks Git 2.54 reads from the
-# config, which core.hooksPath does not turn off.
-_COMMAND_SETTINGS = (
-    "config", "--show-scope", "-z", "--get-regexp",
-    r"^(filter\..*\.(clean|process)|lfs\.extension\..*\.clean|hook\..*\.(command|event))$",
+# config, which core.hooksPath does not turn off. Git joins the settings of a
+# hook by name, so each one can make a command from another file run.
+_COMMAND_SETTING = re.compile(
+    rb"filter\..*\.(?:clean|process)|lfs\.extension\..*\.clean|hook\..*\.(?:command|event|enabled)", re.DOTALL,
+)
+# Settings that the snapshot leaves out: files to include, whose settings are
+# already in the list, and where the files of the repository are.
+_LOCATION_SETTING = re.compile(
+    rb"include\.path|includeif\..*\.path|core\.(?:bare|worktree)|extensions\.(?:worktreeconfig|refstorage)", re.DOTALL,
 )
 _USER_SCOPES = frozenset({b"system", b"global", b"command"})
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -269,9 +276,6 @@ def _capture(directory: Path, trace_dir: Path, deadline: float) -> dict[str, Any
         git = _Git(str(found), Path(temporary), deadline)
         root, base = git.open()
         traces = _inside(root, trace_dir)
-        # No setting matches: exit 1. Git before 2.26 has no --show-scope: exit 129.
-        if _names_a_command(git.run(*_COMMAND_SETTINGS, statuses={1: "", 129: UNSUPPORTED})):
-            raise _Unavailable(UNSUPPORTED)
         if _HIDDEN_ENTRY.search(git.run("ls-files", "-s", "-v")):
             raise _Unavailable(UNSUPPORTED)
 
@@ -301,18 +305,49 @@ def _capture(directory: Path, trace_dir: Path, deadline: float) -> dict[str, Any
     return {"base": base, "tree": tree, "files": files}
 
 
-def _names_a_command(settings: bytes) -> bool:
-    """Return True when the repository's own config names a command the capture could run."""
-    fields = settings.split(b"\0")
-    hooks = index_event = False
+def _settings(listed: bytes) -> list[tuple[bytes, bytes, bytes | None]]:
+    """Read ``config --show-scope --list -z`` output into scopes, keys and values."""
+    fields = listed.split(b"\0")
+    settings = []
     for scope, setting in zip(fields[::2], fields[1::2]):
-        key, _, value = setting.partition(b"\n")
+        key, separator, value = setting.partition(b"\n")
+        settings.append((scope, key, value if separator else None))  # None: "key" without "=", which means true
+    return settings
+
+
+def _names_a_command(settings: Sequence[tuple[bytes, bytes, bytes | None]]) -> bool:
+    """Return True when the repository's own config names a command the capture could run."""
+    hooks = index_event = False
+    for scope, key, value in settings:
+        if _COMMAND_SETTING.fullmatch(key) is None:
+            continue
         index_event = index_event or value == b"post-index-change"  # the only event a capture causes
-        if scope not in _USER_SCOPES and not key.endswith(b".event"):
+        if scope not in _USER_SCOPES:
             if not key.startswith(b"hook."):
                 return True
             hooks = True
     return hooks and index_event
+
+
+def _config_file(settings: Sequence[tuple[bytes, bytes, bytes | None]]) -> bytes:
+    """Return a config file with the same settings, in the same order."""
+    lines = []
+    for scope, key, value in settings:
+        # Git reads the "command" scope from the environment again. It reads
+        # the format of a repository only from the repository's own config.
+        if scope == b"command" or _LOCATION_SETTING.fullmatch(key) or (
+            scope in _USER_SCOPES and key.startswith((b"extensions.", b"core.repositoryformatversion"))
+        ):
+            continue
+        section, _, rest = key.partition(b".")
+        subsection, dot, name = rest.rpartition(b".")
+        header = section + (b' "' + _escaped(subsection) + b'"' if dot else b"")
+        lines.append(b"[" + header + b"]\n\t" + name + (b"" if value is None else b' = "' + _escaped(value) + b'"'))
+    return b"\n".join(lines) + b"\n"
+
+
+def _escaped(value: bytes) -> bytes:
+    return value.replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n")
 
 
 def _object_id(value: bytes) -> str:
@@ -381,7 +416,7 @@ def _file_entries(raw: bytes) -> list[dict[str, Any]]:
 
 
 class _Git:
-    """Run git on a temporary index, until the deadline."""
+    """Run git on a temporary index and a snapshot of the config, until the deadline."""
 
     def __init__(self, directory: str, temporary: Path, deadline: float) -> None:
         self._directory = directory
@@ -401,13 +436,14 @@ class _Git:
         self._env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="none")
 
     def open(self) -> tuple[str, str]:
-        """Copy the index and return the repository's root and HEAD commit."""
+        """Copy the index and the config, and return the repository's root and HEAD commit."""
         lines = self.run(
             "rev-parse", "--show-toplevel", "--git-path", "index", "--git-path", "objects",
+            "--git-path", "info/attributes", "--git-path", "info/exclude",
         ).decode("utf-8", "surrogateescape").splitlines()
-        if len(lines) != 3:
+        if len(lines) != 5:
             raise _Unavailable(UNSUPPORTED)
-        root, index, objects = lines
+        root, index, objects, attributes, exclude = lines
         try:
             base = _object_id(self.run("rev-parse", "--verify", "--quiet", "HEAD^{commit}").strip())
         except _Unavailable as exc:
@@ -416,19 +452,36 @@ class _Git:
         if not os.path.samefile(root, self._directory):  # core.worktree
             raise _Unavailable(UNSUPPORTED)
         self._directory = root
-        copied = self._temporary / "index"
-        try:
-            # copy2 keeps the index's time. Git uses it to tell which entries
-            # may have changed in the same second as the index was written.
-            shutil.copy2(os.path.join(root, index), copied)
-        except FileNotFoundError:
-            pass
-        database = self._temporary / "objects"
-        (database / "info").mkdir(parents=True)
-        (database / "info" / "alternates").write_bytes(
+        # Git before 2.26 has no --show-scope: exit 129.
+        settings = _settings(self.run(*_LIST_SETTINGS, statuses={129: UNSUPPORTED}))
+        if _names_a_command(settings):
+            raise _Unavailable(UNSUPPORTED)
+
+        # Every later command uses this directory in place of ".git".
+        snapshot = self._temporary / "git"
+        for name in ("info", "objects/info", "refs"):
+            (snapshot / name).mkdir(parents=True)
+        (snapshot / "HEAD").write_bytes(base.encode("ascii") + b"\n")
+        # The user's settings are in it too: an "includeIf" on the path of the
+        # repository would not match this directory.
+        (snapshot / "config").write_bytes(_config_file(settings))
+        index = os.path.join(root, index)
+        copies = {index: "index", attributes: "info/attributes", exclude: "info/exclude"}
+        for shared in Path(index).parent.glob("sharedindex.*"):  # the rest of a split index
+            copies[str(shared)] = shared.name
+        for source, name in copies.items():
+            try:
+                # copy2 keeps the index's time. Git uses it to tell which entries
+                # may have changed in the same second as the index was written.
+                shutil.copy2(os.path.join(root, source), snapshot / name)
+            except FileNotFoundError:
+                pass
+        (snapshot / "objects" / "info" / "alternates").write_bytes(
             os.fsencode(os.path.abspath(os.path.join(root, objects))) + b"\n"
         )
-        self._env.update(GIT_INDEX_FILE=str(copied), GIT_OBJECT_DIRECTORY=str(database))
+        self._env.update(
+            GIT_DIR=str(snapshot), GIT_WORK_TREE=root, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+        )
         return root, base
 
     def run(self, *args: str, stdin: bytes | None = None, statuses: Mapping[int, str] | None = None) -> bytes:

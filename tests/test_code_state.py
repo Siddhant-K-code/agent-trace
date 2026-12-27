@@ -194,6 +194,54 @@ class TestCapture(RepoCase):
         self.assertEqual(state["tree"], self.commit_all_tree())
         self.assertEqual(self.git("cat-file", "blob", ":b.up"), "SHOUT")
 
+    def test_the_config_is_copied_with_the_same_meaning(self):
+        self.git("config", "a.plain", "x")
+        self.git("config", "a.B c\"d\\e.f.key", ' lead "q" \\ # ; \t end\r\nline ')
+        self.git("config", "--add", "a.plain", "é")
+        with (self.repo / ".git" / "config").open("a", encoding="utf-8") as file:
+            file.write("[a]\n\tnovalue\n\tempty =\n[a \"\"]\n\tkey = 1\n")
+        listed = ["git", *code_state._LIST_SETTINGS]
+        settings = code_state._settings(subprocess.run(listed, cwd=self.repo, capture_output=True, check=True).stdout)
+        copy = self.tmp / "copy"
+        copy.write_bytes(code_state._config_file(settings))
+        copied = code_state._settings(
+            subprocess.run([*listed, "--file", str(copy)], cwd=self.tmp, capture_output=True, check=True).stdout
+        )
+        self.assertEqual([setting[1:] for setting in copied],
+                         [setting[1:] for setting in settings if setting[1] != b"core.bare"])
+        self.assertIn((b"a.novalue", None), [setting[1:] for setting in copied])
+
+    def test_settings_for_the_path_of_the_repository_apply(self):
+        # The user's config, on a condition that a copy elsewhere does not meet.
+        included = self.tmp / "work.gitconfig"
+        self.git("config", "--file", str(included), "filter.upper.clean", "tr a-z A-Z")
+        self.user_config(f"includeIf.gitdir:{self.repo.as_posix()}/.path", str(included))
+        self.write(".git/info/attributes", "*.up filter=upper\n")
+        self.write(".git/info/exclude", "*.log\n")
+        self.write("b.up", "shout\n")
+        self.write("run.log", "ignored\n")
+        state = self.capture()
+        self.assertEqual([entry["path"] for entry in state["files"]], ["b.up"])
+        self.assertEqual(state["tree"], self.commit_all_tree())
+        self.assertEqual(self.git("cat-file", "blob", ":b.up"), "SHOUT")
+
+    def test_a_split_index_and_sha256(self):
+        self.git("update-index", "--split-index")
+        self.assertTrue(list((self.repo / ".git").glob("sharedindex.*")))
+        self.write("price.py", "PRICE = 4\n")
+        self.git("add", "price.py")
+        self.write("new.py", "n\n")
+        state = self.capture()
+        self.assertEqual(len(state["files"]), 2)
+        self.assertEqual(state["tree"], self.commit_all_tree())
+        other = self.tmp / "sha256"
+        self.git("init", "-q", "--object-format=sha256", str(other))
+        self.git("commit", "-q", "--allow-empty", "-m", "x", cwd=other)
+        (other / "a.py").write_text("a\n")
+        state = self.capture(other)
+        self.git("add", "-A", cwd=other)
+        self.assertEqual(state["tree"], self.git("write-tree", cwd=other))
+
     def test_a_sensitive_file_has_no_blob(self):
         self.write(".env.local", "KEY=1\n")
         self.write("deploy/prod.key", "k\n")
@@ -355,11 +403,57 @@ class TestUnavailable(RepoCase):
         self.user_config("hook.a.event", "post-index-change")
         self.assertUnavailable("unsupported", self.capture())
         self.git("config", "--unset", "hook.a.command")
+        self.user_config("hook.a.command", "cat")
         self.assertIn("tree", self.capture())
+        # A hook command from the user's config, turned on by the repository's.
+        self.user_config("hook.a.enabled", "false")
+        self.git("config", "hook.a.enabled", "true")
+        self.assertUnavailable("unsupported", self.capture())
+        self.git("config", "--unset", "hook.a.enabled")
+        self.assertIn("tree", self.capture())
+        self.git("config", "--global", "--unset", "hook.a.event")
+        self.git("config", "hook.a.event", "post-index-change")
+        self.assertUnavailable("unsupported", self.capture())
+
+    def change_config_after_it_is_read(self, change):
+        """Return the state of a capture during which *change* runs, after the config is read."""
+        original = code_state._settings
+
+        def read(listed):
+            change()
+            return original(listed)
+
+        with patch.object(code_state, "_settings", side_effect=read) as settings:
+            state = self.capture()
+        settings.assert_called_once()
+        return state
+
+    def test_a_command_added_after_the_config_is_read_is_not_run(self):
+        ran = self.tmp / "ran"
+        command = f"touch '{ran.as_posix()}'; cat"
+        included = self.tmp / "included"
+        included.write_text("")
+        self.write(".gitattributes", "* filter=a\n")
+        self.write("price.py", "PRICE = 4\n")
+        expected = self.commit_all_tree()
+        self.git("config", "include.path", str(included))
+        self.git("config", "includeIf.gitdir:**.path", str(included))
+        for name, change in {
+            "config": lambda: self.git("config", "filter.a.clean", command),
+            "include": lambda: self.git("config", "--file", str(included), "filter.a.clean", command),
+        }.items():
+            with self.subTest(name):
+                state = self.change_config_after_it_is_read(change)
+                self.assertEqual(state["tree"], expected)
+                self.assertFalse(ran.exists())
+                self.assertUnavailable("unsupported", self.capture())
+                included.write_text("")
+                if name == "config":
+                    self.git("config", "--remove-section", "filter.a")
 
     def test_git_that_cannot_tell_whose_setting_it_is(self):
-        old = tuple(arg.replace("--show-scope", "--no-such-option") for arg in code_state._COMMAND_SETTINGS)
-        with patch.object(code_state, "_COMMAND_SETTINGS", old):
+        old = tuple(arg.replace("--show-scope", "--no-such-option") for arg in code_state._LIST_SETTINGS)
+        with patch.object(code_state, "_LIST_SETTINGS", old):
             self.assertUnavailable("unsupported", self.capture())
 
     def test_a_partial_clone_does_not_fetch(self):
