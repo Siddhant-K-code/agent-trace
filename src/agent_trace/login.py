@@ -63,9 +63,12 @@ CONSENT_NOTICE = (
     "permission_mode, redaction, tool_name, tool_use_id, turn_id, hook_event, hook_event_name, "
     "stop_reason, reason, status, duration_ms, agent_id, agent_type, agent_name, "
     "child_session_id, child_link, token_usage, input_tokens, output_tokens and total_tokens. "
-    "Anywhere else, a number, true, false or null goes as recorded, text as [OMITTED], an "
-    "object as its key names and a list empty. The session's command, tickets, team and "
-    "workspace stay here. agent-strace push --dry-run --show prints what would be sent."
+    "Of those, source, reason, stop_reason and status go only as a short label such as "
+    "end_turn, and other text as [OMITTED]; one that holds an object sends its key names, with "
+    "each value by the rule below, and one that holds a list sends it empty. Anywhere else, a "
+    "number, true, false or null goes as recorded, text as [OMITTED], an object as its key "
+    "names and a list empty. The session's command, tickets, team and workspace stay here. "
+    "agent-strace push --dry-run --show prints what would be sent."
 )
 
 PUSH_FILE_NAME = "push.json"

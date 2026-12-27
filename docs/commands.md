@@ -1388,11 +1388,16 @@ counted apart.
   `ended_at`, `agent_name`, `tool_calls`, `llm_requests`, `errors`,
   `total_tokens`, `total_duration_ms`, `parent_session_id`,
   `parent_event_id`, `depth`, `trace_id`, `parent_span_id`, `trace_flags`,
-  `redacted`, `tenant_id` and `conversation_id`, as recorded. In
+  `redacted`, `tenant_id` and `conversation_id`, as recorded, when each has
+  its own type: a string for the IDs, `agent_name`, `tenant_id` and
+  `trace_flags`, a whole number for the counts and `depth`, `true` or `false`
+  for `redacted`, and a finite number for the times and the duration. A
+  value of another type, or NaN, is left out. In
   `attribution`, `agent_provider` and `agent_version` go as recorded when
   they are strings, and every other value goes by the rule below: the working
   directory, the OS user and the git author become `[OMITTED]`, and a number
-  such as a process ID goes as recorded. `command`, `tickets`, `team`,
+  such as a process ID goes as recorded, with NaN or an infinity as `null`.
+  `command`, `tickets`, `team`,
   `workspace_id` and fields this version does not know are left out.
 - Of each event, for `POST /events`: `event_type`, `timestamp`, `event_id`,
   `parent_id`, `duration_ms` and `redacted`, the session's `session_id` and
@@ -1402,7 +1407,14 @@ counted apart.
   `hook_event`, `hook_event_name`, `stop_reason`, `reason`, `status`,
   `duration_ms`, `agent_id`, `agent_type`, `agent_name`, `child_session_id`,
   `child_link`, `token_usage`, `input_tokens`, `output_tokens` and
-  `total_tokens`, with `capture: "metadata-only"` added. Every value in `read`
+  `total_tokens`, with `capture: "metadata-only"` added. Of those, `source`,
+  `reason`, `stop_reason` and `status` go only as a short label: up to 64
+  letters, digits, `_`, `.`, `:` or `-`, such as `end_turn`, or
+  `no session-start`. Other text there becomes `[OMITTED]`, so an imported
+  session's transcript path and the reason given to `log_decision` stay here.
+  One of these keys that holds an object sends its key names, with each value
+  by the rule below, and one that holds a list sends it empty, so no text
+  below a kept key leaves. Every value in `read`
   and in each `hook_config` file goes by the rule below, so `read` keeps its
   numbers and the `summary` flag, and a hook settings file keeps whether an
   agent-strace hook is in it. `read.sha256` is left out, since a hash can
@@ -1519,13 +1531,14 @@ not one in each session's project, and only when neither `--endpoint` nor
 `AGENT_STRACE_PUSH_ENDPOINT` is set. A config file there that it cannot read
 stops it before any request, since it could name another collector. So does
 one that is not valid JSON, or whose `push` is not an object (JSON) or a
-block of `key: value` lines with the URL on the `endpoint:` line (YAML).
-`push:` with nothing, `null`, `~` or `{}` after it names no endpoint.
+block of `key: value` lines with the URL on the `endpoint:` line (YAML),
+and a YAML file with an explicit `? key`. `push:` with nothing, `null`, `~`
+or `{}` after it names no endpoint.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
 streaming. Without a key in `push.json` it makes no network request, and a
-key shorter than 16 characters, which `login` does not get from a collector,
-stops it the same way. Text from
+key shorter than 16 characters stops it the same way: `push` does not send
+one, so get a longer key from the collector, then run `login` again. Text from
 the collector that `push` shows is one line of at most 200 characters, with
 the key and any text in a key's shape as `[redacted]`, and `push` never
 prints the key. The ledger keeps a collector's error code only when it is a

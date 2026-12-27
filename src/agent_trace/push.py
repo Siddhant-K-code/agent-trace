@@ -20,8 +20,12 @@ version of the rules that prepared the lines. The next run resumes from it.
 docs/push-files.md documents its format and the format of push.json.
 
 Only the metadata tier exists: each event's ``data`` goes through
-``hooks.metadata_only_data``, ``read.sha256`` and each ``hook_config`` file's
-path and digest are dropped, and the session's
+``hooks.metadata_only_data``. Below a key it keeps, only key names, numbers,
+booleans and null go as recorded: an object keeps its key names, a list goes
+empty, and ``source``, ``reason``, ``stop_reason`` and ``status`` go only as a
+short label, so a transcript's path or an agent's own reason stays here.
+``read.sha256`` and each ``hook_config`` file's path and digest are dropped.
+The session's kept fields go only with their own types, and its
 ``command``, ``tickets``, ``team`` and ``workspace_id`` are left out. Local
 files are never changed.
 
@@ -37,6 +41,7 @@ import contextlib
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import re
@@ -58,7 +63,7 @@ try:
 except ImportError:  # a Python built without OpenSSL
     ssl = None  # type: ignore[assignment]
 
-from .audit import verify_chain_lines
+from .audit import ChainVerifier
 from .capture_settings import (
     _MAX_CONFIG_BYTES,
     _YAML_NULLS,
@@ -69,7 +74,7 @@ from .capture_settings import (
 )
 from .collector_client import validate_collector_endpoint
 from .fileutil import file_lock, write_atomic
-from .hooks import metadata_only_data
+from .hooks import IMPLICIT_SESSION_SOURCE, metadata_only_data
 from .http_post import no_redirect_opener
 from .inert import inert
 from .login import (
@@ -84,7 +89,15 @@ from .login import (
     redact,
     session_project,
 )
-from .models import EventType, SessionMeta, TraceEvent, extra_fields, usable_number, usable_time
+from .models import (
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    extra_fields,
+    usable_count,
+    usable_number,
+    usable_time,
+)
 from .server import CONTRACT_HEADER, CONTRACT_VERSION, REQUEST_ID_HEADER, request_id_from
 from .store import TraceStore, _read_event_record, default_trace_dir
 
@@ -140,9 +153,10 @@ PUBLIC_ERROR_CODES = frozenset({
     "rate_limited", "quota_exceeded", "internal_error", "not_implemented", "unavailable",
 })
 _PRINTABLE_KEY = re.compile(r"[!-~]{1,4096}")
-# The shortest key push sends. login's keys (ast_...) are 36 characters; a
-# short one is no key a collector issued, and as a secret to redact it would
-# turn common text such as "dev" into [redacted].
+# The shortest key push sends. The keys login gets by the device flow
+# (ast_...) are 36 characters. A short one, such as a collector's own
+# --auth-key, is too easy to guess, and as a secret to redact it would turn
+# common text such as "dev" into [redacted].
 MIN_KEY_LENGTH = 16
 # The JSON white space other than LF: a line of only these is blank.
 _BLANK = " \t\r"
@@ -154,6 +168,19 @@ KEPT_META_FIELDS = (
     "parent_session_id", "parent_event_id", "depth", "trace_id",
     "parent_span_id", "trace_flags", "redacted", "tenant_id", "conversation_id",
 )
+# Of the kept session fields, the strings and the counts. "redacted" is a
+# bool, and the rest (started_at, ended_at, total_duration_ms) are numbers.
+_TEXT_META = frozenset({
+    "session_id", "agent_name", "parent_session_id", "parent_event_id", "trace_id",
+    "parent_span_id", "trace_flags", "tenant_id", "conversation_id",
+})
+_COUNT_META = frozenset({"tool_calls", "llm_requests", "errors", "total_tokens", "depth"})
+# Data keys metadata_only_data keeps whose value can be free text: an imported
+# session's source is the transcript's path, and log_decision's reason is the
+# agent's own words. They go only as a short label.
+LABEL_KEYS = frozenset({"source", "reason", "stop_reason", "status"})
+_LABEL = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_OWN_LABELS = frozenset({IMPLICIT_SESSION_SOURCE})  # "no session-start"
 # Session fields the metadata tier leaves out: they can carry content or
 # identity.
 CLEARED_META_FIELDS = ("command", "tickets", "team", "workspace_id")
@@ -307,6 +334,8 @@ def config_endpoint(root: str | Path) -> tuple[str, str] | None:
             continue
         if line[:1] in ("{", "["):
             raise _config_problem(name, "is a YAML flow collection", block_hint)
+        if line[:1] == "?" and line[1:2] in ("", " ", "\t"):
+            raise _config_problem(name, "has an explicit ? key", block_hint)
         pair = yaml_pair(line.rstrip(" \t"))
         if pair is None or pair[0] != "push":
             continue
@@ -412,8 +441,9 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
         settings.problem = f"the key in {inert(path)} is not printable ASCII; run agent-strace login again"
     elif len(key) < MIN_KEY_LENGTH:
         settings.problem = (
-            f"the key in {inert(path)} is shorter than {MIN_KEY_LENGTH} characters; "
-            "run agent-strace login again"
+            f"the key in {inert(path)} is shorter than {MIN_KEY_LENGTH} characters, which "
+            "push does not send; get a longer key from the collector, then run agent-strace "
+            "login again"
         )
     elif not settings.endpoint:
         settings.problem = "no endpoint; run agent-strace login --endpoint URL"
@@ -452,16 +482,30 @@ def metadata_tier_meta(meta: SessionMeta, omitted: Counter) -> dict:
     """Return the session metadata the metadata tier sends, without contract fields.
 
     The fields in KEPT_META_FIELDS go as they are, without the empty ones
-    ``SessionMeta.to_json`` leaves out too. ``command``, ``tickets``, ``team``,
-    ``workspace_id`` and fields this version does not know are left out.
-    In ``attribution``, every string but ``agent_provider`` and
-    ``agent_version`` becomes ``[OMITTED]``. *omitted* counts each value
-    left out or replaced, by field.
+    ``SessionMeta.to_json`` leaves out too, when they have their type: a
+    string, a count, a bool for ``redacted``, and a finite number >= 0 for
+    the times and the duration. One of another type, or NaN, is left out.
+    ``command``, ``tickets``, ``team``, ``workspace_id`` and fields this
+    version does not know are left out. In ``attribution``, every string but
+    ``agent_provider`` and ``agent_version`` becomes ``[OMITTED]``, and NaN
+    or an infinity becomes null, as in an event line. *omitted* counts each
+    value left out or replaced, by field.
     """
     body: dict = {}
     for name in KEPT_META_FIELDS:
         value = getattr(meta, name, None)
         if value is None or value == "" or value == 0:
+            continue
+        if name in _TEXT_META:
+            usable = isinstance(value, str)
+        elif name in _COUNT_META:
+            usable = not isinstance(value, bool) and usable_count(value) == value
+        elif name == "redacted":
+            usable = isinstance(value, bool)
+        else:
+            usable = usable_number(value) is not None
+        if not usable:
+            omitted[name] += 1
             continue
         body[name] = value
     for name in CLEARED_META_FIELDS:
@@ -473,6 +517,9 @@ def metadata_tier_meta(meta: SessionMeta, omitted: Counter) -> dict:
         name = str(name)
         keep = name in KEPT_ATTRIBUTION_KEYS and isinstance(value, str)
         new = value if keep else _omit_value(value)
+        if isinstance(new, float) and not math.isfinite(new):
+            # Not JSON: the POST body would not parse.
+            new = None
         if new != value:
             omitted[f"attribution.{name}"] += 1
         kept[name] = new
@@ -488,14 +535,28 @@ def metadata_tier_event(record: dict, seq: int, session_id: str, tenant_id: str,
     """Return one local event line as the metadata tier sends it, with ``seq``.
 
     *record* is the decoded line. Its ``data`` goes through
-    metadata_only_data, then ``read.sha256`` is dropped and each
-    ``hook_config`` file keeps only its non-string values. ``prev_hash`` and
-    fields this version does not know are left out. *omitted* counts what
-    is left out or replaced, by field.
+    metadata_only_data. Below a key it keeps, every value goes by the omit
+    rule: an object keeps its key names, a list goes empty, and ``source``,
+    ``reason``, ``stop_reason`` and ``status`` go only as a short label.
+    ``read.sha256`` is dropped and each ``hook_config`` file keeps only its
+    non-string values. ``prev_hash`` and fields this version does not know
+    are left out. *omitted* counts what is left out or replaced, by field.
     """
     data = record.get("data")
     data = data if isinstance(data, dict) else {}
     sent, _changed = metadata_only_data(data)
+    for name, value in list(sent.items()):
+        if name in ("read", "hook_config"):
+            continue
+        # metadata_only_data keeps its keys' values whole; below them, every
+        # value goes by the omit rule, and a free-form string only as a label.
+        if isinstance(value, dict):
+            sent[name] = {str(k): _omit_value(v) for k, v in value.items()}
+        elif isinstance(value, list):
+            sent[name] = []
+        elif (name in LABEL_KEYS and isinstance(value, str) and value
+              and value not in _OWN_LABELS and not _LABEL.fullmatch(value)):
+            sent[name] = "[OMITTED]"
     read = sent.get("read")
     if isinstance(read, dict):
         # agent-strace writes numbers here and a summary flag of true. Any
@@ -581,50 +642,66 @@ def _meta_digest(body: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _send_line(text: str, number: int, session_id: str, tenant_id: str, omitted: Counter) -> str:
+    """Return line *number* of events.ndjson as the metadata tier sends it, or raise _Unreadable."""
+    record, problem = _read_event_record(text.rstrip("\r"))
+    if problem:
+        raise _Unreadable(f"line {number} of events.ndjson {problem}")
+    named = record.get("session_id")
+    if named not in (None, "", session_id):
+        raise _Unreadable(f"line {number} of events.ndjson names another session")
+    if usable_time(record.get("timestamp")) is None:
+        raise _Unreadable(f"line {number} of events.ndjson has no usable timestamp")
+    try:
+        return metadata_tier_event(record, number, session_id, tenant_id, omitted)
+    except (TypeError, ValueError) as exc:
+        raise _Unreadable(f"line {number} of events.ndjson cannot be sent: {inert(exc)}") from None
+
+
 def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionPlan:
     """Read one session and prepare what the metadata tier sends of it.
 
     Only full lines count: the bytes after the last LF can be a line a hook
-    is still writing. A blank line keeps its number, so ``seq`` stays the
-    line number. Raises _Unreadable when a line is not an event this version
-    can read, names another session, or has no usable timestamp: the
-    collector would refuse it, and the counts could never match.
+    is still writing. The file is read one line at a time, up to its size
+    when it was opened, so only the lines to send are held, not the file.
+    A blank line keeps its number, so ``seq`` stays the line number. Raises
+    _Unreadable when a line is not an event this version can read, names
+    another session, or has no usable timestamp: the collector would refuse
+    it, and the counts could never match.
     """
     session_id = meta.session_id
     if not _CONTRACT_SESSION_ID.fullmatch(session_id):
         raise _Unreadable("its ID is not one the collector contract accepts")
     omitted: Counter = Counter()
     body = metadata_tier_meta(meta, omitted)
-    try:
-        path = store._session_file(session_id, "events.ndjson", "event stream")
-        raw = path.read_bytes() if path.exists() else b""
-    except (OSError, ValueError) as exc:
-        raise _Unreadable(f"events.ndjson cannot be read: {inert(exc)}") from None
-    size = raw.rfind(b"\n") + 1
-    raw = raw[:size]
-    # agent-strace verify on the same bytes, split the way it splits them.
-    chain = verify_chain_lines([
-        line.decode("utf-8", "surrogateescape") for line in raw.splitlines() if line.strip()
-    ])
     tenant_id = meta.tenant_id if isinstance(meta.tenant_id, str) else ""
     lines: list[Line] = []
-    for number, chunk in enumerate(raw.split(b"\n")[:-1], start=1):
-        text = chunk.decode("utf-8", "surrogateescape")
-        if not text.strip(_BLANK):
-            continue
-        record, problem = _read_event_record(text.rstrip("\r"))
-        if problem:
-            raise _Unreadable(f"line {number} of events.ndjson {problem}")
-        named = record.get("session_id")
-        if named not in (None, "", session_id):
-            raise _Unreadable(f"line {number} of events.ndjson names another session")
-        if usable_time(record.get("timestamp")) is None:
-            raise _Unreadable(f"line {number} of events.ndjson has no usable timestamp")
-        try:
-            line = metadata_tier_event(record, number, session_id, tenant_id, omitted)
-        except (TypeError, ValueError) as exc:
-            raise _Unreadable(f"line {number} of events.ndjson cannot be sent: {inert(exc)}") from None
-        lines.append(Line(number, line))
+    chain = ChainVerifier()
+    size = 0
+    try:
+        path = store._session_file(session_id, "events.ndjson", "event stream")
+        with contextlib.ExitStack() as stack:
+            handle = stack.enter_context(path.open("rb")) if path.exists() else None
+            end = os.fstat(handle.fileno()).st_size if handle is not None else 0
+            number = 0
+            while size < end:
+                chunk = handle.readline(end - size)
+                if not chunk.endswith(b"\n"):
+                    break
+                size += len(chunk)
+                number += 1
+                # agent-strace verify on the same bytes, split the way it
+                # splits the whole file: splitlines also ends a line at CR.
+                for piece in chunk.splitlines():
+                    if piece.strip():
+                        chain.add(piece.decode("utf-8", "surrogateescape"))
+                text = chunk[:-1].decode("utf-8", "surrogateescape")
+                if not text.strip(_BLANK):
+                    continue
+                lines.append(Line(number, _send_line(text, number, session_id, tenant_id, omitted)))
+    except (OSError, ValueError) as exc:
+        raise _Unreadable(f"events.ndjson cannot be read: {inert(exc)}") from None
+    chain = chain.result()
     meta_sha256 = _meta_digest(body)
     body = {**body, "upload_tier": TIER_METADATA, "local_chain_ok": chain.ok}
     return SessionPlan(

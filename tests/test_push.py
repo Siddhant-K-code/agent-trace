@@ -20,6 +20,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -811,6 +812,14 @@ class TestWait(PushCase):
         self.assertEqual(code, 0, err)
         self.assert_stored_once(port, "sess-0001", 3)
 
+    def test_one_wait_over_the_limit_stops_the_run(self):
+        self.make_session("sess-0001", 3)
+        self.proxied(self.answer_first(1, unavailable(push.MAX_WAIT + 1)))
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.fake.sleeps, [])
+        self.assertIn(f"asks to wait {push.MAX_WAIT + 1} s. Nothing was lost", err)
+
     def test_waits_stop_at_the_run_limit(self):
         self.make_session("sess-0001", 3)
         self.proxied(self.answer_first(1000, unavailable(push.MAX_WAIT)))
@@ -1147,6 +1156,28 @@ class TestConfirmation(PushCase):
         self.assertIn("12 events confirmed (12 sent in this run)", out)
         self.assert_stored_once(proxy.upstream, "sess-0001", 12)
 
+    def test_a_lower_max_seq_with_the_same_count_resets_the_entry(self):
+        self.make_session("sess-0001", 4)
+        lowered = []
+
+        def decide(seen, _length):
+            # The final read of the second run: as many events, but up to a lower seq.
+            if seen.method == "GET" and lowered:
+                return ("rewrite", lambda r: rewrite_json(
+                    r, lambda d: {**d, "max_seq": d["max_seq"] - 1} if "max_seq" in d else d))
+            return "forward"
+
+        proxy, _port, _storage = self.proxied(decide)
+        self.assertEqual(self.run_push()[0], 0)
+        self.add_events("sess-0001", 2, start=100)
+        lowered.append(True)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("not uploaded: the collector has 6 events up to seq 5, and this machine has 6 "
+                      "up to seq 6; the next run sends the whole session again", out)
+        entry = self.entry(proxy.url, "sess-0001")
+        self.assertEqual((entry["status"], entry["confirmed_seq"], entry["confirmed_bytes"]), ("sending", 0, 0))
+
     def test_a_shortened_local_file_is_never_marked_uploaded(self):
         self.make_session("sess-0001", 10)
         proxy, _port, _storage = self.proxied(forward)
@@ -1277,6 +1308,214 @@ class TestMetadataTier(PushCase):
                     {"event_type": "session_start", "timestamp": NOW, "data": {"hook_config": value}},
                     1, "sess-0001", "", push.Counter())
                 self.assertEqual(json.loads(line)["data"]["hook_config"], sent)
+
+    def test_kept_keys_send_a_label_and_omit_what_is_below_them(self):
+        # import records the imported file's path in source; log_decision the agent's reason.
+        data = {"source": f"/Users/{MARKER}/.claude/projects/x.jsonl", "reason": f"because {MARKER} said so",
+                "stop_reason": "end_turn", "status": "failed", "tool_name": {"k": MARKER},
+                "token_usage": {"input_tokens": 3, "note": MARKER}, "model": [MARKER]}
+        line = push.metadata_tier_event({"event_type": "session_end", "timestamp": NOW, "data": data},
+                                        1, "sess-0001", "", push.Counter())
+        sent = json.loads(line)["data"]
+        self.assertNotIn(MARKER, line)
+        self.assertEqual((sent["source"], sent["reason"]), ("[OMITTED]", "[OMITTED]"))
+        self.assertEqual((sent["stop_reason"], sent["status"]), ("end_turn", "failed"))
+        self.assertEqual(sent["token_usage"], {"input_tokens": 3, "note": "[OMITTED]"})
+        self.assertEqual((sent["tool_name"], sent["model"]), ({"k": "[OMITTED]"}, []))
+
+    def test_a_label_is_short_and_plain(self):
+        for value, sent in (("startup", "startup"), ("resume", "resume"), ("no session-start", "no session-start"),
+                            ("tool:Bash.v2-x_1", "tool:Bash.v2-x_1"), ("a" * 64, "a" * 64),
+                            ("a" * 65, "[OMITTED]"), ("two words", "[OMITTED]"), ("/tmp/x", "[OMITTED]"),
+                            ("ok\n", "[OMITTED]"), ("", ""), (7, 7), (None, None), (True, True)):
+            for name in sorted(push.LABEL_KEYS):
+                with self.subTest(name=name, value=value):
+                    line = push.metadata_tier_event(
+                        {"event_type": "session_end", "timestamp": NOW, "data": {name: value}},
+                        1, "sess-0001", "", push.Counter())
+                    self.assertEqual(json.loads(line)["data"][name], sent)
+        # A key that is not a label key keeps its string as recorded.
+        line = push.metadata_tier_event(
+            {"event_type": "tool_call", "timestamp": NOW, "data": {"tool_name": "mcp__github two words"}},
+            1, "sess-0001", "", push.Counter())
+        self.assertEqual(json.loads(line)["data"]["tool_name"], "mcp__github two words")
+
+    def test_no_imported_path_or_decision_reason_leaves(self):
+        from agent_trace import decorator
+        from agent_trace.agent_transcript_import import import_transcript
+        from agent_trace.aw_session_import import import_aw_session
+        from agent_trace.claude_action_import import import_claude_action
+        from agent_trace.jsonl_import import import_jsonl
+
+        # Each importer records the file's path as data.source.
+        folder = self.root / "Users" / MARKER / "projects"
+        folder.mkdir(parents=True)
+
+        def lines(name, records):
+            path = folder / name
+            path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+            return path
+
+        def at(seconds):
+            return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(NOW + seconds)) + ".000Z"
+
+        import_jsonl(lines("claude.jsonl", [
+            {"type": "user", "sessionId": "claude-0001", "timestamp": at(0), "uuid": "u1",
+             "message": {"role": "user", "content": "hi"}},
+            {"type": "assistant", "sessionId": "claude-0001", "timestamp": at(1), "uuid": "u2",
+             "message": {"role": "assistant", "model": "claude-x", "content": [{"type": "text", "text": "ok"}],
+                         "usage": {"input_tokens": 3, "output_tokens": 1}}},
+        ]), store=self.store)
+        aw = folder / "aw_session.jsonl"
+        shutil.copy(REPO / "tests" / "fixtures" / "aw_session" / "claude_engine.jsonl", aw)
+        import_aw_session(aw, self.store)
+        action = folder / "execution.json"
+        action.write_text(json.dumps([
+            {"type": "system", "subtype": "init", "session_id": "action-0001", "cwd": self.project,
+             "model": "claude-x", "tools": [], "uuid": "u-init"},
+            {"type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "num_turns": 1,
+             "result": "Done", "session_id": "action-0001", "usage": {"input_tokens": 3, "output_tokens": 1}},
+        ]), encoding="utf-8")
+        import_claude_action(action, self.store)
+        import_transcript(lines("events.jsonl", [
+            {"type": "session.start", "timestamp": at(0), "data": {
+                "sessionId": "c0ffee00-0000-4000-8000-000000000001", "producer": "copilot-agent",
+                "copilotVersion": "1.0.107", "selectedModel": "m", "context": {"cwd": self.project}}},
+            {"type": "session.usage_record", "timestamp": at(1), "data": {"usage": {
+                "inputTokens": 3, "outputTokens": 1, "apiCallId": "a1", "duration": 9, "model": "m"}}},
+        ]), self.store, "copilot")
+        import_transcript(lines("rollout-2027-01-15T08-00-00-x.jsonl", [
+            {"type": "session_meta", "timestamp": at(0), "payload": {
+                "id": "019a0000-0000-7000-8000-000000000001", "cwd": self.project, "cli_version": "0.167.0",
+                "model_provider": "openai"}},
+            {"type": "event_msg", "timestamp": at(1), "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"total_tokens": 4},
+                "last_token_usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}}}},
+        ]), self.store, "codex")
+        # log_decision records the agent's own reason as data.reason.
+        decorator.start_session(name="agent", trace_dir=str(self.traces), redact=False)
+        decorator.log_decision("use_cache", reason=f"because {MARKER} said so")
+        decorator.end_session()
+
+        metas = self.store.list_sessions()
+        planted = {meta.session_id: [name for event in self.store.load_events(meta.session_id)
+                                     for name, value in event.data.items()
+                                     if name in ("source", "reason") and MARKER in json.dumps(value)]
+                   for meta in metas}
+        self.assertEqual(sorted(planted.values()), [["reason"]] + [["source"]] * 5)
+        fallback = login.project_fallback(self.store)
+        proxy, port, storage = self.proxied(forward)
+        self.save_login(proxy.url, projects={
+            login.session_project(meta, fallback): {"upload": True} for meta in metas})
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(f"Done: {len(metas)} uploaded", out)
+        wire = b"".join(seen.body for seen in proxy.seen)
+        self.assertIn(b'"source":"[OMITTED]"', wire)
+        self.assertNotIn(MARKER.encode(), wire)
+        self.assertNotIn(str(self.root).encode(), wire)
+        for path in storage.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(MARKER.encode(), path.read_bytes(), path)
+
+    def test_a_session_is_read_one_line_at_a_time(self):
+        self.make_session("sess-0001", 3)
+        path = self.events_path("sess-0001")
+        full = path.stat().st_size
+        with path.open("ab") as handle:
+            handle.write(b'{"event_type": "tool_call", "timest')  # a line a hook is still writing
+        meta = self.store.load_meta("sess-0001")
+        calls = []
+        real_open = Path.open
+
+        class OneLineAtATime:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def fileno(self):
+                return self.handle.fileno()
+
+            def readline(self, limit=-1):
+                calls.append(limit)
+                return self.handle.readline(limit)
+
+            def read(self, *args):
+                raise AssertionError("push read events.ndjson whole")
+
+        def opener(self, *args, **kwargs):
+            handle = real_open(self, *args, **kwargs)
+            return OneLineAtATime(handle) if self.name == "events.ndjson" else handle
+
+        with mock.patch.object(Path, "open", opener), \
+                mock.patch.object(Path, "read_bytes", side_effect=AssertionError("read_bytes")):
+            plan = push.plan_session(self.store, meta, self.project)
+        self.assertEqual((plan.count, plan.max_seq, plan.size, plan.chain_ok), (3, 3, full, True))
+        # Three full lines, then the line still being written, which ends the read.
+        self.assertEqual(len(calls), 4)
+
+    def test_the_chain_check_sees_the_lines_verify_sees(self):
+        from agent_trace.audit import verify_chain_lines
+
+        self.make_session("sess-0001", 3)
+        path = self.events_path("sess-0001")
+        good = path.read_bytes()
+        first, second, third = good.splitlines(keepends=True)
+        for name, raw in (("as written", good), ("a blank line", first + b"\n" + second + b" \t\n" + third),
+                          ("CRLF", good.replace(b"\n", b"\r\n")), ("a CR inside a line", first + b"{\r}\n" + third),
+                          ("a partial last line", good + b'{"event_type"'), ("no LF", first.rstrip(b"\n"))):
+            with self.subTest(name=name):
+                path.write_bytes(raw)
+                full = raw[:raw.rfind(b"\n") + 1]
+                # What push did before it read one line at a time.
+                expected = verify_chain_lines([line.decode("utf-8", "surrogateescape")
+                                               for line in full.splitlines() if line.strip()])
+                try:
+                    plan = push.plan_session(self.store, self.store.load_meta("sess-0001"), self.project)
+                except push._Unreadable:
+                    continue
+                self.assertEqual(plan.chain_ok, expected.ok)
+                self.assertEqual(plan.size, len(full))
+
+    def test_no_nan_leaves_in_a_session_body(self):
+        meta = SessionMeta(session_id="sess-0001", started_at=float("nan"), ended_at=float("inf"),
+                           total_duration_ms=-1.0, tenant_id="",
+                           attribution={"pid": float("nan"), "ppid": 7, "agent_version": "2.1.0"})
+        omitted = push.Counter()
+        body = push.metadata_tier_meta(meta, omitted)
+        json.dumps(body, allow_nan=False)
+        self.assertEqual(body, {"session_id": "sess-0001",
+                                "attribution": {"pid": None, "ppid": 7, "agent_version": "2.1.0"}})
+        self.assertEqual(omitted, push.Counter({"started_at": 1, "ended_at": 1, "total_duration_ms": 1,
+                                                "attribution.pid": 1}))
+
+    def test_kept_session_fields_of_another_type_are_left_out(self):
+        meta = SessionMeta(session_id="sess-0001", started_at=NOW, tenant_id="", agent_name={"k": MARKER},
+                           tool_calls=MARKER, trace_id=[MARKER], ended_at=MARKER, redacted=MARKER)
+        body = push.metadata_tier_meta(meta, push.Counter())
+        self.assertNotIn(MARKER, json.dumps(body))
+        self.assertEqual(body["started_at"], NOW)
+
+    def test_kept_session_fields_keep_their_own_types(self):
+        meta = SessionMeta(session_id="sess-0001", started_at=NOW, ended_at=NOW + 5, tenant_id="t1",
+                           agent_name="claude-code", tool_calls=3, llm_requests=2, errors=1, total_tokens=90,
+                           total_duration_ms=5000.5, depth=1, trace_id="ab" * 16, redacted=True,
+                           conversation_id="conv-1")
+        body = push.metadata_tier_meta(meta, push.Counter())
+        self.assertEqual({name: body[name] for name in body if name != "session_id"}, {
+            "started_at": NOW, "ended_at": NOW + 5, "tenant_id": "t1", "agent_name": "claude-code",
+            "tool_calls": 3, "llm_requests": 2, "errors": 1, "total_tokens": 90, "total_duration_ms": 5000.5,
+            "depth": 1, "trace_id": "ab" * 16, "redacted": True, "conversation_id": "conv-1"})
+        for name, value in (("tool_calls", 2.0), ("depth", True), ("errors", -1), ("redacted", 1),
+                            ("tenant_id", 5), ("started_at", "1800000000")):
+            with self.subTest(name=name, value=value):
+                odd = SessionMeta(**{"session_id": "sess-0001", "tenant_id": "", "started_at": NOW, name: value})
+                self.assertNotIn(name, push.metadata_tier_meta(odd, push.Counter()))
 
     def test_read_keeps_numbers_and_flags_and_omits_the_rest(self):
         line = push.metadata_tier_event(
@@ -1540,6 +1779,34 @@ class TestEndpointOrder(PushCase):
         self.write_config(json.dumps({"push": {"endpoint": self.other}}), name=".agent-strace.json")
         self.assert_stops_naming("push.endpoint in .agent-strace.json")
 
+    def test_another_port_or_path_on_the_same_host_is_another_endpoint(self):
+        self.save_login(self.url)
+        for other in (f"http://127.0.0.1:{self.port + 1}", f"{self.url}/team"):
+            with self.subTest(other=other):
+                self.other = other
+                self.assert_stops_naming("--endpoint", "--endpoint", other)
+
+    def test_a_session_with_a_blank_line_is_up_to_date_on_the_next_run(self):
+        path = self.events_path("sess-0001")
+        first, rest = path.read_text(encoding="utf-8").split("\n", 1)
+        path.write_text(first + "\n\n" + rest, encoding="utf-8")
+        self.save_login(self.url)
+        self.assertEqual(self.run_push()[0], 0)
+        entry = self.entry(self.url, "sess-0001")
+        self.assertEqual((entry["confirmed_seq"], entry["confirmed_count"]), (3, 2))
+        with no_network():
+            code, out, _err = self.run_push("--dry-run")
+        self.assertIn("Up to date: 1 session.", out)
+
+    def test_a_key_outside_ascii_stops_the_run_without_a_traceback(self):
+        self.save_login(self.url, key="k\u00e9y-" + "x" * 20)
+        with no_network():
+            code, out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("is not printable ASCII; run agent-strace login again", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertNotIn("x" * 20, out + err)
+
     def test_a_config_file_push_cannot_read_stops_it(self):
         self.save_login(self.url)
         cases = (
@@ -1557,6 +1824,7 @@ class TestEndpointOrder(PushCase):
              "has a line in its push: block that is not key: value"),
             (".agent-strace.yaml", "# team settings\n{push: {endpoint: https://team.example}}\n",
              "is a YAML flow collection"),
+            (".agent-strace.yaml", "? push\n: endpoint: https://team.example\n", "has an explicit ? key"),
             (".agent-strace.yml", b"push:\n  endpoint: https://team.example/\xff\n", "is not UTF-8"),
             (".agent-strace.yaml", None, "cannot be read (it is not a regular file)"),
         )
@@ -1739,6 +2007,27 @@ class TestKeyNeverShown(PushCase):
             for key in (PLAIN_KEY, LOWER_KEY):
                 self.check(key, filtered=False)
 
+    def test_a_network_error_is_cleaned_where_it_is_made(self):
+        self.make_session("sess-0001", 1)
+        self.save_login("http://127.0.0.1:9", key=PLAIN_KEY)
+
+        class Opener:
+            def open(self, request, timeout=None):
+                raise urllib.error.URLError(OSError(f"refused for {PLAIN_KEY} \x1b[2J\x07by the proxy"))
+
+        args = cli.build_parser().parse_args(["--trace-dir", str(self.traces), "push"])
+        out, err = io.StringIO(), io.StringIO()
+        # Without the output filter, so the message itself must not hold the key.
+        with mock.patch.object(push, "_redact_output", lambda text, secrets: text), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = push.run_push(args, clock=self.fake.clock(), opener=Opener())
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("could not reach the collector: refused for [redacted]", text)
+        self.assertNotIn(PLAIN_KEY, text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\x07", text)
+
     def test_show_and_the_dry_run_never_show_the_key(self):
         for key in (PLAIN_KEY, LOWER_KEY):
             self.make_session("sess-0001", 1)
@@ -1754,7 +2043,8 @@ class TestKeyNeverShown(PushCase):
         with no_network():
             code, _out, err = self.run_push()
             self.assertEqual(code, 1)
-            self.assertIn("is shorter than 16 characters; run agent-strace login again", err)
+            self.assertIn("is shorter than 16 characters, which push does not send; get a longer key "
+                          "from the collector, then run agent-strace login again", err)
             code, out, err = self.run_push("--dry-run")
         self.assertEqual(code, 0, err)
         self.assertIn("A push would stop: the key in ", out)
@@ -1905,6 +2195,16 @@ class TestLedger(PushCase):
         self.make_session("sess-0001", 1)
         port, _storage = self.collector()
         self.save_login(f"http://127.0.0.1:{port}")
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(stat.S_IMODE(self.ledger_file.stat().st_mode), 0o600)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no POSIX file modes")
+    def test_an_existing_ledger_others_can_read_becomes_private(self):
+        self.make_session("sess-0001", 1)
+        port, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{port}")
+        self.ledger_file.write_text(json.dumps(push.new_ledger()), encoding="utf-8")
+        os.chmod(self.ledger_file, 0o644)
         self.assertEqual(self.run_push()[0], 0)
         self.assertEqual(stat.S_IMODE(self.ledger_file.stat().st_mode), 0o600)
 
