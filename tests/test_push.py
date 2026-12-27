@@ -39,17 +39,18 @@ from agent_trace.store import TraceStore
 
 try:
     from _no_telemetry import without_telemetry  # noqa: F401  (turns telemetry off)
-    from test_collector_contract import CREDENTIAL
 except ImportError:
     from tests._no_telemetry import without_telemetry  # noqa: F401
-    from tests.test_collector_contract import CREDENTIAL
 
 
 REPO = Path(agent_trace.__file__).resolve().parent.parent.parent
 COMMANDS_DOC = REPO / "docs" / "commands.md"
 FILES_DOC = REPO / "docs" / "push-files.md"
 FIXTURES = REPO / "examples" / "push-files" / "v1"
-SECRET = "SECRET-MARKER-7f3a"
+# The key login saved for the test collector, which agent-strace server checks.
+MACHINE_KEY = "ast_" + "5e" * 16
+# Text in a session's content that must never leave the machine.
+MARKER = "CONTENT-MARKER-7f3a"
 NOW = 1_800_000_000.0
 
 
@@ -58,7 +59,7 @@ NOW = 1_800_000_000.0
 # ---------------------------------------------------------------------------
 
 
-def start_collector(test: unittest.TestCase, *, auth_key: str = CREDENTIAL,
+def start_collector(test: unittest.TestCase, *, auth_key: str = MACHINE_KEY,
                     max_body_bytes: int | None = None) -> tuple[int, Path]:
     """Start agent-strace server's handler on a free port; return the port and its storage."""
     storage = Path(tempfile.mkdtemp(prefix="push-collector-")).resolve()
@@ -80,7 +81,7 @@ def start_collector(test: unittest.TestCase, *, auth_key: str = CREDENTIAL,
 
 def collector_request(port: int, method: str, path: str, body: bytes | None = None,
                       content_type: str = "application/json"):
-    headers = {"Authorization": f"Bearer {CREDENTIAL}", "Agent-Strace-Contract": "1"}
+    headers = {"Authorization": f"Bearer {MACHINE_KEY}", "Agent-Strace-Contract": "1"}
     if body is not None:
         headers["Content-Type"] = content_type
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, headers=headers, method=method)
@@ -353,7 +354,7 @@ class PushCase(unittest.TestCase):
 
     # -- login and push ------------------------------------------------------
 
-    def save_login(self, endpoint, *, projects=None, key=CREDENTIAL):
+    def save_login(self, endpoint, *, projects=None, key=MACHINE_KEY):
         self.push_json.parent.mkdir(mode=0o700, exist_ok=True)
         data = {
             "version": 1, "endpoint": endpoint, "key": key, "machine_name": "test-machine",
@@ -1123,30 +1124,30 @@ class TestMetadataTier(PushCase):
     def content_session(self):
         meta = SessionMeta(
             session_id="sess-content-1", started_at=NOW, agent_name="claude-code",
-            command=f"claude --prompt {SECRET}", team=f"team-{SECRET}", workspace_id="ws-secret-1",
-            tickets=[{"id": f"T-{SECRET}", "source": "jira"}], tenant_id="",
-            attribution={"working_dir": self.project, "os_user": f"user-{SECRET}",
-                         "git_author_email": f"{SECRET}@example.com", "agent_provider": "claude-code",
-                         "agent_version": "2.1.0", "pid": 42, "process_ancestry": [f"{SECRET}-shell"]},
+            command=f"claude --prompt {MARKER}", team=f"team-{MARKER}", workspace_id="ws-secret-1",
+            tickets=[{"id": f"T-{MARKER}", "source": "jira"}], tenant_id="",
+            attribution={"working_dir": self.project, "os_user": f"user-{MARKER}",
+                         "git_author_email": f"{MARKER}@example.com", "agent_provider": "claude-code",
+                         "agent_version": "2.1.0", "pid": 42, "process_ancestry": [f"{MARKER}-shell"]},
         )
-        meta._unknown_fields = {"future_field": f"note {SECRET}"}
+        meta._unknown_fields = {"future_field": f"note {MARKER}"}
         self.store.create_session(meta)
         lines = [
             {"event_type": "user_prompt", "timestamp": NOW, "event_id": "e1",
-             "session_id": meta.session_id, "data": {"prompt": f"fix {SECRET}"}},
+             "session_id": meta.session_id, "data": {"prompt": f"fix {MARKER}"}},
             {"event_type": "tool_call", "timestamp": NOW + 1, "event_id": "e2", "parent_id": "e1",
              "session_id": meta.session_id, "duration_ms": 12.5,
-             "data": {"tool_name": "Read", "tool_use_id": "tu-1", "file_path": f"/home/{SECRET}/a.py",
-                      "input": {"path": SECRET}, "args": [SECRET]},
-             "prev_hash": "0" * 64, "extra_field": SECRET},
+             "data": {"tool_name": "Read", "tool_use_id": "tu-1", "file_path": f"/home/{MARKER}/a.py",
+                      "input": {"path": MARKER}, "args": [MARKER]},
+             "prev_hash": "0" * 64, "extra_field": MARKER},
             {"event_type": "tool_result", "timestamp": NOW + 2, "event_id": "e3", "parent_id": "e2",
              "session_id": meta.session_id,
-             "data": {"tool_name": "Read", "output": SECRET, "output_sha256": "a" * 64,
-                      "read": {"path": f"/home/{SECRET}/a.py", "sha256": "b" * 64, "bytes": 120,
+             "data": {"tool_name": "Read", "output": MARKER, "output_sha256": "a" * 64,
+                      "read": {"path": f"/home/{MARKER}/a.py", "sha256": "b" * 64, "bytes": 120,
                                "start_line": 1, "end_line": 9}}},
             {"event_type": "session_start", "timestamp": NOW + 3, "event_id": "e4",
              "session_id": meta.session_id,
-             "data": {"hook_config": [{"path": f"packages/{SECRET}/.claude/settings.json",
+             "data": {"hook_config": [{"path": f"packages/{MARKER}/.claude/settings.json",
                                        "digest": "c" * 32, "agent_strace": True}]}},
         ]
         self.events_path(meta.session_id).write_text(
@@ -1159,14 +1160,14 @@ class TestMetadataTier(PushCase):
         code, _out, err = self.run_push()
         self.assertEqual(code, 0, err)
         wire = b"".join(seen.body for seen in proxy.seen)
-        self.assertNotIn(SECRET.encode(), wire)
+        self.assertNotIn(MARKER.encode(), wire)
         self.assertNotIn(b"b" * 64, wire)
         self.assertNotIn(b"a" * 64, wire)
         self.assertNotIn(b"c" * 32, wire)
         self.assertNotIn(b"ws-secret-1", wire)
         for path in storage.rglob("*"):
             if path.is_file():
-                self.assertNotIn(SECRET.encode(), path.read_bytes(), path)
+                self.assertNotIn(MARKER.encode(), path.read_bytes(), path)
         meta = stored_meta(port, "sess-content-1")
         for name in ("command", "team", "workspace_id", "tickets", "future_field"):
             self.assertNotIn(name, meta)
@@ -1204,7 +1205,7 @@ class TestMetadataTier(PushCase):
         self.assertEqual(sent[2]["data"]["output_sha256"], "[OMITTED]")
 
     def test_a_hook_config_that_is_not_a_list_is_omitted_too(self):
-        for value, sent in (({"path": SECRET}, {"path": "[OMITTED]"}), (SECRET, "[OMITTED]"), ([SECRET], ["[OMITTED]"])):
+        for value, sent in (({"path": MARKER}, {"path": "[OMITTED]"}), (MARKER, "[OMITTED]"), ([MARKER], ["[OMITTED]"])):
             with self.subTest(value=value):
                 line = push.metadata_tier_event(
                     {"event_type": "session_start", "timestamp": NOW, "data": {"hook_config": value}},
@@ -1213,7 +1214,7 @@ class TestMetadataTier(PushCase):
 
     def test_kept_attribution_keys_keep_only_strings(self):
         meta = SessionMeta(session_id="sess-0001", started_at=NOW, tenant_id="",
-                           attribution={"agent_provider": {"name": SECRET}, "agent_version": [SECRET]})
+                           attribution={"agent_provider": {"name": MARKER}, "agent_version": [MARKER]})
         body = push.metadata_tier_meta(meta, push.Counter())
         self.assertEqual(body["attribution"], {"agent_provider": {"name": "[OMITTED]"}, "agent_version": []})
 
@@ -1570,8 +1571,8 @@ class TestEndpointOrder(PushCase):
         with no_network():
             dry = self.run_push("--dry-run", "--show")
         for text in (out, err, *dry[1:]):
-            self.assertNotIn(CREDENTIAL, text)
-        self.assertNotIn(CREDENTIAL, self.ledger_file.read_text())
+            self.assertNotIn(MACHINE_KEY, text)
+        self.assertNotIn(MACHINE_KEY, self.ledger_file.read_text())
 
 
 def stored_meta_or_none(port, session_id):
