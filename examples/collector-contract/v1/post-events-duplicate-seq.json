@@ -1,7 +1,6 @@
 {
   "name": "post-events-duplicate-seq",
   "summary": "A line whose (session, seq) is already stored counts as accepted and is not stored again.",
-  "pending": "agent-strace server does not yet store each (session, seq) once",
   "steps": [
     {
       "request": {

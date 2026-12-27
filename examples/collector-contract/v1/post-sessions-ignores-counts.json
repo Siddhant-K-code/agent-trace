@@ -1,7 +1,6 @@
 {
   "name": "post-sessions-ignores-counts",
   "summary": "event_count and max_seq are computed by the receiver; a POST /sessions cannot set them.",
-  "pending": "agent-strace server does not yet return event_count and max_seq",
   "steps": [
     {
       "request": {
