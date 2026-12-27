@@ -36,7 +36,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 from agent_trace.cli import build_parser
-from agent_trace.models import SessionMeta, TraceEvent
+from agent_trace.models import SessionMeta, TraceEvent, finite_json_dumps
 from agent_trace.server import (
     CONTRACT_HEADER,
     CONTRACT_VERSION,
@@ -396,7 +396,10 @@ class _FixtureRunner:
             state = FixtureState()
         request = step["request"]
         response, body, headers = self.send_request(name, number, request, port, state)
-        self.check_response(request, step["response"], response, body, headers, capabilities, state)
+        self.check_response(
+            request, step["response"], response, body, headers, capabilities, state,
+            where=f"{name} step {number}",
+        )
 
     def run_outcome_step(
         self, name: str, number: int, step: dict, port: int,
@@ -423,7 +426,8 @@ class _FixtureRunner:
         )
         outcome = step["outcomes"][taken[0]]
         self.check_response(
-            request, outcome["response"], response, body, headers, capabilities, state
+            request, outcome["response"], response, body, headers, capabilities, state,
+            where=f"{name} step {number}",
         )
         for then_number, then_step in enumerate(outcome["then"], start=1):
             self.run_step(
@@ -445,8 +449,13 @@ class _FixtureRunner:
     def check_response(
         self, request: dict, expected: dict, response: http.client.HTTPResponse,
         body: bytes, headers: list[tuple[str, str]], capabilities, state: FixtureState,
+        *, where: str,
     ) -> None:
-        """Check *response* to *request* against the fixture's *expected* response."""
+        """Check *response* to *request* against the fixture's *expected* response.
+
+        *where* names the fixture and step, such as "health step 1", for a
+        warning's text.
+        """
         label = f"{request['method']} {request['path']}"
         self.assertEqual(response.status, expected["status"], f"{label}: {body[:500]!r}")
         if expected.get("status_only"):
@@ -473,7 +482,7 @@ class _FixtureRunner:
             for problem in problems:
                 if session_read:
                     self.fail(f"{label}: {problem}")
-                warnings.warn(f"{label}: {problem}", ContractWarning, stacklevel=2)
+                warnings.warn(f"{where}: {label}: {problem}", ContractWarning, stacklevel=2)
 
         # Rules for every response: a request ID, the contract version and,
         # for a receiver that echoes request IDs, the client's usable one.
@@ -575,6 +584,28 @@ class _FixtureRunner:
 
 class CollectorContractTest(_FixtureRunner, unittest.TestCase):
     """One test per fixture against agent-strace server, added below."""
+
+    def run_server_fixture(self, fixture: dict) -> None:
+        """Run *fixture* against agent-strace server, which must give no ContractWarning.
+
+        agent-strace server names each member once in every JSON answer.
+        start_server swaps sys.stderr for a buffer, so a warning shown there
+        would be lost: record them instead, and show any other warning again.
+        """
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ContractWarning)
+            self.run_fixture(fixture)
+        found = []
+        for warning in caught:
+            if issubclass(warning.category, ContractWarning):
+                found.append(str(warning.message))
+            else:
+                warnings.warn_explicit(
+                    warning.message, warning.category, warning.filename, warning.lineno,
+                    source=warning.source,
+                )
+        if found:
+            self.fail("agent-strace server gave a ContractWarning:\n" + "\n".join(found))
 
 
 class SignInContractTest(_FixtureRunner, unittest.TestCase):
@@ -853,7 +884,7 @@ def _add_fixture_tests() -> None:
         name = "test_" + fixture["name"].replace("-", "_")
 
         def test(self, fixture=fixture):
-            self.run_fixture(fixture)
+            self.run_server_fixture(fixture)
 
         test.__doc__ = fixture["summary"]
         setattr(CollectorContractTest, name, test)
@@ -2605,7 +2636,10 @@ class TestReadBackRule(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, re.escape(words)):
                         run()
                 elif outcome == "warns":
-                    with self.assertWarnsRegex(ContractWarning, re.escape(words)):
+                    # Named by the fixture and step, then the request.
+                    with self.assertWarnsRegex(
+                        ContractWarning, "^" + re.escape(f"f step 1: {method} {path}: {words}")
+                    ):
                         run()
                 else:
                     with warnings.catch_warnings(record=True) as caught:
@@ -2614,6 +2648,60 @@ class TestReadBackRule(unittest.TestCase):
                     self.assertEqual(
                         [w for w in caught if issubclass(w.category, ContractWarning)], []
                     )
+
+    def test_a_warning_from_an_outcome_step_names_its_step(self):
+        server = HTTPServer(("127.0.0.1", 0), _JsonStub)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        # The stub answers POST /sessions with 200 and status named twice.
+        step = {
+            "request": {"method": "POST", "path": "/sessions",
+                        "json": {"session_id": "s", "started_at": 1767225600}},
+            "outcomes": {"stored": {"response": {"status": 200}, "then": []},
+                         "refused": {"response": {"status": 400}, "then": []}},
+        }
+        with self.assertWarnsRegex(
+            ContractWarning, "^" + re.escape("f step 2: POST /sessions: a JSON answer repeats a name")
+        ):
+            taken = CollectorContractTest("test_health").run_outcome_step(
+                "f", 2, step, server.server_address[1], capabilities=frozenset()
+            )
+        self.assertEqual(taken, "stored")
+
+    def test_the_server_run_fails_on_a_contract_warning(self):
+        # A 404 envelope that names message twice only warns in step 3, so
+        # get-session-not-found passes the runner. The agent-strace server
+        # run fails on the warning, even where warnings are ignored.
+        def repeat_message(data, *args, **kwargs):
+            text = finite_json_dumps(data, *args, **kwargs)
+            if isinstance(data, dict) and isinstance(data.get("error"), dict):
+                text = text.replace('"message": ', '"message": "first", "message": ', 1)
+            return text
+
+        case = CollectorContractTest("test_get_session_not_found")
+        result = unittest.TestResult()
+        with mock.patch("agent_trace.server.finite_json_dumps", repeat_message), \
+                warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            case.run(result)
+        self.assertEqual(result.errors, [])
+        ((_, trace),) = result.failures
+        self.assertIn("agent-strace server gave a ContractWarning:", trace)
+        self.assertIn(
+            "get-session-not-found step 1: GET /sessions/contract-missing: a JSON answer repeats"
+            " a name: [(('error', 'message'), ['first',", trace,
+        )
+
+    def test_the_server_run_shows_other_warnings_again(self):
+        case = CollectorContractTest("test_health")
+
+        def run_fixture(fixture):
+            warnings.warn("not a contract warning", RuntimeWarning)
+
+        with mock.patch.object(case, "run_fixture", run_fixture), \
+                self.assertWarnsRegex(RuntimeWarning, "^not a contract warning$"):
+            case.run_server_fixture({})
 
     def test_only_a_whole_line_passes(self):
         server = HTTPServer(("127.0.0.1", 0), _NdjsonStub)
