@@ -140,10 +140,18 @@ class Collector:
         self.storage = Path(tempfile.mkdtemp(prefix="stream-collector-")).resolve()
         test.addCleanup(shutil.rmtree, self.storage, ignore_errors=True)
         self.received: list[tuple[str, str, bytes]] = []
+        # Every request, with or without a body: (method, path).
+        self.requests: list[tuple[str, str]] = []
         handler = server_module._make_handler(TraceStore(self.storage), threading.Lock(), auth_key=KEY)
-        received = self.received
+        received, requests = self.received, self.requests
 
         class Recording(handler):
+            def parse_request(self):
+                parsed = super().parse_request()
+                if parsed:
+                    requests.append((self.command, self.path))
+                return parsed
+
             def _read_body(self):
                 body = super()._read_body()
                 if body is not None:
@@ -812,8 +820,8 @@ class TestCollectorRoundTrip(StreamCase):
             "saved_at": int(NOW), "projects": projects,
         }), encoding="utf-8")
 
-    def push(self) -> tuple[int, str]:
-        args = cli.build_parser().parse_args(["--trace-dir", str(self.traces), "push"])
+    def push(self, *argv: str) -> tuple[int, str]:
+        args = cli.build_parser().parse_args(["--trace-dir", str(self.traces), "push", *argv])
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = push.run_push(args)
@@ -842,19 +850,93 @@ class TestCollectorRoundTrip(StreamCase):
         before = {sid: self.stored(sid) for sid in (session_id, child)}
         self.assertEqual([seq for _count, seq in before.values()], [0, 0])
         self.login_for(session_id, child)
-        for _run in range(2):
-            code, out = self.push()
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        for sid in (session_id, child):
+            self.assertEqual(out.count(f"  {sid}  "), 1, out)
+            self.assertIn(
+                f"  {sid}  streamed, not confirmable: the collector has {push._plural(before[sid][0], 'event')} "
+                "without seq, and this machine has none\n", out)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 2 streamed.\n", out)
+        self.assertNotIn(push._REFUSED_EVERY_SESSION, out)
+        # No line sent.
+        self.assertEqual({sid: self.stored(sid) for sid in (session_id, child)}, before)
+
+    def test_a_streamed_session_costs_requests_only_until_it_is_recorded(self):
+        session_id = "streamonce000001"
+        for step, event in enumerate(("session-start", "user-prompt")):
+            self.hook(["--metadata-only", event], payload("claude", event, session_id, self.cwd, step))
+        self.login_for(session_id)
+        named = f"  {session_id}  streamed, not confirmable: the collector has 2 events without seq"
+
+        def run(*argv):
+            before = len(self.collector.requests)
+            code, out = self.push(*argv)
             self.assertEqual(code, 0, out)
-            for sid in (session_id, child):
-                self.assertEqual(out.count(f"  {sid}  "), 1, out)
-                self.assertIn(
-                    f"  {sid}  streamed, not confirmable: the collector has {push._plural(before[sid][0], 'event')} "
-                    "without seq, and this machine has none\n", out)
-            self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 2 streamed.\n", out)
-            self.assertNotIn(push._REFUSED_EVERY_SESSION, out)
-            # Nothing confirmed, so nothing in the ledger, and no line sent.
-            self.assertEqual([self.ledger_entry(sid) for sid in (session_id, child)], [None, None])
-            self.assertEqual({sid: self.stored(sid) for sid in (session_id, child)}, before)
+            return out, self.collector.requests[before:]
+
+        out, requests = run()
+        self.assertEqual(requests, [("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+        self.assertIn(named, out)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 streamed.\n", out)
+        # push's body is the streamed one: no local_chain_ok for a copy with no lines.
+        bodies = [body for _method, path, body in self.collector.received if path == "/sessions"]
+        self.assertNotIn(b"local_chain_ok", bodies[-1])
+        self.assertEqual(bodies[-1], bodies[-2])
+        # The ledger records it as an earlier push reads an uploaded session
+        # with no lines, with the collector's count.
+        entry = self.ledger_entry(session_id)
+        self.assertEqual({name: entry[name] for name in ("status", "confirmed_seq", "confirmed_count",
+                                                         "confirmed_bytes", "streamed_count")},
+                         {"status": "uploaded", "confirmed_seq": 0, "confirmed_count": 0,
+                          "confirmed_bytes": 0, "streamed_count": 2})
+        self.assertRegex(entry["meta_sha256"], "^[0-9a-f]{64}$")
+        # The next two runs send nothing and name nothing, and count it.
+        for _run in range(2):
+            out, requests = run()
+            self.assertEqual(requests, [])
+            self.assertNotIn(session_id, out)
+            self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 streamed.\n", out)
+        out, requests = run("--dry-run")
+        self.assertEqual(requests, [])
+        self.assertIn("Streamed, not confirmable: 1 session.\n", out)
+        # A blank line changes the file's size but adds no event line: push
+        # reads the file again, and still has nothing to ask.
+        with (self.traces / session_id / "events.ndjson").open("a", encoding="utf-8") as handle:
+            handle.write("\n")
+        out, requests = run()
+        self.assertEqual(requests, [])
+        self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 streamed.\n", out)
+        # The session goes on and ends: meta.json changes, so push asks again.
+        for step, event in enumerate(("stop", "session-end"), 2):
+            self.hook(["--metadata-only", event], payload("claude", event, session_id, self.cwd, step))
+        out, requests = run()
+        self.assertEqual(requests, [("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+        self.assertIn(f"  {session_id}  streamed, not confirmable: the collector has 4 events without seq", out)
+        entry = self.ledger_entry(session_id)
+        # It covers the blank line, so the next run does not read the file.
+        self.assertEqual((entry["streamed_count"], entry["confirmed_bytes"]), (4, 1))
+        out, requests = run()
+        self.assertEqual(requests, [])
+        # A local line: the session is looked at again, and is a failure now.
+        self.record_locally(session_id, events=("user-prompt",))
+        before = len(self.collector.requests)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertGreater(len(self.collector.requests), before)
+        # The blank line keeps its number, so the local line has seq 2.
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 5 events up to seq 2", out)
+        entry = self.ledger_entry(session_id)
+        self.assertEqual((entry["status"], entry["error"]), ("sending", "count_mismatch"))
+        self.assertNotIn("streamed_count", entry)
+
+    def test_only_a_count_above_zero_marks_an_uploaded_entry_streamed(self):
+        for value, counts in ((3, (0, 1)), (0, (1, 0)), (True, (1, 0)), ("3", (1, 0)), (-1, (1, 0)), (None, (1, 0))):
+            with self.subTest(streamed_count=value):
+                selection = push._Selection()
+                entry = {"status": "uploaded"} if value is None else {"status": "uploaded", "streamed_count": value}
+                push._count_unchanged(selection, entry)
+                self.assertEqual((selection.up_to_date, selection.streamed), counts)
 
     def test_push_claims_no_chain_result_for_a_session_without_event_lines(self):
         store = TraceStore(self.traces, redact=True)

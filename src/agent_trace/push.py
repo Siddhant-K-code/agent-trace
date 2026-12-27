@@ -890,6 +890,12 @@ def stream_line(store: TraceStore, session_id: str, event: TraceEvent) -> str:
 
 UPLOADED = "uploaded"
 SENDING = "sending"
+# An uploaded entry with this field is a session a --metadata-only hook
+# streamed: push had none of its lines to send and the collector took its
+# metadata, but had this many events without seq. The status stays
+# "uploaded", the one an earlier push reads as nothing left to send, so it
+# skips the session too while the local copy is unchanged.
+STREAMED_COUNT = "streamed_count"
 
 
 def ledger_path(store: TraceStore) -> Path:
@@ -965,6 +971,11 @@ def ledger_entry(ledger: dict, endpoint: str, session_id: str) -> dict | None:
         if not isinstance(entry.get(name), str):
             return None
     return entry
+
+
+def _found_streamed(entry: dict) -> bool:
+    """Tell whether an uploaded entry is a session push found streamed, with nothing to confirm."""
+    return bool(_count(entry.get(STREAMED_COUNT)))
 
 
 def earlier_rules(entry: dict | None) -> list[dict]:
@@ -1483,6 +1494,8 @@ class _Selection:
     unlisted: int = 0
     unclear: int = 0
     up_to_date: int = 0
+    # Unchanged sessions an earlier run found streamed: skipped like the up to date.
+    streamed: int = 0
     other_tier: list[str] = field(default_factory=list)
     # (session ID, version) of sessions sent with rules this version does not use.
     newer_rules: list[tuple[str, str]] = field(default_factory=list)
@@ -1536,7 +1549,7 @@ def select_sessions(store: TraceStore, settings: Settings, ledger: dict) -> _Sel
             continue
         entry = ledger_entry(ledger, settings.endpoint, meta.session_id) if settings.endpoint else None
         if entry is not None and entry["status"] == UPLOADED and _unchanged(store, meta, entry):
-            selection.up_to_date += 1
+            _count_unchanged(selection, entry)
             continue
         if entry is not None and entry["tier"] != TIER_METADATA:
             selection.other_tier.append(meta.session_id)
@@ -1570,9 +1583,17 @@ def plans(store: TraceStore, selection: _Selection):
         if entry is not None and entry["status"] == UPLOADED and (
             entry["confirmed_seq"], entry["confirmed_count"], entry["meta_sha256"]
         ) == (plan.max_seq, plan.count, plan.meta_sha256):
-            selection.up_to_date += 1
+            _count_unchanged(selection, entry)
             continue
         yield plan
+
+
+def _count_unchanged(selection: _Selection, entry: dict) -> None:
+    """Count an uploaded session left as the ledger has it: up to date, or streamed."""
+    if _found_streamed(entry):
+        selection.streamed += 1
+    else:
+        selection.up_to_date += 1
 
 
 # A version of the metadata rules: a number as push writes it, without
@@ -1698,6 +1719,8 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
         out.write(text + "\n")
     if selection.up_to_date:
         out.write(f"Up to date: {_plural(selection.up_to_date, 'session')}.\n")
+    if selection.streamed:
+        out.write(f"Streamed, not confirmable: {_plural(selection.streamed, 'session')}.\n")
     if omitted:
         out.write("Values left out or replaced, by field (count of values):\n")
         width = max(len(name) for name in omitted)
@@ -1720,7 +1743,8 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
     """Upload one session and record the result in *ledger*. Return (uploaded, message).
 
     *uploaded* is None for a session a ``--metadata-only`` hook streamed:
-    neither uploaded nor a failure, and its ledger entry is left as it was.
+    neither uploaded nor a failure. Its entry records that, with the
+    collector's count, so later runs skip it until the local copy changes.
     """
     entry = ledger_entry(ledger, endpoint, plan.session_id)
     start = entry["confirmed_seq"] if entry else 0
@@ -1728,6 +1752,8 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         "confirmed_seq": 0, "confirmed_count": 0, "confirmed_bytes": 0,
         "meta_sha256": "", "status": SENDING,
     }
+    # Whatever this run finds, it is not what an earlier run found streamed.
+    record.pop(STREAMED_COUNT, None)
     # Lines after the confirmed seq go with these rules; the entry says up to
     # which seq the earlier ones were used.
     earlier = earlier_rules(entry)
@@ -1746,7 +1772,22 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
     if plan.count == 0 and max_seq == 0 and count > 0:
         # Lines a --metadata-only hook streamed: they have no seq, and a hook
         # that streams writes no event lines here. Nothing is left to send,
-        # and nothing here can confirm them, so the ledger is left as it was.
+        # and nothing here can confirm them. The entry says so, so the next
+        # run sends no request for the session while it is unchanged.
+        record = {
+            "confirmed_seq": 0,
+            "confirmed_count": 0,
+            "confirmed_bytes": plan.size,
+            "meta_sha256": plan.meta_sha256,
+            "status": UPLOADED,
+            "tier": TIER_METADATA,
+            "sanitizer_version": METADATA_RULES_VERSION,
+            STREAMED_COUNT: count,
+            "updated_at": int(time.time()),
+        }
+        if earlier:
+            record["earlier_rules"] = earlier
+        _set_entry(ledger, endpoint, plan.session_id, record)
         return None, (
             f"streamed, not confirmable: the collector has {_plural(count, 'event')} without seq, "
             "and this machine has none"
@@ -1834,6 +1875,8 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
                 out.flush()
             not_sent = (len(selection.unreadable) + len(selection.other_tier)
                         + len(selection.newer_rules) + len(selection.unknown_rules))
+            # Found streamed in this run, and skipped as found in an earlier one.
+            streamed += selection.streamed
             out.write(
                 f"Done: {uploaded} uploaded, {selection.up_to_date} up to date, "
                 f"{failed + not_sent} not uploaded"

@@ -1640,13 +1640,17 @@ creates a session, so it keeps `local_chain_ok` from the first upload.
 collector with `AGENT_STRACE_ENDPOINT` have no `seq`, and a hook that streams
 writes no event lines, so `push` has none of them to send or to confirm the
 collector's copy by. It posts the session's metadata, without
-`local_chain_ok`, and reads its counts, as for any session it sends. When this machine has no event lines for the
-session and the collector has events with a `max_seq` of `0`, `push` names
-the session on each run (`streamed, not confirmable: the collector has 8
-events without seq, and this machine has none`) and counts it in the `Done:`
-line as streamed. It is not a failure, and its ledger entry is left as it
-was. A session with local event lines that the collector also has streamed
-lines for is never confirmed: its count is higher, and it is not uploaded.
+`local_chain_ok`, and reads its counts, as for any session it sends. When
+this machine has no event lines for the session and the collector has events
+with a `max_seq` of `0`, `push` names the session (`streamed, not
+confirmable: the collector has 8 events without seq, and this machine has
+none`) and counts it in the `Done:` line as streamed. It is not a failure.
+The ledger records it as `uploaded`, with the collector's count in
+`streamed_count`, so later runs send no request for it and count it as
+streamed again, until its `meta.json` or `events.ndjson` changes. Then `push`
+sends its metadata and reads its counts once more. A session with local event
+lines that the collector also has streamed lines for is never confirmed: its
+count is higher, and it is not uploaded.
 
 **`--dry-run`** prints the endpoint and where it came from, why a push would
 stop if it would, the tier, each session with the lines and bytes that would
