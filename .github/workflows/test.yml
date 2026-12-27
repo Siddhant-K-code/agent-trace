@@ -108,6 +108,7 @@ jobs:
           tests.test_store.TestEventIndex
           tests.test_store.TestAppendEventOnce
           tests.test_server.TestDuplicateSafeEvents
+          tests.test_push
           tests.test_watch_paths.TestTailFollowsReplacedFile
           tests.test_proxy.StdioProxyLifecycleTest
           tests.test_auto_runner
@@ -120,7 +121,6 @@ jobs:
           tests.test_agent_transcript_import
           tests.test_entire_checkpoint
           tests.test_global_scope
-          tests.test_push
         env:
           PYTHONPATH: src
           # Redirected stdout defaults to cp1252, which cannot print the
