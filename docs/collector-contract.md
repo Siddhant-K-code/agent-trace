@@ -506,9 +506,14 @@ The words above mean:
 - **Contract field:** a name in the manifest's `contract_fields`, the same
   list for a body and a line: the event and session metadata fields of
   [trace schema v1](trace-schema.md), the
-  [contract session fields](#session-fields), and `seq`. Names that only
-  answers carry, such as `event_count`, `status` or `device_code`, are not
-  on it.
+  [contract session fields](#session-fields), and `seq`. These are the
+  fields a receiver stores from a body or line. The list leaves out
+  `event_count` and `max_seq`, which `GET /sessions/<id>` computes and a
+  body cannot set, and the names of other requests and of answers, such as
+  `device_code` or `accepted`, which are not fields of a session or event.
+  The list is fixed for version 1: a field that version 1 gains later is
+  not on it, so a name that differs from that field only in case stays a
+  name the receiver does not know.
 - **Differs only in ASCII letter case:** the name is not a contract field,
   but is one once each ASCII letter `A` to `Z` in it is read as `a` to
   `z`. No other code point counts as another case of a letter. So
@@ -696,7 +701,7 @@ lists them all in order and holds what a runner needs:
 | `refused_limit` | The most entries one `refused` list holds |
 | `capabilities` | Optional receiver behaviors a fixture can require, each with what it means |
 | `optional_refusals` | The [bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse) or store, each with what it is |
-| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse), sorted: the names a case variant differs from |
+| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse), sorted and fixed for version 1: the names a case variant differs from |
 | `fixtures` | The fixture files that steps 1 to 5 below run |
 | `may_refuse_fixtures` | The fixture files with `may_refuse`, which need step 6 too. A runner without step 6 reads only `fixtures` |
 

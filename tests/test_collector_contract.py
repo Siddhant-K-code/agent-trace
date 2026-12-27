@@ -1710,6 +1710,7 @@ class TestOptionalRefusals(unittest.TestCase):
     def test_contract_fields_are_fixed_for_v1(self):
         listed = MANIFEST["contract_fields"]
         self.assertEqual(listed, sorted(set(listed)))
+        self.assertEqual(len(listed), 36)
         for field in listed:
             self.assertRegex(field, r"^[a-z_]+$")
         text = CONTRACT_DOC.read_text(encoding="utf-8")
@@ -1719,17 +1720,24 @@ class TestOptionalRefusals(unittest.TestCase):
         models = {
             field.name for model in (TraceEvent, SessionMeta) for field in dataclasses.fields(model)
         }
-        self.assertEqual(set(listed), models | contract | {"seq"})
-        # The same names that trace schema v1 gives an event and a session.
         schemas = ROOT / "src" / "agent_trace" / "schemas" / "trace" / "v1"
         named = set()
         for name in ("meta.schema.json", "event.schema.json"):
             named |= set(json.loads((schemas / name).read_text(encoding="utf-8"))["properties"])
-        self.assertEqual(set(listed), named | contract | {"seq"})
-        # Not the counts that GET /sessions/<id> answers, nor any other
-        # response or sign-in name.
+        # Every listed name is still a field, in the dataclasses and in the
+        # schemas.
+        for fields in (models | contract | {"seq"}, named | contract | {"seq"}):
+            self.assertLessEqual(set(listed), fields)
+        # A field added since then, to either, goes in FIELDS_AFTER_V1, not
+        # in contract_fields, which stays as it is for v1.
+        self.assertEqual(
+            (models | named | contract | {"seq"}) - set(listed), set(self.FIELDS_AFTER_V1),
+            "a field added after v1 is not a contract field: add it to FIELDS_AFTER_V1",
+        )
+        # Not the counts that GET /sessions/<id> computes, nor a name of
+        # another request or of an answer.
         for name in ("event_count", "max_seq", "status", "code", "line", "accepted",
-                     "device_code"):
+                     "device_code", "user_code"):
             self.assertNotIn(name, listed)
 
     def test_a_case_variant_compares_ascii_letters_only(self):
@@ -1898,7 +1906,12 @@ class TestOptionalRefusals(unittest.TestCase):
             " depth inside it, names one member twice.",
             "- **Contract field:** a name in the manifest's `contract_fields`, the same list for"
             " a body and a line: the event and session metadata fields of [trace schema"
-            " v1](trace-schema.md), the [contract session fields](#session-fields), and `seq`.",
+            " v1](trace-schema.md), the [contract session fields](#session-fields), and `seq`."
+            " These are the fields a receiver stores from a body or line. The list leaves out"
+            " `event_count` and `max_seq`, which `GET /sessions/<id>` computes and a body cannot"
+            " set, and the names of other requests and of answers, such as `device_code` or"
+            " `accepted`, which are not fields of a session or event. The list is fixed for"
+            " version 1: a field that version 1 gains later is not on it,",
             "- **Differs only in ASCII letter case:** the name is not a contract field, but is"
             " one once each ASCII letter `A` to `Z` in it is read as `a` to `z`. No other"
             " code point counts as another case of a letter.",
@@ -2053,6 +2066,8 @@ class TestOptionalRefusals(unittest.TestCase):
             " member twice in any object.",
             "- Every `application/json` answer names no member twice in any object, whether or"
             " not the step gives `json`.",
+            "| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse),"
+            " sorted and fixed for version 1:",
         ):
             with self.subTest(words=words[:50]):
                 self.assertIn(words, section)
