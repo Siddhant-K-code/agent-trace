@@ -37,6 +37,12 @@ This is contract version **1**.
   [Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse),
   with an existing code: `invalid_request` for a body and `invalid_event`
   for a line.
+- Version 1 may also require a receiver to refuse, or fill in, a line that
+  [trace schema v1](trace-schema.md) already makes invalid, such as one
+  without `event_type`, which every receiver refuses.
+  [GET /sessions/<id>/events](#get-sessionsevents) says what each stored
+  line has, and [POST /events](#post-events) which lines are refused. A
+  client sends `event_type`, `event_id` and `timestamp` on every line.
 
 ## Transport
 
@@ -493,15 +499,15 @@ The words above mean:
   answers carry, such as `event_count`, `status` or `device_code`, are not
   on it.
 - **Differs only in ASCII letter case:** the name is not a contract field,
-  but is one once each ASCII letter `A`–`Z` in it is read as `a`–`z`. No
-  other code point counts as another case of a letter. So `TENANT_ID` in a
-  body and `Agent_Name` in a line are such names, and a name with U+212A
-  KELVIN SIGN where a field has `k` is not.
+  but is one once each ASCII letter `A` to `Z` in it is read as `a` to
+  `z`. No other code point counts as another case of a letter. So
+  `TENANT_ID` in a body and `Agent_Name` in a line are such names, and a
+  name with U+212A KELVIN SIGN where a field has `k` is not.
 - **Unicode code points:** the length counts code points, not UTF-16 code
   units or UTF-8 bytes, so U+1F600 counts once.
-- **General category Cc:** U+0000–U+001F and U+007F–U+009F.
-- **Unicode White_Space characters:** U+0009–U+000D, U+0020, U+0085,
-  U+00A0, U+1680, U+2000–U+200A, U+2028, U+2029, U+202F, U+205F and
+- **General category Cc:** U+0000 to U+001F and U+007F to U+009F.
+- **Unicode White_Space characters:** U+0009 to U+000D, U+0020, U+0085,
+  U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and
   U+3000. An empty `tenant_id` is no tenant, not white space.
 
 A refused body changes nothing: a refused create leaves no session, and a
@@ -883,7 +889,7 @@ it refuses three: a create that names `_unknown_fields`, a line without
 It measures a `tenant_id` after trimming white space from both ends, and
 stores the trimmed value. Trimming removes the code points Python's
 `str.isspace()` matches: the Unicode White_Space characters above and
-U+001C–U+001F. It refuses the trimmed value when it is empty, has more
+U+001C to U+001F. It refuses the trimmed value when it is empty, has more
 than 256 code points or holds a character of category Cc. So it stores
 `"x" * 256 + " "` as 256 code points and `"\tteam\t"` as `team`, and
 refuses U+3000 or U+0085 alone. It stores the

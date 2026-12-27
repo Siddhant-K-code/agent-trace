@@ -939,9 +939,9 @@ _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 # The code points with the Unicode White_Space property.
 _WHITE_SPACE = frozenset(
     [chr(code) for code in range(0x09, 0x0E)]
-    + [" ", "\x85", "\xa0", " "]
+    + [" ", "\x85", "\xa0", "\u1680"]
     + [chr(code) for code in range(0x2000, 0x200B)]
-    + [" ", " ", " ", " ", "　"]
+    + ["\u2028", "\u2029", "\u202f", "\u205f", "\u3000"]
 )
 _SESSION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _EVENT_FIELDS = ("event_type", "event_id", "timestamp")
@@ -1653,8 +1653,8 @@ class TestOptionalRefusals(unittest.TestCase):
             ({"session_id": "s", "STATUS": "ok", "Device_Code": "d"}, False, set()),
             # U+212A KELVIN SIGN and U+017F LATIN SMALL LETTER LONG S are not
             # ASCII letters, though Unicode case mapping links them to k and s.
-            ({"session_id": "s", "total_toKens": 1}, False, set()),
-            ({"session_id": "s", "ſession_id": "x"}, False, set()),
+            ({"session_id": "s", "total_to\u212aens": 1}, False, set()),
+            ({"session_id": "s", "\u017fession_id": "x"}, False, set()),
             ({"session_id": "s", "tenant_id": "t", "agent_name": "a"}, False, set()),
             ({**line, "tool_name": "Bash"}, True, set()),
         ):
@@ -1697,10 +1697,10 @@ class TestOptionalRefusals(unittest.TestCase):
             ("\U0001f600" * 256, False), ("\U0001f600" * 257, True),
             ("", False), (" team ", False), ("téam", False),
             ("te\x1bam", True), ("te\nam", True), ("\x7f", True), ("\x9f", True),
-            ("   ", True), ("　", True), ("\x85", True), ("  ", True),
-            (" ", True),
+            ("   ", True), ("\u3000", True), ("\x85", True), ("\u00a0\u00a0", True),
+            ("\u2028", True),
             # A bidirectional control is category Cf, not Cc.
-            ("te‮am", False),
+            ("te\u202eam", False),
             (None, False), (7, False),
         ):
             with self.subTest(value=value):
@@ -1807,13 +1807,13 @@ class TestOptionalRefusals(unittest.TestCase):
             " a body and a line: the event and session metadata fields of [trace schema"
             " v1](trace-schema.md), the [contract session fields](#session-fields), and `seq`.",
             "- **Differs only in ASCII letter case:** the name is not a contract field, but is"
-            " one once each ASCII letter `A`–`Z` in it is read as `a`–`z`. No other"
+            " one once each ASCII letter `A` to `Z` in it is read as `a` to `z`. No other"
             " code point counts as another case of a letter.",
             "- **Unicode code points:** the length counts code points, not UTF-16 code units or"
             " UTF-8 bytes,",
-            "- **General category Cc:** U+0000–U+001F and U+007F–U+009F.",
-            "- **Unicode White_Space characters:** U+0009–U+000D, U+0020, U+0085, U+00A0,"
-            " U+1680, U+2000–U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.",
+            "- **General category Cc:** U+0000 to U+001F and U+007F to U+009F.",
+            "- **Unicode White_Space characters:** U+0009 to U+000D, U+0020, U+0085, U+00A0,"
+            " U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.",
             "A refused body changes nothing: a refused create leaves no session, and a refused"
             " update leaves the session as it was. A refused line is not stored, and `refused`"
             " lists it with the code `invalid_event`; the other lines of its batch are stored"
@@ -1856,6 +1856,29 @@ class TestOptionalRefusals(unittest.TestCase):
         for row in (invalid_request, invalid_event):
             with self.subTest(row=row[:30]):
                 self.assertIn(link, row)
+
+    def test_docs_say_v1_may_require_refusing_or_filling_in_a_line(self):
+        # The required post-events-no-event-type fixture and the read-back
+        # check on every stored line are v1 rules, not optional refusals.
+        version = self.section("Version")
+        self.assertIn(
+            "- Version 1 may also require a receiver to refuse, or fill in, a line that [trace"
+            " schema v1](trace-schema.md) already makes invalid, such as one without"
+            " `event_type`, which every receiver refuses. [GET /sessions/<id>/events]"
+            "(#get-sessionsevents) says what each stored line has, and [POST /events]"
+            "(#post-events) which lines are refused.",
+            version,
+        )
+        self.assertIn(
+            "A client sends `event_type`, `event_id` and `timestamp` on every line.", version
+        )
+        self.assertIn("post-events-no-event-type.json", MANIFEST["fixtures"])
+        self.assertNotIn("post-events-no-event-type.json", MANIFEST["may_refuse_fixtures"])
+        schema = ROOT / "src" / "agent_trace" / "schemas" / "trace" / "v1" / "event.schema.json"
+        required = json.loads(schema.read_text(encoding="utf-8"))["required"]
+        for field in _EVENT_FIELDS:
+            with self.subTest(field=field):
+                self.assertIn(field, required)
 
     def test_docs_say_a_stored_line_reads_back_whole(self):
         self.assertIn(
