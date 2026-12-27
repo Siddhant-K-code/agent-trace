@@ -637,7 +637,7 @@ class TestPostEventsRefusedLines(unittest.TestCase):
     def test_line_numbers_count_every_lf_line(self):
         # U+2028, U+2029 and U+0085 are left raw inside a value: only LF ends
         # a line. Lines 1, 3 and 5 are blank and count.
-        raw_separators = _line(data={"text": "SEP"}).replace("SEP", "a b c\u0085d")
+        raw_separators = _line(data={"text": "SEP"}).replace("SEP", "a\u2028b\u2029c\u0085d")
         body = (
             "\n" + _line() + "\n\n" + "not json\r\n" + "   \n"
             + raw_separators + "\n" + "[1]"
