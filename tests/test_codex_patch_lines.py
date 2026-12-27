@@ -164,6 +164,11 @@ class TestCodexPatchLines(unittest.TestCase):
         self.write()
         self.assertEqual(self.lines(), {CALL: 7})
 
+    def test_context_line_with_a_form_feed(self):
+        self.record(PATCH.replace("@@\n", "@@\n \f\n"))
+        self.write(diff=DIFF.replace("-6,2 +6 @@\n", "-5,3 +5,2 @@\n \f\n"))
+        self.assertEqual(self.lines(), {CALL: 7})
+
     def test_duplicate_hook_event_id(self):
         self.record()
         self.write()
