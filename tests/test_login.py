@@ -1503,14 +1503,20 @@ class TestNotARegularFile(LoginCase):
             link.symlink_to(target)
             cases[fifo] = f"refusing to read {fifo}: not a regular file"
             cases[link] = f"refusing to read a symlinked {link}"
-        real_open = os.open
+        def guarded(real):
+            # Any open of a case fails the test, so an open that would block
+            # on the FIFO cannot hang the suite.
+            def guarded_open(path, *args, **kwargs):
+                if isinstance(path, (str, os.PathLike)) and Path(path) in cases:
+                    raise AssertionError(f"opened {path}")
+                return real(path, *args, **kwargs)
+            return guarded_open
 
-        def guarded_open(path, *args, **kwargs):
-            if Path(path) in cases:
-                raise AssertionError(f"opened {path}")
-            return real_open(path, *args, **kwargs)
-
-        with mock.patch.object(login.os, "open", guarded_open):
+        # Python 3.10's pathlib opens through its own reference to io.open,
+        # so Path.open, which read_text calls, is guarded too.
+        with mock.patch.object(login.os, "open", guarded(os.open)), \
+                mock.patch("io.open", guarded(io.open)), mock.patch("builtins.open", guarded(io.open)), \
+                mock.patch.object(Path, "open", guarded(Path.open)):
             for path, message in cases.items():
                 with self.subTest(path=path.name):
                     with self.assertRaises(login.LoginError) as raised:
