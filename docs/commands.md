@@ -4635,12 +4635,17 @@ nothing. See [`list`](#list) for the fix.
 
 ### `retention`
 ```
-agent-strace retention status
+agent-strace retention status [--retention-days N]
+agent-strace retention hold add SESSION [SESSION ...] --reason TEXT
+agent-strace retention hold add --since YYYY-MM-DD --until YYYY-MM-DD --reason TEXT
+agent-strace retention hold list
+agent-strace retention hold release HOLD_ID --reason TEXT
 agent-strace retention clean [--dry-run] [--max-age-days N] [--max-sessions N] [--max-size-mb N]
 ```
 Enforce data retention policies. Configure via `.agent-strace.yaml`:
 ```yaml
 retention:
+  min_age_days: 14
   max_age_days: 30
   max_sessions: 1000
   max_size_mb: 500
@@ -4650,6 +4655,39 @@ Limits apply in order: age, then session count, then storage size. The size
 limit accounts for space freed by sessions already selected by the age/count
 limits, including their compaction checkpoints, before selecting additional
 sessions from oldest to newest. Use `retention clean --dry-run` to preview.
+
+The optional `min_age_days` floor (a nonnegative integer, default 0) protects
+younger sessions even if a count or size limit cannot be met. An alternate
+`--config` cannot lower the project floor. A `max_age_days` setting or flag
+below the floor stops cleanup with an error.
+
+To keep evidence for an investigation, first add a hold. For example:
+
+```sh
+agent-strace retention hold add --since 2026-06-01 --until 2026-06-03 --reason "case 42"
+agent-strace retention hold list
+agent-strace retention clean --dry-run
+agent-strace retention hold release HOLD_ID --reason "case 42 closed"
+```
+
+Use the ID printed by `add` or `list` for `HOLD_ID`. A range selects existing
+sessions by start date, inclusive on both ends in UTC. Later imports need their
+own hold. Overlapping holds must all be released before cleanup can delete a
+session. Held sessions consume neither count nor size budget. Preview and cleanup
+report held sessions separately from those protected by the floor.
+
+Adds and releases append the ID, timestamp and reason to `retention-holds.ndjson`
+in the store. Adds include the selected session IDs. Keep sensitive details out
+of reasons. A malformed history blocks cleanup. These controls apply only to
+`retention clean`. They cannot prevent manual deletion or tenant erasure.
+
+`retention status` and `audit-readiness` compare the floor with `--retention-days`
+(default 90) and show the number of active holds. The audit JSON keeps observed
+coverage separate from `min_age_days`, `active_holds` and `floor_meets_requirement`
+under `checks.retention_coverage`. The comparison does not change the score.
+With a floor configured, `retention status` and `health` for Claude sessions
+warn if the user setting `cleanupPeriodDays` (default 30) is shorter. This
+advisory check reads only Claude Code user settings, never transcript files.
 
 Retention never deletes an open session, and open sessions do not count toward
 `max_sessions` or `max_size_mb`. A session is open when its metadata has no end

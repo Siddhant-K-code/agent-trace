@@ -4689,7 +4689,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret = sub.add_parser("retention", help="manage session data retention")
     ret_sub = p_ret.add_subparsers(dest="retention_command")
 
-    ret_sub.add_parser("status", help="show retention status and what would be deleted")
+    status = ret_sub.add_parser("status", help="show retention status and what would be deleted")
+    status.add_argument("--retention-days", type=float, default=90.0,
+                        help="compare the configured floor with N days (default: 90)")
+    hold = ret_sub.add_parser("hold", help="protect sessions from retention cleanup")
+    actions = hold.add_subparsers(dest="hold_command", required=True)
+    add = actions.add_parser("add", help="hold sessions by ID or inclusive UTC date range")
+    add.add_argument("sessions", nargs="*", metavar="SESSION")
+    add.add_argument("--since", metavar="YYYY-MM-DD")
+    add.add_argument("--until", metavar="YYYY-MM-DD")
+    add.add_argument("--reason", required=True)
+    actions.add_parser("list", help="list active holds")
+    release = actions.add_parser("release", help="release an active hold")
+    release.add_argument("hold_id", metavar="HOLD_ID")
+    release.add_argument("--reason", required=True)
 
     p_ret_clean = ret_sub.add_parser("clean", help="delete sessions that exceed retention limits")
     p_ret_clean.add_argument("--dry-run", action="store_true",

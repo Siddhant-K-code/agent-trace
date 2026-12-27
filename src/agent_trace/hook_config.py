@@ -76,6 +76,36 @@ def claude_config_dir() -> Path:
     return Path(os.path.abspath(value))
 
 
+def claude_retention_warning(floor: int) -> str | None:
+    """Compare only the user's cleanup setting. Never inspect transcripts."""
+    if floor <= 0:
+        return None
+    try:
+        directory = claude_config_dir()
+        if not directory.is_dir():
+            return None
+        path = directory / "settings.json"
+        if path.is_symlink():
+            return None
+        days = 30
+        if path.exists():
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_BYTES:
+                return None
+            settings = _read_json(path)
+            if not isinstance(settings, dict):
+                return None
+            days = settings.get("cleanupPeriodDays", 30)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if type(days) is int and 0 <= days < floor:
+        return (
+            f"Claude Code cleanupPeriodDays ({days} days) is below the "
+            f"retention floor ({floor} days). Transcripts may expire before import or backfill."
+        )
+    return None
+
+
 def gemini_config_dir() -> Path:
     """Return the .gemini directory that Gemini CLI loads user extensions from.
 
