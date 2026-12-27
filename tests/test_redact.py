@@ -2809,12 +2809,15 @@ class TestPatternCost(unittest.TestCase):
             "headers in short bodies": (joined("gl", "pat-", "a" * 10) + "-HX-Api-Key:") * (n // 28),
             "options in short bodies": (joined("hv", "s.", "a" * 16) + "--password=") * (n // 31),
         }
+        # The guard is there to catch quadratic time, which on 1 MB takes
+        # minutes. The slowest shapes take about 0.6 s on a laptop and 1.8 s
+        # on a CI runner, so the limit is 4.0 s.
         for name, text in shapes.items():
             with self.subTest(name):
                 for check in (_contains_secret, redact_value):
                     start = time.thread_time()
                     check(text)
-                    self.assertLess(time.thread_time() - start, 1.0, check.__name__)
+                    self.assertLess(time.thread_time() - start, 4.0, check.__name__)
 
     def test_assignment_near_misses_finish_fast(self):
         # About 1 MB each: candidates that are not assignments, names and
