@@ -192,6 +192,7 @@ When a shell call runs a test or check that `review` recognizes, such as `pytest
 - The hook after the call records the same object on its `tool_result` or `error`, so a file that changed during the run is visible. It leaves `files` out when `tree` is the same as before the call. It records nothing when the call has no `tree`.
 - The first state is from before the whole shell call. For `sed -i s/1/2/ price.py && pytest`, only the second one shows the edited file.
 - Git computes the IDs, so line endings and clean filters apply as they do in a commit. It uses a temporary copy of the index, with git hooks turned off. Your index, commits and files are not changed. A clean filter can write its own files, as it does when you run `git status`; Git LFS does.
+- Hooks run outside the agent's sandbox, and the agent can write the repository's `.git/config`. So a clean filter runs only when it is set in your global or system git config, which is where `git lfs install` puts it. When the repository's own config sets one, as `git lfs install --local`, git-crypt and `nbstripout --install` do, nothing is run and the state is `unsupported`.
 - Changes in the trace directory and in other repositories inside this one are left out.
 
 When there is no state to record, `unavailable` holds the reason in place of `base`, `tree` and `files`:
@@ -201,7 +202,7 @@ When there is no state to record, `unavailable` holds the reason in place of `ba
 | `timeout` | The capture took longer than 1 second. Git is stopped and the check runs as usual |
 | `not_a_repository` | The check ran outside a git repository |
 | `too_many_files` | More than 1,000 files differ from `base` |
-| `unsupported` | The repository has no commit, has submodules, is a sparse checkout, sets `core.worktree`, or has files marked assume-unchanged; the check runs in the background; its directory is missing or not certain, as in `cd $DIR && pytest`; it names a path in another repository, as in `go test -C ../other`; the same command swaps the code and back, as in `git stash && pytest && git stash pop`; or the agent is OpenCode, whose hooks can run after the check starts |
+| `unsupported` | The repository has no commit, has submodules, is a sparse checkout, sets `core.worktree`, has files marked assume-unchanged, or names a command in its own git config that the capture would run, such as a clean filter; git is older than 2.26; the check runs in the background; its directory is missing or not certain, as in `cd $DIR && pytest`; it names a path in another repository, as in `go test -C ../other`; the same command swaps the code and back, as in `git stash && pytest && git stash pop`; or the agent is OpenCode, whose hooks can run after the check starts |
 | `git_error` | Git is missing or failed |
 
 Each check pays for two captures, so the agent waits up to about 2 seconds longer. `duration_ms` shows the time each one took.

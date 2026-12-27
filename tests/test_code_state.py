@@ -77,6 +77,10 @@ class RepoCase(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(text.encode("utf-8"))
 
+    def user_config(self, name, value):
+        os.environ["GIT_CONFIG_GLOBAL"] = str(self.tmp / "gitconfig")
+        self.git("config", "--global", name, value)
+
     def commit(self):
         self.git("add", "-A")
         self.git("commit", "-qm", "x")
@@ -183,7 +187,7 @@ class TestCapture(RepoCase):
 
     def test_line_endings_and_filters_apply_as_in_a_commit(self):
         self.write(".gitattributes", "*.txt text eol=crlf\n*.up filter=upper\n")
-        self.git("config", "filter.upper.clean", "tr a-z A-Z")
+        self.user_config("filter.upper.clean", "tr a-z A-Z")
         self.write("a.txt", "one\r\ntwo\r\n")
         self.write("b.up", "shout\n")
         state = self.capture()
@@ -313,6 +317,61 @@ class TestUnavailable(RepoCase):
         self.git("update-index", "--add", "--cacheinfo", f"160000,{self.git('rev-parse', 'HEAD')},sub")
         self.assertUnavailable("unsupported", self.capture())
 
+    def test_a_command_in_the_config_of_the_repository_is_not_run(self):
+        ran = self.tmp / "ran"
+        command = f"touch '{ran.as_posix()}'; cat"
+        included = self.tmp / "included"
+        included.write_text(f'[filter "a"]\n\tclean = "{command}"\n')
+        self.write("price.py", "PRICE = 4\n")
+        self.git("config", "extensions.worktreeConfig", "true")
+        for attributes in (".gitattributes", ".git/info/attributes"):
+            self.write(attributes, "* filter=a\n")
+            for setting in (
+                ("filter.a.clean", command), ("filter.a.process", command), ("include.path", str(included)),
+                ("--worktree", "filter.a.clean", command), ("filter.A b.c.clean", command),
+            ):
+                with self.subTest(attributes=attributes, setting=setting):
+                    self.git("config", *setting)
+                    self.assertUnavailable("unsupported", self.capture())
+                    with patch.dict(os.environ, {"GIT_CONFIG": os.devnull}):
+                        self.assertUnavailable("unsupported", self.capture())
+                    self.assertFalse(ran.exists())
+                    self.git("config", *setting[:-2], "--unset", setting[-2])
+            (self.repo / attributes).unlink()
+        self.assertIn("tree", self.capture())
+
+    def test_commands_that_other_settings_of_the_repository_add(self):
+        # Git LFS runs an extension inside its own, globally installed filter.
+        self.git("config", "lfs.extension.a.clean", "cat")
+        self.assertUnavailable("unsupported", self.capture())
+        self.git("config", "--unset", "lfs.extension.a.clean")
+        # Git 2.54 runs hooks from the config. Updating an index causes one event.
+        self.git("config", "hook.a.command", "cat")
+        self.git("config", "hook.a.event", "pre-commit")
+        self.assertIn("tree", self.capture())
+        self.git("config", "--add", "hook.a.event", "post-index-change")
+        self.assertUnavailable("unsupported", self.capture())
+        self.git("config", "--unset-all", "hook.a.event")
+        self.user_config("hook.a.event", "post-index-change")
+        self.assertUnavailable("unsupported", self.capture())
+        self.git("config", "--unset", "hook.a.command")
+        self.assertIn("tree", self.capture())
+
+    def test_git_that_cannot_tell_whose_setting_it_is(self):
+        old = tuple(arg.replace("--show-scope", "--no-such-option") for arg in code_state._COMMAND_SETTINGS)
+        with patch.object(code_state, "_COMMAND_SETTINGS", old):
+            self.assertUnavailable("unsupported", self.capture())
+
+    def test_a_partial_clone_does_not_fetch(self):
+        ran = self.tmp / "ran"
+        self.git("config", "uploadpack.allowFilter", "true")
+        clone = self.tmp / "clone"
+        self.git("clone", "-q", "--filter=tree:0", "--no-checkout", self.repo.as_uri(), str(clone))
+        self.git("config", "remote.origin.url", f"ext::touch {ran.as_posix()}", cwd=clone)
+        self.git("config", "protocol.ext.allow", "always", cwd=clone)
+        self.assertUnavailable("git_error", self.capture(clone))
+        self.assertFalse(ran.exists())
+
     def test_a_repository_with_its_files_elsewhere(self):
         (self.tmp / "files").mkdir()
         self.git("config", "core.worktree", str(self.tmp / "files"))
@@ -341,7 +400,7 @@ class TestUnavailable(RepoCase):
     def test_a_slow_filter_is_killed_at_the_deadline(self):
         pid_file = self.tmp / "pid"
         self.write(".gitattributes", "*.slow filter=slow\n")
-        self.git("config", "filter.slow.clean", f"echo $$ > '{pid_file}'; sleep 30; cat")
+        self.user_config("filter.slow.clean", f"echo $$ > '{pid_file}'; sleep 30; cat")
         self.write("a.slow", "x\n")
         started = time.monotonic()
         with patch.object(code_state, "TIME_LIMIT", 1.0):

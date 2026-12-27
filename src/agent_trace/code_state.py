@@ -20,6 +20,10 @@ commit. It works on a copy of the index and writes new tree objects to a
 temporary directory, so the index, the objects and the refs of the repository
 stay as they are. No file content is copied or stored.
 
+A hook runs outside the agent's sandbox. The repository's own git config can
+name commands that git would run here, such as a clean filter, and the agent can
+write that file. A repository that does so is ``unsupported``.
+
 A capture runs on the agent's critical path. It never raises, and it gives up
 after ``TIME_LIMIT`` seconds.
 """
@@ -35,7 +39,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .check_selection import DIRECTORY_KEYS
 from .global_scope import git_root
@@ -75,7 +79,16 @@ _LIST_ENDS = ("", ";", "\n", "&")
 _REPOSITORY_ENV = frozenset({
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX",
     "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",  # the only file "git config" reads, while other commands ignore it
 })
+# Settings that name a command the capture could run: filters, the extensions
+# that Git LFS runs in its own filter, and the hooks Git 2.54 reads from the
+# config, which core.hooksPath does not turn off.
+_COMMAND_SETTINGS = (
+    "config", "--show-scope", "-z", "--get-regexp",
+    r"^(filter\..*\.(clean|process)|lfs\.extension\..*\.clean|hook\..*\.(command|event))$",
+)
+_USER_SCOPES = frozenset({b"system", b"global", b"command"})
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # ``ls-files -s -v`` lines that hide a change from git: a submodule, or a file
 # marked skip-worktree (as in a sparse checkout) or assume-unchanged.
@@ -256,6 +269,9 @@ def _capture(directory: Path, trace_dir: Path, deadline: float) -> dict[str, Any
         git = _Git(str(found), Path(temporary), deadline)
         root, base = git.open()
         traces = _inside(root, trace_dir)
+        # No setting matches: exit 1. Git before 2.26 has no --show-scope: exit 129.
+        if _names_a_command(git.run(*_COMMAND_SETTINGS, statuses={1: "", 129: UNSUPPORTED})):
+            raise _Unavailable(UNSUPPORTED)
         if _HIDDEN_ENTRY.search(git.run("ls-files", "-s", "-v")):
             raise _Unavailable(UNSUPPORTED)
 
@@ -283,6 +299,20 @@ def _capture(directory: Path, trace_dir: Path, deadline: float) -> dict[str, Any
             ))
         tree = _object_id(git.run("write-tree", "--missing-ok").strip())
     return {"base": base, "tree": tree, "files": files}
+
+
+def _names_a_command(settings: bytes) -> bool:
+    """Return True when the repository's own config names a command the capture could run."""
+    fields = settings.split(b"\0")
+    hooks = index_event = False
+    for scope, setting in zip(fields[::2], fields[1::2]):
+        key, _, value = setting.partition(b"\n")
+        index_event = index_event or value == b"post-index-change"  # the only event a capture causes
+        if scope not in _USER_SCOPES and not key.endswith(b".event"):
+            if not key.startswith(b"hook."):
+                return True
+            hooks = True
+    return hooks and index_event
 
 
 def _object_id(value: bytes) -> str:
@@ -364,11 +394,11 @@ class _Git:
             "-c", "core.fsmonitor=false",
             # A split index would write its shared part to the repository.
             "-c", "core.splitIndex=false",
-            # A partial clone must not download missing objects.
-            "-c", "protocol.allow=never",
         )
         self._env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV}
-        self._env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+        # A partial clone must not download missing objects. Unlike the
+        # protocol.allow setting, the repository's config cannot override this.
+        self._env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="none")
 
     def open(self) -> tuple[str, str]:
         """Copy the index and return the repository's root and HEAD commit."""
@@ -401,7 +431,12 @@ class _Git:
         self._env.update(GIT_INDEX_FILE=str(copied), GIT_OBJECT_DIRECTORY=str(database))
         return root, base
 
-    def run(self, *args: str, stdin: bytes | None = None) -> bytes:
+    def run(self, *args: str, stdin: bytes | None = None, statuses: Mapping[int, str] | None = None) -> bytes:
+        """Return git's output.
+
+        *statuses* maps an exit status to the reason to report, or to "" when
+        it is not an error.
+        """
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             raise _Unavailable(TIMEOUT)
@@ -421,8 +456,9 @@ class _Git:
         except BaseException:
             _kill_group(process)
             raise
-        if process.returncode != 0:
-            raise _Unavailable(GIT_ERROR)
+        reason = (statuses or {}).get(process.returncode, GIT_ERROR if process.returncode else "")
+        if reason:
+            raise _Unavailable(reason)
         return output
 
 
