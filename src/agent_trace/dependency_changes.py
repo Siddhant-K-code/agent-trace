@@ -328,7 +328,7 @@ _GEM_VERSION = re.compile(r"""\s*,\s*(?:\[\s*)?(['"])([^'"]*)\1(?!\s*(?:\]\s*)?=
 _GEM_OPTION = re.compile(r"""(?::(\w+)\s*=>|\b(\w+):)\s*(['"])([^'"]+)\3""")
 _GEM_SOURCE = re.compile(r"""\s*source[\s(]\s*(['"])([^'"]+)\1""")
 _GEM_GROUPS = re.compile(r"""(?::groups?\s*=>|\bgroups?:)\s*(\[[^\[\]]*\]|[:'"][^\s,)]+)""")
-_GEM_BLOCKS = frozenset({"if", "unless", "case", "begin"})
+_GEM_BLOCKS = frozenset({"if", "unless", "case", "begin", "def", "class", "module", "while", "until", "for"})
 
 
 def _gem_groups(*texts: str) -> str:
@@ -411,13 +411,15 @@ def _pom(text: str) -> _Manifest:
             manifest.index(value(children(element).get("url")), "maven")
         elif kind in ("dependency", "parent"):
             parts = children(element)
-            group, artifact, version, scope, *rest = (
+            group, artifact, version, scope, optional, *rest = (
                 _PROPERTY.sub(lambda found: properties.get(found[1], found[0]), value(parts.get(name)))
                 for name in ("groupId", "artifactId", "version", "scope", "optional", "type", "classifier")
             )
             target = InstallTarget(f"{group}:{artifact}", _version(version), "maven", "")
-            section = part or (scope if scope in _MAVEN_SCOPES else "")
-            manifest.add(target, [version, scope, *rest], section)
+            # Without a scope Maven takes compile, and without optional false.
+            scope, optional = scope or "compile", optional or "false"
+            section = part or (scope if scope in _MAVEN_SCOPES - {"compile"} else "")
+            manifest.add(target, [version, scope, optional, *rest], section)
     return manifest
 
 

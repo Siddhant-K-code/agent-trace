@@ -259,7 +259,10 @@ class TestReaders(unittest.TestCase):
             source "https://gems.example" do # ours
               gem "b"
               group :development, :test do
-                gem "c"
+                def ci?
+                  ENV["CI"]
+                end
+                gem "c" # do not upgrade
                 if RUBY_VERSION > "3"
                   gem "d"
                 end
@@ -477,9 +480,10 @@ class TestChanges(Repository):
         ), [("react", "changed", "devDependencies", "devDependencies, peerDependencies")])
         dependency = "<project><dependency><groupId>g</groupId><artifactId>a</artifactId>{}</dependency></project>"
         for before, after, moved in (
-            ("<scope>test</scope>", "<scope>compile</scope>", [("g:a", "changed", "test", "compile")]),
+            ("<scope>test</scope>", "<scope>compile</scope>", [("g:a", "changed", "test", "")]),
             ("<scope>test</scope>", "", [("g:a", "changed", "test", "")]),
             ("<optional>true</optional>", "", [("g:a", "changed", "", "")]),
+            ("", "<scope>compile</scope><optional>false</optional>", []),
         ):
             self.assertEqual(self.moves("pom.xml", dependency.format(before), dependency.format(after)), moved)
         managed = "<project><dependencyManagement>{}</dependencyManagement></project>".format(dependency)
@@ -493,6 +497,9 @@ class TestChanges(Repository):
             ('group :x do\n group :y do\n  gem "a"\n end\nend', 'group :y do\n gem "a"\nend',
              [("a", "changed", "group", "group")]),
             ('gem "a"', 'gem "a"\ngem "a", group: :test', [("a", "changed", "", "group")]),
+            ('group :test do\n gem "a"\nend', 'group :test do\n def x\n end\n gem "a"\nend', []),
+            ('group :test do\n def x\n end\n gem "a"\nend', 'group :y do\n def x\n end\n gem "a"\nend',
+             [("a", "changed", "group", "group")]),
         ):
             self.assertEqual(self.moves("Gemfile", before, after), moved)
 
