@@ -1,7 +1,6 @@
 {
   "name": "get-session-counts",
   "summary": "GET /sessions/<id> returns event_count and max_seq, and a repeated line changes neither.",
-  "pending": "agent-strace server does not yet return event_count and max_seq, or store each (session, seq) once",
   "steps": [
     {
       "request": {

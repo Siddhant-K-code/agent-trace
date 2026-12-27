@@ -33,8 +33,8 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,6 +53,7 @@ from .validation_commands import segment_label, shell_shape, strip_prefixes
 VERSION = 1
 TIME_LIMIT = 1.0  # seconds, for one whole capture
 MAX_FILES = 1000
+MAX_COPY = 256 * 1024 * 1024  # bytes, for the index and the other files copied from ".git"
 
 TIMEOUT = "timeout"
 GIT_ERROR = "git_error"
@@ -422,6 +423,7 @@ class _Git:
         self._directory = directory
         self._temporary = temporary
         self._deadline = deadline
+        self._copied = 0
         hooks = temporary / "hooks"
         hooks.mkdir()
         self._options = (
@@ -470,12 +472,7 @@ class _Git:
         for shared in Path(index).parent.glob("sharedindex.*"):  # the rest of a split index
             copies[str(shared)] = shared.name
         for source, name in copies.items():
-            try:
-                # copy2 keeps the index's time. Git uses it to tell which entries
-                # may have changed in the same second as the index was written.
-                shutil.copy2(os.path.join(root, source), snapshot / name)
-            except FileNotFoundError:
-                pass
+            self._copy(os.path.join(root, source), snapshot / name)
         (snapshot / "objects" / "info" / "alternates").write_bytes(
             os.fsencode(os.path.abspath(os.path.join(root, objects))) + b"\n"
         )
@@ -483,6 +480,33 @@ class _Git:
             GIT_DIR=str(snapshot), GIT_WORK_TREE=root, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
         )
         return root, base
+
+    def _copy(self, source: str, target: Path) -> None:
+        """Copy a regular file, if it exists, within the size limit and the deadline.
+
+        The agent can write these files, and could make one endless or huge.
+        """
+        # O_NONBLOCK: opening a FIFO must not wait for a writer.
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            descriptor = os.open(source, flags)
+        except FileNotFoundError:
+            return
+        with open(descriptor, "rb") as file:
+            status = os.fstat(file.fileno())
+            self._copied += status.st_size
+            if not stat.S_ISREG(status.st_mode) or self._copied > MAX_COPY:  # such as a link to /dev/zero
+                raise _Unavailable(UNSUPPORTED)
+            left = status.st_size
+            with target.open("wb") as copy:
+                while left > 0 and (chunk := file.read(min(left, 1024 * 1024))):
+                    if time.monotonic() >= self._deadline:
+                        raise _Unavailable(TIMEOUT)
+                    copy.write(chunk)
+                    left -= len(chunk)
+        # Git uses the index's time to tell which entries may have changed in
+        # the same second as the index was written.
+        os.utime(target, ns=(status.st_atime_ns, status.st_mtime_ns))
 
     def run(self, *args: str, stdin: bytes | None = None, statuses: Mapping[int, str] | None = None) -> bytes:
         """Return git's output.

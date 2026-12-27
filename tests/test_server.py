@@ -2170,7 +2170,11 @@ class TestSessionMetaIsStrictJson(unittest.TestCase):
         for session_id, field, key, value in cases:
             with self.subTest(field):
                 self.assertEqual(listed[session_id][key], value)
-                self.assertEqual(self.served(f"{base}/sessions/{session_id}"), listed[session_id])
+                # GET /sessions/<id> adds the counts, which the list leaves out.
+                self.assertEqual(
+                    self.served(f"{base}/sessions/{session_id}"),
+                    {**listed[session_id], "event_count": 0, "max_seq": 0},
+                )
 
     def test_org_report_reads_nan_and_infinity_in_a_field_it_does_not_need(self):
         store, base = self.serve()
@@ -2954,6 +2958,316 @@ class TestContractErrorsFromHttpServerAndBodies(_ContractServerCase):
                     self.assertEqual(status, 404 if path == b"/sessions/nosuch" else 200)
                     if path == b"/sessions/nosuch":
                         self.assertEqual(json.loads(body)["error"]["request_id"], value)
+
+
+# ---------------------------------------------------------------------------
+# Duplicate-safe POST /events and the counts on GET /sessions/<id>
+# ---------------------------------------------------------------------------
+
+def _seq_record(session_id: str, seq: object, **fields) -> dict:
+    record = {
+        "event_type": "tool_call", "timestamp": 1767225600, "event_id": f"e{seq}",
+        "session_id": session_id, "data": {"tool_name": "Bash"}, "seq": seq,
+    }
+    record.update(fields)
+    return record
+
+
+def _ndjson(*records: dict) -> bytes:
+    return "".join(json.dumps(record) + "\n" for record in records).encode("utf-8")
+
+
+_SEQ_REFUSED = (
+    "[server] Refused one tool_call event because its seq is not an integer "
+    "from 1 to 2^53 - 1."
+)
+
+
+class TestDuplicateSafeEvents(_ContractServerCase):
+    """Each (session, seq) is stored once, and GET /sessions/<id> counts."""
+
+    def post_events(self, body: bytes, port: int | None = None) -> tuple[int, object]:
+        with mock.patch("sys.stderr", io.StringIO()):
+            status, _, reply = _contract_request(
+                port or self.port, "POST", "/events", self.contract, body
+            )
+        return status, reply
+
+    def counts(self, session_id: str) -> tuple[int, int]:
+        status, _, body = self.request("GET", f"/sessions/{session_id}", self.contract)
+        self.assertEqual(status, 200, body)
+        return body["event_count"], body["max_seq"]
+
+    def stored_seqs(self, session_id: str) -> list:
+        events_file = Path(self.tmpdir) / session_id / "events.ndjson"
+        return [json.loads(line).get("seq") for line in events_file.read_text().splitlines()]
+
+    def second_server(self, store: TraceStore | None = None) -> int:
+        """Start another collector on the same storage, with its own index."""
+        server = HTTPServer(
+            ("127.0.0.1", 0),
+            _make_handler(store or TraceStore(self.tmpdir), threading.Lock(), auth_key=self.KEY),
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def test_a_resent_batch_is_accepted_and_stored_once(self):
+        batch = _ndjson(*(_seq_record("dup", seq) for seq in range(1, 5)))
+        for _ in range(3):
+            self.assertEqual(self.post_events(batch), (200, {"accepted": 4, "errors": 0}))
+        self.assertEqual(self.stored_seqs("dup"), [1, 2, 3, 4])
+        self.assertEqual(self.counts("dup"), (4, 4))
+
+    def test_a_repeat_within_one_batch_is_stored_once(self):
+        batch = _ndjson(*(_seq_record("dup", seq) for seq in (1, 2, 2, 1, 3, 3)))
+        self.assertEqual(self.post_events(batch), (200, {"accepted": 6, "errors": 0}))
+        self.assertEqual(self.stored_seqs("dup"), [1, 2, 3])
+
+    def test_a_batch_that_repeats_half_of_the_previous_one(self):
+        first = _ndjson(*(_seq_record("half", seq) for seq in range(1, 11)))
+        second = _ndjson(*(_seq_record("half", seq) for seq in range(6, 16)))
+        self.assertEqual(self.post_events(first), (200, {"accepted": 10, "errors": 0}))
+        self.assertEqual(self.post_events(second), (200, {"accepted": 10, "errors": 0}))
+        self.assertEqual(self.stored_seqs("half"), list(range(1, 16)))
+        self.assertEqual(self.counts("half"), (15, 15))
+
+    def test_a_lone_cr_between_stored_lines_keeps_each_seq_once(self):
+        # load_events, behind GET /sessions/<id>/events, ends a line at a lone CR.
+        self.store.create_session(SessionMeta(session_id="cr", started_at=1767225600))
+        events_file = Path(self.tmpdir) / "cr" / "events.ndjson"
+        events_file.write_bytes(
+            (json.dumps(_seq_record("cr", 1)) + "\r" + json.dumps(_seq_record("cr", 2)) + "\n").encode()
+        )
+        self.assertEqual(self.counts("cr"), (2, 2))
+        batch = _ndjson(_seq_record("cr", 1), _seq_record("cr", 2), _seq_record("cr", 3))
+        self.assertEqual(self.post_events(batch), (200, {"accepted": 3, "errors": 0}))
+        self.assertEqual(self.stored_seqs("cr"), [1, 2, 3])
+        self.assertEqual(self.counts("cr"), (3, 3))
+        status, _, body = self.request("GET", "/sessions/cr/events", self.contract)
+        self.assertEqual((status, len(body.splitlines())), (200, 3))
+
+    def test_seqs_out_of_order_and_with_gaps(self):
+        self.post_events(_ndjson(_seq_record("gaps", 5), _seq_record("gaps", 3)))
+        self.post_events(_ndjson(*(_seq_record("gaps", seq) for seq in (4, 1, 5, 3))))
+        self.assertEqual(self.stored_seqs("gaps"), [5, 3, 4, 1])
+        self.assertEqual(self.counts("gaps"), (4, 5))
+
+    def test_each_session_has_its_own_seqs(self):
+        batch = _ndjson(_seq_record("one", 1), _seq_record("two", 1), _seq_record("one", 1))
+        self.assertEqual(self.post_events(batch), (200, {"accepted": 3, "errors": 0}))
+        self.assertEqual((self.stored_seqs("one"), self.stored_seqs("two")), ([1], [1]))
+
+    def test_a_seq_that_is_not_an_integer_from_1_is_refused(self):
+        texts = [json.dumps(value) for value in (
+            0, -1, 2**53, 10**30, 10**400, 1.5, 2.0, "1", "", True, False, None, [1], {"n": 1},
+        )] + ["1e0", "2E0", "-0", "1" * 5000]
+        for number, text in enumerate(texts):
+            session_id = f"badseq{number}"
+            record = json.dumps(_seq_record(session_id, 0))
+            line = record.replace('"seq": 0', f'"seq": {text}')
+            with self.subTest(seq=text[:20]):
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr):
+                    status, _, reply = _contract_request(
+                        self.port, "POST", "/events", self.contract, (line + "\n").encode()
+                    )
+                # 5,000 digits are more than json.loads reads, so that line
+                # is refused as a line that does not parse, as invalid_event.
+                code = "invalid_seq" if len(text) < 5000 else "invalid_event"
+                self.assertEqual(
+                    (status, reply),
+                    (202, {"accepted": 0, "errors": 1, "refused": [{"line": 1, "code": code}]}),
+                )
+                # Refused lines never create the session.
+                self.assertFalse(self.store.session_exists(session_id))
+                if len(text) < 5000:
+                    self.assertEqual(_without_access_log(stderr.getvalue()), [_SEQ_REFUSED])
+        self.assertEqual(self.store.list_sessions(), [])
+
+    def test_a_refused_seq_does_not_stop_the_rest_of_the_batch(self):
+        batch = _ndjson(
+            _seq_record("mixed", 1), _seq_record("mixed", "2"), _seq_record("mixed", 2),
+            _seq_record("mixed", 1.0),
+        )
+        refused = [{"line": 2, "code": "invalid_seq"}, {"line": 4, "code": "invalid_seq"}]
+        self.assertEqual(
+            self.post_events(batch), (202, {"accepted": 2, "errors": 2, "refused": refused})
+        )
+        self.assertEqual(self.stored_seqs("mixed"), [1, 2])
+
+    def test_the_largest_seq_is_stored_once(self):
+        line = _ndjson(_seq_record("largest", 2**53 - 1))
+        for _ in range(2):
+            self.assertEqual(self.post_events(line), (200, {"accepted": 1, "errors": 0}))
+        self.assertEqual(self.counts("largest"), (1, 2**53 - 1))
+
+    def test_lines_without_seq_are_stored_each_time(self):
+        record = _seq_record("plain", 1)
+        del record["seq"]
+        for _ in range(2):
+            self.assertEqual(
+                self.post_events(_ndjson(record, _seq_record("plain", 1))),
+                (200, {"accepted": 2, "errors": 0}),
+            )
+        self.assertEqual(self.stored_seqs("plain"), [None, 1, None])
+        self.assertEqual(self.counts("plain"), (3, 1))
+
+    def test_counts_of_a_session_without_events_are_zero(self):
+        self.store.create_session(SessionMeta(session_id="empty", started_at=1767225600))
+        self.assertEqual(self.counts("empty"), (0, 0))
+        (Path(self.tmpdir) / "empty" / "events.ndjson").unlink()
+        self.assertEqual(self.counts("empty"), (0, 0))
+
+    def test_counts_cannot_be_set_and_are_not_stored(self):
+        body = json.dumps({
+            "session_id": "counted", "started_at": 1767225600, "event_count": 99, "max_seq": 99,
+        }).encode()
+        self.assertEqual(self.request("POST", "/sessions", self.contract, body)[0], 200)
+        stored = json.loads((Path(self.tmpdir) / "counted" / "meta.json").read_text())
+        self.assertNotIn("event_count", stored)
+        self.assertNotIn("max_seq", stored)
+        self.assertEqual(self.request("POST", "/sessions", self.contract, body)[0], 200)
+        self.assertEqual(self.counts("counted"), (0, 0))
+        listed = self.request("GET", "/sessions", self.contract)[2]
+        self.assertNotIn("event_count", listed[0])
+
+    def test_counts_an_older_collector_stored_are_not_listed(self):
+        # Before this change POST /sessions stored every field of its body, so
+        # an older collector's meta.json can hold event_count and max_seq.
+        self.store.create_session(SessionMeta(session_id="old", started_at=1767225600))
+        meta_file = Path(self.tmpdir) / "old" / "meta.json"
+        record = json.loads(meta_file.read_text(encoding="utf-8"))
+        record.update(event_count=99, max_seq=99)
+        meta_file.write_text(json.dumps(record), encoding="utf-8")
+        status, _, listed = self.request("GET", "/sessions", self.contract)
+        self.assertEqual(status, 200)
+        (entry,) = [item for item in listed if item["session_id"] == "old"]
+        self.assertEqual(entry["started_at"], 1767225600)
+        self.assertNotIn("event_count", entry)
+        self.assertNotIn("max_seq", entry)
+        self.assertEqual(self.counts("old"), (0, 0))
+        # The stored file keeps them as sent.
+        self.assertEqual(json.loads(meta_file.read_text(encoding="utf-8"))["event_count"], 99)
+
+    def test_counts_by_id_prefix(self):
+        self.post_events(_ndjson(_seq_record("prefixed-session", 7)))
+        status, _, body = self.request("GET", "/sessions/prefixed", self.contract)
+        self.assertEqual((status, body["session_id"]), (200, "prefixed-session"))
+        self.assertEqual((body["event_count"], body["max_seq"]), (1, 7))
+
+    def test_a_new_collector_on_the_same_storage_keeps_each_seq_once(self):
+        batch = _ndjson(*(_seq_record("restart", seq) for seq in range(1, 4)))
+        self.post_events(batch)
+        # A restart: another collector with an empty index on the storage.
+        port = self.second_server()
+        resend = _ndjson(*(_seq_record("restart", seq) for seq in range(1, 5)))
+        self.assertEqual(self.post_events(resend, port), (200, {"accepted": 4, "errors": 0}))
+        self.assertEqual(self.stored_seqs("restart"), [1, 2, 3, 4])
+        # The first collector sees what the other one stored.
+        self.assertEqual(self.post_events(resend), (200, {"accepted": 4, "errors": 0}))
+        self.assertEqual(self.stored_seqs("restart"), [1, 2, 3, 4])
+        self.assertEqual(self.counts("restart"), (4, 4))
+
+    def test_lines_another_writer_appends_are_counted_and_not_stored_again(self):
+        self.post_events(_ndjson(_seq_record("shared", 1)))
+        self.assertEqual(self.counts("shared"), (1, 1))
+        # Another program writes the store, as a hook does.
+        self.store.append_event("shared", TraceEvent.from_json(json.dumps(_seq_record("shared", 2))))
+        self.store.append_event("shared", TraceEvent(event_type=EventType.TOOL_CALL))
+        self.assertEqual(self.counts("shared"), (3, 2))
+        self.post_events(_ndjson(_seq_record("shared", 2), _seq_record("shared", 3)))
+        self.assertEqual(self.stored_seqs("shared"), [1, 2, None, 3])
+
+    def test_a_tenant_tag_rewrite_between_requests_keeps_each_seq_once(self):
+        batch = _ndjson(*(_seq_record("tagged", seq) for seq in range(1, 4)))
+        self.post_events(batch)
+        self.store.tag_session("tagged", "team-a")
+        self.assertEqual(self.post_events(batch), (200, {"accepted": 3, "errors": 0}))
+        self.assertEqual(self.stored_seqs("tagged"), [1, 2, 3])
+        self.assertTrue(verify_chain(self.store, "tagged").ok)
+
+    def test_a_repeat_from_another_tenant_is_refused(self):
+        self.post_events(_ndjson(_seq_record("tenanted", 1, tenant_id="team-a")))
+        reply = self.post_events(_ndjson(_seq_record("tenanted", 1, tenant_id="team-b")))
+        refused = [{"line": 1, "seq": 1, "code": "tenant_mismatch"}]
+        self.assertEqual(reply, (202, {"accepted": 0, "errors": 1, "refused": refused}))
+
+    def test_concurrent_posts_of_one_batch_store_each_seq_once(self):
+        ports = [self.port, self.second_server()]
+        batch = _ndjson(*(_seq_record("race", seq) for seq in range(1, 41)))
+        replies = []
+
+        def post(port):
+            replies.append(_contract_request(port, "POST", "/events", self.contract, batch))
+
+        with mock.patch("sys.stderr", io.StringIO()):
+            threads = [threading.Thread(target=post, args=(ports[n % 2],)) for n in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        self.assertEqual(
+            [(status, body) for status, _, body in replies],
+            [(200, {"accepted": 40, "errors": 0})] * 8,
+        )
+        self.assertEqual(sorted(self.stored_seqs("race")), list(range(1, 41)))
+        result = verify_chain(self.store, "race")
+        self.assertEqual((result.ok, result.state), (True, "unanchored"))
+
+    def test_a_post_reads_only_the_new_lines_of_a_long_session(self):
+        lines = [json.dumps(_seq_record("long", seq)) for seq in range(1, 5001)]
+        self.store.create_session(SessionMeta(session_id="long", started_at=1767225600))
+        (Path(self.tmpdir) / "long" / "events.ndjson").write_text("\n".join(lines) + "\n")
+        self.assertEqual(self.counts("long"), (5000, 5000))
+        import agent_trace.store as store_module
+
+        batch = _ndjson(*(_seq_record("long", seq) for seq in (5001, 5002, 5003, 1, 2)))
+        with mock.patch.object(
+            store_module, "_line_facts", wraps=store_module._line_facts
+        ) as parsed, mock.patch.object(
+            store_module, "refuse_lines_not_utf8"
+        ) as whole_read:
+            self.assertEqual(self.post_events(batch), (200, {"accepted": 5, "errors": 0}))
+            self.assertEqual(self.counts("long"), (5003, 5003))
+        # Each new line is parsed once, by the read after its write.
+        self.assertEqual(parsed.call_count, 3)
+        whole_read.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_counts_of_a_symlinked_event_stream_are_session_unreadable(self):
+        self.store.create_session(SessionMeta(session_id="linked", started_at=1767225600))
+        events_file = Path(self.tmpdir) / "linked" / "events.ndjson"
+        outside = Path(self.tmpdir) / "outside.ndjson"
+        outside.write_text(json.dumps(_seq_record("linked", 1)) + "\n")
+        events_file.unlink()
+        os.symlink(outside, events_file)
+        self.assert_envelope(
+            self.request("GET", "/sessions/linked", self.contract), 400, "session_unreadable",
+            "refusing symlinked event stream",
+        )
+        self.assertEqual(
+            self.request("GET", "/sessions/linked", self.auth)[::2],
+            (400, {"error": "refusing symlinked event stream"}),
+        )
+
+    def test_counts_that_cannot_be_read_are_a_500_that_names_no_path(self):
+        self.store.create_session(SessionMeta(session_id="unread", started_at=1767225600))
+        secret_path = os.path.join(self.tmpdir, "unread", "events.ndjson")
+        failure = PermissionError(13, "Permission denied", secret_path)
+        stderr = io.StringIO()
+        with mock.patch.object(self.store, "stream_counts", side_effect=failure), \
+                mock.patch("sys.stderr", stderr):
+            reply = _contract_request(
+                self.port, "GET", "/sessions/unread", {**self.contract, "X-Request-Id": "read-1"}
+            )
+        self.assert_envelope(reply, 500, "internal_error", "the collector could not read the session")
+        self.assertNotIn(secret_path, json.dumps(reply[2]))
+        self.assertIn("request read-1", stderr.getvalue())
+        # The cause as the server prints it. The error quotes the path with
+        # repr, which doubles each backslash in a Windows path.
+        self.assertIn(str(failure), stderr.getvalue())
 
 
 class TestEveryErrorStatusHasACode(unittest.TestCase):

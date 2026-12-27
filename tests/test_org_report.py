@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import warnings
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -525,6 +526,49 @@ class TestCollectorClient(unittest.TestCase):
             validate_collector_endpoint("http://example.com/base", allow_insecure_http=True),
             "http://example.com/base",
         )
+
+    def test_no_hostile_endpoint_is_reached(self):
+        # On a Python without the CVE-2025-0938 fix, urlsplit takes the
+        # address in brackets for the hostname, so the http rule saw loopback.
+        old_urlsplit = patch.object(urllib.parse, "_check_bracketed_netloc", lambda netloc: None, create=True)
+        attempts = []
+
+        def refused(*args, **kwargs):
+            attempts.append(args)
+            raise OSError("test: no connection is allowed")
+
+        with old_urlsplit, patch("socket.create_connection", refused), \
+                patch("socket.getaddrinfo", refused), \
+                patch.dict(os.environ, {"AGENT_STRACE_AUTH_KEY": "k1"}):
+            for endpoint in ("http://[::1]evil.example", "http://[::1].evil.example:4317"):
+                for flag in ((), ("--allow-insecure-http",)):
+                    with self.subTest(endpoint=endpoint, flag=flag):
+                        args = build_parser().parse_args(
+                            ["org-report", "--month", "2026-08", "--endpoint", endpoint, *flag]
+                        )
+                        with patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                            self.assertEqual(cmd_org_report(args), 1)
+                        self.assertEqual((stdout.getvalue(), stderr.getvalue()), (
+                            "",
+                            "org-report failed: collector endpoint must be host[:port], "
+                            "with brackets only around an IPv6 address\n",
+                        ))
+        self.assertEqual(attempts, [])
+
+    def test_a_non_ascii_endpoint_is_refused(self):
+        for endpoint in ("http://evil\u202e.example:4317", "https://b\u00fccher.example",
+                         "http://127.0.0.1:9/\u00fc"):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(ValueError, "must be ASCII"):
+                validate_collector_endpoint(endpoint, allow_insecure_http=True)
+        args = build_parser().parse_args(
+            ["org-report", "--endpoint", "http://evil\u202e.example:4317", "--allow-insecure-http"]
+        )
+        with patch.dict(os.environ, {"AGENT_STRACE_AUTH_KEY": "k1"}), \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(cmd_org_report(args), 1)
+        self.assertIn("org-report failed: collector endpoint must be ASCII", stderr.getvalue())
 
     def test_auth_enforcement_and_percent_encoded_ids(self):
         meta = self._meta("space id")
