@@ -894,10 +894,7 @@ class TestCollectorRoundTrip(StreamCase):
     def test_a_streamed_session_is_not_a_403_to_every_session(self):
         # One session gets a 403 and the other was streamed: the collector
         # took the streamed one's metadata, so the run does not say every
-        # session got a 403. Alone, the 403 session does.
-        streamed = "streamplus403001"
-        for step, event in enumerate(("session-start", "user-prompt")):
-            self.hook(["--metadata-only", event], payload("claude", event, streamed, self.cwd, step))
+        # session got a 403. Alone in the store, the 403 session does.
         refused = "refused403000001"
         store = TraceStore(self.traces, redact=True)
         store.create_session(SessionMeta(session_id=refused, started_at=NOW, agent_name="claude-code",
@@ -912,11 +909,14 @@ class TestCollectorRoundTrip(StreamCase):
                 raise push._SessionFailed("forbidden", "the collector refused this session for this key: HTTP 403")
             return real(uploader, plan, start_seq)
 
+        streamed = "streamplus403001"
         with mock.patch.object(push.Uploader, "upload", upload):
             self.login_for(refused)
             code, out = self.push()
             self.assertEqual(code, 1, out)
             self.assertIn(push._REFUSED_EVERY_SESSION, out)
+            for step, event in enumerate(("session-start", "user-prompt")):
+                self.hook(["--metadata-only", event], payload("claude", event, streamed, self.cwd, step))
             self.login_for(refused, streamed)
             code, out = self.push()
         self.assertEqual(code, 1, out)

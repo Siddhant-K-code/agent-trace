@@ -1836,8 +1836,10 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
                 + (f", {streamed} streamed" if streamed else "") + ".\n"
             )
             _summary_tail(selection, out)
+            # Sessions in projects not turned on in push.json.
+            by_choice = selection.off + selection.unlisted + selection.unclear
             if (uploader.refused_for_key and uploader.refused_for_key == failed
-                    and not (uploaded or streamed or selection.up_to_date or not_sent)):
+                    and not (uploaded or streamed or selection.up_to_date or not_sent or by_choice)):
                 # Every session in the run got a 403, as with a key that may not send at all.
                 out.write(_REFUSED_EVERY_SESSION)
             return 0 if failed + not_sent == 0 else 1
