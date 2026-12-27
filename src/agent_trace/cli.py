@@ -4164,7 +4164,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_login.add_argument(
         "--endpoint", metavar="URL", default="",
-        help="collector base URL to sign in to (required)",
+        help="collector base URL to sign in to (required, except with --status)",
     )
     p_login.add_argument(
         "--machine-name", metavar="NAME", default=None,
@@ -4182,6 +4182,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument(
         "--allow-insecure-http", action="store_true",
         help="allow plain HTTP to a collector that is not on loopback",
+    )
+    p_login.add_argument(
+        "--status", action="store_true",
+        help="say whether this machine has a saved key, with its collector and key_id, "
+             "and change nothing",
     )
 
     sub.add_parser("logout", help="remove this machine's saved collector key")

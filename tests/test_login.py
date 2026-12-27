@@ -1127,6 +1127,128 @@ class TestLogout(LoginCase):
         self.assertFalse(self.push.parent.exists())
 
 
+class TestStatus(LoginCase):
+    """login --status says what push.json holds, without the key, and changes nothing."""
+
+    def status(self, *extra):
+        return self.run_command(["login", "--status", *extra])
+
+    def home_files(self) -> dict:
+        """Map each path under HOME to its mode and bytes, or "link" or "dir"."""
+        files = {}
+        for path in sorted(self.home.rglob("*")):
+            name = path.relative_to(self.home).as_posix()
+            if path.is_symlink():
+                files[name] = "link"
+            elif path.is_dir():
+                files[name] = ("dir", stat.S_IMODE(path.stat().st_mode))
+            else:
+                files[name] = (stat.S_IMODE(path.stat().st_mode), path.read_bytes())
+        return files
+
+    def write_push(self, data) -> None:
+        self.push.parent.mkdir(mode=0o700)
+        text = data if isinstance(data, str) else json.dumps(data)
+        self.push.write_text(text, encoding="utf-8")
+
+    def test_not_logged_in_creates_nothing(self):
+        with no_network() as attempts:
+            code, out, err = self.status()
+        self.assertEqual((code, out, err), (0, "Not logged in: this machine has no saved key.\n", ""))
+        self.assertEqual(attempts, [])
+        self.assertFalse(self.push.parent.exists())
+
+    def test_names_the_collector_and_key_id_but_not_the_key(self):
+        receiver, url = self.fake_receiver()
+        code, out, err, _ = self.sign_in(receiver, url, "--yes")
+        self.assertEqual(code, 0, err)
+        saved = self.saved()
+        before = self.home_files()
+        with no_network() as attempts:
+            code, out, err = self.status()
+        self.assertEqual((code, err, attempts), (0, "", []))
+        self.assertEqual(
+            out, f"Logged in: this machine has the key {saved['key_id']} for {url} in {self.push}.\n",
+        )
+        self.assert_key_kept_private(saved["key"], out, err)
+        self.assertEqual(self.home_files(), before)
+
+    def test_takes_no_lock_and_writes_nothing(self):
+        self.write_push({"version": 1, "endpoint": "https://collector.example", "key": "ast_old_key"})
+        before = self.home_files()
+        code, out, err = self.status()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(
+            out, f"Logged in: this machine has a key for https://collector.example in {self.push}.\n",
+        )
+        # No push.json.lock beside it, and push.json as it was.
+        self.assertEqual(self.home_files(), before)
+
+    def test_a_key_id_or_endpoint_it_cannot_show_safely(self):
+        self.write_push({
+            "version": 1, "endpoint": "https://collector.example/\x1b[2J", "key": "ast_old_key",
+            "key_id": "key-1\x1b[2J",
+        })
+        code, out, err = self.status()
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("key-1", out)
+        self.assertTrue(out.startswith("Logged in: this machine has a key for https://collector.example/"), out)
+
+    def test_project_choices_without_a_key_are_not_logged_in(self):
+        self.write_push({"version": 1, "projects": {self.app: {"upload": True}}})
+        code, out, err = self.status()
+        self.assertEqual((code, out, err), (0, "Not logged in: this machine has no saved key.\n", ""))
+
+    def test_an_unreadable_file_is_an_error(self):
+        self.write_push("{not json")
+        before = self.home_files()
+        code, out, err = self.status()
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, f"Error: {self.push} cannot be read.\n")
+        self.assertEqual(self.home_files(), before)
+
+    @unittest.skipUnless(POSIX, "symlinks need privileges on Windows")
+    def test_a_symlinked_file_or_directory_is_refused(self):
+        target = self.root / "elsewhere" / "push.json"
+        target.parent.mkdir()
+        target.write_text(json.dumps({"version": 1, "key": "ast_old_key"}), encoding="utf-8")
+        self.push.parent.mkdir(mode=0o700)
+        self.push.symlink_to(target)
+        code, out, err = self.status()
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, f"Error: refusing to read a symlinked {self.push}.\n")
+        self.push.unlink()
+        self.push.parent.rmdir()
+        self.push.parent.symlink_to(target.parent)
+        code, out, err = self.status()
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, f"Error: refusing to read a symlinked {self.push.parent}.\n")
+        self.assertEqual(sorted(path.name for path in target.parent.iterdir()), ["push.json"])
+
+    @unittest.skipUnless(POSIX and os.geteuid() != 0, "needs POSIX modes and a user they apply to")
+    def test_a_directory_it_cannot_read_is_an_error(self):
+        self.write_push({"version": 1, "key": "ast_old_key"})
+        os.chmod(self.push.parent, 0)
+        self.addCleanup(os.chmod, self.push.parent, 0o700)
+        code, out, err = self.status()
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, rf"^Error: could not read {re.escape(str(self.push))}: .*Permission denied.*\.\n$")
+
+    def test_refuses_the_other_options(self):
+        url = "http://127.0.0.1:9"
+        for extra in (
+            ("--endpoint", url), ("--machine-name", "work-laptop"), ("--key-stdin",), ("--yes",),
+            ("--allow-insecure-http",),
+        ):
+            with self.subTest(option=extra[0]), no_network() as attempts:
+                code, out, err = self.status(*extra)
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err, f"Error: --status cannot be used with {extra[0]}.\n")
+                self.assertEqual(attempts, [])
+        self.assertFalse(self.push.parent.exists())
+
+
 class TestNoNetwork(LoginCase):
     def test_no_command_here_connects_without_push_json(self):
         with no_network() as attempts:
@@ -1426,6 +1548,12 @@ class TestCli(LoginCase):
         self.assertIn(f"Saved this machine's key for {url} in {self.push}.", result.stdout)
         self.assertEqual(self.saved()["key"], CREDENTIAL)
         self.assert_key_kept_private(CREDENTIAL, result.stdout, result.stderr)
+        result = subprocess.run(
+            [*base, "login", "--status"], capture_output=True, text=True, env=env, timeout=120,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, f"Logged in: this machine has a key for {url} in {self.push}.\n")
         result = subprocess.run(
             [*base, "logout"], capture_output=True, text=True, env=env, timeout=120,
             stdin=subprocess.DEVNULL,

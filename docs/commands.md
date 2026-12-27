@@ -1227,13 +1227,14 @@ Exit codes:
 ```
 agent-strace login --endpoint URL [--machine-name NAME] [--yes]
                    [--key-stdin] [--allow-insecure-http]
+agent-strace login --status
 ```
 Sign this machine in to a collector and save its key in
 `~/.agent-strace/push.json`. No command uploads sessions with this key yet:
 only `login` and `logout` read `push.json`. The hooks send events to a
 collector only when `AGENT_STRACE_ENDPOINT` is set, with
-`AGENT_STRACE_AUTH_KEY`, as before. `--endpoint` is required, since `login`
-has no default collector.
+`AGENT_STRACE_AUTH_KEY`, as before. `--endpoint` is required, except with
+`--status`, since `login` has no default collector.
 
 `login` gets the key from the collector's
 [sign-in](collector-contract.md#sign-in):
@@ -1293,6 +1294,16 @@ its first request until it has written the file, and `logout` while it
 changes the file. Another `login` or `logout` waits 2 seconds for the lock,
 then stops.
 
+`login --status` says whether this machine has a saved key, and names its
+collector, its `key_id` when `push.json` has a usable one, and the file:
+
+```
+Logged in: this machine has the key key-4f1a9c for https://collector.example.com in /home/dev/.agent-strace/push.json.
+```
+
+Without a saved key it prints `Not logged in: this machine has no saved key.`
+It never prints the key, sends no request, takes no lock and creates nothing.
+
 `login` is separate from the labs [`auth login --server`](#auth), which
 stores a pasted SSO token that expires after an hour, one per server, in
 `auth.json`, while `login` saves one key for this machine in `push.json`.
@@ -1304,12 +1315,13 @@ stores a pasted SSO token that expires after an hour, one per server, in
 | `--yes` | off | Replace a saved key without asking, and keep the project list as shown |
 | `--key-stdin` | off | Read the key from the first line of standard input instead of signing in. Refused when standard input is a terminal. The question about a saved key and the projects question, when `login` asks them, read the lines after it |
 | `--allow-insecure-http` | off | Allow plain HTTP to a collector that is not on loopback. The key then crosses the network unencrypted |
+| `--status` | off | Say whether this machine has a saved key, with its collector and `key_id`, then exit. Changes nothing, and takes no other option |
 
 | Exit code | Meaning |
 |---|---|
-| `0` | The key and the project choices are saved, also when Ctrl-C came after `push.json` was written, which `login` then says |
-| `1` | Nothing was saved, for example because the saved key was kept, the code expired or was denied, the collector refused the key or could not be reached, or `push.json` was locked |
-| `2` | `--endpoint` is missing or invalid, `--machine-name` is invalid, or `--key-stdin` found a terminal or no usable key |
+| `0` | The key and the project choices are saved, also when Ctrl-C came after `push.json` was written, which `login` then says. With `--status`: the status was shown, logged in or not |
+| `1` | Nothing was saved, for example because the saved key was kept, the code expired or was denied, the collector refused the key or could not be reached, or `push.json` was locked. With `--status`: `~/.agent-strace` or `push.json` cannot be read, or is a symlink |
+| `2` | `--endpoint` is missing or invalid, `--machine-name` is invalid, `--key-stdin` found a terminal or no usable key, or `--status` came with another option |
 | `130` | Stopped with Ctrl-C before `push.json` was written; nothing was saved |
 
 #### `push.json`

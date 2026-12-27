@@ -189,6 +189,17 @@ def _has_key(data: dict | None) -> bool:
     return bool(data) and bool(data.get("key"))
 
 
+_NOT_LOGGED_IN = "Not logged in: this machine has no saved key.\n"
+
+
+def _saved_key_names(data: dict) -> tuple[str, str]:
+    """Return the saved endpoint and key_id, each "" when missing or unusable."""
+    endpoint = data.get("endpoint") if isinstance(data.get("endpoint"), str) else ""
+    key_id = data.get("key_id")
+    key_id = key_id if isinstance(key_id, str) and _KEY_ID.fullmatch(key_id) else ""
+    return endpoint, key_id
+
+
 def _saved_projects(data: dict | None) -> dict[str, dict]:
     projects = (data or {}).get("projects")
     if not isinstance(projects, dict):
@@ -726,6 +737,8 @@ def run_login(
     read_secret: Callable[[str], str] = getpass.getpass,
 ) -> int:
     """Run ``agent-strace login``. Tests pass their own *clock* and *read_secret*."""
+    if getattr(args, "status", False):
+        return run_login_status(args)
     out, err = sys.stdout, sys.stderr
     yes = bool(getattr(args, "yes", False))
     # What to say about a key the collector made for this sign-in, when
@@ -883,7 +896,7 @@ def run_logout(args: argparse.Namespace) -> int:
     """Run ``agent-strace logout``."""
     out, err = sys.stdout, sys.stderr
     path = push_file()
-    not_logged_in = "Not logged in: this machine has no saved key.\n"
+    not_logged_in = _NOT_LOGGED_IN
     try:
         # Path.exists raises PermissionError on Python 3.10 and returns False
         # on later ones; lstat tells "no file" from "cannot look" on each.
@@ -903,9 +916,7 @@ def run_logout(args: argparse.Namespace) -> int:
             if not _has_key(data):
                 out.write(not_logged_in)
                 return 0
-            endpoint = data.get("endpoint") if isinstance(data.get("endpoint"), str) else ""
-            key_id = data.get("key_id")
-            key_id = key_id if isinstance(key_id, str) and _KEY_ID.fullmatch(key_id) else ""
+            endpoint, key_id = _saved_key_names(data)
             projects = _saved_projects(data)
             if projects:
                 _write_push_file(path, {"version": PUSH_FILE_VERSION, "projects": projects})
@@ -926,6 +937,54 @@ def run_logout(args: argparse.Namespace) -> int:
     # The key_id finds the key in the collector's list of keys.
     named = f"the key {key_id}" if key_id else "the key"
     out.write(f"The collector accepts {named} until it is revoked there.\n")
+    return 0
+
+
+def run_login_status(args: argparse.Namespace) -> int:
+    """Run ``agent-strace login --status``.
+
+    Says whether push.json holds a key, and for which collector and key_id,
+    without the key. It only reads: no lock, no request, nothing created.
+    """
+    out, err = sys.stdout, sys.stderr
+    path = push_file()
+    try:
+        given = [
+            flag for flag, used in (
+                ("--endpoint", bool(getattr(args, "endpoint", ""))),
+                ("--machine-name", getattr(args, "machine_name", None) is not None),
+                ("--key-stdin", bool(getattr(args, "key_stdin", False))),
+                ("--yes", bool(getattr(args, "yes", False))),
+                ("--allow-insecure-http", bool(getattr(args, "allow_insecure_http", False))),
+            )
+            if used
+        ]
+        if given:
+            raise LoginError(f"--status cannot be used with {', '.join(given)}", EXIT_USAGE)
+        try:
+            # lstat, as in logout, tells "no file" from "cannot look".
+            if stat.S_ISLNK(os.lstat(path.parent).st_mode):
+                raise LoginError(f"refusing to read a symlinked {inert(path.parent)}")
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            out.write(_NOT_LOGGED_IN)
+            return 0
+        except OSError as exc:
+            raise LoginError(f"could not read {inert(path)}: {inert(exc)}") from None
+        try:
+            data = read_push_file(path)
+        except _UnreadablePushFile:
+            raise LoginError(f"{inert(path)} cannot be read") from None
+    except LoginError as exc:
+        err.write(f"Error: {exc}.\n")
+        return exc.code
+    if not _has_key(data):
+        out.write(_NOT_LOGGED_IN)
+        return 0
+    endpoint, key_id = _saved_key_names(data)
+    named = f"the key {key_id}" if key_id else "a key"
+    where = f" for {inert(endpoint)}" if endpoint else ""
+    out.write(f"Logged in: this machine has {named}{where} in {inert(path)}.\n")
     return 0
 
 
