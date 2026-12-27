@@ -1497,6 +1497,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         review_section = ""
         if review:
             from .ci_crosscheck import read_ci
+            from .code_match import with_code_state
             from .review_note import comment_lead
             from .reviewability import (
                 coverage_from_args,
@@ -1520,6 +1521,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                 changed_files=changed, strict_links=strict,
                 ci=read_ci(rev_range=rev_range, prog="pr-comment") if ci_checks else None,
             )
+            report = with_code_state(report, rev_range=rev_range, trace_dir=args.trace_dir)
             report = with_coverage(
                 report, coverage_from_args(args, prog="pr-comment"), changed
             )

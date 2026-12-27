@@ -3,7 +3,7 @@
 Usage:
     agent-strace record [--no-redact] -- <server-command> [args...]
     agent-strace record-http [--no-redact] --url <remote-url> [--port <local-port>] [--ca-file <file>] [--allow-host <name>]
-    agent-strace setup [--no-redact] [--global]
+    agent-strace setup [--no-redact] [--code-state] [--global]
     agent-strace hook <event>
     agent-strace replay [session-id]
     agent-strace list
@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import codecs
 import csv
 import json
 import math
@@ -53,7 +54,7 @@ from .entry import HOOK_PROVIDERS, HOOK_SCOPES
 from .hook_config import claude_config_dir as _claude_config_dir
 from .hook_config import codex_config_dir as _codex_config_dir
 from .hook_config import gemini_config_dir as _gemini_config_dir
-from .hooks import METADATA_ONLY_FLAG, hook_main
+from .hooks import CODE_STATE_FLAG, METADATA_ONLY_FLAG, hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
 from .mcp_server import cmd_mcp
@@ -1435,6 +1436,11 @@ def _hook_command_prefix(args: argparse.Namespace, provider: str = "claude") -> 
     return f"{redact_env}agent-strace hook {scope_arg}{provider_arg}".rstrip()
 
 
+def _code_state_arg(args: argparse.Namespace) -> str:
+    """Return the ``setup --code-state`` argument of the hook that runs before a tool."""
+    return f" {CODE_STATE_FLAG}" if getattr(args, "code_state", False) else ""
+
+
 def _claude_hooks_config(args: argparse.Namespace) -> dict:
     cmd_prefix = _hook_command_prefix(args, provider="claude")
     config = {
@@ -1444,7 +1450,7 @@ def _claude_hooks_config(args: argparse.Namespace) -> dict:
             }],
             "PreToolUse": [{
                 "matcher": "",
-                "hooks": [{"type": "command", "command": f"{cmd_prefix} pre-tool"}],
+                "hooks": [{"type": "command", "command": f"{cmd_prefix}{_code_state_arg(args)} pre-tool"}],
             }],
             "PostToolUse": [{
                 "matcher": "",
@@ -1561,7 +1567,7 @@ def _codex_hooks_config(args: argparse.Namespace) -> dict:
                 "matcher": ".*",
                 "hooks": [{
                     "type": "command",
-                    "command": f"{cmd_prefix} pre-tool",
+                    "command": f"{cmd_prefix}{_code_state_arg(args)} pre-tool",
                 }],
             }],
             "PostToolUse": [{
@@ -1626,7 +1632,7 @@ def _copilot_hooks_config(args: argparse.Namespace) -> dict:
             }],
             "preToolUse": [{
                 "type": "command",
-                "command": f"{cmd_prefix} pre-tool",
+                "command": f"{cmd_prefix}{_code_state_arg(args)} pre-tool",
                 "timeoutSec": 10,
             }],
             "postToolUse": [{
@@ -1690,7 +1696,7 @@ def _gemini_hooks_config(args: argparse.Namespace) -> dict:
                 "hooks": [{
                     "name": "agent-strace-tool-call",
                     "type": "command",
-                    "command": f"{cmd_prefix} pre-tool",
+                    "command": f"{cmd_prefix}{_code_state_arg(args)} pre-tool",
                     "timeout": 5000,
                 }],
             }],
@@ -1740,7 +1746,7 @@ def _cursor_hooks_config(args: argparse.Namespace) -> dict:
             }],
             "beforeShellExecution": [{
                 "type": "command",
-                "command": f"{cmd_prefix} before-shell-execution",
+                "command": f"{cmd_prefix}{_code_state_arg(args)} before-shell-execution",
             }],
             "afterShellExecution": [{
                 "type": "command",
@@ -1970,6 +1976,8 @@ def _install_opencode(args: argparse.Namespace, hook_args: tuple[str, ...] = ())
     from . import opencode_setup
 
     executable = opencode_setup.find_executable()
+    if getattr(args, "code_state", False):
+        hook_args += (CODE_STATE_FLAG,)
     try:
         result = opencode_setup.install_plugin(_redact_setting(args), executable, hook_args=hook_args)
     except OSError as exc:
@@ -2013,11 +2021,11 @@ def _setup_opencode(args: argparse.Namespace) -> int:
     return 0
 
 
-def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tuple[str, str]:
-    """Return the redaction flag note and the re-run command for a plugin report.
+def _skipped_plugin_flags(args: argparse.Namespace, cli: str, product: str) -> tuple[str, str]:
+    """Return a note about unused flags and the re-run command for a plugin report.
 
-    The plugin hooks never get --redact or --no-redact. The note says so, and is
-    empty without either flag. The re-run command keeps the flag.
+    The plugin hooks never get --redact, --no-redact or --code-state. The note
+    says so, and is empty without any of them. The re-run command keeps them.
     """
     redact = _redact_setting(args)
     flag = "" if redact is None else "--redact" if redact else "--no-redact"
@@ -2027,6 +2035,12 @@ def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tu
             f"Did not apply {flag} to {product}. The plugin hooks use the default, "
             "which redacts secrets.\n"
         )
+    if getattr(args, "code_state", False):
+        note += (
+            f"Did not apply {CODE_STATE_FLAG} to {product}. The plugin hooks do not record "
+            "code state.\n"
+        )
+        flag = f"{flag} {CODE_STATE_FLAG}".strip()
     scope = " --global" if getattr(args, "global_config", False) else ""
     return note, f"agent-strace setup{scope} --cli {cli} {flag}".rstrip()
 
@@ -2034,7 +2048,7 @@ def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tu
 def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) -> None:
     """Explain why setup leaves Copilot CLI hooks to an installed plugin."""
     user_hooks = _copilot_config_dir() / "hooks" / "agent-strace.json"
-    redact_note, rerun = _skipped_redact_flag(args, "copilot", "Copilot CLI")
+    flag_note, rerun = _skipped_plugin_flags(args, "copilot", "Copilot CLI")
     for plugin_dir in plugin_dirs:
         sys.stderr.write(
             f"Found the agent-trace Copilot CLI plugin at {plugin_dir}; it already registers "
@@ -2042,7 +2056,7 @@ def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) ->
         )
     sys.stderr.write(
         f"Did not write {user_hooks}: Copilot CLI would run both and record every event twice.\n"
-        f"{redact_note}"
+        f"{flag_note}"
         "To use user-level hooks instead, run `copilot plugin uninstall agent-strace`, "
         f"then run `{rerun}` again.\n"
     )
@@ -2111,7 +2125,7 @@ _CODEX_PLUGIN_GUIDANCE = (
 def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -> None:
     """Explain why setup leaves Codex hooks to an enabled agent-trace plugin."""
     hooks_path = _codex_config_dir() / "hooks.json"
-    redact_note, rerun = _skipped_redact_flag(args, "codex", "Codex")
+    flag_note, rerun = _skipped_plugin_flags(args, "codex", "Codex")
     for plugin in plugins:
         sys.stderr.write(
             f"Found the agent-trace Codex plugin {plugin.key} at {plugin.root}. "
@@ -2119,7 +2133,7 @@ def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -
         )
     sys.stderr.write(
         f"Did not write {hooks_path}: Codex would run both and record every event twice.\n"
-        f"{redact_note}"
+        f"{flag_note}"
     )
     sys.stderr.write(
         f"To use {hooks_path} instead, run {codex_plugin_remove_commands(plugins)}, "
@@ -2150,6 +2164,12 @@ def _copilot_cloud_redact_env(args: argparse.Namespace) -> dict[str, str]:
 
 
 def _setup_copilot_cloud(args: argparse.Namespace) -> int:
+    if getattr(args, "code_state", False):
+        sys.stderr.write(
+            f"setup --cli copilot-cloud sends events to a collector; {CODE_STATE_FLAG} records "
+            "only in a local trace.\n"
+        )
+        return 2
     from .copilot_cloud import (
         SETUP_STEPS_RELATIVE_PATH,
         find_repo_root,
@@ -2268,6 +2288,11 @@ def _setup_managed(args: argparse.Namespace, cli: str, verify: bool, live: bool)
         return 2
     if getattr(args, "no_redact", False):
         sys.stderr.write("setup --managed always redacts; --no-redact is not allowed.\n")
+        return 2
+    if getattr(args, "code_state", False):
+        sys.stderr.write(
+            f"setup --managed records metadata only; {CODE_STATE_FLAG} is not allowed.\n"
+        )
         return 2
     if live and cli != "claude":
         sys.stderr.write("setup --managed --verify --live supports only --cli claude.\n")
@@ -2850,12 +2875,17 @@ LABS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 LABS_DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/labs.md"
 
 # Deprecated commands: name -> (replacement or None, release that removes it).
-# Each still parses and runs as before, and prints one line on stderr only.
+# A name is a command, or a command and one of its subcommands, such as
+# "auth login". Each still parses and runs as before, and prints one line on
+# stderr only.
 DEPRECATED: dict[str, tuple[str | None, str]] = {
     "skills-eval": ("agent-strace skills eval", "1.0.0"),
     "standup": ("agent-strace explain", "1.0.0"),
     "curve": (None, "1.0.0"),
     "inflation": (None, "1.0.0"),
+    "auth login": ("agent-strace login", "1.0.0"),
+    "auth logout": ("agent-strace logout", "1.0.0"),
+    "auth status": ("agent-strace login --status", "1.0.0"),
 }
 NO_DEPRECATION_ENV = "AGENT_STRACE_NO_DEPRECATION"
 
@@ -2870,13 +2900,18 @@ def _warn_if_deprecated(raw_argv: list[str], command: str) -> None:
     """Print the deprecation line when the user typed a deprecated command.
 
     ``skills eval`` is routed to ``skills-eval``, so the check uses the name
-    in the raw arguments, not the parsed command.
+    in the raw arguments, not the parsed command. A deprecated subcommand,
+    such as ``auth login``, is the command and the word after it.
     """
-    if command not in DEPRECATED or os.environ.get(NO_DEPRECATION_ENV, "") == "1":
+    if os.environ.get(NO_DEPRECATION_ENV, "") == "1":
         return
     index = _command_index(raw_argv)
-    if index < len(raw_argv) and raw_argv[index] == command:
-        sys.stderr.write(_deprecation_line(command) + "\n")
+    if index >= len(raw_argv) or raw_argv[index] != command:
+        return
+    for name in (" ".join(raw_argv[index:index + 2]), command):
+        if name in DEPRECATED:
+            sys.stderr.write(_deprecation_line(name) + "\n")
+            return
 
 
 _HELP_EPILOG = (
@@ -2907,9 +2942,34 @@ def _command_summaries(parser: argparse.ArgumentParser) -> dict[str, str]:
     return {}
 
 
+def _subcommand_parsers(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    """Map each subcommand of *parser* to its parser."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+def _deprecated_commands(parser: argparse.ArgumentParser) -> set[str]:
+    """Return the commands help marks (deprecated).
+
+    A command is marked when it is deprecated, or when each of its
+    subcommands is. A command with one deprecated subcommand of two is not.
+    """
+    marked = set()
+    for name, command in _subcommand_parsers(parser).items():
+        subcommands = _subcommand_parsers(command)
+        if name in DEPRECATED or (
+            subcommands and all(f"{name} {sub}" in DEPRECATED for sub in subcommands)
+        ):
+            marked.add(name)
+    return marked
+
+
 def _format_command_groups(
     groups: tuple[tuple[str, tuple[str, ...]], ...],
     summaries: dict[str, str],
+    deprecated: set[str],
 ) -> str:
     import textwrap
 
@@ -2924,7 +2984,7 @@ def _format_command_groups(
         for name in members:
             indent = f"  {name}".ljust(column)
             summary = summaries.get(name, "")
-            if name in DEPRECATED:
+            if name in deprecated:
                 summary = f"{summary} (deprecated)".lstrip()
             lines.append(textwrap.fill(
                 summary,
@@ -2945,8 +3005,10 @@ def _help_groups(include_all: bool) -> tuple[tuple[str, tuple[str, ...]], ...]:
     )
 
 
-def _root_description(summaries: dict[str, str], include_all: bool = False) -> str:
-    return JOB_SENTENCE + "\n\n" + _format_command_groups(_help_groups(include_all), summaries)
+def _root_description(parser: argparse.ArgumentParser, include_all: bool = False) -> str:
+    return JOB_SENTENCE + "\n\n" + _format_command_groups(
+        _help_groups(include_all), _command_summaries(parser), _deprecated_commands(parser),
+    )
 
 
 class _HelpAllAction(argparse.Action):
@@ -2958,19 +3020,20 @@ class _HelpAllAction(argparse.Action):
                          nargs=0, help=help)
 
     def __call__(self, parser, namespace, values, option_string=None):
-        parser.description = _root_description(_command_summaries(parser), include_all=True)
+        parser.description = _root_description(parser, include_all=True)
         parser.print_help()
         parser.exit()
 
 
 def cmd_labs(args: argparse.Namespace) -> int:
     """List the labs commands by group."""
-    summaries = _command_summaries(build_parser())
+    parser = build_parser()
+    summaries = _command_summaries(parser)
     print("Experimental and specialist commands. Each works as before, with the same")
     print("flags and output, but is left out of 'agent-strace --help'.")
     print(f"Docs: {LABS_DOCS_URL}")
     print()
-    print(_format_command_groups(LABS_GROUPS, summaries))
+    print(_format_command_groups(LABS_GROUPS, summaries, _deprecated_commands(parser)))
     print()
     print("Run 'agent-strace <command> -h' for a command's options.")
     return 0
@@ -3211,6 +3274,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="record event types, timing, IDs and tool names only; omit prompts, responses, "
              "tool input and output, errors, paths and diffs; always redact secrets",
     )
+    p_hook.add_argument(
+        CODE_STATE_FLAG,
+        dest="code_state",
+        action="store_true",
+        help="with pre-tool, record the git state of the code before and after each test or check "
+             "(written by setup --code-state)",
+    )
     # Written by `setup --global`; the hook then applies the global-scope rules.
     p_hook.add_argument("--scope", choices=list(HOOK_SCOPES), help=argparse.SUPPRESS)
     p_hook.add_argument("event", nargs="?", help="hook event: session-start, session-end, pre-tool, post-tool, post-tool-failure")
@@ -3227,6 +3297,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-redact",
         action="store_true",
         help="disable automatic secret redaction in generated hooks",
+    )
+    p_setup.add_argument(
+        CODE_STATE_FLAG,
+        dest="code_state",
+        action="store_true",
+        help="also record which code each test or check ran on: the HEAD commit, the git tree of "
+             "the working files, and the path and blob ID of each changed file; runs git before "
+             "and after each check, for up to 1 second each time; stays in the local trace",
     )
     p_setup.add_argument(
         "--global",
@@ -4164,8 +4242,8 @@ def build_parser() -> argparse.ArgumentParser:
         "login", help="sign this machine in to a collector and save its key",
     )
     p_login.add_argument(
-        "--endpoint", metavar="URL", default="",
-        help="collector base URL to sign in to (required)",
+        "--endpoint", metavar="URL", default=None,
+        help="collector base URL to sign in to (required, except with --status)",
     )
     p_login.add_argument(
         "--machine-name", metavar="NAME", default=None,
@@ -4183,6 +4261,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument(
         "--allow-insecure-http", action="store_true",
         help="allow plain HTTP to a collector that is not on loopback",
+    )
+    p_login.add_argument(
+        "--status", action="store_true",
+        help="say whether this machine has a saved key, with its collector and key_id, "
+             "and change nothing",
     )
 
     sub.add_parser("logout", help="remove this machine's saved collector key")
@@ -4729,7 +4812,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("labs", help="list experimental and specialist commands")
 
-    parser.description = _root_description(_command_summaries(parser))
+    parser.description = _root_description(parser)
     return parser
 
 
@@ -5008,7 +5091,25 @@ def _parse_cli_args(parser: argparse.ArgumentParser, argv: list[str]) -> argpars
         raise
 
 
+def _escape_unencodable(error: UnicodeError) -> tuple[str, int]:
+    # \uXXXX per UTF-16 unit, so piped --format json output stays valid JSON.
+    units = error.object[error.start:error.end].encode("utf-16-be", "surrogatepass")
+    escaped = "".join(f"\\u{units[i]:02x}{units[i + 1]:02x}" for i in range(0, len(units), 2))
+    return escaped, error.end
+
+
 def main() -> None:
+    # A redirected stream on Windows is often cp1252, which lacks the rules and
+    # check marks in reports. Escape those characters instead of crashing.
+    # Keep UTF-8 strict so a missed lone surrogate still raises.
+    if (
+        getattr(sys.stdout, "errors", None) == "strict"
+        and hasattr(sys.stdout, "reconfigure")
+        and codecs.lookup(sys.stdout.encoding).name != "utf-8"
+    ):
+        codecs.register_error("agent_strace_escape", _escape_unencodable)
+        sys.stdout.reconfigure(errors="agent_strace_escape")
+
     parser = build_parser()
     raw_argv = sys.argv[1:]
     argv = _normalise_skills_argv(_normalise_policy_argv(raw_argv))
@@ -5025,6 +5126,8 @@ def main() -> None:
             hook_args += ["--scope", args.scope]
         if getattr(args, "metadata_only", False):
             hook_args.append(METADATA_ONLY_FLAG)
+        if getattr(args, "code_state", False):
+            hook_args.append(CODE_STATE_FLAG)
         if args.event:
             hook_args.append(args.event)
         hook_main(hook_args)

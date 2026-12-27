@@ -65,7 +65,7 @@ Detected patterns:
 | `key-` values | `key-` followed by 16 or more letters or digits |
 | `token-` values | `token-` followed by 16 or more letters or digits |
 | Key-named values | A string value under one of these keys: `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `api-key`, `x-api-key`, `access_token`, `refresh_token`, `auth_token`, `authorization`, `credential`, `credentials`, `private_key`, `privatekey`, `passphrase`, `client_secret`, `connection_string`, `database_url`, `db_url`, `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `access_key_id`, `secret_access_key`, `session_token`, `secret_key`, `secret_key_base`, `access_key`, `session_key`, `master_key`, `encryption_key`, `signing_key`. Case, `_` and `-` do not count, so `clientSecret` and `CLIENT-SECRET` match `client_secret`. Every string under the key is replaced, at any depth: in a list, in a nested object, or in a list of objects. Numbers, booleans and `null` are kept. |
-| Long lowercase hex strings | Any run of 40 or more characters from `[0-9a-f]`, anywhere in a string. This includes full 40-character git commit SHAs and SHA-256 digests (`sha256:<hex>` keeps the prefix). Uppercase hex is not matched. The exceptions are the `policy_sha256` digest of a schema-validated `agent_trace_authorization` v1 record, and the digests a hook records of content it captured: `read.sha256` on a tool result, and `output_sha256` on a [cut tool result or error](commands.md#hook). |
+| Long lowercase hex strings | Any run of 40 or more characters from `[0-9a-f]`, anywhere in a string. This includes full 40-character git commit SHAs and SHA-256 digests (`sha256:<hex>` keeps the prefix). Uppercase hex is not matched. The exceptions are the `policy_sha256` digest of a schema-validated `agent_trace_authorization` v1 record, and the digests a hook records of content it captured: `read.sha256` on a tool result, and `output_sha256` on a [cut tool result or error](commands.md#hook). The git object IDs of a [recorded code state](setup.md#code-state-around-checks) are kept too: `base`, `tree` and `files[].blob` inside `code_state`, when the whole value is 40 or 64 lowercase hex digits. |
 | Private keys | PEM blocks whose label ends in `PRIVATE KEY`, such as `RSA PRIVATE KEY`, `ENCRYPTED PRIVATE KEY` or `OPENSSH PRIVATE KEY`, and `PGP PRIVATE KEY BLOCK` blocks. A block with no END line before the next BEGIN line, such as a key cut short, is redacted from its BEGIN line to the end of its base64 body. Base64 body lines that end in an END line with no BEGIN line, such as the output of `tail` on a key file, are redacted from the first body line through the END line. Body lines may start with a line number as printed by `cat -n` or Claude Code. Certificates and public keys are not matched. |
 
 In the Python decorator, keywords collected by a `**kwargs` parameter are stored as an object, so a key-named keyword such as `password` is redacted. A dict passed as one argument is stored as repr text, so its keys are not matched.
@@ -167,9 +167,12 @@ The rules also apply to the exported session metadata. In `attribution`,
 `actor_id`, `engineer_id`, `user_id`, `git_author`, and `os_user` are
 replaced with `<user>`, `git_author_email` with `<email>`, and `hostname`
 with `<hostname>`. Empty and null fields are preserved. Elsewhere, in events
-and metadata, home paths, user names and hostnames are matched against the
-machine that runs the export, so a session recorded on another machine can
-keep them, for example in `working_dir`.
+and metadata, the same recorded values are replaced as whole words (the host
+name in any case, the others as recorded), and `/Users/<os_user>` and
+`/home/<os_user>` become `~`, so it does not matter
+which machine runs the export. Values shorter than 3 characters are only
+replaced in `attribution` and in those two paths. Home paths, user names and
+hostnames of the machine that runs the export are replaced too.
 
 Add custom patterns via `.agent-strace/anonymize.yaml`:
 
@@ -330,7 +333,7 @@ at once, for example a hook and a CLI command:
 
 | File | Contents |
 |---|---|
-| `~/.agent-strace/auth.json` | Per-server CLI tokens from `agent-strace auth login` |
+| `~/.agent-strace/auth.json` | Per-server CLI tokens from the deprecated `agent-strace auth login`. Only the deprecated `auth` commands read it, and `login` does not move its tokens to `push.json`. An existing file is left in place and is safe to delete |
 | `~/.agent-strace/push.json` | This machine's collector key and project choices from `agent-strace login`, mode `0600`, lock wait 2 s |
 | `.agent-traces/push-ledger.json` | What `agent-strace push` has confirmed at each collector, with no key and no session content, mode `0600`, lock wait 2 s for the whole run |
 | `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, current analytics session, and whether the research invite was shown (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |

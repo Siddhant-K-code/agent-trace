@@ -35,6 +35,7 @@ import agent_trace.store as store_module
 from agent_trace.event_data import parse_mapping
 from agent_trace.evidence_health import assess_evidence_health
 from agent_trace.hooks import (
+    NESTED_TOO_DEEPLY,
     _PROVIDER_ENV,
     _active_session_path,
     _cut_tool_output,
@@ -54,7 +55,7 @@ from agent_trace.hooks import (
     handle_subagent,
     hook_main,
 )
-from agent_trace.models import EventType, TraceEvent
+from agent_trace.models import MAX_EVENT_DEPTH, EventType, TraceEvent
 from agent_trace.otlp import session_to_otlp, session_to_otlp_genai
 from agent_trace.redact import redact_data, redaction_marker
 from agent_trace.reviewability import _result_status
@@ -2546,6 +2547,338 @@ class TestMetaCounterConcurrency(_PendingCallsHookTest):
         self.assertEqual(
             sum(e.event_type == EventType.TOOL_CALL for e in recorded), expected
         )
+
+
+_HOOK_EVENT_TYPES = {
+    "session-start": EventType.SESSION_START,
+    "session-end": EventType.SESSION_END,
+    "pre-tool": EventType.TOOL_CALL,
+    "post-tool": EventType.TOOL_RESULT,
+    "post-tool-failure": EventType.ERROR,
+    "user-prompt": EventType.USER_PROMPT,
+    "stop": EventType.ASSISTANT_RESPONSE,
+    "subagent-start": EventType.SUBAGENT_START,
+    "subagent-stop": EventType.SUBAGENT_STOP,
+    "post-model-request": EventType.LLM_RESPONSE,
+    "file-write": EventType.FILE_WRITE,
+}
+# (provider, hook event, payload key, keys to the value in the event data,
+# the cut a value stored as text gets). Copilot wraps a top-level file_path in
+# tool_input: the event holds it two levels deeper than the payload does.
+_DEEP_VALUE_CASES = (
+    ("claude", "session-start", "model", ("model",), None),
+    ("claude", "session-end", "reason", ("reason",), None),
+    ("claude", "pre-tool", "tool_input", ("arguments",), None),
+    ("copilot", "pre-tool", "file_path", ("arguments", "file_path"), None),
+    ("claude", "post-tool", "tool_response", ("result",), 1000),
+    ("claude", "post-tool-failure", "error", ("error",), 500),
+    ("claude", "user-prompt", "prompt", ("prompt",), None),
+    ("claude", "stop", "last_assistant_message", ("text",), None),
+    ("claude", "subagent-stop", "agent_type", ("agent_type",), None),
+    ("codex", "post-model-request", "error", ("error",), None),
+    ("claude", "file-write", "diff", ("diff",), None),
+)
+# What PreToolUse records for an empty payload.
+_EMPTY_CALL = {"tool_name": "unknown", "arguments": {}}
+
+
+def _nested(kind, levels, leaf):
+    """Return ``leaf`` inside ``levels`` arrays or objects, one in the next."""
+    for _ in range(levels):
+        leaf = [leaf] if kind == "array" else {"a": leaf}
+    return leaf
+
+
+def _nested_text(kind, levels, leaf='"deepest"'):
+    """Return _nested as JSON text: json.dumps cannot write it that deep."""
+    if kind == "array":
+        return "[" * levels + leaf + "]" * levels
+    return '{"a":' * levels + leaf + "}" * levels
+
+
+def _payload_text(fields, key, value_text):
+    """Return the object ``fields`` with ``key`` holding the JSON text ``value_text``."""
+    return f"{json.dumps(fields)[:-1]}, {json.dumps(key)}: {value_text}}}".encode()
+
+
+def _depth(value):
+    """Return how many levels of objects and arrays ``value`` nests."""
+    deepest, stack = 0, [(value, 1)]
+    while stack:
+        node, level = stack.pop()
+        if isinstance(node, (dict, list)):
+            deepest = max(deepest, level)
+            children = node.values() if isinstance(node, dict) else node
+            stack.extend((child, level + 1) for child in children)
+    return deepest
+
+
+class TestHooksPayloadOnStdin(unittest.TestCase):
+    """No payload makes a hook print a traceback, exit nonzero or store a bad line.
+
+    Each hook runs as agent-strace runs it, in a process of its own, with a
+    scratch HOME.
+    """
+
+    SESSION = "stdinpayload0001"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.traces = root / "traces"
+        home = root / "home"
+        home.mkdir()
+        (root / "tmp").mkdir()
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("AGENT_STRACE_", "AGENT_TRACE_"))
+        }
+        env.update({
+            "HOME": str(home),
+            "TMPDIR": str(root / "tmp"),
+            "AGENT_TRACE_DIR": str(self.traces),
+            "AGENT_STRACE_TELEMETRY_CONFIG": str(home / "telemetry.json"),
+            "PYTHONPATH": os.pathsep.join(filter(None, [str(_SRC), os.environ.get("PYTHONPATH")])),
+        })
+        self.env = _no_telemetry.without_telemetry(env)
+        self.sessions = 1
+        self.start(self.SESSION)
+
+    def run_hook(self, command, stdin, env=None):
+        """Run ``command`` with ``stdin`` and check what it did; return its stderr."""
+        proc = subprocess.run(
+            command,
+            input=stdin,
+            capture_output=True,
+            env={**self.env, **(env or {})},
+            timeout=120,
+        )
+        stderr = proc.stderr.decode("utf-8", "replace")
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.check_store()
+        return stderr
+
+    def hook(self, args, stdin, env=None):
+        return self.run_hook([sys.executable, "-m", "agent_trace.entry", "hook", *args], stdin, env)
+
+    def check_store(self):
+        """Fail unless every stored line is whole and one the store reads back."""
+        store = TraceStore(str(self.traces), redact=False)
+        for path in self.traces.glob("*/events.ndjson"):
+            raw = path.read_bytes()
+            self.assertTrue(not raw or raw.endswith(b"\n"), path)
+            for line in raw.decode("utf-8").split("\n")[:-1]:
+                TraceEvent.from_json(line)
+            store.load_events(path.parent.name)
+
+    def start(self, session):
+        stdin = json.dumps({"session_id": session, "source": "startup"}).encode()
+        self.assertEqual(self.hook(["session-start"], stdin), "")
+
+    def new_session(self):
+        self.sessions += 1
+        return f"stdinpayload{self.sessions:04d}"
+
+    def events(self, session, event_type):
+        events = TraceStore(str(self.traces), redact=False).load_events(session)
+        return [event for event in events if event.event_type == event_type]
+
+    def last(self):
+        return TraceStore(str(self.traces), redact=False).load_events(self.SESSION)[-1]
+
+    def test_payload_that_is_not_an_object_reads_as_empty(self):
+        # _normalise_payload copied such a payload with dict(), which raised
+        # before any handler ran: a traceback and exit 1. A list of pairs
+        # became an object, here one that names another session.
+        self.assertEqual(self.hook(["pre-tool"], b"not json"), "")
+        self.assertEqual(self.last().data, _EMPTY_CALL)
+        for stdin in (b"[1, 2]", b'"text"', b"42", b"null", b"true", b'[["session_id", "otherpayload0001"]]'):
+            with self.subTest(stdin=stdin):
+                self.assertEqual(self.hook(["pre-tool"], stdin), "")
+                self.assertEqual(self.last().data, _EMPTY_CALL)
+        sessions = [path.parent.name for path in self.traces.glob("*/events.ndjson")]
+        self.assertEqual(sessions, [self.SESSION])
+
+    def test_every_hook_reads_a_non_object_payload_as_empty(self):
+        for provider in _PROVIDER_ENV:
+            with self.subTest(provider=provider):
+                self.assertEqual(self.hook(["--provider", provider, "pre-tool"], b"[1, 2]"), "")
+        for event in _HOOK_EVENT_TYPES:
+            with self.subTest(event=event):
+                self.assertEqual(self.hook([event], b"[1, 2]"), "")
+
+    def test_payload_that_cannot_be_read_reads_as_empty(self):
+        # Under a UTF-8 locale such as en_US.UTF-8, stdin decodes strictly:
+        # bytes that are not UTF-8 raised UnicodeDecodeError, a traceback.
+        strict = {"PYTHONIOENCODING": "utf-8:strict"}
+        latin1 = f'{{"session_id": "{self.SESSION}", "prompt": "caf\xe9"}}'.encode("latin-1")
+        cases = [("not text", b"\xff\xfe\x00 not text", strict), ("Latin-1", latin1, strict)]
+        if hasattr(sys, "get_int_max_str_digits"):
+            # json.loads raises a plain ValueError for an integer with more
+            # digits than int() reads, which escaped the same way.
+            digits = f'{{"session_id": "{self.SESSION}", "prompt": {"1" * 5000}}}'.encode()
+            cases.append(("long integer", digits, {}))
+        for name, stdin, env in cases:
+            with self.subTest(name):
+                self.assertEqual(self.hook(["user-prompt"], stdin, env=env), "")
+                self.assertEqual(self.last().data, {"prompt": ""})
+
+    @unittest.skipIf(os.name == "nt", "closes stdin with a POSIX shell")
+    def test_closed_stdin_reads_as_empty(self):
+        # With file descriptor 0 closed, sys.stdin is None, so reading it
+        # raised AttributeError.
+        command = ["/bin/sh", "-c", 'exec "$0" -m agent_trace.entry hook pre-tool <&-', sys.executable]
+        self.assertEqual(self.run_hook(command, b""), "")
+        self.assertEqual(self.last().data, _EMPTY_CALL)
+
+    def test_stdin_that_cannot_be_read_reads_as_empty(self):
+        # Reading a file opened only for writing raises OSError (EBADF).
+        path = Path(self.env["TMPDIR"]) / "write-only"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT)
+        self.addCleanup(os.close, fd)
+        proc = subprocess.run(
+            [sys.executable, "-m", "agent_trace.entry", "hook", "pre-tool"],
+            stdin=fd, capture_output=True, env=self.env, timeout=120,
+        )
+        self.assertEqual((proc.returncode, proc.stderr), (0, b""))
+        self.assertEqual(self.last().data, _EMPTY_CALL)
+
+    def test_value_nested_too_deeply_is_replaced(self):
+        # 500 levels: json.loads reads that on every supported Python. Most
+        # events store such a value as sent, so the event nested more than
+        # MAX_EVENT_DEPTH levels and the store refused it: the hook printed
+        # an error and the trace lost the event. Now the event keeps the
+        # value down to MAX_EVENT_DEPTH levels, and a value that fits is
+        # stored as it was. Copilot's file_path is cut one level sooner, as
+        # the event wraps it in tool_input. A tool's output and error are
+        # stored as text, which earlier versions never cut by depth. Only
+        # the cut made as the payload is read, past 2 * MAX_EVENT_DEPTH
+        # levels, reaches them: it changes the stored text at 500 levels,
+        # and leaves it as it was at the most it keeps.
+        for provider, event, key, path, limit in _DEEP_VALUE_CASES:
+            keep = 127 - len(path) if limit is None else 2 * MAX_EVENT_DEPTH - 1
+            for kind in ("array", "object"):
+                cases = [(500, _nested(kind, keep, NESTED_TOO_DEEPLY))]
+                if event == "pre-tool":
+                    cases.append((keep, _nested(kind, keep, "deepest")))
+                    cases.append((keep + 1, _nested(kind, keep, NESTED_TOO_DEEPLY)))
+                if limit is not None:
+                    cases.append((keep, _nested(kind, keep, "deepest")))
+                for levels, kept in cases:
+                    with self.subTest(provider=provider, event=event, kind=kind, levels=levels):
+                        session = self.new_session()
+                        if event == "session-end":
+                            self.start(session)
+                        fields = {"session_id": session, "tool_name": "Bash"}
+                        stdin = _payload_text(fields, key, _nested_text(kind, levels))
+                        self.assertEqual(self.hook(["--provider", provider, event], stdin), "")
+                        (stored,) = self.events(session, _HOOK_EVENT_TYPES[event])
+                        value = stored.data
+                        for name in path:
+                            value = value[name]
+                        self.assertEqual(value, kept if limit is None else _cut(_as_json(kept), limit))
+                        if event == "pre-tool":
+                            self.assertEqual(_depth(json.loads(stored.to_json())), MAX_EVENT_DEPTH)
+
+    def test_every_deep_value_is_cut(self):
+        # The walk reaches every branch: two deep siblings in an object and
+        # in an array, a command that _normalise_payload wraps and a tool
+        # input it lifts one level. The placeholder is the documented text.
+        placeholder = "[NESTED TOO DEEPLY]"
+        deep = _nested_text("array", 300)
+        cut = _nested("array", 125, placeholder)
+        for name, provider, key, value, path, kept in (
+            ("object", "claude", "tool_input", f'{{"a": {deep}, "b": {deep}}}', ("arguments",), {"a": cut, "b": cut}),
+            ("array", "claude", "tool_input", f"[{deep}, {deep}]", ("arguments",), [cut, cut]),
+            ("command", "cursor", "command", deep, ("arguments", "command"), cut),
+            ("lifted", "gemini", "tool", f'{{"input": {deep}}}', ("arguments",), _nested("array", 126, placeholder)),
+        ):
+            with self.subTest(name):
+                session = self.new_session()
+                fields = {"session_id": session} if name == "command" else {"session_id": session, "tool_name": "Bash"}
+                stdin = _payload_text(fields, key, value)
+                self.assertEqual(self.hook(["--provider", provider, "pre-tool"], stdin), "")
+                (stored,) = self.events(session, EventType.TOOL_CALL)
+                value = stored.data
+                for step in path:
+                    value = value[step]
+                self.assertEqual(value, kept)
+                self.assertEqual(_depth(json.loads(stored.to_json())), MAX_EVENT_DEPTH)
+
+    def test_value_nested_too_deeply_keeps_no_secret(self):
+        # Redaction walks what the cut keeps, and what it drops is not
+        # stored at all.
+        token = json.dumps(GITHUB_TOKEN)
+        for env in ({}, {"AGENT_TRACE_REDACT": "1"}):
+            for kind in ("array", "object"):
+                with self.subTest(env=env, kind=kind):
+                    session = self.new_session()
+                    value = f'{{"note": {token}, "deep": {_nested_text(kind, 500, token)}}}'
+                    stdin = _payload_text({"session_id": session, "tool_name": "Bash"}, "tool_input", value)
+                    self.assertEqual(self.hook(["pre-tool"], stdin, env=env), REDACTION_WARNING)
+                    (call,) = self.events(session, EventType.TOOL_CALL)
+                    self.assertEqual(call.data["arguments"], {
+                        "note": redaction_marker("github-token"),
+                        "deep": _nested(kind, 125, NESTED_TOO_DEEPLY),
+                    })
+                    self.assertTrue(call.redacted)
+                    stored = (self.traces / session / "events.ndjson").read_text(encoding="utf-8")
+                    self.assertNotIn(GITHUB_TOKEN, stored)
+
+    def test_value_beside_a_deep_tool_output_is_redacted(self):
+        # A tool output too deep for the redactor raised RecursionError, and
+        # the hook then redacted the output as JSON text, where a key name no
+        # longer marks its value: a "password" beside it was stored as sent.
+        # That was from about 490 levels of arrays (980 of objects) on 3.10
+        # and 3.11, and about 985 levels on 3.12 and later. 600 levels parse
+        # on every supported Python; 1500 parse on 3.12 and later and read
+        # as an empty payload before that.
+        password = "hunter2-plain-pw"
+        for levels in (600, 1500):
+            for kind in ("array", "object"):
+                with self.subTest(levels=levels, kind=kind):
+                    session = self.new_session()
+                    value = f'{{"password": "{password}", "deep": {_nested_text(kind, levels)}}}'
+                    fields = {"session_id": session, "tool_name": "Bash", "tool_use_id": "deep1"}
+                    sizes = {path: path.stat().st_size for path in self.traces.glob("*/events.ndjson")}
+                    stderr = self.hook(["post-tool"], _payload_text(fields, "tool_response", value))
+                    for path in self.traces.glob("*/events.ndjson"):
+                        with path.open("rb") as written:
+                            written.seek(sizes.get(path, 0))
+                            self.assertNotIn(password.encode(), written.read())
+                    if (self.traces / session).exists() or levels == 600:
+                        (result,) = self.events(session, EventType.TOOL_RESULT)
+                        self.assertTrue(result.data["result"].startswith('{"password":"[REDACTED:sensitive]",'))
+                        self.assertEqual(stderr, REDACTION_WARNING)
+
+    def test_cost_too_large_for_a_float(self):
+        # math.isfinite raised OverflowError for an OpenCode cost too large
+        # for a float, in _normalise_payload, before the handlers' try: a
+        # traceback and exit 1. The request is recorded without a cost.
+        for cost in ("1" + "0" * 400, "-" + "1" * 400):
+            with self.subTest(cost=cost[:5]):
+                stdin = f'{{"session_id": "{self.SESSION}", "model": {{"id": "m"}}, "cost": {cost}}}'.encode()
+                self.assertEqual(self.hook(["--provider", "opencode", "post-model-request"], stdin), "")
+                self.assertEqual(self.last().data, {"hook_event": "post_model_request", "provider": "opencode", "model": "m"})
+
+    def test_payload_too_deep_to_parse(self):
+        # Python 3.10 raises RecursionError on JSON past about 1000 levels,
+        # which was a traceback and exit 1; 3.14 reads about 100000. Either
+        # way the call is recorded: as for an empty payload, or as sent with
+        # the value cut.
+        fields = {"session_id": self.SESSION, "tool_name": "Bash"}
+        for levels in (2000, 100000):
+            for kind in ("array", "object"):
+                cut = {"tool_name": "Bash", "arguments": _nested(kind, 126, NESTED_TOO_DEEPLY)}
+                for nested, stdin, expected in (
+                    ("payload", _nested_text(kind, levels).encode(), [_EMPTY_CALL]),
+                    ("value", _payload_text(fields, "tool_input", _nested_text(kind, levels)), [_EMPTY_CALL, cut]),
+                ):
+                    with self.subTest(levels=levels, kind=kind, nested=nested):
+                        self.assertEqual(self.hook(["pre-tool"], stdin), "")
+                        self.assertIn(self.last().data, expected)
 
 
 if __name__ == "__main__":

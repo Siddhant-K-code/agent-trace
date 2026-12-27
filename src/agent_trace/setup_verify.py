@@ -31,6 +31,8 @@ _IGNORED_MATCHER_EVENTS = ("Stop", "UserPromptSubmit", "PostModelRequest")
 _AGENTTRACE_COMMAND = "agent-strace hook "
 # setup --global marks its hooks with this argument; verification compares them as unmarked.
 _USER_SCOPE_COMMAND = "agent-strace hook --scope user "
+# setup --code-state adds this argument; verification accepts hooks with and without it.
+_CODE_STATE_ARGUMENT = " --code-state "
 _CLAUDE_TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
 _CLAUDE_SETUP_HINT = "Run agent-strace setup --cli claude and add the printed hooks to that file."
 # Codex applies [features] keys in sorted order, so "hooks" wins over its
@@ -330,13 +332,14 @@ def _check_hooks_flags(config_path: Path, flags: dict) -> tuple[list[str], str]:
 
 
 def _command_and_mode(command: str) -> tuple[str, str]:
-    """Normalize installed redaction flags without hiding the event action."""
+    """Normalize installed setup flags without hiding the event action."""
     mode = "default"
     for prefix, prefix_mode in _REDACTION_PREFIXES.items():
         if command.startswith(prefix):
             command, mode = command[len(prefix):], prefix_mode
             break
-    return command.replace(_USER_SCOPE_COMMAND, _AGENTTRACE_COMMAND, 1), mode
+    command = command.replace(_USER_SCOPE_COMMAND, _AGENTTRACE_COMMAND, 1)
+    return command.replace(_CODE_STATE_ARGUMENT, " ", 1), mode
 
 
 def _matcher_matches(event: str, actual: object, expected: object) -> bool:

@@ -24,6 +24,7 @@ from .event_data import (
     require_usable_timestamps,
     str_field,
     str_list_field,
+    without_code_state,
 )
 from .inert import inert
 from .models import (
@@ -695,7 +696,7 @@ def replay_to_html(
     view_events: list[TraceEvent] = []
     running = TokenUsage()
     for e, usage in zip(events, session_event_usage(events)):
-        d = dict(e.data)
+        d = dict(without_code_state(e.data))
         d_out = {
             "event_type": e.event_type.value,
             "event_id": event_id_of(e),
@@ -885,7 +886,7 @@ def replay_to_html_diff(
                 "event_id": event_id_of(e),
                 "_offset": round(e.timestamp - base_ts, 3),
                 "duration_ms": duration_ms_of(e),
-                "data": dict(e.data),
+                "data": dict(without_code_state(e.data)),
             })
         return result
 

@@ -42,7 +42,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import math
 import os
 import re
 import sys
@@ -58,7 +57,7 @@ from .capture_settings import (
     ToolOutputLimits,
     load_tool_output_limits,
 )
-from .event_data import app_generated_prompt
+from .event_data import CODE_STATE_KEY, app_generated_prompt
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
 from .global_scope import (
@@ -69,6 +68,7 @@ from .global_scope import (
     user_scope_skip_reason,
 )
 from .models import (
+    MAX_EVENT_DEPTH,
     EventType,
     SessionMeta,
     TraceEvent,
@@ -118,6 +118,15 @@ _HOOK_METADATA_ONLY: ContextVar[bool] = ContextVar(
     "agent_trace_hook_metadata_only",
     default=False,
 )
+
+_HOOK_CODE_STATE: ContextVar[bool] = ContextVar(
+    "agent_trace_hook_code_state",
+    default=False,
+)
+# ``agent-strace hook --code-state pre-tool``: record the state of the code
+# around each test or check. See code_state.py. The result hook needs no flag:
+# it records its side when the pending call has one.
+CODE_STATE_FLAG = "--code-state"
 
 # ``agent-strace hook --metadata-only``: keep event types, timing, IDs and the
 # keys below; replace every other value (prompts, responses, tool arguments
@@ -497,6 +506,9 @@ def _get_remote_endpoint() -> str:
 
 def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
     """Write an event to local store or remote collector, depending on env."""
+    if event.nests_too_deep():
+        # Its data object is level 2. Only what the store would refuse is cut.
+        _cut_deep_values(event.data, depth=2, limit=MAX_EVENT_DEPTH)
     metadata_only = _HOOK_METADATA_ONLY.get()
     if metadata_only:
         event.data, omitted = metadata_only_data(event.data)
@@ -891,15 +903,60 @@ def _clear_pending_calls(store: TraceStore, session_id: str, provider: str = "cl
                 _write_pending_calls(kept, provider, path=shared)
 
 
+# The deepest a hook payload may nest, the payload object being level 1. The
+# redactor, repr and json.dumps recurse, and on 3.12 and later json.loads
+# parses text far deeper than they can, so deeper values are cut as soon as
+# the payload is read. _write_event then cuts an event that still nests more
+# than MAX_EVENT_DEPTH levels, the most the store writes, to that depth.
+_MAX_PAYLOAD_DEPTH = 2 * MAX_EVENT_DEPTH
+# Stands in for each object or array that is cut.
+NESTED_TOO_DEEPLY = "[NESTED TOO DEEPLY]"
+
+
+def _cut_deep_values(node: dict | list, depth: int = 1, limit: int = _MAX_PAYLOAD_DEPTH) -> None:
+    """Replace each object or array nested too deeply with NESTED_TOO_DEEPLY.
+
+    That is each one deeper than ``limit`` levels, ``node`` being level
+    ``depth``. ``node`` is changed in place. The walk uses a stack, not
+    recursion.
+    """
+    stack: list[tuple[Any, int]] = [(node, depth)]
+    while stack:
+        node, depth = stack.pop()
+        for slot, child in node.items() if isinstance(node, dict) else enumerate(node):
+            if isinstance(child, (dict, list)):
+                if depth < limit:
+                    stack.append((child, depth + 1))
+                else:
+                    node[slot] = NESTED_TOO_DEEPLY
+
+
 def _read_stdin() -> dict:
-    """Read JSON from stdin (provided by Claude Code)."""
+    """Read the hook payload, a JSON object, from stdin.
+
+    Input that is empty, that stdin cannot decode or that is not JSON reads
+    as an empty payload, and so does JSON that json.loads cannot parse (too
+    deep, or an integer with more digits than int() reads) or that is not an
+    object. Each object or array nested more than _MAX_PAYLOAD_DEPTH levels
+    becomes NESTED_TOO_DEEPLY, and _write_event cuts an event that still
+    nests too deeply to store, so the event records the rest of the payload.
+    """
+    if sys.stdin is None:
+        # Python sets it to None when the hook runs with stdin closed.
+        return {}
     try:
         data = sys.stdin.read()
         if not data.strip():
             return {}
-        return json.loads(data)
-    except (json.JSONDecodeError, OSError):
+        payload = json.loads(data)
+    except (ValueError, RecursionError, OSError):
         return {}
+    if not isinstance(payload, dict):
+        # _normalise_payload copies the payload with dict(), which raises
+        # for most other values and turns a list of pairs into an object.
+        return {}
+    _cut_deep_values(payload)
+    return payload
 
 
 def _should_redact() -> bool:
@@ -1200,6 +1257,11 @@ def _codex_review_only(provider: str, input_data: dict) -> bool:
     return provider == "codex" and input_data.get("review_only") is True
 
 
+def _keeps_code_state() -> bool:
+    """Code state stays in the local trace, so other modes do not capture it."""
+    return not _HOOK_METADATA_ONLY.get() and not _get_remote_endpoint()
+
+
 def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
     """Handle PreToolUse hook event. Logs tool_call and tracks pending calls."""
     if _codex_review_only(provider, input_data):
@@ -1223,8 +1285,21 @@ def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
             event_data[key] = input_data.get(key)
     attribution = _subagent_attribution(input_data, provider)
     event_data.update(attribution)
+    # Taken before the event gets its time, so the check's duration does not
+    # include it.
+    check = None
+    if _HOOK_CODE_STATE.get() and _keeps_code_state():
+        from .code_state import before_check
+
+        check = before_check(
+            tool_name, tool_input, cwd=_payload_cwd(input_data),
+            trace_dir=store.storage_root, provider=provider,
+        )
+        if check is not None:
+            event_data[CODE_STATE_KEY] = check[0]
     if redact:
-        event_data = redact_data(event_data)
+        clean_data, saved_digests = pop_content_digests(EventType.TOOL_CALL, event_data)
+        event_data = restore_content_digests(redact_data(clean_data), saved_digests)
 
     event = TraceEvent(
         event_type=EventType.TOOL_CALL,
@@ -1252,6 +1327,8 @@ def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
         }
         if attribution.get("agent_id"):
             pending[event.event_id]["agent_id"] = attribution["agent_id"]
+        if check is not None and check[1] is not None:
+            pending[event.event_id][CODE_STATE_KEY] = check[1]
 
 
 def handle_user_prompt(input_data: dict, provider: str = "claude") -> None:
@@ -1444,10 +1521,9 @@ def _opencode_model_request(data: dict) -> dict:
     if usage is not None:
         data["token_usage"] = usage
     cost = data.get("cost")
-    if (
-        isinstance(cost, (int, float)) and not isinstance(cost, bool)
-        and math.isfinite(cost) and cost >= 0
-    ):
+    # usable_number, not math.isfinite: an int too large for a float raises
+    # OverflowError there, before the hook's handlers catch errors.
+    if usable_number(cost) is not None:
         data["cost_usd"] = cost
     error = data.get("error")
     if isinstance(error, dict):
@@ -2045,6 +2121,7 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     # Link to the pending call this result answers, then remove it. The
     # matching rule lives in pairing.match_hook_tool_call; the pending file
     # is read and written here under the store write lock.
+    before = None
     with _update_pending_calls(store, provider=provider) as pending:
         match_id = match_hook_tool_call(
             pending,
@@ -2055,6 +2132,15 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
         if match_id:
             call_info = pending.pop(match_id)
             link_response(event, match_id, hook_call_timestamp(call_info))
+            before = call_info.get(CODE_STATE_KEY)
+
+    # Outside the lock: a capture can take up to its time limit.
+    if before is not None and _keeps_code_state():
+        from .code_state import after_check
+
+        after = after_check(before, store.storage_root)
+        if after is not None:
+            event.data[CODE_STATE_KEY] = after
 
     _ensure_session_meta(store, session_id, provider, input_data)
     # Flag the event here. A cut inside a marker leaves no full marker for the
@@ -2172,6 +2258,7 @@ def hook_main(args: list[str]) -> None:
     """Entry point for `agent-strace hook <event>` CLI command."""
     provider = "claude"
     metadata_only = False
+    code_state = False
     provider_given = False
     scope = ""
     rest = list(args)
@@ -2182,6 +2269,9 @@ def hook_main(args: list[str]) -> None:
             rest = rest[2:]
         elif rest[0] == METADATA_ONLY_FLAG:
             metadata_only = True
+            rest = rest[1:]
+        elif rest[0] == CODE_STATE_FLAG:
+            code_state = True
             rest = rest[1:]
         elif rest[0] == "--scope" and len(rest) >= 2:
             scope = rest[1]
@@ -2209,7 +2299,7 @@ def hook_main(args: list[str]) -> None:
         sys.exit(1)
 
     if not rest:
-        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] [--scope user] <event>\n")
+        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] [--code-state] [--scope user] <event>\n")
         sys.exit(1)
 
     aliases = {
@@ -2295,6 +2385,7 @@ def hook_main(args: list[str]) -> None:
             store_dir = None
     store_dir_token = _HOOK_STORE_DIR.set(store_dir)
     metadata_token = _HOOK_METADATA_ONLY.set(metadata_only)
+    code_state_token = _HOOK_CODE_STATE.set(code_state)
     try:
         if _hook_event_is_duplicate(provider, event, input_data, user_scope):
             return
@@ -2304,6 +2395,7 @@ def hook_main(args: list[str]) -> None:
         sys.stderr.write(f"agent-strace hook error: {e}\n")
         sys.exit(0)
     finally:
+        _HOOK_CODE_STATE.reset(code_state_token)
         _HOOK_METADATA_ONLY.reset(metadata_token)
         _HOOK_STORE_DIR.reset(store_dir_token)
 

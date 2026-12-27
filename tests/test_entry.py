@@ -8,6 +8,7 @@ fast path never imports the full CLI.
 """
 
 import argparse
+import codecs
 import contextlib
 import io
 import itertools
@@ -32,6 +33,8 @@ _SRC = _ROOT / "src"
 sys.path.insert(0, str(_SRC))
 
 from agent_trace import cli, copilot_cloud, entry, hooks, skills_eval, telemetry
+from agent_trace.models import SessionMeta
+from agent_trace.store import TraceStore
 
 
 # ---------------------------------------------------------------------------
@@ -80,12 +83,14 @@ class TestParseHookArgv(unittest.TestCase):
         self.assertEqual(list(provider.choices), list(entry.HOOK_PROVIDERS))
         self.assertEqual(provider.default, "claude")
         self.assertEqual(entry._METADATA_ONLY_FLAG, hooks.METADATA_ONLY_FLAG)
+        self.assertEqual(entry._CODE_STATE_FLAG, hooks.CODE_STATE_FLAG)
 
     def test_fast_path_knows_every_hook_option(self):
         # A new `hook` option must be added to entry.parse_hook_argv too, or
         # hooks that use it silently lose the fast path.
         options = {opt for action in _hook_subparser()._actions for opt in action.option_strings}
-        self.assertEqual(options, {"-h", "--help", "--provider", "--scope", hooks.METADATA_ONLY_FLAG})
+        self.assertEqual(options, {"-h", "--help", "--provider", "--scope", hooks.METADATA_ONLY_FLAG,
+                                   hooks.CODE_STATE_FLAG})
 
     def test_accepted_forms(self):
         cases = {
@@ -100,6 +105,8 @@ class TestParseHookArgv(unittest.TestCase):
             ("hook", "--provider", "copilot", "--metadata-only", "preToolUse"):
                 ["--provider", "copilot", "--metadata-only", "preToolUse"],
             ("hook", "stop", "--metadata-only", "--metadata-only"): ["--provider", "claude", "--metadata-only", "stop"],
+            ("hook", "--code-state", "--provider=codex", "--metadata-only", "pre-tool"):
+                ["--provider", "codex", "--metadata-only", "--code-state", "pre-tool"],
             ("hook", "--scope", "user", "pre-tool"): ["--provider", "claude", "--scope", "user", "pre-tool"],
             ("hook", "--provider", "codex", "--scope=user", "--metadata-only", "Stop"):
                 ["--provider", "codex", "--scope", "user", "--metadata-only", "Stop"],
@@ -190,6 +197,42 @@ def _hook_argv(command):
         return tokens[1:]
     index = tokens.index("-m")
     return tokens[index + 2:]
+
+
+class TestLegacyConsoleEncoding(unittest.TestCase):
+    def test_only_a_strict_non_utf8_stdout_gets_escapes(self):
+        cases = (
+            ("cp1252", "strict", "agent_strace_escape"),
+            ("utf-8", "strict", "strict"),
+            ("utf8", "strict", "strict"),
+            ("cp1252", "backslashreplace", "backslashreplace"),
+        )
+        for encoding, errors, expected in cases:
+            with self.subTest(encoding=encoding, errors=errors):
+                stream = io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors=errors)
+                with stream, contextlib.redirect_stdout(stream):
+                    with patch.object(sys, "argv", ["agent-strace", "--version"]), \
+                            self.assertRaises(SystemExit) as exit_info:
+                        cli.main()
+                    self.assertEqual(exit_info.exception.code, 0)
+                    self.assertEqual(stream.errors, expected)
+
+    def test_report_on_a_cp1252_pipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            TraceStore(tmp).create_session(SessionMeta())
+            env = {**_base_env(), "PYTHONIOENCODING": "cp1252"}
+            result = subprocess.run(
+                [sys.executable, "-m", "agent_trace.entry", "--trace-dir", tmp, "list"],
+                env=env, capture_output=True, timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"\\u2500", result.stdout)
+
+    def test_escapes_stay_valid_json(self):
+        codecs.register_error("agent_strace_escape", cli._escape_unencodable)
+        text = "\U0001f680\x81\u2500"
+        raw = json.dumps(text, ensure_ascii=False).encode("cp1252", "agent_strace_escape")
+        self.assertEqual(json.loads(raw.decode("cp1252")), text)
 
 
 class TestGeneratedHookCommands(unittest.TestCase):
@@ -679,14 +722,11 @@ class TestHookProcessEquivalence(unittest.TestCase):
         self.assertEqual(codes, [1, 1, 1, 2, 0, 2, 0, 0, 0, 0, 0])
 
     def test_non_object_payload(self):
-        # A JSON payload that is not an object raises before any handler runs.
-        # Tracebacks name the entry module, so compare the outcome only.
-        steps = [(["hook", "pre-tool"], "[1, 2]")]
-        runs = [self.run_steps(mode, steps) for mode in ("cli", "entry")]
-        for run in runs:
-            run[0]["stderr"] = run[0]["stderr"][-1:]
-        self.assertEqual(runs[1], runs[0])
-        self.assertEqual(runs[0][0]["returncode"], 1)
+        # A JSON payload that is not an object reads as an empty one, as text
+        # that is not JSON does: no traceback, exit 0.
+        steps = [(["hook", "pre-tool"], stdin) for stdin in ("[1, 2]", '"text"', "42", "null")]
+        run = self.compare(steps)
+        self.assertEqual([(step["returncode"], step["stderr"]) for step in run], [(0, [])] * len(steps))
 
 
 # ---------------------------------------------------------------------------

@@ -112,6 +112,13 @@ files that `fingerprint --output` and `drift --save-baseline` write, and the
 lone UTF-16 surrogate, such as `\ud83d`. UTF-8 cannot encode one, so they
 write its escape, the same text the trace file holds.
 
+On Windows, Python often uses cp1252 when you pipe output or redirect it with
+`>`. If standard output uses a strict encoding other than UTF-8, the CLI writes
+each character it cannot encode as a `\uXXXX` escape. Characters above U+FFFF
+use two escapes (a surrogate pair), so JSON still parses. A text report also
+prints recorded backslashes literally, so `\u2500` could be an escaped character
+or the original text. Set `PYTHONIOENCODING=utf-8` to write UTF-8 instead.
+
 ---
 
 ## Review an agent pull request
@@ -646,7 +653,7 @@ status is advisory. Use `--verify --live` to inspect a recorded session.
 
 ```
 agent-strace setup [--cli claude|codex|gemini|cursor|copilot|copilot-cloud|opencode|all]
-                    [--redact | --no-redact] [--global] [--verify]
+                    [--redact | --no-redact] [--code-state] [--global] [--verify]
                     [--live] [--session SESSION_ID]
                     [--managed [--executable PATH]]
 agent-strace setup --disable-here | --enable-here
@@ -666,6 +673,7 @@ Print or install hooks config for supported agent CLIs. `--cli claude` prints Cl
 | `--session SESSION_ID` | newest matching | Select a session ID or prefix for `--verify --live` instead of automatic newest-provider selection |
 | `--redact` | on | Explicitly enable secret redaction in generated hook commands |
 | `--no-redact` | off | Disable automatic secret redaction in generated hook commands |
+| `--code-state` | off | Also record which code each test or check ran on. Adds `--code-state` to the hook that runs before a tool. See [Code state around checks](setup.md#code-state-around-checks). Not allowed with `--managed` or `--cli copilot-cloud`, and not applied where an agent-trace plugin registers the hooks |
 | `--global` | off | Install hooks for every agent, or the `--cli` agent, at user level with `hook --scope user`. They record only inside git repositories, skip repositories that are turned off or have their own agent-strace hooks, and drop an event another agent-strace hook for that agent just recorded. Merges into `~/.claude/settings.json` and `~/.cursor/hooks.json` (`CURSOR_CONFIG_DIR` is ignored) and backs each up once as `<name>.agent-strace.bak`; writes nothing if any file cannot be merged. Cannot be combined with `--managed`, `--cli copilot-cloud` or `--live`. See [Global setup](setup.md#global-setup) |
 | `--disable-here` | off | Turn global hooks off in the current git repository with `git config --local agent-trace.enabled false`. Outside a git repository, exits 1 and prints a `folders` rule to add instead. Takes no other flag |
 | `--enable-here` | off | Remove `--disable-here` for the current git repository, setting `agent-trace.enabled` to `true` when a settings rule or global git config would still turn it off. Takes no other flag |
@@ -1227,13 +1235,14 @@ Exit codes:
 ```
 agent-strace login --endpoint URL [--machine-name NAME] [--yes]
                    [--key-stdin] [--allow-insecure-http]
+agent-strace login --status
 ```
 Sign this machine in to a collector and save its key in
 `~/.agent-strace/push.json`. [`push`](#push) uploads sessions with this key,
 from the projects left on, when you run it. The hooks send events to a
 collector only when `AGENT_STRACE_ENDPOINT` is set, with
-`AGENT_STRACE_AUTH_KEY`, as before. `--endpoint` is required, since `login`
-has no default collector.
+`AGENT_STRACE_AUTH_KEY`, as before. `--endpoint` is required, except with
+`--status`, since `login` has no default collector.
 
 `login` gets the key from the collector's
 [sign-in](collector-contract.md#sign-in):
@@ -1293,23 +1302,53 @@ its first request until it has written the file, and `logout` while it
 changes the file. Another `login` or `logout` waits 2 seconds for the lock,
 then stops.
 
-`login` is separate from the labs [`auth login --server`](#auth), which
-stores a pasted SSO token that expires after an hour, one per server, in
-`auth.json`, while `login` saves one key for this machine in `push.json`.
+`login --status` says whether this machine has a saved key. It names the
+file, the collector when the saved endpoint is one `login` would take with
+`--endpoint`, without a trailing `/` as `login` saves it, and the `key_id`
+when it is 1 to 128 characters from `A-Z a-z 0-9 . _ -`, the
+[contract's](collector-contract.md#sign-in) rule, and holds neither the key
+nor other text in the shape of a key:
+
+```
+Logged in: this machine has the key key-4f1a9c for https://collector.example.com in /home/dev/.agent-strace/push.json.
+```
+
+Without a saved key it prints `Not logged in: this machine has no saved key.`
+It never prints the key, sends no request, takes no lock and creates nothing.
+`logout` and the question about a saved key name the endpoint and `key_id` by
+the same rules.
+
+A saved key is a `key` that is a string and not empty. For any other `key`,
+such as `""`, `0`, `true`, `null`, a list or an object, `login --status`
+says the machine is not logged in, and that `logout` removes the key:
+
+```
+Not logged in: the key in /home/dev/.agent-strace/push.json is not usable.
+Run agent-strace logout to remove it.
+```
+
+`logout` removes such a key as it removes a usable one, keeping the project
+choices, and says `It was not a usable key, so there is nothing to revoke.`
+`login` replaces it without asking.
+
+`login`, `logout` and `login --status` replace the deprecated labs
+[`auth login`, `auth logout` and `auth status`](#auth). `login` does not read
+`auth.json`, and does not move its tokens to `push.json`.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--endpoint URL` | none | Collector base URL. Required. Plain HTTP is allowed only for loopback, unless `--allow-insecure-http` is given. The URL must be ASCII, with an international host name in its `xn--` form |
+| `--endpoint URL` | none | Collector base URL, at most 2048 characters without a trailing `/`. Required, except with `--status`. Plain HTTP is allowed only for loopback, unless `--allow-insecure-http` is given. The URL must be ASCII, with an international host name in its `xn--` form |
 | `--machine-name NAME` | the host name, cleaned | Name of this machine's key: 1 to 64 characters from `A-Z a-z 0-9 . _ -`. Sent with `POST /auth/device`, and saved. With `--key-stdin` nothing is sent, and the name is only saved. A name with any other character, such as a control or bidi character, is refused before any request. The default is the host name with each run of other characters replaced by `-`, without a leading or trailing `-` or `.`, and cut to 64 characters, or `machine` when nothing is left |
 | `--yes` | off | Replace a saved key without asking, and keep the project list as shown |
 | `--key-stdin` | off | Read the key from the first line of standard input instead of signing in. Refused when standard input is a terminal. The question about a saved key and the projects question, when `login` asks them, read the lines after it |
 | `--allow-insecure-http` | off | Allow plain HTTP to a collector that is not on loopback. The key then crosses the network unencrypted |
+| `--status` | off | Say whether this machine has a saved key, with its collector and `key_id`, then exit. Changes nothing, and takes no other option |
 
 | Exit code | Meaning |
 |---|---|
-| `0` | The key and the project choices are saved, also when Ctrl-C came after `push.json` was written, which `login` then says |
-| `1` | Nothing was saved, for example because the saved key was kept, the code expired or was denied, the collector refused the key or could not be reached, or `push.json` was locked |
-| `2` | `--endpoint` is missing or invalid, `--machine-name` is invalid, or `--key-stdin` found a terminal or no usable key |
+| `0` | The key and the project choices are saved, also when Ctrl-C came after `push.json` was written, which `login` then says. With `--status`: the status was shown, logged in or not |
+| `1` | Nothing was saved, for example because the saved key was kept, the code expired or was denied, the collector refused the key or could not be reached, or `push.json` was locked, a symlink or not a regular file. With `--status`: `~/.agent-strace` or `push.json` cannot be read, or is a symlink or not a regular file |
+| `2` | `--endpoint` is missing or invalid, `--machine-name` is invalid, `--key-stdin` found a terminal or no usable key, or `--status` came with another option |
 | `130` | Stopped with Ctrl-C before `push.json` was written; nothing was saved |
 
 #### `push.json`
@@ -1345,9 +1384,12 @@ stores a pasted SSO token that expires after an hour, one per server, in
 The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`;
 an existing directory that others can read is set to `0700`. The file is
 written to a temporary file with mode `0600` and renamed over `push.json`.
-On Windows the file instead gets the access rules of its folder. Both
-commands refuse a symlinked `push.json` or `~/.agent-strace`. Neither
-prints the key, and nothing writes it to a log or a trace.
+On Windows the file instead gets the access rules of its folder. `login`,
+`logout` and `login --status` refuse a symlinked `push.json` or
+`~/.agent-strace`, and a `push.json` that is not a regular file, such as a
+FIFO or a directory. JSON nested too deep to parse counts as a `push.json`
+that cannot be read. None of them prints the key, and nothing writes it to a
+log or a trace.
 
 ### `logout`
 ```
@@ -1357,11 +1399,14 @@ Remove this machine's key from `~/.agent-strace/push.json`. `logout` keeps
 `projects`, so a later `login` starts with the same choices, and removes the
 file when there are none. It sends no request, so the collector accepts the
 key until it is revoked there. `logout` names the key's `key_id`, when
-`push.json` has one, to find it in the collector's list of keys. A `push.json` that cannot be read is
-removed. Without a saved key, it prints
+`push.json` has one that `login --status` would show, to find it in the
+collector's list of keys. A `key`
+that is not usable is removed the same way, and `logout` then says there is
+nothing to revoke. A `push.json` that cannot be read is removed. Without a
+`key` field, it leaves `push.json` as it is, prints
 `Not logged in: this machine has no saved key.` and exits 0. It exits 1 when
-`~/.agent-strace` cannot be read, or `push.json` is locked or a symlink, or
-cannot be written or removed.
+`~/.agent-strace` cannot be read, or `push.json` is locked, a symlink or not
+a regular file, or cannot be written or removed.
 
 ### `push`
 ```
@@ -1853,11 +1898,34 @@ Stable commands that agent hooks, the GitHub Action, `share` and other tools cal
 
 ### `hook`
 ```
-agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] <event>
+agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] [--code-state] <event>
 ```
 Internal hook receiver used by the configurations generated by `setup`. It
 reads one provider hook payload as JSON from standard input and appends the
 normalized event to the active session. `--provider` defaults to `claude`.
+
+A payload the hook cannot use reads as an empty one, as text that is not JSON
+always has: bytes that are not valid UTF-8 under a UTF-8 locale, JSON nested
+too deeply to parse or holding an integer with more digits than Python reads,
+JSON that is not an object, and a closed standard input. As the hook reads a
+payload, each object or array nested more than 256 levels deep, counting the
+payload as level 1, becomes the string `[NESTED TOO DEEPLY]`. An event that
+would still nest more than the 128 levels the store writes, counting the event
+as level 1, has each object or array deeper than that replaced by the same
+string, so it keeps everything else. A tool's output and error are stored as
+text, so only the 256-level cut reaches them: for an output nested deeper, the
+stored text, and the `output_chars` and `output_sha256` recorded when that text
+is cut, describe the output after the 256-level cut. An OpenCode `cost` too
+large for a float is left out, as a negative one is.
+
+Earlier versions stopped with a traceback and exit `1` on most of these
+payloads and on that cost. They printed an error and recorded nothing for an
+event that nested more than 128 levels, and stored a tool's output and error as
+text with no cut by depth. When an output nested too deeply for the redactor,
+they redacted it as text, where a key name such as `password` no longer marks
+its value, so such a value beside the deep part was stored as sent: from about
+490 levels of arrays (980 of objects) on Python 3.10 and 3.11, and about 985
+levels on 3.12 and later. It is now redacted.
 
 `--metadata-only` keeps event types, timing, IDs, tool names, model, reasons,
 token counts, and the key names of tool input, and replaces every other string
@@ -1868,6 +1936,11 @@ line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
 `read.url` with `[OMITTED]`. Secret redaction is always on, whatever
 `AGENT_TRACE_NO_REDACT` says, and each event records `"capture": "metadata-only"`.
 `setup --managed` uses it. See [Platform-team install](platform-install.md#metadata-only-capture).
+
+`--code-state` on `pre-tool` records the git state of the code as `code_state`
+when the tool call runs a test or check that `review` recognizes. The hook that
+records the result then adds its own `code_state`, with no flag of its own.
+`setup --code-state` uses it. See [Code state around checks](setup.md#code-state-around-checks).
 
 | Event | Recorded data |
 |---|---|
@@ -4759,6 +4832,10 @@ agent-strace auth login --server URL [--force]
 agent-strace auth logout --server URL
 agent-strace auth status [--server URL]
 ```
+Deprecated: removed in 1.0.0. Use [`agent-strace login`](#login) for `auth login`, [`agent-strace logout`](#logout) for `auth logout`, and [`agent-strace login --status`](#login) for `auth status`. See [Deprecated commands](labs.md#deprecated-commands).
+
+An existing `~/.agent-strace/auth.json` is left in place. Nothing but these deprecated commands reads it: `login` and `logout` do not, and do not move its tokens to `push.json`. It is safe to delete.
+
 Authenticate with a hosted collector that has SSO enabled. `login` asks you to open `<URL>/auth/login`, complete the IdP login, and paste the token from the success page. `agent-strace server` has no SSO and serves no `/auth/login`. The token is stored per server in `~/.agent-strace/auth.json` (mode `0600`, written atomically under a file lock) and expires after one hour. `--force` re-authenticates when a valid token already exists. `status` without `--server` lists every stored server. Other commands do not read the stored token; `apply --server` authenticates with `--auth-key`.
 
 ### `rbac`

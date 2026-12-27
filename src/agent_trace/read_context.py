@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from .event_data import CODE_STATE_KEY
 from .sensitive_paths import is_sensitive_path
 from .models import EventType
 from .redact import redact_data_with_status
@@ -26,6 +27,8 @@ WEB_FETCH_TOOLS = frozenset({
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
+_OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
 _DIR_LISTING_PREFIXES = (
     "here are the files and directories",
     "directory contents:",
@@ -38,34 +41,82 @@ _DIR_LISTING_PREFIXES = (
 OUTPUT_CHARS_KEY = "output_chars"
 OUTPUT_SHA256_KEY = "output_sha256"
 _DIGEST_EVENTS = (EventType.TOOL_RESULT, EventType.ERROR)
+_CODE_STATE_EVENTS = (EventType.TOOL_CALL, *_DIGEST_EVENTS)
 
 
 def _is_sha256(value: Any) -> bool:
     return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None
 
 
+def _is_object_id(value: Any) -> bool:
+    return isinstance(value, str) and _OBJECT_ID_RE.fullmatch(value) is not None
+
+
+def _blank_object_ids(state: Any) -> tuple[Any, tuple[dict[str, str], dict[int, str]] | None]:
+    """Blank the git object IDs of a ``code_state`` object, and return them.
+
+    They are ``base``, ``tree`` and the ``blob`` of each entry in ``files``.
+    """
+    if not isinstance(state, Mapping):
+        return state, None
+    ids = {key: state[key] for key in ("base", "tree") if _is_object_id(state.get(key))}
+    files = state.get("files")
+    blobs = {
+        index: entry["blob"] for index, entry in enumerate(files)
+        if isinstance(entry, Mapping) and _is_object_id(entry.get("blob"))
+    } if isinstance(files, list) else {}
+    if not ids and not blobs:
+        return state, None
+    blanked = {**state, **dict.fromkeys(ids, "")}
+    if blobs:
+        blanked["files"] = [
+            {**entry, "blob": ""} if index in blobs else entry for index, entry in enumerate(files)
+        ]
+    return blanked, (ids, blobs)
+
+
+def _restore_object_ids(state: Any, saved: tuple[dict[str, str], dict[int, str]]) -> None:
+    if not isinstance(state, dict):
+        return
+    ids, blobs = saved
+    state.update(ids)
+    files = state.get("files")
+    if isinstance(files, list):
+        for index, blob in blobs.items():
+            if index < len(files) and isinstance(files[index], dict):
+                files[index]["blob"] = blob
+
+
+# read.sha256, output_sha256 and the object IDs of code_state.
+SavedDigests = tuple[str | None, str | None, tuple[dict[str, str], dict[int, str]] | None]
+
+
 def pop_content_digests(
     event_type: EventType,
     data: Any,
-) -> tuple[Any, tuple[str | None, str | None] | None]:
+) -> tuple[Any, SavedDigests | None]:
     """Temporarily detach the content digests of an event's data.
 
     The hex-token redactor would strip them. They are ``read.sha256`` on a
     ``tool_result`` event and ``output_sha256`` on a ``tool_result`` or
     ``error`` event. Only a 64-digit lowercase hex value is detached, so
     other keys, and other values under these keys, are redacted as usual.
+    The git object IDs in ``code_state`` (``base``, ``tree`` and
+    ``files[].blob``), which a ``tool_call`` can have too, are blanked in the
+    same way when they are 40 or 64 lowercase hex digits.
     Returns ``data`` itself, uncopied, and ``None`` when there is no digest.
     """
-    if event_type not in _DIGEST_EVENTS or not isinstance(data, Mapping):
+    if event_type not in _CODE_STATE_EVENTS or not isinstance(data, Mapping):
         return data, None
+    code_state, object_ids = _blank_object_ids(data.get(CODE_STATE_KEY))
     read_meta = data.get("read")
     read_sha256 = None
     if event_type == EventType.TOOL_RESULT and isinstance(read_meta, Mapping):
         value = read_meta.get("sha256")
         read_sha256 = value if _is_sha256(value) else None
-    output_sha256 = data.get(OUTPUT_SHA256_KEY)
+    output_sha256 = data.get(OUTPUT_SHA256_KEY) if event_type in _DIGEST_EVENTS else None
     output_sha256 = output_sha256 if _is_sha256(output_sha256) else None
-    if read_sha256 is None and output_sha256 is None:
+    if read_sha256 is None and output_sha256 is None and object_ids is None:
         return data, None
     copied = dict(data)
     if read_sha256 is not None:
@@ -74,21 +125,25 @@ def pop_content_digests(
         copied["read"] = new_read
     if output_sha256 is not None:
         del copied[OUTPUT_SHA256_KEY]
-    return copied, (read_sha256, output_sha256)
+    if object_ids is not None:
+        copied[CODE_STATE_KEY] = code_state
+    return copied, (read_sha256, output_sha256, object_ids)
 
 
 def restore_content_digests(
     data: Any,
-    saved: tuple[str | None, str | None] | None,
+    saved: SavedDigests | None,
 ) -> Any:
     """Restore the digests :func:`pop_content_digests` detached."""
     if saved is None or not isinstance(data, dict):
         return data
-    read_sha256, output_sha256 = saved
+    read_sha256, output_sha256, object_ids = saved
     if read_sha256 is not None and isinstance(data.get("read"), dict):
         data["read"]["sha256"] = read_sha256
     if output_sha256 is not None:
         data[OUTPUT_SHA256_KEY] = output_sha256
+    if object_ids is not None:
+        _restore_object_ids(data.get(CODE_STATE_KEY), object_ids)
     return data
 
 

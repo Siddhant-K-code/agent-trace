@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import getpass
 import http.client
 import json
@@ -96,6 +97,9 @@ _ERROR_CODE = re.compile(r"[a-z_]{1,64}")
 # but not a code of spaces only.
 _USER_CODE = re.compile(r"[ -~]*[!-~][ -~]*")
 USER_CODE_LIMIT = 64
+# The longest --endpoint login takes, and the longest saved one it shows,
+# each without its trailing "/", as login saves it.
+ENDPOINT_LIMIT = 2048
 # What the user opens: printable ASCII without spaces.
 _URI = re.compile(r"[!-~]{1,2048}")
 _DEVICE_CODE = re.compile(r"[!-~]{1,4096}")
@@ -181,19 +185,46 @@ class _UnreadablePushFile(Exception):
 def read_push_file(path: Path) -> dict | None:
     """Return the saved settings, or None when there is no push.json.
 
-    Raises _UnreadablePushFile when the file is not a JSON object.
+    Raises LoginError when push.json is a symlink or not a regular file,
+    such as a FIFO or a directory, and _UnreadablePushFile when it is not a
+    JSON object, including JSON nested too deep to parse.
     """
-    if path.is_symlink():
-        raise LoginError(f"refusing to read a symlinked {inert(path)}")
     try:
-        text = path.read_text(encoding="utf-8")
+        mode = os.lstat(path).st_mode
     except FileNotFoundError:
         return None
-    except (OSError, UnicodeDecodeError):
+    except OSError:
+        raise _UnreadablePushFile() from None
+    if stat.S_ISLNK(mode):
+        raise LoginError(f"refusing to read a symlinked {inert(path)}")
+    if not stat.S_ISREG(mode):
+        raise LoginError(f"refusing to read {inert(path)}: not a regular file")
+    # O_NONBLOCK, so a FIFO put there since the lstat does not block the
+    # open; the fstat below then refuses it.
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise LoginError(f"refusing to read a symlinked {inert(path)}") from None
         raise _UnreadablePushFile() from None
     try:
-        data = json.loads(text)
-    except ValueError:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LoginError(f"refusing to read {inert(path)}: not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read()
+    except OSError:
+        raise _UnreadablePushFile() from None
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
         raise _UnreadablePushFile() from None
     if not isinstance(data, dict):
         raise _UnreadablePushFile()
@@ -201,7 +232,47 @@ def read_push_file(path: Path) -> dict | None:
 
 
 def _has_key(data: dict | None) -> bool:
-    return bool(data) and bool(data.get("key"))
+    """Tell whether push.json holds a key: a string that is not empty."""
+    key = (data or {}).get("key")
+    return isinstance(key, str) and key != ""
+
+
+def _has_key_field(data: dict | None) -> bool:
+    """Tell whether push.json has a key field, usable or not."""
+    return data is not None and "key" in data
+
+
+_NOT_LOGGED_IN = "Not logged in: this machine has no saved key.\n"
+
+
+def _usable_endpoint(value: object) -> str:
+    """Return a saved endpoint that login would take with --endpoint, in the
+    form login saves it, without a trailing "/", or ""."""
+    if not isinstance(value, str):
+        return ""
+    try:
+        endpoint = validate_collector_endpoint(value, allow_insecure_http=True)
+    except ValueError:
+        return ""
+    return endpoint if len(endpoint) <= ENDPOINT_LIMIT else ""
+
+
+def _saved_key_names(data: dict) -> tuple[str, str]:
+    """Return the saved endpoint and key_id, each "" when missing or unusable.
+
+    The collector chooses the key_id, so one that holds the key or text in
+    a key's shape is not shown.
+    """
+    endpoint = _usable_endpoint(data.get("endpoint"))
+    key_id, key = data.get("key_id"), data.get("key")
+    if (
+        not isinstance(key_id, str)
+        or not _KEY_ID.fullmatch(key_id)
+        or _KEY_SHAPE.search(key_id)
+        or (isinstance(key, str) and key and key in key_id)
+    ):
+        key_id = ""
+    return endpoint, key_id
 
 
 def _saved_projects(data: dict | None) -> dict[str, dict]:
@@ -737,8 +808,8 @@ def _confirm_replace(existing: dict | None, path: Path, out) -> bool:
     if existing is None:
         question = f"{inert(path)} cannot be read. Replace it?"
     else:
-        endpoint = existing.get("endpoint")
-        where = f" for {inert(endpoint)}" if isinstance(endpoint, str) and endpoint else ""
+        endpoint = _saved_key_names(existing)[0]
+        where = f" for {inert(endpoint)}" if endpoint else ""
         question = f"This machine already has a key{where} in {inert(path)}. Replace it?"
     answer = _ask(f"{question} [y/N] ", out)
     return answer is not None and answer.lower() in ("y", "yes")
@@ -758,6 +829,8 @@ def run_login(
     read_secret: Callable[[str], str] = getpass.getpass,
 ) -> int:
     """Run ``agent-strace login``. Tests pass their own *clock* and *read_secret*."""
+    if getattr(args, "status", False):
+        return run_login_status(args)
     out, err = sys.stdout, sys.stderr
     yes = bool(getattr(args, "yes", False))
     # What to say about a key the collector made for this sign-in, when
@@ -766,7 +839,7 @@ def run_login(
     # What login writes to push.json, once it starts the write.
     written: dict | None = None
     try:
-        endpoint = getattr(args, "endpoint", "") or ""
+        endpoint = getattr(args, "endpoint", None) or ""
         if not endpoint:
             raise LoginError(
                 "--endpoint URL is required: the collector to sign this machine in to",
@@ -778,6 +851,9 @@ def run_login(
             )
         except ValueError as exc:
             raise LoginError(f"--endpoint: {exc}", EXIT_USAGE) from None
+        # The limit is on the URL as login saves it, without a trailing "/".
+        if len(endpoint) > ENDPOINT_LIMIT:
+            raise LoginError(f"--endpoint must be at most {ENDPOINT_LIMIT} characters", EXIT_USAGE)
         machine_name = getattr(args, "machine_name", None)
         if machine_name is None:
             machine_name = default_machine_name()
@@ -915,7 +991,7 @@ def run_logout(args: argparse.Namespace) -> int:
     """Run ``agent-strace logout``."""
     out, err = sys.stdout, sys.stderr
     path = push_file()
-    not_logged_in = "Not logged in: this machine has no saved key.\n"
+    not_logged_in = _NOT_LOGGED_IN
     try:
         # Path.exists raises PermissionError on Python 3.10 and returns False
         # on later ones; lstat tells "no file" from "cannot look" on each.
@@ -929,15 +1005,17 @@ def run_logout(args: argparse.Namespace) -> int:
         with _locked(path, "agent-strace logout"):
             try:
                 data = read_push_file(path)
+                # A key login cannot use goes too, so it does not stay in
+                # the file. login never saves one, so nothing issued it.
+                holds_key = _has_key_field(data)
+                unusable = holds_key and not _has_key(data)
             except _UnreadablePushFile:
                 # It may hold a key, and nothing can read the rest.
-                data = {"key": True}
-            if not _has_key(data):
+                data, holds_key, unusable = {}, True, False
+            if not holds_key:
                 out.write(not_logged_in)
                 return 0
-            endpoint = data.get("endpoint") if isinstance(data.get("endpoint"), str) else ""
-            key_id = data.get("key_id")
-            key_id = key_id if isinstance(key_id, str) and _KEY_ID.fullmatch(key_id) else ""
+            endpoint, key_id = _saved_key_names(data)
             projects = _saved_projects(data)
             if projects:
                 _write_push_file(path, {"version": PUSH_FILE_VERSION, "projects": projects})
@@ -951,13 +1029,73 @@ def run_logout(args: argparse.Namespace) -> int:
     except LoginError as exc:
         err.write(f"Error: {exc}.\n")
         return exc.code
-    where = f" for {inert(endpoint)}" if endpoint else ""
-    out.write(f"Logged out: removed this machine's key{where} from {inert(path)}.\n")
+    if unusable:
+        out.write(f"Logged out: removed an unusable key from {inert(path)}.\n")
+    else:
+        where = f" for {inert(endpoint)}" if endpoint else ""
+        out.write(f"Logged out: removed this machine's key{where} from {inert(path)}.\n")
     if projects:
         out.write("The project choices are kept.\n")
+    if unusable:
+        out.write("It was not a usable key, so there is nothing to revoke.\n")
+        return 0
     # The key_id finds the key in the collector's list of keys.
     named = f"the key {key_id}" if key_id else "the key"
     out.write(f"The collector accepts {named} until it is revoked there.\n")
+    return 0
+
+
+def run_login_status(args: argparse.Namespace) -> int:
+    """Run ``agent-strace login --status``.
+
+    Says whether push.json holds a key, and for which collector and key_id,
+    without the key. It only reads: no lock, no request, nothing created.
+    """
+    out, err = sys.stdout, sys.stderr
+    path = push_file()
+    try:
+        given = [
+            flag for flag, used in (
+                ("--endpoint", getattr(args, "endpoint", None) is not None),
+                ("--machine-name", getattr(args, "machine_name", None) is not None),
+                ("--key-stdin", bool(getattr(args, "key_stdin", False))),
+                ("--yes", bool(getattr(args, "yes", False))),
+                ("--allow-insecure-http", bool(getattr(args, "allow_insecure_http", False))),
+            )
+            if used
+        ]
+        if given:
+            raise LoginError(f"--status cannot be used with {', '.join(given)}", EXIT_USAGE)
+        try:
+            # lstat, as in logout, tells "no file" from "cannot look".
+            if stat.S_ISLNK(os.lstat(path.parent).st_mode):
+                raise LoginError(f"refusing to read a symlinked {inert(path.parent)}")
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            out.write(_NOT_LOGGED_IN)
+            return 0
+        except OSError as exc:
+            raise LoginError(f"could not read {inert(path)}: {inert(exc)}") from None
+        try:
+            data = read_push_file(path)
+        except _UnreadablePushFile:
+            raise LoginError(f"{inert(path)} cannot be read") from None
+    except LoginError as exc:
+        err.write(f"Error: {exc}.\n")
+        return exc.code
+    if not _has_key(data):
+        if _has_key_field(data):
+            out.write(
+                f"Not logged in: the key in {inert(path)} is not usable.\n"
+                "Run agent-strace logout to remove it.\n"
+            )
+        else:
+            out.write(_NOT_LOGGED_IN)
+        return 0
+    endpoint, key_id = _saved_key_names(data)
+    named = f"the key {key_id}" if key_id else "a key"
+    where = f" for {inert(endpoint)}" if endpoint else ""
+    out.write(f"Logged in: this machine has {named}{where} in {inert(path)}.\n")
     return 0
 
 
