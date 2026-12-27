@@ -100,6 +100,7 @@ from .project_budget import (
     project_budget_keys,
     project_budget_status,
 )
+from .sensitive_paths import path_readings
 from .session_paths import absolute_cwd, resolve_path
 from .store import TraceStore, validate_optional_tenant_id
 
@@ -827,14 +828,14 @@ class NannyRule:
         """Return True if this rule's condition is satisfied.
 
         A ``file_path matches`` rule tests each path the event names (see
-        _event_paths), reads and every file a patch names included, as given
-        and resolved against *cwd*, the session's working directory.
+        _event_paths), reads and every file a patch names included, as given,
+        with its ``.`` and ``..`` resolved (see path_readings), and resolved
+        against *cwd*, the session's working directory.
         """
         if self.reads_paths and event:
             for path in _event_paths(event):
-                if fnmatch.fnmatch(resolve_path(path, cwd), self._pattern) or fnmatch.fnmatch(
-                    path, self._pattern,
-                ):
+                forms = (resolve_path(path, cwd), *path_readings(path))
+                if any(fnmatch.fnmatch(form, self._pattern) for form in forms):
                     return True
             return False
 
@@ -2378,14 +2379,14 @@ def check_event(
         scope_path = Path(config.scope_policy)
         if scope_path.exists():
             try:
-                from .audit import Policy, _glob_match
+                from .audit import Policy, deny_rule_matches
                 policy = Policy.load(scope_path)
                 if policy and policy.file_write_deny:
                     for path in edited:
                         resolved = resolve_path(path, state.session_cwd)
                         if not (
-                            _glob_match(resolved, policy.file_write_deny)
-                            or _glob_match(path, policy.file_write_deny)
+                            deny_rule_matches(resolved, policy.file_write_deny)
+                            or deny_rule_matches(path, policy.file_write_deny)
                         ):
                             continue
                         key_id = f"scope:{resolved}"
@@ -2423,9 +2424,11 @@ def check_event(
             target = str(
                 args.get("file_path") or args.get("path") or args.get("pattern") or ""
             ).strip()
+        # A path also matches with its "." and ".." resolved; a command as given.
+        targets = [target] if tool_name == "bash" else path_readings(target)
 
         for rule in config.operation_rules:
-            if rule.matches(tool_name, target):
+            if any(rule.matches(tool_name, form) for form in targets):
                 reason_suffix = f": {rule.reason}" if rule.reason else ""
                 msg = (
                     f"OperationWatcher: {rule.action} {tool_name}"
@@ -3343,6 +3346,30 @@ def cmd_watch(args: argparse.Namespace) -> int:
         config.on_death_cmd = args.on_death
     if getattr(args, "policy", None) is not None:
         config.scope_policy = args.policy or ".agent-scope.json"
+        # A given --policy file must be usable, so a mistyped path never
+        # turns the scope check off: exit 2 for a file that can't be used and
+        # 1 for rules of the wrong shape, as policy backtest does. An empty
+        # value keeps the default file, which may be missing.
+        if args.policy:
+            from .audit import Policy, PolicyFileError, PolicyShapeError, shown_policy_path
+            # Watch reads the policy again on each edit. A pipe, such as
+            # <(...), holds it once: after this check the next read would
+            # block the watch loop, so no rule would fire again.
+            given = Path(args.policy)
+            if given.exists() and not (given.is_file() or given.is_dir()):
+                sys.stderr.write(
+                    f"[watch] policy file {shown_policy_path(args.policy)} is not a regular file; "
+                    "watch reads it again on each edit\n"
+                )
+                return 2
+            try:
+                Policy.load(args.policy, required=True)
+            except PolicyFileError as exc:
+                sys.stderr.write(f"[watch] {exc}\n")
+                return 2
+            except PolicyShapeError as exc:
+                sys.stderr.write(f"[watch] {exc}\n")
+                return 1
     if max_context_pct is not None:
         config.max_context_pct = int(max_context_pct)
     if getattr(args, "loop_threshold", None) is not None:

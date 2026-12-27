@@ -37,6 +37,7 @@ from .audit import (
     _is_sensitive,
     _operation_name,
     policy_check,
+    shown_policy_path,
 )
 from .event_data import event_paths, is_edit, is_editor_view, str_field
 from .fileutil import has_untrusted_symlink
@@ -137,6 +138,13 @@ _INTER_AGENT_TOOLS = frozenset({
 
 class ComplianceReportError(ValueError):
     """Raised for safe, user-correctable report input errors."""
+
+
+class PolicyFileError(ComplianceReportError):
+    """Raised when the --policy file does not exist, can't be read or is not JSON.
+
+    The message names the path the user gave, and no other local path.
+    """
 
 
 def _reject_constant(value: str) -> None:
@@ -677,14 +685,28 @@ def _discover_snapshots(
 def _load_policy(
     path_value: str | None,
 ) -> tuple[Policy | None, dict[str, str] | None]:
-    if not path_value:
+    """Return the policy at *path_value* and its provenance, or None for no --policy.
+
+    Raises PolicyFileError when the path is empty, or the file does not exist,
+    can't be read safely or does not hold a valid JSON object, and
+    ComplianceReportError when its rules have the wrong shape.
+    """
+    if path_value is None:
         return None, None
-    raw = _read_regular_file(
-        Path(path_value), label="policy file", max_bytes=MAX_MANIFEST_BYTES
-    )
-    parsed = _strict_json_bytes(raw, label="policy file")
+    shown = shown_policy_path(path_value)
+    if not path_value:
+        raise PolicyFileError("--policy names no file")
+    try:
+        raw = _read_regular_file(
+            Path(path_value), label="policy file", max_bytes=MAX_MANIFEST_BYTES
+        )
+        parsed = _strict_json_bytes(raw, label="policy file")
+    except ComplianceReportError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            raise PolicyFileError(f"policy file not found: {shown}") from None
+        raise PolicyFileError(f"{exc}: {shown}") from None
     if not isinstance(parsed, dict):
-        raise ComplianceReportError("policy file must contain an object")
+        raise PolicyFileError(f"policy file must contain an object: {shown}")
     files = parsed.get("files", {})
     commands = parsed.get("commands", {})
     network = parsed.get("network", {})
@@ -2066,6 +2088,10 @@ def cmd_compliance_report(args: argparse.Namespace) -> int:
             stream: TextIO = sys.stdout
             stream.write(rendered.decode("utf-8"))
         return 0
+    except PolicyFileError as exc:
+        # The one path shown is the --policy value the user gave.
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
     except (ComplianceReportError, OSError, ValueError) as exc:
         # Report errors intentionally avoid echoing raw trace values or local paths.
         sys.stderr.write(f"Error: {exc}\n")

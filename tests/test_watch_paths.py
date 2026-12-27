@@ -361,6 +361,14 @@ class TestFilePathRule(_WatchCase):
                 events = [_start(cwd), event] if cwd else [event]
                 self.assertEqual(self.watch(events, [SECRETS]), [_fired(SECRETS)])
 
+    def test_dot_segments_collapse_without_a_session_cwd(self):
+        rule = 'file_path matches "secrets/*"'
+        for path in ("x/../secrets/key.pem", "./secrets/./key.pem", "secrets//key.pem"):
+            with self.subTest(path=path):
+                self.assertEqual(self.watch([_call("Write", {"file_path": path})], [rule]), [_fired(rule)])
+        self.assertEqual(self.watch([_call("Write", {"file_path": "secrets/../x.pem"})], [rule]), [_fired(rule)])
+        self.assertEqual(self.watch([_call("Write", {"file_path": "x/../src/a.py"})], [rule]), [])
+
     def test_without_a_session_cwd_paths_match_as_given(self):
         # Neither watch's own directory nor the session's recorded
         # working_dir is used as a base for relative paths.
@@ -591,6 +599,16 @@ class TestPolicyWriteDeny(_WatchCase):
         self.deny("/app/config/*")
         self.assertEqual(self.scope(_start("/app"), _call("apply_patch", ADD_ENV)), [ENV_DENIED])
 
+    def test_a_dot_dot_does_not_get_past_a_deny_rule_without_a_session_cwd(self):
+        self.deny("config/*")
+        for path in ("x/../config/production.env", "./config/./production.env", "config//production.env"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    self.scope(_call("Write", {"file_path": path, "content": "x"})),
+                    [f"ScopeWatcher: write to {path} denied by policy"],
+                )
+        self.assertEqual(self.scope(_call("Write", {"file_path": "x/../src/a.py", "content": "x"})), [])
+
     def test_reads_are_not_checked(self):
         target = "/app/config/production.env"
         cases = (
@@ -763,6 +781,20 @@ class TestLoopKey(_WatchCase):
         self.assertEqual(
             self.check(call, config=config)[1], ["OperationWatcher: block write '/etc/hosts': system files"],
         )
+
+    def test_operation_watcher_resolves_dots_in_a_path_but_not_in_a_command(self):
+        config = self.config(operation_rules=[
+            OperationRule("write", "/etc/*", "block", "system files"),
+            OperationRule("bash", "cat /etc/*", "alert"),
+        ])
+        write = _call("write", {"file_path": "/w/../etc/hosts", "content": "x"})
+        self.assertEqual(
+            self.check(write, config=config)[1],
+            ["OperationWatcher: block write '/w/../etc/hosts': system files"],
+        )
+        # A command is text, not a path, so it is matched only as given.
+        bash = _call("bash", {"command": "cat /w/../etc/x"})
+        self.assertEqual(self.check(bash, config=config)[1], [])
 
 
 class TestStartupCwd(_WatchCase):
