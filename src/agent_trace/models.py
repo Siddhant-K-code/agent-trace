@@ -231,6 +231,17 @@ def _from_dict(cls, data: Any):
     return obj
 
 
+def extra_fields(obj: Any) -> dict[str, Any]:
+    """Return the keys ``from_json`` kept on ``obj`` because its class has no such field.
+
+    The dict is the one ``to_json`` writes back, so removing a key from it
+    leaves that key out of the record. Without such keys this is a new
+    empty dict.
+    """
+    unknown = getattr(obj, _UNKNOWN_FIELDS_ATTR, None)
+    return unknown if isinstance(unknown, dict) else {}
+
+
 def _with_unknown_fields(obj: Any, d: dict[str, Any]) -> dict[str, Any]:
     unknown = getattr(obj, _UNKNOWN_FIELDS_ATTR, None)
     if isinstance(unknown, dict):

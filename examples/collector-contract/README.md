@@ -2,10 +2,10 @@
 
 Language-neutral request and response fixtures for the agent-strace collector
 wire contract. `v1/manifest.json` lists the fixtures of contract version 1 in
-order, with the default request headers, the public error codes and the
-optional capabilities. A fixture with `requires` needs those capabilities;
-a runner for a receiver without one skips it and says which. The
-capabilities are:
+order, with the default request headers, the public error codes, the
+refusal codes for lines of `POST /events` and the optional capabilities. A
+fixture with `requires` needs those capabilities; a runner for a receiver
+without one skips it and says which. The capabilities are:
 
 - `echo-request-id`: the receiver echoes every usable `X-Request-Id`.
 - `device-sign-in`: the receiver offers sign-in with `POST /auth/device` and
