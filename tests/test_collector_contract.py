@@ -451,7 +451,8 @@ class _FixtureRunner:
                 repeats = repeated_names(body.decode("utf-8"))
             except ValueError:
                 self.fail(f"{label}: an application/json answer that is not JSON: {body[:200]!r}")
-            self.assertEqual(repeats, [], f"{label}: {body[:200]!r}")
+            if repeats:
+                self.fail(f"{label}: a JSON answer repeats a name: {repeats!r} in {body[:200]!r}")
 
         # Rules for every response: a request ID, the contract version and,
         # for a receiver that echoes request IDs, the client's usable one.
@@ -1961,7 +1962,8 @@ class TestOptionalRefusals(unittest.TestCase):
         self.assertIn(
             "- Version 1 may also require a receiver to name each member once in every object it"
             " answers, as [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already"
-            " asks of the names in a JSON object: in every JSON answer, error envelopes included"
+            " asks, and [I-JSON (RFC 7493)](https://www.rfc-editor.org/rfc/rfc7493#section-2.3)"
+            " requires, of the names in a JSON object: in every JSON answer, error envelopes included"
             " (see [Transport](#transport)), and in every stored line [GET"
             " /sessions/<id>/events](#get-sessionsevents) answers. A receiver that stores a body"
             " or line that repeats a name keeps one of its values.",
@@ -2013,11 +2015,16 @@ class TestOptionalRefusals(unittest.TestCase):
             " once in every object, and so does every line of an NDJSON answer.",
             self.section("Transport"),
         )
+        # The same words as Transport's.
         self.assertIn(
-            "Like every JSON answer, the envelope names each member once (see"
-            " [Transport](#transport)).",
+            "Like every JSON answer, the envelope names each member once in every object (see"
+            " [Transport](#transport)). Its members decide what a client does next: `code` says"
+            " whether it retries (see [Codes](#codes)) and `retry_after` how long it waits. With"
+            " either named twice, a client that keeps the first value would act differently from"
+            " one that keeps the last.",
             self.section("Errors"),
         )
+        self.assertIn("names each member once in every object", self.section("Transport"))
 
     def test_docs_say_a_stored_session_names_each_member_once(self):
         self.assertIn(
@@ -2529,8 +2536,21 @@ class TestReadBackRule(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         case = CollectorContractTest("test_health")
-        for name, (status, _) in _JsonStub.BODIES.items():
-            # The step names no json matcher, so only the runner's own rule
+        # Each body, and the repeats the runner must name: none for a whole
+        # one. Listed here, not in the stub, so a dropped body fails.
+        expected = {
+            "whole": [],
+            "whole-list": [],
+            "whole-error": [],
+            "repeated": [(("agent_name",), ["a", "b"])],
+            "nested": [(("attribution", "user"), ["u", "v"])],
+            "in-a-list": [((1, "session_id"), ["t", "t"])],
+            "in-an-error": [(("error", "message"), ["m", "n"])],
+        }
+        self.assertEqual(set(_JsonStub.BODIES), set(expected))
+        for name, repeats in expected.items():
+            status, _ = _JsonStub.BODIES[name]
+            # The step names no json matcher, so only the runner's own rules
             # can fail it.
             step = {"request": {"method": "GET", "path": f"/{name}"},
                     "response": {"status": status}}
@@ -2538,11 +2558,14 @@ class TestReadBackRule(unittest.TestCase):
                 run = lambda step=step: case.run_step(  # noqa: E731
                     "f", 1, step, server.server_address[1], capabilities=frozenset()
                 )
-                if name.startswith("whole"):
+                if not repeats:
                     run()
-                else:
-                    with self.assertRaises(AssertionError):
-                        run()
+                    continue
+                # Fails on the repeat itself, not on any other rule.
+                with self.assertRaisesRegex(
+                    AssertionError, re.escape(f"a JSON answer repeats a name: {repeats!r} in ")
+                ):
+                    run()
 
     def test_only_a_whole_line_passes(self):
         server = HTTPServer(("127.0.0.1", 0), _NdjsonStub)

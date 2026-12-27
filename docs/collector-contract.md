@@ -45,9 +45,10 @@ This is contract version **1**.
   client sends `event_type`, `event_id` and `timestamp` on every line.
 - Version 1 may also require a receiver to name each member once in every
   object it answers, as
-  [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already asks
-  of the names in a JSON object: in every JSON answer, error envelopes
-  included (see [Transport](#transport)), and in every stored line
+  [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already asks,
+  and [I-JSON (RFC 7493)](https://www.rfc-editor.org/rfc/rfc7493#section-2.3)
+  requires, of the names in a JSON object: in every JSON answer, error
+  envelopes included (see [Transport](#transport)), and in every stored line
   [GET /sessions/<id>/events](#get-sessionsevents) answers. A receiver that
   stores a body or line that repeats a name keeps one of its values.
 
@@ -644,8 +645,11 @@ An error answer is JSON:
 | `request_id` | always | The response's `X-Request-Id` |
 | `retry_after` | with 429; with 503 when the receiver knows | Whole seconds to wait before retrying; the `Retry-After` header carries the same value |
 
-Like every JSON answer, the envelope names each member once (see
-[Transport](#transport)).
+Like every JSON answer, the envelope names each member once in every object
+(see [Transport](#transport)). Its members decide what a client does next:
+`code` says whether it retries (see [Codes](#codes)) and `retry_after` how
+long it waits. With either named twice, a client that keeps the first value
+would act differently from one that keeps the last.
 
 A receiver sends this envelope to a request with `Agent-Strace-Contract: 1`,
 except in a framing refusal from its HTTP stack (see [Transport](#transport)).
