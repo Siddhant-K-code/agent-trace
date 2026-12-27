@@ -112,6 +112,14 @@ class _KeyRefused(LoginError):
     """The collector answered the key check with 401 or 403."""
 
 
+class _AnswerTooLarge(LoginError):
+    """The collector's answer is over MAX_ANSWER_BYTES. ``status`` is its HTTP status."""
+
+    def __init__(self, message: str, *, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 class _Unreachable(Exception):
     """The request got no HTTP answer. ``retry`` tells whether to back off and try again."""
 
@@ -415,9 +423,10 @@ class _Collector:
                 if status != 200 or read_success:
                     raw = response.read(MAX_ANSWER_BYTES + 1)
                     if len(raw) > MAX_ANSWER_BYTES:
-                        raise LoginError(
+                        raise _AnswerTooLarge(
                             f"the collector's answer to {method} {path} is over "
-                            f"{MAX_ANSWER_BYTES // 1024} KiB"
+                            f"{MAX_ANSWER_BYTES // 1024} KiB",
+                            status=status,
                         )
                     try:
                         answer.document = json.loads(raw.decode("utf-8"))
@@ -614,6 +623,11 @@ def wait_for_key(
             raise _code_ran_out(polling, _EXPIRED)
         try:
             answer = collector.request("POST", "/auth/token", body=body)
+        except _AnswerTooLarge as exc:
+            if exc.status == 200:
+                # A 200 holds the key, even one too large to read.
+                polling.key_may_exist = True
+            raise
         except _Unreachable as exc:
             # The poll may still have been served, and its answer held the key.
             polling.key_may_exist = True

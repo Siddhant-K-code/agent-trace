@@ -495,7 +495,8 @@ class TestDeviceSignIn(LoginCase):
         """Answer the first POST /auth/token polls with *answers*, then let the receiver answer.
 
         Each answer is an exception to raise, a status (with the code
-        unavailable), an error code (with 400), or a (status, code) pair.
+        unavailable), an error code (with 400), or a (status, code) pair,
+        which can have a third item: more members for the answer.
         """
         original = urllib.request.OpenerDirector.open
         left = list(answers)
@@ -505,11 +506,13 @@ class TestDeviceSignIn(LoginCase):
                 answer = left.pop(0)
                 if isinstance(answer, BaseException):
                     raise answer
+                more = {}
                 if isinstance(answer, tuple):
-                    status, code = answer
+                    status, code, *rest = answer
+                    more = rest[0] if rest else {}
                 else:
                     status, code = (answer, "unavailable") if isinstance(answer, int) else (400, answer)
-                body = json.dumps({"error": {"code": code, "request_id": "req-1"}}).encode()
+                body = json.dumps({"error": {"code": code, "request_id": "req-1"}, **more}).encode()
                 raise urllib.error.HTTPError(request.full_url, status, "Scripted", Message(), io.BytesIO(body))
             return original(opener, request, *args, **kwargs)
 
@@ -611,6 +614,22 @@ class TestDeviceSignIn(LoginCase):
         self.assertIn("Error: could not reach the collector: ", err)
         self.assertNotIn("trying again", err)
         self.assertTrue(err.endswith("Nothing was saved.\n" + MAYBE), err)
+
+    def test_a_key_answer_too_large_to_read_says_a_key_may_exist(self):
+        # A 200 from POST /auth/token holds the key, even one login cannot read.
+        code, out, err = self.login(start_echo(self, sign_in=True, status=200, token={"pad": "x" * 65536}), "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: the collector's answer to POST /auth/token is over 64 KiB.", err)
+        self.assertTrue(err.endswith("Nothing was saved.\n" + MAYBE), err)
+        self.assertNotIn(("GET", "/sessions", True), self.requests)
+        self.assertFalse(self.push.exists())
+        # Another status holds no key, however large.
+        receiver, url = self.fake_receiver()
+        with self.scripted_polls((400, "invalid_grant", {"pad": "x" * 65536})):
+            code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
+        self.assertEqual(code, 1)
+        self.assertTrue(err.endswith(
+            "Error: the collector's answer to POST /auth/token is over 64 KiB.\nNothing was saved.\n"), err)
 
     def test_a_denial_after_a_lost_answer_says_no_key_was_made(self):
         # A denied code was never approved, so the lost answer held no key.

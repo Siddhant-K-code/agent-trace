@@ -1301,9 +1301,9 @@ list as shown.
 it stops early, nothing is saved. When sign-in made a key that `login` did
 not save, `login` says so: the key works at the collector until it is revoked
 there, unless the key check refused it. When the collector's key answer
-cannot be used, or a poll got no answer, `login` says the collector may have
-made a key, whatever stops it then, Ctrl-C included, unless the user denied
-the sign-in.
+cannot be used, one over 64 KiB included, or a poll got no answer, `login`
+says the collector may have made a key, whatever stops it then, Ctrl-C
+included, unless the user denied the sign-in.
 
 This machine has one key. When `push.json` already has one, or cannot be
 read, `login` asks before it replaces it, before it sends any request;
