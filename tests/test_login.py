@@ -656,6 +656,99 @@ class TestDeviceSignIn(LoginCase):
         self.assertEqual(code, 130)
         self.assertTrue(err.endswith("Stopped. Nothing was saved.\n"), err)
 
+    def interrupt_poll(self, target, name, poll=2):
+        """Patch *target*.*name* to raise KeyboardInterrupt in this thread during poll *poll*.
+
+        That is where a Ctrl-C would land. Return the patch, and the on_sleep
+        for FakeTime that arms it in the wait before that poll.
+        """
+        original = getattr(target, name)
+        armed = threading.Event()
+        caller = threading.get_ident()
+
+        def interrupted(*args, **kwargs):
+            if armed.is_set() and threading.get_ident() == caller:
+                armed.clear()
+                raise KeyboardInterrupt
+            return original(*args, **kwargs)
+
+        def on_sleep(number, seconds):
+            if number == poll:
+                armed.set()
+
+        return mock.patch.object(target, name, interrupted), on_sleep
+
+    def test_ctrl_c_while_connecting_says_no_key_was_made(self):
+        # As when a network that drops packets holds the connect: the poll
+        # never reached the collector, so it changes neither note.
+        for name, first, ending in (
+            ("after a pending answer", (), ""),
+            ("after a 429", ((429, "rate_limited"),), ""),
+            # The 503's poll may have been served, so a key may exist anyway.
+            ("after a 503", (503,), MAYBE),
+        ):
+            with self.subTest(name):
+                receiver, url = self.fake_receiver()
+                patch, on_sleep = self.interrupt_poll(socket, "create_connection")
+                with self.scripted_polls(*first), patch:
+                    code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver, on_sleep).clock())
+                self.assertEqual(code, 130)
+                self.assertTrue(err.endswith("Stopped. Nothing was saved.\n" + ending), err)
+                self.assertFalse(self.push.exists())
+
+    def test_ctrl_c_after_the_connection_opened_says_a_key_may_exist(self):
+        # The poll may have reached the collector, which can still serve it.
+        for name, target, attribute, first in (
+            ("while sending", socket.socket, "sendall", ()),
+            ("while sending, after a 429", socket.socket, "sendall", ((429, "rate_limited"),)),
+            ("while waiting for the answer", socket.socket, "recv_into", ()),
+            ("while reading the answer", http.client.HTTPResponse, "read", ()),
+        ):
+            with self.subTest(name):
+                receiver, url = self.fake_receiver()
+                patch, on_sleep = self.interrupt_poll(target, attribute)
+                with self.scripted_polls(*first), patch:
+                    code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver, on_sleep).clock())
+                self.assertEqual(code, 130)
+                self.assertTrue(err.endswith("Stopped. Nothing was saved.\n" + MAYBE), err)
+
+    @unittest.skipUnless(hasattr(http.client, "HTTPSConnection"), "this Python has no ssl module")
+    def test_ctrl_c_in_the_tls_handshake_or_a_proxy_tunnel_is_while_connecting(self):
+        # HTTPSConnection.connect sets up a proxy tunnel and does the TLS
+        # handshake before it sends any of the poll. After the handshake, the
+        # poll is in flight. The fake receiver takes the TCP connection.
+        import ssl
+
+        receiver, _url = self.fake_receiver()
+        endpoint = f"https://127.0.0.1:{receiver.port}"
+        device = login.DeviceAnswer(
+            device_code="d" * 43, user_code="WDJB-MJHT", verification_uri=endpoint + "/device",
+            verification_uri_complete="", expires_in=900, interval=5,
+        )
+        direct = {"no_proxy": "*"}
+        tunnel = {"https_proxy": f"http://127.0.0.1:{receiver.port}"}
+        handshake_done = (ssl.SSLSocket, "do_handshake", lambda sock, *args: None)
+        for name, proxies, target, attribute, more, key_may_exist in (
+            ("in the TLS handshake", direct, ssl.SSLSocket, "do_handshake", (), False),
+            ("in a proxy tunnel", tunnel, http.client.HTTPConnection, "_tunnel", (), False),
+            ("while sending, after the handshake", direct, ssl.SSLSocket, "sendall", (handshake_done,), True),
+        ):
+            with self.subTest(name):
+                # The proxy settings as login reads them, and nothing else.
+                env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+                patch, on_sleep = self.interrupt_poll(target, attribute, poll=1)
+                polling = login._Polling()
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.dict(os.environ, {**env, **proxies}, clear=True))
+                    collector = login._Collector(endpoint)
+                    for patched in more:
+                        stack.enter_context(mock.patch.object(*patched))
+                    stack.enter_context(patch)
+                    with self.assertRaises(KeyboardInterrupt):
+                        login.wait_for_key(collector, device, FakeTime(receiver, on_sleep).clock(),
+                                           io.StringIO(), polling)
+                self.assertIs(polling.key_may_exist, key_may_exist)
+
     def test_a_refusal_after_a_lost_answer_says_a_key_may_exist(self):
         for refusal, said in (("invalid_grant", "HTTP 400 invalid_grant"), ("invalid_request", "HTTP 400 invalid_request"),
                               ((401, "unauthorized"), "HTTP 401 unauthorized")):

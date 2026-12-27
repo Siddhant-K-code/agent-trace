@@ -578,6 +578,24 @@ class Clock:
     monotonic: Callable[[], float] = time.monotonic
 
 
+# http.client resolves the name, connects, does the TLS handshake and sets up
+# a proxy tunnel in connect, before it sends any of the request.
+_CONNECTING = frozenset(
+    cls.connect.__code__
+    for cls in (http.client.HTTPConnection, getattr(http.client, "HTTPSConnection", None))
+    if cls is not None
+)
+
+
+def _while_connecting(tb) -> bool:
+    """Whether the traceback *tb* passes through http.client's connect."""
+    while tb is not None:
+        if tb.tb_frame.f_code in _CONNECTING:
+            return True
+        tb = tb.tb_next
+    return False
+
+
 @dataclass
 class _Polling:
     """What wait_for_key knows of lost answers, which run_login reads when login stops."""
@@ -590,9 +608,9 @@ class _Polling:
     # A poll the collector may have served got no answer login could read,
     # and no access_denied came: the collector may have made a key, so login
     # says to revoke one it lists. That includes a 200, 500, 502, 503 or 504
-    # over 64 KiB, and Ctrl-C during a poll, even while connecting, since
-    # login cannot tell how far the request got. A pending answer does not
-    # clear this: a poll that timed out can still be served after it.
+    # over 64 KiB, and Ctrl-C while a poll is in flight, after its connection
+    # opened. A pending answer does not clear this: a poll that timed out can
+    # still be served after it.
     key_may_exist: bool = False
 
 
@@ -613,11 +631,9 @@ def wait_for_key(
 
     - May have spent it: a poll that timed out or lost its connection after
       it was sent, or got a 500, 502, 503 or 504. The collector can give the
-      key for an approval and its answer still be lost. A poll cut off by
-      Ctrl-C counts too, even while connecting, since login cannot tell how
-      far the request got.
-    - Cannot have spent it: any other poll that never reached the collector,
-      or one that got a 429.
+      key for an approval and its answer still be lost.
+    - Cannot have spent it: a poll that never reached the collector, or that
+      got a 429.
     - What login says: *polling* keeps note of the first kind for run_login,
       whatever stops the wait (see _Polling), and _code_ran_out picks the
       message when the code runs out.
@@ -644,10 +660,11 @@ def wait_for_key(
             raise _code_ran_out(polling, _EXPIRED)
         try:
             answer = collector.request("POST", "/auth/token", body=body)
-        except KeyboardInterrupt:
-            # Ctrl-C during a poll, even while connecting: login cannot tell how
-            # far the request got, so the collector may still serve it.
-            polling.key_may_exist = True
+        except KeyboardInterrupt as exc:
+            # Ctrl-C while a poll is in flight, after its connection opened: the
+            # collector may still serve it. One that came while connecting is a
+            # poll that never reached the collector, so it changes neither note.
+            polling.key_may_exist = polling.key_may_exist or not _while_connecting(exc.__traceback__)
             raise
         except _AnswerTooLarge as exc:
             if exc.status == 200 or (exc.status in RETRY_STATUSES and exc.status != 429):
