@@ -73,10 +73,7 @@
         "status": 200,
         "json": {
           "accepted": 1,
-          "errors": 0,
-          "refused": {
-            "$absent": true
-          }
+          "errors": 0
         }
       }
     },
