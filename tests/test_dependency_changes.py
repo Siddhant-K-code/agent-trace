@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -36,6 +37,10 @@ class TestReaders(unittest.TestCase):
             (entry.target.name, entry.target.version, entry.target.source, entry.target.host)
             for entry in found.entries
         ], found.hosts
+
+    def sections(self, name, text):
+        _, reader = module._reader(name)
+        return [(entry.target.name, entry.section) for entry in reader(text).entries]
 
     @needs_toml
     def test_pyproject(self):
@@ -109,6 +114,8 @@ class TestReaders(unittest.TestCase):
             "-r other.txt",
             "flask==3.0.0 \\",
             "    --hash=sha256:abc",
+            "gunicorn==23.0.0 \\\r",
+            "    --hash=sha256:def",
             "django>=5 ; python_version > '3.9'  # web",
             "-e git+https://github.com/a/tool.git#egg=tool",
             "-e .",
@@ -117,6 +124,7 @@ class TestReaders(unittest.TestCase):
         ]))
         self.assertEqual(entries, [
             ("flask", "==3.0.0", "registry", ""),
+            ("gunicorn", "==23.0.0", "registry", ""),
             ("django", ">=5", "registry", ""),
             ("tool", "", "git", "github.com"),
         ])
@@ -196,6 +204,7 @@ class TestReaders(unittest.TestCase):
             'gem "rails", "~> 7.1", ">= 7.1.2"\n  gem \'pg\', \'1.5.6\', require: false\n'
             'gem "fork", git: "https://github.com/a/fork.git", branch: "main"\ngem "short", :github => "a/short"\n'
             'gem "near", path: "../near"\ngem("own", source: "https://gems.corp.example")\n# gem "no"\n'
+            'gem "listed", ["~> 1.0", "< 1.5"], "require" => "l"\n'
         ))
         self.assertEqual(entries, [
             ("rails", "~> 7.1, >= 7.1.2", "registry", ""),
@@ -204,8 +213,16 @@ class TestReaders(unittest.TestCase):
             ("short", "", "git", "github.com"),
             ("near", "", "path", ""),
             ("own", "", "registry", "gems.corp.example"),
+            ("listed", "~> 1.0, < 1.5", "registry", ""),
         ])
         self.assertEqual(hosts, ["gems.corp.example"])
+
+    def test_long_runs_of_spaces_in_a_gemfile(self):
+        start = time.process_time()
+        for line in ("gem 'a', " + " " * 100_000, "gem 'a', 'b'" + " " * 100_000 + "=>", "gem 'a', ['b'" + " " * 100_000):
+            self.assertEqual(self.read("Gemfile", line)[0][0][0], "a")
+        # Milliseconds. It was more than 30 seconds when each run was tried at every length.
+        self.assertLess(time.process_time() - start, 5)
 
     def test_pom(self):
         entries, hosts = self.read("pom.xml", """<?xml version="1.0" encoding="UTF-8"?>
@@ -232,11 +249,94 @@ class TestReaders(unittest.TestCase):
         ])
         self.assertEqual(hosts, ["nexus.corp.example"])
 
+    def test_sections(self):
+        self.assertEqual(self.sections("package.json", json.dumps({
+            "dependencies": {"a": "1"}, "devDependencies": {"b": "1"}, "peerDependencies": {"c": "1"},
+        })), [("a", "dependencies"), ("b", "devDependencies"), ("c", "peerDependencies")])
+        self.assertEqual(self.sections("requirements.txt", "a\n"), [("a", "")])
+        self.assertEqual(self.sections("Gemfile", """
+            gem "a"
+            source "https://gems.example" do # ours
+              gem "b"
+              group :development, :test do
+                gem "c"
+                if RUBY_VERSION > "3"
+                  gem "d"
+                end
+                if ENV["CI"] then puts "ci" end
+                gem "e"
+              end
+              gem "f"
+            end
+            gem "g", group: :test
+            gem "h", "1", :groups => [:test, "ci"]
+            gem "i", require: false
+        """), [("a", ""), ("b", ""), ("c", "group"), ("d", "group"), ("e", "group"), ("f", ""), ("g", "group"),
+               ("h", "group"), ("i", "")])
+        dependency = "<dependency><groupId>g</groupId><artifactId>{}</artifactId>{}</dependency>"
+        self.assertEqual(self.sections("pom.xml", (
+            "<project><parent><groupId>g</groupId><artifactId>base</artifactId></parent>"
+            "<properties><s>runtime</s></properties><dependencyManagement><dependencies>"
+            + dependency.format("a", "<scope>test</scope>") + "</dependencies></dependencyManagement><dependencies>"
+            + dependency.format("b", "") + dependency.format("c", "<scope>test</scope>")
+            + dependency.format("d", "<scope>${s}</scope>") + dependency.format("e", "<scope>my own</scope>")
+            + "</dependencies><build><plugins><plugin><groupId>g</groupId><artifactId>x</artifactId><dependencies>"
+            + dependency.format("f", "") + "</dependencies></plugin></plugins></build></project>"
+        )), [("g:base", "parent"), ("g:a", "dependencyManagement"), ("g:b", ""), ("g:c", "test"), ("g:d", "runtime"),
+             ("g:e", ""), ("g:f", "plugin")])
+
+    @needs_toml
+    def test_sections_of_toml_files(self):
+        self.assertEqual(self.sections("pyproject.toml", """
+            build-system.requires = ["a"]
+            project.dependencies = ["b"]
+            project.optional-dependencies.x = ["c"]
+            dependency-groups.x = ["d"]
+            tool.uv.dev-dependencies = ["e"]
+            tool.pdm.dev-dependencies.x = ["f"]
+            tool.poetry.dependencies.g = "1"
+            tool.poetry.dev-dependencies.h = "1"
+            tool.poetry.group.x.dependencies.i = "1"
+        """), [
+            ("b", "project.dependencies"), ("c", "project.optional-dependencies"), ("d", "dependency-groups"),
+            ("f", "tool.pdm.dev-dependencies"), ("a", "build-system.requires"), ("e", "tool.uv.dev-dependencies"),
+            ("g", "tool.poetry.dependencies"), ("h", "tool.poetry.dev-dependencies"), ("i", "tool.poetry.group"),
+        ])
+        self.assertEqual(self.sections("Pipfile", '[packages]\na = "1"\n[dev-packages]\nb = "1"\n'),
+                         [("a", "packages"), ("b", "dev-packages")])
+        self.assertEqual(self.sections("Cargo.toml", """
+            dependencies.a = "1"
+            dev-dependencies.b = "1"
+            build-dependencies.c = "1"
+            workspace.dependencies.d = "1"
+            target.'cfg(unix)'.dev-dependencies.e = "1"
+        """), [("a", "dependencies"), ("b", "dev-dependencies"), ("c", "build-dependencies"),
+               ("d", "workspace.dependencies"), ("e", "target.dev-dependencies")])
+
+    @needs_toml
+    def test_many_entries_that_share_a_long_text(self):
+        long = "x" * 10_000
+        for name, text in (
+            ("pyproject.toml", f'project.optional-dependencies.{long} = ["a", "a"]'),
+            ("pyproject.toml", f'project.dependencies = ["a", "a"]\ntool.uv.sources.a.marker = "{long}"'),
+            ("Cargo.toml", f'target.{long}.dependencies.a = "1"'),
+            ("Gemfile", f'group :{long} do\ngem "a"\ngem "a"\nend'),
+            ("pom.xml", f"<project><properties><p>{long}</p></properties><dependency><groupId>g</groupId>"
+                        "<artifactId>a</artifactId><version>${p}${p}</version></dependency></project>"),
+        ):
+            with self.subTest(name=name):
+                _, reader = module._reader(name)
+                entries = reader(text).entries
+                self.assertTrue(entries)
+                self.assertLess(max(len(entry.text) for entry in entries), 500)
+
     def test_which_files_are_read(self):
         for path in ("a/pyproject.toml", "requirements.txt", "dev-requirements.txt", "requirements/ci.txt", "Pipfile",
-                     "web/package.json", ".npmrc", "Cargo.toml", "go.mod", "Gemfile", "pom.xml", "x/uv.lock", "go.sum"):
+                     "web/package.json", ".npmrc", "Cargo.toml", "go.mod", "Gemfile", "pom.xml", "x/uv.lock", "go.sum",
+                     "pylock.toml", "x/pylock.dev.toml"):
             self.assertTrue(is_dependency_file(path), path)
-        for path in ("node_modules/a/package.json", "vendor/x/go.mod", "docs/ci.txt", "package.json.bak", "src/a.py"):
+        for path in ("node_modules/a/package.json", "vendor/x/go.mod", "docs/ci.txt", "package.json.bak", "src/a.py",
+                     "pylock.a.b.toml"):
             self.assertFalse(is_dependency_file(path), path)
 
     def test_files_that_cannot_be_read(self):
@@ -305,7 +405,7 @@ class Repository(unittest.TestCase):
 
     def change(self, before, after):
         self.commit(before)
-        self.git("switch", "-q", "-c", "feature")
+        self.git("switch", "-q", "-C", "feature")
         self.commit(after)
         return dependency_changes("main...feature", self.root)
 
@@ -330,6 +430,7 @@ class TestChanges(Repository):
         ])
         self.assertEqual(changes.packages[0].facts(), {
             "name": "left-pad", "ecosystem": "npm", "change": "added", "old_version": None, "new_version": "1.3.0",
+            "old_section": None, "new_section": "dependencies",
             "source": "registry", "host": "", "purl": "pkg:npm/left-pad@1.3.0", "manifest": "package.json",
         })
 
@@ -360,6 +461,71 @@ class TestChanges(Repository):
         changes = self.change({"requirements.txt": "uvicorn==1\n"}, {"requirements.txt": "uvicorn[standard]==1\n"})
         self.assertEqual(summary(changes), [("uvicorn", "changed", "==1", "==1")])
 
+    def moves(self, name, before, after):
+        facts = [change.facts() for change in self.change({name: before}, {name: after}).packages]
+        self.git("switch", "-q", "main")
+        return [(item["name"], item["change"], item["old_section"], item["new_section"]) for item in facts]
+
+    def test_a_package_that_moves_to_another_section(self):
+        self.assertEqual(self.moves(
+            "package.json", {"devDependencies": {"lodash": "^4", "a": "1"}, "dependencies": {"b": "1"}},
+            {"devDependencies": {"a": "1"}, "dependencies": {"b": "1", "lodash": "^4"}},
+        ), [("lodash", "changed", "devDependencies", "dependencies")])
+        self.assertEqual(self.moves(
+            "package.json", {"devDependencies": {"react": "19"}},
+            {"devDependencies": {"react": "19"}, "peerDependencies": {"react": "19"}},
+        ), [("react", "changed", "devDependencies", "devDependencies, peerDependencies")])
+        dependency = "<project><dependency><groupId>g</groupId><artifactId>a</artifactId>{}</dependency></project>"
+        for before, after, moved in (
+            ("<scope>test</scope>", "<scope>compile</scope>", [("g:a", "changed", "test", "compile")]),
+            ("<scope>test</scope>", "", [("g:a", "changed", "test", "")]),
+            ("<optional>true</optional>", "", [("g:a", "changed", "", "")]),
+        ):
+            self.assertEqual(self.moves("pom.xml", dependency.format(before), dependency.format(after)), moved)
+        managed = "<project><dependencyManagement>{}</dependencyManagement></project>".format(dependency)
+        self.assertEqual(
+            self.moves("pom.xml", managed.format("<scope>test</scope>"), managed.format("")),
+            [("g:a", "changed", "dependencyManagement", "dependencyManagement")],
+        )
+        for before, after, moved in (
+            ('group :test do\n gem "a"\nend\ngem "b", groups: [:x, :y]', 'gem "a"\ngem "b", groups: [:y, :x]',
+             [("a", "changed", "group", "")]),
+            ('group :x do\n group :y do\n  gem "a"\n end\nend', 'group :y do\n gem "a"\nend',
+             [("a", "changed", "group", "group")]),
+            ('gem "a"', 'gem "a"\ngem "a", group: :test', [("a", "changed", "", "group")]),
+        ):
+            self.assertEqual(self.moves("Gemfile", before, after), moved)
+
+    @needs_toml
+    def test_a_package_that_moves_in_a_toml_file(self):
+        self.assertEqual(self.moves(
+            "Cargo.toml", '[dev-dependencies]\nserde = "1"\n', '[dependencies]\nserde = "1"\n',
+        ), [("serde", "changed", "dev-dependencies", "dependencies")])
+        self.assertEqual(self.moves(
+            "Cargo.toml", "[target.'cfg(unix)'.dependencies]\na = \"1\"\n", "[target.'cfg(windows)'.dependencies]\na = \"1\"\n",
+        ), [("a", "changed", "target.dependencies", "target.dependencies")])
+        self.assertEqual(self.moves(
+            "pyproject.toml", '[project]\ndependencies = []\noptional-dependencies.http = ["requests>=2"]\n',
+            '[project]\ndependencies = ["requests>=2"]\noptional-dependencies.http = []\n',
+        ), [("requests", "changed", "project.optional-dependencies", "project.dependencies")])
+        source = 'project.dependencies = ["a"]\ntool.uv.sources.a = { git = "https://git.example/a", tag = "%s" }\n'
+        self.assertEqual(
+            self.moves("pyproject.toml", source % "v1", source % "v2"),
+            [("a", "changed", "project.dependencies", "project.dependencies")],
+        )
+        self.assertEqual(self.moves(
+            "Cargo.toml", '[dependencies]\nserde_json = "1"\n', '[dependencies]\nserde-json = "1"\n',
+        ), [])
+
+    def test_a_byte_order_mark(self):
+        changes = self.change({"requirements.txt": ""}, {"requirements.txt": "\ufeffflask==3\n"})
+        self.assertEqual(summary(changes), [("flask", "added", None, "==3")])
+
+    def test_a_hash_in_a_url_starts_no_comment(self):
+        line = "lib @ git+https://git.example/a/lib.git#subdirectory="
+        changes = self.change({"requirements.txt": f"{line}one\n"}, {"requirements.txt": f"{line}two\n"})
+        self.assertEqual(summary(changes), [("lib", "changed", "", "")])
+
     def test_a_new_tag_of_a_git_dependency(self):
         changes = self.change(
             {"package.json": {"dependencies": {"lib": "git+https://user:tok3n@git.example/a/lib.git#v1"}}},
@@ -376,6 +542,10 @@ class TestChanges(Repository):
         )
         self.assertEqual(summary(changes), [("numpy", "added", None, "<2 or >=2.1")])
 
+    def test_a_package_listed_many_times_shows_five_versions(self):
+        changes = self.change({"requirements.txt": ""}, {"requirements.txt": "".join(f"a=={i}\n" for i in range(9))})
+        self.assertEqual(summary(changes), [("a", "added", None, "==0 or ==1 or ==2 or ==3 or ==4")])
+
     def test_a_lockfile_without_its_manifest(self):
         changes = self.change(
             {
@@ -389,6 +559,29 @@ class TestChanges(Repository):
             [(lock["path"], lock["manager"], lock["change"], lock["manifest_changed"]) for lock in changes.lockfiles],
             [("Cargo.lock", "cargo", "changed", True), ("api/go.sum", "go", "changed", True),
              ("yarn.lock", "yarn", "changed", False)],
+        )
+
+    def test_a_lockfile_covers_the_manifests_in_its_folder_and_below(self):
+        for path, covered in (
+            ("web/package.json", True), ("web/packages/a/package.json", True), ("web2/package.json", False),
+            ("package.json", False), ("web/requirements.txt", False),
+        ):
+            with self.subTest(path=path):
+                changes = self.change({"web/yarn.lock": "1"}, {"web/yarn.lock": "2", path: "{}"})
+                self.git("switch", "-q", "main")
+                self.assertEqual([lock["manifest_changed"] for lock in changes.lockfiles], [covered])
+
+    def test_two_lockfiles_of_one_manager(self):
+        changes = self.change({"bun.lockb": "1", "package-lock.json": "1"}, {"bun.lockb": None, "bun.lock": "1"})
+        self.assertEqual({lock["path"]: lock["replaces"] for lock in changes.lockfiles},
+                         {"bun.lock": ["package-lock.json"], "bun.lockb": []})
+
+    def test_the_standard_python_lockfile(self):
+        changes = self.change({"uv.lock": "1", "a/pylock.dev.toml": "1"}, {"pylock.toml": "1", "a/pylock.dev.toml": "2"})
+        self.assertEqual(
+            [(lock["path"], lock["ecosystem"], lock["manager"], lock["change"], lock["replaces"])
+             for lock in changes.lockfiles],
+            [("a/pylock.dev.toml", "pypi", "pylock", "changed", []), ("pylock.toml", "pypi", "pylock", "added", ["uv.lock"])],
         )
 
     def test_a_new_kind_of_lockfile(self):
@@ -429,6 +622,23 @@ class TestChanges(Repository):
             "a/package.json": "not valid JSON", "b/package.json": "larger than 100 bytes",
             "d/package.json": "only 3 manifests are read",
         })
+
+    def test_manifests_are_read_up_to_a_total_size(self):
+        with mock.patch.object(module, "MAX_TOTAL_BYTES", 80), mock.patch.object(module, "MAX_LISTED", 3):
+            changes = self.change(
+                {"a/requirements.txt": "x\n" * 20},
+                {
+                    "a/requirements.txt": "x\ny\nz\n", "b/requirements.txt": "y\n" * 30,
+                    # A copy of another manifest counts too.
+                    "c/requirements.txt": "x\n" * 20, "d/requirements.txt": "a\nb\n",
+                },
+            )
+        self.assertEqual(changes.unread, tuple(
+            {"path": f"{name}/requirements.txt", "reason": "only 80 bytes of manifests are read"} for name in "bc"
+        ))
+        # y and z of the first one, and a of the last.
+        self.assertEqual([change.target.name for change in changes.packages], ["y", "z", "a"])
+        self.assertEqual(changes.packages_count, 4)
 
     @unittest.skipIf(os.name == "nt", "needs symbolic links")
     def test_a_symbolic_link_is_not_read(self):
@@ -497,6 +707,29 @@ class TestReview(Repository):
         )
         self.assertEqual(facts["packages_count"], 4)
 
+    def test_a_maven_package_named_in_a_prompt(self):
+        dependency = "<dependency><groupId>g.example</groupId><artifactId>{}</artifactId></dependency>"
+        self.change({"a.py": ""}, {
+            "pom.xml": f"<project>{dependency.format('one')}{dependency.format('two')}</project>",
+        })
+        self.session("Add g.example:one to the build")
+        _, scope = self.review()
+        self.assertEqual(
+            {item["name"]: item["named_in_prompt"] for item in scope.facts["dependencies"]["packages"]},
+            {"g.example:one": True, "g.example:two": False},
+        )
+
+    def test_a_move_in_the_output(self):
+        self.change(
+            {"package.json": {"devDependencies": {"a": "1", "b": "1"}}},
+            {"package.json": {"dependencies": {"a": "1", "b": "2"}}},
+        )
+        report, _ = self.review(linked=False)
+        self.assertIn(
+            "Dependencies changed: `a` `1` changed (in `dependencies`, was in `devDependencies`), "
+            "`b` `1` to `2` (in `dependencies`, was in `devDependencies`)", render_markdown(report),
+        )
+
     def test_output(self):
         self.change(
             {"package.json": {"dependencies": {"lodash": "^4.17.0", "moment": "^2"}}, "package-lock.json": "1",
@@ -535,6 +768,7 @@ class TestReview(Repository):
         self.assertEqual(record["dependencies"], scope.facts["dependencies"])
         self.assertEqual(record["dependencies"]["packages"], [{
             "name": "flask", "ecosystem": "pypi", "change": "added", "old_version": None, "new_version": "==3.0.0",
+            "old_section": None, "new_section": "",
             "source": "registry", "host": "", "purl": "pkg:pypi/flask@3.0.0", "manifest": "requirements.txt",
             "named_in_prompt": True, "installed": None,
         }])
@@ -546,7 +780,7 @@ class TestReview(Repository):
         self.session("Go")
         report, scope = self.review()
         self.assertEqual(scope.facts["dependencies"], {
-            "packages": [], "packages_count": 0, "lockfiles": [], "sources": [], "unread": [],
+            "packages": [], "packages_count": 0, "lockfiles": [], "sources": [], "unread": [], "unread_count": 0,
         })
         self.assertNotIn("Dependencies changed", render_markdown(report))
         report = build_report(self.store, [LinkedSession("s", "branch")], Threshold(), branch="feature")
@@ -571,11 +805,20 @@ class TestReview(Repository):
         self.assertNotIn("dependencies", without.facts)
 
     def test_long_lists_are_cut_and_counted(self):
-        self.change({"requirements.txt": ""}, {"requirements.txt": "".join(f"p{i}\n" for i in range(250))})
-        self.session("Go")
-        _, scope = self.review()
+        self.change({}, {
+            "0/requirements.txt": "".join(f"p{i}\n" for i in range(305)),
+            **{f"{i:03}/package.json": "{oops" for i in range(210)},
+        })
+        report, scope = self.review(linked=False)
         facts = scope.facts["dependencies"]
-        self.assertEqual((len(facts["packages"]), facts["packages_count"]), (200, 250))
+        self.assertEqual((len(facts["packages"]), facts["packages_count"]), (200, 305))
+        self.assertEqual((len(facts["unread"]), facts["unread_count"]), (200, 210))
+        out = io.StringIO()
+        format_text(report, out)
+        lines = [line.strip() for line in out.getvalue().splitlines()]
+        self.assertIn("Dependencies changed: p0 added, p1 added, p10 added, p100 added, p101 added (+300 more)", lines)
+        self.assertTrue(any(line.endswith("(+205 more)") for line in lines if line.startswith("Manifests not")), lines)
+        self.assertIn("`p101` added +300 more", render_markdown(report))
 
 
 if __name__ == "__main__":

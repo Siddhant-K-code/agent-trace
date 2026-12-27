@@ -371,15 +371,16 @@ New package sources: npm.corp.example in .npmrc
 | `packages` | one item for each package whose entry in a manifest was added, removed or changed. `packages_count` is the full number. |
 | `lockfiles` | each changed lockfile: `path`, `ecosystem`, `manager`, `change`, `manifest_changed`, which is whether a manifest of the same ecosystem in its folder or below changed too, and `replaces`, the lockfiles of other package managers that the base has in the same folder |
 | `sources` | each host of an index or registry that a file did not name before and that is not the default: `path`, `ecosystem` and `host` |
-| `unread` | each manifest that was not compared, with the `reason`, such as a file larger than 1 MB, one that is not valid, or TOML on Python 3.10 |
+| `unread` | each manifest that was not compared, with the `reason`, such as a file larger than 1 MB, one that is not valid, or TOML on Python 3.10. Of all manifests together, the first 10 MB are read. `unread_count` is the full number. |
 
 Each item in `packages` has:
 
 | Field | Holds |
 |---|---|
 | `name`, `ecosystem`, `manifest` | the package, `pypi`, `npm`, `cargo`, `go`, `rubygems` or `maven`, and the path of the manifest. A Maven package is `group:artifact`. |
-| `change` | `added`, `removed` or `changed`. A new extra, marker or git tag is a change too. |
-| `old_version`, `new_version` | as written in the manifest, so usually a range. Empty when the entry has none, and `null` on the side without the entry. Two entries for one package are joined with `or`. |
+| `change` | `added`, `removed` or `changed`. A new extra, marker or git tag is a change too, and so is a move to another section or group. |
+| `old_version`, `new_version` | as written in the manifest, so usually a range. Empty when the entry has none, and `null` on the side without the entry. Two entries for one package are joined with `or`, up to five. |
+| `old_section`, `new_section` | the part of the manifest that lists the package, such as `dependencies`, `devDependencies`, `project.optional-dependencies` or `workspace.dependencies`, or more than one with commas. For Maven it is `parent`, `dependencyManagement`, `plugin` or the scope, and for a Gemfile `group`. Empty when there is none, and `null` on the side without the entry. The name of an extra, group or target is compared and not shown. |
 | `source`, `host` | `registry`, `git`, `url` or `path`, and the host when it is not the default registry. `unknown` for a registry that is only named, as in Cargo. Never a path, user name or token from the URL. |
 | `purl` | the [package URL](https://github.com/package-url/purl-spec), with the version when the manifest pins one release. `null` when the package does not come from the default registry. |
 | `named_in_prompt` | whether a prompt from a person has the name as a whole word. `null` without a linked session. |
@@ -387,13 +388,15 @@ Each item in `packages` has:
 
 It does not change Scope's status, so no check result changes.
 
-Read are `pyproject.toml` (also the tables of Poetry, uv and PDM),
-`requirements*.txt`, `Pipfile`, `package.json`, `.npmrc`, `Cargo.toml`,
-`go.mod`, `Gemfile` and `pom.xml`, in any folder but `node_modules`,
-`site-packages` and `vendor`. Lockfiles are not opened, so a package that only
-another package needs is not listed, and neither is an `// indirect` line of
-`go.mod`. Not read either are `replace` in `go.mod`, `overrides` and
-`resolutions` in `package.json`, `[patch]` in `Cargo.toml`, and Maven plugins.
+Read are `pyproject.toml` (also the tables of Poetry, uv and PDM), any
+`*requirements*.txt` and any `.txt` file in a `requirements` folder,
+`Pipfile`, `package.json`, `.npmrc`, `Cargo.toml`, `go.mod`, `Gemfile` and
+`pom.xml`, in any folder but `node_modules`, `site-packages` and `vendor`.
+Lockfiles are not opened, so a package that only another package needs is not
+listed, and neither is an `// indirect` line of `go.mod`. Not read either are
+`replace` in `go.mod`, `overrides` and `resolutions` in `package.json`,
+`[patch]` in `Cargo.toml`, and Maven plugins, though the dependencies of a
+plugin are listed.
 
 ### Changes to the files that control capture
 

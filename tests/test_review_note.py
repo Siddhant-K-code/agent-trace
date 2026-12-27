@@ -249,7 +249,7 @@ class TestReportFromNote(unittest.TestCase):
     def test_the_dependency_changes_come_from_the_commits(self):
         added = PackageChange("requirements.txt", None, InstallTarget("flask", "==3.0.0", "pypi", ""))
         with patch(
-            "agent_trace.reviewability.dependency_changes", return_value=DependencyChanges((added,)),
+            "agent_trace.reviewability.dependency_changes", return_value=DependencyChanges((added,), 1),
         ) as read:
             report = report_from_note(
                 _evidence(), Threshold(), branch=BRANCH, changed_files=PRFiles(["requirements.txt"], None, "main...b"),

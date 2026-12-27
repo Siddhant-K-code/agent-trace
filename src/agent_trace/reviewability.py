@@ -1178,10 +1178,9 @@ def _with_dependencies(
     if changes is None:
         return finding
     installed = finding.facts.get("installed_packages") or []
-    listed = changes.packages[:MAX_LISTED]
-    named = first_named({change.target for change in listed}, _person_prompts(sessions))
+    named = first_named({change.target for change in changes.packages}, _person_prompts(sessions))
     packages = []
-    for change in listed:
+    for change in changes.packages:
         install = _install_of(change.target, installed) if change.new else None
         packages.append({
             **change.facts(),
@@ -1191,13 +1190,14 @@ def _with_dependencies(
         })
     facts = {
         "packages": packages,
-        "packages_count": len(changes.packages),
+        "packages_count": changes.packages_count,
         **{
             name: [{**item, "path": _display_path(item["path"])} for item in items[:MAX_LISTED]]
             for name, items in (
                 ("lockfiles", changes.lockfiles), ("sources", changes.sources), ("unread", changes.unread),
             )
         },
+        "unread_count": len(changes.unread),
     }
     return replace(finding, facts={**finding.facts, "dependencies": facts})
 
@@ -2845,8 +2845,11 @@ def _installed(finding: Finding, code: Callable[[str], str]) -> list[str]:
     return listed
 
 
-def _dependency_lines(finding: Finding, code: Callable[[str], str]) -> list[tuple[str, list[str]]]:
-    """Return ``(label, items)`` for each kind of dependency change. *code* renders a name, version or path."""
+def _dependency_lines(finding: Finding, code: Callable[[str], str]) -> list[tuple[str, str, int]]:
+    """Return ``(label, first items, how many more)`` for each kind of dependency change.
+
+    *code* renders a name, version or path.
+    """
     facts = finding.facts.get("dependencies")
     if not isinstance(facts, Mapping):
         return []
@@ -2863,22 +2866,27 @@ def _dependency_lines(finding: Finding, code: Callable[[str], str]) -> list[tupl
                 notes.append("from an unknown source" if item["host"] == UNKNOWN_HOST else f"from {code(item['host'])}")
             if item["change"] == "added" and item["named_in_prompt"] is False:
                 notes.append("not named in a prompt")
+        if item["change"] == "changed" and item["old_section"] != item["new_section"]:
+            notes += [f"{was} {code(item[side])}" for was, side in (("in", "new_section"), ("was in", "old_section"))
+                      if item[side]]
         packages.append(text + (f" ({', '.join(notes)})" if notes else ""))
     locks = facts["lockfiles"]
-    return [(label, items) for label, items in (
-        ("Dependencies changed", list(dict.fromkeys(packages))),
+    # Items the facts count and do not hold.
+    cut = {name: facts[f"{name}_count"] - len(facts[name]) for name in ("packages", "unread")}
+    return [(label, ", ".join(items[:_PATH_PREVIEW]), max(len(items) - _PATH_PREVIEW, 0) + more) for label, items, more in (
+        ("Dependencies changed", list(dict.fromkeys(packages)), cut["packages"]),
         ("Lockfiles changed without a manifest", [
             code(item["path"]) for item in locks if item["change"] == "changed" and not item["manifest_changed"]
-        ]),
+        ], 0),
         ("New kind of lockfile", [
             f"{code(item['path'])} (the base has {', '.join(map(code, item['replaces']))})"
             for item in locks if item["replaces"]
-        ]),
+        ], 0),
         ("New package sources", [
             f"{'unknown' if item['host'] == UNKNOWN_HOST else code(item['host'])} in {code(item['path'])}"
             for item in facts["sources"]
-        ]),
-        ("Manifests not compared", [f"{code(item['path'])} ({item['reason']})" for item in facts["unread"]]),
+        ], 0),
+        ("Manifests not compared", [f"{code(item['path'])} ({item['reason']})" for item in facts["unread"]], cut["unread"]),
     ) if items]
 
 
@@ -3112,9 +3120,8 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = packages[:_PATH_PREVIEW]
             more = f" (+{len(packages) - len(shown)} more)" if len(packages) > len(shown) else ""
             w(f"  {_INSTALLED}: {', '.join(shown)}{more}\n")
-        for label, items in _dependency_lines(finding, inert):
-            more = f" (+{len(items) - _PATH_PREVIEW} more)" if len(items) > _PATH_PREVIEW else ""
-            w(f"  {label}: {', '.join(items[:_PATH_PREVIEW])}{more}\n")
+        for label, items, more in _dependency_lines(finding, inert):
+            w(f"  {label}: {items}{f' (+{more} more)' if more else ''}\n")
         paths = _config_changed(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -3310,9 +3317,8 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(packages[:_PATH_PREVIEW])
             more = f" +{len(packages) - _PATH_PREVIEW} more" if len(packages) > _PATH_PREVIEW else ""
             detail += f" {_INSTALLED}: {shown}{more}"
-        for label, items in _dependency_lines(finding, lambda text: f"`{_code_cell(text)}`"):
-            more = f" +{len(items) - _PATH_PREVIEW} more" if len(items) > _PATH_PREVIEW else ""
-            detail += f" {label}: {', '.join(items[:_PATH_PREVIEW])}{more}"
+        for label, items, more in _dependency_lines(finding, lambda text: f"`{_code_cell(text)}`"):
+            detail += f" {label}: {items}{f' +{more} more' if more else ''}"
         paths = _config_changed(finding)
         if paths:
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])

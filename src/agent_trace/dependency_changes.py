@@ -13,6 +13,7 @@ nothing else.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
 import re
@@ -48,9 +49,15 @@ except ImportError:  # Python 3.10
 
 # A larger manifest is listed as unread.
 MAX_MANIFEST_BYTES = 1_000_000
+# Read of all manifests together, both ends, in path order.
+MAX_TOTAL_BYTES = 10_000_000
 # Manifests compared, and changes, lockfiles and sources listed.
 MAX_MANIFESTS = 200
 MAX_LISTED = 200
+# Many entries can share a group name or a Maven property, so a long one is cut or not filled in.
+_MAX_SHARED_CHARS = 200
+# Versions shown of a package that one manifest lists many times.
+_MAX_VERSIONS = 5
 # Up to Python 3.14, tomllib takes quadratic time for a key with many dots. A key is on one line.
 _MAX_LINE_DOTS = 500
 
@@ -61,10 +68,16 @@ class _Unreadable(Exception):
 
 @dataclass(frozen=True)
 class _Entry:
-    """One package a manifest names. ``text`` is the whole entry, to compare and never to show."""
+    """One package a manifest names.
+
+    ``section`` is the part of the manifest that lists it, such as
+    ``devDependencies``, or "". ``text`` is the whole entry and where it is, to
+    compare and never to show.
+    """
 
     target: InstallTarget
     text: str
+    section: str = ""
 
 
 @dataclass
@@ -72,11 +85,14 @@ class _Manifest:
     entries: list[_Entry] = field(default_factory=list)
     hosts: list[str] = field(default_factory=list)
 
-    def add(self, target: InstallTarget | None, text: Any) -> None:
+    def add(self, target: InstallTarget | None, text: Any, section: str = "", group: str = "") -> None:
+        """Add an entry of *section*. *group* is a name the author chose for a part of it."""
         if target is not None and _NAMES[target.ecosystem].fullmatch(target.name):
             shown = text if isinstance(text, str) else json.dumps(text, sort_keys=True, default=str)
             # Spaces and another spelling of the name change nothing.
-            self.entries.append(_Entry(target, "".join(shown.removeprefix(target.name).split())))
+            shown = "".join(shown.removeprefix(target.name).split())
+            text = json.dumps([section, group[:_MAX_SHARED_CHARS], shown])
+            self.entries.append(_Entry(target, text, section))
 
     def index(self, url: Any, ecosystem: str) -> None:
         host = _index_host(url, ecosystem) if isinstance(url, str) else ""
@@ -122,7 +138,7 @@ def _located(target: InstallTarget, spec: Mapping[str, Any], indexes: Mapping[st
 
 
 def _table_entries(
-    manifest: _Manifest, packages: Any, ecosystem: str, indexes: Mapping[str, str],
+    manifest: _Manifest, packages: Any, ecosystem: str, indexes: Mapping[str, str], section: str, group: str = "",
 ) -> None:
     """Add the packages of a table such as ``[dependencies]``, by name."""
     for name, value in _table(packages).items():
@@ -138,7 +154,7 @@ def _table_entries(
                 renamed if ecosystem == "cargo" and isinstance(renamed, str) else name,
                 _version(version) if isinstance(version, str) else "", ecosystem, "",
             )
-            manifest.add(_located(target, spec, indexes), spec)
+            manifest.add(_located(target, spec, indexes), spec, section, group)
 
 
 def _indexes(manifest: _Manifest, sources: Any, ecosystem: str) -> dict[str, str]:
@@ -167,30 +183,43 @@ def _pyproject(text: str) -> _Manifest:
     }
     for url in (uv.get("index-url"), *_strings(uv.get("extra-index-url"))):
         manifest.index(url, "pypi")
-    sources = {package_key(name, "pypi"): spec for name, spec in _table(uv.get("sources")).items()}
+    sources = {}
+    for name, tables in _table(uv.get("sources")).items():
+        # The first table that applies says where uv takes the package from.
+        source = next(iter(_tables(tables)), None)
+        if source is not None:
+            located = _located(InstallTarget(name, "", "pypi", ""), source, indexes)
+            # A hash, because many requirements can name one long table.
+            digest = hashlib.sha256(json.dumps(source, sort_keys=True, default=str).encode()).hexdigest()
+            sources[package_key(name, "pypi")] = located, digest
+    groups = (
+        ("project.optional-dependencies", project.get("optional-dependencies")),
+        ("dependency-groups", data.get("dependency-groups")),
+        ("tool.pdm.dev-dependencies", pdm.get("dev-dependencies")),
+    )
     lists = [
-        project.get("dependencies"),
-        *_table(project.get("optional-dependencies")).values(),
-        *_table(data.get("dependency-groups")).values(),
-        _table(data.get("build-system")).get("requires"),
-        uv.get("dev-dependencies"),
-        *_table(pdm.get("dev-dependencies")).values(),
+        ("project.dependencies", "", project.get("dependencies")),
+        *((section, group, listed) for section, table in groups for group, listed in _table(table).items()),
+        ("build-system.requires", "", _table(data.get("build-system")).get("requires")),
+        ("tool.uv.dev-dependencies", "", uv.get("dev-dependencies")),
     ]
-    for requirement in (item for listed in lists for item in _strings(listed)):
-        target = _target(requirement.strip(), "pypi", "", "")
+    for section, group, requirement in (
+        (section, group, item.strip()) for section, group, listed in lists for item in _strings(listed)
+    ):
+        target = _target(requirement, "pypi", "", "")
         if target is None:
             continue
-        # The first table that applies says where uv takes the package from.
-        source = next(iter(_tables(sources.get(package_key(target.name, "pypi")))), None)
-        if source is None:
-            manifest.add(target, requirement.strip())
-        else:
-            text = f"{requirement.strip().removeprefix(target.name)} {json.dumps(source, sort_keys=True, default=str)}"
-            manifest.add(_located(target, source, indexes), text)
-    groups = [_table(group).get("dependencies") for group in _table(poetry.get("group")).values()]
-    for packages in (poetry.get("dependencies"), poetry.get("dev-dependencies"), *groups):
+        if package_key(target.name, "pypi") in sources:
+            located, digest = sources[package_key(target.name, "pypi")]
+            target = replace(target, source=located.source, host=located.host)
+            requirement = f"{requirement} {digest}"
+        manifest.add(target, requirement, section, group)
+    tables = [("tool.poetry." + name, "", poetry.get(name)) for name in ("dependencies", "dev-dependencies")]
+    for group, table in _table(poetry.get("group")).items():
+        tables.append(("tool.poetry.group", group, _table(table).get("dependencies")))
+    for section, group, packages in tables:
         named = {name: spec for name, spec in _table(packages).items() if name.lower() != "python"}
-        _table_entries(manifest, named, "pypi", indexes)
+        _table_entries(manifest, named, "pypi", indexes, section, group)
     return manifest
 
 
@@ -199,16 +228,19 @@ def _pipfile(text: str) -> _Manifest:
     manifest = _Manifest()
     indexes = _indexes(manifest, data.get("source"), "pypi")
     for section in ("packages", "dev-packages"):
-        _table_entries(manifest, data.get(section), "pypi", indexes)
+        _table_entries(manifest, data.get(section), "pypi", indexes, section)
     return manifest
 
 
 def _cargo(text: str) -> _Manifest:
     data = _toml(text)
     manifest = _Manifest()
-    for owner in (data, _table(data.get("workspace")), *_tables(list(_table(data.get("target")).values()))):
+    owners = [("", "", data), ("workspace.", "", data.get("workspace"))]
+    owners += [("target.", platform, table) for platform, table in _table(data.get("target")).items()]
+    for prefix, platform, owner in owners:
         for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-            _table_entries(manifest, owner.get(section), "cargo", {"crates-io": ""})
+            packages = _table(owner).get(section)
+            _table_entries(manifest, packages, "cargo", {"crates-io": ""}, prefix + section, platform)
     return manifest
 
 
@@ -257,7 +289,7 @@ def _package_json(text: str) -> _Manifest:
     for section in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
         for name, value in _table(data.get(section)).items():
             if isinstance(value, str):
-                manifest.add(_npm_target(name, value.strip()), value)
+                manifest.add(_npm_target(name, value.strip()), value, section)
     return manifest
 
 
@@ -291,14 +323,32 @@ def _go_mod(text: str) -> _Manifest:
 
 
 _GEM = re.compile(r"""\s*gem[\s(]\s*(['"])([^'"]+)\1()""")
-_GEM_VERSION = re.compile(r"""\s*,\s*\[?\s*(['"])([^'"]*)\1\s*\]?(?!\s*=>)""")
+# Each run of spaces has one place to match, so that a long one takes no quadratic time.
+_GEM_VERSION = re.compile(r"""\s*,\s*(?:\[\s*)?(['"])([^'"]*)\1(?!\s*(?:\]\s*)?=>)(?:\s*\])?""")
 _GEM_OPTION = re.compile(r"""(?::(\w+)\s*=>|\b(\w+):)\s*(['"])([^'"]+)\3""")
 _GEM_SOURCE = re.compile(r"""\s*source[\s(]\s*(['"])([^'"]+)\1""")
+_GEM_GROUPS = re.compile(r"""(?::groups?\s*=>|\bgroups?:)\s*(\[[^\[\]]*\]|[:'"][^\s,)]+)""")
+_GEM_BLOCKS = frozenset({"if", "unless", "case", "begin"})
+
+
+def _gem_groups(*texts: str) -> str:
+    """Return the group names in *texts*, in one order whatever the order of the file."""
+    return " ".join(sorted({name for text in texts for name in re.findall(r"\w+", text)}))[:_MAX_SHARED_CHARS]
 
 
 def _gemfile(text: str) -> _Manifest:
     manifest = _Manifest()
+    # The names of the groups that apply in each open block.
+    blocks = [""]
     for line in text.splitlines():
+        words = line.partition("#")[0].replace("(", " ").split()
+        if "do" in words:
+            named = " ".join(words[1:words.index("do")]) if words[0] == "group" else ""
+            blocks.append(_gem_groups(blocks[-1], named))
+        elif words[:1] == ["end"]:
+            blocks = blocks[:-1] or [""]
+        elif words and words[0] in _GEM_BLOCKS and words[-1] != "end":
+            blocks.append(blocks[-1])
         source = _GEM_SOURCE.match(line)
         if source:
             manifest.index(source[2], "rubygems")
@@ -318,11 +368,14 @@ def _gemfile(text: str) -> _Manifest:
             target = replace(target, host=_index_host(options["source"], "rubygems"))
         else:
             target = _located(target, options, {})
-        manifest.add(target, [versions, options])
+        inline = _GEM_GROUPS.search(line, end)
+        groups = _gem_groups(blocks[-1], inline[1] if inline else "")
+        manifest.add(target, [versions, options], "group" if groups else "", groups)
     return manifest
 
 
 _PROPERTY = re.compile(r"\$\{([^}]{1,200})\}")
+_MAVEN_SCOPES = frozenset({"compile", "provided", "runtime", "test", "system", "import"})
 
 
 def _pom(text: str) -> _Manifest:
@@ -342,20 +395,29 @@ def _pom(text: str) -> _Manifest:
 
     top = children(root)
     properties = {
-        name: value(child) for name, child in children(top["properties"]).items()
+        name: found for name, child in children(top["properties"]).items()
+        if len(found := value(child)) <= _MAX_SHARED_CHARS
     } if "properties" in top else {}
     manifest = _Manifest()
-    for element in root.iter():
+    # Each element in the order of the file, and the part of the file that holds it.
+    waiting = [(root, "")]
+    while waiting:
+        element, part = waiting.pop()
         kind = str(element.tag).rpartition("}")[2]
+        if kind in ("dependencyManagement", "plugin", "parent"):
+            part = kind
+        waiting += [(child, part) for child in reversed(element)]
         if kind in ("repository", "pluginRepository"):
             manifest.index(value(children(element).get("url")), "maven")
         elif kind in ("dependency", "parent"):
             parts = children(element)
-            group, artifact, version = (
+            group, artifact, version, scope, *rest = (
                 _PROPERTY.sub(lambda found: properties.get(found[1], found[0]), value(parts.get(name)))
-                for name in ("groupId", "artifactId", "version")
+                for name in ("groupId", "artifactId", "version", "scope", "optional", "type", "classifier")
             )
-            manifest.add(InstallTarget(f"{group}:{artifact}", _version(version), "maven", ""), version)
+            target = InstallTarget(f"{group}:{artifact}", _version(version), "maven", "")
+            section = part or (scope if scope in _MAVEN_SCOPES else "")
+            manifest.add(target, [version, scope, *rest], section)
     return manifest
 
 
@@ -385,7 +447,10 @@ _LOCKFILES = {
     "Cargo.lock": ("cargo", "cargo"),
     "go.sum": ("go", "go"),
     "Gemfile.lock": ("rubygems", "bundler"),
+    "pylock.toml": ("pypi", "pylock"),
 }
+# The standard Python lockfile can have a name of its own, such as ``pylock.dev.toml``.
+_PYLOCK = re.compile(r"pylock\.[^.]+\.toml")
 # Folders that hold the files of installed packages.
 _INSTALLED_FOLDERS = frozenset({"node_modules", "site-packages", "vendor"})
 
@@ -398,11 +463,17 @@ def _reader(path: str) -> tuple[str, Callable[[str], _Manifest]] | None:
     return found
 
 
+def _lockfile(path: str) -> tuple[str, str] | None:
+    """Return the ecosystem and the package manager of the lockfile *path*."""
+    name = posixpath.basename(path)
+    return _LOCKFILES.get("pylock.toml" if _PYLOCK.fullmatch(name) else name)
+
+
 def is_dependency_file(path: str) -> bool:
     """Tell whether *path* is a manifest, lockfile or registry config that is compared."""
     if _INSTALLED_FOLDERS & set(path.split("/")[:-1]):
         return False
-    return posixpath.basename(path) in _LOCKFILES or _reader(path) is not None
+    return _lockfile(path) is not None or _reader(path) is not None
 
 
 @dataclass(frozen=True)
@@ -447,7 +518,9 @@ def _merged(entries: Iterable[_Entry]) -> dict[str, _Entry]:
         target = next((entry.target for entry in listed if entry.target.source != "registry" or entry.target.host),
                       listed[0].target)
         merged[key] = _Entry(
-            replace(target, version=" or ".join(versions)), "\n".join(sorted({entry.text for entry in listed})),
+            replace(target, version=" or ".join(versions[:_MAX_VERSIONS])),
+            "\n".join(sorted({entry.text for entry in listed})),
+            ", ".join(sorted({entry.section for entry in listed if entry.section})),
         )
     return merged
 
@@ -486,6 +559,8 @@ class PackageChange:
     manifest: str
     old: InstallTarget | None
     new: InstallTarget | None
+    old_section: str | None = None
+    new_section: str | None = None
 
     @property
     def target(self) -> InstallTarget:
@@ -501,6 +576,8 @@ class PackageChange:
             "change": "changed" if self.old and self.new else "added" if self.new else "removed",
             "old_version": self.old.version if self.old else None,
             "new_version": self.new.version if self.new else None,
+            "old_section": self.old_section,
+            "new_section": self.new_section,
             "source": target.source,
             "host": target.host,
             "purl": package_url(target),
@@ -510,9 +587,13 @@ class PackageChange:
 
 @dataclass(frozen=True)
 class DependencyChanges:
-    """What :func:`dependency_changes` found. The lists hold every item, in path order."""
+    """What :func:`dependency_changes` found, in path order.
 
-    packages: tuple[PackageChange, ...] = ()
+    ``packages`` holds the first :data:`MAX_LISTED` of ``packages_count``.
+    """
+
+    packages: tuple[PackageChange, ...]
+    packages_count: int
     lockfiles: tuple[dict[str, Any], ...] = ()
     sources: tuple[dict[str, str], ...] = ()
     unread: tuple[dict[str, str], ...] = ()
@@ -530,25 +611,28 @@ def _compare(
             raise _Unreadable("git could not read it")
         sides.append(read(contents[blob].decode("utf-8-sig", "replace")) if blob else _Manifest())
     old, new = (_merged(side.entries) for side in sides)
-    packages = [
-        PackageChange(file.path, old[key].target if key in old else None, new[key].target if key in new else None)
-        for key in sorted({*old, *new})
-        if key not in old or key not in new or old[key].text != new[key].text
-    ]
+    packages = []
+    for key in sorted({*old, *new}):
+        before, after = old.get(key), new.get(key)
+        if before is None or after is None or before.text != after.text:
+            packages.append(PackageChange(
+                file.path, before and before.target, after and after.target,
+                before and before.section, after and after.section,
+            ))
     added = sorted(set(sides[1].hosts) - set(sides[0].hosts))
     return packages, [{"path": file.path, "ecosystem": ecosystem, "host": host} for host in added]
 
 
 def _lockfiles(files: list[_Changed], spec: str, cwd: str | None) -> Iterator[dict[str, Any]]:
-    locks = [file for file in files if posixpath.basename(file.path) in _LOCKFILES][:MAX_LISTED]
+    locks = [file for file in files if _lockfile(file.path)][:MAX_LISTED]
     manifests = [
         (found[0], posixpath.dirname(file.path)) for file in files
         if (found := _reader(file.path)) and posixpath.basename(file.path) != ".npmrc"
     ]
     before = _lockfiles_before([file.path for file in locks if file.change == "added"], spec, cwd)
     for file in locks:
-        folder, name = posixpath.split(file.path)
-        ecosystem, manager = _LOCKFILES[name]
+        folder = posixpath.dirname(file.path)
+        ecosystem, manager = _lockfile(file.path) or ("", "")
         yield {
             "path": file.path,
             "ecosystem": ecosystem,
@@ -597,19 +681,33 @@ def dependency_changes(spec: str, cwd: str | None = None) -> DependencyChanges |
     blobs = sorted({blob for file in manifests for blob in (file.old, file.new) if blob})
     sizes = (_blob_sizes(blobs, cwd) or {}) if blobs else {}
     large = {blob for blob, size in sizes.items() if size > MAX_MANIFEST_BYTES}
-    small = [blob for blob in blobs if blob in sizes and blob not in large]
-    contents = (_read_blobs(small, cwd) or {}) if small else {}
-    packages: list[PackageChange] = []
-    sources: list[dict[str, str]] = []
+    left, wanted, compared = MAX_TOTAL_BYTES, set(), []
     for file in manifests:
+        # Copies of one file count each time, because each is parsed.
+        ends = {blob for blob in (file.old, file.new) if blob in sizes and blob not in large}
+        cost = sum(sizes[blob] for blob in ends)
+        if cost > left:
+            unread.append({"path": file.path, "reason": f"only {MAX_TOTAL_BYTES:,} bytes of manifests are read"})
+            continue
+        left -= cost
+        wanted |= ends
+        compared.append(file)
+    contents = (_read_blobs(sorted(wanted), cwd) or {}) if wanted else {}
+    packages: list[PackageChange] = []
+    count = 0
+    sources: list[dict[str, str]] = []
+    for file in compared:
         try:
             found, hosts = _compare(file, contents, large)
         except _Unreadable as error:
             unread.append({"path": file.path, "reason": str(error)})
             continue
-        packages += found
+        packages += found[:MAX_LISTED - len(packages)]
+        count += len(found)
         sources += hosts
-    return DependencyChanges(tuple(packages), tuple(_lockfiles(files, spec, cwd)), tuple(sources), tuple(unread))
+    return DependencyChanges(
+        tuple(packages), count, tuple(_lockfiles(files, spec, cwd)), tuple(sources), tuple(unread),
+    )
 
 
 __all__ = [
