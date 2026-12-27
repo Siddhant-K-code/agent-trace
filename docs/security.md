@@ -330,7 +330,7 @@ at once, for example a hook and a CLI command:
 
 | File | Contents |
 |---|---|
-| `~/.agent-strace/auth.json` | Per-server CLI tokens from `agent-strace auth login` |
+| `~/.agent-strace/auth.json` | Per-server CLI tokens from the deprecated `agent-strace auth login`. Only the deprecated `auth` commands read it, and `login` does not move its tokens to `push.json`. An existing file is left in place and is safe to delete |
 | `~/.agent-strace/push.json` | This machine's collector key and project choices from `agent-strace login`, mode `0600`, lock wait 2 s |
 | `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, current analytics session, and whether the research invite was shown (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |
 | `.agent-traces/rbac.json` | RBAC assignments |

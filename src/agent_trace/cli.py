@@ -2849,12 +2849,17 @@ LABS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 LABS_DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/labs.md"
 
 # Deprecated commands: name -> (replacement or None, release that removes it).
-# Each still parses and runs as before, and prints one line on stderr only.
+# A name is a command, or a command and one of its subcommands, such as
+# "auth login". Each still parses and runs as before, and prints one line on
+# stderr only.
 DEPRECATED: dict[str, tuple[str | None, str]] = {
     "skills-eval": ("agent-strace skills eval", "1.0.0"),
     "standup": ("agent-strace explain", "1.0.0"),
     "curve": (None, "1.0.0"),
     "inflation": (None, "1.0.0"),
+    "auth login": ("agent-strace login", "1.0.0"),
+    "auth logout": ("agent-strace logout", "1.0.0"),
+    "auth status": ("agent-strace login --status", "1.0.0"),
 }
 NO_DEPRECATION_ENV = "AGENT_STRACE_NO_DEPRECATION"
 
@@ -2869,13 +2874,18 @@ def _warn_if_deprecated(raw_argv: list[str], command: str) -> None:
     """Print the deprecation line when the user typed a deprecated command.
 
     ``skills eval`` is routed to ``skills-eval``, so the check uses the name
-    in the raw arguments, not the parsed command.
+    in the raw arguments, not the parsed command. A deprecated subcommand,
+    such as ``auth login``, is the command and the word after it.
     """
-    if command not in DEPRECATED or os.environ.get(NO_DEPRECATION_ENV, "") == "1":
+    if os.environ.get(NO_DEPRECATION_ENV, "") == "1":
         return
     index = _command_index(raw_argv)
-    if index < len(raw_argv) and raw_argv[index] == command:
-        sys.stderr.write(_deprecation_line(command) + "\n")
+    if index >= len(raw_argv) or raw_argv[index] != command:
+        return
+    for name in (" ".join(raw_argv[index:index + 2]), command):
+        if name in DEPRECATED:
+            sys.stderr.write(_deprecation_line(name) + "\n")
+            return
 
 
 _HELP_EPILOG = (
@@ -2913,6 +2923,8 @@ def _format_command_groups(
     import textwrap
 
     names = [name for _, members in groups for name in members]
+    # A command is marked when it, or a subcommand of it, is deprecated.
+    deprecated = {name.split()[0] for name in DEPRECATED}
     column = max(len(name) for name in names) + 4
     width = max(min(shutil.get_terminal_size().columns - 2, 100), column + 30)
     lines: list[str] = []
@@ -2923,7 +2935,7 @@ def _format_command_groups(
         for name in members:
             indent = f"  {name}".ljust(column)
             summary = summaries.get(name, "")
-            if name in DEPRECATED:
+            if name in deprecated:
                 summary = f"{summary} (deprecated)".lstrip()
             lines.append(textwrap.fill(
                 summary,

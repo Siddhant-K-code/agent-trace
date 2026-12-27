@@ -1304,9 +1304,9 @@ Logged in: this machine has the key key-4f1a9c for https://collector.example.com
 Without a saved key it prints `Not logged in: this machine has no saved key.`
 It never prints the key, sends no request, takes no lock and creates nothing.
 
-`login` is separate from the labs [`auth login --server`](#auth), which
-stores a pasted SSO token that expires after an hour, one per server, in
-`auth.json`, while `login` saves one key for this machine in `push.json`.
+`login`, `logout` and `login --status` replace the deprecated labs
+[`auth login`, `auth logout` and `auth status`](#auth). `login` does not read
+`auth.json`, and does not move its tokens to `push.json`.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -4556,6 +4556,10 @@ agent-strace auth login --server URL [--force]
 agent-strace auth logout --server URL
 agent-strace auth status [--server URL]
 ```
+Deprecated: removed in 1.0.0. Use [`agent-strace login`](#login) for `auth login`, [`agent-strace logout`](#logout) for `auth logout`, and [`agent-strace login --status`](#login) for `auth status`. See [Deprecated commands](labs.md#deprecated-commands).
+
+An existing `~/.agent-strace/auth.json` is left in place. Nothing but these deprecated commands reads it: `login` and `logout` do not, and do not move its tokens to `push.json`. It is safe to delete.
+
 Authenticate with a hosted collector that has SSO enabled. `login` asks you to open `<URL>/auth/login`, complete the IdP login, and paste the token from the success page. `agent-strace server` has no SSO and serves no `/auth/login`. The token is stored per server in `~/.agent-strace/auth.json` (mode `0600`, written atomically under a file lock) and expires after one hour. `--force` re-authenticates when a valid token already exists. `status` without `--server` lists every stored server. Other commands do not read the stored token; `apply --server` authenticates with `--auth-key`.
 
 ### `rbac`

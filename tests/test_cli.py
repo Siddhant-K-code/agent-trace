@@ -12,6 +12,7 @@ deprecated command adds one warning line on stderr and otherwise runs as before.
 import concurrent.futures
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -279,11 +280,20 @@ class TestDeprecatedCommands(SessionArgumentCase):
         recorded = self.root / "recorded"
         recorded.mkdir()
         cases = SRC_ROOT.parent / "examples" / "skills-eval" / "cases.json"
+        # With a token saved for one server, auth login exits 0 without
+        # asking for one. Each auth command here only reads auth.json.
+        saved, other = "http://127.0.0.1:9", "http://127.0.0.1:10"
+        auth_file = self.root / "home" / ".agent-strace" / "auth.json"
+        auth_file.parent.mkdir(mode=0o700)
+        auth_file.write_text(json.dumps({saved: {"token": "t", "expires_at": 4102444800}}))
         commands = {
             "skills-eval": ["skills-eval", str(cases), "--from-traces", str(recorded)],
             "standup": ["standup", "--no-llm", "okay"],
             "curve": ["curve"],
             "inflation": ["inflation"],
+            "auth login": ["auth", "login", "--server", saved],
+            "auth logout": ["auth", "logout", "--server", other],
+            "auth status": ["auth", "status"],
         }
         self.assertEqual(set(commands), set(cli.DEPRECATED))
         pairs = self.run_pairs(store.base_dir, list(commands.values()))
@@ -306,6 +316,17 @@ class TestDeprecatedCommands(SessionArgumentCase):
             cli._deprecation_line("curve"),
             "agent-strace: curve is deprecated and will be removed in 1.0.0",
         )
+        for name, replacement in (
+            ("auth login", "agent-strace login"),
+            ("auth logout", "agent-strace logout"),
+            ("auth status", "agent-strace login --status"),
+        ):
+            with self.subTest(command=name):
+                self.assertEqual(
+                    cli._deprecation_line(name),
+                    f"agent-strace: {name} is deprecated and will be removed in 1.0.0; "
+                    f"use {replacement}",
+                )
 
     def test_skills_eval_spelled_as_two_words_does_not_warn(self):
         recorded = self.root / "recorded"
@@ -347,6 +368,11 @@ class TestFocusedHelp(unittest.TestCase):
     def flat(groups) -> list[str]:
         return [name for _, members in groups for name in members]
 
+    @staticmethod
+    def deprecated_commands() -> set[str]:
+        """Commands marked (deprecated): each deprecated one, and each with a deprecated subcommand."""
+        return {name.split()[0] for name in cli.DEPRECATED}
+
     def setUp(self):
         self.parser = cli.build_parser()
         self.commands = set(cli._command_summaries(self.parser))
@@ -383,7 +409,7 @@ class TestFocusedHelp(unittest.TestCase):
         listed = self.listed(text)
         self.assertEqual(len(listed), len(set(listed)))
         self.assertEqual(set(listed), self.commands)
-        self.assertEqual(self.marked_deprecated(text), set(cli.DEPRECATED))
+        self.assertEqual(self.marked_deprecated(text), self.deprecated_commands())
 
     def test_hidden_commands_still_parse(self):
         for name in (*cli.PLUMBING_COMMANDS, *self.flat(cli.LABS_GROUPS)):
@@ -401,7 +427,8 @@ class TestFocusedHelp(unittest.TestCase):
         )
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(self.listed(result.stdout), self.flat(cli.LABS_GROUPS))
-        self.assertEqual(self.marked_deprecated(result.stdout), set(cli.DEPRECATED))
+        self.assertEqual(self.marked_deprecated(result.stdout), self.deprecated_commands())
+        self.assertIn("auth", self.marked_deprecated(result.stdout))
         self.assertIn(cli.LABS_DOCS_URL, result.stdout)
 
 

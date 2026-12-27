@@ -123,7 +123,7 @@ time or as the latest session. For review, capture with
 | Command | What it does |
 |---|---|
 | [`server`](server.md) | Server-side event collector |
-| [`auth`](commands.md#auth) | Sign in to a hosted collector with SSO |
+| [`auth`](commands.md#auth) | Sign in to a hosted collector with SSO. Deprecated: use `login`, `logout` and `login --status` |
 | [`rbac`](commands.md#rbac) | Role-based access control assignments |
 | [`apply`](commands.md#apply) | Apply `.agent-strace.yaml` to a store or collector |
 | [`config-diff`](commands.md#config-diff) | Drift between `.agent-strace.yaml` and the store |
@@ -162,7 +162,8 @@ before 1.0.0. The release notes announce each change.
 
 These labs commands are deprecated and will be removed in 1.0.0. Each still
 parses and runs as before, with the same flags, output and exit code.
-`agent-strace labs` and `agent-strace --help-all` mark them `(deprecated)`.
+`agent-strace labs` and `agent-strace --help-all` mark them `(deprecated)`, and
+mark `auth` for its three subcommands.
 
 | Command | Use instead |
 |---|---|
@@ -170,6 +171,9 @@ parses and runs as before, with the same flags, output and exit code.
 | `standup` | [`agent-strace explain`](commands.md#explain) |
 | `curve` | No replacement |
 | `inflation` | No replacement |
+| `auth login` | [`agent-strace login`](commands.md#login) |
+| `auth logout` | [`agent-strace logout`](commands.md#logout) |
+| `auth status` | [`agent-strace login --status`](commands.md#login) |
 
 When one of them runs, it prints one line on stderr, never on stdout, so JSON
 output still parses:
