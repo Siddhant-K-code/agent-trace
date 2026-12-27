@@ -607,11 +607,16 @@ def wait_for_key(
     stops before a wait that would end after the code expires, since no poll
     can follow that wait.
 
-    A poll that timed out or lost its connection after it was sent, or got a
-    500, 502, 503 or 504, may have spent the code: the collector can give the
-    key for an approval and its answer still be lost. One that never reached
-    the collector, or got a 429, cannot have. *polling* keeps note of that
-    for run_login, whatever stops the wait; see _Polling.
+    Whether a poll may have spent the code:
+
+    - May have spent it: a poll that timed out or lost its connection after
+      it was sent, or got a 500, 502, 503 or 504. The collector can give the
+      key for an approval and its answer still be lost.
+    - Cannot have spent it: a poll that never reached the collector, or that
+      got a 429.
+    - What login says: *polling* keeps note of the first kind for run_login,
+      whatever stops the wait (see _Polling), and _code_ran_out picks the
+      message when the code runs out.
     """
     interval = device.interval
     deadline = clock.monotonic() + device.expires_in
