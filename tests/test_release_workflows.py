@@ -372,6 +372,8 @@ class TestReleaseWorkflows(unittest.TestCase):
             "tests.test_server.TestDuplicateSafeEvents",
             "tests.test_code_state",
             "tests.test_login.TestNotARegularFile",
+            # push's ledger lock, atomic writes and the reset proxy.
+            "tests.test_push",
         ):
             self.assertIn(target, windows_job)
         self.assertIn("persist-credentials: false", windows_job)

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "endpoint": "https://collector.example.com",
+  "key": "ast_5c0f8e1d2b3a49768f0e1d2c3b4a5968",
+  "key_id": "key-4f1a9c",
+  "machine_name": "work-laptop",
+  "saved_at": 1798372800,
+  "projects": {
+    "/home/dev/src/app": {"upload": true},
+    "/home/dev/src/client-work": {"upload": false}
+  }
+}

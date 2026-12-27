@@ -7,10 +7,12 @@ Any language can implement it. Request and response fixtures in
 let you test an implementation (see [Conformance fixtures](#conformance-fixtures)).
 
 The clients are the `agent-strace hook` commands, the Python integrations,
-`watch --stream-to`, `org-report --endpoint` and `login`. See [server.md](server.md)
-for running `agent-strace server`, and
+`watch --stream-to`, `org-report --endpoint`, `login` and `push`. See [server.md](server.md)
+for running `agent-strace server`,
 [ADR-0018](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0018-collector-wire-contract.md)
-for why the contract looks like this.
+for why the contract looks like this, and [push-files.md](push-files.md) for
+the files `login` and `push` keep on the client: `push.json` and the upload
+ledger.
 
 "Must", "should" and "may" are used as in RFC 2119. A **receiver** is the
 collector that serves the contract. A **client** is a program that calls it.
@@ -258,7 +260,9 @@ computes:
 | `max_seq` | Highest `seq` stored for the session, `0` when none has one |
 
 A client compares them with its local file to confirm an upload: when
-`event_count` and `max_seq` match what it sent, every line arrived once. A
+`event_count` and `max_seq` match what it sent, every line arrived once.
+[`agent-strace push`](commands.md#push) is the agent-strace client that
+uploads this way. A
 receiver ignores `event_count` and `max_seq` in a `POST /sessions` body.
 
 The answer names each member once in every object. A receiver that stores a
