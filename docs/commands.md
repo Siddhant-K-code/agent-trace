@@ -1294,8 +1294,10 @@ its first request until it has written the file, and `logout` while it
 changes the file. Another `login` or `logout` waits 2 seconds for the lock,
 then stops.
 
-`login --status` says whether this machine has a saved key, and names its
-collector, its `key_id` when `push.json` has a usable one, and the file:
+`login --status` says whether this machine has a saved key. It names the
+file, the collector when the saved endpoint is one `login` would take with
+`--endpoint`, and the `key_id` when it is 1 to 128 characters from
+`A-Z a-z 0-9 . _ -`, the [contract's](collector-contract.md#sign-in) rule:
 
 ```
 Logged in: this machine has the key key-4f1a9c for https://collector.example.com in /home/dev/.agent-strace/push.json.
@@ -1303,6 +1305,13 @@ Logged in: this machine has the key key-4f1a9c for https://collector.example.com
 
 Without a saved key it prints `Not logged in: this machine has no saved key.`
 It never prints the key, sends no request, takes no lock and creates nothing.
+`logout` and the question about a saved key name the endpoint and `key_id` by
+the same rules.
+
+A saved key is a `key` that is a string and not empty. For any other `key`,
+such as `""`, a number or a list, `login --status` and `logout` say the
+machine is not logged in, `logout` leaves the file as it is, and `login`
+replaces it without asking.
 
 `login`, `logout` and `login --status` replace the deprecated labs
 [`auth login`, `auth logout` and `auth status`](#auth). `login` does not read
@@ -1310,7 +1319,7 @@ It never prints the key, sends no request, takes no lock and creates nothing.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--endpoint URL` | none | Collector base URL. Required. Plain HTTP is allowed only for loopback, unless `--allow-insecure-http` is given. The URL must be ASCII, with an international host name in its `xn--` form |
+| `--endpoint URL` | none | Collector base URL, at most 2048 characters. Required, except with `--status`. Plain HTTP is allowed only for loopback, unless `--allow-insecure-http` is given. The URL must be ASCII, with an international host name in its `xn--` form |
 | `--machine-name NAME` | the host name, cleaned | Name of this machine's key: 1 to 64 characters from `A-Z a-z 0-9 . _ -`. Sent with `POST /auth/device`, and saved. With `--key-stdin` nothing is sent, and the name is only saved. A name with any other character, such as a control or bidi character, is refused before any request. The default is the host name with each run of other characters replaced by `-`, without a leading or trailing `-` or `.`, and cut to 64 characters, or `machine` when nothing is left |
 | `--yes` | off | Replace a saved key without asking, and keep the project list as shown |
 | `--key-stdin` | off | Read the key from the first line of standard input instead of signing in. Refused when standard input is a terminal. The question about a saved key and the projects question, when `login` asks them, read the lines after it |

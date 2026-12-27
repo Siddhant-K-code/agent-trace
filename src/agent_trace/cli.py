@@ -4175,7 +4175,7 @@ def build_parser() -> argparse.ArgumentParser:
         "login", help="sign this machine in to a collector and save its key",
     )
     p_login.add_argument(
-        "--endpoint", metavar="URL", default="",
+        "--endpoint", metavar="URL", default=None,
         help="collector base URL to sign in to (required, except with --status)",
     )
     p_login.add_argument(

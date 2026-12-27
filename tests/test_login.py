@@ -1147,7 +1147,7 @@ class TestStatus(LoginCase):
         return files
 
     def write_push(self, data) -> None:
-        self.push.parent.mkdir(mode=0o700)
+        self.push.parent.mkdir(mode=0o700, exist_ok=True)
         text = data if isinstance(data, str) else json.dumps(data)
         self.push.write_text(text, encoding="utf-8")
 
@@ -1184,16 +1184,92 @@ class TestStatus(LoginCase):
         # No push.json.lock beside it, and push.json as it was.
         self.assertEqual(self.home_files(), before)
 
-    def test_a_key_id_or_endpoint_it_cannot_show_safely(self):
-        self.write_push({
-            "version": 1, "endpoint": "https://collector.example/\x1b[2J", "key": "ast_old_key",
-            "key_id": "key-1\x1b[2J",
-        })
-        code, out, err = self.status()
+    def test_a_key_id_or_endpoint_login_would_not_take_is_not_shown(self):
+        base = "https://collector.example/"
+        for endpoint in (
+            base + "\x1b[2J",
+            base + "a" * (login.ENDPOINT_LIMIT - len(base) + 1),
+            "https://" + "a" * 5_000_000 + ".example",
+            "javascript:alert(1)",
+            "ftp://collector.example",
+            "https://user@collector.example",
+            42,
+        ):
+            with self.subTest(endpoint=repr(endpoint)[:40]):
+                self.write_push({
+                    "version": 1, "endpoint": endpoint, "key": "ast_old_key", "key_id": "key-1\x1b[2J",
+                })
+                code, out, err = self.status()
+                self.assertEqual(
+                    (code, out, err), (0, f"Logged in: this machine has a key in {self.push}.\n", ""),
+                )
+
+    def test_a_usable_endpoint_is_shown_whole_and_inert(self):
+        base = "https://collector.example/"
+        at_limit = base + "a" * (login.ENDPOINT_LIMIT - len(base))
+        # validate_collector_endpoint refuses characters below 32, not DEL.
+        for endpoint, shown in ((at_limit, at_limit), (base + "a\x7fb", base + "a\\x7fb")):
+            with self.subTest(endpoint=repr(endpoint)[:40]):
+                self.write_push({"version": 1, "endpoint": endpoint, "key": "ast_old_key"})
+                code, out, err = self.status()
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(out, f"Logged in: this machine has a key for {shown} in {self.push}.\n")
+
+    def test_logout_and_the_replace_question_use_the_same_endpoint_rule(self):
+        self.write_push({"version": 1, "endpoint": "https://" + "a" * 5_000_000 + ".example",
+                         "key": "ast_old_key"})
+        with no_network() as attempts:
+            code, out, err = self.login("http://127.0.0.1:9", stdin="n\n")
+            self.assertEqual(code, 1, err)
+            self.assertIn(f"This machine already has a key in {self.push}. Replace it? [y/N] ", out)
+            code, out, err = self.logout()
+        self.assertEqual(attempts, [])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[0], f"Logged out: removed this machine's key from {self.push}.")
+
+    def test_login_refuses_an_endpoint_over_the_limit(self):
+        endpoint = "https://collector.example/" + "a" * login.ENDPOINT_LIMIT
+        with no_network() as attempts:
+            code, out, err = self.login(endpoint)
+        self.assertEqual(attempts, [])
+        self.assertEqual(
+            (code, out, err), (2, "", f"Error: --endpoint must be at most {login.ENDPOINT_LIMIT} characters.\n"),
+        )
+
+    def test_a_key_that_is_not_a_non_empty_string_is_no_key(self):
+        url = f"http://127.0.0.1:{start_server(self)}"
+        not_logged_in = "Not logged in: this machine has no saved key.\n"
+        for key in ("", 123, True, ["ast_old_key"], {"key": "ast_old_key"}, None):
+            with self.subTest(key=key):
+                self.write_push({
+                    "version": 1, "endpoint": url, "key": key, "projects": {self.app: {"upload": False}},
+                })
+                before = self.push.read_bytes()
+                self.assertEqual(self.status(), (0, not_logged_in, ""))
+                # logout leaves the file as it is; login replaces it without asking.
+                self.assertEqual(self.logout(), (0, not_logged_in, ""))
+                self.assertEqual(self.push.read_bytes(), before)
+                # Enter keeps the project list as shown.
+                code, out, err = self.login(url, stdin="\n", secret=lambda prompt: CREDENTIAL)
+                self.assertEqual(code, 0, err)
+                self.assertNotIn("Replace it?", out)
+                self.assertEqual(self.saved()["key"], CREDENTIAL)
+                self.assertEqual(self.saved()["projects"][self.app], {"upload": False})
+                self.push.unlink()
+
+    @unittest.skipUnless(POSIX, "a file name with a control character needs POSIX")
+    def test_the_path_is_shown_inert(self):
+        home = self.root / "home\x1b[2J"
+        push = home / ".agent-strace" / "push.json"
+        push.parent.mkdir(parents=True, mode=0o700)
+        push.write_text(json.dumps({"version": 1, "key": "ast_old_key"}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            code, out, err = self.status()
         self.assertEqual((code, err), (0, ""))
         self.assertNotIn("\x1b", out)
-        self.assertNotIn("key-1", out)
-        self.assertTrue(out.startswith("Logged in: this machine has a key for https://collector.example/"), out)
+        self.assertEqual(
+            out, f"Logged in: this machine has a key in {str(push).replace(chr(27), chr(92) + 'x1b')}.\n",
+        )
 
     def test_project_choices_without_a_key_are_not_logged_in(self):
         self.write_push({"version": 1, "projects": {self.app: {"upload": True}}})
@@ -1238,10 +1314,10 @@ class TestStatus(LoginCase):
     def test_refuses_the_other_options(self):
         url = "http://127.0.0.1:9"
         for extra in (
-            ("--endpoint", url), ("--machine-name", "work-laptop"), ("--key-stdin",), ("--yes",),
-            ("--allow-insecure-http",),
+            ("--endpoint", url), ("--endpoint", ""), ("--machine-name", "work-laptop"),
+            ("--key-stdin",), ("--yes",), ("--allow-insecure-http",),
         ):
-            with self.subTest(option=extra[0]), no_network() as attempts:
+            with self.subTest(option=extra), no_network() as attempts:
                 code, out, err = self.status(*extra)
                 self.assertEqual((code, out), (2, ""))
                 self.assertEqual(err, f"Error: --status cannot be used with {extra[0]}.\n")

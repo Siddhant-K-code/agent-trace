@@ -82,6 +82,8 @@ _ERROR_CODE = re.compile(r"[a-z_]{1,64}")
 # but not a code of spaces only.
 _USER_CODE = re.compile(r"[ -~]*[!-~][ -~]*")
 USER_CODE_LIMIT = 64
+# The longest --endpoint login takes, and the longest saved one it shows.
+ENDPOINT_LIMIT = 2048
 # What the user opens: printable ASCII without spaces.
 _URI = re.compile(r"[!-~]{1,2048}")
 _DEVICE_CODE = re.compile(r"[!-~]{1,4096}")
@@ -214,15 +216,28 @@ def read_push_file(path: Path) -> dict | None:
 
 
 def _has_key(data: dict | None) -> bool:
-    return bool(data) and bool(data.get("key"))
+    """Tell whether push.json holds a key: a string that is not empty."""
+    key = (data or {}).get("key")
+    return isinstance(key, str) and key != ""
 
 
 _NOT_LOGGED_IN = "Not logged in: this machine has no saved key.\n"
 
 
+def _usable_endpoint(value: object) -> str:
+    """Return a saved endpoint that login would take with --endpoint, or ""."""
+    if not isinstance(value, str) or len(value) > ENDPOINT_LIMIT:
+        return ""
+    try:
+        validate_collector_endpoint(value, allow_insecure_http=True)
+    except ValueError:
+        return ""
+    return value
+
+
 def _saved_key_names(data: dict) -> tuple[str, str]:
     """Return the saved endpoint and key_id, each "" when missing or unusable."""
-    endpoint = data.get("endpoint") if isinstance(data.get("endpoint"), str) else ""
+    endpoint = _usable_endpoint(data.get("endpoint"))
     key_id = data.get("key_id")
     key_id = key_id if isinstance(key_id, str) and _KEY_ID.fullmatch(key_id) else ""
     return endpoint, key_id
@@ -744,8 +759,8 @@ def _confirm_replace(existing: dict | None, path: Path, out) -> bool:
     if existing is None:
         question = f"{inert(path)} cannot be read. Replace it?"
     else:
-        endpoint = existing.get("endpoint")
-        where = f" for {inert(endpoint)}" if isinstance(endpoint, str) and endpoint else ""
+        endpoint = _saved_key_names(existing)[0]
+        where = f" for {inert(endpoint)}" if endpoint else ""
         question = f"This machine already has a key{where} in {inert(path)}. Replace it?"
     answer = _ask(f"{question} [y/N] ", out)
     return answer is not None and answer.lower() in ("y", "yes")
@@ -775,12 +790,14 @@ def run_login(
     # What login writes to push.json, once it starts the write.
     written: dict | None = None
     try:
-        endpoint = getattr(args, "endpoint", "") or ""
+        endpoint = getattr(args, "endpoint", None) or ""
         if not endpoint:
             raise LoginError(
                 "--endpoint URL is required: the collector to sign this machine in to",
                 EXIT_USAGE,
             )
+        if len(endpoint) > ENDPOINT_LIMIT:
+            raise LoginError(f"--endpoint must be at most {ENDPOINT_LIMIT} characters", EXIT_USAGE)
         try:
             endpoint = validate_collector_endpoint(
                 endpoint, allow_insecure_http=getattr(args, "allow_insecure_http", False),
@@ -938,10 +955,11 @@ def run_logout(args: argparse.Namespace) -> int:
         with _locked(path, "agent-strace logout"):
             try:
                 data = read_push_file(path)
+                holds_key = _has_key(data)
             except _UnreadablePushFile:
                 # It may hold a key, and nothing can read the rest.
-                data = {"key": True}
-            if not _has_key(data):
+                data, holds_key = {}, True
+            if not holds_key:
                 out.write(not_logged_in)
                 return 0
             endpoint, key_id = _saved_key_names(data)
@@ -979,7 +997,7 @@ def run_login_status(args: argparse.Namespace) -> int:
     try:
         given = [
             flag for flag, used in (
-                ("--endpoint", bool(getattr(args, "endpoint", ""))),
+                ("--endpoint", getattr(args, "endpoint", None) is not None),
                 ("--machine-name", getattr(args, "machine_name", None) is not None),
                 ("--key-stdin", bool(getattr(args, "key_stdin", False))),
                 ("--yes", bool(getattr(args, "yes", False))),
