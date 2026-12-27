@@ -19,6 +19,7 @@ from agent_trace.coverage_report import (
     coverage_cell,
     coverage_lines,
     is_source_path,
+    is_test_path,
     parse_coverage,
     read_coverage,
 )
@@ -170,6 +171,20 @@ class TestSourcePaths(unittest.TestCase):
                      "Makefile", "pkg/testdata/a.go"):
             self.assertFalse(is_source_path(path), path)
 
+    def test_cypress_spec_paths(self):
+        for path in (
+            "cypress/e2e/login.cy.ts",
+            "cypress/e2e/login.cy.js",
+            "cypress/integration/login_spec.js",
+            "e2e/login.spec.ts",
+        ):
+            self.assertTrue(is_test_path(path), path)
+
+        for path in (
+            "cypress/support/commands.ts",
+            "cypress.config.ts",
+        ):
+            self.assertFalse(is_test_path(path), path)
 
 class TestCompareCoverage(unittest.TestCase):
     def test_classifies_each_changed_source_file(self):
