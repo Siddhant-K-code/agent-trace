@@ -59,37 +59,79 @@ def _literal(value: str) -> str:
     return _GLOB_CHARS_RE.sub(r"[\1]", value)
 
 
+def _is_anchored(path: str) -> bool:
+    r"""Return True if *path* starts at a root, a drive, a URI or a home directory.
+
+    That is ``/x`` and ``\x``, a UNC share (``\\server\share``,
+    ``//server/share``), ``~`` and ``~user``, and a first part with a colon,
+    such as the drive in ``C:\x``, ``C:/x`` or ``c:x``, or ``file:``. The
+    check reads the text, so it gives the same answer on every system,
+    whichever system recorded the session.
+    """
+    if path.startswith(("/", "\\", "~")):
+        return True
+    return ":" in re.split(r"[/\\]", path, maxsplit=1)[0]
+
+
+def _first_part(path: str) -> str:
+    r"""Return the first part of *path* split at ``/`` or ``\``, after any ``.`` parts.
+
+    It reads the text, as :func:`_is_anchored` does, so ``..\x/y`` has the
+    first part ``..`` on every system. On macOS and Linux, Path gives it the
+    first part ``..\x``.
+    """
+    return next((part for part in re.split(r"[/\\]", path) if part not in ("", ".")), "")
+
+
+def _top_dir(path: str) -> str | None:
+    """Return the first part of *path* if a ``dir/**`` may stand for it, else None.
+
+    A ``dir/**`` made from an anchored path would allow the whole root,
+    drive or home directory, and one made from a path whose first part is
+    ``..`` would reach outside the project. A path that starts with ``./``
+    has no ``dir/**`` that ``audit`` matches against it. Such paths are kept
+    as written.
+    """
+    parts = Path(path).parts
+    # The first part skips a leading "./", so "./~/x" has the first part "~".
+    first = _first_part(path)
+    if not parts or first == ".." or _is_anchored(path) or _is_anchored(first):
+        return None
+    # Path drops a leading "./", so "./src/a.py" has the first part "src",
+    # and audit does not match "src/**" against "./src/a.py".
+    if not path.startswith(parts[0]):
+        return None
+    return parts[0]
+
+
 def _collapsed_dirs(paths: list[str]) -> list[str]:
-    """Return the top-level directories that 3 or more of *paths* are inside."""
+    """Return the top-level directories that 3 or more of *paths* are inside.
+
+    Only a relative path that :func:`_top_dir` accepts counts.
+    """
     from collections import Counter
     dir_counts: Counter = Counter()
     for p in paths:
-        parts = Path(p).parts
-        if len(parts) > 1:
-            dir_counts[parts[0]] += 1
+        top_dir = _top_dir(p)
+        if top_dir is not None and len(Path(p).parts) > 1:
+            dir_counts[top_dir] += 1
     return [top_dir for top_dir, count in dir_counts.items() if count >= 3]
 
 
 def _collapse_paths(paths: list[str]) -> list[str]:
     """Collapse a list of file paths into minimal glob patterns.
 
-    Groups files by directory prefix and emits ``dir/**`` when 3+ files share
-    the same top-level directory. Individual files are kept as-is otherwise.
+    Groups files by top-level directory and emits ``dir/**`` when 3+
+    relative files share one. A path that :func:`_top_dir` rejects, such as
+    an absolute, drive, UNC, home, ``..`` or ``./`` path, is kept as-is, and
+    so is any other file that no ``dir/**`` covers.
     """
     if not paths:
         return []
 
-    collapsed: list[str] = []
-    covered: set[str] = set()
-
-    for top_dir in _collapsed_dirs(paths):
-        collapsed.append(f"{top_dir}/**")
-        covered.update(p for p in paths if Path(p).parts[0] == top_dir)
-
-    for p in paths:
-        if p not in covered:
-            collapsed.append(p)
-
+    top_dirs = set(_collapsed_dirs(paths))
+    collapsed = [f"{top_dir}/**" for top_dir in top_dirs]
+    collapsed += [p for p in paths if _top_dir(p) not in top_dirs]
     return sorted(set(collapsed))
 
 
