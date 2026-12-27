@@ -331,10 +331,10 @@ that program appends. It reads the whole file again when the file was
 replaced, as agent-strace's own rewrites do, got shorter, kept its size but
 was written since, as its mtime or ctime shows, or changed in the 4 KiB
 before the point read. On Windows, where the ctime is the creation time, only
-the mtime shows it. An edit in
-place further back than that, in a file that also grew, goes unnoticed: the
-collector reads on from where it stopped. A collector that restarts reads the
-files again, so it never stores a `seq` twice.
+the mtime shows it. An edit in place more than 4 KiB before the point read, in
+a file that also grew, goes unnoticed: the collector reads on from where it
+stopped. A collector that restarts reads the files again, so it never stores a
+`seq` twice.
 
 The repeat check, the tag of an untagged session and the write hold the
 store's write lock, so two collectors on one storage directory never both
