@@ -38,6 +38,18 @@
                   }
                 }
               }
+            },
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "$type": "array"
+                }
+              }
             }
           ]
         },
@@ -111,6 +123,18 @@
                       "$pattern": "^(contract-user-1|contract-user-2)$"
                     }
                   }
+                }
+              }
+            },
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "$type": "array"
                 }
               }
             }
@@ -205,6 +229,18 @@
                     "$type": "string",
                     "$pattern": "^(contract-team-1|contract-team-2)$"
                   }
+                }
+              }
+            },
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "$type": "array"
                 }
               }
             }

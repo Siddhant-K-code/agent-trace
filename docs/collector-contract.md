@@ -43,6 +43,12 @@ This is contract version **1**.
   [GET /sessions/<id>/events](#get-sessionsevents) says what each stored
   line has, and [POST /events](#post-events) which lines are refused. A
   client sends `event_type`, `event_id` and `timestamp` on every line.
+- Version 1 also requires each session a receiver stores to read back with
+  one value for each name, in [GET /sessions](#get-sessions) and
+  [GET /sessions/<id>](#get-sessions_1), as
+  [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) already asks
+  of the names in a JSON object. A receiver that stores a body that repeats
+  a name keeps one of its values.
 
 ## Transport
 
@@ -233,7 +239,8 @@ Agent-Strace-Contract: 1
 ### GET /sessions
 
 Answers a JSON array with the metadata of every session the key can read. The
-order is not defined; sort on the client.
+order is not defined; sort on the client. Each session names each member once
+in every object, as in [GET /sessions/<id>](#get-sessions_1).
 
 ### GET /sessions/<id>
 
@@ -248,6 +255,10 @@ computes:
 A client compares them with its local file to confirm an upload: when
 `event_count` and `max_seq` match what it sent, every line arrived once. A
 receiver ignores `event_count` and `max_seq` in a `POST /sessions` body.
+
+The answer names each member once in every object. A receiver that stores a
+body that repeats a name keeps one of its values (see
+[Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse)).
 
 An unknown ID answers 404 `not_found`. Clients send full IDs. `agent-strace
 server` also accepts a unique ID prefix and answers 400 `invalid_request` for
@@ -514,10 +525,11 @@ A refused body changes nothing: a refused create leaves no session, and a
 refused update leaves the session as it was. A refused line is not stored,
 and `refused` lists it with the code `invalid_event`; the other lines of
 its batch are stored or refused on their own. A receiver may instead store
-any of these, but each line it stores reads back with `event_type`,
-`event_id` and `timestamp` and with one value for each name, as
-[GET /sessions/<id>/events](#get-sessionsevents) says. So it fills in a
-missing `event_id` or `timestamp`, and keeps one value of a repeated name.
+any of these, but what it stores reads back with one value for each name,
+as [GET /sessions/<id>](#get-sessions_1) and
+[GET /sessions/<id>/events](#get-sessionsevents) say, and each line it
+stores also with `event_type`, `event_id` and `timestamp`. So it keeps one
+value of a repeated name, and fills in a missing `event_id` or `timestamp`.
 It has nothing to fill in for `event_type`, which is why a line without one
 is always refused. A name that differs from a contract field only in case
 is kept apart from that field, or dropped. Every other field a receiver
@@ -756,6 +768,8 @@ To run a fixture:
     - `json` matches the body; `ndjson` matches the list of non-empty body
       lines, each parsed as JSON. Each line must also have `event_type`,
       `event_id` and `timestamp`, and name no member twice in any object.
+    - Every `application/json` answer names no member twice in any object,
+      whether or not the step gives `json`.
     - With `"status_only": true`, check only `status` and skip steps 4 and 5. The
       step tests a framing error or a size limit that the receiver's HTTP
       stack may refuse in its own format (see [Transport](#transport)); a reply with the envelope
