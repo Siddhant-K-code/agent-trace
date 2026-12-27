@@ -365,6 +365,7 @@ class TestReleaseWorkflows(unittest.TestCase):
             "tests.test_fileutil",
             "tests.test_store.TestStoreWriteLock",
             "tests.test_config_watch",
+            "tests.test_login.TestNotARegularFile",
         ):
             self.assertIn(target, windows_job)
         self.assertIn("persist-credentials: false", windows_job)

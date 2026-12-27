@@ -65,7 +65,9 @@ jobs:
     # identity through OpenProcess and GetProcessTimes, and the session
     # seal), and `optimize --apply` reading and writing its target as UTF-8
     # under cp1252, and `export --output` writing its file as UTF-8 with the
-    # csv module's own line endings, which the Linux jobs never run
+    # csv module's own line endings, and `login`, `logout` and
+    # `login --status` refusing a push.json that is a directory before
+    # opening it, without O_NOFOLLOW, which the Linux jobs never run
     # natively. Only these tests run here: the full suite does not yet pass
     # on Windows (POSIX signals and file modes, CRLF in CLI and report
     # output, cp1252 stdout).
@@ -92,6 +94,7 @@ jobs:
           tests.test_line_endings
           tests.test_telemetry
           tests.test_sso
+          tests.test_login.TestNotARegularFile
           tests.test_rbac
           tests.test_iac
           tests.test_config_watch
