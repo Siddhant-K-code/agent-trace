@@ -3511,9 +3511,12 @@ class TestHTTPProxyClientTimeout(_BodyLimitCase):
             with self.subTest(method=method):
                 conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
                 self.addCleanup(conn.close)
+                # Timed from before the request, since the upstream cannot
+                # start its quiet period sooner. By the time the reply head
+                # arrives it may already be part way through it.
+                start = time.monotonic()
                 conn.request(method, "/", body, STREAMABLE_POST_HEADERS if body else {})
                 resp = conn.getresponse()
-                start = time.monotonic()
                 self.assertEqual(_next_message(resp), _progress(1))
                 self.assertEqual(_next_message(resp), _text_result(1, "done"))
                 self.assertGreaterEqual(time.monotonic() - start, self.QUIET)
