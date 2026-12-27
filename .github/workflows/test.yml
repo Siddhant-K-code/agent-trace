@@ -67,9 +67,10 @@ jobs:
     # under cp1252, and `export --output` writing its file as UTF-8 with the
     # csv module's own line endings, and the event index that keeps each
     # (session, seq) once (binary reads, file IDs and mtimes, and the store
-    # lock across processes), which the Linux jobs never run natively. Only these tests run here: the full suite does not yet pass
-    # on Windows (POSIX signals and file modes, CRLF in CLI and report
-    # output, cp1252 stdout).
+    # lock across processes), which the Linux jobs never run natively. Only
+    # these tests run here: the full suite does not yet pass on Windows
+    # (POSIX signals and file modes, CRLF in CLI and report output, cp1252
+    # stdout).
     runs-on: windows-latest
     strategy:
       fail-fast: false
