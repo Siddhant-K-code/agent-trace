@@ -9,6 +9,7 @@ import sys
 import time
 import tracemalloc
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -2098,10 +2099,20 @@ class TestTokensNextToEachOther(unittest.TestCase):
                 self.assertIs(token.secret.hide, redact_module._jwt_hidden)
                 shortest = max(shortest, parsed.state.groupwidths[1][0])
             with self.subTest(token.secret.pattern.pattern[:60]):
+                # Two tokens, or a token and a context.
                 self.assertGreaterEqual(2 * shortest, redact_module._SHORTEST_RUN)
+                self.assertGreaterEqual(shortest + 7, redact_module._SHORTEST_RUN)
         bearer = "Bearer x"
-        self.assertEqual(len(bearer + bearer), redact_module._SHORTEST_RUN)
         self.assertEqual(len(redact_module._token_runs(bearer + bearer)), 1)
+        # A context after a token is at least 7 characters: a URL with a
+        # scheme, "://" and a password, or a sensitive name, "=" and a value.
+        # The shortest sensitive names are the shortest key name and a word
+        # before pwd.
+        shortest_key = min(SENSITIVE_KEYS, key=len)
+        for context in ("a://:x@", "a_pwd=x", shortest_key + "=x"):
+            with self.subTest(context):
+                self.assertEqual(len(bearer + context), redact_module._SHORTEST_RUN)
+                self.assertEqual(len(redact_module._token_runs(bearer + context)), 1)
 
     def test_a_run_ends_where_a_token_of_it_would_end_alone(self):
         # A token that would reach past the end of its run on its own keeps
@@ -2128,6 +2139,16 @@ class TestTokensNextToEachOther(unittest.TestCase):
             self.assertEqual(redact_module._with_runs(text, *tracked, []), alone, text)
             if not redact_module._token_runs(text):
                 self.assertEqual(redact_value(text), alone, text)
+        # No token touches the one before it, as a ":" or "$" comes before
+        # each Bearer here, so the text holds no run, though the "://" of a
+        # context makes the scan read it.
+        for text in (
+            "mysql://:Bearer " + joined("xapp", "-1-", "A0127890123-a1b2a1b2"),
+            "mysql://$Bearer -----BEGIN PRIVATE KEY-----",
+        ):
+            with self.subTest(text):
+                self.assertEqual(redact_module._token_runs(text), [])
+                self.assertEqual(redact_value(text), patterns_alone(text))
 
     def test_the_output_hides_what_the_patterns_or_a_run_hide(self):
         # Over random glued texts: the text that is left is exactly the
@@ -2181,6 +2202,251 @@ class TestTokensNextToEachOther(unittest.TestCase):
                                 self.assertEqual(token.secret.kind, "gitlab-token", text)
                                 self.assertTrue(text.startswith("eyJ", body), text)
                                 self.assertFalse(text.startswith("eyJ", outer_body), text)
+
+
+# Text that a later pattern reads, each with the secret it hides alone. A
+# token right before it can take its start, or its first character keeps a
+# token of fixed length from ending.
+CONTEXT_SECRET = "s3cr3tV4lue"
+NEXT_CONTEXTS = {
+    "header": "-H 'Authorization: " + CONTEXT_SECRET + "'",
+    "header in double quotes": '-H "X-Api-Key: ' + CONTEXT_SECRET + '"',
+    "long header option": "--header='Authorization: " + CONTEXT_SECRET + "'",
+    "header with no space": "-HAuthorization:" + CONTEXT_SECRET,
+    "header after a flag": "-XH 'Authorization: " + CONTEXT_SECRET + "'",
+    "assignment": "DB_PASSWORD=" + CONTEXT_SECRET,
+    "AWS assignment": "AWS_SECRET_ACCESS_KEY=" + CONTEXT_SECRET,
+    "quoted assignment": 'TOKEN="' + CONTEXT_SECRET + '"',
+    "lowercase assignment": "password=" + CONTEXT_SECRET,
+    "option": "--password=" + CONTEXT_SECRET,
+    "Java option": "-Dspring.datasource.password=" + CONTEXT_SECRET,
+    "name after _": "_PASSWORD=" + CONTEXT_SECRET,
+    "export": "export token=" + CONTEXT_SECRET,
+    "docker option": "--env token=" + CONTEXT_SECRET,
+    "YAML": "API_KEY: " + CONTEXT_SECRET,
+    "setx": "setx API_KEY " + CONTEXT_SECRET,
+    "URL password": "https://user:" + CONTEXT_SECRET + "@host.example/",
+    "URL password after a scheme with +": "git+ssh://user:" + CONTEXT_SECRET + "@host.example/",
+    "URL password with no user": "rediss://:" + CONTEXT_SECRET + "@host.example/",
+    "URL after -": "-https://user:" + CONTEXT_SECRET + "@host.example/",
+    "name after -": "-API_KEY=" + CONTEXT_SECRET,
+    "URL parameter": "https://h.example/p?token=" + CONTEXT_SECRET + "&x=1",
+    "JDBC parameter": "jdbc:sqlserver://h;password=" + CONTEXT_SECRET + ";x=1",
+}
+
+
+def context_texts(seed, count):
+    """Yield texts of runs of tokens, most of them followed by a context.
+
+    Each run starts the text or follows white space, so its first token is
+    one alone, and each context ends its line, as a YAML value must. With
+    each text comes the index of each character of its tokens.
+    """
+    rng = random.Random(seed)
+    names = list(NEXT_TOKENS)
+    contexts = list(NEXT_CONTEXTS.values())
+    for _ in range(count):
+        text = ""
+        tokens = set()
+        for _ in range(rng.randint(1, 3)):
+            text += rng.choice((" ", "\n", " echo ")) if text else rng.choice(("", "echo "))
+            run = next_tokens(*rng.choices(names, k=rng.randint(1, 3)))
+            tokens.update(range(len(text), len(text) + len(run)))
+            text += run
+            if rng.random() < 0.7:
+                text += rng.choice(contexts) + "\n"
+        yield text, tokens
+
+
+def hidden_by_runs(text, hidden):
+    """Add the indexes of text that the runs of tokens hide to hidden."""
+    for run in redact_module._token_runs(text):
+        for start, end, _ in run:
+            hidden.update(range(start, end))
+    return hidden
+
+
+class TestSecretsRightAfterAToken(unittest.TestCase):
+    """A header option, an assignment or a URL right after a token is redacted.
+
+    The patterns alone can miss it: the body of the token takes the -H of a
+    header option, the name of an assignment or the option before it, or the
+    scheme of a URL, and the pattern then sees no start. A token of fixed
+    length that the context keeps from ending is missed too. The scan for
+    tokens next to each other reads the context where the token ends, so the
+    value and the token are hidden as they are alone.
+    """
+
+    def test_the_shapes_that_were_missed(self):
+        sensitive = redaction_marker("sensitive")
+        for text, expected in (
+            (
+                joined("gl", "cbt-", "A1b2" * 5, "-H 'Authorization: s3cr3tvalue'"),
+                redaction_marker("gitlab-token") + " 'Authorization: " + sensitive + "'",
+            ),
+            (
+                joined("hv", "s.", "A1b2_-" * 3, "A1b2--password=hunter2pass"),
+                redaction_marker("vault-token") + "=" + sensitive,
+            ),
+            (
+                joined("AK", "IA", "IOSFODNN7EXAMPLE", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENG"),
+                redaction_marker("aws-access-key") + "AWS_SECRET_ACCESS_KEY=" + sensitive,
+            ),
+            (
+                # connection-string has no left boundary, so it finds this one
+                # alone.
+                joined("hf", "_", "Ab12" * 8, "postgres://user:pw@db/app"),
+                redaction_marker("huggingface-token") + redaction_marker("connection-string"),
+            ),
+        ):
+            with self.subTest(text):
+                self.assertEqual(redact_value(text), expected)
+                self.assertTrue(_contains_secret(text))
+                self.assertEqual(redact_value(expected), expected)
+                self.assertFalse(_contains_secret(expected))
+
+    def test_every_token_before_every_context(self):
+        # Each character of the token is hidden, and so is the value of the
+        # context wherever the context alone hides it: at the start of the
+        # text and after a word. _contains_secret and redact_data agree.
+        failed = {}
+        for name, (_, token) in NEXT_TOKENS.items():
+            for label, context in NEXT_CONTEXTS.items():
+                for lead in ("", "echo "):
+                    text = lead + token + context
+                    redacted = redact_value(text)
+                    hidden = hidden_by_runs(text, hidden_by_patterns(text)[1])
+                    shown = [i for i in range(len(lead), len(lead + token)) if i not in hidden]
+                    if CONTEXT_SECRET not in redact_value(lead + context) and (
+                        CONTEXT_SECRET in redacted
+                    ):
+                        shown.append(CONTEXT_SECRET)
+                    if (
+                        shown
+                        or not _contains_secret(text)
+                        or redact_data({"output": text}) != {"output": redacted}
+                    ):
+                        failed[lead + name + " then " + label] = (redacted, shown)
+        self.assertEqual(failed, {})
+
+    def test_a_context_only_hides_more(self):
+        # Over random texts of tokens and contexts: what the scan hides with
+        # no contexts stays hidden, and each output is the text that neither
+        # the patterns nor a run hide, with markers between. Each token and
+        # the value of each context are hidden, and _contains_secret agrees.
+        texts = list(context_texts(31, 1500))
+        for text, _ in texts:
+            redacted = redact_value(text)
+            self.assertNotIn(CONTEXT_SECRET, redacted, text)
+            self.assertEqual(_contains_secret(text), redacted != text, text)
+        for text, tokens in texts:
+            redacted = redact_value(text)
+            patterns = hidden_by_patterns(text)[1]
+            with mock.patch.object(redact_module._RunScan, "_ended", return_value=[]):
+                plain = redact_value(text)
+                before = hidden_by_runs(text, set(patterns))
+            after = hidden_by_runs(text, set(patterns))
+            self.assertLessEqual(tokens, after, text)
+            self.assertLessEqual(before, after, text)
+            self.assertIsNotNone(re.fullmatch(shown_pattern(text, before), plain), text)
+            self.assertIsNotNone(re.fullmatch(shown_pattern(text, after), redacted), text)
+        # Text that a later pattern reads, with nothing in it to hide, right
+        # after tokens: the output is as with no contexts.
+        for token in (next_tokens("npm", "hf"), next_tokens("vault"), next_tokens("hex")):
+            for after in (
+                "-H 'Accept: text/plain'",
+                "-H 'Authorization: $TOKEN'",
+                "PATH=/usr/bin",
+                "TOKEN=$TOKEN",
+                "PASSWORD_LENGTH=12",
+                "https://example.com/?page=2",
+                "--header=x",
+            ):
+                text = token + after
+                with self.subTest(text):
+                    with mock.patch.object(redact_module._RunScan, "_ended", return_value=[]):
+                        plain = redact_value(text)
+                    self.assertEqual(redact_value(text), plain)
+
+    def test_a_second_pass_shows_nothing_more(self):
+        texts = [text for text, _ in context_texts(32, 1500)]
+        texts += [token + context for _, token in NEXT_TOKENS.values() for context in NEXT_CONTEXTS.values()]
+        for text in texts:
+            redacted = redact_value(text)
+            self.assertNotIn(CONTEXT_SECRET, redacted, text)
+            again = redact_value(redacted)
+            kept = ANY_MARKER.split(redacted)
+            for part in ANY_MARKER.split(again):
+                self.assertTrue(any(part in piece for piece in kept), text)
+            self.assertEqual(_contains_secret(redacted), again != redacted, text)
+
+    def test_a_context_only_starts_where_the_token_can_end(self):
+        # The body of the webhook secret is too short to end before "set", so
+        # "set Authorization=" is no context there, and its value does not
+        # use up the setx in the connection string after it.
+        text = joined("wh", "sec_", "A1b2" * 7, "Ab", "set") + " Authorization=" + joined(
+            "red", "is://h", "setx MYSQL_PWD s3cr3tV4lue"
+        )
+        self.assertNotIn("s3cr3tV4lue", redact_value(text))
+
+    def test_a_context_uses_up_its_value(self):
+        # As for the assignment pattern, a name in the value of one read
+        # after a token is part of the value.
+        vault = joined("hv", "s.", "A1b2_-" * 4)
+        text = (vault + "PASSWORD=") * 3 + "x"
+        self.assertEqual(
+            redact_value(text), redaction_marker("vault-token") + "=" + redaction_marker("sensitive")
+        )
+
+    def test_a_context_after_runs_and_hex_strings(self):
+        sensitive = redaction_marker("sensitive")
+        for text, expected in (
+            # A context after the last token of a run. The body of hf_ ends
+            # before the -H, but header-option needs no word before it.
+            (
+                next_tokens("npm", "hf") + "-H 'X-Api-Key: " + CONTEXT_SECRET + "'",
+                next_markers("npm", "hf") + "-H 'X-Api-Key: " + sensitive + "'",
+            ),
+            # A hex string with no prefix after it starts no run of tokens.
+            (
+                next_tokens("hex") + "DB_PASSWORD=" + CONTEXT_SECRET,
+                next_markers("hex") + "DB_PASSWORD=" + sensitive,
+            ),
+            # A token of fixed length before the scheme of a JDBC URL.
+            (
+                next_tokens("npm") + "jdbc:sqlserver://h;password=" + CONTEXT_SECRET,
+                next_markers("npm") + "jdbc:sqlserver://h;password=" + sensitive,
+            ),
+            # A hex string of 40 digits, as a commit hash.
+            (
+                "0123456789abcdef" * 2 + "01234567" + "password=" + CONTEXT_SECRET,
+                next_markers("hex") + "password=" + sensitive,
+            ),
+            # The scheme of a URL starts after the last ":" before it.
+            (
+                "id:" + next_tokens("hex") + "https://user:" + CONTEXT_SECRET + "@host.example/",
+                "id:" + next_markers("hex") + "https://" + redaction_marker("basic-auth") + "@host.example/",
+            ),
+            # Neither token ends alone: the context ends the run of both.
+            (
+                next_tokens("google", "google") + "-H 'Authorization: " + CONTEXT_SECRET + "'",
+                next_markers("google", "google") + "-H 'Authorization: " + sensitive + "'",
+            ),
+            # Each token of the run has a context, and the second one ends it.
+            (
+                next_tokens("npm", "npm") + "DB_PASSWORD=" + CONTEXT_SECRET,
+                next_markers("npm", "npm") + "DB_PASSWORD=" + sensitive,
+            ),
+            # The value of the context is a command, and an assignment in it
+            # is the secret.
+            (
+                next_tokens("npm") + "TOKEN=$(cat API_KEY=" + CONTEXT_SECRET + ")",
+                next_markers("npm") + "TOKEN=$(cat API_KEY=" + sensitive + ")",
+            ),
+        ):
+            with self.subTest(text):
+                self.assertEqual(redact_value(text), expected)
+
 
 # Main's patterns before this change. On the inputs main handled, the new
 # patterns must give the same result.
@@ -2520,6 +2786,28 @@ class TestPatternCost(unittest.TestCase):
             "sk-ant- with AIza": joined("sk", "-ant-") + joined("AI", "za", "sk", "-ant-") * (n // 11),
             "URL after tokens": (next_tokens("key") + "https://u:p@h/") * (n // 34),
             "GitLab suffix then npm": run("gitlab-routable", "npm"),
+            # Contexts after tokens: values with no space in them that run to
+            # the end, names and heads that tokens take, and values of each
+            # kind on every line.
+            "assignments with no space": (next_tokens("vault") + "PASSWORD=") * (n // 37),
+            "names after AKIA": (akia + "AWS_SECRET_ACCESS_KEY=") * (n // 42),
+            "options with no space": (next_tokens("vault") + "--password=") * (n // 39),
+            "unclosed quotes": (next_tokens("vault") + 'TOKEN="') * (n // 35),
+            "unclosed commands": (next_tokens("vault") + "TOKEN=$(") * (n // 36),
+            "values after AKIA": (akia + "PASSWORD=x ") * (n // 31),
+            "long names": (next_tokens("key") + "A" * 60 + "_PASSWORD=") * (n // 90),
+            "header heads in a body": (joined("gl", "pat-", "-HH" * 20) + "Auth:v") * (n // 72),
+            "quoted headers": (" " + next_tokens("gitlab") + "-H 'Authorization: v") * (n // 47),
+            "header values with no space": (next_tokens("gitlab") + "-HAuthorization:") * (n // 42),
+            "exports": (next_tokens("vault") + "export token=") * (n // 41),
+            "YAML names": (next_tokens("npm") + "API_KEY: ") * (n // 49),
+            "JDBC parameters": (akia + "jdbc:sqlserver://h;password=v") * (n // 49),
+            "hex then a name": (next_tokens("hex") + "PASSWORD=") * (n // 57),
+            # A body too short to end where a context starts: the context is
+            # never used, and its value runs to the end of the text.
+            "names in short bodies": (joined("gl", "pat-", "a" * 12) + "PASSWORD=") * (n // 27),
+            "headers in short bodies": (joined("gl", "pat-", "a" * 10) + "-HX-Api-Key:") * (n // 28),
+            "options in short bodies": (joined("hv", "s.", "a" * 16) + "--password=") * (n // 31),
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -2686,8 +2974,12 @@ HELPER_REGEXES = {
         "_PARAMETER_DEFAULT", "_LINE_END", "_CODE_VALUE", "_OPENED_VALUE", "_AFTER_CLOSER",
     ),
     # Not a pattern: the scan for tokens next to each other, which the
-    # fixture describes under adjacent_tokens.
-    "adjacent-tokens": ("_JWT_PART",),
+    # fixture describes under adjacent_tokens. It reads the contexts after
+    # tokens with the regexes of their patterns without left boundaries.
+    "adjacent-tokens": (
+        "_JWT_PART", "_HEADER_CORE", "_HEADER_HEAD", "_BASIC_AUTH_CORE", "_ASSIGNMENT_CORE",
+        "_LEAD_CORE",
+    ),
 }
 
 
@@ -2814,6 +3106,7 @@ class TestSecretPatternFixture(unittest.TestCase):
             if token.before is not None:
                 regexes.append(token.before.pattern)
         self.assertEqual(scan["regex_features"], sorted(set().union(*map(regex_features, regexes))))
+        self.assertIn(f"at most {redact_module._CONTEXT_REACH} characters", scan["description"])
 
     def test_adjacent_token_cases(self):
         cases = self.fixture["adjacent_tokens"]["cases"]
