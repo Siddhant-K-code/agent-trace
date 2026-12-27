@@ -1020,6 +1020,19 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertIn(f"  {session_id}  not uploaded: the collector has 2 events up to seq 1, "
                       "and this machine has 1 up to seq 1\n", out)
 
+    def test_lost_lines_of_a_session_never_streamed_stay_a_count_mismatch(self):
+        # Fewer events than this run sent, with no streamed_count: the collector
+        # lost lines push sent, and push sends them again.
+        session_id = "neverstreamed001"
+        self.record_locally(session_id)
+        self.login_for(session_id)
+        with mock.patch.object(push.Uploader, "counts", lambda uploader, sid: (1, 2)):
+            code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 1 event up to seq 2, and this machine "
+                      "has 2 up to seq 2; the next run sends the whole session again\n", out)
+        self.assertEqual(self.ledger_entry(session_id)["error"], "count_mismatch")
+
     def test_a_streamed_entry_keeps_nothing_of_an_earlier_failed_run(self):
         session_id = "streamafterfail1"
         self.stream(session_id, ("session-start", "user-prompt"))
