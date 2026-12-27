@@ -68,10 +68,11 @@ jobs:
     # csv module's own line endings, and the event index that keeps each
     # (session, seq) once (binary reads, file IDs and mtimes, and the store
     # lock across processes), and the git capture behind
-    # `setup --code-state`, which the Linux jobs never run natively. Only
-    # these tests run here: the full suite does not yet pass on Windows
-    # (POSIX signals and file modes, CRLF in CLI and report output, cp1252
-    # stdout).
+    # `setup --code-state`, and `login`, `logout` and `login --status`
+    # refusing a push.json that is a directory before opening it, without
+    # O_NOFOLLOW, which the Linux jobs never run natively. Only these tests
+    # run here: the full suite does not yet pass on Windows (POSIX signals
+    # and file modes, CRLF in CLI and report output, cp1252 stdout).
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -95,6 +96,7 @@ jobs:
           tests.test_line_endings
           tests.test_telemetry
           tests.test_sso
+          tests.test_login.TestNotARegularFile
           tests.test_rbac
           tests.test_iac
           tests.test_config_watch

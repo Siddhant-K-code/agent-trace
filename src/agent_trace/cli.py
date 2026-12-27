@@ -2874,12 +2874,17 @@ LABS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 LABS_DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/labs.md"
 
 # Deprecated commands: name -> (replacement or None, release that removes it).
-# Each still parses and runs as before, and prints one line on stderr only.
+# A name is a command, or a command and one of its subcommands, such as
+# "auth login". Each still parses and runs as before, and prints one line on
+# stderr only.
 DEPRECATED: dict[str, tuple[str | None, str]] = {
     "skills-eval": ("agent-strace skills eval", "1.0.0"),
     "standup": ("agent-strace explain", "1.0.0"),
     "curve": (None, "1.0.0"),
     "inflation": (None, "1.0.0"),
+    "auth login": ("agent-strace login", "1.0.0"),
+    "auth logout": ("agent-strace logout", "1.0.0"),
+    "auth status": ("agent-strace login --status", "1.0.0"),
 }
 NO_DEPRECATION_ENV = "AGENT_STRACE_NO_DEPRECATION"
 
@@ -2894,13 +2899,18 @@ def _warn_if_deprecated(raw_argv: list[str], command: str) -> None:
     """Print the deprecation line when the user typed a deprecated command.
 
     ``skills eval`` is routed to ``skills-eval``, so the check uses the name
-    in the raw arguments, not the parsed command.
+    in the raw arguments, not the parsed command. A deprecated subcommand,
+    such as ``auth login``, is the command and the word after it.
     """
-    if command not in DEPRECATED or os.environ.get(NO_DEPRECATION_ENV, "") == "1":
+    if os.environ.get(NO_DEPRECATION_ENV, "") == "1":
         return
     index = _command_index(raw_argv)
-    if index < len(raw_argv) and raw_argv[index] == command:
-        sys.stderr.write(_deprecation_line(command) + "\n")
+    if index >= len(raw_argv) or raw_argv[index] != command:
+        return
+    for name in (" ".join(raw_argv[index:index + 2]), command):
+        if name in DEPRECATED:
+            sys.stderr.write(_deprecation_line(name) + "\n")
+            return
 
 
 _HELP_EPILOG = (
@@ -2931,9 +2941,34 @@ def _command_summaries(parser: argparse.ArgumentParser) -> dict[str, str]:
     return {}
 
 
+def _subcommand_parsers(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    """Map each subcommand of *parser* to its parser."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+def _deprecated_commands(parser: argparse.ArgumentParser) -> set[str]:
+    """Return the commands help marks (deprecated).
+
+    A command is marked when it is deprecated, or when each of its
+    subcommands is. A command with one deprecated subcommand of two is not.
+    """
+    marked = set()
+    for name, command in _subcommand_parsers(parser).items():
+        subcommands = _subcommand_parsers(command)
+        if name in DEPRECATED or (
+            subcommands and all(f"{name} {sub}" in DEPRECATED for sub in subcommands)
+        ):
+            marked.add(name)
+    return marked
+
+
 def _format_command_groups(
     groups: tuple[tuple[str, tuple[str, ...]], ...],
     summaries: dict[str, str],
+    deprecated: set[str],
 ) -> str:
     import textwrap
 
@@ -2948,7 +2983,7 @@ def _format_command_groups(
         for name in members:
             indent = f"  {name}".ljust(column)
             summary = summaries.get(name, "")
-            if name in DEPRECATED:
+            if name in deprecated:
                 summary = f"{summary} (deprecated)".lstrip()
             lines.append(textwrap.fill(
                 summary,
@@ -2969,8 +3004,10 @@ def _help_groups(include_all: bool) -> tuple[tuple[str, tuple[str, ...]], ...]:
     )
 
 
-def _root_description(summaries: dict[str, str], include_all: bool = False) -> str:
-    return JOB_SENTENCE + "\n\n" + _format_command_groups(_help_groups(include_all), summaries)
+def _root_description(parser: argparse.ArgumentParser, include_all: bool = False) -> str:
+    return JOB_SENTENCE + "\n\n" + _format_command_groups(
+        _help_groups(include_all), _command_summaries(parser), _deprecated_commands(parser),
+    )
 
 
 class _HelpAllAction(argparse.Action):
@@ -2982,19 +3019,20 @@ class _HelpAllAction(argparse.Action):
                          nargs=0, help=help)
 
     def __call__(self, parser, namespace, values, option_string=None):
-        parser.description = _root_description(_command_summaries(parser), include_all=True)
+        parser.description = _root_description(parser, include_all=True)
         parser.print_help()
         parser.exit()
 
 
 def cmd_labs(args: argparse.Namespace) -> int:
     """List the labs commands by group."""
-    summaries = _command_summaries(build_parser())
+    parser = build_parser()
+    summaries = _command_summaries(parser)
     print("Experimental and specialist commands. Each works as before, with the same")
     print("flags and output, but is left out of 'agent-strace --help'.")
     print(f"Docs: {LABS_DOCS_URL}")
     print()
-    print(_format_command_groups(LABS_GROUPS, summaries))
+    print(_format_command_groups(LABS_GROUPS, summaries, _deprecated_commands(parser)))
     print()
     print("Run 'agent-strace <command> -h' for a command's options.")
     return 0
@@ -4203,8 +4241,8 @@ def build_parser() -> argparse.ArgumentParser:
         "login", help="sign this machine in to a collector and save its key",
     )
     p_login.add_argument(
-        "--endpoint", metavar="URL", default="",
-        help="collector base URL to sign in to (required)",
+        "--endpoint", metavar="URL", default=None,
+        help="collector base URL to sign in to (required, except with --status)",
     )
     p_login.add_argument(
         "--machine-name", metavar="NAME", default=None,
@@ -4222,6 +4260,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument(
         "--allow-insecure-http", action="store_true",
         help="allow plain HTTP to a collector that is not on loopback",
+    )
+    p_login.add_argument(
+        "--status", action="store_true",
+        help="say whether this machine has a saved key, with its collector and key_id, "
+             "and change nothing",
     )
 
     sub.add_parser("logout", help="remove this machine's saved collector key")
@@ -4749,7 +4792,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("labs", help="list experimental and specialist commands")
 
-    parser.description = _root_description(_command_summaries(parser))
+    parser.description = _root_description(parser)
     return parser
 
 
