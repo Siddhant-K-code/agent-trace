@@ -183,7 +183,9 @@ class TestResults(ReviewCase):
         self.check()
         self.commit("price.py")
         finding = self.assertMatch("surroundings_changed")
-        self.assertIn("; 1 other file differs.", finding["detail"])
+        self.assertIn("; 1 tested file is not in the commit.", finding["detail"])
+        state = finding["facts"]["code_state"]
+        self.assertEqual((state["not_in_commit"], state["other_files"]), (1, 0))
         # A local file the pull request does not hold is counted, never named.
         self.assertNotIn("private-notes", json.dumps(finding))
 
@@ -196,7 +198,57 @@ class TestResults(ReviewCase):
         self.commit()
         self.git("checkout", "-q", "feat")
         self.git("merge", "-q", "--no-edit", "main")
-        self.assertMatch("surroundings_changed")
+        finding = self.assertMatch("surroundings_changed")
+        self.assertIn("; 1 other file differs.", finding["detail"])
+        self.assertEqual(finding["facts"]["code_state"]["other_files"], 1)
+        self.assertNotIn("not_in_commit", finding["facts"]["code_state"])
+
+    def test_tested_files_that_are_not_in_the_commit(self):
+        self.write("price.py", "4\n")
+        self.write("lib/helper.py", "1\n")
+        self.write(".env.local", "A=1\n")
+        self.write("other.py", "2\n")  # the commit has another version of this one
+        Path("old.py").unlink()  # and still has this one
+        self.check()
+        self.commit("price.py")
+        finding = self.assertMatch("surroundings_changed")
+        self.assertIn("; 2 tested files are not in the commit and 2 other files differ.", finding["detail"])
+        state = finding["facts"]["code_state"]
+        self.assertEqual((state["not_in_commit"], state["other_files"]), (2, 2))
+        self.assertNotIn("helper", json.dumps(finding))
+        with _chdir(self.repo / "lib"):
+            out, err = self.run_cli("--trace-dir", str(self.traces), "review", "--commits", "main..HEAD")
+        self.assertIn("2 tested files are not in the commit", " ".join(out.split()), err)
+
+    def test_a_file_that_main_deletes_was_not_forgotten(self):
+        self.write("price.py", "4\n")
+        self.check()
+        self.commit()
+        self.git("checkout", "-q", "main")
+        Path("old.py").unlink()
+        self.commit()
+        self.git("checkout", "-q", "feat")
+        self.git("merge", "-q", "--no-edit", "main")
+        self.assertNotIn("not_in_commit", self.assertMatch("surroundings_changed")["facts"]["code_state"])
+
+    def test_a_replacement_object_does_not_hide_a_change(self):
+        self.write("price.py", "4\n")
+        self.check()
+        tested = self.commit()
+        self.write("price.py", "7\n")
+        head = self.commit()
+        for replaced, replacement in (
+            (head, tested), (f"{head}^{{tree}}", f"{tested}^{{tree}}"), (f"{head}:price.py", f"{tested}:price.py"),
+        ):
+            with self.subTest(replaced=replaced):
+                self.git("replace", self.git("rev-parse", replaced), self.git("rev-parse", replacement))
+                self.assertEqual(self.assertMatch("changed")["facts"]["code_state"]["changed"], ["price.py"])
+                self.git("replace", "-d", self.git("rev-parse", replaced))
+        # History that says the pull request does not change the file.
+        self.write("other.py", "2\n")
+        self.commit()
+        self.git("replace", "--graft", "main", head)
+        self.assertIn("price.py", self.assertMatch("changed")["facts"]["code_state"]["changed"])
 
     def test_a_file_changed_while_the_check_ran(self):
         self.write("price.py", "4\n")
@@ -254,6 +306,16 @@ class TestResults(ReviewCase):
         self.assertEqual([(run["label"], run["result"]) for run in finding["facts"]["code_state"]["runs"]],
                          [("pytest", "exact"), ("ruff", "changed")])
         self.assertIn("the last run of ruff tested", finding["detail"])
+
+    def test_an_unknown_run_does_not_hide_a_changed_one(self):
+        failed = {"version": 1, "unavailable": "timeout", "duration_ms": 1000}
+        self.check()
+        self.check("ruff check", before=failed, after=failed)
+        self.write("price.py", "4\n")
+        self.commit()
+        finding = self.assertMatch("changed")
+        self.assertEqual([(run["label"], run["result"]) for run in finding["facts"]["code_state"]["runs"]],
+                         [("pytest", "changed"), ("ruff", "unknown")])
 
     def test_a_failed_check_stays_partial(self):
         self.write("price.py", "4\n")
@@ -388,6 +450,16 @@ class TestUnknown(ReviewCase):
         self.write("price.py", "7\n")
         self.commit()
         self.assertMatch("changed")
+
+    def test_a_sensitive_file_when_the_base_commit_is_missing(self):
+        self.write("price.py", "4\n")
+        self.write(".env.local", "A=1\n")
+        state = code_state.capture(self.repo, self.traces)
+        self.commit()
+        state = {**state, "base": "a" * 40, "tree": "b" * 40}
+        self.assertIn({"path": ".env.local", "omitted": "sensitive"}, state["files"])
+        self.check(before=state, after=state)
+        self.assertUnknown("a commit it was based on is not in this clone")
 
     def test_a_check_in_another_repository(self):
         other = self.tmp / "other"
@@ -564,6 +636,18 @@ class TestReviewNote(ReviewCase):
         self.git("checkout", "-q", "feat")
         self.git("merge", "-q", "--no-edit", "main")
         self.from_note("surroundings_changed")
+
+    def test_an_unknown_answer_stays_unknown_for_a_newer_commit(self):
+        failed = {"version": 1, "unavailable": "timeout", "duration_ms": 1000}
+        self.write("price.py", "4\n")
+        self.check(before=failed, after=failed)
+        self.commit()
+        self.assertEqual(self.publish()["code_state"], {"result": "unknown"})
+        self.git("commit", "-q", "--allow-empty", "-m", "same files")
+        self.from_note("unknown")
+        self.write("price.py", "7\n")
+        self.commit()
+        self.from_note("unknown")
 
     def test_the_commit_of_the_note_is_missing(self):
         self.write("price.py", "4\n")

@@ -706,7 +706,7 @@ last run of each check with the pull request's head commit:
 | `result` | Meaning | Validation |
 |---|---|---|
 | `exact` | The tested code is the code under review | unchanged |
-| `surroundings_changed` | The pull request's files are the ones tested. Other files differ, such as after merging `main` | unchanged |
+| `surroundings_changed` | The pull request's files are the ones tested. Other files differ, such as after merging `main`, or are missing from the commit | unchanged |
 | `changed` | A file the pull request changes is not the version that was tested | `present` becomes `partial` |
 | `unknown` | The state is missing or cannot be compared. The detail says why | unchanged |
 
@@ -728,14 +728,20 @@ Validation       partial       medium
 - A file that changed while the check ran is `unknown`, unless the version
   under review was there neither before nor after the run.
 - Files in the trace directory are left out.
+- "1 tested file is not in the commit" means that the check ran with a new or
+  edited file that the head commit does not have, as after a forgotten
+  `git add`. The tests may need it.
+- Replacement objects (`git replace`) are ignored, since only this clone has
+  them.
 - When the commit a state was based on is not in the clone, as after a squash,
   only the files recorded as changed can be compared. A CI job (`CI=true`)
   first tries to fetch that commit from `origin` with depth 1, which marks the
   clone as shallow.
 
 JSON has the answer in `facts.code_state`, with the first 50 changed paths.
-Sensitive files are counted there, not named, and so are changed files outside
-the pull request. When no check has a recorded state, nothing is added.
+Sensitive files are counted there, not named. So are files outside the pull
+request: `not_in_commit` for tested files that the commit does not have, when
+there are any, and `other_files` for the rest. When no check has a recorded state, nothing is added.
 
 `exact` does not show that the tests are sufficient, that ignored files,
 installed packages or the environment were the same, or that the recording is

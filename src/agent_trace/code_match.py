@@ -64,18 +64,30 @@ _REASON_TEXT = {
 # git
 # ---------------------------------------------------------------------------
 
+def _git(args: Sequence[str], cwd: str) -> str | None:
+    """Return the output of a git command that reads objects, or None when it fails.
+
+    A replacement object (``git replace``) exists only in this clone, so CI and
+    reviewers would not see what it shows.
+    """
+    result = _run_git(["--no-replace-objects", *args], cwd=cwd)
+    if result is None or result.returncode != 0:
+        return None
+    return result.stdout.decode("utf-8", "surrogateescape")
+
+
 def _diff(left: str, right: str, cwd: str) -> dict[str, tuple[Any, Any]] | None:
     """Return ``{path: (entry in left, entry in right)}`` for the files that differ.
 
     An entry is the file's mode and blob ID, or None when it does not exist.
     """
-    result = _run_git(
+    output = _git(
         ["diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none",
-         left, right, "--"], cwd=cwd,
+         left, right, "--"], cwd,
     )
-    if result is None or result.returncode != 0:
+    if output is None:
         return None
-    fields = result.stdout.decode("utf-8", "surrogateescape").split("\0")
+    fields = output.split("\0")
     found = {}
     for header, path in zip(fields[::2], fields[1::2]):
         old_mode, new_mode, old_blob, new_blob, status = header.lstrip(":").split(" ")
@@ -116,17 +128,16 @@ def _pr_files(
         # Outside a pull request job, compare with the default branch.
         base = "refs/remotes/origin/HEAD"
     base = resolve_commit(base, cwd=cwd)
-    result = _run_git(["merge-base", base, head], cwd=cwd) if base else None
-    if result is None or result.returncode != 0:
+    base = (_git(["merge-base", base, head], cwd) or "").strip() if base else ""
+    if not base:
         return None, frozenset()
-    base = result.stdout.decode("ascii", "replace").strip()
     files = _diff(base, head, cwd)
-    touched = _run_git(
-        ["log", "--no-merges", "--no-renames", "--name-only", "--format=", "-z", f"{base}..{head}", "--"], cwd=cwd,
+    touched = _git(
+        ["log", "--no-merges", "--no-renames", "--name-only", "--format=", "-z", f"{base}..{head}", "--"], cwd,
     )
-    if files is None or touched is None or touched.returncode != 0:
+    if files is None or touched is None:
         return None, frozenset()
-    names = {name.lstrip("\n") for name in touched.stdout.decode("utf-8", "surrogateescape").split("\0")}
+    names = {name.lstrip("\n") for name in touched.split("\0")}
     paths = frozenset((names | set(files)) - {""})
     return (files, paths) if paths else (None, paths)
 
@@ -158,7 +169,9 @@ class _Match:
     result: str
     reason: str = ""
     changed: frozenset[str] = frozenset()
-    others: int = 0
+    others: frozenset[str] = frozenset()
+    # The other files that the capture lists. A commit made after the check may not have them.
+    listed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -166,12 +179,14 @@ class _Side:
     """How one recorded state differs from the code under review.
 
     ``differs`` maps a path to True, False, or None when that is not known.
-    ``rest`` is the answer for every other path.
+    ``rest`` is the answer for every other path. ``listed`` holds the files
+    that differed from the commit the check started from.
     """
 
     differs: Mapping[str, bool | None] = field(default_factory=dict)
     rest: bool | None = False
     reason: str = ""
+    listed: frozenset[str] = frozenset()
 
     def of(self, path: str) -> bool | None:
         return self.differs.get(path, self.rest)
@@ -234,7 +249,7 @@ def _side(state: Mapping[str, Any], target: _Target) -> _Side:
     if any("[REDACTED" in path for path in recorded):
         # A path was redacted, so any file missing from the list may be that one.
         return _Side({path: differs[path] for path in recorded}, None, "sensitive")
-    return _Side(differs, False, "sensitive")
+    return _Side(differs, False, "sensitive", frozenset(recorded))
 
 
 def _compare(call: TraceEvent, result: TraceEvent | None, target: _Target) -> _Match:
@@ -248,7 +263,7 @@ def _compare(call: TraceEvent, result: TraceEvent | None, target: _Target) -> _M
     last = first if after["tree"] == before["tree"] else _side(after, target)
 
     changed: set[str] = set()
-    others = 0
+    others: set[str] = set()
     reason = ""
     differs = False
     for path in {*target.paths, *first.differs, *last.differs}:
@@ -260,7 +275,8 @@ def _compare(call: TraceEvent, result: TraceEvent | None, target: _Target) -> _M
             reason = reason or (first.reason if sides[0] is None else last.reason)
         elif path not in target.paths:
             # One that only the check itself changed, such as a coverage file, does not count.
-            others += sides[0] is True
+            if sides[0]:
+                others.add(path)
         elif sides == (True, True):
             changed.add(path)
         elif True in sides:
@@ -269,14 +285,16 @@ def _compare(call: TraceEvent, result: TraceEvent | None, target: _Target) -> _M
     if changed and target.combined:
         return _Match(UNKNOWN, "merge_queue")
     if changed:
-        return _Match(CHANGED, changed=frozenset(changed), others=others)
+        return _Match(CHANGED, changed=frozenset(changed))
     if None in (first.rest, last.rest):
         reason = reason or "commit_missing"
     elif target.files is None and differs:
         reason = "no_pr_files"
     if reason:
         return _Match(UNKNOWN, reason)
-    return _Match(SURROUNDINGS, others=others) if others else _Match(EXACT)
+    if others:
+        return _Match(SURROUNDINGS, others=frozenset(others), listed=first.listed & others)
+    return _Match(EXACT)
 
 
 # ---------------------------------------------------------------------------
@@ -321,11 +339,11 @@ def _target(rev_range: str, trace_dir: str | Path, published: bool, cwd: str) ->
     if combined:
         # The queue tests a temporary commit. When it is a merge, its second
         # parent is the pull request's head.
-        merged = resolve_commit(f"{commit}^2", cwd=cwd)
+        merged = (_git(["rev-parse", "--verify", "--quiet", f"{commit}^2"], cwd) or "").strip()
         commit, combined = merged or commit, not merged
-    tree = _run_git(["rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}"], cwd=cwd) if commit else None
+    tree = _git(["rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}"], cwd) if commit else None
     root = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd)
-    if tree is None or tree.returncode != 0 or root is None:
+    if tree is None or root is None:
         return None
     trace_dirs = {_DEFAULT_TRACE_DIR}
     try:
@@ -339,7 +357,7 @@ def _target(rev_range: str, trace_dir: str | Path, published: bool, cwd: str) ->
         pass
     files, paths = _pr_files(rev_range, commit, cwd)
     return _Target(
-        cwd, commit, tree.stdout.decode("ascii", "replace").strip(), files, paths,
+        cwd, commit, tree.strip(), files, paths,
         tuple(sorted(trace_dirs)), combined,
     )
 
@@ -387,15 +405,31 @@ def _from_runs(
         reasons = dict.fromkeys(_REASON_TEXT[match.reason] for _, match in named)
         text = f"Which code {runs_named} tested is unknown: {'; '.join(reasons)}."
     elif overall == SURROUNDINGS:
-        facts["other_files"] = max(match.others for _, match in named)
+        absent = _not_in_commit(frozenset().union(*(match.listed for _, match in named)), target)
+        missing = max(len(match.others & absent) for _, match in named)
+        others = max(len(match.others - absent) for _, match in named)
+        facts["other_files"] = others
+        notes = []
+        if missing:
+            facts["not_in_commit"] = missing
+            notes.append(f"{_plural(missing, 'tested file')} {'is' if missing == 1 else 'are'} not in the commit")
+        if others:
+            notes.append(f"{_plural(others, 'other file')} {'differs' if others == 1 else 'differ'}")
         text = (
             f"{runs_named[0].upper()}{runs_named[1:]} tested the pull request's files as they are in {_short(target)}; "
-            f"{_plural(facts['other_files'], 'other file')} "
-            f"{'differs' if facts['other_files'] == 1 else 'differ'}."
+            f"{' and '.join(notes)}."
         )
     else:
         text = f"{runs_named[0].upper()}{runs_named[1:]} tested the code in {_short(target)}."
     return _graded(finding, facts, text)
+
+
+def _not_in_commit(paths: frozenset[str], target: _Target | None) -> frozenset[str]:
+    """Return the *paths* that the commit under review does not have."""
+    if not paths or target is None:
+        return frozenset()
+    names = _git(["ls-tree", "-r", "-z", "--name-only", "--full-tree", target.commit], target.cwd)
+    return frozenset() if names is None else paths - set(names.split("\0"))
 
 
 def _from_note(finding: Finding, note: Mapping[str, Any], read_target: Any) -> Finding:
