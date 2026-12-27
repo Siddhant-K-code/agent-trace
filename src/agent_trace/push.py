@@ -1204,12 +1204,19 @@ class Uploader:
     def _check_answer(self, answer: _Answer, what: str) -> None:
         """Stop the run for answers that no other session would get past.
 
-        That is a 401 or 403, a redirect, and a 404, 405 or 501. A 404 to
+        That is a 401, a redirect, and a 404, 405 or 501. A 404 to
         GET /sessions/<id> names a missing session, so only the other routes
-        take it as a route the collector does not serve.
+        take it as a route the collector does not serve. A 403 is the
+        contract's ``forbidden``, "the key cannot do this": a collector can
+        refuse one session for this key, such as one over what the key's tier
+        takes, and take the next. Every request push makes is for one session,
+        so a 403 fails only that session, and logging in again would not help.
         """
-        if answer.status in (401, 403):
+        if answer.status == 401:
             raise _key_refused(answer)
+        if answer.status == 403:
+            raise _SessionFailed(answer.public_code(),
+                                 f"the collector refused this session for this key: {answer.describe()}")
         if 300 <= answer.status < 400:
             raise PushError(f"{what}: {answer.describe()}")
         if answer.status in NOT_SERVED_STATUSES and not (

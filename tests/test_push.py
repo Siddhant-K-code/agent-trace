@@ -876,16 +876,93 @@ class TestWait(PushCase):
         self.assertIn("Run agent-strace login again", err)
         self.assertNotIn("ast_wrong_key_0123456789", out + err)
 
-    def test_a_403_stops_the_run(self):
+    def test_a_401_stops_the_run(self):
         self.make_session("sess-0001", 3, started_at=NOW - 60)
         self.make_session("sess-0002", 3)
-        forbidden = http_answer(403, {"error": {"code": "forbidden", "message": "key revoked",
-                                                "request_id": "r"}})
-        proxy, _port, _storage = self.proxied(lambda seen, _n: ("answer", forbidden))
-        code, _out, err = self.run_push()
+        unauthorized = http_answer(401, {"error": {"code": "unauthorized", "message": "unknown key",
+                                                   "request_id": "r"}})
+        proxy, _port, _storage = self.proxied(lambda seen, _n: ("answer", unauthorized))
+        code, out, err = self.run_push()
         self.assertEqual(code, 1)
-        self.assertIn("the collector refused this machine's key: HTTP 403 forbidden", err)
+        self.assertIn("the collector refused this machine's key: HTTP 401 unauthorized", err)
+        self.assertIn("Run agent-strace login again", err)
+        # Nothing after the 401 is sent: no other session would get past it.
         self.assertEqual(len(proxy.seen), 1)
+        self.assertNotIn("sess-0002", out)
+
+    # A 403 is the contract's forbidden, "the key cannot do this": here, a
+    # collector that limits this key to sessions it can take refuses one.
+    FORBIDDEN = http_answer(403, {"error": {"code": "forbidden", "message": "not for this key's tier",
+                                            "request_id": "r"}}, request_id="req-403")
+
+    def assert_only_that_session_fails(self, proxy, port, refused):
+        """Over two runs, sess-0001 is refused once in each and named, and sess-0002 is sent."""
+        for run, sess_0002 in ((1, "sess-0002  uploaded: 3 events confirmed (3 sent in this run)"),
+                               (2, None)):
+            code, out, err = self.run_push()
+            self.assertEqual(code, 1, out + err)
+            self.assertIn("sess-0001  not uploaded: the collector refused this session for this key: "
+                          "HTTP 403 forbidden: not for this key's tier (request ID req-403)", out)
+            self.assertNotIn("login again", out + err)
+            if sess_0002:
+                self.assertIn(sess_0002, out)
+                self.assertIn("Done: 1 uploaded, 0 up to date, 1 not uploaded.", out)
+            else:
+                self.assertIn("Done: 0 uploaded, 1 up to date, 1 not uploaded.", out)
+            # Not sent again in the run: one refused request in each.
+            self.assertEqual(len([seen for seen in proxy.seen if refused(seen)]), run)
+        self.assert_stored_once(port, "sess-0002", 3)
+        entry = self.entry(proxy.url, "sess-0001")
+        self.assertEqual((entry["status"], entry["error"]), ("sending", "forbidden"))
+
+    def test_a_403_to_a_session_body_fails_only_that_session(self):
+        self.make_session("sess-0001", 3, started_at=NOW - 60)
+        self.make_session("sess-0002", 3)
+        # The agent_name goes as written, so this body is over 1000 bytes.
+        meta_path = self.traces / "sess-0001" / "meta.json"
+        meta_path.write_text(json.dumps({**json.loads(meta_path.read_text()), "agent_name": "a" * 1100}))
+
+        def refused(seen, length=None):
+            return (seen.method, seen.path) == ("POST", "/sessions") and len(seen.body) > 1000
+
+        proxy, port, _storage = self.proxied(
+            lambda seen, length: ("answer", self.FORBIDDEN)
+            if (seen.method, seen.path) == ("POST", "/sessions") and length > 1000 else "forward")
+        self.assert_only_that_session_fails(proxy, port, refused)
+        # The collector got nothing of it.
+        self.assertFalse(any(b"sess-0001" in seen.body for seen in proxy.seen if not refused(seen)))
+
+    def test_a_403_to_a_session_batch_fails_only_that_session(self):
+        self.make_session("sess-0002", 3)
+        self.make_session("sess-0001", 3, started_at=NOW - 60)
+        # More lines, so sess-0001's one batch is the larger.
+        self.add_events("sess-0001", 37, start=3)
+        large = 4 * len(self.events_path("sess-0002").read_bytes())
+        proxy, port, _storage = self.proxied(
+            lambda seen, length: ("answer", self.FORBIDDEN)
+            if (seen.method, seen.path) == ("POST", "/events") and length > large else "forward")
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  not uploaded: the collector refused this session for this key: "
+                      "HTTP 403 forbidden: not for this key's tier (request ID req-403)", out)
+        self.assertIn("sess-0002  uploaded: 3 events confirmed (3 sent in this run)", out)
+        self.assertNotIn("login again", out)
+        # One batch went, and it was not sent again in the run.
+        self.assertEqual(len([seen for seen in proxy.events_posts() if b"sess-0001" in seen.body]), 1)
+        self.assert_stored_once(port, "sess-0002", 3)
+        self.assertEqual(stored_events(port, "sess-0001"), [])
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["error"], "forbidden")
+
+    def test_a_403_to_a_session_count_fails_only_that_session(self):
+        self.make_session("sess-0001", 3, started_at=NOW - 60)
+        self.make_session("sess-0002", 3)
+
+        def refused(seen):
+            return (seen.method, seen.path) == ("GET", "/sessions/sess-0001")
+
+        proxy, port, _storage = self.proxied(
+            lambda seen, _length: ("answer", self.FORBIDDEN) if refused(seen) else "forward")
+        self.assert_only_that_session_fails(proxy, port, refused)
 
     def test_a_route_the_collector_does_not_serve_stops_the_run(self):
         for status, method, path, what in (

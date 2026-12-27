@@ -1549,8 +1549,13 @@ keeps the confirmed `seq` for each endpoint and session;
   backoff. Any other [refusal code](collector-contract.md#refusal-codes), or a
   refusal the answer does not list, fails the session: that line is not
   stored, so the counts could not match.
-- A 401 or 403 stops the run: run `login` again. So do a redirect, which is
-  not followed, a 404 to a `POST`, and a 405 or 501 to any request.
+- A 401 stops the run: run `login` again. So do a redirect, which is not
+  followed, a 404 to a `POST`, and a 405 or 501 to any request.
+- A 403 (`forbidden`, "the key cannot do this") fails only that session,
+  such as one a collector does not take for this key's tier, and logging in
+  again would not change it. `push` names it (`not uploaded: the collector
+  refused this session for this key: ...`), does not send it again in that
+  run, and goes on with the next session.
 
 One session that fails does not stop the others. A failed session stays
 `sending` in the ledger with its error code, and the next run sends it again.
