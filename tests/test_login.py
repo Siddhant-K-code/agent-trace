@@ -1015,14 +1015,14 @@ class TestLogout(LoginCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(out.splitlines()[-1], f"The collector accepts the key {key_id} until it is revoked there.")
         # A key_id outside the contract's rule is not shown.
-        self.push.write_text(json.dumps({"version": 1, "key": CREDENTIAL, "key_id": "key-1\x1b[2J"}))
+        self.push.write_text(json.dumps({"version": 1, "key": "ast_old_key", "key_id": "key-1\x1b[2J"}))
         code, out, err = self.logout()
         self.assertEqual(code, 0, err)
         self.assertEqual(out.splitlines()[-1], "The collector accepts the key until it is revoked there.")
 
     def test_removes_the_file_when_nothing_else_is_kept(self):
         self.push.parent.mkdir(mode=0o700)
-        self.push.write_text(json.dumps({"version": 1, "endpoint": self.url, "key": CREDENTIAL}))
+        self.push.write_text(json.dumps({"version": 1, "endpoint": self.url, "key": "ast_old_key"}))
         code, out, err = self.logout()
         self.assertEqual(code, 0, err)
         self.assertFalse(self.push.exists())
@@ -1039,7 +1039,7 @@ class TestLogout(LoginCase):
     @unittest.skipUnless(POSIX and os.geteuid() != 0, "needs POSIX modes and a user they apply to")
     def test_a_directory_it_cannot_read_is_an_error(self):
         self.push.parent.mkdir(mode=0o700)
-        self.push.write_text(json.dumps({"version": 1, "endpoint": self.url, "key": CREDENTIAL}))
+        self.push.write_text(json.dumps({"version": 1, "endpoint": self.url, "key": "ast_old_key"}))
         os.chmod(self.push.parent, 0)
         self.addCleanup(os.chmod, self.push.parent, 0o700)
         with no_network() as attempts:
@@ -1053,7 +1053,7 @@ class TestLogout(LoginCase):
         self.assertEqual(code, 1)
         self.assertRegex(err, rf"^Error: could not lock {re.escape(str(self.push))}: .*Permission denied")
         os.chmod(self.push.parent, 0o700)
-        self.assertEqual(json.loads(self.push.read_text())["key"], CREDENTIAL)
+        self.assertEqual(json.loads(self.push.read_text())["key"], "ast_old_key")
 
     def test_not_logged_in_creates_nothing(self):
         code, out, err = self.logout()
