@@ -590,8 +590,9 @@ class _Polling:
     # A poll the collector may have served got no answer login could read,
     # and no access_denied came: the collector may have made a key, so login
     # says to revoke one it lists. That includes a 200, 500, 502, 503 or 504
-    # over 64 KiB, and Ctrl-C while a poll is in flight. A pending answer does
-    # not clear this: a poll that timed out can still be served after it.
+    # over 64 KiB, and Ctrl-C during a poll, even while connecting, since
+    # login cannot tell how far the request got. A pending answer does not
+    # clear this: a poll that timed out can still be served after it.
     key_may_exist: bool = False
 
 
@@ -612,9 +613,11 @@ def wait_for_key(
 
     - May have spent it: a poll that timed out or lost its connection after
       it was sent, or got a 500, 502, 503 or 504. The collector can give the
-      key for an approval and its answer still be lost.
-    - Cannot have spent it: a poll that never reached the collector, or that
-      got a 429.
+      key for an approval and its answer still be lost. A poll cut off by
+      Ctrl-C counts too, even while connecting, since login cannot tell how
+      far the request got.
+    - Cannot have spent it: any other poll that never reached the collector,
+      or one that got a 429.
     - What login says: *polling* keeps note of the first kind for run_login,
       whatever stops the wait (see _Polling), and _code_ran_out picks the
       message when the code runs out.
@@ -642,7 +645,8 @@ def wait_for_key(
         try:
             answer = collector.request("POST", "/auth/token", body=body)
         except KeyboardInterrupt:
-            # Ctrl-C while a poll is in flight: the collector may still serve it.
+            # Ctrl-C during a poll, even while connecting: login cannot tell how
+            # far the request got, so the collector may still serve it.
             polling.key_may_exist = True
             raise
         except _AnswerTooLarge as exc:

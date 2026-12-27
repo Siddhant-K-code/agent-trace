@@ -1266,9 +1266,12 @@ collector only when `AGENT_STRACE_ENDPOINT` is set, with
     - **May have spent the code:** a poll that timed out or lost its
       connection after it was sent, or got a 500, 502, 503 or 504. The
       collector can give the key for an approval and its answer still be
-      lost.
-    - **Cannot have spent it:** a poll that never reached the collector,
-      such as one whose connection was refused, or that got a 429.
+      lost. A poll cut off by Ctrl-C counts too, even while connecting,
+      since `login` cannot tell how far the request got: `login` stops and
+      says the collector may have made a key.
+    - **Cannot have spent it:** any other poll that never reached the
+      collector, such as one whose connection was refused, or that got a
+      429.
     - **What `login` says:** after a poll that may have spent the code, and
       before the next `authorization_pending` or `slow_down`, that the
       sign-in may have been approved and its answer lost. After such a poll
@@ -1311,9 +1314,9 @@ not save, `login` says so: the key works at the collector until it is revoked
 there, unless the key check refused it. When the collector's key answer
 cannot be used, one over 64 KiB included, or a poll the collector may have
 served got no answer `login` could read (as in step 3, a bad status line, a
-500, 502, 503 or 504 over 64 KiB, or Ctrl-C while a poll is in flight),
-`login` says the collector may have made a key, whatever stops it then,
-Ctrl-C included, unless the user denied the sign-in.
+500, 502, 503 or 504 over 64 KiB, or Ctrl-C during a poll, even while
+connecting), `login` says the collector may have made a key, whatever stops
+it then, Ctrl-C included, unless the user denied the sign-in.
 
 This machine has one key. When `push.json` already has one, or cannot be
 read, `login` asks before it replaces it, before it sends any request;
