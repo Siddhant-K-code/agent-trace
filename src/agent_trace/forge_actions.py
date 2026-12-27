@@ -21,7 +21,7 @@ from urllib.parse import parse_qsl, unquote
 
 from .installed_packages import _unwrap
 from .masked_exit import _command_words, _skip_options, shell_script
-from .shell_split import segment_words
+from .shell_split import is_break, segment_words, split_tokens
 
 
 @dataclass(frozen=True)
@@ -244,10 +244,15 @@ _REST = {
         (re.compile(r"projects/([^/]+)/merge_requests/([^/]+)/merge"), "PUT", "merge"),
     ),
 }
-_JSON_APPROVE = re.compile(r'"event"\s*:\s*"APPROVE"')
+_JSON_EVENT = re.compile(r'"event"\s*:\s*"([A-Za-z_]*)"')
 _JSON_AUTO = re.compile(r'"(?:merge_when_pipeline_succeeds|auto_merge)"\s*:\s*true\b')
 # ``gh`` fills these in from ``GH_REPO``.
 _PLACEHOLDERS = frozenset({"{owner}/{repo}", ":owner/:repo"})
+
+
+def _approves(body: str) -> bool:
+    """Whether each event in the text that holds a body is an approval."""
+    return {match[1] for match in _JSON_EVENT.finditer(body)} == {"APPROVE"}
 
 
 def _waits(fields: Mapping[str, Any]) -> bool:
@@ -270,6 +275,9 @@ def _api_actions(forge: str, words: Sequence[str], repository: str, body: str) -
             fields[key] = text
     if "--input" not in options:
         body = ""
+    elif forge == "github":
+        # ``gh`` puts the fields in the query then, where GitHub reads none of them.
+        fields = {}
     path = re.sub(r"\Aapi/v[0-9]+/", "", _path(endpoint))
     if path in ("graphql", "api/graphql"):
         return _graphql_actions(fields, body) if forge == "github" else []
@@ -280,7 +288,7 @@ def _api_actions(forge: str, words: Sequence[str], repository: str, body: str) -
         if match is None or method != verb:
             continue
         if forge == "github" and action == "approve" and not (
-            fields.get("event") == "APPROVE" or _JSON_APPROVE.search(body)
+            fields.get("event") == "APPROVE" or _approves(body)
         ):
             return []
         return [ForgeAction(
@@ -300,7 +308,7 @@ _GRAPHQL_ACTIONS = (
     (re.compile(r"\b(?:mergePullRequest|enqueuePullRequest)\s*\("), ForgeAction("merge", "github")),
     (re.compile(r"\benablePullRequestAutoMerge\s*\("), ForgeAction("merge", "github", auto=True)),
 )
-_GRAPHQL_EVENT = re.compile(r"\bevent\s*:\s*(?:(APPROVE)\b|\$(\w+))")
+_GRAPHQL_EVENT = re.compile(r"\bevent\s*:\s*(?:([A-Z_]+)\b|\$(\w+))")
 
 
 def _graphql_actions(fields: Mapping[str, str], body: str) -> list[ForgeAction]:
@@ -312,12 +320,15 @@ def _graphql_actions(fields: Mapping[str, str], body: str) -> list[ForgeAction]:
     if not re.search(r"\bmutation\b", query):
         return []
     found = [(match.start(), action) for pattern, action in _GRAPHQL_ACTIONS if (match := pattern.search(query))]
-    approves = (
-        any((event[1] or fields.get(event[2])) == "APPROVE" for event in _GRAPHQL_EVENT.finditer(query))
-        # ``input: $input`` with ``-f input[event]=APPROVE``, or variables in a body.
-        or any(name.endswith("[event]") and value == "APPROVE" for name, value in fields.items())
-        or bool(_JSON_APPROVE.search(body))
-    )
+    events = {event[1] or fields.get(event[2]) for event in _GRAPHQL_EVENT.finditer(query)}
+    if "query" in fields:
+        # ``input: $input`` comes with ``-f input[event]=APPROVE``.
+        events.update(value for name, value in fields.items() if name.endswith("[event]"))
+        approves = "APPROVE" in events
+    else:
+        # The text can hold more than the body, so no other event may be in it.
+        events.update(match[1] for match in _JSON_EVENT.finditer(body))
+        approves = events - {None} == {"APPROVE"}
     return [
         action for _, action in sorted(found, key=lambda item: item[0]) if approves or action.action != "approve"
     ]
@@ -385,6 +396,52 @@ def _has_body(words: Sequence[str]) -> bool:
     return bool(_tool(words)) and any(word == "--input" or word.startswith("--input=") for word in words)
 
 
+def _body_source(script: str) -> str:
+    """Return the file that the one request of *script* reads its body from, or "-".
+
+    That is also the file of ``--input - < r.json`` and ``cat r.json | gh api``.
+    "-" is a heredoc, a here-string or what another command prints.
+    """
+    before: list[str] = []
+    part: list[str] = []
+    for token in [*split_tokens(script)[0], "\n"]:
+        if not is_break(token):
+            part.append(token)
+            continue
+        if any(_tool([word]) for word in part):
+            for word, value in zip(part, [*part[1:], ""]):
+                name, joined, rest = word.partition("=")
+                if name != "--input":
+                    continue
+                source = rest if joined else value
+                if source == "-" and "<" in part[:-1]:
+                    source = part[part.index("<") + 1]
+                elif source == "-" and before[:1] == ["cat"] and "<<" not in before:
+                    source = before[-1]
+                return source
+        before = part if token in ("|", "|&") else []
+        part = []
+    return ""
+
+
+def _body(script: str) -> str:
+    """Return the part of *script* that can hold the body of its one request, or "".
+
+    A file counts when the script names it before the request, as ``cat > r.json``
+    does. Its text is then before the request too.
+    """
+    source = _body_source(script)
+    if source == "-":
+        return script
+    if not source:
+        return ""
+    name = rf"(?<![\w./-])(?:\./)?{re.escape(source.removeprefix('./'))}(?![\w./-])"
+    request = re.search(rf"(?:--input[=\s]\s*|<\s*|\bcat\s+)[\"']?{name}", script)
+    if request is None or not re.search(name, script[:request.start()]):
+        return ""
+    return script[:request.start()]
+
+
 _TOOL = re.compile(r"\b(?:gh|glab)\b")
 
 
@@ -393,14 +450,14 @@ def shell_actions(command: str) -> list[ForgeAction]:
     if not _TOOL.search(command):
         return []
     scripts = list(run_scripts(command))
-    # The body of ``--input -`` is in the script when a heredoc holds it. With two
-    # requests it is not known which one a body belongs to.
-    one_body = sum(_has_body(words) for _, commands in scripts for words, _ in commands) == 1
+    # With two requests it is not known which one a body belongs to.
+    sources = [script for script, commands in scripts for words, _ in commands if _has_body(words)]
+    body = _body(sources[0]) if len(sources) == 1 else ""
     return list(dict.fromkeys(
         action
-        for script, commands in scripts
+        for _, commands in scripts
         for words, repository in commands
-        for action in _command_actions(words, repository, script if one_body else "")
+        for action in _command_actions(words, repository, body)
     ))
 
 

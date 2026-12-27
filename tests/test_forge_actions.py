@@ -88,6 +88,8 @@ class ShellActionsTest(unittest.TestCase):
             ("timeout 60 gh pr merge 5", merge("5")),
             ("timeout -k 5 60 bash -c 'gh pr merge 5'", merge("5")),
             ("exec gh pr merge 5", merge("5")),
+            ("xargs -n1 sudo gh pr merge --squash", merge()),
+            ("xargs -I{} timeout 60 gh pr merge {}", merge()),
             ("nice gh pr merge 5", merge("5")),
             ("sudo -u me nice -n 10 gh pr merge 5", merge("5")),
             ("watch -n 10 gh pr merge 5", merge("5")),
@@ -112,6 +114,7 @@ class ShellActionsTest(unittest.TestCase):
             ("GH_REPO=o/r gh pr view 5; gh pr merge 5", merge("5")),
             ("GH_REPO=o/r glab mr merge 5", merge("5", forge="gitlab")),
             ("GH_REPO='not a repository' gh pr merge 5", merge("5")),
+            ("gh pr merge 5 -t GH_REPO=a/b", merge("5")),
         ))
 
     def test_glab(self):
@@ -141,6 +144,7 @@ class ShellActionsTest(unittest.TestCase):
             (f"glab api -X PUT {path} -F auto_merge=1", waits),
             (f"glab api -X PUT {path} --input - <<< '{{\"auto_merge\": true}}'", waits),
             (f"glab api -X PUT {path} --input - <<< '{{\"merge_when_pipeline_succeeds\": true}}'", waits),
+            (f"glab api -X PUT {path} --input x.json -f auto_merge=true", waits),
             (f"glab api -X PUT {path} -f auto_merge=false", now),
             (f"glab api -X PUT {path} --input - <<< '{{\"auto_merge\": false}}'", now),
             # Only GitLab has these fields.
@@ -181,9 +185,54 @@ class ShellActionsTest(unittest.TestCase):
             (call % (5, "APPROVE") + "gh api repos/o/r/pulls/6/reviews -f event=APPROVE",
              [approve("5", "o/r"), approve("6", "o/r")]),
             (call % (5, "APPROVE") + "convert --input x", approve("5", "o/r")),
+            ("convert --input x; " + call % (5, "APPROVE"), approve("5", "o/r")),
+            *(
+                (call % (5, first) + "bash -c \"" + (call % (6, second)).replace('"', '\\"') + "\"", [])
+                for first, second in (("COMMENT", "APPROVE"), ("APPROVE", "COMMENT"))
+            ),
             # A body of another request.
             ("gh api -X POST repos/o/r/pulls/5/reviews; gh api repos/o/r/issues --input - <<< '{\"event\": \"APPROVE\"}'",
              []),
+        ))
+
+    def test_an_approval_elsewhere_in_the_call_is_not_the_body(self):
+        reviews = "gh api repos/o/r/pulls/5/reviews"
+        approval, changes = '{"event": "APPROVE"}', '{"event": "REQUEST_CHANGES", "body": "tests fail"}'
+        write = "cat > %s <<'EOF'\n%s\nEOF\n"
+        self.check((command, []) for command in (
+            write % ("approve.json", approval) + write % ("changes.json", changes) + f"{reviews} --input changes.json",
+            f"{reviews} --input - <<'EOF'\n{changes}\nEOF\n# template for later: {approval}",
+            f"{reviews} --input review.json && echo '{approval}' > next.json",
+            f"{reviews} --input review.json && echo '{approval}' > next.json && rm review.json",
+            f"{reviews} --input - < review.json && echo '{approval}' > next.json && rm review.json",
+            f"echo '{approval}' > next.json; {reviews} --input - < review.json",
+            f"echo '{approval}' > next.json; cat review.json | {reviews} --input -",
+            f"cat review.json |& {reviews} --input -; echo '{approval}' > next.json",
+            f"ls review.json; {reviews} --input review.json && echo '{approval}' > next.json",
+            f"echo '{approval}' > preview.json; {reviews} --input review.json",
+            f"echo '{approval}' > review.json5; {reviews} --input review.json",
+            f"{reviews} --input review.json -f event=APPROVE",
+            f"echo '{approval}'; {reviews} --input",
+            "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation{addPullRequestReview(input:{event:COMMENT})}\"}\nEOF\n"
+            "# event: APPROVE",
+        ))
+
+    def test_where_a_body_comes_from(self):
+        reviews = "gh api repos/o/r/pulls/5/reviews"
+        approval = '{"event": "APPROVE"}'
+        write = f"cat > %s <<'EOF'\n{approval}\nEOF\n"
+        self.check((command, approve("5", "o/r")) for command in (
+            write % "./r.json" + f"cat r.json; {reviews} --input r.json && rm r.json",
+            write % "r.json" + f"{reviews} --input ./r.json",
+            write % "/tmp/r.json" + f"cd x; sudo {reviews} --input /tmp/r.json",
+            'tmp=$(mktemp); ' + write % '"$tmp"' + f'{reviews} --input "$tmp"; rm "$tmp"',
+            write % "r.json" + f"{reviews} --input - < r.json",
+            write % "r.json" + f"cat r.json | {reviews} --input -",
+            f"cat <<'EOF' | {reviews} --input -\n{approval}\nEOF",
+            f"BODY='{approval}'; echo \"$BODY\" | {reviews} --input -",
+            f"while read n; do {reviews} --input - <<< '{approval}'; done < list",
+            f"cat README.md; {reviews} --input - <<< '{approval}'",
+            f"bash -c \"{reviews} --input - <<< '{{\\\"event\\\": \\\"APPROVE\\\"}}'\"",
         ))
 
     def test_graphql(self):
@@ -215,6 +264,10 @@ class ShellActionsTest(unittest.TestCase):
                 "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation($i:X!){addPullRequestReview(input:$i)}\","
                 " \"variables\": {\"i\": {\"event\": \"COMMENT\"}}}\nEOF", [],
             ),
+            (
+                "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation($event:PullRequestReviewEvent!){addPullRequestReview(input:{event:$event})}\","
+                " \"variables\": {\"event\": \"APPROVE\"}}\nEOF", approve(),
+            ),
             (f"gh api graphql -f query='{REVIEW_MUTATION % '$e'}' -f id=PR_x -f e=COMMENT", []),
             ("gh api graphql -f query='mutation($i:X!){addPullRequestReview(input:$i)}' -f 'i[event]=COMMENT' -f x=APPROVE",
              []),
@@ -240,6 +293,8 @@ class ShellActionsTest(unittest.TestCase):
             ("gh pr merge https://x:token@github.com/o/r/pull/5", merge("5", "o/r")),
             ("gh pr merge https://github.com/o/r/issues/5", merge()),
             ("gh pr merge 5 -R 'not a repository'", merge("5")),
+            ("gh pr merge 5 -R 'release notes/v2'", merge("5")),
+            ("glab mr merge 5 -R 'release notes/v2'", merge("5", forge="gitlab")),
             ("gh pr merge 0", merge()),
             ("gh pr merge 'https://github.com/o/r/pull/5?a=/b#c'", merge("5", "o/r")),
             # Words that urllib.parse.urlsplit does not accept.
@@ -259,6 +314,8 @@ class ShellActionsTest(unittest.TestCase):
     def test_many_commands_are_read_in_linear_time(self):
         for text in (
             "gh api graphql --input x; # mutation\n" * 20_000, "gh api repos/o/r/pulls/5/reviews --input x;" * 20_000,
+            "gh api repos/o/r/pulls/5/reviews --input r.json " + "cat r.json " * 60_000,
+            "<" * 300_000 + "gh api repos/o/r/pulls/5/reviews --input r.json",
             "xargs " * 100_000 + "gh", "watch " * 100_000 + "gh", "GH_REPO=o/r " * 50_000 + "gh",
         ):
             with self.subTest(text=text[:20]):
