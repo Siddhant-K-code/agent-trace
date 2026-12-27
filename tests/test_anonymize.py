@@ -190,6 +190,60 @@ class TestBuiltinRules(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# _build_builtin_rules — hostname and home must match on a boundary (issue #977)
+# ---------------------------------------------------------------------------
+
+class TestBuiltinHostAndHomeBoundaries(unittest.TestCase):
+    """The exporting machine's hostname and home-directory rules must match on
+    a word / path boundary, the way #973's recorded-identity rules do, instead
+    of matching inside a longer word or a longer path.
+    """
+
+    def _apply(self, text: str, *, hostname: str = "", home: str = "/no/such/home") -> str:
+        # Username off so only the rule under test runs; home set to something
+        # that never appears in the text unless a home case is being checked.
+        with patch("agent_trace.anonymize._get_hostname", return_value=hostname), \
+                patch("agent_trace.anonymize._get_home_dir", return_value=home), \
+                patch("agent_trace.anonymize._get_username", return_value=""):
+            rules = _build_builtin_rules()
+        return _apply_rules_to_string(text, rules, AnonymizationResult())
+
+    # --- hostname -----------------------------------------------------------
+
+    def test_hostname_not_matched_inside_a_longer_word(self):
+        # host "mail" must not turn "the mailbox" into "the <hostname>box".
+        self.assertEqual(self._apply("the mailbox", hostname="mail"), "the mailbox")
+
+    def test_hostname_only_whole_runs_replaced(self):
+        # host "db1" matches "db1" alone but not "db10" or "mydb1x".
+        self.assertEqual(
+            self._apply("db1 and db10 and mydb1x", hostname="db1"),
+            "<hostname> and db10 and mydb1x",
+        )
+
+    def test_hostname_still_replaced_on_its_own_and_next_to_punctuation(self):
+        self.assertEqual(self._apply("mail", hostname="mail"), "<hostname>")
+        self.assertEqual(self._apply("(mail)", hostname="mail"), "(<hostname>)")
+        self.assertEqual(self._apply("mail:", hostname="mail"), "<hostname>:")
+        # Hostnames are case-insensitive, like #973's recorded hostname rule.
+        self.assertEqual(self._apply("MAIL", hostname="mail"), "<hostname>")
+
+    # --- home directory -----------------------------------------------------
+
+    def test_home_not_matched_inside_a_longer_path(self):
+        # home "/Users/alice" must not turn ".../alice2/..." into "~2/...".
+        self.assertEqual(
+            self._apply("open /Users/alice2/notes.txt", home="/Users/alice"),
+            "open /Users/alice2/notes.txt",
+        )
+
+    def test_home_still_replaced_at_its_boundaries(self):
+        self.assertEqual(self._apply("/Users/alice", home="/Users/alice"), "~")
+        self.assertEqual(self._apply("/Users/alice/x", home="/Users/alice"), "~/x")
+        self.assertEqual(self._apply('"/Users/alice"', home="/Users/alice"), '"~"')
+
+
+# ---------------------------------------------------------------------------
 # _parse_custom_rules
 # ---------------------------------------------------------------------------
 
