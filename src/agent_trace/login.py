@@ -82,7 +82,8 @@ _ERROR_CODE = re.compile(r"[a-z_]{1,64}")
 # but not a code of spaces only.
 _USER_CODE = re.compile(r"[ -~]*[!-~][ -~]*")
 USER_CODE_LIMIT = 64
-# The longest --endpoint login takes, and the longest saved one it shows.
+# The longest --endpoint login takes, and the longest saved one it shows,
+# each without its trailing "/", as login saves it.
 ENDPOINT_LIMIT = 2048
 # What the user opens: printable ASCII without spaces.
 _URI = re.compile(r"[!-~]{1,2048}")
@@ -230,14 +231,15 @@ _NOT_LOGGED_IN = "Not logged in: this machine has no saved key.\n"
 
 
 def _usable_endpoint(value: object) -> str:
-    """Return a saved endpoint that login would take with --endpoint, or ""."""
-    if not isinstance(value, str) or len(value) > ENDPOINT_LIMIT:
+    """Return a saved endpoint that login would take with --endpoint, in the
+    form login saves it, without a trailing "/", or ""."""
+    if not isinstance(value, str):
         return ""
     try:
-        validate_collector_endpoint(value, allow_insecure_http=True)
+        endpoint = validate_collector_endpoint(value, allow_insecure_http=True)
     except ValueError:
         return ""
-    return value
+    return endpoint if len(endpoint) <= ENDPOINT_LIMIT else ""
 
 
 def _saved_key_names(data: dict) -> tuple[str, str]:
@@ -801,14 +803,15 @@ def run_login(
                 "--endpoint URL is required: the collector to sign this machine in to",
                 EXIT_USAGE,
             )
-        if len(endpoint) > ENDPOINT_LIMIT:
-            raise LoginError(f"--endpoint must be at most {ENDPOINT_LIMIT} characters", EXIT_USAGE)
         try:
             endpoint = validate_collector_endpoint(
                 endpoint, allow_insecure_http=getattr(args, "allow_insecure_http", False),
             )
         except ValueError as exc:
             raise LoginError(f"--endpoint: {exc}", EXIT_USAGE) from None
+        # The limit is on the URL as login saves it, without a trailing "/".
+        if len(endpoint) > ENDPOINT_LIMIT:
+            raise LoginError(f"--endpoint must be at most {ENDPOINT_LIMIT} characters", EXIT_USAGE)
         machine_name = getattr(args, "machine_name", None)
         if machine_name is None:
             machine_name = default_machine_name()

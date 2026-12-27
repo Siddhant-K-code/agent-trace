@@ -1189,6 +1189,7 @@ class TestStatus(LoginCase):
         for endpoint in (
             base + "\x1b[2J",
             base + "a" * (login.ENDPOINT_LIMIT - len(base) + 1),
+            base + "a" * (login.ENDPOINT_LIMIT - len(base) + 1) + "/",
             "https://" + "a" * 5_000_000 + ".example",
             "javascript:alert(1)",
             "ftp://collector.example",
@@ -1208,7 +1209,12 @@ class TestStatus(LoginCase):
         base = "https://collector.example/"
         at_limit = base + "a" * (login.ENDPOINT_LIMIT - len(base))
         # validate_collector_endpoint refuses characters below 32, not DEL.
-        for endpoint, shown in ((at_limit, at_limit), (base + "a\x7fb", base + "a\\x7fb")):
+        # An endpoint is shown as login saves it, without a trailing "/", so
+        # the limit is on that form.
+        for endpoint, shown in (
+            (at_limit, at_limit), (at_limit + "/", at_limit), (at_limit + "/" * 5000, at_limit),
+            (base, base.rstrip("/")), (base + "a\x7fb", base + "a\\x7fb"),
+        ):
             with self.subTest(endpoint=repr(endpoint)[:40]):
                 self.write_push({"version": 1, "endpoint": endpoint, "key": "ast_old_key"})
                 code, out, err = self.status()
@@ -1235,6 +1241,23 @@ class TestStatus(LoginCase):
         self.assertEqual(
             (code, out, err), (2, "", f"Error: --endpoint must be at most {login.ENDPOINT_LIMIT} characters.\n"),
         )
+
+    def test_the_limit_is_on_the_endpoint_without_its_trailing_slash(self):
+        base = "https://collector.example/"
+        at_limit = base + "a" * (login.ENDPOINT_LIMIT - len(base))
+        with no_network() as attempts:
+            refused = self.login(at_limit + "a/")
+        self.assertEqual(attempts, [])
+        self.assertEqual(
+            refused, (2, "", f"Error: --endpoint must be at most {login.ENDPOINT_LIMIT} characters.\n"),
+        )
+        # 2049 characters with the "/", and 2048 as login saves it: login goes
+        # on to the collector, which no_network refuses.
+        with no_network() as attempts:
+            code, out, err = self.login(at_limit + "/")
+        self.assertEqual(code, 1, err)
+        self.assertNotIn("must be at most", err)
+        self.assertNotEqual(attempts, [])
 
     def test_a_key_that_is_not_a_non_empty_string_is_no_key(self):
         url = f"http://127.0.0.1:{start_server(self)}"
