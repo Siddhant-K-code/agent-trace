@@ -22,7 +22,7 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence, TextIO
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TextIO
 
 from .approval import list_requests
 from .ci_crosscheck import (
@@ -100,9 +100,17 @@ from .external_evidence import (
     read_commits,
     signal_lines,
 )
+from .dependency_changes import MAX_LISTED, dependency_changes
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
-from .installed_packages import UNKNOWN_HOST, InstallTarget, first_named, install_targets, shell_scripts
+from .installed_packages import (
+    UNKNOWN_HOST,
+    InstallTarget,
+    first_named,
+    install_targets,
+    package_key,
+    shell_scripts,
+)
 from .models import (
     EventType,
     SessionMeta,
@@ -1091,9 +1099,19 @@ def _install_result(command: str, outcome: tuple[str, int | None, str]) -> str:
     return outcome[0]
 
 
+def _person_prompts(sessions: Sequence[_Session]) -> Iterator[tuple[float, str]]:
+    """Yield the time and text of each prompt a person wrote.
+
+    A subagent's prompts are written by its parent, not by a person.
+    """
+    for session in sessions:
+        for event in () if session.is_subagent else session.events:
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event):
+                yield event.timestamp, _prompt_text(event)
+
+
 def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
     """Return each package an install command named, with the prompt turn and result."""
-    # A subagent's prompts are written by its parent, not by a person.
     roots = {session.session_id for session in sessions if not session.is_subagent}
     calls: list[tuple[str, TraceEvent, int | None, str, list[InstallTarget]]] = []
     for session in sessions:
@@ -1114,14 +1132,7 @@ def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
             calls.append((
                 session.session_id, event, turn if session.session_id in roots and turn else None, result, targets,
             ))
-    named = first_named(
-        {target for *_, targets in calls for target in targets},
-        (
-            (event.timestamp, _prompt_text(event)) for session in sessions
-            if session.session_id in roots for event in session.events
-            if event.event_type == EventType.USER_PROMPT and not _app_generated(event)
-        ),
-    )
+    named = first_named({target for *_, targets in calls for target in targets}, _person_prompts(sessions))
     return [
         {
             "name": target.name,
@@ -1138,6 +1149,57 @@ def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
         }
         for session_id, event, turn, result, targets in calls for target in targets
     ]
+
+
+def _install_of(target: InstallTarget, installed: Iterable[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """Return the first install of *target* that did not fail."""
+    wanted = package_key(target.name, target.ecosystem)
+    for item in installed:
+        if item["ecosystem"] != target.ecosystem or item["result"] == "failed":
+            continue
+        name = package_key(item["name"], target.ecosystem)
+        # ``go get`` takes a package in the module that go.mod names.
+        if name == wanted or target.ecosystem == "go" and name.startswith(f"{wanted}/"):
+            return item
+    return None
+
+
+def _with_dependencies(
+    finding: Finding, sessions: Sequence[_Session], changed_files: Sequence[str] | None,
+) -> Finding:
+    """List what the PR changes in manifests and lockfiles, as the fact ``dependencies``.
+
+    Each package says whether a prompt names it, and which command installed
+    it. Without a linked session nobody knows, so ``named_in_prompt`` is None.
+    The status of the finding stays as it is.
+    """
+    spec = getattr(changed_files, "spec", "")
+    changes = dependency_changes(spec, ".") if spec else None
+    if changes is None:
+        return finding
+    installed = finding.facts.get("installed_packages") or []
+    listed = changes.packages[:MAX_LISTED]
+    named = first_named({change.target for change in listed}, _person_prompts(sessions))
+    packages = []
+    for change in listed:
+        install = _install_of(change.target, installed) if change.new else None
+        packages.append({
+            **change.facts(),
+            "manifest": _display_path(change.manifest),
+            "named_in_prompt": change.target in named if sessions else None,
+            "installed": {key: install[key] for key in ("turn", "session_id", "event_id")} if install else None,
+        })
+    facts = {
+        "packages": packages,
+        "packages_count": len(changes.packages),
+        **{
+            name: [{**item, "path": _display_path(item["path"])} for item in items[:MAX_LISTED]]
+            for name, items in (
+                ("lockfiles", changes.lockfiles), ("sources", changes.sources), ("unread", changes.unread),
+            )
+        },
+    }
+    return replace(finding, facts={**finding.facts, "dependencies": facts})
 
 
 def _commit_subject(message: str) -> str:
@@ -1968,14 +2030,18 @@ class PRFiles(tuple):
     epoch: when a session's write can be part of the PR. It runs from 24
     hours before the earliest author or committer time of the PR's commits
     to an hour after the latest committer time, and is None when git
-    cannot read those times.
+    cannot read those times. ``spec`` is the ``base...head`` they come from.
     """
 
     window: tuple[float, float] | None
+    spec: str
 
-    def __new__(cls, paths: Iterable[str], window: tuple[float, float] | None = None) -> PRFiles:
+    def __new__(
+        cls, paths: Iterable[str], window: tuple[float, float] | None = None, spec: str = "",
+    ) -> PRFiles:
         files = super().__new__(cls, paths)
         files.window = window
+        files.spec = spec
         files._checkouts = {}
         return files
 
@@ -2030,7 +2096,7 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> PRFiles | N
     paths = sorted({path for path in (out or "").split("\0") if path})
     if len(paths) > _MAX_PR_FILES or not paths:
         return None
-    return PRFiles(paths, _pr_window(spec, cwd))
+    return PRFiles(paths, _pr_window(spec, cwd), spec)
 
 
 class _TrackedDirectories:
@@ -2688,7 +2754,10 @@ def build_report(
             assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
         ),
         _with_numeric(
-            _with_pr_files(scope, sessions, changed_files, linked, branch), sessions, threshold.numeric_paths,
+            _with_dependencies(
+                _with_pr_files(scope, sessions, changed_files, linked, branch), sessions, changed_files,
+            ),
+            sessions, threshold.numeric_paths,
         ),
         assess_validation(sessions, ci, changed_files=changed_files, external=external),
         assess_stewardship(sessions, store),
@@ -2774,6 +2843,43 @@ def _installed(finding: Finding, code: Callable[[str], str]) -> list[str]:
             notes.append("failed")
         listed.append(code(name) + (f" ({', '.join(notes)})" if notes else ""))
     return listed
+
+
+def _dependency_lines(finding: Finding, code: Callable[[str], str]) -> list[tuple[str, list[str]]]:
+    """Return ``(label, items)`` for each kind of dependency change. *code* renders a name, version or path."""
+    facts = finding.facts.get("dependencies")
+    if not isinstance(facts, Mapping):
+        return []
+    packages = []
+    for item in facts["packages"]:
+        old, new = item["old_version"], item["new_version"]
+        if item["change"] == "changed" and old and new and old != new:
+            text = f"{code(item['name'])} {code(old)} to {code(new)}"
+        else:
+            text = " ".join(filter(None, (code(item["name"]), code(new) if new else "", item["change"])))
+        notes = []
+        if item["change"] != "removed":
+            if item["host"]:
+                notes.append("from an unknown source" if item["host"] == UNKNOWN_HOST else f"from {code(item['host'])}")
+            if item["change"] == "added" and item["named_in_prompt"] is False:
+                notes.append("not named in a prompt")
+        packages.append(text + (f" ({', '.join(notes)})" if notes else ""))
+    locks = facts["lockfiles"]
+    return [(label, items) for label, items in (
+        ("Dependencies changed", list(dict.fromkeys(packages))),
+        ("Lockfiles changed without a manifest", [
+            code(item["path"]) for item in locks if item["change"] == "changed" and not item["manifest_changed"]
+        ]),
+        ("New kind of lockfile", [
+            f"{code(item['path'])} (the base has {', '.join(map(code, item['replaces']))})"
+            for item in locks if item["replaces"]
+        ]),
+        ("New package sources", [
+            f"{'unknown' if item['host'] == UNKNOWN_HOST else code(item['host'])} in {code(item['path'])}"
+            for item in facts["sources"]
+        ]),
+        ("Manifests not compared", [f"{code(item['path'])} ({item['reason']})" for item in facts["unread"]]),
+    ) if items]
 
 
 _CONFIG_CHANGED = "Changed files that control capture"
@@ -3006,6 +3112,9 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = packages[:_PATH_PREVIEW]
             more = f" (+{len(packages) - len(shown)} more)" if len(packages) > len(shown) else ""
             w(f"  {_INSTALLED}: {', '.join(shown)}{more}\n")
+        for label, items in _dependency_lines(finding, inert):
+            more = f" (+{len(items) - _PATH_PREVIEW} more)" if len(items) > _PATH_PREVIEW else ""
+            w(f"  {label}: {', '.join(items[:_PATH_PREVIEW])}{more}\n")
         paths = _config_changed(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -3201,6 +3310,9 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(packages[:_PATH_PREVIEW])
             more = f" +{len(packages) - _PATH_PREVIEW} more" if len(packages) > _PATH_PREVIEW else ""
             detail += f" {_INSTALLED}: {shown}{more}"
+        for label, items in _dependency_lines(finding, lambda text: f"`{_code_cell(text)}`"):
+            more = f" +{len(items) - _PATH_PREVIEW} more" if len(items) > _PATH_PREVIEW else ""
+            detail += f" {label}: {', '.join(items[:_PATH_PREVIEW])}{more}"
         paths = _config_changed(finding)
         if paths:
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])

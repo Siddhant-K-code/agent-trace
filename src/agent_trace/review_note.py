@@ -47,6 +47,7 @@ from .reviewability import (
     Threshold,
     _scope_paths,
     _with_external,
+    _with_dependencies,
     _with_tickets,
     build_report,
 )
@@ -951,6 +952,7 @@ def report_from_note(
     external: ExternalEvidence | None = None,
     disclosure: DisclosureConfig | None = None,
     cwd: str | None = None,
+    changed_files: Sequence[str] | None = None,
     ci: CIResult | None = None,
 ) -> ReviewReport:
     """Build a report from the findings in a used note.
@@ -985,6 +987,8 @@ def report_from_note(
         )
         if item["name"] == "rationale":
             finding = _with_tickets(finding, (), external)
+        if item["name"] == "scope":
+            finding = _with_dependencies(finding, (), changed_files)
         if item["name"] == "evidence":
             finding = _with_external(finding, external)
         if item["name"] == "validation" and ci is not None:
@@ -1026,7 +1030,7 @@ def report_with_note(
     if evidence.state == "used":
         return report_from_note(
             evidence, threshold, branch=branch, artifacts=artifacts, external=external,
-            disclosure=disclosure, cwd=cwd, ci=ci,
+            disclosure=disclosure, cwd=cwd, changed_files=changed_files, ci=ci,
         )
     report = build_report(
         store, [], threshold, branch=branch, artifacts=artifacts, external=external,
