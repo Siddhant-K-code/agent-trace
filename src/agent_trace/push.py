@@ -1745,9 +1745,12 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
     *uploaded* is None for a session a ``--metadata-only`` hook streamed:
     neither uploaded nor a failure. Its entry records that, with the
     collector's count, so later runs skip it until the local copy changes.
+    A collector that has fewer events than that count, plus the lines this
+    run sent, lost lines the hooks streamed: a failure.
     """
     entry = ledger_entry(ledger, endpoint, plan.session_id)
     start = entry["confirmed_seq"] if entry else 0
+    streamed_before = (_count(entry.get(STREAMED_COUNT)) or 0) if entry else 0
     record = dict(entry) if entry else {
         "confirmed_seq": 0, "confirmed_count": 0, "confirmed_bytes": 0,
         "meta_sha256": "", "status": SENDING,
@@ -1769,6 +1772,33 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         record.update(status=SENDING, error=exc.code, updated_at=int(time.time()))
         _set_entry(ledger, endpoint, plan.session_id, record)
         return False, f"not uploaded: {exc}"
+    sent = sum(1 for line in plan.lines if line.seq > start)
+    if streamed_before and count < streamed_before + sent:
+        # A receiver stores each line it accepts, a line without seq each
+        # time it is sent, and deletes only a whole session. So the collector
+        # lost lines the hooks streamed, or the session was deleted, and this
+        # machine has no copy of them. This run fails, as for confirmed lines
+        # a collector lost; the next run goes by what the collector has then,
+        # and sends the whole session, all with these rules.
+        record = {
+            "confirmed_seq": 0,
+            "confirmed_count": 0,
+            "confirmed_bytes": 0,
+            "meta_sha256": "",
+            "status": SENDING,
+            "tier": TIER_METADATA,
+            "sanitizer_version": METADATA_RULES_VERSION,
+            "error": "streamed_lost",
+            "updated_at": int(time.time()),
+        }
+        _set_entry(ledger, endpoint, plan.session_id, record)
+        had = f"the {_plural(streamed_before, 'streamed event')} it had"
+        if sent:
+            had += f" plus the {_plural(sent, 'line')} sent in this run"
+        return False, (
+            f"not uploaded: the collector now has {_plural(count, 'event')}, fewer than {had}; "
+            "this machine has no copy of the streamed lines to send again"
+        )
     if plan.count == 0 and max_seq == 0 and count > 0:
         # Lines a --metadata-only hook streamed: they have no seq, and a hook
         # that streams writes no event lines here. Nothing is left to send,
@@ -1820,7 +1850,6 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
     if earlier:
         record["earlier_rules"] = earlier
     _set_entry(ledger, endpoint, plan.session_id, record)
-    sent = plan.count - sum(1 for line in plan.lines if line.seq <= start)
     return True, f"uploaded: {_plural(plan.count, 'event')} confirmed ({sent} sent in this run)"
 
 

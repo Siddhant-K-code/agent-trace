@@ -852,6 +852,11 @@ class TestCollectorRoundTrip(StreamCase):
         meta.update(fields)
         path.write_text(json.dumps(meta), encoding="utf-8")
 
+    def lose_collector_lines(self, session_id: str, keep: int) -> None:
+        """Keep only the first *keep* lines the collector stored for the session."""
+        path = self.collector.storage / session_id / "events.ndjson"
+        path.write_bytes(b"".join(path.read_bytes().splitlines(keepends=True)[:keep]))
+
     def test_push_after_streaming_names_the_session_and_does_not_fail(self):
         # The hooks wrote no lines, so push has none to send, and the
         # collector's lines have no seq to confirm them by.
@@ -945,6 +950,75 @@ class TestCollectorRoundTrip(StreamCase):
         entry = self.ledger_entry(session_id)
         self.assertEqual((entry["status"], entry["error"]), ("sending", "count_mismatch"))
         self.assertNotIn("streamed_count", entry)
+
+    def test_streamed_lines_the_collector_lost_fail_the_run_that_finds_them(self):
+        session_id = "streamlost000001"
+        self.stream(session_id, ("session-start", "user-prompt", "stop"))
+        self.login_for(session_id)
+        code, out = self.push()
+        self.assertEqual((code, self.ledger_entry(session_id)["streamed_count"]), (0, 3), out)
+        # The collector loses two lines; then the session ends, and its end is streamed.
+        self.lose_collector_lines(session_id, keep=1)
+        self.stream(session_id, ("session-end",), 3)
+        self.assertEqual(self.stored(session_id), (2, 0))
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector now has 2 events, fewer than the 3 streamed "
+                      "events it had; this machine has no copy of the streamed lines to send again\n", out)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 1 not uploaded.\n", out)
+        entry = self.ledger_entry(session_id)
+        self.assertEqual({name: value for name, value in entry.items() if name != "updated_at"}, {
+            "confirmed_seq": 0, "confirmed_count": 0, "confirmed_bytes": 0, "meta_sha256": "",
+            "status": "sending", "tier": "metadata", "sanitizer_version": "1", "error": "streamed_lost"})
+        # This machine has no copy to send: the next run takes what the collector has.
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"  {session_id}  streamed, not confirmable: the collector has 2 events without seq", out)
+        entry = self.ledger_entry(session_id)
+        self.assertEqual(entry["streamed_count"], 2)
+        self.assertNotIn("error", entry)
+
+    def test_a_streamed_session_deleted_at_the_collector_is_not_uploaded_at_zero(self):
+        session_id = "streamdeleted001"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.login_for(session_id)
+        self.assertEqual(self.push()[0], 0)
+        # Deleted there, as DELETE /sessions/<id> would. Here the metadata push
+        # sends changes, with no event line; push's POST /sessions creates it again.
+        shutil.rmtree(self.collector.storage / session_id)
+        self.edit_meta(session_id, ended_at=NOW + 60)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector now has 0 events, fewer than the 2 streamed "
+                      "events it had; this machine has no copy of the streamed lines to send again\n", out)
+        self.assertNotIn("uploaded: 0 events confirmed", out)
+        self.assertEqual(self.ledger_entry(session_id)["error"], "streamed_lost")
+        # The next run: the collector has no events for it, and neither has this machine.
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"  {session_id}  uploaded: 0 events confirmed (0 sent in this run)\n", out)
+        self.assertNotIn("error", self.ledger_entry(session_id))
+
+    def test_lost_streamed_lines_are_counted_with_the_lines_push_sent(self):
+        session_id = "streamlostlocal1"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.login_for(session_id)
+        self.assertEqual(self.push()[0], 0)
+        # The collector loses one of its two lines, and a line is recorded here.
+        self.lose_collector_lines(session_id, keep=1)
+        self.record_locally(session_id, events=("user-prompt",))
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        # It has 2: the line push sent and 1 streamed line, not the 2 streamed lines and it.
+        self.assertEqual(self.stored(session_id), (2, 1))
+        self.assertIn(f"  {session_id}  not uploaded: the collector now has 2 events, fewer than the 2 streamed "
+                      "events it had plus the 1 line sent in this run; this machine has no copy of the streamed "
+                      "lines to send again\n", out)
+        # After that, its streamed line next to a local one is a mismatch, as for any such session.
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 2 events up to seq 1, "
+                      "and this machine has 1 up to seq 1\n", out)
 
     def test_a_streamed_entry_keeps_nothing_of_an_earlier_failed_run(self):
         session_id = "streamafterfail1"

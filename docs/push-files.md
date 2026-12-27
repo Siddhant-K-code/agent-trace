@@ -115,13 +115,14 @@ confirmed does not count at another.
 | `tier` | string | The `upload_tier` the lines were prepared for: `metadata` |
 | `sanitizer_version` | string | The version of the rules that prepared the lines after the ones in `earlier_rules`. For the metadata tier this is the version of push's metadata rules, `1` |
 | `earlier_rules` | array, optional | One object for each earlier version of the rules the session went with, oldest first: `sanitizer_version`, and `up_to_seq`, the `confirmed_seq` when the rules changed |
-| `streamed_count` | integer, optional | Only with `status` `uploaded`: the session has no local event lines, and the collector had this many events, none with a `seq`, as [hooks run with `--metadata-only`](commands.md#hook) stream them. `push` cannot confirm those lines, and does not send the session again until the metadata it sends changes or `events.ndjson` gains an event line: a blank line, or a change to a field it leaves out, sends nothing. `confirmed_seq` and `confirmed_count` are `0`. A `push` that does not know this field reads the entry as an uploaded session with no lines, and skips it the same way |
+| `streamed_count` | integer, optional | Only with `status` `uploaded`: the session has no local event lines, and the collector had this many events, none with a `seq`, as [hooks run with `--metadata-only`](commands.md#hook) stream them. `push` cannot confirm those lines, and does not send the session again until the metadata it sends changes or `events.ndjson` gains an event line: a blank line, or a change to a field it leaves out, sends nothing. When the collector then has fewer events than this, plus the lines sent in that run, the run fails with `streamed_lost`. `confirmed_seq` and `confirmed_count` are `0`. A `push` that does not know this field reads the entry as an uploaded session with no lines, and skips it the same way |
 | `updated_at` | integer | When the entry was last written, in Unix seconds |
 | `error` | string, optional | Why the last run did not mark the session `uploaded`: a [public code](collector-contract.md#codes) the collector answered with, or one of the codes below. No other text from the collector is written |
 
 | Code | Meaning |
 |---|---|
 | `count_mismatch` | The collector's `event_count` or `max_seq` differs from the local file's, for example because it also holds lines without `seq` for the session, because it lost lines, or because the local file got shorter |
+| `streamed_lost` | The collector has fewer events than the `streamed_count` an earlier run recorded, plus the lines sent in this run: it lost lines the hooks streamed, or the session was deleted there. This machine has no copy of them, so `confirmed_seq`, `confirmed_count` and `confirmed_bytes` go back to `0` and `meta_sha256` to `""`, and the next run records what the collector has then |
 | `refused` | The collector refused a line with a code other than `internal_error`, or without listing which line |
 | `connection_reset` | The collector closed the connection on a one-line batch, maybe one over its body limit |
 | `payload_too_large` | A one-line batch is over the collector's body limit |

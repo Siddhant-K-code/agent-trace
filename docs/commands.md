@@ -1657,6 +1657,19 @@ its metadata and reads its counts once more. A session with local event
 lines that the collector also has streamed lines for is never confirmed: its
 count is higher, and it is not uploaded.
 
+When the collector then has fewer events than `streamed_count`, plus the
+lines `push` sent in that run, it lost lines the hooks streamed, or the
+session was deleted there. A collector stores every line it accepts, and
+deletes only whole sessions (see the [collector
+contract](collector-contract.md#delete-sessions)). `push` names the session
+(`not uploaded: the collector now has 2 events, fewer than the 3 streamed
+events it had; this machine has no copy of the streamed lines to send
+again`), and the run fails, as it does when a collector lost lines `push`
+confirmed. This machine has no copy to send, so the next run goes by what the
+collector has then: it records the session as streamed with the new count,
+or as uploaded with no events. Lines the hooks streamed in between count
+toward what the collector has, so a loss they make up for goes unseen.
+
 **`--dry-run`** prints the endpoint and where it came from, why a push would
 stop if it would, the tier, each session with the lines and bytes that would
 leave, the values left out or replaced by field, and the sessions left out.
