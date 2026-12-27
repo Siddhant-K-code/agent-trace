@@ -483,13 +483,33 @@ def _omit_value(value: object) -> object:
     return "[OMITTED]"
 
 
-def metadata_tier_meta(meta: SessionMeta, omitted: Counter) -> dict:
+def meta_as_written(store: TraceStore, session_id: str) -> dict:
+    """Return the object in the session's meta.json as written, or raise _Unreadable.
+
+    The store loads ``parent_session_id`` through ``str()``, so an object, a
+    list, a number or a bool there comes back as its repr. metadata_tier_meta
+    checks each text field against this, so only a string meta.json holds goes.
+    """
+    try:
+        path = store._session_file(session_id, "meta.json", "session metadata")
+        # Read as the store reads it, so the same string compares equal.
+        written = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError) as exc:
+        raise _Unreadable(f"meta.json cannot be read: {inert(exc)}") from None
+    if not isinstance(written, dict):
+        raise _Unreadable("meta.json is not a JSON object")
+    return written
+
+
+def metadata_tier_meta(meta: SessionMeta, omitted: Counter, written: dict | None = None) -> dict:
     """Return the session metadata the metadata tier sends, without contract fields.
 
     The fields in KEPT_META_FIELDS go as they are, without the empty ones
     ``SessionMeta.to_json`` leaves out too, when they have their type: a
     string, a count, a bool for ``redacted``, and a finite number >= 0 for
     the times and the duration. One of another type, or NaN, is left out.
+    With *written*, meta.json as written (meta_as_written), a text field goes
+    only when meta.json holds that same string; push always passes it.
     ``command``, ``tickets``, ``team``, ``workspace_id`` and fields this
     version does not know are left out. In ``attribution``, every string but
     ``agent_provider`` and ``agent_version`` becomes ``[OMITTED]``, and NaN
@@ -502,7 +522,7 @@ def metadata_tier_meta(meta: SessionMeta, omitted: Counter) -> dict:
         if value is None or value == "" or value == 0:
             continue
         if name in _TEXT_META:
-            usable = isinstance(value, str)
+            usable = isinstance(value, str) and (written is None or written.get(name) == value)
         elif name in _COUNT_META:
             usable = not isinstance(value, bool) and usable_count(value) == value
         elif name == "redacted":
@@ -678,8 +698,9 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
     if not _CONTRACT_SESSION_ID.fullmatch(session_id):
         raise _Unreadable("its ID is not one the collector contract accepts")
     omitted: Counter = Counter()
-    body = metadata_tier_meta(meta, omitted)
-    tenant_id = meta.tenant_id if isinstance(meta.tenant_id, str) else ""
+    body = metadata_tier_meta(meta, omitted, meta_as_written(store, session_id))
+    # Each line names the session's tenant as the body sends it, or none.
+    tenant_id = body.get("tenant_id", "")
     lines: list[Line] = []
     chain = ChainVerifier()
     size = 0
@@ -1446,7 +1467,11 @@ def _unchanged(store: TraceStore, meta: SessionMeta, entry: dict) -> bool:
         return False
     if entry["tier"] != TIER_METADATA or entry["sanitizer_version"] != METADATA_RULES_VERSION:
         return True
-    return _meta_digest(metadata_tier_meta(meta, Counter())) == entry["meta_sha256"]
+    try:
+        written = meta_as_written(store, meta.session_id)
+    except _Unreadable:
+        return False
+    return _meta_digest(metadata_tier_meta(meta, Counter(), written)) == entry["meta_sha256"]
 
 
 def _plural(count: int, word: str) -> str:

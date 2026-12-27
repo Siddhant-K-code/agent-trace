@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -1543,6 +1544,81 @@ class TestMetadataTier(PushCase):
         body = push.metadata_tier_meta(meta, push.Counter())
         self.assertNotIn(MARKER, json.dumps(body))
         self.assertEqual(body["started_at"], NOW)
+
+    def test_a_text_field_goes_only_as_the_string_meta_json_holds(self):
+        # The store loads parent_session_id through str(), so an object there
+        # came back as its repr. Each field is checked against meta.json as written.
+        number = 7357001
+        odd = (("dict", {"k": MARKER}), ("list", [MARKER]), ("number", number), ("bool", True))
+        sessions = {}
+        for name in sorted(push._TEXT_META):
+            for kind, value in odd:
+                session_id = f"sess-odd-{len(sessions):02d}"
+                self.make_session(session_id, 2)
+                path = self.traces / session_id / "meta.json"
+                document = json.loads(path.read_text(encoding="utf-8"))
+                document[name] = value
+                path.write_text(json.dumps(document), encoding="utf-8")
+                sessions[session_id] = name
+        # The other kept fields, through the same store reads.
+        for name in sorted(set(push.KEPT_META_FIELDS) - push._TEXT_META):
+            session_id = f"sess-odd-{len(sessions):02d}"
+            self.make_session(session_id, 2)
+            path = self.traces / session_id / "meta.json"
+            document = json.loads(path.read_text(encoding="utf-8"))
+            document[name] = {"k": MARKER}
+            path.write_text(json.dumps(document), encoding="utf-8")
+            sessions[session_id] = name
+        proxy, port, storage = self.proxied(forward)
+        with no_network():
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0, err)
+        counts = dict(re.findall(r"^  ([a-z_]+) +(\d+)$", out, re.M))
+        for name in push._TEXT_META - {"session_id"}:
+            self.assertEqual(counts.get(name), "4", name)
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        wire = b"".join(seen.body for seen in proxy.seen)
+        self.assertNotIn(MARKER.encode(), wire)
+        self.assertNotIn(str(number).encode(), wire)
+        for path in storage.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(MARKER.encode(), path.read_bytes(), path)
+        bodies = {}
+        for seen in proxy.seen:
+            if seen.method == "POST" and seen.path.endswith("/sessions"):
+                body = json.loads(seen.body)
+                bodies.setdefault(body["session_id"], []).append(body)
+        for session_id, name in sessions.items():
+            with self.subTest(session=session_id, field=name):
+                if name == "session_id":
+                    # A session_id that is not this session's ID is no session the store lists.
+                    self.assertNotIn(session_id, bodies)
+                    continue
+                # Each session still goes, without the field.
+                self.assertTrue(bodies.get(session_id))
+                for body in bodies[session_id]:
+                    self.assertNotIn(name, body)
+                if name in push._TEXT_META:
+                    # The collector fills in started_at of its own; it has no text field of its own.
+                    self.assertNotIn(name, stored_meta(port, session_id))
+                self.assertEqual(self.entry(proxy.url, session_id)["status"], push.UPLOADED)
+        # Each is up to date on the next run, without reading events.ndjson
+        # again: the digest in the ledger is of what was sent.
+        planned, real_plan = [], push.plan_session
+        with no_network(), mock.patch.object(
+                push, "plan_session", lambda store, meta, project: planned.append(meta.session_id)
+                or real_plan(store, meta, project)):
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Would send 0 sessions, 0 event lines, 0 bytes in all.", out)
+        self.assertEqual(planned, [])
+        # A line names no tenant the session body would leave out.
+        meta = self.store.load_meta("sess-odd-00")
+        meta.tenant_id = f"t-{MARKER}"
+        plan = push.plan_session(self.store, meta, self.project)
+        self.assertNotIn("tenant_id", plan.body)
+        self.assertNotIn(MARKER, "".join(line.text for line in plan.lines))
 
     def test_kept_session_fields_keep_their_own_types(self):
         meta = SessionMeta(session_id="sess-0001", started_at=NOW, ended_at=NOW + 5, tenant_id="t1",

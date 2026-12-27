@@ -1440,7 +1440,11 @@ counted apart.
   its own type: a string for the IDs, `agent_name`, `tenant_id` and
   `trace_flags`, a whole number for the counts and `depth`, `true` or `false`
   for `redacted`, and a finite number for the times and the duration. A
-  value of another type, or NaN, is left out. In
+  value of another type, or NaN, is left out. A text field goes only when
+  `meta.json` holds that string as written: an object, a list, a number or
+  a bool there is left out, even under `parent_session_id`, which the store
+  reads as text. Event lines name the session's `tenant_id` only when the
+  session body does. In
   `attribution`, `agent_provider` and `agent_version` go as recorded when
   they are strings, and every other value goes by the rule below: the working
   directory, the OS user and the git author become `[OMITTED]`, and a number
