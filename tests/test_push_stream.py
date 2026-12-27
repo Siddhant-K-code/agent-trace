@@ -1033,6 +1033,34 @@ class TestCollectorRoundTrip(StreamCase):
                       "has 2 up to seq 2; the next run sends the whole session again\n", out)
         self.assertEqual(self.ledger_entry(session_id)["error"], "count_mismatch")
 
+    def test_lost_streamed_lines_are_found_in_an_entry_an_earlier_push_left_sending(self):
+        # #972's push does not know streamed_count. When a streamed session
+        # changes, it fails it as a count_mismatch, updating only status, error
+        # and updated_at: the entry is sending, and keeps streamed_count.
+        lost, kept = "streamlostold001", "streamkeptold001"
+        for session_id in (lost, kept):
+            self.stream(session_id, ("session-start", "user-prompt", "stop"))
+        self.login_for(lost, kept)
+        self.assertEqual(self.push()[0], 0)
+        for session_id in (lost, kept):
+            self.stream(session_id, ("session-end",), 3)
+        path = self.traces / push.LEDGER_FILE
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        for entry in ledger["endpoints"][self.collector.url]["sessions"].values():
+            entry.update(status="sending", error="count_mismatch", updated_at=int(NOW))
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+        self.assertEqual(self.ledger_entry(lost)["streamed_count"], 3)
+        self.lose_collector_lines(lost, keep=1)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {lost}  not uploaded: the collector now has 1 event, fewer than the 3 streamed events "
+                      "it had; this machine has no copy of the streamed lines to send again\n", out)
+        self.assertEqual(self.ledger_entry(lost)["error"], "streamed_lost")
+        # With all its lines still there, the same entry is a streamed session.
+        self.assertIn(f"  {kept}  streamed, not confirmable: the collector has 4 events without seq", out)
+        self.assertEqual(self.ledger_entry(kept)["streamed_count"], 4)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 1 not uploaded, 1 streamed.\n", out)
+
     def test_a_streamed_entry_keeps_nothing_of_an_earlier_failed_run(self):
         session_id = "streamafterfail1"
         self.stream(session_id, ("session-start", "user-prompt"))
