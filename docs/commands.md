@@ -1632,9 +1632,19 @@ follows a redirect, sends `Agent-Strace-Contract: 1`, and uses no proxy for an
 
 `agent-strace server` stores the [contract session
 fields](collector-contract.md#what-agent-strace-server-implements) only when it
-creates a session, so it keeps `local_chain_ok` from the first upload. Lines
-the hooks stream to the same collector with `AGENT_STRACE_ENDPOINT` have no
-`seq`, so a session with both is never confirmed: its count is higher.
+creates a session, so it keeps `local_chain_ok` from the first upload.
+
+**After the hooks streamed a session.** Lines the hooks stream to the same
+collector with `AGENT_STRACE_ENDPOINT` have no `seq`, and a hook that streams
+writes no event lines, so `push` has none of them to send or to confirm the
+collector's copy by. It posts the session's metadata and reads its counts, as
+for any session it sends. When this machine has no event lines for the
+session and the collector has events with a `max_seq` of `0`, `push` names
+the session on each run (`streamed, not confirmable: the collector has 8
+events without seq, and this machine has none`) and counts it in the `Done:`
+line as streamed. It is not a failure, and its ledger entry is left as it
+was. A session with local event lines that the collector also has streamed
+lines for is never confirmed: its count is higher, and it is not uploaded.
 
 **`--dry-run`** prints the endpoint and where it came from, why a push would
 stop if it would, the tier, each session with the lines and bytes that would
@@ -1651,7 +1661,7 @@ sent, on your own terminal.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every session that can go is uploaded or up to date, or the dry run printed |
+| `0` | Every session that can go is uploaded, up to date or streamed, or the dry run printed |
 | `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, another `push` running on the store, or a ledger of another version |
 | `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or `--show` without `--dry-run` |
 | `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger |
@@ -2002,6 +2012,9 @@ lines, as with any collector.
   and an event with no usable timestamp or `event_id`, or that names another
   session or another tenant than its session's, which the store would not
   write.
+
+A later `push` has none of a streamed session's lines to send: it names the
+session as streamed, and does not count it as a failure. See [`push`](#push).
 
 Without `--metadata-only`, the hooks send each event and the session metadata
 as recorded, after secret redaction unless it is turned off.

@@ -1712,8 +1712,12 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
     return 0
 
 
-def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str) -> tuple[bool, str]:
-    """Upload one session and record the result in *ledger*. Return (uploaded, message)."""
+def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str) -> tuple[bool | None, str]:
+    """Upload one session and record the result in *ledger*. Return (uploaded, message).
+
+    *uploaded* is None for a session a ``--metadata-only`` hook streamed:
+    neither uploaded nor a failure, and its ledger entry is left as it was.
+    """
     entry = ledger_entry(ledger, endpoint, plan.session_id)
     start = entry["confirmed_seq"] if entry else 0
     record = dict(entry) if entry else {
@@ -1735,6 +1739,14 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         record.update(status=SENDING, error=exc.code, updated_at=int(time.time()))
         _set_entry(ledger, endpoint, plan.session_id, record)
         return False, f"not uploaded: {exc}"
+    if plan.count == 0 and max_seq == 0 and count > 0:
+        # Lines a --metadata-only hook streamed: they have no seq, and a hook
+        # that streams writes no event lines here. Nothing is left to send,
+        # and nothing here can confirm them, so the ledger is left as it was.
+        return None, (
+            f"streamed, not confirmable: the collector has {_plural(count, 'event')} without seq, "
+            "and this machine has none"
+        )
     if (count, max_seq) != (plan.count, plan.max_seq):
         record.update(status=SENDING, error="count_mismatch", updated_at=int(time.time()))
         # Fewer than this machine has: the collector lost lines it confirmed
@@ -1806,12 +1818,13 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
             out.write(f"Pushing to {inert(settings.endpoint)} (metadata tier).\n")
             clock = clock or Clock()
             uploader = Uploader(Client(settings.endpoint, settings.key, opener, clock), clock, err)
-            uploaded = failed = 0
+            uploaded = failed = streamed = 0
             for plan in plans(store, selection):
                 ok, message = _push_one(uploader, plan, ledger, settings.endpoint)
                 write_ledger(path, ledger)
-                uploaded += ok
-                failed += not ok
+                uploaded += ok is True
+                failed += ok is False
+                streamed += ok is None
                 done.append(f"  {inert(plan.session_id)}  {message}\n")
                 out.write(done[-1])
                 out.flush()
@@ -1819,11 +1832,12 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
                         + len(selection.newer_rules) + len(selection.unknown_rules))
             out.write(
                 f"Done: {uploaded} uploaded, {selection.up_to_date} up to date, "
-                f"{failed + not_sent} not uploaded.\n"
+                f"{failed + not_sent} not uploaded"
+                + (f", {streamed} streamed" if streamed else "") + ".\n"
             )
             _summary_tail(selection, out)
             if (uploader.refused_for_key and uploader.refused_for_key == failed
-                    and not (uploaded or selection.up_to_date or not_sent)):
+                    and not (uploaded or streamed or selection.up_to_date or not_sent)):
                 # Every session in the run got a 403, as with a key that may not send at all.
                 out.write(_REFUSED_EVERY_SESSION)
             return 0 if failed + not_sent == 0 else 1

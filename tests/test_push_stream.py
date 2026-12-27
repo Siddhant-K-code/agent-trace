@@ -34,7 +34,7 @@ try:  # keeps product telemetry off in this process and its children
 except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
-from agent_trace import cli, hooks, push
+from agent_trace import cli, hooks, login, push
 from agent_trace import server as server_module
 from agent_trace.audit import verify_chain, verify_chain_lines
 from agent_trace.models import EventType, SessionMeta, TraceEvent
@@ -727,16 +727,140 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertEqual([body for body in bodies if body["session_id"] == session_id][-1],
                          self.push_body(session_id))
 
-    def test_push_after_streaming_finds_the_streamed_lines_and_does_not_confirm(self):
-        # The hooks wrote no lines, so push has none to send. The collector
-        # has the streamed ones, without seq, so its count is higher.
+    # -- push after streaming ------------------------------------------------
+
+    def login_for(self, *session_ids: str) -> None:
+        """Save push.json for the collector, with the sessions' projects turned on."""
+        store = TraceStore(self.traces, read_only=True)
+        fallback = login.project_fallback(store)
+        projects = {login.session_project(store.load_meta(sid), fallback): {"upload": True} for sid in session_ids}
+        path = self.home / ".agent-strace" / "push.json"
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.write_text(json.dumps({
+            "version": 1, "endpoint": self.collector.url, "key": KEY, "machine_name": "test-machine",
+            "saved_at": int(NOW), "projects": projects,
+        }), encoding="utf-8")
+
+    def push(self) -> tuple[int, str]:
+        args = cli.build_parser().parse_args(["--trace-dir", str(self.traces), "push"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = push.run_push(args)
+        return code, out.getvalue()
+
+    def ledger_entry(self, session_id: str) -> dict | None:
+        ledger = push.read_ledger(self.traces / push.LEDGER_FILE, io.StringIO())
+        return push.ledger_entry(ledger, self.collector.url, session_id)
+
+    def stored(self, session_id: str) -> tuple[int, int]:
+        meta = json.loads(self.collector.get(f"/sessions/{session_id}"))
+        return meta["event_count"], meta["max_seq"]
+
+    def record_locally(self, session_id: str, events=("session-start", "user-prompt")) -> None:
+        with mock.patch.dict(os.environ):
+            os.environ.pop("AGENT_STRACE_ENDPOINT")
+            for step, event in enumerate(events):
+                self.hook(["--metadata-only", event], payload("claude", event, session_id, self.cwd, step))
+
+    def test_push_after_streaming_names_the_session_and_does_not_fail(self):
+        # The hooks wrote no lines, so push has none to send, and the
+        # collector's lines have no seq to confirm them by.
         session_id = "streamthenpush01"
+        child = child_of(session_id)
         self.run_session("claude", session_id)
-        stored = json.loads(self.collector.get(f"/sessions/{session_id}"))
-        self.assertGreater(stored["event_count"], 0)
-        plan = push.plan_session(TraceStore(self.traces, read_only=True),
-                                 TraceStore(self.traces, read_only=True).load_meta(session_id), "project")
-        self.assertEqual((plan.count, plan.max_seq), (0, 0))
+        before = {sid: self.stored(sid) for sid in (session_id, child)}
+        self.assertEqual([seq for _count, seq in before.values()], [0, 0])
+        self.login_for(session_id, child)
+        for _run in range(2):
+            code, out = self.push()
+            self.assertEqual(code, 0, out)
+            for sid in (session_id, child):
+                self.assertEqual(out.count(f"  {sid}  "), 1, out)
+                self.assertIn(
+                    f"  {sid}  streamed, not confirmable: the collector has {push._plural(before[sid][0], 'event')} "
+                    "without seq, and this machine has none\n", out)
+            self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 2 streamed.\n", out)
+            self.assertNotIn(push._REFUSED_EVERY_SESSION, out)
+            # Nothing confirmed, so nothing in the ledger, and no line sent.
+            self.assertEqual([self.ledger_entry(sid) for sid in (session_id, child)], [None, None])
+            self.assertEqual({sid: self.stored(sid) for sid in (session_id, child)}, before)
+
+    def test_push_of_a_session_with_local_lines_and_streamed_ones_still_fails(self):
+        session_id = "localthenstream1"
+        self.record_locally(session_id)
+        # The same session, streamed to the collector after that.
+        self.hook(["--metadata-only", "stop"], payload("claude", "stop", session_id, self.cwd, 9))
+        self.assertEqual(self.stored(session_id), (1, 0))
+        self.login_for(session_id)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 2, "
+                      "and this machine has 2 up to seq 2\n", out)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 1 not uploaded.\n", out)
+        self.assertNotIn("streamed", out)
+        self.assertEqual(self.ledger_entry(session_id)["error"], "count_mismatch")
+
+    def test_push_of_a_session_with_local_lines_fails_whatever_seq_the_collector_reports(self):
+        # A collector that reports no seq for the lines push sent: with local
+        # lines, counts that do not match are a failure, never "streamed".
+        session_id = "localnoseq000001"
+        self.record_locally(session_id)
+        self.login_for(session_id)
+        with mock.patch.object(push.Uploader, "counts", lambda uploader, sid: (3, 0)):
+            code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 0, "
+                      "and this machine has 2 up to seq 2", out)
+        self.assertNotIn("streamed", out)
+
+    def test_push_of_a_session_whose_collector_lines_have_seq_still_fails(self):
+        # No local lines, but the collector's have seq: they came from push,
+        # not from a hook that streamed, so the counts not matching is a failure.
+        session_id = "pushedthencut001"
+        self.record_locally(session_id)
+        self.login_for(session_id)
+        code, out = self.push()
+        self.assertEqual((code, self.stored(session_id)), (0, (2, 2)), out)
+        (self.traces / session_id / "events.ndjson").write_bytes(b"")
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 2 events up to seq 2, "
+                      "and this machine has 0 up to seq 0\n", out)
+        self.assertNotIn("streamed", out)
+
+    def test_a_streamed_session_is_not_a_403_to_every_session(self):
+        # One session gets a 403 and the other was streamed: the collector
+        # took the streamed one's metadata, so the run does not say every
+        # session got a 403. Alone, the 403 session does.
+        streamed = "streamplus403001"
+        for step, event in enumerate(("session-start", "user-prompt")):
+            self.hook(["--metadata-only", event], payload("claude", event, streamed, self.cwd, step))
+        refused = "refused403000001"
+        store = TraceStore(self.traces, redact=True)
+        store.create_session(SessionMeta(session_id=refused, started_at=NOW, agent_name="claude-code",
+                                         attribution={"working_dir": str(self.root / "other")}, tenant_id=""))
+        store.append_events(refused, [TraceEvent(event_type=EventType.USER_PROMPT, timestamp=NOW,
+                                                 session_id=refused, tenant_id="", data={"prompt": "hi"})])
+        real = push.Uploader.upload
+
+        def upload(uploader, plan, start_seq):
+            if plan.session_id == refused:
+                uploader.refused_for_key += 1
+                raise push._SessionFailed("forbidden", "the collector refused this session for this key: HTTP 403")
+            return real(uploader, plan, start_seq)
+
+        with mock.patch.object(push.Uploader, "upload", upload):
+            self.login_for(refused)
+            code, out = self.push()
+            self.assertEqual(code, 1, out)
+            self.assertIn(push._REFUSED_EVERY_SESSION, out)
+            self.login_for(refused, streamed)
+            code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {streamed}  streamed, not confirmable", out)
+        self.assertIn(f"  {refused}  not uploaded: the collector refused this session for this key", out)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 1 not uploaded, 1 streamed.\n", out)
+        self.assertNotIn(push._REFUSED_EVERY_SESSION, out)
 
 
 # ---------------------------------------------------------------------------
