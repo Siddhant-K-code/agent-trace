@@ -1796,7 +1796,7 @@ class TestOptionalRefusals(unittest.TestCase):
             ("x" * 256, False), ("x" * 257, True), ("x" * 256 + " ", True),
             # Code points, not UTF-16 code units: U+1F600 is one.
             ("\U0001f600" * 256, False), ("\U0001f600" * 257, True),
-            ("", False), (" team ", False), ("téam", False),
+            ("", False), (" team ", False), ("t\xe9am", False),
             ("te\x1bam", True), ("te\nam", True), ("\x7f", True), ("\x9f", True),
             ("   ", True), ("\u3000", True), ("\x85", True), ("\u00a0\u00a0", True),
             ("\u2028", True),
@@ -2019,6 +2019,28 @@ class TestOptionalRefusals(unittest.TestCase):
             self.section("GET /sessions/<id>", "###"),
         )
 
+    def test_the_manifest_and_readme_say_what_the_section_says(self):
+        readme = " ".join((FIXTURE_DIR.parent / "README.md").read_text(encoding="utf-8").split())
+        rows = dict(re.findall(r"\| `([a-z0-9-]+)` \| (.*?) \|", readme))
+        meanings = MANIFEST["optional_refusals"]
+        for name, words in (
+            ("repeated-name", "in any object"),
+            ("case-variant-name", "only in ASCII letter case"),
+            ("invalid-tenant-id", "more than 256 Unicode code points"),
+            ("invalid-tenant-id", "general category Cc"),
+            ("invalid-tenant-id", "only Unicode White_Space characters"),
+            ("missing-event-field", "without event_id or timestamp"),
+        ):
+            with self.subTest(refusal=name, words=words):
+                self.assertIn(words, meanings[name])
+                self.assertIn(words.replace("event_id", "`event_id`").replace(
+                    "timestamp", "`timestamp`"), rows[name])
+        self.assertIn(
+            "A `POST /events` step sends a valid line before the one with the shape, so a"
+            " receiver must refuse that line, not the batch.",
+            readme,
+        )
+
     def test_docs_still_accept_every_other_unknown_field(self):
         self.assertIn(
             "A field the receiver does not know is accepted; a receiver may keep or drop it."
@@ -2040,7 +2062,12 @@ class TestOptionalRefusals(unittest.TestCase):
                      " gets 400 `_unknown_fields is a reserved key`."),
             (server, "It measures a `tenant_id` after trimming white space from both ends, as"
                      " Python's `str.strip()` does, and stores the trimmed value."),
-            (server, "so `\"x\" * 256 + \" \"` is stored as 256 characters"),
+            (server, "It refuses one that is then empty, has more than 256 Unicode code points or"
+                     " holds a character of Unicode category Cc, so `\"x\" * 256 + \" \"` is"
+                     " stored as 256 Unicode code points"),
+            (server, "has more than 256 Unicode code points or holds a character of Unicode"
+                     " category Cc | `invalid_event` |"),
+            (section, "and refuses U+3000 or U+0085 alone."),
         ):
             with self.subTest(words=words[:50]):
                 self.assertIn(words, doc)
@@ -2092,6 +2119,12 @@ class TestFixtureFiles(unittest.TestCase):
         )
         self.assertEqual(everything, sorted(["manifest.json", *fixture_paths()]))
         self.assertEqual(len(set(fixture_paths())), len(fixture_paths()))
+
+    def test_this_file_holds_only_ascii(self):
+        # So no invisible character, such as U+202E or U+2028, hides in a
+        # string: each non-ASCII character is written as an escape.
+        text = Path(__file__).read_text(encoding="utf-8")
+        self.assertEqual([char for char in text if ord(char) > 127], [])
 
     def test_a_runner_without_outcomes_can_run_every_fixture_in_fixtures(self):
         # A v1 runner written before outcomes reads only fixtures, so none of
