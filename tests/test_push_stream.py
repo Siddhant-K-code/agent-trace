@@ -930,6 +930,19 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertEqual((entry["status"], entry["error"]), ("sending", "count_mismatch"))
         self.assertNotIn("streamed_count", entry)
 
+    def test_a_session_without_events_anywhere_is_uploaded_not_streamed(self):
+        # No local lines and none at the collector: the counts match, at 0.
+        session_id = "emptyeverywhere1"
+        TraceStore(self.traces, redact=True).create_session(SessionMeta(
+            session_id=session_id, started_at=NOW, agent_name="claude-code",
+            attribution={"working_dir": str(self.cwd)}, tenant_id=""))
+        self.login_for(session_id)
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"  {session_id}  uploaded: 0 events confirmed", out)
+        self.assertIn("Done: 1 uploaded, 0 up to date, 0 not uploaded.\n", out)
+        self.assertNotIn("streamed_count", self.ledger_entry(session_id))
+
     def test_only_a_count_above_zero_marks_an_uploaded_entry_streamed(self):
         for value, counts in ((3, (0, 1)), (0, (1, 0)), (True, (1, 0)), ("3", (1, 0)), (-1, (1, 0)), (None, (1, 0))):
             with self.subTest(streamed_count=value):
