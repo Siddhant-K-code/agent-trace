@@ -9,6 +9,7 @@ Rules applied:
   - Hostnames (from socket.gethostname()) → <hostname>
   - Email addresses → <email>
   - OS username (from os.getlogin / env) → <user>
+  - The identity recorded in the session's attribution → the same markers
   - Custom regex patterns from .agent-strace/anonymize.yaml
 
 Usage:
@@ -85,8 +86,53 @@ class AnonymizationResult:
         self.rules_applied[description] = self.rules_applied.get(description, 0) + count
 
 
-def _build_builtin_rules() -> list[AnonymizationRule]:
-    """Build the default set of anonymization rules from the current environment."""
+# How each recorded identity field is replaced. Every other field is a user.
+_IDENTITY_MARKERS = {
+    "hostname": ("<hostname>", "hostname"),
+    "git_author_email": ("<email>", "email addresses"),
+}
+_USER_MARKER = ("<user>", "username")
+# A recorded or local value such as "user" must not match inside a marker.
+_NOT_A_MARKER = r"(?!(?<=<)(?:user|hostname|email)>)"
+
+
+def _build_recorded_rules(attribution: Any) -> list[AnonymizationRule]:
+    """Build rules from the identity a session recorded about itself."""
+    if not isinstance(attribution, dict):
+        return []
+    recorded = [
+        (key, value) for key in ATTRIBUTION_IDENTITY_FIELDS
+        if isinstance(value := attribution.get(key), str) and value.strip()
+    ]
+    rules: list[AnonymizationRule] = []
+    for key, value in recorded:
+        if key == "os_user":
+            rules.append(AnonymizationRule(
+                pattern=re.compile(
+                    r"(?<!\w)/(?:Users|home)/" + re.escape(value) + r"(?![\w.\-])"
+                ),
+                replacement="~",
+                description="home directory paths",
+            ))
+    # Longest first: "alice-mbp" is replaced before "alice".
+    for key, value in sorted(recorded, key=lambda item: -len(item[1])):
+        if len(value) < 3:
+            continue
+        marker, description = _IDENTITY_MARKERS.get(key, _USER_MARKER)
+        rules.append(AnonymizationRule(
+            pattern=re.compile(
+                _NOT_A_MARKER + r"(?<!\w)" + re.escape(value) + r"(?!\w)",
+                re.IGNORECASE if key == "hostname" else 0,
+            ),
+            replacement=marker,
+            description=description,
+        ))
+    return rules
+
+
+def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
+    """Build the default rules from the current environment and *attribution*,
+    the identity recorded in the session."""
     rules: list[AnonymizationRule] = []
 
     # Home directory paths
@@ -108,11 +154,15 @@ def _build_builtin_rules() -> list[AnonymizationRule]:
         description="email addresses",
     ))
 
+    # Before the hostname and username rules, which can match a part of a
+    # recorded value.
+    rules += _build_recorded_rules(attribution)
+
     # Hostname
     hostname = _get_hostname()
     if hostname:
         rules.append(AnonymizationRule(
-            pattern=re.compile(re.escape(hostname)),
+            pattern=re.compile(_NOT_A_MARKER + re.escape(hostname)),
             replacement="<hostname>",
             description="hostname",
         ))
@@ -122,7 +172,7 @@ def _build_builtin_rules() -> list[AnonymizationRule]:
     if username and len(username) >= 3:
         # Only replace when it looks like a standalone word to avoid false positives
         rules.append(AnonymizationRule(
-            pattern=re.compile(r"\b" + re.escape(username) + r"\b"),
+            pattern=re.compile(_NOT_A_MARKER + r"\b" + re.escape(username) + r"\b"),
             replacement="<user>",
             description="username",
         ))
@@ -270,7 +320,8 @@ def anonymize_session(
     Returns (anonymized_events, result_summary). Original store is unchanged.
     """
     events = store.load_events(session_id)
-    rules = _build_builtin_rules() + _load_custom_rules(custom_config)
+    attribution = store.load_meta(session_id).attribution
+    rules = _build_builtin_rules(attribution) + _load_custom_rules(custom_config)
     result = AnonymizationResult()
     anonymized = [anonymize_event(ev, rules, result) for ev in events]
     return anonymized, result
@@ -290,21 +341,16 @@ def anonymize_meta(
     """
     meta = json.loads(store.load_meta(session_id).to_json())
     attribution = meta.get("attribution")
+    rules = _build_builtin_rules(attribution) + _load_custom_rules(custom_config)
     markers: dict[str, str] = {}
     if isinstance(attribution, dict):
         for key in ATTRIBUTION_IDENTITY_FIELDS:
             if attribution.get(key):
-                if key == "hostname":
-                    marker, description = "<hostname>", "hostname"
-                elif key == "git_author_email":
-                    marker, description = "<email>", "email addresses"
-                else:
-                    marker, description = "<user>", "username"
+                marker, description = _IDENTITY_MARKERS.get(key, _USER_MARKER)
                 # No rule matches None, and the key keeps its place.
                 attribution[key] = None
                 markers[key] = marker
                 result.record(description)
-    rules = _build_builtin_rules() + _load_custom_rules(custom_config)
     meta = _anonymize_value(meta, rules, result)
     # Set the markers after the rules, so no rule matches inside one.
     if markers:

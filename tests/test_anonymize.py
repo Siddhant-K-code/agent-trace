@@ -423,6 +423,13 @@ class TestCmdAnonymizeExport(unittest.TestCase):
         }
         meta = SessionMeta(attribution=original)
         store.create_session(meta)
+        store.append_event(meta.session_id, TraceEvent(
+            event_type=EventType.USER_PROMPT,
+            session_id=meta.session_id,
+            data={"prompt": " ".join(
+                value for key, value in original.items() if key != "agent_provider"
+            )},
+        ))
         output = os.path.join(tmpdir, "anon.json")
         args = self._make_args(store, meta.session_id, output=output)
         with patch("agent_trace.anonymize._get_username", return_value="local-user"), \
@@ -448,10 +455,109 @@ class TestCmdAnonymizeExport(unittest.TestCase):
             "hostname": "<hostname>",
             "agent_provider": "codex",
         })
-        self.assertIn("5 username", summary.getvalue())
-        self.assertIn("1 email addresses", summary.getvalue())
-        self.assertIn("1 hostname", summary.getvalue())
+        self.assertIn("10 username", summary.getvalue())
+        self.assertIn("2 email addresses", summary.getvalue())
+        self.assertIn("2 hostname", summary.getvalue())
         self.assertEqual(store.load_meta(meta.session_id).attribution, original)
+
+    def _export_alice(self, prompt: str, *, local: tuple[str, str, str], **identity) -> tuple[str, dict]:
+        """Export a session of alice on a machine with *local* home, user and host."""
+        store, tmpdir = _make_store()
+        attribution = {
+            "git_author": "Alice Example",
+            "git_author_email": "alice@corp.example",
+            "os_user": "alice",
+            "hostname": "alice-mbp",
+            "working_dir": "/Users/alice/work/app",
+            **identity,
+        }
+        meta = SessionMeta(attribution=attribution, command="claude --cwd /Users/alice/work/app")
+        store.create_session(meta)
+        for event_type, data in (
+            (EventType.SESSION_START, {"cwd": "/Users/alice/work/app"}),
+            (EventType.USER_PROMPT, {"prompt": prompt}),
+            (EventType.TOOL_RESULT, {
+                "result": "alice\nALICE-MBP\nAlice Example <alice@corp.example>\nexit_code: 0",
+            }),
+        ):
+            store.append_event(meta.session_id, TraceEvent(
+                event_type=event_type, session_id=meta.session_id, data=data,
+            ))
+        output = os.path.join(tmpdir, "anon.json")
+        home, user, host = local
+        with patch("agent_trace.anonymize._get_home_dir", return_value=home), \
+                patch("agent_trace.anonymize._get_username", return_value=user), \
+                patch("agent_trace.anonymize._get_hostname", return_value=host):
+            args = self._make_args(store, meta.session_id, output=output)
+            self.summary = io.StringIO()
+            self.assertEqual(cmd_anonymize_export(args, out=self.summary), 0)
+        text = Path(output).read_text()
+        return text, json.loads(text)
+
+    def test_recorded_identity_is_replaced_in_event_text_on_any_machine(self):
+        for local in (
+            ("/home/runner", "runner", "ci-host"),
+            ("/Users/alice", "alice", "alice-mbp"),
+            ("/home/alice", "alice", "alice-desktop"),
+        ):
+            with self.subTest(local=local):
+                text, exported = self._export_alice(
+                    "I'm Alice Example (alice) on alice-mbp; fix /Users/alice/work/app/x.py"
+                    " and /home/alice/y.py",
+                    local=local,
+                )
+                self.assertNotIn("alice", text.lower())
+                self.assertNotIn("mbp", text.lower())
+                events = [event["data"] for event in exported["events"]]
+                self.assertEqual(events[0]["cwd"], "~/work/app")
+                self.assertEqual(
+                    events[1]["prompt"],
+                    "I'm <user> (<user>) on <hostname>; fix ~/work/app/x.py and ~/y.py",
+                )
+                self.assertEqual(
+                    events[2]["result"], "<user>\n<hostname>\n<user> <<email>>\nexit_code: 0"
+                )
+                self.assertEqual(exported["meta"]["attribution"]["working_dir"], "~/work/app")
+                self.assertEqual(exported["meta"]["command"], "claude --cwd ~/work/app")
+                self.assertIn("  5 home directory paths\n", self.summary.getvalue())
+
+    def test_recorded_identity_leaves_other_words_alone(self):
+        prompt = "malice alice_x Alicent; al is short; /home/alice2/x"
+        _, exported = self._export_alice(
+            prompt, local=("/home/runner", "runner", "ci-host"), user_id="al",
+        )
+        self.assertEqual(exported["events"][1]["data"]["prompt"], prompt)
+
+    def test_recorded_identity_does_not_match_inside_a_marker(self):
+        _, exported = self._export_alice(
+            "Alice Example (user) on alice-mbp, alice@corp.example",
+            local=("/home/runner", "runner", "ci-host"),
+            os_user="user", user_id="email", actor_id="hostname",
+        )
+        self.assertEqual(
+            exported["events"][1]["data"]["prompt"], "<user> (<user>) on <hostname>, <email>"
+        )
+
+    def test_local_rules_do_not_match_inside_a_recorded_marker(self):
+        for local in (("/home/user", "user", "box"), ("/home/x", "xyz", "hostname")):
+            with self.subTest(local=local):
+                _, exported = self._export_alice(
+                    "I'm Alice Example (alice) on alice-mbp", local=local,
+                )
+                self.assertEqual(
+                    exported["events"][1]["data"]["prompt"], "I'm <user> (<user>) on <hostname>"
+                )
+
+    def test_recorded_identity_edge_values(self):
+        _, exported = self._export_alice(
+            "ALICE wrote it; bob and bobby; Alice (QA) and Alice QA;   .",
+            local=("/home/runner", "runner", "ci-host"),
+            user_id="bob", git_author="Alice (QA)", actor_id="   ",
+        )
+        self.assertEqual(
+            exported["events"][1]["data"]["prompt"],
+            "ALICE wrote it; <user> and bobby; <user> and Alice QA;   .",
+        )
 
     def test_empty_recorded_identity_fields_are_preserved(self):
         store, _ = _make_store()
