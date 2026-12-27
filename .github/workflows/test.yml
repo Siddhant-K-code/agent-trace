@@ -65,11 +65,13 @@ jobs:
     # identity through OpenProcess and GetProcessTimes, and the session
     # seal), and `optimize --apply` reading and writing its target as UTF-8
     # under cp1252, and `export --output` writing its file as UTF-8 with the
-    # csv module's own line endings, and the git capture behind
-    # `setup --code-state`, which the Linux jobs never run
-    # natively. Only these tests run here: the full suite does not yet pass
-    # on Windows (POSIX signals and file modes, CRLF in CLI and report
-    # output, cp1252 stdout).
+    # csv module's own line endings, and the event index that keeps each
+    # (session, seq) once (binary reads, file IDs and mtimes, and the store
+    # lock across processes), and the git capture behind
+    # `setup --code-state`, which the Linux jobs never run natively. Only
+    # these tests run here: the full suite does not yet pass on Windows
+    # (POSIX signals and file modes, CRLF in CLI and report output, cp1252
+    # stdout).
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -102,6 +104,11 @@ jobs:
           tests.test_assignment
           tests.test_store.TestTraceStore
           tests.test_store.TestStoreWriteLock
+          tests.test_store.TestStoredSeq
+          tests.test_store.TestSeqRuns
+          tests.test_store.TestEventIndex
+          tests.test_store.TestAppendEventOnce
+          tests.test_server.TestDuplicateSafeEvents
           tests.test_watch_paths.TestTailFollowsReplacedFile
           tests.test_proxy.StdioProxyLifecycleTest
           tests.test_auto_runner

@@ -8,7 +8,7 @@ API:
     POST /events              Receive a batch of NDJSON events
     POST /sessions            Create or update session metadata
     GET  /sessions            List all sessions (JSON array)
-    GET  /sessions/<id>       Read metadata for a session
+    GET  /sessions/<id>       Read metadata for a session, with event_count and max_seq
     GET  /sessions/<id>/events  Stream events for a session (NDJSON)
     GET  /health              Liveness check
 
@@ -68,10 +68,12 @@ from .models import SessionMeta, TraceEvent, extra_fields, finite_json_dumps, us
 from .store import (
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
+    EventIndex,
     TraceStore,
     DEFAULT_TRACE_DIR,
     RefusedSessionError,
     TenantMismatchError,
+    stored_seq,
     validate_optional_tenant_id,
     validate_session_id,
     validate_stored_id,
@@ -85,6 +87,31 @@ from . import web_dashboard as _wd
 _UPDATABLE_META_FIELDS = frozenset(
     field.name for field in dataclasses.fields(SessionMeta)
 ) - {"session_id", "tenant_id"}
+
+# GET /sessions/<id> computes these from the stored events, so POST /sessions
+# does not store them, and GET /sessions leaves out the ones an older
+# collector stored from a POST /sessions body.
+_COUNT_FIELDS = ("event_count", "max_seq")
+
+
+def _check_event_seq(event: TraceEvent) -> None:
+    """Raise ValueError when a POST /events line has a seq the store cannot use.
+
+    A usable seq is an integer from 1 to 2^53 - 1. A string, 0, a negative
+    number, a float (2.0 included), a boolean and null are not. A line
+    without seq is fine.
+    """
+    fields = extra_fields(event)
+    if "seq" in fields and stored_seq(fields["seq"]) is None:
+        raise ValueError("seq is not an integer from 1 to 2^53 - 1")
+
+
+def _refused_seq_warning(event: TraceEvent) -> str:
+    """Return the stderr line for a refused seq. It never names the value."""
+    return (
+        f"[server] Refused one {event.event_type.value} event "
+        "because its seq is not an integer from 1 to 2^53 - 1.\n"
+    )
 
 
 def _check_session_times(meta: SessionMeta) -> None:
@@ -140,12 +167,13 @@ SESSION_UNREADABLE = "session_unreadable"
 # The public code for each reason a POST /events line is refused, in the
 # order of the contract's table. The answer lists refused lines in
 # "refused", at most REFUSED_LIMIT of them; "errors" counts them all. This
-# server sends every code except invalid_seq: it does not refuse a seq yet.
+# server sends every code.
 INVALID_JSON = "invalid_json"
 NOT_AN_OBJECT = "not_an_object"
 INVALID_SESSION_ID = "invalid_session_id"
 INVALID_DATA = "invalid_data"
 INVALID_TIMESTAMP = "invalid_timestamp"
+INVALID_SEQ = "invalid_seq"
 TENANT_MISMATCH = "tenant_mismatch"
 INVALID_EVENT = "invalid_event"
 INTERNAL_ERROR = "internal_error"
@@ -155,15 +183,13 @@ REFUSAL_CODES = (
     INVALID_SESSION_ID,
     INVALID_DATA,
     INVALID_TIMESTAMP,
-    "invalid_seq",
+    INVALID_SEQ,
     TENANT_MISMATCH,
     INVALID_EVENT,
     SESSION_UNREADABLE,
     INTERNAL_ERROR,
 )
 REFUSED_LIMIT = 100
-# The largest seq the contract allows.
-_MAX_SEQ = 2**53 - 1
 # The JSON white space other than LF. A POST /events line that is empty or
 # holds only these is skipped but keeps its number.
 _BLANK_LINE_CHARS = " \t\r"
@@ -194,9 +220,7 @@ def _listed_seq(value: object) -> int | None:
     so an entry never echoes an invalid seq, which could be text from the
     line.
     """
-    if type(value) is int and 1 <= value <= _MAX_SEQ:
-        return value
-    return None
+    return stored_seq(value)
 
 
 def _unreadable_line(line: str) -> tuple[str, int | None]:
@@ -578,6 +602,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
     # Injected by the server setup
     store: TraceStore
+    _index: EventIndex  # the stored seqs and counts of each session
     _lock: threading.Lock
     _auth_key: str  # empty string = no auth required
     _dashboard: bool = False  # serve web dashboard UI
@@ -1003,6 +1028,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
         if path == "/sessions":
             sessions = self.store.list_sessions()
             data = [json.loads(m.to_json()) for m in sessions]
+            for entry in data:
+                for name in _COUNT_FIELDS:
+                    entry.pop(name, None)
             self._send_json(200, data)
             return
 
@@ -1054,7 +1082,22 @@ class CollectorHandler(BaseHTTPRequestHandler):
                     400, {"error": str(exc)}, code=_stored_session_code(exc)
                 )
                 return
-            self._send_json(200, json.loads(meta.to_json()))
+            try:
+                event_count, max_seq = self.store.stream_counts(session_id, self._index)
+            except ValueError as exc:
+                # events.ndjson is a symlink or not a regular file.
+                self._send_json(400, {"error": str(exc)}, code=SESSION_UNREADABLE)
+                return
+            except OSError as exc:
+                sys.stderr.write(
+                    f"[server] could not read session events "
+                    f"(request {self.request_id()}): {exc}\n"
+                )
+                self._send_json(500, {"error": "the collector could not read the session"})
+                return
+            data = json.loads(meta.to_json())
+            data.update(event_count=event_count, max_seq=max_seq)
+            self._send_json(200, data)
             return
 
         self._send_json(404, {"error": "not found"})
@@ -1093,10 +1136,15 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
         Each line is stored or refused on its own. A line that does not parse,
         has an invalid session ID, has ``data`` that is present but not a
-        JSON object, or has a ``timestamp`` that is not a Unix time in seconds
-        is not stored and counts in ``errors``. An event without ``data`` is
-        stored with an empty object. An event without ``timestamp`` is stored
-        with the current time.
+        JSON object, has a ``timestamp`` that is not a Unix time in seconds,
+        or has a ``seq`` that is not an integer from 1 to 2^53 - 1 is not
+        stored and counts in ``errors``. An event without ``data`` is stored
+        with an empty object. An event without ``timestamp`` is stored with
+        the current time.
+
+        A line whose seq a stored line of its session already has, from an
+        earlier request or earlier in this one, counts as accepted and is not
+        stored again. A line without seq is stored each time it is sent.
 
         When a line is refused, the answer also has ``refused``: the first
         REFUSED_LIMIT refused lines, each with its line number in the body
@@ -1153,6 +1201,11 @@ class CollectorHandler(BaseHTTPRequestHandler):
             sys.stderr.write(refused_timestamp_warning("server", event))
             return INVALID_TIMESTAMP, seq
         try:
+            _check_event_seq(event)
+        except ValueError:
+            sys.stderr.write(_refused_seq_warning(event))
+            return INVALID_SEQ, None
+        try:
             # validate_session_id reads the number 12345 as "12345". The
             # store would create that session, then refuse the event because
             # its session_id is not that string.
@@ -1170,7 +1223,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
                     meta = SessionMeta(tenant_id=event.tenant_id)
                     meta.session_id = session_id
                     self.store.create_session(meta)
-                self.store.append_event(session_id, event)
+                self.store.append_event(session_id, event, index=self._index)
         except OSError as exc:
             # A failure to write is the server's, so the line names the
             # request for the client to quote.
@@ -1231,6 +1284,10 @@ class CollectorHandler(BaseHTTPRequestHandler):
                     meta = SessionMeta.from_json(body.decode("utf-8"))
                     # create_session stores the ID as this validated string.
                     meta.session_id = session_id
+                    # The counts come from the stored events. An update
+                    # ignores them because they are not metadata fields.
+                    for name in _COUNT_FIELDS:
+                        extra_fields(meta).pop(name, None)
                     check_session_meta(meta)
                     _check_session_times(meta)
                     self.store.create_session(meta)
@@ -1258,11 +1315,16 @@ def _make_handler(
     dashboard: bool = False,
     allowed_hosts: Iterable[str] = (),
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    index: EventIndex | None = None,
 ) -> type:
-    """Return a CollectorHandler subclass with store, lock, auth key, dashboard flag, allowed Host names and body limit injected."""
+    """Return a CollectorHandler subclass with store, lock, auth key, dashboard flag, allowed Host names, body limit and event index injected.
+
+    Without *index* the handler gets a new EventIndex of its own.
+    """
     class Handler(CollectorHandler):
         pass
     Handler.store = store
+    Handler._index = index if index is not None else EventIndex()
     Handler._lock = lock
     Handler._auth_key = auth_key
     Handler._dashboard = dashboard

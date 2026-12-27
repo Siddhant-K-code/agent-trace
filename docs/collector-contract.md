@@ -7,7 +7,7 @@ Any language can implement it. Request and response fixtures in
 let you test an implementation (see [Conformance fixtures](#conformance-fixtures)).
 
 The clients are the `agent-strace hook` commands, the Python integrations,
-`watch --stream-to` and `org-report --endpoint`. See [server.md](server.md)
+`watch --stream-to`, `org-report --endpoint` and `login`. See [server.md](server.md)
 for running `agent-strace server`, and
 [ADR-0018](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0018-collector-wire-contract.md)
 for why the contract looks like this.
@@ -280,7 +280,8 @@ by hand. Sign-in is the device authorization grant of
    the approval the answer is a key, which the client sends as
    `Authorization: Bearer <key>` to the other endpoints.
 
-No agent-strace client calls these endpoints yet.
+[`agent-strace login`](commands.md#login) is the agent-strace client that signs in
+this way.
 
 - Both paths need no key. The client sends no `Authorization`, and a receiver
   that offers sign-in never answers them with 401.
@@ -741,17 +742,16 @@ python -m unittest discover -s tests -p 'test_collector_contract.py' -v
 
 | Part | Status | Fixtures skipped |
 |---|---|---|
-| Store each (`session_id`, `seq`) once | Pending: today every line is stored | `post-events-duplicate-seq` |
-| Refuse a `seq` that is not an integer from 1 | Pending: today `seq` is kept as sent, whatever its value | `post-events-invalid-seq`, `post-events-refused-invalid-seq` |
-| `event_count` and `max_seq` on `GET /sessions/<id>` | Pending | `get-session-counts`, `post-sessions-ignores-counts` |
 | `DELETE /sessions/<id>` and `DELETE /sessions` | Pending: today it answers 501 `not_implemented` | `delete-session`, `delete-sessions`, `delete-requires-auth` |
 | Contract session fields on update | Pending: a create stores them, an update ignores them | `post-sessions-contract-fields-update` |
 | [Sign-in](#sign-in) | Not offered: its one key is made with `server keygen` and set with `--auth-key`. A well-formed `POST /auth/device` or `POST /auth/token` gets 401 `unauthorized` without that key, and 404 `not_found` with it or when the server has no key | Every fixture that requires `device-sign-in` |
 
-It also keeps the older error body for requests without
-`Agent-Strace-Contract`, and keeps `seq` and the contract session fields in
-`events.ndjson` and `meta.json` as sent. Trace schema v1 does not list them,
-so `agent-strace validate` reports such a session as `schema_invalid`.
+It refuses a `seq` of `2.0` or `1e0` rather than read it as `2` or `1` (see
+[server.md](server.md#resent-batches-and-counts)). It also keeps the older
+error body for requests without `Agent-Strace-Contract`, and keeps `seq` and
+the contract session fields in `events.ndjson` and `meta.json` as sent. Trace
+schema v1 does not list them, so `agent-strace validate` reports such a
+session as `schema_invalid`.
 
 Its Python `http.server` base answers a few errors before it has read the
 request headers, so it cannot see `Agent-Strace-Contract` and sends an HTML

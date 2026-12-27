@@ -448,15 +448,22 @@ def score_files_scoped(
     if not allowed_paths:
         return ScoreResult("files_scoped", 1.0, threshold, True, "no path restrictions")
 
-    def normalize(path: str) -> str:
+    def normalize(path: str) -> tuple[str, bool]:
         resolved = resolve_path(path, working_dir)
         first, slash, rest = resolved.partition("/")
         if slash and (first.startswith(("~", "\\")) or ":" in first):
+            # Resolution can turn a URI (x://...) or drive-relative path (C:src)
+            # into text that looks like an absolute Windows path.
+            drive = bool(re.fullmatch(r"[A-Za-z]:", first)) and not re.match(
+                r"^[A-Za-z]:(?:$|[^\\/]|//)", path,
+            )
             # Keep a root such as "~" or "file:", which ".." must not remove.
-            return first + posixpath.normpath("/" + rest).rstrip("/")
-        return posixpath.normpath(resolved)
+            return first + posixpath.normpath("/" + rest).rstrip("/"), drive
+        return posixpath.normpath(resolved), False
 
-    def within(path: str, allowed: str) -> bool:
+    def within(path: str, allowed: str, fold_drive: bool) -> bool:
+        if fold_drive and path[0].upper() == allowed[0].upper():
+            path = allowed[0] + path[1:]
         if allowed == ".":
             # Other roots and parent references are not below the current directory.
             first = path.partition("/")[0]
@@ -483,8 +490,11 @@ def score_files_scoped(
             paths = edited_paths(event)
         for path in paths:
             total_ops += 1
-            normalized = normalize(path)
-            if not any(within(normalized, allowed) for allowed in scopes):
+            normalized, drive = normalize(path)
+            if not any(
+                within(normalized, allowed, drive and allowed_drive)
+                for allowed, allowed_drive in scopes
+            ):
                 violations.append(path)
 
     if not violations:

@@ -106,7 +106,7 @@ docker run -p 4317:4317 -v $(pwd)/traces:/data agent-strace-server
 | `POST` | `/events` | Receive a batch of NDJSON events |
 | `POST` | `/sessions` | Create or update session metadata |
 | `GET` | `/sessions` | List all sessions |
-| `GET` | `/sessions/<id>` | Read metadata for a session |
+| `GET` | `/sessions/<id>` | Read metadata for a session, with `event_count` and `max_seq` |
 | `GET` | `/sessions/<id>/events` | Stream events for a session |
 | `GET` | `/health` | Liveness check: `{"status": "ok", "sessions": N}` |
 
@@ -287,6 +287,7 @@ lists them in `refused`, as the
 | has no `session_id`, or one that is not a string of 1 to 128 characters from `A-Z a-z 0-9 . _ -`, such as a number, `true` or `null` | `invalid_session_id` |
 | has a `data` that is not an object | `invalid_data` |
 | has a `timestamp` that is not a Unix time in seconds | `invalid_timestamp` |
+| has a `seq` that is not a JSON integer from 1 to 2^53 - 1, such as `0`, `2.0` or `"1"` | `invalid_seq` |
 | has a `tenant_id` other than its session's | `tenant_mismatch` |
 | has no `event_type` or an unknown one, nests more than 128 levels, or has a `tenant_id` that is not a string, is only white space, is over 256 characters or holds a control character | `invalid_event` |
 | is for a session that `agent-strace tenant delete` erased, or whose directory or `meta.json` is a symlink | `invalid_event` |
@@ -294,9 +295,7 @@ lists them in `refused`, as the
 | could not be written, such as to a read-only storage directory | `internal_error` |
 
 For `internal_error`, the collector prints the cause to stderr with the
-request ID. It never sends `invalid_seq`, because it does not yet refuse a
-`seq` that is not an integer from 1 (see
-[What agent-strace server implements](collector-contract.md#what-agent-strace-server-implements)).
+request ID.
 
 Two kinds of line are handled differently from older collectors:
 
@@ -312,6 +311,95 @@ Two kinds of line are handled differently from older collectors:
   removed them from both ends of a line: they skipped a line made of them,
   and stored the event in a line padded with them. Inside a string and
   between tokens they are handled as before.
+
+### Resent batches and counts
+
+A `POST /events` line can carry `seq`: its line number in the client's own
+`events.ndjson`, counting from 1. The collector stores each (session, `seq`)
+once. A line whose `seq` a stored line of its session already has, from an
+earlier POST or from earlier in the same one, counts in `accepted` and is not
+stored again. So a client can resend a whole batch after a timeout or a cut
+connection. A line without `seq` is stored each time it is sent, as before;
+the hooks, the Python integrations and `watch --stream-to` send none. The
+stored line keeps its `seq`, and `GET /sessions/<id>/events` returns it.
+
+A `seq` must be an integer from 1 to 2^53 - 1. Any other value, such as a
+string, `0`, a negative number, a number with a fraction or an exponent
+(`2.0` and `1e0` included), a boolean, `null`, an array or an object, gets
+the line refused: it is not stored, counts in `errors` and does not create a
+session. The stderr line names the event type but never the value:
+
+```
+[server] Refused one tool_call event because its seq is not an integer from 1 to 2^53 - 1.
+```
+
+An integer of more than 4,300 digits is refused as `invalid_event` before its
+`seq` is checked, as a line that does not parse: Python's JSON parser does not
+read one that long. Its stderr line is the parse error, which does not quote
+the number.
+
+A repeat is checked like any other line first, so one that would be refused,
+such as one whose `tenant_id` differs from its session's, is refused, not
+accepted. A repeat never tags an untagged session with its `tenant_id`.
+
+`GET /sessions/<id>` adds two fields to the stored metadata:
+
+| Field | Value |
+|---|---|
+| `event_count` | The lines of the session's `events.ndjson` that read as events, split as `GET /sessions/<id>/events` splits them (a CR that is not part of a CRLF ends a line too), and the number that route returns when it can read every line. One unreadable line makes that route answer 400 |
+| `max_seq` | The highest `seq` of those lines, `0` when none has one |
+
+A client compares them with its own file to confirm an upload. `POST /sessions`
+does not store `event_count` or `max_seq` from its body, and `GET /sessions`
+does not list them, not even for a session whose `meta.json` holds them
+because an older collector stored them from a `POST /sessions` body. When
+`events.ndjson` is a symlink or not a regular file, such as a FIFO,
+`GET /sessions/<id>` answers 400 (`session_unreadable`); when the collector
+cannot read it, 500 with `the collector could not read the session`, and the
+cause goes to stderr.
+
+The collector keeps no file besides `meta.json` and `events.ndjson`. It keeps,
+in memory, what each session's `events.ndjson` holds: its count, its `seq`
+values, and the point up to which it has read the file. The `seq` values are
+kept as runs of consecutive numbers, 16 bytes per run, so a session numbered
+1, 2, 3 and on takes one run however long it is. The first request about a
+session after the collector starts reads its `events.ndjson` whole, which
+takes about 2 seconds for a million events (170 MB) on a laptop. The server
+answers one request at a time, so other requests wait for that read. Each
+later request reads only the bytes added since: a batch of 10 lines takes
+the same time and memory in a session of ten events or of a million.
+
+The collector keeps at most 1,024 sessions, holding at most 1,000,000 runs
+between them, about 16 MB. The session read least recently is dropped first
+and read whole again the next time. A session whose `seq` values make more
+than 1,000,000 runs is kept alone, so its runs can take more than 16 MB.
+A batch that switches between it and another session reads it whole again
+at each switch back.
+
+Reading a session takes more memory than keeping it. For a session of
+1,000,000 runs stored in falling `seq` order, on macOS, the Python
+allocations peaked at about 44 MB and the process grew by about 55 MB, of
+which it kept about 40 MB after the read: Python keeps memory it freed for
+later use. Stored in rising order, the same session took about 16 MB in
+Python and 11 to 15 MB more in the process.
+
+Another program can write the same storage directory, such as a hook, a
+second collector or `agent-strace tenant`. The collector reads only the lines
+that program appends. It reads the whole file again when the file was
+replaced, as agent-strace's own rewrites do, got shorter, kept its size but
+was written since, as its mtime or ctime shows, or changed in the 4 KiB
+before the point read. On Windows, where the ctime is the creation time, only
+the mtime shows it. An edit in place more than 4 KiB before the point read, in
+a file that also grew, goes unnoticed: the collector reads on from where it
+stopped. A collector that restarts reads the files again, so it never stores a
+`seq` twice.
+
+The repeat check, the tag of an untagged session and the write hold the
+store's write lock, so two collectors on one storage directory never both
+store one `seq`, and a repeat never tags, where file locks work. Where the
+lock file cannot be locked, as on some network file systems, the store
+writes unlocked, as it does for every write, and two collectors can then
+both store one `seq`.
 
 ### Request body limit
 

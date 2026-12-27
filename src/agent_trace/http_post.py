@@ -135,15 +135,19 @@ def parse_header(header: str) -> tuple[str, str]:
     return name, value
 
 
-def _http_opener(*extra: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
+def _http_opener(
+    *extra: urllib.request.BaseHandler, proxies: dict[str, str] | None = None,
+) -> urllib.request.OpenerDirector:
     """Return an opener for http and https URLs with urlopen's proxy and error handlers.
 
     It has no redirect handler unless *extra* adds one. Any other scheme
-    fails with "unknown url type".
+    fails with "unknown url type". *proxies* goes to ProxyHandler: None
+    reads the proxy environment, such as ``http_proxy``, and ``{}`` opens no
+    proxy.
     """
     opener = urllib.request.OpenerDirector()
     handlers: list[urllib.request.BaseHandler] = [
-        urllib.request.ProxyHandler(),
+        urllib.request.ProxyHandler(proxies),
         urllib.request.UnknownHandler(),
         urllib.request.HTTPHandler(),
         urllib.request.HTTPDefaultErrorHandler(),
@@ -157,16 +161,17 @@ def _http_opener(*extra: urllib.request.BaseHandler) -> urllib.request.OpenerDir
     return opener
 
 
-def no_redirect_opener() -> urllib.request.OpenerDirector:
+def no_redirect_opener(*, proxies: dict[str, str] | None = None) -> urllib.request.OpenerDirector:
     """Return an opener for POSTs that never follows a redirect.
 
     urlopen re-sends a POST answered with 301, 302 or 303 as a GET with no
     body, so the data is lost. It keeps every header, so a credential goes
     to the Location URL even on another host. With no redirect handler
     every 3xx raises HTTPError instead. Only http and https URLs can be
-    opened.
+    opened. *proxies* is as for ProxyHandler; the default reads the proxy
+    environment.
     """
-    return _http_opener()
+    return _http_opener(proxies=proxies)
 
 
 def _origin(url: str) -> tuple[str, str, int | None] | None:
