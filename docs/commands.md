@@ -1488,7 +1488,7 @@ counted apart.
 
 `push` adds `upload_tier: "metadata"` to the session, and `local_chain_ok`, the
 result of [`verify`](#verify) on the full lines of `events.ndjson` as `push`
-read them (see
+read them, when it read at least one event line (see
 [Session fields](collector-contract.md#session-fields)). Nothing in the trace
 store changes: `push` reads it and writes only its own ledger.
 
@@ -1639,8 +1639,8 @@ creates a session, so it keeps `local_chain_ok` from the first upload.
 **After the hooks streamed a session.** Lines the hooks stream to the same
 collector with `AGENT_STRACE_ENDPOINT` have no `seq`, and a hook that streams
 writes no event lines, so `push` has none of them to send or to confirm the
-collector's copy by. It posts the session's metadata and reads its counts, as
-for any session it sends. When this machine has no event lines for the
+collector's copy by. It posts the session's metadata, without
+`local_chain_ok`, and reads its counts, as for any session it sends. When this machine has no event lines for the
 session and the collector has events with a `max_seq` of `0`, `push` names
 the session on each run (`streamed, not confirmable: the collector has 8
 events without seq, and this machine has none`) and counts it in the `Done:`

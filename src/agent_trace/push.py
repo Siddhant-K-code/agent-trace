@@ -792,7 +792,11 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
         raise _Unreadable(f"events.ndjson cannot be read: {inert(exc)}") from None
     chain = chain.result()
     meta_sha256 = _meta_digest(body)
-    body = {**body, "upload_tier": TIER_METADATA, "local_chain_ok": chain.ok}
+    body = {**body, "upload_tier": TIER_METADATA}
+    if lines:
+        # With no event lines there is no copy to verify, such as a session a
+        # --metadata-only hook streamed, so no chain result is claimed.
+        body["local_chain_ok"] = chain.ok
     return SessionPlan(
         session_id=session_id,
         project=project,

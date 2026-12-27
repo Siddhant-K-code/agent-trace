@@ -273,12 +273,18 @@ class StreamCase(unittest.TestCase):
         sessions = {session_id for _store, session_id, _event in self.made}
         return {sid: push.plan_session(store, store.load_meta(sid), "project").lines for sid in sessions}
 
-    def push_body(self, session_id: str) -> dict:
-        """Return the body push sends for the session now, less local_chain_ok."""
+    def plan_body(self, session_id: str) -> dict:
+        """Return the body push sends for the session now."""
         store = TraceStore(self.traces, read_only=True)
-        body = push.plan_session(store, store.load_meta(session_id), "project").body
-        self.assertIn("local_chain_ok", body)
-        return {name: value for name, value in body.items() if name != "local_chain_ok"}
+        return push.plan_session(store, store.load_meta(session_id), "project").body
+
+    def push_body(self, session_id: str) -> dict:
+        """Return the body push sends for the session now, less local_chain_ok.
+
+        After local_lines() the session has event lines, and push's body says
+        whether they verify; a streamed body has no lines to say it of.
+        """
+        return {name: value for name, value in self.plan_body(session_id).items() if name != "local_chain_ok"}
 
 
 class Wire:
@@ -294,7 +300,9 @@ class Wire:
         return True
 
     def body(self, body, endpoint):
-        self.bodies.append((body, self.case.push_body(body["session_id"])))
+        # The store has no event lines while the hooks stream, so push's body
+        # for it has no local_chain_ok either: the two are the same.
+        self.bodies.append((body, self.case.plan_body(body["session_id"])))
         return True
 
     @contextlib.contextmanager
@@ -847,6 +855,19 @@ class TestCollectorRoundTrip(StreamCase):
             # Nothing confirmed, so nothing in the ledger, and no line sent.
             self.assertEqual([self.ledger_entry(sid) for sid in (session_id, child)], [None, None])
             self.assertEqual({sid: self.stored(sid) for sid in (session_id, child)}, before)
+
+    def test_push_claims_no_chain_result_for_a_session_without_event_lines(self):
+        store = TraceStore(self.traces, redact=True)
+        for session_id in ("chainempty000001", "chainblank000001", "chainlines000001"):
+            store.create_session(SessionMeta(session_id=session_id, started_at=NOW, tenant_id=""))
+        self.assertNotIn("local_chain_ok", self.plan_body("chainempty000001"))
+        # Blank lines are not event lines.
+        (self.traces / "chainblank000001" / "events.ndjson").write_text("\n \n", encoding="utf-8")
+        self.assertNotIn("local_chain_ok", self.plan_body("chainblank000001"))
+        store.append_event("chainlines000001", TraceEvent(
+            event_type=EventType.USER_PROMPT, timestamp=NOW, session_id="chainlines000001", tenant_id="",
+            data={"prompt": "hi"}))
+        self.assertIs(self.plan_body("chainlines000001")["local_chain_ok"], True)
 
     def test_push_of_a_session_with_local_lines_and_streamed_ones_still_fails(self):
         session_id = "localthenstream1"
