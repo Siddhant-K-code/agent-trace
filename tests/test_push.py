@@ -1,0 +1,1801 @@
+"""Tests for ``agent-strace push`` (src/agent_trace/push.py).
+
+Uploads go to a real ``agent-strace server`` handler in this process. A TCP
+proxy between push and the collector cuts connections and answers for the
+collector, so each test shows what reached the collector and what it stored.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import shutil
+import socket
+import ssl
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from email.message import Message
+from email.utils import formatdate
+from http.server import HTTPServer
+from pathlib import Path
+from unittest import mock
+
+import agent_trace
+from agent_trace import cli, push
+from agent_trace import server as server_module
+from agent_trace.audit import verify_chain
+from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.store import TraceStore
+
+try:
+    from _no_telemetry import without_telemetry  # noqa: F401  (turns telemetry off)
+    from test_collector_contract import CREDENTIAL
+except ImportError:
+    from tests._no_telemetry import without_telemetry  # noqa: F401
+    from tests.test_collector_contract import CREDENTIAL
+
+
+REPO = Path(agent_trace.__file__).resolve().parent.parent.parent
+COMMANDS_DOC = REPO / "docs" / "commands.md"
+FILES_DOC = REPO / "docs" / "push-files.md"
+FIXTURES = REPO / "examples" / "push-files" / "v1"
+SECRET = "SECRET-MARKER-7f3a"
+NOW = 1_800_000_000.0
+
+
+# ---------------------------------------------------------------------------
+# A collector, a proxy and a clock
+# ---------------------------------------------------------------------------
+
+
+def start_collector(test: unittest.TestCase, *, auth_key: str = CREDENTIAL,
+                    max_body_bytes: int | None = None) -> tuple[int, Path]:
+    """Start agent-strace server's handler on a free port; return the port and its storage."""
+    storage = Path(tempfile.mkdtemp(prefix="push-collector-")).resolve()
+    test.addCleanup(shutil.rmtree, storage, ignore_errors=True)
+    kwargs = {"max_body_bytes": max_body_bytes} if max_body_bytes else {}
+    handler = server_module._make_handler(TraceStore(storage), threading.Lock(), auth_key=auth_key, **kwargs)
+
+    class Quiet(handler):
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Quiet)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    test.addCleanup(httpd.server_close)
+    test.addCleanup(httpd.shutdown)
+    return httpd.server_address[1], storage
+
+
+def collector_request(port: int, method: str, path: str, body: bytes | None = None,
+                      content_type: str = "application/json"):
+    headers = {"Authorization": f"Bearer {CREDENTIAL}", "Agent-Strace-Contract": "1"}
+    if body is not None:
+        headers["Content-Type"] = content_type
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=10) as response:
+        return response.status, response.read()
+
+
+def stored_events(port: int, session_id: str) -> list[dict]:
+    _status, body = collector_request(port, "GET", f"/sessions/{session_id}/events")
+    return [json.loads(line) for line in body.decode().splitlines() if line.strip()]
+
+
+def stored_meta(port: int, session_id: str) -> dict:
+    _status, body = collector_request(port, "GET", f"/sessions/{session_id}")
+    return json.loads(body)
+
+
+@dataclass
+class Seen:
+    number: int
+    method: str
+    path: str
+    body: bytes
+
+    def seqs(self) -> list[int]:
+        return [json.loads(line)["seq"] for line in self.body.decode().splitlines() if line.strip()]
+
+
+def http_answer(status: int, document: object, headers: dict | None = None) -> bytes:
+    body = json.dumps(document).encode()
+    reason = {202: "Accepted", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+              413: "Payload Too Large", 429: "Too Many Requests", 500: "Internal Server Error",
+              501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable",
+              504: "Gateway Timeout"}.get(status, "OK")
+    lines = [f"HTTP/1.1 {status} {reason}", "Content-Type: application/json",
+             f"Content-Length: {len(body)}", "X-Request-Id: proxy-answer",
+             "Agent-Strace-Contract: 1", "Connection: close"]
+    lines += [f"{name}: {value}" for name, value in (headers or {}).items()]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+def rewrite_json(response: bytes, change) -> bytes:
+    head, _, body = response.partition(b"\r\n\r\n")
+    document = change(json.loads(body))
+    new = json.dumps(document).encode()
+    head_lines = [line for line in head.split(b"\r\n") if not line.lower().startswith(b"content-length:")]
+    head_lines.append(f"Content-Length: {len(new)}".encode())
+    return b"\r\n".join(head_lines) + b"\r\n\r\n" + new
+
+
+def _reset(conn: socket.socket) -> None:
+    """Close *conn* with a TCP reset, as a collector or a proxy that drops a request does."""
+    # struct linger is two ints on POSIX and two unsigned shorts on Windows.
+    linger = struct.pack("HH", 1, 0) if os.name == "nt" else struct.pack("ii", 1, 0)
+    with contextlib.suppress(OSError):
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+    conn.close()
+
+
+class FaultProxy:
+    """A proxy in front of the collector that does what *decide* says to each request.
+
+    ``decide(seen, length)`` gets the request (its body still empty) and the
+    body length, and returns one of:
+
+    - ``"forward"``
+    - ``"reset_early"``: reset the connection after the headers, before the body
+    - ``"reset"``: read the body, then reset without forwarding
+    - ``"cut_mid_body"``: forward the headers and half the body, then cut both sides
+    - ``"forward_then_cut"``: forward the request, read the collector's answer,
+      then reset instead of passing it on
+    - ``("answer", bytes)``: answer for the collector
+    - ``("rewrite", function)``: forward, then pass on ``function(answer bytes)``
+    """
+
+    def __init__(self, test: unittest.TestCase, upstream: int, decide) -> None:
+        self.upstream = upstream
+        self.decide = decide
+        self.seen: list[Seen] = []
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        test.addCleanup(self.listener.close)
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def events_posts(self) -> list[Seen]:
+        return [seen for seen in self.seen if (seen.method, seen.path) == ("POST", "/events")]
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            try:
+                self._one(conn)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    conn.close()
+
+    def _one(self, conn: socket.socket) -> None:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(65536)
+            if not chunk:
+                conn.close()
+                return
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        method, path, _version = lines[0].split(" ", 2)
+        length = 0
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            if name.strip().lower() == "content-length":
+                length = int(value.strip())
+        seen = Seen(len(self.seen) + 1, method, path, b"")
+        self.seen.append(seen)
+        action = self.decide(seen, length)
+        if action == "reset_early":
+            _reset(conn)
+            return
+        while len(body) < length:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            body += chunk
+        seen.body = body
+        request = head + b"\r\n\r\n" + body
+        if action == "reset":
+            _reset(conn)
+            return
+        if action == "cut_mid_body":
+            with socket.create_connection(("127.0.0.1", self.upstream)) as up:
+                up.sendall(head + b"\r\n\r\n" + body[: len(body) // 2])
+                up.shutdown(socket.SHUT_WR)
+                self._read_all(up)
+            _reset(conn)
+            return
+        if isinstance(action, tuple) and action[0] == "answer":
+            conn.sendall(action[1])
+            conn.close()
+            return
+        response = self._exchange(request)
+        if action == "forward_then_cut":
+            _reset(conn)
+            return
+        if isinstance(action, tuple) and action[0] == "rewrite":
+            response = action[1](response)
+        conn.sendall(response)
+        conn.close()
+
+    def _exchange(self, request: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.upstream)) as up:
+            up.sendall(request)
+            return self._read_all(up)
+
+    @staticmethod
+    def _read_all(sock: socket.socket) -> bytes:
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+
+
+def forward(_seen, _length):
+    return "forward"
+
+
+class FakeClock:
+    """A clock whose sleeps take no time; random() is 1.0, so a backoff is its full length."""
+
+    def __init__(self):
+        self.sleeps: list[float] = []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        if len(self.sleeps) > 200:
+            raise AssertionError("push slept more than 200 times")
+
+    def clock(self) -> push.Clock:
+        return push.Clock(sleep=self.sleep, random=lambda: 1.0, time=lambda: NOW)
+
+
+@contextlib.contextmanager
+def no_network():
+    """Fail the test on any attempt to open a connection."""
+    def refuse(*args, **kwargs):
+        raise AssertionError("push opened a network connection")
+
+    with mock.patch.object(socket, "create_connection", refuse), \
+            mock.patch.object(socket.socket, "connect", refuse), \
+            mock.patch.object(socket.socket, "connect_ex", refuse):
+        yield
+
+
+# ---------------------------------------------------------------------------
+# The test case
+# ---------------------------------------------------------------------------
+
+
+class PushCase(unittest.TestCase):
+    """A fresh HOME, a work directory, and a trace store with one project."""
+
+    maxDiff = None
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="push-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("AGENT_TRACE_DIR", "AGENT_STRACE_WORKSPACE", "AGENT_STRACE_TENANT_ID",
+                     "AGENT_STRACE_PUSH_ENDPOINT", "AGENT_STRACE_ENDPOINT", "AGENT_STRACE_AUTH_KEY",
+                     "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            os.environ.pop(name, None)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        old = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, old)
+        self.project = str(self.root / "src" / "app")
+        self.traces = self.root / "traces"
+        self.store = TraceStore(self.traces, redact=False)
+        self.push_json = self.home / ".agent-strace" / "push.json"
+        self.ledger_file = self.traces / push.LEDGER_FILE
+        self.fake = FakeClock()
+
+    # -- local sessions ------------------------------------------------------
+
+    def make_session(self, session_id, events=0, *, project=None, size=0, started_at=NOW,
+                     **fields) -> SessionMeta:
+        meta = SessionMeta(
+            session_id=session_id, started_at=started_at, agent_name="claude-code",
+            attribution={"working_dir": project or self.project},
+            tenant_id="", **fields,
+        )
+        self.store.create_session(meta)
+        self.add_events(session_id, events, size=size)
+        return meta
+
+    def add_events(self, session_id, count, *, start=0, size=0):
+        if not count:
+            return
+        self.store.append_events(session_id, [
+            TraceEvent(
+                event_type=EventType.TOOL_CALL, timestamp=NOW + start + i, session_id=session_id,
+                tenant_id="", data={"tool_name": "Bash", "command": f"echo {start + i} " + "x" * size},
+            )
+            for i in range(count)
+        ])
+
+    def events_path(self, session_id) -> Path:
+        return self.traces / session_id / "events.ndjson"
+
+    def local_files(self) -> dict[str, str]:
+        return {
+            str(path.relative_to(self.traces)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(self.traces.rglob("*"))
+            if path.is_file() and not path.name.startswith(push.LEDGER_FILE)
+        }
+
+    # -- login and push ------------------------------------------------------
+
+    def save_login(self, endpoint, *, projects=None, key=CREDENTIAL):
+        self.push_json.parent.mkdir(mode=0o700, exist_ok=True)
+        data = {
+            "version": 1, "endpoint": endpoint, "key": key, "machine_name": "test-machine",
+            "saved_at": int(NOW),
+            "projects": projects if projects is not None else {self.project: {"upload": True}},
+        }
+        self.push_json.write_text(json.dumps(data), encoding="utf-8")
+
+    def run_push(self, *argv, clock=None):
+        args = cli.build_parser().parse_args(["--trace-dir", str(self.traces), "push", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = push.run_push(args, clock=clock or self.fake.clock())
+        return code, out.getvalue(), err.getvalue()
+
+    def ledger(self) -> dict:
+        return json.loads(self.ledger_file.read_text(encoding="utf-8"))
+
+    def entry(self, endpoint, session_id) -> dict:
+        return self.ledger()["endpoints"][endpoint]["sessions"][session_id]
+
+    def assert_stored_once(self, port, session_id, count):
+        """The collector holds each seq from 1 to *count* once, and agent-strace verify passes."""
+        seqs = [event["seq"] for event in stored_events(port, session_id)]
+        self.assertEqual(sorted(seqs), list(range(1, count + 1)))
+        meta = stored_meta(port, session_id)
+        self.assertEqual((meta["event_count"], meta["max_seq"]), (count, count))
+
+    def collector(self, **kwargs) -> tuple[int, Path]:
+        return start_collector(self, **kwargs)
+
+    def proxied(self, decide, **kwargs) -> tuple[FaultProxy, int, Path]:
+        port, storage = self.collector(**kwargs)
+        proxy = FaultProxy(self, port, decide)
+        self.save_login(proxy.url)
+        return proxy, port, storage
+
+
+# ---------------------------------------------------------------------------
+# Upload and confirmation
+# ---------------------------------------------------------------------------
+
+
+class TestUpload(PushCase):
+    def test_uploads_in_batches_and_confirms_by_count(self):
+        self.make_session("sess-big-0001", 1200)
+        proxy, port, storage = self.proxied(forward)
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("sess-big-0001  uploaded: 1200 events confirmed (1200 sent in this run)", out)
+        self.assertEqual([len(seen.seqs()) for seen in proxy.events_posts()], [500, 500, 200])
+        self.assertEqual(
+            [(seen.method, seen.path) for seen in proxy.seen],
+            [("POST", "/sessions"), ("GET", "/sessions/sess-big-0001")]
+            + [("POST", "/events")] * 3
+            + [("POST", "/sessions"), ("GET", "/sessions/sess-big-0001")],
+        )
+        self.assert_stored_once(port, "sess-big-0001", 1200)
+        # prev_hash was left out, and the collector chained what it stored.
+        self.assertTrue(all("prev_hash" not in json.loads(line) for seen in proxy.events_posts()
+                            for line in seen.body.decode().splitlines()))
+        self.assertTrue(verify_chain(TraceStore(storage), "sess-big-0001").ok)
+        entry = self.entry(proxy.url, "sess-big-0001")
+        self.assertEqual(entry["status"], "uploaded")
+        self.assertEqual((entry["confirmed_seq"], entry["confirmed_count"]), (1200, 1200))
+        self.assertEqual(entry["confirmed_bytes"], self.events_path("sess-big-0001").stat().st_size)
+        self.assertEqual((entry["tier"], entry["sanitizer_version"]), ("metadata", "1"))
+        self.assertEqual(self.sleeps(), [])
+
+    def sleeps(self):
+        return self.fake.sleeps
+
+    def test_a_second_run_sends_nothing(self):
+        self.make_session("sess-0001", 3)
+        proxy, _port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        before = len(proxy.seen)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(proxy.seen), before)
+        self.assertIn("Done: 0 uploaded, 1 up to date, 0 not uploaded.", out)
+
+    def test_resumes_after_the_last_confirmed_seq(self):
+        self.make_session("sess-0001", 10)
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        self.add_events("sess-0001", 5, start=100)
+        proxy.seen.clear()
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([seen.seqs() for seen in proxy.events_posts()], [[11, 12, 13, 14, 15]])
+        self.assertIn("15 events confirmed (5 sent in this run)", out)
+        self.assert_stored_once(port, "sess-0001", 15)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["confirmed_seq"], 15)
+
+    def test_new_metadata_alone_sends_only_metadata(self):
+        meta = self.make_session("sess-0001", 4)
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        meta.ended_at = NOW + 60
+        self.store.update_meta(meta)
+        proxy.seen.clear()
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual([(s.method, s.path) for s in proxy.seen],
+                         [("POST", "/sessions"), ("GET", "/sessions/sess-0001")])
+        self.assertEqual(stored_meta(port, "sess-0001")["ended_at"], NOW + 60)
+
+    def test_a_session_without_events_is_confirmed_at_zero(self):
+        self.make_session("sess-empty-01")
+        proxy, _port, _storage = self.proxied(forward)
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(proxy.events_posts(), [])
+        entry = self.entry(proxy.url, "sess-empty-01")
+        self.assertEqual((entry["status"], entry["confirmed_seq"], entry["confirmed_count"]),
+                         ("uploaded", 0, 0))
+
+    def test_local_files_are_not_changed(self):
+        self.make_session("sess-0001", 30)
+        self.make_session("sess-0002", 2)
+        before = self.local_files()
+        self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(self.local_files(), before)
+
+    def test_an_unchanged_uploaded_session_is_not_read_again(self):
+        self.make_session("sess-0001", 3)
+        proxy, _port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        # Same size, same metadata: push trusts the ledger and does not read
+        # the file, so it does not see that the bytes are not events any more.
+        path = self.events_path("sess-0001")
+        path.write_bytes(b"x" * (path.stat().st_size - 1) + b"\n")
+        proxy.seen.clear()
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(proxy.seen, [])
+        self.assertIn("Done: 0 uploaded, 1 up to date, 0 not uploaded.", out)
+
+    def test_sessions_are_read_one_at_a_time(self):
+        self.make_session("sess-old-001", 3, started_at=NOW - 60)
+        self.make_session("sess-new-001", 3)
+        self.proxied(forward)
+        order = []
+        plan, request = push.plan_session, push.Client.request
+
+        def planning(store, meta, project):
+            order.append(("plan", meta.session_id))
+            return plan(store, meta, project)
+
+        def requesting(client, method, path, **kwargs):
+            order.append((method, path))
+            return request(client, method, path, **kwargs)
+
+        with mock.patch.object(push, "plan_session", planning), \
+                mock.patch.object(push.Client, "request", requesting):
+            self.assertEqual(self.run_push()[0], 0)
+        # The second session is read only after the first one's last request.
+        self.assertEqual(order[0], ("plan", "sess-old-001"))
+        last_old = max(i for i, item in enumerate(order) if item == ("GET", "/sessions/sess-old-001"))
+        self.assertEqual(order.index(("plan", "sess-new-001")), last_old + 1)
+
+    def test_ctrl_c_keeps_what_was_confirmed_and_the_next_run_stores_each_line_once(self):
+        self.make_session("sess-done-01", 3, started_at=NOW - 60)
+        self.make_session("sess-cut-001", 1200)
+        proxy, port, _storage = self.proxied(forward)
+        request = push.Client.request
+        posts = []
+
+        def interrupted(client, method, path, **kwargs):
+            answer = request(client, method, path, **kwargs)
+            if (method, path) == ("POST", "/events"):
+                posts.append(path)
+                if len(posts) == 3:
+                    # The collector stored the batch; the answer never arrives.
+                    raise KeyboardInterrupt
+            return answer
+
+        with mock.patch.object(push.Client, "request", interrupted):
+            code, _out, err = self.run_push()
+        self.assertEqual(code, push.EXIT_INTERRUPTED)
+        self.assertIn("Stopped. Sessions confirmed before the stop are in the upload ledger.", err)
+        sessions = self.ledger()["endpoints"][proxy.url]["sessions"]
+        self.assertEqual(sessions["sess-done-01"]["status"], "uploaded")
+        self.assertNotIn("sess-cut-001", sessions)
+        self.assertEqual(sorted(e["seq"] for e in stored_events(port, "sess-cut-001")), list(range(1, 1001)))
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Done: 1 uploaded, 1 up to date, 0 not uploaded.", out)
+        self.assert_stored_once(port, "sess-cut-001", 1200)
+
+    def test_through_the_cli_entry_point(self):
+        self.make_session("sess-0001", 2)
+        port, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{port}")
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["agent-strace", "--trace-dir", str(self.traces), "push"]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as stop:
+            cli.main()
+        self.assertEqual(stop.exception.code, 0, err.getvalue())
+        self.assert_stored_once(port, "sess-0001", 2)
+
+
+# ---------------------------------------------------------------------------
+# A connection cut in the middle of a batch
+# ---------------------------------------------------------------------------
+
+
+class TestConnectionCut(PushCase):
+    """The Done-when: a cut loses nothing, stores nothing twice, and confirms only by count."""
+
+    def cut_post(self, number, action):
+        """Return a decide that does *action* to the *number*th POST /events only."""
+        posts = []
+
+        def decide(seen, _length):
+            if (seen.method, seen.path) == ("POST", "/events"):
+                posts.append(seen)
+                if len(posts) == number:
+                    return action
+            return "forward"
+        return decide
+
+    def test_a_cut_after_the_collector_stored_the_batch_stores_nothing_twice(self):
+        self.make_session("sess-cut-0001", 1200)
+        proxy, port, _storage = self.proxied(self.cut_post(2, "forward_then_cut"))
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        posts = proxy.events_posts()
+        # The cut batch went twice, the second time in halves.
+        self.assertEqual([len(seen.seqs()) for seen in posts], [500, 500, 250, 250, 200])
+        self.assertEqual(posts[1].seqs(), posts[2].seqs() + posts[3].seqs())
+        self.assert_stored_once(port, "sess-cut-0001", 1200)
+        self.assertEqual(self.entry(proxy.url, "sess-cut-0001")["status"], "uploaded")
+        self.assertIn("uploaded: 1200 events confirmed", out)
+
+    def test_a_cut_in_the_middle_of_a_body_loses_nothing(self):
+        self.make_session("sess-cut-0001", 1200)
+        proxy, port, _storage = self.proxied(self.cut_post(2, "cut_mid_body"))
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([len(seen.seqs()) for seen in proxy.events_posts()], [500, 500, 250, 250, 200])
+        self.assert_stored_once(port, "sess-cut-0001", 1200)
+
+    def test_cuts_that_outlast_a_run_lose_nothing_and_the_next_run_finishes(self):
+        self.make_session("sess-cut-0001", 1200)
+        self.make_session("sess-next-001", 3)
+        state = {"cut": True}
+
+        def decide(seen, _length):
+            if state["cut"] and (seen.method, seen.path) == ("POST", "/events") and seen.number > 3:
+                return "cut_mid_body"
+            return "forward"
+
+        proxy, port, _storage = self.proxied(decide)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-cut-0001  not uploaded: the collector closed the connection", out)
+        # One session that cannot be sent does not stop the others.
+        self.assertIn("sess-next-001  not uploaded", out)
+        entry = self.entry(proxy.url, "sess-cut-0001")
+        self.assertEqual((entry["status"], entry["confirmed_seq"], entry["error"]),
+                         ("sending", 0, "connection_reset"))
+        stored = [event["seq"] for event in stored_events(port, "sess-cut-0001")]
+        self.assertEqual(stored, list(range(1, 501)))
+        state["cut"] = False
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assert_stored_once(port, "sess-cut-0001", 1200)
+        self.assert_stored_once(port, "sess-next-001", 3)
+        self.assertEqual(self.entry(proxy.url, "sess-cut-0001")["status"], "uploaded")
+
+    def test_a_cut_on_the_count_check_is_tried_again(self):
+        self.make_session("sess-0001", 3)
+        gets = []
+
+        def decide(seen, _length):
+            if seen.method == "GET":
+                gets.append(seen)
+                if len(gets) == 2:
+                    return "reset"
+            return "forward"
+
+        proxy, port, _storage = self.proxied(decide)
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(gets), 3)
+        self.assertEqual(self.fake.sleeps, [1.0])
+        self.assertIn("Could not reach the collector", err)
+        self.assert_stored_once(port, "sess-0001", 3)
+
+
+# ---------------------------------------------------------------------------
+# Splitting a batch
+# ---------------------------------------------------------------------------
+
+
+class TestSplit(PushCase):
+    def test_a_reset_on_a_large_post_splits_the_batch_without_waiting(self):
+        self.make_session("sess-0001", 500, size=200)
+
+        def decide(seen, length):
+            return "reset_early" if seen.path == "/events" and length > 30_000 else "forward"
+
+        proxy, port, _storage = self.proxied(decide)
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        delivered = [seen for seen in proxy.events_posts() if len(seen.body) <= 30_000 and seen.body]
+        self.assertEqual(sum(len(seen.seqs()) for seen in delivered), 500)
+        self.assertEqual(self.fake.sleeps, [])
+        self.assertNotIn("Could not reach", err)
+        self.assert_stored_once(port, "sess-0001", 500)
+
+    def test_the_collectors_own_body_limit_is_split_under(self):
+        # agent-strace server answers 413 and closes the connection before it
+        # reads a body over its limit; urllib may see the 413 or a reset.
+        self.make_session("sess-0001", 500, size=300)
+        port, _storage = self.collector(max_body_bytes=40_000)
+        self.save_login(f"http://127.0.0.1:{port}")
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assert_stored_once(port, "sess-0001", 500)
+
+    def test_a_413_splits_the_batch(self):
+        self.make_session("sess-0001", 40)
+        too_large = http_answer(413, {"error": {"code": "payload_too_large", "message": "too large",
+                                                "request_id": "r"}})
+
+        def decide(seen, length):
+            return ("answer", too_large) if seen.path == "/events" and length > 2_000 else "forward"
+
+        proxy, port, _storage = self.proxied(decide)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assert_stored_once(port, "sess-0001", 40)
+        self.assertEqual(self.fake.sleeps, [])
+
+    def test_one_line_over_the_limit_fails_its_session_only(self):
+        # The metadata tier keeps key names, so this line stays large.
+        self.make_session("sess-huge-001")
+        self.store.append_event("sess-huge-001", TraceEvent(
+            event_type=EventType.TOOL_CALL, timestamp=NOW, session_id="sess-huge-001", tenant_id="",
+            data={"tool_name": "Write", "input": {f"key_{i:05d}": "v" for i in range(5000)}},
+        ))
+        self.make_session("sess-small-01", 2)
+        port, _storage = self.collector(max_body_bytes=40_000)
+        self.save_login(f"http://127.0.0.1:{port}")
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"sess-huge-001  not uploaded: the (line with seq 1 \(\d+ bytes\) is over|"
+                              r"collector closed the connection on the line with seq 1)")
+        self.assertIn("sess-small-01  uploaded", out)
+        self.assertNotEqual(self.entry(f"http://127.0.0.1:{port}", "sess-huge-001")["status"], "uploaded")
+
+
+# ---------------------------------------------------------------------------
+# Waiting and retrying
+# ---------------------------------------------------------------------------
+
+
+def unavailable(retry_after=None, *, envelope=None, header=True):
+    error = {"code": "unavailable", "message": "down for maintenance", "request_id": "r-503"}
+    if envelope is not None:
+        error["retry_after"] = envelope
+    headers = {"Retry-After": str(retry_after)} if retry_after is not None and header else {}
+    return ("answer", http_answer(503, {"error": error}, headers))
+
+
+class TestWait(PushCase):
+    def answer_first(self, count, answer, path="/events"):
+        answered = []
+
+        def decide(seen, _length):
+            if seen.path == path and len(answered) < count:
+                answered.append(seen)
+                return answer
+            return "forward"
+        return decide
+
+    def test_a_503_waits_as_asked_and_never_counts_as_a_failure(self):
+        self.make_session("sess-0001", 3)
+        # More 503s than MAX_ATTEMPTS: a 503 only makes the run wait.
+        count = push.MAX_ATTEMPTS + 2
+        proxy, port, _storage = self.proxied(self.answer_first(count, unavailable(7)))
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.sleeps, [7] * count)
+        self.assertIn("The collector answered HTTP 503 unavailable: down for maintenance "
+                      "(request ID proxy-answer); trying again in 7 s.", err)
+        self.assert_stored_once(port, "sess-0001", 3)
+
+    def test_a_503_without_retry_after_backs_off(self):
+        self.make_session("sess-0001", 3)
+        self.proxied(self.answer_first(3, unavailable()))
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(self.fake.sleeps, [1, 2, 4])
+
+    def test_retry_after_in_the_envelope_counts(self):
+        self.make_session("sess-0001", 3)
+        self.proxied(self.answer_first(1, unavailable(envelope=11)))
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(self.fake.sleeps, [11])
+
+    def test_a_429_waits_too(self):
+        self.make_session("sess-0001", 3)
+        limited = http_answer(429, {"error": {"code": "rate_limited", "message": "slow down",
+                                              "request_id": "r", "retry_after": 5}}, {"Retry-After": "5"})
+        self.proxied(self.answer_first(2, ("answer", limited), path="/sessions"))
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(self.fake.sleeps, [5, 5])
+
+    def test_a_long_wait_stops_the_run_and_loses_nothing(self):
+        self.make_session("sess-0001", 3)
+        proxy, port, _storage = self.proxied(self.answer_first(1, unavailable(3600)))
+        code, out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.fake.sleeps, [])
+        self.assertIn("asks to wait 3600 s. Nothing was lost", err)
+        self.assertNotIn("uploaded", out.replace("not uploaded", ""))
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assert_stored_once(port, "sess-0001", 3)
+
+    def test_waits_stop_at_the_run_limit(self):
+        self.make_session("sess-0001", 3)
+        self.proxied(self.answer_first(1000, unavailable(push.MAX_WAIT)))
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertEqual(sum(self.fake.sleeps), push.RUN_WAIT)
+        self.assertIn("Nothing was lost", err)
+
+    def test_a_500_is_tried_with_backoff_then_fails_the_session(self):
+        self.make_session("sess-0001", 3)
+        self.make_session("sess-0002", 2)
+        failing = http_answer(500, {"error": {"code": "internal_error", "message": "failed",
+                                              "request_id": "r"}})
+        events = []
+
+        def decide(seen, _length):
+            if seen.path == "/events":
+                events.append(seen)
+                if len(events) <= push.MAX_ATTEMPTS:
+                    return ("answer", failing)
+            return "forward"
+
+        proxy, port, _storage = self.proxied(decide)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.fake.sleeps, [1, 2, 4, 8])
+        self.assertIn("sess-0001  not uploaded: the collector refused a batch: HTTP 500 internal_error", out)
+        self.assertIn("sess-0002  uploaded", out)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["error"], "internal_error")
+
+    def test_an_unreachable_collector_stops_the_run(self):
+        self.make_session("sess-0001", 3)
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        self.save_login(f"http://127.0.0.1:{port}")
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.fake.sleeps, [1, 2, 4, 8])
+        self.assertIn("Error: could not reach the collector", err)
+        entry = self.ledger()["endpoints"].get(f"http://127.0.0.1:{port}") if self.ledger_file.exists() else None
+        self.assertIsNone(entry)
+
+    def test_a_refused_key_stops_the_run(self):
+        self.make_session("sess-0001", 3)
+        self.make_session("sess-0002", 3)
+        port, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{port}", key="ast_wrong")
+        code, out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("the collector refused this machine's key: HTTP 401 unauthorized", err)
+        self.assertIn("Run agent-strace login again", err)
+        self.assertNotIn("ast_wrong", out + err)
+
+    def test_a_403_stops_the_run(self):
+        self.make_session("sess-0001", 3, started_at=NOW - 60)
+        self.make_session("sess-0002", 3)
+        forbidden = http_answer(403, {"error": {"code": "forbidden", "message": "key revoked",
+                                                "request_id": "r"}})
+        proxy, _port, _storage = self.proxied(lambda seen, _n: ("answer", forbidden))
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("the collector refused this machine's key: HTTP 403 forbidden", err)
+        self.assertEqual(len(proxy.seen), 1)
+
+    def test_a_route_the_collector_does_not_serve_stops_the_run(self):
+        for status, method, path, what in (
+            (404, "POST", "/events", "POST /events"),
+            (405, "POST", "/events", "POST /events"),
+            (501, "POST", "/sessions", "POST /sessions"),
+            (405, "GET", None, "GET /sessions/<id>"),
+        ):
+            with self.subTest(status=status, what=what):
+                self.ledger_file.unlink(missing_ok=True)
+                self.make_session("sess-0001", 3, started_at=NOW - 60)
+                self.make_session("sess-0002", 3)
+                answer = http_answer(status, {"error": {"code": "not_found", "message": "no",
+                                                        "request_id": "r"}})
+
+                def decide(seen, _n, method=method, path=path, answer=answer):
+                    if seen.method == method and (path is None or seen.path == path):
+                        return ("answer", answer)
+                    return "forward"
+
+                proxy, _port, _storage = self.proxied(decide)
+                code, _out, err = self.run_push()
+                self.assertEqual(code, 1)
+                self.assertIn(f"Error: the collector does not serve {what}: HTTP {status}", err)
+                self.assertFalse(any("sess-0002" in seen.path or b"sess-0002" in seen.body
+                                     for seen in proxy.seen))
+
+    def test_502_and_504_are_tried_again(self):
+        for status in (502, 504):
+            with self.subTest(status=status):
+                self.fake.sleeps.clear()
+                self.make_session(f"sess-{status}", 3)
+                gateway = http_answer(status, {"error": {"code": "unavailable", "message": "gateway",
+                                                         "request_id": "r"}})
+                _proxy, port, _storage = self.proxied(self.answer_first(1, ("answer", gateway)))
+                code, _out, err = self.run_push()
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.fake.sleeps, [1])
+                self.assert_stored_once(port, f"sess-{status}", 3)
+
+    def test_backoff_counts_toward_the_run_limit(self):
+        for number in range(3):
+            self.make_session(f"sess-000{number}", 2, started_at=NOW - 60 + number)
+        failing = http_answer(500, {"error": {"code": "internal_error", "message": "failed",
+                                              "request_id": "r"}})
+        self.proxied(lambda seen, _n: ("answer", failing) if seen.path == "/events" else "forward")
+        with mock.patch.object(push, "RUN_WAIT", 20):
+            code, out, err = self.run_push()
+        self.assertEqual(code, 1)
+        # 1 + 2 + 4 + 8 for the first session, then 1 + 2; 4 more would pass 20.
+        self.assertEqual(self.fake.sleeps, [1, 2, 4, 8, 1, 2])
+        self.assertIn("this run has waited 18 s, so it stops here", err)
+        self.assertIn("Stopped before the other sessions.", out)
+
+    def test_a_503_backoff_starts_again_after_another_answer(self):
+        self.make_session("sess-0001", 2, started_at=NOW - 60)
+        self.make_session("sess-0002", 2)
+        posts = []
+
+        def decide(seen, _length):
+            if seen.path == "/events":
+                posts.append(seen)
+                if len(posts) in (1, 2, 3, 5):
+                    return unavailable()
+            return "forward"
+
+        self.proxied(decide)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(self.fake.sleeps, [1, 2, 4, 1])
+
+    def test_a_cut_tls_connection_is_a_reset(self):
+        for exc in (urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol")),
+                    ssl.SSLZeroReturnError(6, "TLS/SSL connection has been closed")):
+            with self.subTest(exc=type(exc).__name__):
+                network = push._classify(exc, frozenset())
+                self.assertEqual((network.reset, network.retry), (True, True))
+        refused = push._classify(urllib.error.URLError(ssl.SSLCertVerificationError(1, "bad cert")),
+                                 frozenset())
+        self.assertEqual((refused.reset, refused.retry), (False, False))
+
+    def test_retry_after_reads_seconds_dates_and_the_envelope(self):
+        headers = Message()
+        headers["Retry-After"] = "12"
+        self.assertEqual(push.retry_after(headers, None, NOW), 12)
+        headers = Message()
+        headers["Retry-After"] = formatdate(NOW + 30, usegmt=True)
+        self.assertEqual(push.retry_after(headers, None, NOW), 30)
+        self.assertEqual(push.retry_after(Message(), {"error": {"retry_after": 9}}, NOW), 9)
+        self.assertIsNone(push.retry_after(Message(), {"error": {"retry_after": "9"}}, NOW))
+        headers = Message()
+        headers["Retry-After"] = "soon"
+        self.assertIsNone(push.retry_after(headers, None, NOW))
+
+
+# ---------------------------------------------------------------------------
+# What the collector answers
+# ---------------------------------------------------------------------------
+
+
+class TestConfirmation(PushCase):
+    def test_a_count_mismatch_never_marks_the_session_uploaded(self):
+        self.make_session("sess-0001", 10)
+        proxy, port, _storage = self.proxied(forward)
+        # A line without seq for the same session, as live streaming sends.
+        collector_request(port, "POST", "/sessions", json.dumps(
+            {"session_id": "sess-0001", "started_at": NOW}).encode())
+        collector_request(port, "POST", "/events", json.dumps(
+            {"event_type": "tool_call", "timestamp": NOW, "event_id": "streamed",
+             "session_id": "sess-0001", "data": {}}).encode() + b"\n", "application/x-ndjson")
+        for _run in range(2):
+            code, out, _err = self.run_push()
+            self.assertEqual(code, 1)
+            self.assertIn("sess-0001  not uploaded: the collector has 11 events up to seq 10, "
+                          "and this machine has 10 up to seq 10", out)
+            entry = self.entry(proxy.url, "sess-0001")
+            self.assertEqual((entry["status"], entry["error"], entry["confirmed_seq"]),
+                             ("sending", "count_mismatch", 0))
+
+    def test_a_wrong_max_seq_is_a_mismatch(self):
+        self.make_session("sess-0001", 4)
+
+        def decide(seen, _length):
+            if seen.method == "GET" and seen.number > 2:
+                return ("rewrite", lambda r: rewrite_json(r, lambda d: {**d, "max_seq": 3}))
+            return "forward"
+
+        proxy, _port, _storage = self.proxied(decide)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("has 4 events up to seq 3", out)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["status"], "sending")
+
+    def test_a_collector_without_counts_gets_no_events(self):
+        self.make_session("sess-0001", 4)
+
+        def strip(document):
+            return {k: v for k, v in document.items() if k not in ("event_count", "max_seq")}
+
+        def decide(seen, _length):
+            return ("rewrite", lambda r: rewrite_json(r, strip)) if seen.method == "GET" else "forward"
+
+        proxy, port, _storage = self.proxied(decide)
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("does not report event_count and max_seq", err)
+        self.assertEqual(proxy.events_posts(), [])
+        self.assertEqual(stored_meta(port, "sess-0001")["event_count"], 0)
+
+    def test_a_refused_line_stops_its_session(self):
+        self.make_session("sess-0001", 4)
+        refused = http_answer(202, {"accepted": 3, "errors": 1,
+                                    "refused": [{"line": 2, "seq": 2, "code": "invalid_timestamp"}]})
+        proxy, _port, _storage = self.proxied(
+            lambda seen, _n: ("answer", refused) if seen.path == "/events" else "forward")
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("not uploaded: the collector refused seq 2 (invalid_timestamp)", out)
+        self.assertEqual(len(proxy.events_posts()), 1)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["error"], "refused")
+
+    def test_internal_error_lines_are_sent_again_alone(self):
+        self.make_session("sess-0001", 6)
+
+        def claim_two_failed(response):
+            return rewrite_json(response, lambda d: {
+                "accepted": 4, "errors": 2,
+                "refused": [{"line": 2, "seq": 2, "code": "internal_error"},
+                            {"line": 5, "seq": 5, "code": "internal_error"}],
+            })
+
+        posts = []
+
+        def decide(seen, _length):
+            if seen.path == "/events":
+                posts.append(seen)
+                if len(posts) == 1:
+                    return ("rewrite", claim_two_failed)
+            return "forward"
+
+        proxy, port, _storage = self.proxied(decide)
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([seen.seqs() for seen in proxy.events_posts()], [[1, 2, 3, 4, 5, 6], [2, 5]])
+        self.assertEqual(self.fake.sleeps, [1])
+        self.assert_stored_once(port, "sess-0001", 6)
+
+    def test_a_refusal_without_a_list_stops_its_session(self):
+        self.make_session("sess-0001", 4)
+        older = http_answer(202, {"accepted": 3, "errors": 1})
+        self.proxied(lambda seen, _n: ("answer", older) if seen.path == "/events" else "forward")
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("refused 1 of 4 lines without saying which", out)
+
+    def test_an_answer_that_does_not_count_the_batch_stops_its_session(self):
+        self.make_session("sess-0001", 4)
+        short = http_answer(200, {"accepted": 3, "errors": 0})
+        self.proxied(lambda seen, _n: ("answer", short) if seen.path == "/events" else "forward")
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("does not count them", out)
+
+    def test_a_redirect_is_not_followed(self):
+        self.make_session("sess-0001", 2)
+        elsewhere = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(elsewhere.close)
+        moved = (f"HTTP/1.1 307 Temporary Redirect\r\n"
+                 f"Location: http://127.0.0.1:{elsewhere.getsockname()[1]}/sessions\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n").encode()
+        proxy, _port, _storage = self.proxied(lambda seen, _n: ("answer", moved))
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("redirects are not followed", err)
+        self.assertEqual(len(proxy.seen), 1)
+        # Nothing connected to the redirect target, so the key never went there.
+        elsewhere.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            elsewhere.accept()
+
+    def test_a_collector_that_lost_lines_gets_the_whole_session_again(self):
+        self.make_session("sess-0001", 10)
+        proxy, _port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        # The same endpoint now has a collector without the session.
+        proxy.upstream, _storage = self.collector()
+        self.add_events("sess-0001", 2, start=100)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("not uploaded: the collector has 2 events up to seq 12, and this machine has 12 "
+                      "up to seq 12; the next run sends the whole session again", out)
+        entry = self.entry(proxy.url, "sess-0001")
+        self.assertEqual((entry["status"], entry["confirmed_seq"], entry["confirmed_bytes"]),
+                         ("sending", 0, 0))
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("12 events confirmed (12 sent in this run)", out)
+        self.assert_stored_once(proxy.upstream, "sess-0001", 12)
+
+    def test_a_shortened_local_file_is_never_marked_uploaded(self):
+        self.make_session("sess-0001", 10)
+        proxy, _port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        path = self.events_path("sess-0001")
+        path.write_text("".join(line + "\n" for line in path.read_text().splitlines()[:5]))
+        for _run in range(2):
+            code, out, _err = self.run_push()
+            self.assertEqual(code, 1)
+            self.assertIn("not uploaded: the collector has 10 events up to seq 10, and this machine "
+                          "has 5 up to seq 5\n", out)
+            entry = self.entry(proxy.url, "sess-0001")
+            self.assertEqual((entry["status"], entry["confirmed_seq"]), ("sending", 10))
+
+    def test_the_counts_check_runs_once_a_run(self):
+        self.make_session("sess-0001", 2, started_at=NOW - 60)
+        self.make_session("sess-0002", 2)
+        proxy, _port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual([seen.path for seen in proxy.seen if seen.method == "GET"],
+                         ["/sessions/sess-0001", "/sessions/sess-0001", "/sessions/sess-0002"])
+
+    def test_a_batch_answer_that_is_not_json_stops_its_session(self):
+        self.make_session("sess-0001", 2)
+        not_json = (b"HTTP/1.1 202 Accepted\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n"
+                    b"Connection: close\r\n\r\nok")
+        proxy, _port, _storage = self.proxied(
+            lambda seen, _n: ("answer", not_json) if seen.path == "/events" else "forward")
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("the collector's answer to a batch is not a JSON object", out)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["error"], "unexpected_answer")
+
+
+# ---------------------------------------------------------------------------
+# The metadata tier
+# ---------------------------------------------------------------------------
+
+
+class TestMetadataTier(PushCase):
+    def content_session(self):
+        meta = SessionMeta(
+            session_id="sess-content-1", started_at=NOW, agent_name="claude-code",
+            command=f"claude --prompt {SECRET}", team=f"team-{SECRET}", workspace_id="ws-secret-1",
+            tickets=[{"id": f"T-{SECRET}", "source": "jira"}], tenant_id="",
+            attribution={"working_dir": self.project, "os_user": f"user-{SECRET}",
+                         "git_author_email": f"{SECRET}@example.com", "agent_provider": "claude-code",
+                         "agent_version": "2.1.0", "pid": 42, "process_ancestry": [f"{SECRET}-shell"]},
+        )
+        meta._unknown_fields = {"future_field": f"note {SECRET}"}
+        self.store.create_session(meta)
+        lines = [
+            {"event_type": "user_prompt", "timestamp": NOW, "event_id": "e1",
+             "session_id": meta.session_id, "data": {"prompt": f"fix {SECRET}"}},
+            {"event_type": "tool_call", "timestamp": NOW + 1, "event_id": "e2", "parent_id": "e1",
+             "session_id": meta.session_id, "duration_ms": 12.5,
+             "data": {"tool_name": "Read", "tool_use_id": "tu-1", "file_path": f"/home/{SECRET}/a.py",
+                      "input": {"path": SECRET}, "args": [SECRET]},
+             "prev_hash": "0" * 64, "extra_field": SECRET},
+            {"event_type": "tool_result", "timestamp": NOW + 2, "event_id": "e3", "parent_id": "e2",
+             "session_id": meta.session_id,
+             "data": {"tool_name": "Read", "output": SECRET, "output_sha256": "a" * 64,
+                      "read": {"path": f"/home/{SECRET}/a.py", "sha256": "b" * 64, "bytes": 120,
+                               "start_line": 1, "end_line": 9}}},
+            {"event_type": "session_start", "timestamp": NOW + 3, "event_id": "e4",
+             "session_id": meta.session_id,
+             "data": {"hook_config": [{"path": f"packages/{SECRET}/.claude/settings.json",
+                                       "digest": "c" * 32, "agent_strace": True}]}},
+        ]
+        self.events_path(meta.session_id).write_text(
+            "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        return meta
+
+    def test_no_content_or_identity_leaves(self):
+        self.content_session()
+        proxy, port, storage = self.proxied(forward)
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        wire = b"".join(seen.body for seen in proxy.seen)
+        self.assertNotIn(SECRET.encode(), wire)
+        self.assertNotIn(b"b" * 64, wire)
+        self.assertNotIn(b"a" * 64, wire)
+        self.assertNotIn(b"c" * 32, wire)
+        self.assertNotIn(b"ws-secret-1", wire)
+        for path in storage.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(SECRET.encode(), path.read_bytes(), path)
+        meta = stored_meta(port, "sess-content-1")
+        for name in ("command", "team", "workspace_id", "tickets", "future_field"):
+            self.assertNotIn(name, meta)
+        self.assertEqual(meta["upload_tier"], "metadata")
+        self.assertEqual(meta["attribution"]["agent_provider"], "claude-code")
+        self.assertEqual(meta["attribution"]["agent_version"], "2.1.0")
+        self.assertEqual(meta["attribution"]["os_user"], "[OMITTED]")
+        self.assertEqual(meta["attribution"]["working_dir"], "[OMITTED]")
+        self.assertEqual(meta["attribution"]["process_ancestry"], [])
+
+    def test_each_line_keeps_structure_and_timing(self):
+        self.content_session()
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        sent = [json.loads(line) for line in proxy.events_posts()[0].body.decode().splitlines()]
+        self.assertEqual([line["seq"] for line in sent], [1, 2, 3, 4])
+        self.assertEqual(sent[3]["data"]["hook_config"],
+                         [{"path": "[OMITTED]", "digest": "[OMITTED]", "agent_strace": True}])
+        call = sent[1]
+        self.assertEqual(call["event_type"], "tool_call")
+        self.assertEqual((call["timestamp"], call["event_id"], call["parent_id"], call["duration_ms"]),
+                         (NOW + 1, "e2", "e1", 12.5))
+        self.assertEqual(call["data"]["tool_name"], "Read")
+        self.assertEqual(call["data"]["tool_use_id"], "tu-1")
+        self.assertEqual(call["data"]["file_path"], "[OMITTED]")
+        self.assertEqual(call["data"]["input"], {"path": "[OMITTED]"})
+        self.assertEqual(call["data"]["args"], [])
+        self.assertEqual(call["data"]["capture"], "metadata-only")
+        self.assertNotIn("prev_hash", call)
+        self.assertNotIn("extra_field", call)
+        read = sent[2]["data"]["read"]
+        self.assertNotIn("sha256", read)
+        self.assertEqual((read["bytes"], read["start_line"], read["end_line"], read["path"]),
+                         (120, 1, 9, "[OMITTED]"))
+        self.assertEqual(sent[2]["data"]["output_sha256"], "[OMITTED]")
+
+    def test_a_hook_config_that_is_not_a_list_is_omitted_too(self):
+        for value, sent in (({"path": SECRET}, {"path": "[OMITTED]"}), (SECRET, "[OMITTED]"), ([SECRET], ["[OMITTED]"])):
+            with self.subTest(value=value):
+                line = push.metadata_tier_event(
+                    {"event_type": "session_start", "timestamp": NOW, "data": {"hook_config": value}},
+                    1, "sess-0001", "", push.Counter())
+                self.assertEqual(json.loads(line)["data"]["hook_config"], sent)
+
+    def test_kept_attribution_keys_keep_only_strings(self):
+        meta = SessionMeta(session_id="sess-0001", started_at=NOW, tenant_id="",
+                           attribution={"agent_provider": {"name": SECRET}, "agent_version": [SECRET]})
+        body = push.metadata_tier_meta(meta, push.Counter())
+        self.assertEqual(body["attribution"], {"agent_provider": {"name": "[OMITTED]"}, "agent_version": []})
+
+    def test_the_session_body_carries_the_contract_fields(self):
+        self.make_session("sess-0001", 3)
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        body = json.loads(proxy.seen[0].body)
+        self.assertEqual((body["upload_tier"], body["local_chain_ok"]), ("metadata", True))
+        self.assertNotIn("research_opt_in", body)
+        self.assertTrue(stored_meta(port, "sess-0001")["local_chain_ok"])
+
+    def test_a_broken_local_chain_is_sent_as_local_chain_ok_false(self):
+        self.make_session("sess-0001", 3)
+        path = self.events_path("sess-0001")
+        lines = path.read_text().splitlines()
+        tampered = json.loads(lines[1])
+        tampered["data"]["command"] = "edited"
+        lines[1] = json.dumps(tampered, separators=(",", ":"))
+        path.write_text("\n".join(lines) + "\n")
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertIs(json.loads(proxy.seen[0].body)["local_chain_ok"], False)
+        self.assertIs(stored_meta(port, "sess-0001")["local_chain_ok"], False)
+
+    def test_seq_is_the_line_number_and_a_blank_line_keeps_its_number(self):
+        self.make_session("sess-0001", 3)
+        path = self.events_path("sess-0001")
+        lines = path.read_text().splitlines()
+        path.write_text(lines[0] + "\n\n" + "\n".join(lines[1:]) + "\n")
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(proxy.events_posts()[0].seqs(), [1, 3, 4])
+        meta = stored_meta(port, "sess-0001")
+        self.assertEqual((meta["event_count"], meta["max_seq"]), (3, 4))
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["status"], "uploaded")
+
+    def test_a_line_still_being_written_waits_for_the_next_run(self):
+        self.make_session("sess-0001", 2)
+        path = self.events_path("sess-0001")
+        full = path.read_bytes()
+        last = full.rstrip(b"\n").rsplit(b"\n", 1)[-1]
+        path.write_bytes(full[: -len(last) - 1] + last[:20])
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(proxy.events_posts()[0].seqs(), [1])
+        # verify ran on the full lines only, so the chain is intact.
+        self.assertIs(json.loads(proxy.seen[0].body)["local_chain_ok"], True)
+        path.write_bytes(full)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assert_stored_once(port, "sess-0001", 2)
+
+    def test_an_unreadable_line_keeps_the_session_home(self):
+        self.make_session("sess-0001", 2)
+        self.make_session("sess-0002", 2)
+        with self.events_path("sess-0001").open("a") as handle:
+            handle.write("{not json\n")
+        proxy, port, _storage = self.proxied(forward)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  not sent: line 3 of events.ndjson is not valid JSON", out)
+        self.assertNotIn("sess-0001", [seen.path for seen in proxy.seen])
+        self.assertTrue(all(b"sess-0001" not in seen.body and "sess-0001" not in seen.path
+                            for seen in proxy.seen))
+        self.assert_stored_once(port, "sess-0002", 2)
+
+    def test_lines_the_collector_would_refuse_keep_the_session_home(self):
+        meta = SessionMeta(session_id="sess-0001", started_at=NOW, tenant_id="")
+        self.store.create_session(meta)
+        for problem, line in (
+            ("names another session", {"event_type": "tool_call", "timestamp": NOW, "session_id": "other"}),
+            ("has no usable timestamp", {"event_type": "tool_call", "timestamp": "today"}),
+            ("has an unknown event_type", {"event_type": "nope", "timestamp": NOW}),
+        ):
+            with self.subTest(problem=problem):
+                self.events_path("sess-0001").write_text(json.dumps(line) + "\n")
+                with self.assertRaisesRegex(push._Unreadable, f"line 1 of events.ndjson {problem}"):
+                    push.plan_session(self.store, meta, self.project)
+
+    def test_a_session_id_outside_the_contract_is_not_sent(self):
+        meta = SessionMeta(session_id="sess 0001", started_at=NOW, tenant_id="")
+        with self.assertRaisesRegex(push._Unreadable, "not one the collector contract accepts"):
+            push.plan_session(self.store, meta, self.project)
+
+    def test_the_tenant_comes_from_the_session(self):
+        meta = SessionMeta(session_id="sess-0001", started_at=NOW, tenant_id="acme")
+        self.store.create_session(meta)
+        self.events_path("sess-0001").write_text(json.dumps(
+            {"event_type": "tool_call", "timestamp": NOW, "event_id": "e1"}) + "\n")
+        plan = push.plan_session(self.store, meta, self.project)
+        self.assertEqual(json.loads(plan.lines[0].text)["tenant_id"], "acme")
+        self.assertEqual(plan.body["tenant_id"], "acme")
+
+
+# ---------------------------------------------------------------------------
+# --dry-run
+# ---------------------------------------------------------------------------
+
+
+class TestDryRun(PushCase):
+    def test_sends_nothing_and_writes_nothing(self):
+        self.content_like()
+        self.save_login("http://127.0.0.1:9")
+        before = self.local_files()
+        with no_network():
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Dry run: nothing was sent.", out)
+        self.assertIn("Endpoint: http://127.0.0.1:9 (from push.json)", out)
+        self.assertIn("Would send 1 session, 3 event lines", out)
+        self.assertRegex(out, r"  data\.command\s+3\n")
+        self.assertRegex(out, r"  command\s+1\n")
+        self.assertRegex(out, r"  attribution\.working_dir\s+1\n")
+        self.assertEqual([p.name for p in self.traces.iterdir() if p.name.startswith("push-ledger")], [])
+        self.assertEqual(self.local_files(), before)
+
+    def test_a_corrupt_ledger_is_left_as_it_is(self):
+        self.content_like()
+        self.save_login("http://127.0.0.1:9")
+        self.ledger_file.write_text("{not json")
+        with no_network():
+            code, _out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("cannot be read; a push would start a new one.", err)
+        self.assertEqual(self.ledger_file.read_text(), "{not json")
+
+    def content_like(self):
+        self.make_session("sess-0001", 3, command="claude --secret")
+
+    def test_show_prints_what_would_leave(self):
+        self.content_like()
+        self.save_login("http://127.0.0.1:9")
+        with no_network():
+            code, out, _err = self.run_push("--dry-run", "--show")
+        self.assertEqual(code, 0)
+        self.assertIn("--- sess-0001: POST /sessions\n", out)
+        self.assertIn('"upload_tier": "metadata"', out)
+        self.assertIn("--- sess-0001: POST /events, 3 lines\n", out)
+        self.assertEqual(out.count('"seq":'), 3)
+        self.assertNotIn("echo 0", out)
+        self.assertNotIn("claude --secret", out)
+
+    def test_without_a_key_it_says_why_a_push_would_stop(self):
+        self.content_like()
+        with no_network():
+            code, out, _err = self.run_push("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("Endpoint: none\n", out)
+        self.assertIn("A push would stop: not logged in", out)
+
+    def test_counts_only_lines_after_the_ledger(self):
+        self.make_session("sess-0001", 10)
+        proxy, _port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        self.add_events("sess-0001", 2, start=50)
+        with no_network():
+            code, out, _err = self.run_push("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("2 lines, seq 11-12", out)
+
+    def test_show_needs_dry_run(self):
+        self.save_login("http://127.0.0.1:9")
+        with no_network():
+            code, _out, err = self.run_push("--show")
+        self.assertEqual(code, 2)
+        self.assertIn("--show needs --dry-run", err)
+
+
+# ---------------------------------------------------------------------------
+# The endpoint
+# ---------------------------------------------------------------------------
+
+
+class TestEndpointOrder(PushCase):
+    def setUp(self):
+        super().setUp()
+        self.make_session("sess-0001", 2)
+        self.port, _storage = self.collector()
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.other = "https://collector.other.example"
+
+    def write_config(self, text, name=".agent-strace.yaml"):
+        (self.work / name).write_text(text, encoding="utf-8")
+
+    def assert_stops_naming(self, source, *argv):
+        with no_network():
+            code, _out, err = self.run_push(*argv)
+        self.assertEqual(code, 1)
+        self.assertIn(f"Error: {source} names {self.other}, but this machine's key is for {self.url}", err)
+        self.assertIn(f"Run agent-strace login --endpoint {self.other} to push there", err)
+
+    def assert_pushes(self, *argv, source):
+        code, out, err = self.run_push(*argv)
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"Pushing to {self.url}", out)
+        with no_network():
+            code, out, _err = self.run_push("--dry-run", *argv)
+        self.assertIn(f"Endpoint: {self.url} (from {source})", out)
+
+    def test_push_json_is_used_when_nothing_else_names_one(self):
+        self.save_login(self.url)
+        self.assert_pushes(source="push.json")
+        self.assertEqual(self.entry(self.url, "sess-0001")["status"], "uploaded")
+
+    def test_the_flag_comes_first(self):
+        self.save_login(self.url)
+        os.environ[push.PUSH_ENDPOINT_ENV] = self.other
+        self.write_config(f"push:\n  endpoint: {self.other}\n")
+        self.assert_pushes("--endpoint", self.url, source="--endpoint")
+        self.assert_stops_naming("--endpoint", "--endpoint", self.other)
+
+    def test_the_environment_comes_before_the_config_file(self):
+        self.save_login(self.url)
+        self.write_config(f"push:\n  endpoint: {self.other}\n")
+        os.environ[push.PUSH_ENDPOINT_ENV] = self.url
+        self.assert_pushes(source=push.PUSH_ENDPOINT_ENV)
+        os.environ[push.PUSH_ENDPOINT_ENV] = self.other
+        self.assert_stops_naming(push.PUSH_ENDPOINT_ENV)
+
+    def test_the_config_file_comes_before_push_json(self):
+        self.save_login(self.url)
+        self.write_config(f"capture: metadata-only\npush:\n  endpoint: \"{self.other}\"  # team collector\n")
+        self.assert_stops_naming("push.endpoint in .agent-strace.yaml")
+        self.write_config(f"push:\n  endpoint: '{self.url}/'\n")
+        self.assert_pushes(source="push.endpoint in .agent-strace.yaml")
+
+    def test_a_json_config_file_works_too(self):
+        self.save_login(self.url)
+        self.write_config(json.dumps({"push": {"endpoint": self.other}}), name=".agent-strace.json")
+        self.assert_stops_naming("push.endpoint in .agent-strace.json")
+
+    def test_a_config_file_push_cannot_read_stops_it(self):
+        self.save_login(self.url)
+        cases = (
+            (".agent-strace.json", '{"push": {"endpoint": "https://team.example"},}', "is not valid JSON"),
+            (".agent-strace.json", '["push"]', "is not a JSON object"),
+            (".agent-strace.json", '{"push": "https://team.example"}', 'has a "push" that is not an object'),
+            (".agent-strace.yaml", "push: {endpoint: https://team.example}\n",
+             "has a value on its push: line"),
+            (".agent-strace.yaml", "push: https://team.example  # pinned\n", "has a value on its push: line"),
+            (".agent-strace.yaml", "push:\n  endpoint:\n    https://team.example\n",
+             "has the value of push.endpoint below its endpoint: line"),
+            (".agent-strace.yaml", "push:\n  {endpoint: https://team.example}\n",
+             "has a line in its push: block that is not key: value"),
+            (".agent-strace.yaml", "push:\n  - https://team.example\n",
+             "has a line in its push: block that is not key: value"),
+            (".agent-strace.yaml", "# team settings\n{push: {endpoint: https://team.example}}\n",
+             "is a YAML flow collection"),
+            (".agent-strace.yml", b"push:\n  endpoint: https://team.example/\xff\n", "is not UTF-8"),
+            (".agent-strace.yaml", None, "cannot be read (it is not a regular file)"),
+        )
+        for name, text, problem in cases:
+            with self.subTest(name=name, problem=problem, text=text):
+                path = self.work / name
+                if text is None:
+                    path.mkdir()
+                elif isinstance(text, bytes):
+                    path.write_bytes(text)
+                else:
+                    path.write_text(text, encoding="utf-8")
+                with no_network():
+                    code, _out, err = self.run_push()
+                    dry = self.run_push("--dry-run")
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+                self.assertEqual(code, 2)
+                self.assertEqual(dry[0], 2)
+                self.assertIn(f"Error: {name} {problem}, so push cannot tell whether it names a collector", err)
+
+    def test_a_config_file_without_a_push_endpoint_leaves_push_json(self):
+        self.save_login(self.url)
+        for name, text in ((".agent-strace.json", '{"capture": {"tool_output_chars": 500}}'),
+                           (".agent-strace.yaml", "push:   # nothing pinned yet\n  other: 1\n"),
+                           (".agent-strace.yaml", "push: null\n"),
+                           (".agent-strace.yaml", "push: ~  # later\n"),
+                           (".agent-strace.yaml", "push: {}\n"),
+                           (".agent-strace.yaml", "push:\n  endpoint:\nother: 1\n"),
+                           (".agent-strace.yaml", "capture:\n  push: https://elsewhere.example\n")):
+            with self.subTest(name=name, text=text):
+                self.write_config(text, name=name)
+                code, out, err = self.run_push()
+                (self.work / name).unlink()
+                self.assertEqual(code, 0, err)
+                self.assertIn(f"Pushing to {self.url}", out)
+
+    def test_there_is_no_built_in_default(self):
+        self.assertEqual(push.DEFAULT_ENDPOINT, "")
+        with no_network():
+            code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("Error: not logged in: this machine has no saved key. "
+                      "Run agent-strace login --endpoint URL first.", err)
+
+    def test_without_a_key_no_endpoint_gets_a_request(self):
+        os.environ[push.PUSH_ENDPOINT_ENV] = self.url
+        with no_network():
+            code, _out, err = self.run_push("--endpoint", self.url)
+        self.assertEqual(code, 1)
+        self.assertIn("not logged in", err)
+        self.assertEqual(stored_meta_or_none(self.port, "sess-0001"), None)
+
+    def test_it_never_reads_agent_strace_endpoint(self):
+        self.save_login(self.url)
+        stream_port, _storage = self.collector()
+        os.environ["AGENT_STRACE_ENDPOINT"] = f"http://127.0.0.1:{stream_port}"
+        os.environ["AGENT_STRACE_AUTH_KEY"] = "ast_stream_key"
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(stored_meta_or_none(stream_port, "sess-0001"), None)
+        self.assert_stored_once(self.port, "sess-0001", 2)
+        # Without push.json, AGENT_STRACE_ENDPOINT does not stand in for it.
+        self.push_json.unlink()
+        with no_network():
+            self.assertEqual(self.run_push()[0], 1)
+
+    def test_another_spelling_of_the_saved_endpoint_matches(self):
+        self.save_login(self.url)
+        code, _out, err = self.run_push("--endpoint", f"HTTP://127.0.0.1:{self.port}/")
+        self.assertEqual(code, 0, err)
+        self.assertIn(self.url, self.ledger()["endpoints"])
+
+    def test_an_endpoint_that_is_not_a_url_is_a_usage_error(self):
+        self.save_login(self.url)
+        for argv, env, source in (
+            (("--endpoint", "ftp://collector"), "", "--endpoint"),
+            (("--endpoint", ""), "", "--endpoint"),
+            ((), "https://user:pw@collector.example", push.PUSH_ENDPOINT_ENV),
+        ):
+            with self.subTest(source=source, argv=argv):
+                if env:
+                    os.environ[push.PUSH_ENDPOINT_ENV] = env
+                with no_network():
+                    code, _out, err = self.run_push(*argv)
+                os.environ.pop(push.PUSH_ENDPOINT_ENV, None)
+                self.assertEqual(code, 2)
+                self.assertIn(f"Error: {source}: collector endpoint", err)
+                self.assertNotIn("pw@", err)
+
+    def test_an_http_endpoint_goes_direct_so_no_proxy_sees_the_key(self):
+        self.save_login(self.url)
+        for name in ("http_proxy", "HTTP_PROXY"):
+            os.environ[name] = "http://127.0.0.1:9"
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = ""
+        self.addCleanup(lambda: [os.environ.pop(n, None) for n in ("no_proxy", "NO_PROXY")])
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assert_stored_once(self.port, "sess-0001", 2)
+
+    def test_the_key_is_never_printed_or_written_outside_push_json(self):
+        self.save_login(self.url)
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0)
+        with no_network():
+            dry = self.run_push("--dry-run", "--show")
+        for text in (out, err, *dry[1:]):
+            self.assertNotIn(CREDENTIAL, text)
+        self.assertNotIn(CREDENTIAL, self.ledger_file.read_text())
+
+
+def stored_meta_or_none(port, session_id):
+    try:
+        return stored_meta(port, session_id)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Which sessions go
+# ---------------------------------------------------------------------------
+
+
+class TestProjects(PushCase):
+    def test_only_projects_turned_on_at_login_send(self):
+        off = str(self.root / "src" / "client-work")
+        unlisted = str(self.root / "src" / "new")
+        self.make_session("sess-on-0001", 2)
+        self.make_session("sess-off-001", 2, project=off)
+        self.make_session("sess-new-001", 2, project=unlisted)
+        port, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{port}",
+                        projects={self.project: {"upload": True}, off: {"upload": False}})
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("sess-on-0001  uploaded", out)
+        self.assertIn("Not sent: 1 session in projects turned off at login; 1 session in projects "
+                      "login has not listed (run agent-strace login to choose).", out)
+        self.assertIsNone(stored_meta_or_none(port, "sess-off-001"))
+        self.assertIsNone(stored_meta_or_none(port, "sess-new-001"))
+
+    def test_a_session_without_a_working_directory_belongs_to_the_stores_directory(self):
+        meta = SessionMeta(session_id="sess-0001", started_at=NOW, tenant_id="")
+        self.store.create_session(meta)
+        port, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{port}", projects={str(self.root): {"upload": True}})
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertIsNotNone(stored_meta_or_none(port, "sess-0001"))
+
+
+# ---------------------------------------------------------------------------
+# The ledger and its files
+# ---------------------------------------------------------------------------
+
+
+class TestLedger(PushCase):
+    def test_a_ledger_that_is_not_json_is_replaced_and_nothing_is_stored_twice(self):
+        self.make_session("sess-0001", 5)
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        self.ledger_file.write_text("{not json")
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("cannot be read; starting a new one", err)
+        self.assert_stored_once(port, "sess-0001", 5)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["status"], "uploaded")
+
+    def test_a_ledger_of_another_version_stops_the_run(self):
+        self.make_session("sess-0001", 5)
+        self.save_login("http://127.0.0.1:9")
+        self.ledger_file.write_text(json.dumps({"version": 2, "endpoints": {}}))
+        with no_network():
+            code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("has version 2, which this agent-strace does not write", err)
+        self.assertEqual(json.loads(self.ledger_file.read_text())["version"], 2)
+
+    def test_a_ledger_of_another_version_is_never_written_over(self):
+        self.make_session("sess-0001", 1)
+        self.save_login("http://127.0.0.1:9")
+        for text in ('{"version": 2, "collectors": {}}', '{"version": true, "endpoints": {}}',
+                     '{"version": "1", "endpoints": {}}', '{"version": null}'):
+            with self.subTest(text=text):
+                self.ledger_file.write_text(text)
+                with no_network():
+                    code, _out, err = self.run_push()
+                self.assertEqual(code, 1)
+                self.assertIn("which this agent-strace does not write; nothing was sent", err)
+                self.assertEqual(self.ledger_file.read_text(), text)
+
+    def test_a_ledger_without_a_version_is_replaced(self):
+        self.make_session("sess-0001", 2)
+        port, _storage = self.collector()
+        url = f"http://127.0.0.1:{port}"
+        self.save_login(url)
+        self.ledger_file.write_text(json.dumps({"endpoints": {}}))
+        code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("cannot be read; starting a new one", err)
+        self.assertEqual(self.ledger()["version"], 1)
+        self.assertEqual(self.entry(url, "sess-0001")["status"], "uploaded")
+
+    @unittest.skipIf(os.name == "nt", "Windows has no POSIX file modes")
+    def test_the_ledger_is_private(self):
+        self.make_session("sess-0001", 1)
+        port, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{port}")
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(stat.S_IMODE(self.ledger_file.stat().st_mode), 0o600)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_symlinked_ledger_is_refused(self):
+        self.make_session("sess-0001", 1)
+        self.save_login("http://127.0.0.1:9")
+        target = self.root / "elsewhere.json"
+        target.write_text(json.dumps(push.new_ledger()))
+        self.ledger_file.symlink_to(target)
+        with no_network():
+            code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("refusing symlinked upload ledger", err)
+
+    def test_one_run_at_a_time(self):
+        self.make_session("sess-0001", 1)
+        self.save_login("http://127.0.0.1:9")
+        from agent_trace.fileutil import file_lock
+        with file_lock(self.ledger_file), no_network(), \
+                mock.patch.object(push, "LEDGER_LOCK_TIMEOUT", 0.05):
+            code, _out, err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("another agent-strace push is using", err)
+
+    def test_a_session_sent_with_other_rules_is_not_sent_with_these(self):
+        self.make_session("sess-0001", 3)
+        port, _storage = self.collector()
+        url = f"http://127.0.0.1:{port}"
+        self.save_login(url)
+        ledger = push.new_ledger()
+        ledger["endpoints"][url] = {"sessions": {"sess-0001": {
+            "confirmed_seq": 0, "confirmed_count": 0, "confirmed_bytes": 0, "meta_sha256": "",
+            "status": "sending", "tier": "content", "sanitizer_version": "tag-1", "updated_at": 1,
+        }}}
+        self.ledger_file.write_text(json.dumps(ledger))
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  not sent: the ledger says it was sent with another tier", out)
+        self.assertIsNone(stored_meta_or_none(port, "sess-0001"))
+
+    def test_progress_is_kept_per_endpoint(self):
+        self.make_session("sess-0001", 3)
+        first, _storage = self.collector()
+        second, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{first}")
+        self.assertEqual(self.run_push()[0], 0)
+        self.save_login(f"http://127.0.0.1:{second}")
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 0)
+        self.assertIn("3 sent in this run", out)
+        self.assertEqual(sorted(self.ledger()["endpoints"]),
+                         sorted([f"http://127.0.0.1:{first}", f"http://127.0.0.1:{second}"]))
+
+    def test_the_documented_fixtures_are_what_push_reads_and_writes(self):
+        ledger = json.loads((FIXTURES / "push-ledger.json").read_text())
+        (endpoint,) = ledger["endpoints"]
+        for session_id in ledger["endpoints"][endpoint]["sessions"]:
+            self.assertIsNotNone(push.ledger_entry(ledger, endpoint, session_id), session_id)
+        # A ledger push writes has the fixture's keys at every level.
+        self.make_session("sess-0001", 2)
+        port, _storage = self.collector()
+        self.save_login(f"http://127.0.0.1:{port}")
+        self.assertEqual(self.run_push()[0], 0)
+        written = self.ledger()
+        self.assertEqual(set(written), set(ledger))
+        written_entry = next(iter(next(iter(written["endpoints"].values()))["sessions"].values()))
+        fixture_entry = next(iter(ledger["endpoints"][endpoint]["sessions"].values()))
+        self.assertEqual(set(written_entry), set(fixture_entry))
+        saved = json.loads((FIXTURES / "push.json").read_text())
+        self.push_json.write_text(json.dumps(saved))
+        with no_network():
+            code, out, _err = self.run_push("--dry-run")
+        self.assertIn(f"Endpoint: {saved['endpoint']} (from push.json)", out)
+
+    def test_the_docs_show_the_fixtures(self):
+        text = FILES_DOC.read_text(encoding="utf-8")
+        blocks = [json.loads(block.split("\n", 1)[1]) for block in text.split("```json")[1:]
+                  for block in [block.split("```", 1)[0]]]
+        for name in ("push.json", "push-ledger.json"):
+            self.assertIn(json.loads((FIXTURES / name).read_text()), blocks, name)
+        documented = {line.split("`")[1] for line in text.splitlines() if line.startswith("| `")}
+        entry = next(iter(next(iter(json.loads(
+            (FIXTURES / "push-ledger.json").read_text())["endpoints"].values()))["sessions"].values()))
+        self.assertLessEqual(set(entry), documented)
+
+
+# ---------------------------------------------------------------------------
+# Pieces
+# ---------------------------------------------------------------------------
+
+
+class TestBatches(unittest.TestCase):
+    def test_line_and_byte_limits(self):
+        lines = [push.Line(i, "x" * 9) for i in range(1, 1201)]
+        self.assertEqual([len(b) for b in push.batches(lines)], [500, 500, 200])
+        self.assertEqual([len(b) for b in push.batches(lines, max_bytes=100)], [10] * 120)
+        big = [push.Line(1, "y" * 50), push.Line(2, "z" * 200), push.Line(3, "w")]
+        self.assertEqual([[line.seq for line in b] for b in push.batches(big, max_bytes=100)],
+                         [[1], [2], [3]])
+
+    def test_the_limits_are_well_under_the_collectors(self):
+        self.assertEqual((push.BATCH_LINES, push.BATCH_BYTES), (500, 1_000_000))
+        self.assertLess(push.BATCH_BYTES, 4 * 1024 * 1024)
+
+
+class TestCli(unittest.TestCase):
+    def test_push_is_a_capture_sessions_command(self):
+        groups = dict(cli.HELP_GROUPS)
+        self.assertIn("push", groups["Capture sessions"])
+        labs = {name for _, members in cli.LABS_GROUPS for name in members}
+        self.assertNotIn("push", labs)
+
+    def test_commands_md_lists_every_flag(self):
+        text = COMMANDS_DOC.read_text(encoding="utf-8")
+        section = text[text.index("### `push`"):]
+        section = section[:section.index("\n### ", 1)]
+        parser = cli.build_parser()
+        sub = next(a for a in parser._actions if a.dest == "command")
+        flags = {opt for action in sub.choices["push"]._actions for opt in action.option_strings
+                 if opt.startswith("--") and opt != "--help"}
+        documented = {line.split("`")[1].split(" ")[0] for line in section.splitlines()
+                      if line.startswith("| `--")}
+        self.assertEqual(documented, flags)
+
+
+if __name__ == "__main__":
+    unittest.main()

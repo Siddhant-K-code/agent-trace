@@ -1229,8 +1229,8 @@ agent-strace login --endpoint URL [--machine-name NAME] [--yes]
                    [--key-stdin] [--allow-insecure-http]
 ```
 Sign this machine in to a collector and save its key in
-`~/.agent-strace/push.json`. No command uploads sessions with this key yet:
-only `login` and `logout` read `push.json`. The hooks send events to a
+`~/.agent-strace/push.json`. [`push`](#push) uploads sessions with this key,
+from the projects left on, when you run it. The hooks send events to a
 collector only when `AGENT_STRACE_ENDPOINT` is set, with
 `AGENT_STRACE_AUTH_KEY`, as before. `--endpoint` is required, since `login`
 has no default collector.
@@ -1339,6 +1339,9 @@ stores a pasted SSO token that expires after an hour, one per server, in
 | `saved_at` | When `login` saved the file, in Unix seconds |
 | `projects` | Each project directory `login` has listed, with `upload` set to `false` when the user turned it off and `true` otherwise. A directory that is not in `projects` was never listed, so the user has made no choice for it |
 
+[push-files.md](push-files.md) has this format for other clients, with how
+`push` reads it.
+
 The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`;
 an existing directory that others can read is set to `0700`. The file is
 written to a temporary file with mode `0600` and renamed over `push.json`.
@@ -1359,6 +1362,157 @@ removed. Without a saved key, it prints
 `Not logged in: this machine has no saved key.` and exits 0. It exits 1 when
 `~/.agent-strace` cannot be read, or `push.json` is locked or a symlink, or
 cannot be written or removed.
+
+### `push`
+```
+agent-strace push [--endpoint URL] [--dry-run [--show]]
+```
+Upload the sessions of the trace store (`--trace-dir`, see
+[Global options](#global-options)) to the collector this machine signed in
+to with [`login`](#login), and confirm each one by count. `push` runs once,
+when you run it.
+
+**Which sessions.** A session goes when its project is on in `push.json`. A
+project is the working directory the session recorded, as `login` lists it.
+A project turned off at `login`, or one that `login` has not listed, such as
+one with no session in the 30 days before `login`, sends nothing; `push`
+says how many sessions it left out for each reason. To choose for a project
+`login` has not listed, run `login` again.
+
+**What is sent: the metadata tier.** Event types, timing, IDs, tool names,
+models and token counts. Every other value in an event's `data` becomes
+`[OMITTED]`, as with `hook --metadata-only`; an object keeps only its key
+names and a list becomes empty. On top of that, `push`:
+
+- drops `read.sha256`, since a hash can confirm a guessed file;
+- turns the `path` and `digest` of each `hook_config` file of a session start
+  into `[OMITTED]`, for the same reason, and keeps whether an agent-strace hook
+  is in it;
+- leaves out the session's `command`, `tickets`, `team` and `workspace_id`;
+- turns each value in `attribution` into `[OMITTED]` by the same rule, such as
+  the working directory, the OS user and the git author, except the strings
+  `agent_provider` and `agent_version`;
+- leaves out `prev_hash`, since the collector chains the lines it stores, and
+  any event or session field this version does not know.
+
+The session also carries `upload_tier: "metadata"` and `local_chain_ok`, the
+result of [`verify`](#verify) on the full lines of `events.ndjson` as `push`
+read them (see
+[Session fields](collector-contract.md#session-fields)). Nothing in the trace
+store changes: `push` reads it and writes only its own ledger.
+
+**How.** For each session, `push`:
+
+1. sends `POST /sessions` with the metadata, when there are lines to send;
+2. sends `POST /events` with the lines after the last confirmed `seq`, in
+   batches of at most 500 lines and 1 MB (1,000,000 bytes); a longer line
+   goes alone. Each line carries `seq`, its line number in `events.ndjson`, so
+   the collector stores it once however often it is sent;
+3. sends `POST /sessions` again with the metadata, the last request that
+   changes the session;
+4. reads `GET /sessions/<id>`, and marks the session `uploaded` in the ledger
+   only when `event_count` and `max_seq` equal the local file's.
+
+Before the first batch of a run, `push` reads `GET /sessions/<id>` and stops
+when the collector does not report `event_count` and `max_seq`: such a
+collector predates storing each (`session_id`, `seq`) once, so a batch sent
+again could be stored twice. A session that is uploaded, with no new line
+and the same metadata, sends nothing. While its `events.ndjson` keeps the size
+the ledger confirmed and its metadata is unchanged, `push` does not read the
+file again: the hooks only append to it. `push` reads one session at a time.
+
+Only full lines go: bytes after the last line break, such as a line a hook
+is still writing, wait for the next run. A blank line keeps its number. A
+session with a line that is not an event `push` can read, that names another
+session or that has no usable timestamp is not sent, and `push` names the
+line. The ledger, `push-ledger.json` in the trace store, keeps the confirmed
+`seq` for each endpoint and session; [push-files.md](push-files.md) has its
+format.
+
+**Retries.**
+
+- A 429 or 503 makes the run wait as long as `Retry-After`, or the error's
+  `retry_after`, says, and never counts as a failure. Without either, the
+  wait doubles from 1 s to at most 60 s, and starts again from 1 s after any
+  other answer. A wait of more than 300 s, or more than 900 s of waiting in
+  one run, backoff included, stops the run. Nothing is lost: the next run goes
+  on from the ledger.
+- A refused, dropped or timed-out connection, a cut TLS connection, or a 500,
+  502 or 504, is tried
+  5 times in all, waiting about 1, 2, 4 and 8 s between tries (half to all of
+  each, at random). Then a collector that cannot be reached stops the run,
+  and a 5xx answer fails that session only.
+- A reset or cut connection on a `POST /events` of two or more lines, or a 413,
+  splits the batch in two halves and sends each at once. Python's HTTP client
+  sends the whole body before it reads the answer, so a collector that
+  refuses a body over its limit can look like a reset instead of a 413. A
+  one-line batch that still gets one fails that session.
+- Lines refused with `internal_error` are sent again alone, with the same
+  backoff. Any other [refusal code](collector-contract.md#refusal-codes), or a
+  refusal the answer does not list, fails the session: that line is not
+  stored, so the counts could not match.
+- A 401 or 403 stops the run: run `login` again. So do a redirect, which is
+  not followed, a 404 to a `POST`, and a 405 or 501 to any request.
+
+One session that fails does not stop the others. A failed session stays
+`sending` in the ledger with its error code, and the next run sends it again.
+When the collector has fewer events, or a lower `max_seq`, than the local file,
+it has lost lines it confirmed before: the ledger forgets what it confirmed,
+and the next run sends the whole session again.
+
+**Endpoint.** The first of these wins: `--endpoint`, then
+`AGENT_STRACE_PUSH_ENDPOINT`, then `push.endpoint` in the config file of the
+current directory, then `push.json`. There is no built-in default. `push`
+sends the key only to the endpoint `login` saved it for: when the first
+endpoint found is another one, `push` stops before any request and names
+both. So a project can set its collector, and a `push` run in its directory
+never sends to another one, unless `--endpoint` or
+`AGENT_STRACE_PUSH_ENDPOINT` names the endpoint, since those come first:
+
+```yaml
+# .agent-strace.yaml (or .agent-strace.yml, or "push" in .agent-strace.json)
+push:
+  endpoint: https://collector.example.com
+```
+
+`push` reads only the config file of the directory it runs in, once per run,
+not one in each session's project, and only when neither `--endpoint` nor
+`AGENT_STRACE_PUSH_ENDPOINT` is set. A config file there that it cannot read
+stops it before any request, since it could name another collector. So does
+one that is not valid JSON, or whose `push` is not an object (JSON) or a
+block of `key: value` lines with the URL on the `endpoint:` line (YAML).
+`push:` with nothing, `null`, `~` or `{}` after it names no endpoint.
+
+`push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
+streaming. Without a key in `push.json` it makes no network request. It never
+follows a redirect, sends `Agent-Strace-Contract: 1`, and uses no proxy for an
+`http` endpoint, as `login` does.
+
+`agent-strace server` stores the [contract session
+fields](collector-contract.md#what-agent-strace-server-implements) only when it
+creates a session, so it keeps `local_chain_ok` from the first upload. Lines
+the hooks stream to the same collector with `AGENT_STRACE_ENDPOINT` have no
+`seq`, so a session with both is never confirmed: its count is higher.
+
+**`--dry-run`** prints the endpoint and where it came from, why a push would
+stop if it would, the tier, each session with the lines and bytes that would
+leave, the values left out or replaced by field, and the sessions left out.
+It sends nothing, writes nothing, and works without a key. `--show` also
+prints each `POST /sessions` body and `POST /events` line as it would be
+sent, on your own terminal.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--endpoint URL` | see above | The collector to push to. It must be the endpoint in `push.json`, in any spelling of it |
+| `--dry-run` | off | Print what would be sent, and send nothing |
+| `--show` | off | With `--dry-run`, also print each body and line that would be sent |
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every session that can go is uploaded or up to date, or the dry run printed |
+| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, another `push` running on the store, or a ledger of another version |
+| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or `--show` without `--dry-run` |
+| `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger |
 
 ---
 

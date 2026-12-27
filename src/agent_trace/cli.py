@@ -63,6 +63,7 @@ from .rbac import cmd_rbac
 from .iac import cmd_apply, cmd_config_diff
 from .sso import cmd_auth
 from .login import cmd_login, cmd_logout
+from .push import cmd_push
 from .baseline import _mean, cmd_baseline
 from .compliance import (
     _parse_time_bound,
@@ -2808,7 +2809,7 @@ JOB_SENTENCE = (
 # The commands `agent-strace --help` lists, in groups.
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Review an agent pull request", ("review", "share", "cognitive-debt")),
-    ("Capture sessions", ("setup", "health", "import", "login", "logout")),
+    ("Capture sessions", ("setup", "health", "import", "login", "logout", "push")),
     ("Look at a session", ("list", "replay", "explain")),
     ("Other", ("mcp", "telemetry", "labs")),
 )
@@ -4186,6 +4187,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("logout", help="remove this machine's saved collector key")
 
+    # push (upload sessions with this machine's collector key)
+    p_push = sub.add_parser(
+        "push", help="upload sessions to the collector this machine is signed in to",
+    )
+    p_push.add_argument(
+        "--endpoint", metavar="URL", default=None,
+        help="collector base URL to push to; it must be the one login saved the key for "
+             "(default: AGENT_STRACE_PUSH_ENDPOINT, push.endpoint in .agent-strace.yaml, "
+             "then push.json)",
+    )
+    p_push.add_argument(
+        "--dry-run", action="store_true",
+        help="print what would be sent, and send nothing",
+    )
+    p_push.add_argument(
+        "--show", action="store_true",
+        help="with --dry-run, also print each body and event line that would be sent",
+    )
+
     # auth (SSO login/logout/status)
     p_auth = sub.add_parser("auth", help="authenticate with a hosted collector via SSO")
     auth_sub = p_auth.add_subparsers(dest="auth_cmd")
@@ -5079,6 +5099,7 @@ def main() -> None:
         "auth": cmd_auth,
         "login": cmd_login,
         "logout": cmd_logout,
+        "push": cmd_push,
         "optimize": cmd_optimize,
         "oncall": cmd_oncall,
         "freshness": cmd_freshness,

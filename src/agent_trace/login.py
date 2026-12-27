@@ -17,9 +17,9 @@ saves it in ``~/.agent-strace/push.json``. ``logout`` removes it.
   from the last 30 days, all on, and asks which to turn off. The key and the
   choices are written together, so a ``push.json`` with a key always has them.
 
-No command uploads sessions with this key yet, and nothing reads the project
-choices. The hooks send events to a collector only when AGENT_STRACE_ENDPOINT
-is set, with AGENT_STRACE_AUTH_KEY, as before.
+``agent-strace push`` (push.py) uploads the sessions of the projects left on
+with this key, when the user runs it. The hooks send events to a collector
+only when AGENT_STRACE_ENDPOINT is set, with AGENT_STRACE_AUTH_KEY, as before.
 """
 
 from __future__ import annotations
@@ -53,7 +53,10 @@ from .store import TraceStore, default_trace_dir
 # The notice login shows before the projects step. It is one constant, so
 # the text changes in one place.
 CONSENT_NOTICE = (
-    "No command uploads sessions with this key yet. This step records which projects may upload."
+    "agent-strace push uploads the sessions of the projects left on to this collector: "
+    "event types, timing, IDs, tool names, models and counts. Every other value is left out "
+    "or sent as [OMITTED]. "
+    "It sends nothing until you run it."
 )
 
 PUSH_FILE_NAME = "push.json"
@@ -580,9 +583,30 @@ class Project:
     sessions: int
     upload: bool = True
     # The contract's upload_tier for the project's sessions, "metadata" or
-    # "content". No command uploads with this key yet, so it is always None
-    # and login shows none.
+    # "content". push sends only the metadata tier, so it is always None and
+    # login shows none.
     upload_tier: str | None = None
+
+
+def project_fallback(store: TraceStore) -> str:
+    """Return the project of a session that recorded no working directory.
+
+    That is the directory that holds the trace store.
+    """
+    return os.path.dirname(os.path.abspath(str(store.storage_root)))
+
+
+def session_project(meta, fallback: str) -> str:
+    """Return the project of a session: the working directory it recorded.
+
+    A session that recorded none, or a relative one, belongs to *fallback*.
+    login lists projects by this rule and push looks up their choices by it.
+    """
+    attribution = meta.attribution if isinstance(meta.attribution, dict) else {}
+    directory = attribution.get("working_dir")
+    if not isinstance(directory, str) or not os.path.isabs(directory):
+        directory = fallback
+    return os.path.normpath(directory)
 
 
 def find_projects(trace_dir: str, now: float) -> list[Project]:
@@ -598,7 +622,7 @@ def find_projects(trace_dir: str, now: float) -> list[Project]:
     except (OSError, ValueError) as exc:
         raise LoginError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
     cutoff = now - PROJECT_WINDOW_DAYS * 86400
-    fallback = os.path.dirname(os.path.abspath(str(store.storage_root)))
+    fallback = project_fallback(store)
     counts: dict[str, int] = {}
     for meta in sessions:
         # A session without a usable start time is listed: leaving it out
@@ -606,11 +630,7 @@ def find_projects(trace_dir: str, now: float) -> list[Project]:
         started = usable_number(meta.started_at)
         if started is not None and started < cutoff:
             continue
-        attribution = meta.attribution if isinstance(meta.attribution, dict) else {}
-        directory = attribution.get("working_dir")
-        if not isinstance(directory, str) or not os.path.isabs(directory):
-            directory = fallback
-        directory = os.path.normpath(directory)
+        directory = session_project(meta, fallback)
         counts[directory] = counts.get(directory, 0) + 1
     return [Project(directory, count) for directory, count in sorted(counts.items())]
 

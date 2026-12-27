@@ -332,6 +332,7 @@ at once, for example a hook and a CLI command:
 |---|---|
 | `~/.agent-strace/auth.json` | Per-server CLI tokens from `agent-strace auth login` |
 | `~/.agent-strace/push.json` | This machine's collector key and project choices from `agent-strace login`, mode `0600`, lock wait 2 s |
+| `.agent-traces/push-ledger.json` | What `agent-strace push` has confirmed at each collector, with no key and no session content, mode `0600`, lock wait 2 s for the whole run |
 | `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, current analytics session, and whether the research invite was shown (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |
 | `.agent-traces/rbac.json` | RBAC assignments |
 | `.agent-traces/identities.json`, `.agent-traces/team_budgets.json` | Entries written by `agent-strace apply` |

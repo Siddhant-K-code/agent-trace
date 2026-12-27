@@ -1406,7 +1406,7 @@ class TestProjects(LoginCase):
 class TestCli(LoginCase):
     def test_commands_are_in_capture_sessions(self):
         groups = dict(cli.HELP_GROUPS)
-        self.assertEqual(groups["Capture sessions"][-2:], ("login", "logout"))
+        self.assertEqual(groups["Capture sessions"][-3:], ("login", "logout", "push"))
         labs = {name for _, members in cli.LABS_GROUPS for name in members}
         self.assertFalse({"login", "logout"} & labs)
 
