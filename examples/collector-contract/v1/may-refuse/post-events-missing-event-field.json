@@ -1,7 +1,7 @@
 {
-  "name": "post-events-invalid-tenant-id",
-  "summary": "A receiver may refuse a POST /events line whose tenant_id is over 256 characters, has a control character or is only white space, or store it.",
-  "may_refuse": "invalid-tenant-id",
+  "name": "post-events-missing-event-field",
+  "summary": "A receiver may refuse a POST /events line without event_id or timestamp, counting it in errors and storing the batch's other lines, or store it with the missing field filled in.",
+  "may_refuse": "missing-event-field",
   "steps": [
     {
       "request": {
@@ -35,10 +35,15 @@
           {
             "event_type": "tool_call",
             "timestamp": 1767225601,
-            "event_id": "contract-e1",
+            "event_id": "contract-valid",
             "session_id": "contract-session-1",
-            "data": {},
-            "tenant_id": "contract-tenant-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            "data": {}
+          },
+          {
+            "event_type": "tool_call",
+            "timestamp": 1767225601,
+            "session_id": "contract-session-1",
+            "data": {}
           }
         ]
       },
@@ -47,7 +52,7 @@
           "response": {
             "status": 200,
             "json": {
-              "accepted": 1,
+              "accepted": 2,
               "errors": 0
             }
           },
@@ -62,8 +67,19 @@
                 "ndjson": [
                   {
                     "event_type": "tool_call",
-                    "event_id": "contract-e1",
-                    "session_id": "contract-session-1"
+                    "timestamp": 1767225601,
+                    "event_id": "contract-valid",
+                    "session_id": "contract-session-1",
+                    "data": {}
+                  },
+                  {
+                    "event_type": "tool_call",
+                    "timestamp": 1767225601,
+                    "session_id": "contract-session-1",
+                    "data": {},
+                    "event_id": {
+                      "$type": "string"
+                    }
                   }
                 ]
               }
@@ -74,11 +90,11 @@
           "response": {
             "status": 202,
             "json": {
-              "accepted": 0,
+              "accepted": 1,
               "errors": 1,
               "refused": [
                 {
-                  "line": 1,
+                  "line": 2,
                   "code": "invalid_event"
                 }
               ]
@@ -92,7 +108,15 @@
               },
               "response": {
                 "status": 200,
-                "ndjson": []
+                "ndjson": [
+                  {
+                    "event_type": "tool_call",
+                    "timestamp": 1767225601,
+                    "event_id": "contract-valid",
+                    "session_id": "contract-session-1",
+                    "data": {}
+                  }
+                ]
               }
             }
           ]
@@ -131,10 +155,15 @@
           {
             "event_type": "tool_call",
             "timestamp": 1767225601,
+            "event_id": "contract-valid",
+            "session_id": "contract-session-2",
+            "data": {}
+          },
+          {
+            "event_type": "tool_call",
             "event_id": "contract-e2",
             "session_id": "contract-session-2",
-            "data": {},
-            "tenant_id": "contract\u0007tenant"
+            "data": {}
           }
         ]
       },
@@ -143,7 +172,7 @@
           "response": {
             "status": 200,
             "json": {
-              "accepted": 1,
+              "accepted": 2,
               "errors": 0
             }
           },
@@ -156,10 +185,21 @@
               "response": {
                 "status": 200,
                 "ndjson": [
+                  {
+                    "event_type": "tool_call",
+                    "timestamp": 1767225601,
+                    "event_id": "contract-valid",
+                    "session_id": "contract-session-2",
+                    "data": {}
+                  },
                   {
                     "event_type": "tool_call",
                     "event_id": "contract-e2",
-                    "session_id": "contract-session-2"
+                    "session_id": "contract-session-2",
+                    "data": {},
+                    "timestamp": {
+                      "$type": "number"
+                    }
                   }
                 ]
               }
@@ -170,11 +210,11 @@
           "response": {
             "status": 202,
             "json": {
-              "accepted": 0,
+              "accepted": 1,
               "errors": 1,
               "refused": [
                 {
-                  "line": 1,
+                  "line": 2,
                   "code": "invalid_event"
                 }
               ]
@@ -188,103 +228,15 @@
               },
               "response": {
                 "status": 200,
-                "ndjson": []
-              }
-            }
-          ]
-        }
-      }
-    },
-    {
-      "request": {
-        "method": "POST",
-        "path": "/sessions",
-        "headers": {
-          "Content-Type": "application/json"
-        },
-        "json": {
-          "session_id": "contract-session-3",
-          "started_at": 1767225600,
-          "agent_name": "contract-agent"
-        }
-      },
-      "response": {
-        "status": 200,
-        "json": {
-          "session_id": "contract-session-3",
-          "status": "ok"
-        }
-      }
-    },
-    {
-      "request": {
-        "method": "POST",
-        "path": "/events",
-        "headers": {
-          "Content-Type": "application/x-ndjson"
-        },
-        "ndjson": [
-          {
-            "event_type": "tool_call",
-            "timestamp": 1767225601,
-            "event_id": "contract-e3",
-            "session_id": "contract-session-3",
-            "data": {},
-            "tenant_id": "   "
-          }
-        ]
-      },
-      "outcomes": {
-        "stored": {
-          "response": {
-            "status": 200,
-            "json": {
-              "accepted": 1,
-              "errors": 0
-            }
-          },
-          "then": [
-            {
-              "request": {
-                "method": "GET",
-                "path": "/sessions/contract-session-3/events"
-              },
-              "response": {
-                "status": 200,
                 "ndjson": [
                   {
                     "event_type": "tool_call",
-                    "event_id": "contract-e3",
-                    "session_id": "contract-session-3"
+                    "timestamp": 1767225601,
+                    "event_id": "contract-valid",
+                    "session_id": "contract-session-2",
+                    "data": {}
                   }
                 ]
-              }
-            }
-          ]
-        },
-        "refused": {
-          "response": {
-            "status": 202,
-            "json": {
-              "accepted": 0,
-              "errors": 1,
-              "refused": [
-                {
-                  "line": 1,
-                  "code": "invalid_event"
-                }
-              ]
-            }
-          },
-          "then": [
-            {
-              "request": {
-                "method": "GET",
-                "path": "/sessions/contract-session-3/events"
-              },
-              "response": {
-                "status": 200,
-                "ndjson": []
               }
             }
           ]

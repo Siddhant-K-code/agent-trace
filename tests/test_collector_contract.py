@@ -9,7 +9,8 @@ reason until the server implements it.
 agent-strace server does not offer sign-in, so the fixtures that require
 ``device-sign-in`` also run against ``_FakeSignInReceiver``, a small
 receiver in this file whose clock moves only when a fixture waits. The
-fixtures with ``may_refuse`` also run against ``_FakeStoreReceiver``, once
+fixtures with ``may_refuse``, which the manifest lists in
+``may_refuse_fixtures``, also run against ``_FakeStoreReceiver``, once
 refusing what they send and once storing it, since either passes.
 """
 
@@ -22,6 +23,7 @@ import json
 import os
 import re
 import secrets
+import string
 import tempfile
 import threading
 import time
@@ -95,11 +97,16 @@ _MAX_SEQ = 2**53 - 1
 _ABSENT = {"$absent": True}
 
 
+def fixture_paths() -> list[str]:
+    """Return the manifest's fixture files: fixtures, then may_refuse_fixtures."""
+    return MANIFEST["fixtures"] + MANIFEST["may_refuse_fixtures"]
+
+
 def load_fixtures() -> list[dict]:
     """Return the fixtures in manifest order."""
     return [
         json.loads((FIXTURE_DIR / name).read_text(encoding="utf-8"))
-        for name in MANIFEST["fixtures"]
+        for name in fixture_paths()
     ]
 
 
@@ -460,11 +467,16 @@ class _FixtureRunner:
 
         if "ndjson" in expected:
             self.assertEqual(media_type(response), "application/x-ndjson", label)
-            lines = [
-                json.loads(line)
-                for line in body.decode("utf-8").split("\n")
-                if line.strip()
-            ]
+            texts = [line for line in body.decode("utf-8").split("\n") if line.strip()]
+            lines = [json.loads(text) for text in texts]
+            # Every stored line reads back whole: the three event fields,
+            # and one value for each name in every object.
+            for text, line in zip(texts, lines):
+                self.assertEqual(repeated_names(text), [], f"{label}: {text[:200]!r}")
+                self.assertTrue(
+                    isinstance(line, dict) and all(name in line for name in _EVENT_FIELDS),
+                    f"{label}: a line without {', '.join(_EVENT_FIELDS)}: {text[:200]!r}",
+                )
             self.assertEqual(match(expected["ndjson"], lines), [], label)
             return
         if expected["status"] >= 400:
@@ -919,26 +931,67 @@ class TestSignInFixturesCatchMistakes(unittest.TestCase):
 # A receiver that refuses or stores what a receiver may refuse
 # ---------------------------------------------------------------------------
 
-# The fields that the trace schema and the contract name. A top-level name
-# that differs from one of them only in letter case is a case-variant name.
-_CONTRACT_FIELDS = frozenset(
-    {f.name for f in dataclasses.fields(TraceEvent)}
-    | {f.name for f in dataclasses.fields(SessionMeta)}
-    | {"seq", "upload_tier", "research_opt_in", "local_chain_ok", "sanitizer",
-       "sanitizer_version"}
+# The contract fields: the top-level names in the manifest's contract_fields,
+# one list for a session body and an event line.
+_CONTRACT_FIELDS = frozenset(MANIFEST["contract_fields"])
+# A case variant compares ASCII letters only: A-Z read as a-z, nothing else.
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+# The code points with the Unicode White_Space property.
+_WHITE_SPACE = frozenset(
+    [chr(code) for code in range(0x09, 0x0E)]
+    + [" ", "\x85", "\xa0", " "]
+    + [chr(code) for code in range(0x2000, 0x200B)]
+    + [" ", " ", " ", " ", "　"]
 )
 _SESSION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _EVENT_FIELDS = ("event_type", "event_id", "timestamp")
+_STEP_KINDS = frozenset({"create", "update", "line"})
 
 
-class _RepeatedName(ValueError):
-    """A JSON object repeats a member name."""
+class _Members(list):
+    """The (name, value) pairs of one JSON object in order, a repeated name kept."""
 
 
-def _unique_names(pairs: list[tuple[str, object]]) -> dict:
-    if len({name for name, _ in pairs}) != len(pairs):
-        raise _RepeatedName("a member name is repeated")
-    return dict(pairs)
+def repeated_names(text: str) -> list[tuple[tuple, list]]:
+    """Return each name that an object in the JSON *text* repeats, at any depth.
+
+    Each item is the name's path from the top, such as ("data", "tool_name"),
+    and its values in order.
+    """
+    found = []
+    stack = [((), json.loads(text, object_pairs_hook=_Members))]
+    while stack:
+        path, value = stack.pop()
+        if isinstance(value, _Members):
+            values: dict[str, list] = {}
+            for name, item in value:
+                values.setdefault(name, []).append(item)
+                stack.append(((*path, name), item))
+            found.extend(
+                ((*path, name), items) for name, items in values.items() if len(items) > 1
+            )
+        elif isinstance(value, list):
+            stack.extend(((*path, index), item) for index, item in enumerate(value))
+    return found
+
+
+def is_case_variant(name: str) -> bool:
+    """Whether *name* is not a contract field but is one once A-Z are read as a-z."""
+    return name not in _CONTRACT_FIELDS and name.translate(_ASCII_LOWER) in _CONTRACT_FIELDS
+
+
+def is_refusable_tenant_id(value: object) -> bool:
+    """Whether *value* is a tenant_id that a receiver may refuse.
+
+    That is a string of more than 256 Unicode code points, one with a
+    character of general category Cc, or one of only Unicode White_Space
+    characters. An empty tenant_id is no tenant.
+    """
+    return isinstance(value, str) and value != "" and (
+        len(value) > 256
+        or any(unicodedata.category(char) == "Cc" for char in value)
+        or all(char in _WHITE_SPACE for char in value)
+    )
 
 
 def refusals_for(text: str, *, line: bool) -> set[str]:
@@ -948,34 +1001,77 @@ def refusals_for(text: str, *, line: bool) -> set[str]:
     POST /events line.
     """
     found = set()
-    try:
-        document = json.loads(text, object_pairs_hook=_unique_names)
-    except _RepeatedName:
+    if repeated_names(text):
         found.add("repeated-name")
-        document = json.loads(text)
+    document = json.loads(text)
     if any(name.startswith("_") for name in document):
         found.add("reserved-name")
-    folded = {name.lower() for name in _CONTRACT_FIELDS}
-    if any(name not in _CONTRACT_FIELDS and name.lower() in folded for name in document):
+    if any(is_case_variant(name) for name in document):
         found.add("case-variant-name")
-    tenant = document.get("tenant_id")
-    if isinstance(tenant, str) and tenant and (
-        len(tenant) > 256
-        or not tenant.strip()
-        or any(unicodedata.category(char) == "Cc" for char in tenant)
-    ):
+    if is_refusable_tenant_id(document.get("tenant_id")):
         found.add("invalid-tenant-id")
-    if line and not all(name in document for name in _EVENT_FIELDS):
+    if line and not all(name in document for name in ("event_id", "timestamp")):
         found.add("missing-event-field")
     return found
+
+
+def _read_back_matcher(value):
+    """Return the matcher for a stored JSON *value*: a repeated name as one of its values."""
+    if isinstance(value, _Members):
+        grouped: dict[str, list] = {}
+        for name, item in value:
+            grouped.setdefault(name, []).append(item)
+        return {
+            name: (
+                {"$type": "string", "$pattern": f"^({'|'.join(items)})$"}
+                if len(items) > 1 else _read_back_matcher(items[0])
+            )
+            for name, items in grouped.items()
+        }
+    if isinstance(value, list):
+        return [_read_back_matcher(item) for item in value]
+    return value
+
+
+def read_back(text: str, *, line: bool, base: dict | None = None) -> dict:
+    """Return the matcher for what a receiver that stores *text* reads back.
+
+    *text* is a POST /sessions body, or with *line* one POST /events line.
+    Each contract field reads back as sent, and a repeated name as exactly
+    one of its values. A name a receiver may keep or drop is left out, but
+    the field a case variant differs from stays absent unless it was sent.
+    A line's missing event_id or timestamp reads back filled in. *base* is
+    the matcher for the session that *text* updates.
+    """
+    top = _read_back_matcher(json.loads(text, object_pairs_hook=_Members))
+    expected = dict(base or {})
+    expected.update({name: value for name, value in top.items() if name in _CONTRACT_FIELDS})
+    for name in top:
+        if is_case_variant(name):
+            expected.setdefault(name.translate(_ASCII_LOWER), _ABSENT)
+    if line:
+        expected.setdefault("event_id", {"$type": "string"})
+        expected.setdefault("timestamp", {"$type": "number"})
+    return expected
+
+
+def _fold_case(document: dict) -> dict:
+    """Return *document* with each case variant read as its contract field, the last kept."""
+    return {
+        (name.translate(_ASCII_LOWER) if is_case_variant(name) else name): value
+        for name, value in document.items()
+    }
 
 
 class _FakeStoreReceiver(ReceiverUnderTest):
     """A receiver that keeps sessions and events in memory, for the may_refuse fixtures.
 
-    With *refuses* it refuses every body or line that refusals_for names, and
-    without it stores them. *quirk* names one way it breaks the contract,
-    which a fixture must catch.
+    With *refuses* it refuses every body or line that refusals_for names.
+    Without it stores them, so that each line reads back whole: one value
+    for each name, and an event_id or timestamp filled in when the line had
+    none. Either way it refuses a line without event_type, which it has
+    nothing to fill in for. *quirk* names one way it breaks the contract,
+    which a fixture must catch (see TestOptionalRefusals.MISTAKES).
     """
 
     def __init__(self, port: int, refuses: bool, quirk: str | None) -> None:
@@ -984,7 +1080,7 @@ class _FakeStoreReceiver(ReceiverUnderTest):
         self.quirk = quirk
         self.lock = threading.Lock()
         self.sessions: dict[str, dict] = {}
-        self.events: dict[str, list[dict]] = {}
+        self.events: dict[str, list[str]] = {}
 
     @classmethod
     def start(
@@ -1001,16 +1097,24 @@ class _FakeStoreReceiver(ReceiverUnderTest):
         test.addCleanup(server.shutdown)
         return receiver
 
+    def has_session(self, session_id: str) -> bool:
+        with self.lock:
+            return session_id in self.sessions
+
     def store_session(self, document: dict) -> None:
         with self.lock:
             self.sessions.setdefault(document["session_id"], {}).update(document)
             self.events.setdefault(document["session_id"], [])
 
-    def store_event(self, event: dict) -> None:
+    def store_line(self, session_id: str, text: str) -> None:
+        """Keep *text* as the line GET /sessions/<id>/events answers."""
         with self.lock:
-            session_id = event["session_id"]
             self.sessions.setdefault(session_id, {"session_id": session_id})
-            self.events.setdefault(session_id, []).append(event)
+            self.events.setdefault(session_id, []).append(text)
+
+    def clear_lines(self, session_id: str) -> None:
+        with self.lock:
+            self.events[session_id] = []
 
 
 class _FakeStoreHandler(BaseHTTPRequestHandler):
@@ -1056,13 +1160,13 @@ class _FakeStoreHandler(BaseHTTPRequestHandler):
         )
         with self.receiver.lock:
             meta = self.receiver.sessions.get(segments[1]) if found else None
-            events = list(self.receiver.events.get(segments[1], [])) if found else []
+            lines = list(self.receiver.events.get(segments[1], [])) if found else []
         if meta is None:
             self.fail(404, "not_found", "not found")
         elif len(segments) == 2:
             self.answer_json(200, meta)
         else:
-            body = "".join(json.dumps(event) + "\n" for event in events)
+            body = "".join(line + "\n" for line in lines)
             self.answer(200, body.encode("utf-8"), "application/x-ndjson")
 
     def do_POST(self):
@@ -1089,60 +1193,134 @@ class _FakeStoreHandler(BaseHTTPRequestHandler):
         ):
             self.fail(400, "invalid_request", "a JSON object with a valid session_id is required")
             return
-        quirk = self.receiver.quirk
-        if self.receiver.refuses and refusals_for(text, line=False):
-            if quirk == "refused-body-stored":
-                self.receiver.store_session(document)
+        receiver, quirk = self.receiver, self.receiver.quirk
+        if receiver.refuses and refusals_for(text, line=False):
+            if quirk == "refused-body-stored" or (
+                quirk == "refused-update-applied" and receiver.has_session(document["session_id"])
+            ):
+                receiver.store_session(document)
             code = SESSION_UNREADABLE if quirk == "refused-body-wrong-code" else "invalid_request"
             self.fail(400, code, "this receiver refuses the body")
             return
+        if quirk == "folds-case":
+            document = _fold_case(document)
         if quirk != "stored-body-lost":
-            self.receiver.store_session(document)
+            receiver.store_session(document)
         self.answer_json(200, {"session_id": document["session_id"], "status": "ok"})
 
     def post_events(self, text: str) -> None:
-        accepted, refused = 0, []
+        receiver, quirk = self.receiver, self.receiver.quirk
+        checked = []
         for number, line in enumerate(text.split("\n"), start=1):
             line = line.strip(" \t\r")
-            if not line:
-                continue
-            code = self.store_line(line)
-            if code:
-                refused.append({"line": number, "code": code})
-            else:
+            if line:
+                checked.append((number, *self.check_line(line)))
+        if quirk == "refuses-whole-batch" and any(code for _, code, _, _ in checked):
+            checked = [(number, "invalid_event", None, None) for number, *_ in checked]
+        accepted, refused = 0, []
+        for number, code, session_id, stored in checked:
+            if stored is not None:
+                receiver.store_line(session_id, stored)
+            if not code:
                 accepted += 1
+                continue
+            refused.append({"line": number, "code": code})
+            if quirk == "refusal-clears-session" and session_id is not None:
+                receiver.clear_lines(session_id)
         answer = {"accepted": accepted, "errors": len(refused)}
         if refused:
             answer["refused"] = refused
         self.answer_json(202 if refused else 200, answer)
 
-    def store_line(self, line: str) -> str:
-        """Store one line and return "", or return its refusal code."""
+    def check_line(self, line: str) -> tuple[str, str | None, str | None]:
+        """Return a line's refusal code or "", its session, and the text to store, if any."""
         try:
             event = json.loads(line)
         except ValueError:
-            return "invalid_json"
+            return "invalid_json", None, None
         if not isinstance(event, dict):
-            return "not_an_object"
+            return "not_an_object", None, None
         session_id = event.get("session_id")
         if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
-            return "invalid_session_id"
+            return "invalid_session_id", None, None
         quirk = self.receiver.quirk
+        if quirk == "stores-raw-lines":
+            # Stores and serves each line as it was sent.
+            return "", session_id, line
+        if "event_type" not in event:
+            return "invalid_event", session_id, None
         if self.receiver.refuses and refusals_for(line, line=True):
-            if quirk == "refused-line-stored":
-                self.receiver.store_event(event)
-            return "invalid_json" if quirk == "refused-line-wrong-code" else "invalid_event"
-        if quirk != "stored-line-lost":
-            self.receiver.store_event(event)
-        return ""
+            code = "invalid_json" if quirk == "refused-line-wrong-code" else "invalid_event"
+            return code, session_id, line if quirk == "refused-line-stored" else None
+        if quirk == "stored-line-lost":
+            return "", session_id, None
+        if quirk == "folds-case":
+            event = _fold_case(event)
+        event.setdefault("event_id", secrets.token_hex(6))
+        event.setdefault("timestamp", time.time())
+        return "", session_id, json.dumps(event)
 
 
 def _optional_fixtures() -> list[dict]:
     return [fixture for fixture in load_fixtures() if "may_refuse" in fixture]
 
 
-def _outcome_steps(fixture: dict) -> list[dict]:
-    return [step for step in fixture["steps"] if "outcomes" in step]
+def _outcome_steps(fixture: dict) -> list[tuple[int, dict]]:
+    """Return each step with outcomes and its number from 1."""
+    return [
+        (number, step)
+        for number, step in enumerate(fixture["steps"], start=1)
+        if "outcomes" in step
+    ]
+
+
+def _only_step(fixture: dict, number: int) -> dict:
+    """Return *fixture* with step *number* as its only step with outcomes."""
+    steps = [
+        step for index, step in enumerate(fixture["steps"], start=1)
+        if "outcomes" not in step or index == number
+    ]
+    return dict(fixture, steps=steps)
+
+
+def _sent(request: dict) -> list[str]:
+    """Return the JSON texts a request sends: its body, or each of its NDJSON lines."""
+    body = request_body(request).decode("utf-8")
+    if request["path"] == "/sessions":
+        return [body]
+    return [line for line in body.split("\n") if line]
+
+
+def _written(request: dict) -> tuple[str, str]:
+    """Return the session a step's request writes, and the path that reads it back."""
+    if request["path"] == "/sessions":
+        session_id = json.loads(_sent(request)[0])["session_id"]
+        return session_id, f"/sessions/{session_id}"
+    (session_id,) = {json.loads(line)["session_id"] for line in _sent(request)}
+    return session_id, f"/sessions/{session_id}/events"
+
+
+def _created(fixture: dict, number: int) -> str | None:
+    """Return the body that created the session step *number* updates, or None for a create."""
+    request = fixture["steps"][number - 1]["request"]
+    session_id, _ = _written(request)
+    for step in fixture["steps"][:number - 1]:
+        earlier = step.get("request", {})
+        if (
+            "response" in step
+            and earlier.get("method") == "POST"
+            and earlier.get("path") == "/sessions"
+            and _written(earlier)[0] == session_id
+        ):
+            return _sent(earlier)[0]
+    return None
+
+
+def _step_kind(fixture: dict, number: int) -> str:
+    """Return what step *number* of *fixture* sends: "create", "update" or "line"."""
+    if fixture["steps"][number - 1]["request"]["path"] == "/events":
+        return "line"
+    return "update" if _created(fixture, number) is not None else "create"
 
 
 class TestOptionalRefusals(unittest.TestCase):
@@ -1151,29 +1329,42 @@ class TestOptionalRefusals(unittest.TestCase):
     # What agent-strace server does at each step with outcomes. It keeps
     # refusing a bad tenant_id, and storing what it stores today.
     SERVER_OUTCOMES = {
-        "post-sessions-repeated-name": ["stored"],
-        "post-events-repeated-name": ["stored"],
-        "post-sessions-reserved-name": ["stored"],
+        "post-sessions-repeated-name": ["stored", "stored", "stored"],
+        "post-events-repeated-name": ["stored", "stored"],
+        "post-sessions-reserved-name": ["stored", "stored"],
         "post-events-reserved-name": ["stored"],
-        "post-sessions-case-variant-name": ["stored"],
-        "post-events-case-variant-name": ["stored"],
-        "post-sessions-invalid-tenant-id": ["refused", "refused", "refused"],
+        "post-sessions-case-variant-name": ["stored", "stored", "stored"],
+        "post-events-case-variant-name": ["stored", "stored"],
+        "post-sessions-invalid-tenant-id": ["refused", "refused", "refused", "refused"],
         "post-events-invalid-tenant-id": ["refused", "refused", "refused"],
-        # A line without event_type is refused. One without event_id or
-        # timestamp is stored with an ID the server makes or the time it
-        # stores the line.
-        "post-events-missing-event-field": ["refused", "stored", "stored"],
+        # It fills in an event_id it makes, or the time it stores the line.
+        "post-events-missing-event-field": ["stored", "stored"],
     }
 
-    # A broken receiver: whether it refuses, and the path whose fixtures must
-    # catch it.
+    # A broken receiver: whether it refuses, the kinds of step that must
+    # catch it, and the fixtures whose steps must, or None for all of them.
     MISTAKES = {
-        "refused-body-stored": (True, "/sessions"),
-        "refused-body-wrong-code": (True, "/sessions"),
-        "stored-body-lost": (False, "/sessions"),
-        "refused-line-stored": (True, "/events"),
-        "refused-line-wrong-code": (True, "/events"),
-        "stored-line-lost": (False, "/events"),
+        # A refused body that is stored anyway, or refused with another code.
+        "refused-body-stored": (True, {"create", "update"}, None),
+        "refused-body-wrong-code": (True, {"create", "update"}, None),
+        # A refused update that is applied anyway.
+        "refused-update-applied": (True, {"update"}, None),
+        # A body answered as stored that is not.
+        "stored-body-lost": (False, {"create", "update"}, None),
+        "refused-line-stored": (True, {"line"}, None),
+        "refused-line-wrong-code": (True, {"line"}, None),
+        "stored-line-lost": (False, {"line"}, None),
+        # A batch refused whole for one line, and a refusal that drops the
+        # session's other lines.
+        "refuses-whole-batch": (True, {"line"}, None),
+        "refusal-clears-session": (True, {"line"}, None),
+        # A store that binds a case variant to its contract field.
+        "folds-case": (False, _STEP_KINDS, {"post-sessions-case-variant-name",
+                                            "post-events-case-variant-name"}),
+        # Lines read back with a name twice, or without event_id or
+        # timestamp.
+        "stores-raw-lines": (False, {"line"}, {"post-events-repeated-name",
+                                               "post-events-missing-event-field"}),
     }
 
     def run_quietly(self, fixture: dict, start=None) -> list[str]:
@@ -1182,6 +1373,9 @@ class TestOptionalRefusals(unittest.TestCase):
         case = CollectorContractTest("run_fixture")
         self.addCleanup(case.doCleanups)
         return case.run_fixture(fixture, start=start)
+
+    def fixture(self, name: str) -> dict:
+        return json.loads((FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
 
     def test_manifest_describes_each_optional_refusal(self):
         self.assertTrue(MANIFEST["optional_refusals"])
@@ -1197,67 +1391,166 @@ class TestOptionalRefusals(unittest.TestCase):
         self.assertEqual(listed, set(MANIFEST["optional_refusals"]))
 
     def test_each_optional_refusal_is_tested_where_it_applies(self):
-        # A body and a line for each rule, except the event fields, which
-        # only a line has.
-        paths: dict[str, set[str]] = {}
+        # In a create, an update and a line for each rule, except the event
+        # fields, which only a line has.
+        kinds: dict[str, set[str]] = {}
         for fixture in _optional_fixtures():
-            for step in _outcome_steps(fixture):
-                paths.setdefault(fixture["may_refuse"], set()).add(step["request"]["path"])
-        both = {"/sessions", "/events"}
-        self.assertEqual(paths, {
-            "repeated-name": both,
-            "reserved-name": both,
-            "case-variant-name": both,
-            "invalid-tenant-id": both,
-            "missing-event-field": {"/events"},
+            for number, _ in _outcome_steps(fixture):
+                kinds.setdefault(fixture["may_refuse"], set()).add(_step_kind(fixture, number))
+        self.assertEqual(kinds, {
+            "repeated-name": _STEP_KINDS,
+            "reserved-name": _STEP_KINDS,
+            "case-variant-name": _STEP_KINDS,
+            "invalid-tenant-id": _STEP_KINDS,
+            "missing-event-field": {"line"},
         })
-        self.assertEqual(set(paths), set(MANIFEST["optional_refusals"]))
+        self.assertEqual(set(kinds), set(MANIFEST["optional_refusals"]))
 
     def test_each_step_sends_only_what_its_fixture_names(self):
         for fixture in _optional_fixtures():
-            for number, step in enumerate(fixture["steps"], start=1):
-                if "outcomes" not in step:
-                    continue
+            for number, step in _outcome_steps(fixture):
                 with self.subTest(fixture=fixture["name"], step=number):
                     request = step["request"]
-                    body = request_body(request).decode("utf-8")
+                    sent = _sent(request)
                     if request["path"] == "/sessions":
-                        self.assertEqual(refusals_for(body, line=False), {fixture["may_refuse"]})
+                        self.assertEqual(
+                            [refusals_for(text, line=False) for text in sent],
+                            [{fixture["may_refuse"]}],
+                        )
+                        continue
+                    # Exactly one line has the shape, after a valid line, so
+                    # a receiver that refuses the batch fails.
+                    shapes = [
+                        index for index, text in enumerate(sent, start=1)
+                        if refusals_for(text, line=True)
+                    ]
+                    self.assertEqual(len(shapes), 1)
+                    self.assertGreater(shapes[0], 1)
+                    self.assertEqual(
+                        refusals_for(sent[shapes[0] - 1], line=True), {fixture["may_refuse"]}
+                    )
+                    for text in sent:
+                        self.assertIn("event_type", json.loads(text))
+
+    def test_each_then_step_reads_what_its_step_wrote(self):
+        # Each step with outcomes writes its own session, and both of its
+        # outcomes read that session back, so a refusal that stored anyway
+        # or a store that lost the line shows in that step.
+        for fixture in _optional_fixtures():
+            written = []
+            for number, step in _outcome_steps(fixture):
+                session_id, path = _written(step["request"])
+                written.append(session_id)
+                for name in _OUTCOMES:
+                    for then_step in step["outcomes"][name]["then"]:
+                        with self.subTest(fixture=fixture["name"], step=number, outcome=name):
+                            self.assertEqual(then_step["request"]["method"], "GET")
+                            self.assertEqual(then_step["request"]["path"], path)
+            self.assertEqual(len(written), len(set(written)), fixture["name"])
+
+    def test_each_then_step_reads_back_what_its_step_sent(self):
+        # A store reads back each contract field as sent. A refusal leaves
+        # the session as it was: none after a create, the created one after
+        # an update, and only the batch's other lines after a line.
+        not_found = {"status": 404, "json": {"error": {"code": "not_found",
+                                                       "message": {"$type": "string"}}}}
+        for fixture in _optional_fixtures():
+            for number, step in _outcome_steps(fixture):
+                with self.subTest(fixture=fixture["name"], step=number):
+                    request = step["request"]
+                    sent = _sent(request)
+                    get = {"method": "GET", "path": _written(request)[1]}
+                    if request["path"] == "/events":
+                        stored = {"status": 200, "ndjson": [
+                            read_back(text, line=True) for text in sent
+                        ]}
+                        refused = {"status": 200, "ndjson": [
+                            read_back(text, line=True) for text in sent
+                            if not refusals_for(text, line=True)
+                        ]}
                     else:
-                        lines = [line for line in body.split("\n") if line]
-                        self.assertEqual(len(lines), 1)
-                        self.assertEqual(refusals_for(lines[0], line=True), {fixture["may_refuse"]})
+                        created = _created(fixture, number)
+                        before = None if created is None else read_back(created, line=False)
+                        stored = {"status": 200,
+                                  "json": read_back(sent[0], line=False, base=before)}
+                        refused = not_found if before is None else {"status": 200, "json": before}
+                    self.assertEqual(
+                        step["outcomes"]["stored"]["then"], [{"request": get, "response": stored}]
+                    )
+                    self.assertEqual(
+                        step["outcomes"]["refused"]["then"], [{"request": get, "response": refused}]
+                    )
+
+    def test_a_repeated_name_is_tested_at_the_top_and_nested(self):
+        # Each repeat is of distinct plain strings, so the pattern that
+        # matches either one needs no escapes.
+        depths: dict[str, set[bool]] = {}
+        for fixture in _optional_fixtures():
+            if fixture["may_refuse"] != "repeated-name":
+                continue
+            for number, step in _outcome_steps(fixture):
+                with self.subTest(fixture=fixture["name"], step=number):
+                    ((path, values),) = [
+                        repeat for text in _sent(step["request"]) for repeat in repeated_names(text)
+                    ]
+                    self.assertEqual(len(set(values)), len(values))
+                    for value in values:
+                        self.assertRegex(value, r"^[a-z0-9-]+$")
+                    depths.setdefault(step["request"]["path"], set()).add(len(path) > 1)
+        self.assertEqual(depths, {"/sessions": {False, True}, "/events": {False, True}})
 
     def test_a_refusal_looks_as_the_contract_says(self):
-        # A refused body: 400 invalid_request, and the session is not there.
-        # A refused line: 202, counted in errors and listed as invalid_event,
-        # and not stored. A stored body or line: 200.
+        # A refused body: 400 invalid_request. A refused line: 202, counted
+        # in errors and listed by its line as invalid_event, with the
+        # batch's other lines accepted. A stored body or batch: 200.
         for fixture in _optional_fixtures():
-            for number, step in enumerate(fixture["steps"], start=1):
-                if "outcomes" not in step:
-                    continue
+            for number, step in _outcome_steps(fixture):
                 with self.subTest(fixture=fixture["name"], step=number):
                     request = step["request"]
-                    stored, refused = (step["outcomes"][name] for name in _OUTCOMES)
+                    stored, refused = (step["outcomes"][name]["response"] for name in _OUTCOMES)
                     self.assertEqual(request["method"], "POST")
-                    self.assertEqual(stored["response"]["status"], 200)
-                    then = [s["response"] for s in refused["then"]]
+                    sent = _sent(request)
                     if request["path"] == "/sessions":
-                        self.assertEqual(refused["response"]["status"], 400)
+                        session_id = json.loads(sent[0])["session_id"]
                         self.assertEqual(
-                            refused["response"]["json"]["error"]["code"], "invalid_request"
+                            stored, {"status": 200, "json": {"session_id": session_id,
+                                                             "status": "ok"}}
                         )
-                        self.assertEqual([r["status"] for r in then], [404])
-                    else:
-                        self.assertEqual(request["path"], "/events")
-                        self.assertEqual(stored["response"]["json"]["errors"], 0)
-                        answer = refused["response"]["json"]
-                        self.assertEqual(refused["response"]["status"], 202)
-                        self.assertEqual(answer["errors"], 1)
-                        self.assertEqual(
-                            [entry["code"] for entry in answer["refused"]], ["invalid_event"]
-                        )
-                        self.assertEqual([(r["status"], r["ndjson"]) for r in then], [(200, [])])
+                        self.assertEqual(refused, {"status": 400, "json": {"error": {
+                            "code": "invalid_request", "message": {"$type": "string"}}}})
+                        continue
+                    self.assertEqual(request["path"], "/events")
+                    (shape,) = [
+                        index for index, text in enumerate(sent, start=1)
+                        if refusals_for(text, line=True)
+                    ]
+                    self.assertEqual(
+                        stored, {"status": 200, "json": {"accepted": len(sent), "errors": 0}}
+                    )
+                    self.assertEqual(refused, {"status": 202, "json": {
+                        "accepted": len(sent) - 1, "errors": 1,
+                        "refused": [{"line": shape, "code": "invalid_event"}]}})
+
+    def test_a_line_without_event_type_is_always_refused(self):
+        fixture = self.fixture("post-events-no-event-type")
+        self.assertNotIn("may_refuse", fixture)
+        self.assertNotIn("requires", fixture)
+        self.assertIn("post-events-no-event-type.json", MANIFEST["fixtures"])
+        self.assertEqual(_outcome_steps(fixture), [])
+        create, sent, read = fixture["steps"]
+        lines = sent["request"]["ndjson"]
+        self.assertEqual(["event_type" in line for line in lines], [True, False])
+        self.assertEqual(refusals_for(json.dumps(lines[0]), line=True), set())
+        self.assertEqual(sent["response"], {"status": 202, "json": {
+            "accepted": 1, "errors": 1, "refused": [{"line": 2, "code": "invalid_event"}]}})
+        self.assertEqual(read["request"], {"method": "GET", "path": _written(sent["request"])[1]})
+        self.assertEqual(read["response"], {
+            "status": 200, "ndjson": [read_back(json.dumps(lines[0]), line=True)]
+        })
+        self.assertIn(
+            "Lines are refused when they are not a JSON object or have no `event_type`,",
+            self.section("POST /events", "###"),
+        )
 
     def test_agent_strace_server_takes_the_pinned_outcomes(self):
         fixtures = _optional_fixtures()
@@ -1267,85 +1560,358 @@ class TestOptionalRefusals(unittest.TestCase):
                 self.assertEqual(self.run_quietly(fixture), self.SERVER_OUTCOMES[fixture["name"]])
 
     def test_every_fixture_passes_on_a_receiver_that_refuses_and_one_that_stores(self):
+        required = self.fixture("post-events-no-event-type")
         for refuses, outcome in ((True, "refused"), (False, "stored")):
+            def start(test, refuses=refuses):
+                return _FakeStoreReceiver.start(test, refuses)
+
             for fixture in _optional_fixtures():
                 with self.subTest(fixture=fixture["name"], outcome=outcome):
-                    taken = self.run_quietly(
-                        fixture,
-                        start=lambda test, refuses=refuses: _FakeStoreReceiver.start(test, refuses),
-                    )
+                    taken = self.run_quietly(fixture, start=start)
                     self.assertEqual(taken, [outcome] * len(_outcome_steps(fixture)))
+            with self.subTest(fixture=required["name"], outcome=outcome):
+                self.assertEqual(self.run_quietly(required, start=start), [])
 
-    def test_every_fixture_fails_on_each_mistake_on_its_path(self):
+    def test_each_outcome_step_fails_on_each_mistake_it_must_catch(self):
+        # Each step runs alone, so one step's failure cannot hide another's.
         caught = set()
-        for quirk, (refuses, path) in self.MISTAKES.items():
-            for fixture in _optional_fixtures():
-                if path not in {step["request"]["path"] for step in _outcome_steps(fixture)}:
-                    continue
-                with self.subTest(quirk=quirk, fixture=fixture["name"]):
+        for quirk, (refuses, kinds, names) in self.MISTAKES.items():
+            def start(test, refuses=refuses, quirk=quirk):
+                return _FakeStoreReceiver.start(test, refuses, quirk)
+
+            selected = [
+                (fixture, number)
+                for fixture in _optional_fixtures()
+                if names is None or fixture["name"] in names
+                for number, _ in _outcome_steps(fixture)
+                if _step_kind(fixture, number) in kinds
+            ]
+            self.assertTrue(selected, quirk)
+            for fixture, number in selected:
+                with self.subTest(quirk=quirk, fixture=fixture["name"], step=number):
                     with self.assertRaises(AssertionError):
-                        self.run_quietly(
-                            fixture,
-                            start=lambda test, refuses=refuses, quirk=quirk: (
-                                _FakeStoreReceiver.start(test, refuses, quirk)
-                            ),
-                        )
-                    caught.add(fixture["name"])
-        self.assertEqual(caught, {fixture["name"] for fixture in _optional_fixtures()})
+                        self.run_quietly(_only_step(fixture, number), start=start)
+                    caught.add((fixture["name"], number))
+        self.assertEqual(caught, {
+            (fixture["name"], number)
+            for fixture in _optional_fixtures()
+            for number, _ in _outcome_steps(fixture)
+        })
+
+    def test_a_receiver_that_stores_lines_as_sent_fails_only_where_they_do_not_read_back(self):
+        def start(test):
+            return _FakeStoreReceiver.start(test, False, "stores-raw-lines")
+
+        _, _, must_fail = self.MISTAKES["stores-raw-lines"]
+        for fixture in _optional_fixtures():
+            if fixture["name"] in must_fail:
+                continue
+            with self.subTest(fixture=fixture["name"]):
+                self.assertEqual(
+                    self.run_quietly(fixture, start=start),
+                    ["stored"] * len(_outcome_steps(fixture)),
+                )
+        with self.assertRaises(AssertionError):
+            self.run_quietly(self.fixture("post-events-no-event-type"), start=start)
+
+    def test_the_contract_fields_are_the_event_and_session_fields_and_seq(self):
+        listed = MANIFEST["contract_fields"]
+        self.assertEqual(listed, sorted(set(listed)))
+        for field in listed:
+            self.assertRegex(field, r"^[a-z_]+$")
+        text = CONTRACT_DOC.read_text(encoding="utf-8")
+        session_fields = text.split("\n## Session fields\n", 1)[1].split("\n## ", 1)[0]
+        contract = set(re.findall(r"^\| `([a-z_]+)` \| (?:string|boolean) \|", session_fields, re.M))
+        self.assertTrue(contract)
+        models = {
+            field.name for model in (TraceEvent, SessionMeta) for field in dataclasses.fields(model)
+        }
+        self.assertEqual(set(listed), models | contract | {"seq"})
+        # The same names that trace schema v1 gives an event and a session.
+        schemas = ROOT / "src" / "agent_trace" / "schemas" / "trace" / "v1"
+        named = set()
+        for name in ("meta.schema.json", "event.schema.json"):
+            named |= set(json.loads((schemas / name).read_text(encoding="utf-8"))["properties"])
+        self.assertEqual(set(listed), named | contract | {"seq"})
+        # Not the counts that GET /sessions/<id> answers, nor any other
+        # response or sign-in name.
+        for name in ("event_count", "max_seq", "status", "code", "line", "accepted",
+                     "device_code"):
+            self.assertNotIn(name, listed)
+
+    def test_a_case_variant_compares_ascii_letters_only(self):
+        line = {"event_type": "tool_call", "timestamp": 1767225601, "event_id": "e1",
+                "session_id": "s", "data": {}}
+        for document, is_line, found in (
+            ({"session_id": "s", "TOTAL_TOKENS": 1}, False, {"case-variant-name"}),
+            ({"session_id": "s", "TENANT_ID": "t"}, False, {"case-variant-name"}),
+            ({"session_id": "s", "Event_Type": "tool_call"}, False, {"case-variant-name"}),
+            ({**line, "Agent_Name": "a"}, True, {"case-variant-name"}),
+            ({**line, "SEQ": 1}, True, {"case-variant-name"}),
+            # Names that are not contract fields in any case.
+            ({"session_id": "s", "EVENT_COUNT": 1, "Max_Seq": 1}, False, set()),
+            ({"session_id": "s", "STATUS": "ok", "Device_Code": "d"}, False, set()),
+            # U+212A KELVIN SIGN and U+017F LATIN SMALL LETTER LONG S are not
+            # ASCII letters, though Unicode case mapping links them to k and s.
+            ({"session_id": "s", "total_toKens": 1}, False, set()),
+            ({"session_id": "s", "ſession_id": "x"}, False, set()),
+            ({"session_id": "s", "tenant_id": "t", "agent_name": "a"}, False, set()),
+            ({**line, "tool_name": "Bash"}, True, set()),
+        ):
+            with self.subTest(names=sorted(document)):
+                self.assertEqual(refusals_for(json.dumps(document), line=is_line), found)
+
+    def test_repeated_names_count_at_any_depth(self):
+        self.assertEqual(repeated_names('{"a":1,"b":{"c":[{"d":1,"d":2}]}}'),
+                         [(("b", "c", 0, "d"), [1, 2])])
+        self.assertEqual(repeated_names('{"a":1,"a":1}'), [(("a",), [1, 1])])
+        self.assertEqual(repeated_names('{"a":{"b":1},"c":{"b":1}}'), [])
+
+    def test_read_back_is_what_a_store_keeps(self):
+        either = {"$type": "string", "$pattern": "^(a-1|a-2)$"}
+        self.assertEqual(
+            read_back('{"session_id":"s","agent_name":"a-1","agent_name":"a-2","_x":1,'
+                      '"Event_Type":"t","attribution":{"user":"a-1","user":"a-2"}}', line=False),
+            {"session_id": "s", "agent_name": either, "attribution": {"user": either},
+             "event_type": _ABSENT},
+        )
+        self.assertEqual(
+            read_back('{"session_id":"s","tenant_id":"t-1","TENANT_ID":"t-2"}', line=False),
+            {"session_id": "s", "tenant_id": "t-1"},
+        )
+        self.assertEqual(
+            read_back('{"session_id":"s","agent_name":"b","TENANT_ID":"t-2"}', line=False,
+                      base={"session_id": "s", "agent_name": "a", "tenant_id": "t-1"}),
+            {"session_id": "s", "agent_name": "b", "tenant_id": "t-1"},
+        )
+        self.assertEqual(
+            read_back('{"event_type":"x","session_id":"s","data":{}}', line=True),
+            {"event_type": "x", "session_id": "s", "data": {},
+             "event_id": {"$type": "string"}, "timestamp": {"$type": "number"}},
+        )
+
+    def test_tenant_ids_a_receiver_may_refuse(self):
+        for value, refusable in (
+            ("x" * 256, False), ("x" * 257, True), ("x" * 256 + " ", True),
+            # Code points, not UTF-16 code units: U+1F600 is one.
+            ("\U0001f600" * 256, False), ("\U0001f600" * 257, True),
+            ("", False), (" team ", False), ("téam", False),
+            ("te\x1bam", True), ("te\nam", True), ("\x7f", True), ("\x9f", True),
+            ("   ", True), ("　", True), ("\x85", True), ("  ", True),
+            (" ", True),
+            # A bidirectional control is category Cf, not Cc.
+            ("te‮am", False),
+            (None, False), (7, False),
+        ):
+            with self.subTest(value=value):
+                self.assertIs(is_refusable_tenant_id(value), refusable)
+
+    def test_white_space_is_the_unicode_white_space_property(self):
+        # Python's str.isspace() also matches U+001C-U+001F, which have no
+        # White_Space property but are control characters.
+        everything = (chr(code) for code in range(0x110000))
+        spaces = {char for char in everything if char.isspace()}
+        self.assertEqual(_WHITE_SPACE, spaces - {chr(code) for code in range(0x1C, 0x20)})
+
+    def test_agent_strace_server_does_what_the_docs_say(self):
+        # The tenant_id, _unknown_fields and fill-in rules that the
+        # "What agent-strace server implements" section and server.md state.
+        port = start_server(self)
+        headers = [(CONTRACT_HEADER, "1"), ("Authorization", f"Bearer {CREDENTIAL}")]
+
+        def post(path: str, data, content_type: str = "application/json"):
+            text = data if isinstance(data, str) else json.dumps(data)
+            response, body = send(
+                port, "POST", path, headers + [("Content-Type", content_type)], text.encode()
+            )
+            return response.status, json.loads(body)
+
+        def get(path: str):
+            response, body = send(port, "GET", path, headers, None)
+            return response.status, body.decode("utf-8")
+
+        def line(session_id: str, **fields) -> str:
+            event = {"event_type": "tool_call", "timestamp": 1767225601, "event_id": "e1",
+                     "session_id": session_id, "data": {}, **fields}
+            return json.dumps(event) + "\n"
+
+        for number, (tenant, kept) in enumerate((
+            ("x" * 256 + " ", "x" * 256), (" " + "x" * 256, "x" * 256),
+            ("\tteam\t", "team"), ("te\u202eam", "te\u202eam"),
+            ("x" * 257, None), ("\u3000", None), ("\x85", None), ("\x1c", None),
+            ("te\x1bam", None),
+        ), start=1):
+            with self.subTest(tenant=tenant[:20]):
+                status, _ = post("/sessions", {"session_id": f"s{number}",
+                                               "started_at": 1767225600, "tenant_id": tenant})
+                self.assertEqual(status, 200 if kept is not None else 400)
+                if kept is not None:
+                    self.assertEqual(json.loads(get(f"/sessions/s{number}")[1])["tenant_id"], kept)
+                post("/sessions", {"session_id": f"e{number}", "started_at": 1767225600})
+                status, answer = post("/events", line(f"e{number}", tenant_id=tenant),
+                                      "application/x-ndjson")
+                self.assertEqual(answer["errors"], 0 if kept is not None else 1)
+                stored = [json.loads(text) for text in get(f"/sessions/e{number}/events")[1].split("\n") if text]
+                self.assertEqual([event.get("tenant_id") for event in stored],
+                                 [kept] if kept is not None else [])
+
+        status, answer = post("/sessions", {"session_id": "u1", "started_at": 1767225600,
+                                            "_unknown_fields": {"a": 1}})
+        self.assertEqual((status, answer["error"]["message"]),
+                         (400, "_unknown_fields is a reserved key"))
+        self.assertEqual(get("/sessions/u1")[0], 404)
+        self.assertEqual(post("/sessions", {"session_id": "u2", "started_at": 1767225600})[0], 200)
+        self.assertEqual(post("/sessions", {"session_id": "u2", "_unknown_fields": {"a": 1}})[0], 200)
+        self.assertNotIn("_unknown_fields", json.loads(get("/sessions/u2")[1]))
+        self.assertEqual(post("/events", line("u2", _unknown_fields={"a": 1}),
+                              "application/x-ndjson")[1]["errors"], 0)
+        self.assertEqual(json.loads(get("/sessions/u2/events")[1])["_unknown_fields"], {"a": 1})
+
+        post("/sessions", {"session_id": "f1", "started_at": 1767225600})
+        sent = line("f1")
+        partial = json.loads(sent)
+        del partial["event_id"], partial["timestamp"]
+        self.assertEqual(post("/events", json.dumps(partial) + "\n",
+                              "application/x-ndjson")[1]["errors"], 0)
+        (stored,) = [
+            json.loads(text) for text in get("/sessions/f1/events")[1].split("\n") if text
+        ]
+        self.assertRegex(stored["event_id"], r"^[0-9a-f]{12}$")
+        self.assertIsInstance(stored["timestamp"], float)
 
     def contract_text(self) -> str:
         return " ".join(CONTRACT_DOC.read_text(encoding="utf-8").split())
 
+    def section(self, heading: str, level: str = "##") -> str:
+        """Return the text under *heading*, up to the next heading at *level*, on one line."""
+        return self.contract_text().split(f" {level} {heading} ", 1)[1].split(f" {level} ", 1)[0]
+
     def test_docs_say_what_a_receiver_may_refuse(self):
-        section = self.contract_text().split(
-            " ## Bodies and lines a receiver may refuse ", 1
-        )[1].split(" ## ", 1)[0]
+        section = self.section("Bodies and lines a receiver may refuse")
         for words in (
-            "A receiver may refuse a body or line that repeats a member name, has a top-level"
-            " name starting with `_` (reserved for receivers), or has a top-level name that"
-            " differs from a contract field only in letter case: 400 `invalid_request` for a"
-            " body, or a refused line counted in `errors`.",
-            "- a `tenant_id` that is longer than 256 characters, has a control character, or"
-            " is only white space;",
-            "- a line without `event_type`, `event_id` or `timestamp`.",
-            "A refused body changes nothing. A refused line is not stored, and `refused` lists"
-            " it with the code `invalid_event`. A receiver may instead store any of these",
+            "This section is about a `POST /sessions` body, for a create or an update, and a"
+            " `POST /events` line.",
+            "A receiver may refuse a body or line that repeats a member name in any object, has"
+            " a top-level name starting with `_` (reserved for receivers), or has a top-level"
+            " name that differs from a contract field only in ASCII letter case: 400"
+            " `invalid_request` for a body, or a refused line counted in `errors`.",
+            "- a `tenant_id` of more than 256 Unicode code points, with a character of general"
+            " category Cc, or of only Unicode White_Space characters;",
+            "- a line without `event_id` or `timestamp`.",
+            "A line without `event_type` is always refused",
+            "A client does not send them. One that gets such a refusal does not resend the body"
+            " or line, as for any other `invalid_request` or `invalid_event`.",
+            "- **Repeats a member name in any object:** the body or line, or an object at any"
+            " depth inside it, names one member twice.",
+            "- **Contract field:** a name in the manifest's `contract_fields`, the same list for"
+            " a body and a line: the event and session metadata fields of [trace schema"
+            " v1](trace-schema.md), the [contract session fields](#session-fields), and `seq`.",
+            "- **Differs only in ASCII letter case:** the name is not a contract field, but is"
+            " one once each ASCII letter `A`–`Z` in it is read as `a`–`z`. No other"
+            " code point counts as another case of a letter.",
+            "- **Unicode code points:** the length counts code points, not UTF-16 code units or"
+            " UTF-8 bytes,",
+            "- **General category Cc:** U+0000–U+001F and U+007F–U+009F.",
+            "- **Unicode White_Space characters:** U+0009–U+000D, U+0020, U+0085, U+00A0,"
+            " U+1680, U+2000–U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.",
+            "A refused body changes nothing: a refused create leaves no session, and a refused"
+            " update leaves the session as it was. A refused line is not stored, and `refused`"
+            " lists it with the code `invalid_event`; the other lines of its batch are stored"
+            " or refused on their own.",
+            "A receiver may instead store any of these, but each line it stores reads back"
+            " with `event_type`, `event_id` and `timestamp` and with one value for each name",
+            "A name that differs from a contract field only in case is kept apart from that"
+            " field, or dropped.",
             "Every other field a receiver does not know is still accepted",
             "[RFC 8259, section 4](https://www.rfc-editor.org/rfc/rfc8259#section-4)",
-            "A receiver may keep fields of its own under `_`",
-            "Some stores bind column names without regard to case",
+            "a receiver may keep fields of its own under `_`",
+            "some stores bind column names without regard to case",
+            "where a control character can change what is shown.",
         ):
             with self.subTest(words=words[:50]):
                 self.assertIn(words, section)
+        self.assertNotIn("does not rely on either", section)
+
+    def test_docs_give_each_refusal_a_reason(self):
+        section = self.section("Bodies and lines a receiver may refuse")
+        reasons = section.split(" Why a receiver may refuse each one: ", 1)[1]
+        for name in (
+            "**Repeated name:**", "**Name starting with `_`:**", "**Case variant:**",
+            "**Long `tenant_id`:**", "**Control character in `tenant_id`:**",
+            "**`tenant_id` of only white space:**", "**Line without `event_id` or `timestamp`:**",
+        ):
+            with self.subTest(reason=name):
+                self.assertIn(f"- {name} ", reasons)
+
+    def test_docs_say_v1_lets_a_receiver_refuse_these_with_existing_codes(self):
+        link = "[Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse)"
+        self.assertIn(
+            f"- Version 1 may also let a receiver refuse the bodies and lines in {link}, with an"
+            " existing code: `invalid_request` for a body and `invalid_event` for a line.",
+            self.section("Version"),
+        )
+        text = CONTRACT_DOC.read_text(encoding="utf-8")
+        (invalid_request,) = re.findall(r"^\| `invalid_request` \| 400 \|.*$", text, re.M)
+        (invalid_event,) = re.findall(r"^\| `invalid_event` \| .*$", text, re.M)
+        for row in (invalid_request, invalid_event):
+            with self.subTest(row=row[:30]):
+                self.assertIn(link, row)
+
+    def test_docs_say_a_stored_line_reads_back_whole(self):
+        self.assertIn(
+            "Each line has `event_type`, `event_id` and `timestamp`, and one value for each"
+            " name in every object. A receiver never adds content a client did not send, so a"
+            " session uploaded with only metadata comes back with only metadata. The one"
+            " exception: a receiver that stores a line without `event_id` or `timestamp`"
+            " fills in the missing field",
+            self.section("GET /sessions/<id>/events", "###"),
+        )
 
     def test_docs_still_accept_every_other_unknown_field(self):
-        section = self.contract_text().split(" ### POST /sessions ", 1)[1].split(" ### ", 1)[0]
         self.assertIn(
             "A field the receiver does not know is accepted; a receiver may keep or drop it."
             " The only names a receiver may refuse instead are those in [Bodies and lines a"
             " receiver may refuse](#bodies-and-lines-a-receiver-may-refuse).",
-            section,
+            self.section("POST /sessions", "###"),
         )
 
-    def test_docs_say_which_ones_agent_strace_server_refuses(self):
+    def test_docs_say_what_agent_strace_server_refuses(self):
         section = self.contract_text().split(" ## What agent-strace server implements ", 1)[1]
-        self.assertIn(
-            "it refuses a `tenant_id` that is longer than 256 characters, has a control"
-            " character or is only white space, and a line without `event_type`. It stores"
-            " the others:",
-            section,
-        )
+        server = " ".join((ROOT / "docs" / "server.md").read_text(encoding="utf-8").split())
+        for doc, words in (
+            (section, "it refuses three: a create that names `_unknown_fields`, a line without"
+                      " `event_type`, and a bad `tenant_id`."),
+            (section, "It measures a `tenant_id` after trimming white space from both ends, and"
+                      " stores the trimmed value."),
+            (server, "Of those, this collector refuses a bad `tenant_id`, a line without"
+                     " `event_type`, and on a create the name `_unknown_fields`. That create"
+                     " gets 400 `_unknown_fields is a reserved key`."),
+            (server, "It measures a `tenant_id` after trimming white space from both ends, as"
+                     " Python's `str.strip()` does, and stores the trimmed value."),
+            (server, "so `\"x\" * 256 + \" \"` is stored as 256 characters"),
+        ):
+            with self.subTest(words=words[:50]):
+                self.assertIn(words, doc)
 
     def test_docs_describe_may_refuse_and_outcomes(self):
-        text = self.contract_text()
-        section = text.split(" ## Conformance fixtures ", 1)[1].split(" ## ", 1)[0]
+        section = self.section("Conformance fixtures")
         for words in (
             "| `optional_refusals` |",
-            "A fixture may also have `may_refuse`: a name from `optional_refusals`.",
+            "| `contract_fields` |",
+            "| `fixtures` | The fixture files that steps 1 to 5 below run |",
+            "| `may_refuse_fixtures` | The fixture files with `may_refuse`, which need step 6"
+            " too. A runner without step 6 reads only `fixtures` |",
+            "The fixtures with `may_refuse` are in `v1/may-refuse/`.",
+            "A fixture may also have `may_refuse`: a name from `optional_refusals`. Such a"
+            " fixture is listed in `may_refuse_fixtures`, not `fixtures`.",
             "have `outcomes` in place of `response`: `stored` and `refused`",
             "6. For a step with `outcomes`, steps 3 to 5 use the `response` of the outcome"
             " whose `status` is the response's; a status that neither has fails the step.",
+            "Only the fixtures in `may_refuse_fixtures` have such steps, so a runner without"
+            " this step reads only `fixtures` and never meets one.",
             "such as `2.1`",
+            "Each line must also have `event_type`, `event_id` and `timestamp`, and name no"
+            " member twice in any object.",
         ):
             with self.subTest(words=words[:50]):
                 self.assertIn(words, section)
@@ -1359,7 +1925,31 @@ class TestFixtureFiles(unittest.TestCase):
             path.name for path in FIXTURE_DIR.glob("*.json") if path.name != "manifest.json"
         )
         self.assertEqual(sorted(MANIFEST["fixtures"]), on_disk)
-        self.assertEqual(len(set(MANIFEST["fixtures"])), len(MANIFEST["fixtures"]))
+        may_refuse = sorted(
+            path.relative_to(FIXTURE_DIR).as_posix()
+            for path in (FIXTURE_DIR / "may-refuse").glob("*.json")
+        )
+        self.assertEqual(sorted(MANIFEST["may_refuse_fixtures"]), may_refuse)
+        everything = sorted(
+            path.relative_to(FIXTURE_DIR).as_posix()
+            for path in FIXTURE_DIR.rglob("*") if path.is_file()
+        )
+        self.assertEqual(everything, sorted(["manifest.json", *fixture_paths()]))
+        self.assertEqual(len(set(fixture_paths())), len(fixture_paths()))
+
+    def test_a_runner_without_outcomes_can_run_every_fixture_in_fixtures(self):
+        # A v1 runner written before outcomes reads only fixtures, so none of
+        # them may have a step it cannot run.
+        for name in MANIFEST["fixtures"]:
+            fixture = json.loads((FIXTURE_DIR / name).read_text(encoding="utf-8"))
+            with self.subTest(fixture=name):
+                self.assertNotIn("may_refuse", fixture)
+                for step in fixture["steps"]:
+                    self.assertLessEqual(set(step), _STEP_KEYS | {"user", "wait"})
+        for name in MANIFEST["may_refuse_fixtures"]:
+            fixture = json.loads((FIXTURE_DIR / name).read_text(encoding="utf-8"))
+            with self.subTest(fixture=name):
+                self.assertIn("may_refuse", fixture)
 
     def test_manifest_matches_the_server(self):
         self.assertEqual(MANIFEST["version"], CONTRACT_VERSION)
@@ -1372,10 +1962,11 @@ class TestFixtureFiles(unittest.TestCase):
         self.assertEqual(MANIFEST["refused_limit"], REFUSED_LIMIT)
 
     def test_every_fixture_has_the_documented_shape(self):
-        for path_name, fixture in zip(MANIFEST["fixtures"], load_fixtures()):
+        for path_name, fixture in zip(fixture_paths(), load_fixtures(), strict=True):
             with self.subTest(fixture=path_name):
                 self.assertLessEqual(set(fixture), _FIXTURE_KEYS)
-                self.assertEqual(f"{fixture['name']}.json", path_name)
+                folder = "may-refuse/" if "may_refuse" in fixture else ""
+                self.assertEqual(f"{folder}{fixture['name']}.json", path_name)
                 self.assertRegex(fixture["name"], r"^[a-z0-9-]+$")
                 self.assertIsInstance(fixture["summary"], str)
                 if "pending" in fixture:
@@ -1630,9 +2221,12 @@ class TestCapabilities(unittest.TestCase):
                 self.assertEqual(fixture["name"].startswith("sign-in-"), requires)
 
     def test_the_single_rule_fixtures_run_on_every_receiver(self):
-        # One tenant rule and one rule for a line without seq: no receiver
-        # may opt out of either.
-        for name in ("post-sessions-tenant-conflict", "post-events-without-seq"):
+        # One tenant rule, one rule for a line without seq and one for a line
+        # without event_type: no receiver may opt out of any of them.
+        for name in (
+            "post-sessions-tenant-conflict", "post-events-without-seq",
+            "post-events-no-event-type",
+        ):
             with self.subTest(fixture=name):
                 fixture = json.loads((FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
                 self.assertNotIn("requires", fixture)
@@ -1666,6 +2260,56 @@ class _StubReceiver(BaseHTTPRequestHandler):
         self.send_header(CONTRACT_HEADER, str(CONTRACT_VERSION))
         self.end_headers()
         self.wfile.write(body)
+
+
+class _NdjsonStub(BaseHTTPRequestHandler):
+    """Answers GET /<name> with the NDJSON line LINES names, and the contract headers."""
+
+    LINES = {
+        "whole": '{"event_type":"tool_call","event_id":"e1","timestamp":1,"data":{"a":1}}',
+        "repeated": '{"event_type":"tool_call","event_id":"e1","timestamp":1,"data":{"a":1,"a":2}}',
+        "no-timestamp": '{"event_type":"tool_call","event_id":"e1","data":{"a":1}}',
+        "no-event-id": '{"event_type":"tool_call","timestamp":1,"data":{"a":1}}',
+        "no-event-type": '{"event_id":"e1","timestamp":1,"data":{"a":1}}',
+    }
+
+    def log_message(self, fmt, *args):  # noqa: ANN001
+        pass
+
+    def do_GET(self):
+        body = (self.LINES[self.path.strip("/")] + "\n").encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header(REQUEST_ID_HEADER, "receiver-made-0001")
+        self.send_header(CONTRACT_HEADER, str(CONTRACT_VERSION))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class TestReadBackRule(unittest.TestCase):
+    """The runner checks that every NDJSON line reads back whole."""
+
+    def test_only_a_whole_line_passes(self):
+        server = HTTPServer(("127.0.0.1", 0), _NdjsonStub)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        case = CollectorContractTest("test_health")
+        for name in _NdjsonStub.LINES:
+            # The matcher names none of the checked fields, so only the
+            # runner's own rule can fail the step.
+            step = {"request": {"method": "GET", "path": f"/{name}"},
+                    "response": {"status": 200, "ndjson": [{"data": {"a": {"$type": "integer"}}}]}}
+            with self.subTest(line=name):
+                run = lambda step=step: case.run_step(  # noqa: E731
+                    "f", 1, step, server.server_address[1], capabilities=frozenset()
+                )
+                if name == "whole":
+                    run()
+                else:
+                    with self.assertRaises(AssertionError):
+                        run()
 
 
 class TestRunnerMarkers(unittest.TestCase):
