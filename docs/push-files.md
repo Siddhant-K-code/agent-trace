@@ -38,8 +38,8 @@ know.
 | Field | Type | Meaning |
 |---|---|---|
 | `version` | integer | `1`, the version of this format |
-| `endpoint` | string | The collector base URL, without a trailing `/` |
-| `key` | string | The key, sent as `Authorization: Bearer <key>`: printable ASCII without spaces |
+| `endpoint` | string | The collector base URL, without a trailing `/`, at most 2048 characters |
+| `key` | string | The key, sent as `Authorization: Bearer <key>`: 16 to 4096 printable ASCII characters without spaces. `push` does not send a shorter one |
 | `key_id` | string, optional | The key's ID in the collector's list of keys. Only for a key from [sign-in](collector-contract.md#sign-in) |
 | `machine_name` | string | The machine's name: 1 to 64 characters from `A-Z a-z 0-9 . _ -` |
 | `saved_at` | integer | When `login` saved the file, in Unix seconds |

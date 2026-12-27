@@ -78,10 +78,13 @@ from .hooks import IMPLICIT_SESSION_SOURCE, metadata_only_data
 from .http_post import no_redirect_opener
 from .inert import inert
 from .login import (
+    KEY_MIN_LENGTH,
     PUSH_FILE_VERSION,
     REDACTED,
     LoginError,
+    _has_key,
     _UnreadablePushFile,
+    _usable_endpoint,
     project_fallback,
     push_file,
     read_push_file,
@@ -153,11 +156,11 @@ PUBLIC_ERROR_CODES = frozenset({
     "rate_limited", "quota_exceeded", "internal_error", "not_implemented", "unavailable",
 })
 _PRINTABLE_KEY = re.compile(r"[!-~]{1,4096}")
-# The shortest key push sends. The keys login gets by the device flow
-# (ast_...) are 36 characters. A short one, such as a collector's own
-# --auth-key, is too easy to guess, and as a secret to redact it would turn
-# common text such as "dev" into [redacted].
-MIN_KEY_LENGTH = 16
+# The shortest key push sends, login's minimum. push.json from an older
+# login, or written by hand, can hold a shorter one, such as a collector's
+# own --auth-key; as a secret to redact it would also turn common text such
+# as "dev" into [redacted].
+MIN_KEY_LENGTH = KEY_MIN_LENGTH
 # The JSON white space other than LF: a line of only these is blank.
 _BLANK = " \t\r"
 
@@ -410,13 +413,15 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
 
     saved = data.get("endpoint") if isinstance(data.get("endpoint"), str) else ""
     if saved:
-        try:
-            # login checked the scheme with the user's --allow-insecure-http,
-            # and push sends only to this endpoint.
-            saved = validate_collector_endpoint(saved, allow_insecure_http=True)
-        except ValueError as exc:
-            raise PushError(f"the endpoint in {inert(path)} cannot be used: {exc}") from None
-    key = data.get("key") if isinstance(data.get("key"), str) else ""
+        # login checked the scheme with the user's --allow-insecure-http, and
+        # push sends only to this endpoint: the one login would take, at most
+        # ENDPOINT_LIMIT characters.
+        saved = _usable_endpoint(saved)
+        if not saved:
+            raise PushError(
+                f"the endpoint in {inert(path)} cannot be used; run agent-strace login --endpoint URL again"
+            )
+    key = data.get("key") if _has_key(data) else ""
     settings.secrets = frozenset({key}) if len(key) >= MIN_KEY_LENGTH else frozenset()
 
     named = _named_endpoint(args, root)
@@ -432,7 +437,7 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
     elif DEFAULT_ENDPOINT:
         settings.endpoint, settings.source = DEFAULT_ENDPOINT, "the built-in default"
 
-    if not key or not saved:
+    if not _has_key(data) or not saved:
         settings.problem = (
             "not logged in: this machine has no saved key. "
             "Run agent-strace login --endpoint URL first"

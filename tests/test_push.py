@@ -1459,6 +1459,49 @@ class TestMetadataTier(PushCase):
         # Three full lines, then the line still being written, which ends the read.
         self.assertEqual(len(calls), 4)
 
+    def test_a_line_finished_while_push_reads_waits_for_the_next_run(self):
+        self.make_session("sess-0001", 4)
+        path = self.events_path("sess-0001")
+        raw = path.read_bytes()
+        cut = raw.rfind(b"\n", 0, len(raw) - 1) + 1
+        full, rest = raw[:cut + 20], raw[cut + 20:]
+        path.write_bytes(full)  # three lines, then a hook still writing the fourth
+        meta = self.store.load_meta("sess-0001")
+        real_open = Path.open
+
+        class HookFinishesMidRead:
+            def __init__(self, handle):
+                self.handle, self.wrote = handle, False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def fileno(self):
+                return self.handle.fileno()
+
+            def readline(self, limit=-1):
+                if not self.wrote:
+                    # The hook finishes its line after push opened the file.
+                    self.wrote = True
+                    with real_open(path, "ab") as hook:
+                        hook.write(rest)
+                return self.handle.readline(limit)
+
+        def opener(self, *args, **kwargs):
+            handle = real_open(self, *args, **kwargs)
+            return HookFinishesMidRead(handle) if self.name == "events.ndjson" else handle
+
+        with mock.patch.object(Path, "open", opener):
+            plan = push.plan_session(self.store, meta, self.project)
+        self.assertEqual(path.read_bytes(), raw)
+        # Only what was there when push opened the file: the fourth line goes next run.
+        self.assertEqual((plan.count, plan.max_seq, plan.size, plan.chain_ok), (3, 3, cut, True))
+        later = push.plan_session(self.store, meta, self.project)
+        self.assertEqual((later.count, later.max_seq, later.size), (4, 4, len(raw)))
+
     def test_the_chain_check_sees_the_lines_verify_sees(self):
         from agent_trace.audit import verify_chain_lines
 
@@ -1871,6 +1914,61 @@ class TestEndpointOrder(PushCase):
         self.assertEqual(code, 1)
         self.assertIn("Error: not logged in: this machine has no saved key. "
                       "Run agent-strace login --endpoint URL first.", err)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs os.mkfifo")
+    def test_a_push_json_that_is_not_a_regular_file_stops_it_at_once(self):
+        self.push_json.parent.mkdir(mode=0o700, exist_ok=True)
+        target = self.root / "elsewhere.json"
+        target.write_text(json.dumps({"version": 1, "endpoint": self.url, "key": MACHINE_KEY}))
+        for name, make, problem in (
+            ("FIFO", lambda: os.mkfifo(self.push_json), "not a regular file"),
+            ("directory", lambda: self.push_json.mkdir(), "not a regular file"),
+            ("symlink", lambda: self.push_json.symlink_to(target), "refusing to read a symlinked"),
+        ):
+            with self.subTest(name=name):
+                make()
+                result = []
+                # A FIFO with no writer would block an open that waits for one.
+                runner = threading.Thread(target=lambda: result.append(self.run_push()), daemon=True)
+                with no_network():
+                    runner.start()
+                    runner.join(20)
+                self.assertFalse(runner.is_alive(), "push blocked on push.json")
+                code, out, err = result[0]
+                if self.push_json.is_dir() and not self.push_json.is_symlink():
+                    self.push_json.rmdir()
+                else:
+                    self.push_json.unlink()
+                self.assertEqual(code, 1)
+                self.assertIn(problem, err)
+                self.assertIn(str(self.push_json), err)
+                self.assertEqual(out, "")
+
+    def test_a_saved_endpoint_login_would_not_take_stops_it(self):
+        for endpoint in ("ftp://collector.example", "not a url", f"https://collector.example/{'p' * 2048}"):
+            with self.subTest(endpoint=endpoint[:40]):
+                self.save_login(endpoint)
+                with no_network():
+                    code, _out, err = self.run_push()
+                self.assertEqual(code, 1)
+                self.assertIn(f"the endpoint in {self.push_json} cannot be used; "
+                              "run agent-strace login --endpoint URL again", err)
+        # The longest endpoint login takes is one push takes too.
+        longest = "http://127.0.0.1:9/" + "p" * (2048 - len("http://127.0.0.1:9/"))
+        self.save_login(longest)
+        with no_network():
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"Endpoint: {longest} (from push.json)", out)
+
+    def test_a_key_that_is_not_a_string_is_no_key(self):
+        for key in (123, ["ast_x"], None, ""):
+            with self.subTest(key=key):
+                self.save_login(self.url, key=key)
+                with no_network():
+                    code, _out, err = self.run_push()
+                self.assertEqual(code, 1)
+                self.assertIn("not logged in: this machine has no saved key", err)
 
     def test_without_a_key_no_endpoint_gets_a_request(self):
         os.environ[push.PUSH_ENDPOINT_ENV] = self.url

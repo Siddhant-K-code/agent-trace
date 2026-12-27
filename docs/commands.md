@@ -1268,7 +1268,10 @@ a key and 404 when it has none. `login` then asks for a key, such as one from
 501 it shows the status and says to give a key if the collector needs one,
 since `agent-strace server` without a key accepts any key. `--key-stdin`
 reads the key from standard input instead and skips sign-in. A key is never
-taken as a flag value, which would leave it in the shell history.
+taken as a flag value, which would leave it in the shell history. A typed or
+piped key is 16 to 4096 printable ASCII characters without spaces: `push`
+does not send a shorter one, so `login` does not save one, and says to get a
+longer key from the collector.
 
 `login` then checks the key once with `GET /sessions`, and stops with the
 collector's answer if it is not `200`. Those are the only requests it makes.
@@ -1579,6 +1582,11 @@ one that is not valid JSON, or whose `push` is not an object (JSON) or a
 block of `key: value` lines with the URL on the `endpoint:` line (YAML),
 and a YAML file with an explicit `? key`. `push:` with nothing, `null`, `~`
 or `{}` after it names no endpoint.
+
+`push` reads `push.json` as `login --status` does: a symlinked `push.json`,
+or one that is not a regular file, such as a FIFO or a directory, stops it at
+once, with exit 1, and so does a saved endpoint that `login --endpoint` would
+not take, such as one over 2048 characters.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
 streaming. Without a key in `push.json` it makes no network request, and a

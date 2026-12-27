@@ -633,7 +633,7 @@ class TestDeviceSignIn(LoginCase):
                 self.assertEqual(err.splitlines()[-2:], ["Nothing was saved.", message])
                 self.assertFalse(self.push.exists())
         # A pasted key was not made for this sign-in, so nothing is said of it.
-        code, out, err = self.login(start_echo(self, status=401), "--yes", secret=lambda p: "pasted.Key-42")
+        code, out, err = self.login(start_echo(self, status=401), "--yes", secret=lambda p: "pasted.Key-42-0000")
         self.assertEqual(code, 1)
         self.assertEqual(err.splitlines()[-1], "Nothing was saved.")
 
@@ -742,13 +742,13 @@ class TestKeyFallback(LoginCase):
             with self.subTest(status=status):
                 self.requests.clear()
                 self.push.unlink(missing_ok=True)
-                code, out, err = self.login(url, "--yes", secret=lambda prompt: "pasted-key-1")
+                code, out, err = self.login(url, "--yes", secret=lambda prompt: "pasted-key-0000001")
                 self.assertEqual(code, 0, err)
                 self.assertIn(
                     f"{url} does not offer sign-in (HTTP {status}). If it needs a key, give one it "
                     "accepts, such as one from agent-strace server keygen.\n", out,
                 )
-                self.assertEqual(self.saved()["key"], "pasted-key-1")
+                self.assertEqual(self.saved()["key"], "pasted-key-0000001")
                 self.assertEqual(self.requests, [*SIGN_IN_REQUESTS, ("GET", "/sessions", True)])
 
     def test_key_stdin_skips_sign_in(self):
@@ -775,6 +775,8 @@ class TestKeyFallback(LoginCase):
             ("empty", "\n", False, "no key on standard input"),
             ("space", "ast_a b\n", False, "the key must be printable ASCII without spaces"),
             ("control", "ast_a\x1bb\n", False, "the key must be printable ASCII without spaces"),
+            ("short", "devkey12345\n", False, "the key is shorter than 16 characters, which push does not send; get a longer key from the collector"),
+            ("15 characters", "k" * 15 + "\n", False, "the key is shorter than 16 characters, which push does not send; get a longer key from the collector"),
         ):
             with self.subTest(case=name):
                 self.requests.clear()
@@ -784,14 +786,21 @@ class TestKeyFallback(LoginCase):
                 self.assertEqual(self.requests, [])
                 self.assertNotIn("a b", err)
 
+    def test_a_key_of_16_characters_is_saved(self):
+        self.assertEqual(login.KEY_MIN_LENGTH, 16)
+        url = f"http://127.0.0.1:{start_server(self, auth_key='k' * 16)}"
+        code, _out, err = self.login(url, "--key-stdin", "--yes", stdin="k" * 16 + "\n")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.saved()["key"], "k" * 16)
+
     def test_a_refused_key_is_not_saved(self):
         url = f"http://127.0.0.1:{start_server(self)}"
-        code, out, err = self.login(url, "--yes", secret=lambda prompt: "ast_wrong_key")
+        code, out, err = self.login(url, "--yes", secret=lambda prompt: "ast_wrong_key_0001")
         self.assertEqual(code, 1)
         self.assertRegex(err, r"Error: the collector refused the key: HTTP 401 unauthorized: .*\(request ID [0-9a-f]{32}\)\.")
         self.assertIn("Nothing was saved.", err)
         self.assertFalse(self.push.exists())
-        self.assert_key_kept_private("ast_wrong_key", out, err)
+        self.assert_key_kept_private("ast_wrong_key_0001", out, err)
 
     def test_refuses_a_pasted_key_it_cannot_send(self):
         url = f"http://127.0.0.1:{start_server(self)}"
@@ -802,6 +811,10 @@ class TestKeyFallback(LoginCase):
             ("ast_a\x1bb", "the key must be printable ASCII without spaces"),
             ("ast_caf\u00e9", "the key must be printable ASCII without spaces"),
             ("a" * 4097, "the key must be printable ASCII without spaces"),
+            ("devkey12345", "the key is shorter than 16 characters, which push does not send; get a longer key from the collector"),
+            ("ast_" + "k" * 11, "the key is shorter than 16 characters, which push does not send; get a longer key from the collector"),
+            # A short key with a space is a key login cannot send at all.
+            ("short key", "the key must be printable ASCII without spaces"),
         ):
             with self.subTest(key=pasted[:12]):
                 self.requests.clear()
@@ -842,8 +855,8 @@ class TestReceiverText(LoginCase):
     def test_a_key_the_collector_copies_back_is_never_printed(self):
         # A pasted key need not have the ast_ shape, so it is removed as given.
         for name, key, options in (
-            ("pasted", "pasted.Key-42", {"secret": lambda prompt: "pasted.Key-42"}),
-            ("--key-stdin", "pasted.Key-43", {"stdin": "pasted.Key-43\n"}),
+            ("pasted", "pasted.Key-42-0000", {"secret": lambda prompt: "pasted.Key-42-0000"}),
+            ("--key-stdin", "pasted.Key-43-0000", {"stdin": "pasted.Key-43-0000\n"}),
             ("sign-in", ECHO_KEY, {}),
         ):
             for status in (401, 500):
@@ -1559,7 +1572,7 @@ class TestNotARegularFile(LoginCase):
         for argv, stdin, stderr in (
             (("login", "--status"), "", self.refused()),
             (("logout",), "", self.refused()),
-            (("login", "--endpoint", self.URL, "--key-stdin", "--yes"), "ast_old_key\n",
+            (("login", "--endpoint", self.URL, "--key-stdin", "--yes"), "ast_old_key_000001\n",
              self.refused() + "Nothing was saved.\n"),
         ):
             with self.subTest(command=" ".join(argv[:2])):
@@ -1578,7 +1591,7 @@ class TestNotARegularFile(LoginCase):
             lock_made = self.lock_file().exists()
             logout = self.logout()
             self.assert_lock_free()
-            login_result = self.login(self.URL, "--key-stdin", "--yes", stdin="ast_old_key\n")
+            login_result = self.login(self.URL, "--key-stdin", "--yes", stdin="ast_old_key_000001\n")
             self.assert_lock_free()
         self.assertEqual(attempts, [])
         self.assertEqual(status, (1, "", self.refused()))
@@ -1798,7 +1811,7 @@ class TestMachineName(LoginCase):
         self.assertEqual(code, 1)
         self.assertEqual(shown, ["This machine signs in as lab-7; --machine-name sets another name.\n"])
         # --key-stdin sends no name, so it shows none.
-        code, out, err = self.login(url, "--key-stdin", "--yes", stdin="k1\n")
+        code, out, err = self.login(url, "--key-stdin", "--yes", stdin="k1-key-0000000001\n")
         self.assertNotIn("signs in as", out)
 
 

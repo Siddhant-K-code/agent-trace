@@ -103,9 +103,13 @@ ENDPOINT_LIMIT = 2048
 # What the user opens: printable ASCII without spaces.
 _URI = re.compile(r"[!-~]{1,2048}")
 _DEVICE_CODE = re.compile(r"[!-~]{1,4096}")
+# The shortest key login saves and push sends. The keys the device flow gives
+# (ast_...) are longer; a shorter one is too easy to guess.
+KEY_MIN_LENGTH = 16
 # A pasted key goes into the Authorization header, so it must be one header
-# token: printable ASCII without spaces.
-_PASTED_KEY = re.compile(r"[!-~]{1,4096}")
+# token: printable ASCII without spaces, at least KEY_MIN_LENGTH long.
+_PASTED_KEY = re.compile(r"[!-~]{16,4096}")
+_PRINTABLE_TOKEN = re.compile(r"[!-~]+")
 # Text in the shape of a key the contract makes, which login never prints.
 _KEY_SHAPE = re.compile(r"ast_[A-Za-z0-9._~+/-]+")
 REDACTED = "[redacted]"
@@ -800,8 +804,18 @@ def _read_key_from_stdin() -> str:
     if not key:
         raise LoginError("no key on standard input", EXIT_USAGE)
     if not _PASTED_KEY.fullmatch(key):
-        raise LoginError("the key must be printable ASCII without spaces", EXIT_USAGE)
+        raise LoginError(_pasted_key_problem(key), EXIT_USAGE)
     return key
+
+
+def _pasted_key_problem(key: str) -> str:
+    """Say why login does not take *key*, which _PASTED_KEY refuses."""
+    if len(key) < KEY_MIN_LENGTH and _PRINTABLE_TOKEN.fullmatch(key):
+        return (
+            f"the key is shorter than {KEY_MIN_LENGTH} characters, which push does not send; "
+            "get a longer key from the collector"
+        )
+    return "the key must be printable ASCII without spaces"
 
 
 def _confirm_replace(existing: dict | None, path: Path, out) -> bool:
@@ -820,7 +834,7 @@ def _read_pasted_key(read_secret: Callable[[str], str]) -> str:
     if not key:
         raise LoginError("no key given")
     if not _PASTED_KEY.fullmatch(key):
-        raise LoginError("the key must be printable ASCII without spaces")
+        raise LoginError(_pasted_key_problem(key))
     return key
 
 
