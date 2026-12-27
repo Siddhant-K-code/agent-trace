@@ -33,6 +33,8 @@ from agent_trace.server import (
     CONTRACT_HEADER,
     CONTRACT_VERSION,
     ERROR_CODES,
+    REFUSAL_CODES,
+    REFUSED_LIMIT,
     REQUEST_ID_HEADER,
     SESSION_UNREADABLE,
     _no_line_breaks,
@@ -79,6 +81,9 @@ _TYPES = {
     "array": lambda v: isinstance(v, list),
 }
 _ENVELOPE_KEYS = {"code", "message", "request_id", "retry_after"}
+_REFUSED_KEYS = {"line", "seq", "code"}
+_MAX_SEQ = 2**53 - 1
+_ABSENT = {"$absent": True}
 
 
 def load_fixtures() -> list[dict]:
@@ -94,9 +99,10 @@ def match(expected, actual, where: str = "$") -> list[str]:
 
     An object in the fixture must be a subset of the actual object, except
     a matcher object with "$type" (and an optional "$pattern" searched in a
-    string, with $ read as in ECMAScript and RE2). An array must have the
-    same length, matched item by item. Other values must be equal; numbers
-    compare by value.
+    string, with $ read as in ECMAScript and RE2), and a key whose value is
+    {"$absent": true}, which the actual object must not have. An array must
+    have the same length, matched item by item. Other values must be equal;
+    numbers compare by value.
     """
     if isinstance(expected, dict) and "$type" in expected:
         problems = []
@@ -111,7 +117,10 @@ def match(expected, actual, where: str = "$") -> list[str]:
             return [f"{where}: expected an object, got {actual!r}"]
         problems = []
         for key, value in expected.items():
-            if key not in actual:
+            if value == _ABSENT:
+                if key in actual:
+                    problems.append(f"{where}.{key}: expected no such key, got {actual[key]!r}")
+            elif key not in actual:
                 problems.append(f"{where}.{key}: missing")
             else:
                 problems.extend(match(value, actual[key], f"{where}.{key}"))
@@ -400,6 +409,39 @@ class _FixtureRunner:
             self.assertEqual(match(expected["json"], document), [], label)
             for field in expected.get("save", []):
                 state.saved[field] = document[field]
+        if (
+            request["method"] == "POST"
+            and request["path"].rstrip("/") == "/events"
+            and response.status in (200, 202)
+        ):
+            self.check_refused(label, json.loads(body))
+
+    def check_refused(self, label: str, answer) -> None:
+        """A POST /events answer lists its refused lines as the contract says."""
+        self.assertIsInstance(answer, dict, label)
+        errors = answer.get("errors")
+        self.assertTrue(_TYPES["integer"](errors), f"{label}: errors is {errors!r}")
+        if "refused" not in answer:
+            self.assertEqual(errors, 0, f"{label}: refused lists the refused lines")
+            return
+        self.assertGreater(errors, 0, f"{label}: refused is left out when no line was refused")
+        refused = answer["refused"]
+        self.assertIsInstance(refused, list, label)
+        self.assertEqual(len(refused), min(errors, MANIFEST["refused_limit"]), label)
+        previous = 0
+        for entry in refused:
+            self.assertIsInstance(entry, dict, label)
+            self.assertLessEqual(set(entry), _REFUSED_KEYS, label)
+            line = entry.get("line")
+            self.assertTrue(
+                _TYPES["integer"](line) and line > previous,
+                f"{label}: line {line!r} after line {previous}",
+            )
+            previous = line
+            self.assertIn(entry.get("code"), MANIFEST["refusal_codes"], label)
+            if "seq" in entry:
+                seq = entry["seq"]
+                self.assertTrue(_TYPES["integer"](seq) and 1 <= seq <= _MAX_SEQ, label)
 
     def check_error(self, label: str, response, body: bytes) -> dict:
         """Check that an error is the envelope, with a listed code for its status.
@@ -823,6 +865,8 @@ class TestFixtureFiles(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(MANIFEST["error_codes"][code], status)
         self.assertEqual(MANIFEST["error_codes"][SESSION_UNREADABLE], 400)
+        self.assertEqual(MANIFEST["refusal_codes"], list(REFUSAL_CODES))
+        self.assertEqual(MANIFEST["refused_limit"], REFUSED_LIMIT)
 
     def test_every_fixture_has_the_documented_shape(self):
         for path_name, fixture in zip(MANIFEST["fixtures"], load_fixtures()):
@@ -873,6 +917,22 @@ class TestFixtureFiles(unittest.TestCase):
                     )
                     if isinstance(code, str):
                         self.assertEqual(MANIFEST["error_codes"][code], response["status"])
+                    refused = (
+                        response["json"].get("refused")
+                        if isinstance(response.get("json"), dict)
+                        else None
+                    )
+                    if isinstance(refused, list):
+                        for entry in refused:
+                            code = entry["code"]
+                            if isinstance(code, str):
+                                self.assertIn(code, MANIFEST["refusal_codes"])
+                            else:
+                                # A matcher, for a line with two problems.
+                                self.assertTrue([
+                                    listed for listed in MANIFEST["refusal_codes"]
+                                    if not match(code, listed)
+                                ])
                     if "save" in response:
                         # A saved field is one the json matcher requires, so
                         # the answer is checked to have it.
@@ -919,6 +979,36 @@ class TestFixtureFiles(unittest.TestCase):
         )
         self.assertEqual(
             {code: int(status) for code, status in rows}, MANIFEST["error_codes"]
+        )
+
+    def test_docs_list_the_same_refusal_codes(self):
+        text = CONTRACT_DOC.read_text(encoding="utf-8")
+        section = text.split("\n### Refusal codes\n", 1)[1].split("\n## ", 1)[0]
+        rows = re.findall(r"^\| `([a-z_]+)` \| ", section, re.M)
+        self.assertEqual(rows, MANIFEST["refusal_codes"])
+
+    def test_docs_state_the_refused_limit(self):
+        text = CONTRACT_DOC.read_text(encoding="utf-8")
+        section = text.split("\n## Refused lines\n", 1)[1].split("\n### ", 1)[0]
+        section = " ".join(section.split())
+        self.assertIn(f"up to {MANIFEST['refused_limit']} of them", section)
+        self.assertIn(f"lists the first {MANIFEST['refused_limit']}", section)
+
+    def test_fixtures_list_a_code_for_each_line_rule(self):
+        # Each rule of POST /events that every receiver applies has a fixture
+        # that lists a refused line with its code.
+        listed = {
+            entry["code"]
+            for fixture in load_fixtures()
+            for step in fixture["steps"]
+            if isinstance(step.get("response", {}).get("json"), dict)
+            for entry in step["response"]["json"].get("refused", [])
+            if isinstance(entry, dict) and isinstance(entry["code"], str)
+        }
+        self.assertLessEqual(
+            {"invalid_json", "not_an_object", "invalid_session_id", "invalid_data",
+             "invalid_timestamp", "invalid_seq", "tenant_mismatch"},
+            listed,
         )
 
     def test_docs_list_every_fixture(self):
@@ -1078,6 +1168,71 @@ class TestRunnerMarkers(unittest.TestCase):
                         self.assertIs(step["response"].get("status_only"), True)
 
 
+class TestRefusedRules(unittest.TestCase):
+    """The runner checks every POST /events answer's refused list."""
+
+    def setUp(self):
+        self.case = CollectorContractTest("test_health")
+
+    def check(self, answer):
+        self.case.check_refused("POST /events", answer)
+
+    def refused(self, *entries, errors=None):
+        entries = list(entries)
+        return {"accepted": 1, "errors": len(entries) if errors is None else errors,
+                "refused": entries}
+
+    def test_a_list_by_line_with_seq_passes(self):
+        self.check(self.refused(
+            {"line": 2, "code": "invalid_json"},
+            {"line": 4, "seq": 3, "code": "invalid_timestamp"},
+            {"line": 9, "seq": 2**53 - 1, "code": "internal_error"},
+        ))
+
+    def test_an_answer_with_no_refused_line_has_no_refused(self):
+        self.check({"accepted": 2, "errors": 0})
+        with self.assertRaises(AssertionError):
+            self.check({"accepted": 2, "errors": 0, "refused": []})
+
+    def test_an_answer_with_a_refused_line_lists_it(self):
+        with self.assertRaises(AssertionError):
+            self.check({"accepted": 0, "errors": 1})
+
+    def test_the_list_has_errors_or_refused_limit_entries(self):
+        limit = MANIFEST["refused_limit"]
+        full = [{"line": number, "code": "invalid_json"} for number in range(1, limit + 1)]
+        self.check(self.refused(*full, errors=limit + 1))
+        for entries, errors in ((full[:-1], limit + 1), (full[:2], 3), (full[:2], 1)):
+            with self.subTest(entries=len(entries), errors=errors):
+                with self.assertRaises(AssertionError):
+                    self.check(self.refused(*entries, errors=errors))
+        with self.assertRaises(AssertionError):
+            self.check(self.refused(*full, {"line": limit + 1, "code": "invalid_json"}))
+
+    def test_each_bad_entry_fails(self):
+        for name, entries in (
+            ("unknown code", [{"line": 1, "code": "too_spicy"}]),
+            ("no code", [{"line": 1}]),
+            ("no line", [{"code": "invalid_json"}]),
+            ("line 0", [{"line": 0, "code": "invalid_json"}]),
+            ("line as text", [{"line": "1", "code": "invalid_json"}]),
+            ("line true", [{"line": True, "code": "invalid_json"}]),
+            ("lines out of order", [{"line": 3, "code": "invalid_json"},
+                                    {"line": 2, "code": "invalid_json"}]),
+            ("same line twice", [{"line": 2, "code": "invalid_json"},
+                                 {"line": 2, "code": "invalid_json"}]),
+            ("seq 0", [{"line": 1, "seq": 0, "code": "invalid_data"}]),
+            ("seq as text", [{"line": 1, "seq": "1", "code": "invalid_data"}]),
+            ("seq 2^53", [{"line": 1, "seq": 2**53, "code": "invalid_data"}]),
+            ("a type", [{"line": 1, "code": "invalid_json", "type": "x"}]),
+            ("line text", [{"line": 1, "code": "invalid_json", "text": "not json"}]),
+            ("entry not an object", ["invalid_json"]),
+        ):
+            with self.subTest(name):
+                with self.assertRaises(AssertionError):
+                    self.check(self.refused(*entries))
+
+
 class TestMatcher(unittest.TestCase):
     def test_object_is_a_subset_and_array_is_exact(self):
         self.assertEqual(match({"a": 1}, {"a": 1, "b": 2}), [])
@@ -1096,6 +1251,12 @@ class TestMatcher(unittest.TestCase):
         self.assertTrue(match({"$type": "string", "$pattern": "^a+$"}, "aab"))
         self.assertTrue(match({"$type": "integer"}, True))
         self.assertEqual(match({"$type": "null"}, None), [])
+
+    def test_absent_matcher_requires_the_key_to_be_missing(self):
+        self.assertEqual(match({"a": 1, "b": {"$absent": True}}, {"a": 1}), [])
+        self.assertTrue(match({"b": {"$absent": True}}, {"b": None}))
+        self.assertTrue(match({"b": {"$absent": True}}, {"b": {"$absent": True}}))
+        self.assertEqual(match([{"seq": {"$absent": True}}], [{"line": 2}]), [])
 
     def test_null_header_leaves_a_default_out_and_a_list_repeats_one(self):
         headers = request_headers(
