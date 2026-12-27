@@ -112,6 +112,13 @@ files that `fingerprint --output` and `drift --save-baseline` write, and the
 lone UTF-16 surrogate, such as `\ud83d`. UTF-8 cannot encode one, so they
 write its escape, the same text the trace file holds.
 
+On Windows, Python often uses cp1252 when you pipe output or redirect it with
+`>`. If standard output uses a strict encoding other than UTF-8, the CLI writes
+each character it cannot encode as a `\uXXXX` escape. Characters above U+FFFF
+use two escapes (a surrogate pair), so JSON still parses. A text report also
+prints recorded backslashes literally, so `\u2500` could be an escaped character
+or the original text. Set `PYTHONIOENCODING=utf-8` to write UTF-8 instead.
+
 ---
 
 ## Review an agent pull request

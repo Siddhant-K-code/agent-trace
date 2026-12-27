@@ -8,6 +8,7 @@ fast path never imports the full CLI.
 """
 
 import argparse
+import codecs
 import contextlib
 import io
 import itertools
@@ -32,6 +33,8 @@ _SRC = _ROOT / "src"
 sys.path.insert(0, str(_SRC))
 
 from agent_trace import cli, copilot_cloud, entry, hooks, skills_eval, telemetry
+from agent_trace.models import SessionMeta
+from agent_trace.store import TraceStore
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +197,42 @@ def _hook_argv(command):
         return tokens[1:]
     index = tokens.index("-m")
     return tokens[index + 2:]
+
+
+class TestLegacyConsoleEncoding(unittest.TestCase):
+    def test_only_a_strict_non_utf8_stdout_gets_escapes(self):
+        cases = (
+            ("cp1252", "strict", "agent_strace_escape"),
+            ("utf-8", "strict", "strict"),
+            ("utf8", "strict", "strict"),
+            ("cp1252", "backslashreplace", "backslashreplace"),
+        )
+        for encoding, errors, expected in cases:
+            with self.subTest(encoding=encoding, errors=errors):
+                stream = io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors=errors)
+                with stream, contextlib.redirect_stdout(stream):
+                    with patch.object(sys, "argv", ["agent-strace", "--version"]), \
+                            self.assertRaises(SystemExit) as exit_info:
+                        cli.main()
+                    self.assertEqual(exit_info.exception.code, 0)
+                    self.assertEqual(stream.errors, expected)
+
+    def test_report_on_a_cp1252_pipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            TraceStore(tmp).create_session(SessionMeta())
+            env = {**_base_env(), "PYTHONIOENCODING": "cp1252"}
+            result = subprocess.run(
+                [sys.executable, "-m", "agent_trace.entry", "--trace-dir", tmp, "list"],
+                env=env, capture_output=True, timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"\\u2500", result.stdout)
+
+    def test_escapes_stay_valid_json(self):
+        codecs.register_error("agent_strace_escape", cli._escape_unencodable)
+        text = "\U0001f680\x81\u2500"
+        raw = json.dumps(text, ensure_ascii=False).encode("cp1252", "agent_strace_escape")
+        self.assertEqual(json.loads(raw.decode("cp1252")), text)
 
 
 class TestGeneratedHookCommands(unittest.TestCase):
