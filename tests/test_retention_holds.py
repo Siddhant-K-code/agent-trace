@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     import _no_telemetry  # noqa: F401
@@ -35,6 +36,13 @@ class TestProtections(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(tmp.name)
+        settings = patch.dict(os.environ, CLAUDE_CONFIG_DIR=tmp.name)
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.managed = Path(tmp.name) / "managed"
+        managed = patch("agent_trace.hook_config.claude_managed_settings_dir", return_value=self.managed)
+        managed.start()
+        self.addCleanup(managed.stop)
         self.store = TraceStore("traces")
         self.history = self.store.base_dir / "retention-holds.ndjson"
         self.policy = Path(".agent-strace.yaml")
@@ -47,6 +55,60 @@ class TestProtections(unittest.TestCase):
         with redirect_stderr(err):
             self.assertEqual(cmd_retention(args, out), code, err.getvalue())
         return err.getvalue() if code else out.getvalue()
+
+    def test_status_appends_protections_and_only_compares_an_explicit_target(self):
+        out = self.run_cli("status")
+        self.assertTrue(out.startswith("Sessions:"))
+        self.assertNotIn("days required", out)
+        self.run_cli("clean", "--max-sessions", "0")
+        out = self.run_cli("status", "--retention-days", "60")
+        self.assertTrue(out.startswith("No sessions found.\n"))
+        self.assertIn("below 60 days required", out)
+        self.assertIn("Active holds: 0", out)
+
+    def test_range_ignores_unrelated_directories_and_requires_iso_dates(self):
+        (self.store.base_dir / "notes").mkdir()
+        day = datetime.fromtimestamp(self.old.started_at, timezone.utc).date().isoformat()
+        for invalid in (day.replace("-", ""), "2026-1-1", "2026-02-29"):
+            self.run_cli("hold", "add", "--since", invalid, "--until", day, "--reason", "case", code=2)
+        self.assertFalse(self.history.exists())
+        self.run_cli("hold", "add", "--since", day, "--until", day, "--reason", "case")
+        self.assertEqual(json.loads(self.history.read_text())["session_ids"], [self.old.session_id])
+
+    def test_unusable_date_asks_for_ids_and_writes_no_partial_hold(self):
+        meta = self.store._session_dir(self.new.session_id) / "meta.json"
+        fields = json.loads(meta.read_text())
+        fields["started_at"] = "bogus"
+        meta.write_text(json.dumps(fields))
+        error = self.run_cli("hold", "add", "--since", "2000-01-01", "--until", "2099-01-01",
+                             "--reason", "case", code=2)
+        self.assertIn("supply IDs", error)
+        self.assertFalse(self.history.exists())
+
+    def test_empty_existing_history_stops_cleanup(self):
+        self.run_cli("hold", "add", self.old.session_id, "--reason", "case")
+        self.history.write_bytes(b"")
+        for action in (("clean", "--max-sessions", "0"), ("hold", "list")):
+            self.assertIn("empty", self.run_cli(*action, code=2))
+        self.assertEqual(len(self.store.list_sessions()), 2)
+
+    def test_dry_run_counts_only_young_sessions_the_limit_would_remove(self):
+        self.policy.write_text("retention:\n  min_age_days: 7\n")
+        for _ in range(4):
+            _add_session(self.store, age_days=1)
+        preview = self.run_cli("clean", "--max-sessions", "2", "--dry-run")
+        self.assertIn("3 below", preview)
+        self.assertIn(self.old.session_id, preview)
+        self.assertNotIn(self.new.session_id, preview)
+        self.assertEqual(len(self.store.list_sessions()), 6)
+
+    def test_fractional_max_age_preserves_cleanup_and_respects_the_floor(self):
+        for invalid in (True, float("nan"), float("inf"), -0.5, 0.9):
+            with self.assertRaises(ValueError):
+                RetentionConfig.from_dict({"min_age_days": 1, "max_age_days": invalid})
+        self.policy.write_text("retention:\n  max_age_days: 30.5\n")
+        self.run_cli("clean")
+        self.assertEqual(self.store.list_sessions(), [self.new])
 
     def test_floor_and_hold_survive_preview_and_cleanup(self):
         self.policy.write_text("retention:\n  min_age_days: 10\n")
@@ -131,17 +193,33 @@ class TestProtections(unittest.TestCase):
         self.assertEqual(len(self.store.list_sessions()), 2)
 
     def test_status_only_reads_the_claude_setting_when_a_floor_applies(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(Path.cwd())):
-            settings = Path("settings.json")
-            settings.write_text('{"cleanupPeriodDays": 10}')
-            self.assertNotIn("cleanupPeriodDays", self.run_cli("status"))
-            self.policy.write_text("retention:\n  min_age_days: 60\n")
-            self.assertIn("10 days", self.run_cli("status"))
-            settings.write_text('{"cleanupPeriodDays": true}')
-            self.assertNotIn("cleanupPeriodDays", self.run_cli("status"))
-            settings.write_text('{}')
-            self.assertIn("30 days", self.run_cli("status"))
+        settings = Path("settings.json")
+        settings.write_text('{"cleanupPeriodDays": 10}')
+        self.assertNotIn("cleanupPeriodDays", self.run_cli("status"))
+        self.policy.write_text("retention:\n  min_age_days: 60\n")
+        self.assertIn("10 days", self.run_cli("status"))
+        settings.write_text('{"cleanupPeriodDays": true}')
+        self.assertNotIn("cleanupPeriodDays", self.run_cli("status"))
+        settings.write_text('{}')
+        self.assertIn("30 days", self.run_cli("status"))
+
+    def test_managed_lifetime_overrides_the_user_in_filename_order(self):
+        self.policy.write_text("retention:\n  min_age_days: 14\n")
+        Path("settings.json").write_text('{"cleanupPeriodDays": 365}')
+        drop_ins = self.managed / "managed-settings.d"
+        drop_ins.mkdir(parents=True)
+        (self.managed / "managed-settings.json").write_text('{"cleanupPeriodDays": 7}')
+        self.assertIn("7 days", self.run_cli("status"))
+        last = drop_ins / "30.json"
+        last.write_text('{"cleanupPeriodDays": 5}')
+        (drop_ins / "10.json").write_text('{"cleanupPeriodDays": 9}')
+        (drop_ins / ".hidden.json").write_text('{"cleanupPeriodDays": 1}')
+        self.assertIn("5 days", self.run_cli("status"))
+        last.write_text(" " * (1024 * 1024) + '{"cleanupPeriodDays": 2}')
+        self.assertNotIn("cleanupPeriodDays", self.run_cli("status"))
+        last.unlink()
+        last.symlink_to("10.json")
+        self.assertNotIn("cleanupPeriodDays", self.run_cli("status"))
 
     def test_status_and_audit_distinguish_floor_from_history(self):
         self.policy.write_text("retention:\n  min_age_days: 30\n")

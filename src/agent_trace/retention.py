@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 import time
@@ -56,7 +57,7 @@ OPEN_SESSION_IDLE_DAYS = 7
 
 @dataclass
 class RetentionConfig:
-    max_age_days: int | None = None       # delete sessions older than N days
+    max_age_days: int | float | None = None  # delete sessions older than N days
     max_sessions: int | None = None       # keep only the most recent N sessions
     max_size_mb: float | None = None      # delete oldest when storage > N MB
     on_delete: str = "log"                # "log" | "silent"
@@ -66,9 +67,12 @@ class RetentionConfig:
     def validate(self) -> None:
         if type(self.min_age_days) is not int or self.min_age_days < 0:
             raise ValueError("min_age_days must be a nonnegative integer")
-        if self.max_age_days is not None:
-            if type(self.max_age_days) is not int or self.max_age_days < self.min_age_days:
-                raise ValueError("max_age_days must be an integer at least min_age_days")
+        age = self.max_age_days
+        if age is not None and (
+            type(age) not in (int, float) or (isinstance(age, float) and not math.isfinite(age))
+            or age < self.min_age_days
+        ):
+            raise ValueError("max_age_days must be a finite number at least min_age_days")
 
     @classmethod
     def from_dict(cls, d: dict) -> "RetentionConfig":
@@ -425,6 +429,7 @@ def _plan(store: TraceStore, config: RetentionConfig) -> _Plan:
                 to_delete.add(meta.session_id)
                 total -= sizes[meta.session_id]
 
+    plan.young.intersection_update(to_delete)
     # Return in oldest-first order for deterministic output
     plan.delete = [
         m.session_id for m in sessions_oldest_first
@@ -584,10 +589,11 @@ def retention_protections(store: TraceStore, config: RetentionConfig, days: floa
     }
 
 
-def format_protections(info: dict, days: float) -> str:
+def format_protections(info: dict, days: float | None) -> str:
     result = "meets" if info["floor_meets_requirement"] else "below"
+    comparison = f" ({result} {days:g} days required)" if days is not None else ""
     return (
-        f"Retention floor: {info['min_age_days']} days ({result} {days:g} days required)\n"
+        f"Retention floor: {info['min_age_days']} days{comparison}\n"
         f"Active holds: {info['active_holds']}\n"
     )
 
@@ -596,16 +602,19 @@ def cmd_retention_status(args: argparse.Namespace, out: TextIO = sys.stdout) -> 
     store = TraceStore(args.trace_dir)
     config = RetentionConfig.load(getattr(args, "config", None))
     status = get_retention_status(store, config)
-    days = getattr(args, "retention_days", 90.0)
-    out.write(format_protections(retention_protections(store, config, days), days))
-
+    _write_status(status, out)
+    days = getattr(args, "retention_days", None)
+    out.write(format_protections(retention_protections(store, config, days or 0), days))
     warning = claude_retention_warning(config.min_age_days)
     if warning:
         out.write(f"WARNING: {warning}\n")
+    return 0
 
+
+def _write_status(status: RetentionStatus, out: TextIO) -> None:
     if status.session_count == 0:
         out.write("No sessions found.\n")
-        return 0
+        return
 
     out.write(f"Sessions:    {status.session_count}\n")
     if status.oldest_session_id:
@@ -622,8 +631,6 @@ def cmd_retention_status(args: argparse.Namespace, out: TextIO = sys.stdout) -> 
         out.write("Run `agent-strace retention clean` to apply.\n")
     else:
         out.write("\nNo sessions exceed retention limits.\n")
-
-    return 0
 
 
 def cmd_retention_clean(args: argparse.Namespace, out: TextIO = sys.stdout) -> int:

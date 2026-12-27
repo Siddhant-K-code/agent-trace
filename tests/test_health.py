@@ -190,7 +190,12 @@ class TestHookSessions(_HealthBase):
     def test_short_claude_transcript_lifetime_warns_without_changing_health(self):
         hook_session("claudeend0000001", "claude")
         settings_dir = Path(self.trace_dir).parent
-        os.environ["CLAUDE_CONFIG_DIR"] = str(settings_dir)
+        env = patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(settings_dir))
+        env.start()
+        self.addCleanup(env.stop)
+        managed = patch("agent_trace.hook_config.claude_managed_settings_dir", return_value=settings_dir / "managed")
+        managed.start()
+        self.addCleanup(managed.stop)
         settings = settings_dir / "settings.json"
         settings.write_text('{"cleanupPeriodDays": 7, "unrelated": "private value"}')
         from agent_trace.retention import RetentionConfig

@@ -53,6 +53,8 @@ def active_holds(store: TraceStore) -> dict[str, dict]:
                     raise ValueError
             except (KeyError, ValueError, TypeError, RecursionError) as exc:
                 raise ValueError(f"invalid retention hold history at line {number}") from exc
+        if not seen:
+            raise ValueError("empty retention hold history")
     return active
 
 
@@ -74,10 +76,12 @@ def _select(store: TraceStore, args: argparse.Namespace) -> list[str]:
     if not args.since or not args.until:
         raise ValueError("provide session IDs or both --since and --until")
     start, end = date.fromisoformat(args.since), date.fromisoformat(args.until)
+    if (start.isoformat(), end.isoformat()) != (args.since, args.until):
+        raise ValueError("use YYYY-MM-DD for --since and --until")
     if start > end:
         raise ValueError("--since must be on or before --until")
     selected = []
-    for meta in store.list_sessions_strict(validate_events=False):
+    for meta in store.list_sessions():
         stamp = usable_time(meta.started_at)
         if stamp is None:
             raise ValueError("cannot select by date with missing start times; supply IDs")

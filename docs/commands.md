@@ -4659,7 +4659,10 @@ sessions from oldest to newest. Use `retention clean --dry-run` to preview.
 The optional `min_age_days` floor (a nonnegative integer, default 0) protects
 younger sessions even if a count or size limit cannot be met. An alternate
 `--config` cannot lower the project floor. A `max_age_days` setting or flag
-below the floor stops cleanup with an error.
+below the floor stops cleanup with an error. The project policy comes from
+the current directory. Run scheduled cleanup from that directory or explicitly
+pass its policy with `--config`. Choosing a store with `--trace-dir` alone
+does not load a policy next to that store.
 
 To keep evidence for an investigation, first add a hold. For example:
 
@@ -4678,16 +4681,22 @@ report held sessions separately from those protected by the floor.
 
 Adds and releases append the ID, timestamp and reason to `retention-holds.ndjson`
 in the store. Adds include the selected session IDs. Keep sensitive details out
-of reasons. A malformed history blocks cleanup. These controls apply only to
+of reasons. An empty or malformed history blocks cleanup and hold operations.
+If a write was interrupted, pause cleanup, preserve the damaged file and
+restore a verified complete history before resuming. Removing the file
+removes all holds. These controls apply only to
 `retention clean`. They cannot prevent manual deletion or tenant erasure.
 
-`retention status` and `audit-readiness` compare the floor with `--retention-days`
-(default 90) and show the number of active holds. The audit JSON keeps observed
+`retention status` and `audit-readiness` show the floor and number of active
+holds. Status compares the floor only when you pass `--retention-days`.
+The audit defaults to 90 days. Its JSON keeps observed
 coverage separate from `min_age_days`, `active_holds` and `floor_meets_requirement`
 under `checks.retention_coverage`. The comparison does not change the score.
 With a floor configured, `retention status` and `health` for Claude sessions
-warn if the user setting `cleanupPeriodDays` (default 30) is shorter. This
-advisory check reads only Claude Code user settings, never transcript files.
+warn if the setting `cleanupPeriodDays` (default 30) is shorter. This
+advisory check reads the user settings, then system `managed-settings.json`
+and the visible JSON files in `managed-settings.d` in name order. The last
+configured value takes precedence. It never reads transcript files.
 
 Retention never deletes an open session, and open sessions do not count toward
 `max_sessions` or `max_size_mb`. A session is open when its metadata has no end

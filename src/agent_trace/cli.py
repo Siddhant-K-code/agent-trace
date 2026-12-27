@@ -52,6 +52,7 @@ from .live_verify import (
 )
 from .entry import HOOK_PROVIDERS, HOOK_SCOPES
 from .hook_config import claude_config_dir as _claude_config_dir
+from .hook_config import claude_managed_settings_dir as _claude_managed_settings_dir
 from .hook_config import codex_config_dir as _codex_config_dir
 from .hook_config import gemini_config_dir as _gemini_config_dir
 from .hooks import CODE_STATE_FLAG, METADATA_ONLY_FLAG, hook_main
@@ -1478,14 +1479,6 @@ def _claude_settings_target() -> str:
     if os.environ.get("CLAUDE_CONFIG_DIR") is None:
         return "~/.claude/settings.json"
     return str(_claude_config_dir() / "settings.json")
-
-
-def _claude_managed_settings_dir() -> Path:
-    if sys.platform == "darwin":
-        return Path("/Library/Application Support/ClaudeCode")
-    if sys.platform == "win32":
-        return Path(r"C:\Program Files\ClaudeCode")
-    return Path("/etc/claude-code")
 
 
 def _verify_claude_setup(args: argparse.Namespace) -> int:
@@ -4690,8 +4683,8 @@ def build_parser() -> argparse.ArgumentParser:
     ret_sub = p_ret.add_subparsers(dest="retention_command")
 
     status = ret_sub.add_parser("status", help="show retention status and what would be deleted")
-    status.add_argument("--retention-days", type=float, default=90.0,
-                        help="compare the configured floor with N days (default: 90)")
+    status.add_argument("--retention-days", type=float,
+                        help="compare the configured floor with N days")
     hold = ret_sub.add_parser("hold", help="protect sessions from retention cleanup")
     actions = hold.add_subparsers(dest="hold_command", required=True)
     add = actions.add_parser("add", help="hold sessions by ID or inclusive UTC date range")
