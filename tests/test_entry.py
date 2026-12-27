@@ -722,14 +722,11 @@ class TestHookProcessEquivalence(unittest.TestCase):
         self.assertEqual(codes, [1, 1, 1, 2, 0, 2, 0, 0, 0, 0, 0])
 
     def test_non_object_payload(self):
-        # A JSON payload that is not an object raises before any handler runs.
-        # Tracebacks name the entry module, so compare the outcome only.
-        steps = [(["hook", "pre-tool"], "[1, 2]")]
-        runs = [self.run_steps(mode, steps) for mode in ("cli", "entry")]
-        for run in runs:
-            run[0]["stderr"] = run[0]["stderr"][-1:]
-        self.assertEqual(runs[1], runs[0])
-        self.assertEqual(runs[0][0]["returncode"], 1)
+        # A JSON payload that is not an object reads as an empty one, as text
+        # that is not JSON does: no traceback, exit 0.
+        steps = [(["hook", "pre-tool"], stdin) for stdin in ("[1, 2]", '"text"', "42", "null")]
+        run = self.compare(steps)
+        self.assertEqual([(step["returncode"], step["stderr"]) for step in run], [(0, [])] * len(steps))
 
 
 # ---------------------------------------------------------------------------
