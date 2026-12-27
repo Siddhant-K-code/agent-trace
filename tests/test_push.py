@@ -981,6 +981,16 @@ class TestWait(PushCase):
         self.assertNotIn("to every session", out)
         self.assertEqual(proxy.seen, [])
 
+    def test_a_run_with_no_sessions_does_not_blame_the_key(self):
+        # A trace store with no session at all: nothing was tried, so no 403 came.
+        self.traces.mkdir(parents=True, exist_ok=True)
+        proxy, _port, _storage = self.proxied(lambda seen, _length: ("answer", self.FORBIDDEN))
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.endswith("Done: 0 uploaded, 0 up to date, 0 not uploaded.\n"), out)
+        self.assertNotIn("to every session", out)
+        self.assertEqual(proxy.seen, [])
+
     def test_a_403_beside_a_session_left_out_by_project_does_not_blame_the_key(self):
         # Every session push tried to send got a 403, but another one was not
         # tried: its project is not turned on in push.json.
