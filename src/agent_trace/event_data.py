@@ -43,9 +43,10 @@ the patch an ``apply_patch`` call sends. :func:`tool_arguments` reads all
 three, :func:`patch_texts` reads the patch text in an arguments object,
 :func:`patch_paths` reads the file paths a patch names, and
 :func:`change_paths` reads those of an imported Codex ``changes`` argument.
-:func:`event_paths` returns the files an event names, :func:`is_edit` says
-whether the event writes them, and :func:`edited_paths` returns the files it
-writes, including each file of a patch (:func:`patch_targets`).
+:func:`event_paths` returns the files an event names, reads included, and
+each file of a patch, :func:`is_edit` says whether the event writes them, and
+:func:`edited_paths` returns the files it writes (for a patch,
+:func:`patch_targets`). A check on writes reads :func:`edited_paths`.
 
 An event's ``timestamp`` must be a Unix time in seconds. The collector refuses
 one that is not (see :func:`refused_timestamp_warning`), but an older version
@@ -313,11 +314,13 @@ def _call_name(event: TraceEvent, tool_name: str | None) -> str:
 def event_paths(event: TraceEvent, tool_name: str | None = None) -> list[str]:
     """Return the file paths an event names, as stored, in order, once each.
 
-    A tool call names each PATH_KEYS argument and, for a PATCH_TOOLS call with
-    the patch stored as text, each file the patch adds, updates, deletes or
-    moves to. A FILE_WRITE or FILE_READ event names its path, file_path or uri.
-    Other events name none. *tool_name* is the lower-cased tool name to use
-    instead of the event's ``tool_name`` field.
+    A tool call names each PATH_KEYS argument. A PATCH_TOOLS call also names
+    each file its patch adds, updates, deletes or moves to, with the patch
+    text stored as the whole arguments or in a PATCH_TEXT_KEYS argument (see
+    :func:`patch_texts`), and each file of an imported Codex ``changes``
+    argument. A FILE_WRITE or FILE_READ event names its path, file_path or
+    uri. Other events name none. *tool_name* is the lower-cased tool name to
+    use instead of the event's ``tool_name`` field.
     """
     if not isinstance(event.data, Mapping):
         return []
@@ -326,8 +329,11 @@ def event_paths(event: TraceEvent, tool_name: str | None = None) -> list[str]:
     elif event.event_type == EventType.TOOL_CALL:
         args, raw = tool_arguments(event)
         values = [args.get(key) for key in PATH_KEYS]
-        if raw is not None and _call_name(event, tool_name) in PATCH_TOOLS:
-            values.extend(patch_paths(raw))
+        if _call_name(event, tool_name) in PATCH_TOOLS:
+            for text in (raw, *patch_texts(args)):
+                if text is not None:
+                    values.extend(patch_paths(text))
+            values.extend(change_paths(args.get("changes")))
     else:
         return []
     return list(dict.fromkeys(v for v in values if isinstance(v, str) and v))
@@ -387,30 +393,27 @@ def is_edit(event: TraceEvent, tool_name: str | None = None) -> bool:
 def patch_targets(event: TraceEvent) -> list[str]:
     """Return the files a PATCH_TOOLS call writes, in order, once each.
 
-    Reads the paths in its patch text (the whole arguments, or a
-    PATCH_TEXT_KEYS argument, see :func:`patch_texts`), its path arguments
-    and an imported Codex ``changes`` argument.
+    Reads its path arguments, the paths in its patch text (the whole
+    arguments, or a PATCH_TEXT_KEYS argument, see :func:`patch_texts`) and an
+    imported Codex ``changes`` argument, as :func:`event_paths` does for a
+    PATCH_TOOLS call, whatever the event's tool name is.
     """
-    paths = event_paths(event, "apply_patch")
-    args = tool_arguments(event)[0]
-    for text in patch_texts(args):
-        paths.extend(patch_paths(text))
-    paths.extend(change_paths(args.get("changes")))
-    return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
+    return [path.strip() for path in event_paths(event, "apply_patch") if path.strip()]
 
 
-def edited_paths(event: TraceEvent) -> list[str]:
+def edited_paths(event: TraceEvent, tool_name: str | None = None) -> list[str]:
     """Return the files an event edits, whichever edit tool it used.
 
     A PATCH_TOOLS call, such as ``apply_patch`` or OpenCode's ``patch``,
     edits every file its patch names. An event :func:`is_edit` does not
-    count, such as a shell command, edits none.
+    count, such as a shell command, edits none. *tool_name* works as in
+    :func:`event_paths`.
     """
-    if not is_edit(event):
+    if not is_edit(event, tool_name):
         return []
-    if event.event_type == EventType.TOOL_CALL and _call_name(event, None) in PATCH_TOOLS:
+    if event.event_type == EventType.TOOL_CALL and _call_name(event, tool_name) in PATCH_TOOLS:
         return patch_targets(event)
-    return event_paths(event)
+    return event_paths(event, tool_name)
 
 
 class NonObjectEventDataError(ValueError):

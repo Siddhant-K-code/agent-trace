@@ -426,17 +426,202 @@ def _rewrite(command: str, fold: bool) -> str:
     return "".join(out)
 
 
+# shlex takes time quadratic in the length of one word. So a word longer than
+# this is read by :func:`_shorten` in one pass, and shlex sees a short stand-in
+# for it, and puts the word's value back in the tokens.
+_LONG_WORD = 4096
+# A stand-in is a number between two copies of a private-use character that
+# the text does not hold, from U+E001 to U+F8FF (U+E000 is _FD_MARK). Only
+# text that holds all 6,399 of them is not shortened.
+_MARKS = range(0xE001, 0xF900)
+_MARK_RUN = re.compile("[\ue001-\uf8ff]+")
+# Words as shlex reads them here: split at whitespace " \t\r" and
+# PUNCTUATION, with posix quotes and escapes. Each pattern repeats a single
+# character class, for which ``re`` keeps no state per character; a repeated
+# group would keep some for every character or part. So :func:`_word_end` and
+# :func:`_word_value` step over quotes and escapes themselves.
+_SEPARATOR = frozenset(" \t\r;&|()<>\n")
+_SEPARATORS = re.compile(r"[ \t\r;&|()<>\n]+")
+# A run outside quotes, up to a separator, a quote or an escape.
+_PLAIN = re.compile(r"""[^ \t\r;&|()<>\n'"\\]+""")
+# A run inside "...", up to its end or an escape.
+_QUOTED = re.compile(r'[^"\\]*')
+# A long word's value is joined from this many parts at a time, so a word of
+# many short parts holds few objects at once.
+_JOIN_EVERY = 1024
+
+
+class _Unclosed(Exception):
+    """A quote or an escape never ends, where shlex raises ValueError."""
+
+
+class _Lexed(NamedTuple):
+    command: str
+    tokens: tuple[str, ...]
+    parsed: bool
+
+
+# The last command :func:`_lex` read and its result. A shell call's writes
+# and its git steps read the same command one after the other.
+_last_lexed: _Lexed | None = None
+
+
+def _word_end(text: str, pos: int) -> int:
+    """Return where the word that starts at *pos* in *text* ends.
+
+    Raises :class:`_Unclosed` when a quote or an escape in it never ends.
+    """
+    size = len(text)
+    while pos < size:
+        char = text[pos]
+        if char == "'":
+            end = text.find("'", pos + 1)
+            if end < 0:
+                raise _Unclosed
+            pos = end + 1
+        elif char == '"':
+            pos = _QUOTED.match(text, pos + 1).end()
+            while pos < size and text[pos] == "\\":
+                if pos + 1 == size:
+                    raise _Unclosed
+                pos = _QUOTED.match(text, pos + 2).end()
+            if pos == size:
+                raise _Unclosed
+            pos += 1
+        elif char == "\\":
+            if pos + 1 == size:
+                raise _Unclosed
+            pos += 2
+        elif char in _SEPARATOR:
+            break
+        else:
+            pos = _PLAIN.match(text, pos).end()
+    return pos
+
+
+def _word_value(text: str, pos: int, end: int) -> str:
+    """Return the token shlex gives for the word ``text[pos:end]``, from :func:`_word_end`."""
+    chunks: list[str] = []
+    parts: list[str] = []
+    quoted = False
+    while pos < end:
+        char = text[pos]
+        if quoted:
+            stop = _QUOTED.match(text, pos).end()
+            parts.append(text[pos:stop])
+            if text[stop] == '"':
+                quoted = False
+                pos = stop + 1
+            else:
+                # In "...", shlex drops the backslash only before " and \.
+                escaped = text[stop + 1]
+                parts.append(escaped if escaped in '"\\' else text[stop:stop + 2])
+                pos = stop + 2
+        elif char == "'":
+            close = text.find("'", pos + 1)
+            parts.append(text[pos + 1:close])
+            pos = close + 1
+        elif char == '"':
+            quoted = True
+            pos += 1
+        elif char == "\\":
+            parts.append(text[pos + 1])
+            pos += 2
+        else:
+            stop = _PLAIN.match(text, pos).end()
+            parts.append(text[pos:stop])
+            pos = stop
+        if len(parts) >= _JOIN_EVERY:
+            chunks.append("".join(parts))
+            parts.clear()
+    chunks.append("".join(parts))
+    return "".join(chunks)
+
+
+def _free_mark(text: str) -> str | None:
+    """Return a character of :data:`_MARKS` that *text* does not hold, or
+    None when it holds every one. One pass over *text*, none for ASCII."""
+    used: set[str] = set()
+    if not text.isascii():
+        for run in _MARK_RUN.finditer(text):
+            used.update(run.group())
+            if len(used) == len(_MARKS):
+                return None
+    return next(mark for mark in map(chr, _MARKS) if mark not in used)
+
+
+def _shorten(text: str, mark: str) -> tuple[str, dict[str, str]] | None:
+    """Return *text* with each word over :data:`_LONG_WORD` replaced by a
+    stand-in made with *mark*, which *text* does not hold, and the token each
+    stand-in is for.
+
+    None when a quote or an escape in *text* never ends, so shlex would raise.
+    One pass, in time and memory linear in *text*.
+    """
+    pieces: list[str] = []
+    values: dict[str, str] = {}
+    last = pos = 0
+    size = len(text)
+    while pos < size:
+        if text[pos] in _SEPARATOR:
+            pos = _SEPARATORS.match(text, pos).end()
+            continue
+        try:
+            end = _word_end(text, pos)
+        except _Unclosed:
+            return None
+        if end - pos > _LONG_WORD:
+            stand_in = f"{mark}{len(values)}{mark}"
+            values[stand_in] = _word_value(text, pos, end)
+            pieces.extend((text[last:pos], stand_in))
+            last = end
+        pos = end
+    if not values:
+        return text, values
+    pieces.append(text[last:])
+    return "".join(pieces), values
+
+
+def _plain_split(text: str) -> list[str]:
+    return re.findall(r"[^\s;&|()<>]+|[;&|()<>\n]+", text)
+
+
 def _lex(command: str) -> tuple[list[str], bool]:
     """Tokenize like :func:`split_tokens`, keeping :data:`_FD_MARK` on fd words."""
+    lexed = _lexed(command)
+    return list(lexed.tokens), lexed.parsed
+
+
+def _lexed(command: str) -> _Lexed:
+    global _last_lexed
+    last = _last_lexed
+    if last is None or last.command != command:
+        last = _last_lexed = _lex_text(command)
+    return last
+
+
+def _lex_text(command: str) -> _Lexed:
+    """Tokenize *command* for :func:`_lex`, which keeps the last result."""
     text = _rewrite(strip_heredocs(command.replace("\r\n", "\n")), fold=True)
-    lexer = shlex.shlex(text, posix=True, punctuation_chars=PUNCTUATION)
+    values: dict[str, str] = {}
+    shortened = text
+    mark = _free_mark(text) if len(text) > _LONG_WORD else None
+    if mark is not None:
+        found = _shorten(text, mark)
+        if found is None:
+            return _Lexed(command, tuple(_plain_split(text)), False)
+        shortened, values = found
+    lexer = shlex.shlex(shortened, posix=True, punctuation_chars=PUNCTUATION)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
-        return list(lexer), True
+        tokens = list(lexer)
     except ValueError:
-        return re.findall(r"[^\s;&|()<>]+|[;&|()<>\n]+", text), False
+        return _Lexed(command, tuple(_plain_split(text)), False)
+    if values:
+        tokens = [values.get(token, token) for token in tokens]
+    return _Lexed(command, tuple(tokens), True)
 
 
 def split_tokens(command: str) -> tuple[list[str], bool]:
@@ -547,6 +732,27 @@ def _resolve(target: str, base: str | None) -> str | None:
     if base is None:
         return None
     return posixpath.normpath(posixpath.join(base, target))
+
+
+def segment_words(command: str) -> list[list[str]]:
+    """Return the words of each simple command, also inside a group or a compound command.
+
+    Redirects are left out as in :func:`simple_commands`. Which branch ran is
+    not known. Text that does not tokenize gives nothing.
+    """
+    tokens, parsed = _lex(command.strip())
+    if not parsed:
+        return []
+    segments: list[list[str]] = [[]]
+    after_redirect = False
+    for token in tokens:
+        if is_break(token):
+            segments.append([])
+        elif not is_operator(token) and not after_redirect and not token.startswith(_FD_MARK):
+            if segments[-1] or token not in _PREFIX_WORDS:
+                segments[-1].append(token)
+        after_redirect = is_operator(token) and not is_break(token)
+    return [words for words in segments if words]
 
 
 def _command_words(words: list[str]) -> list[str]:

@@ -5,6 +5,10 @@ contract (docs/collector-contract.md). Each one runs against a fresh server
 started through the CLI with an auth key. A fixture marked ``pending``
 describes behavior the server does not have yet; it is skipped with its
 reason until the server implements it.
+
+agent-strace server does not offer sign-in, so the fixtures that require
+``device-sign-in`` also run against ``_FakeSignInReceiver``, a small
+receiver in this file whose clock moves only when a fixture waits.
 """
 
 from __future__ import annotations
@@ -14,12 +18,15 @@ import io
 import json
 import os
 import re
+import secrets
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlparse
 
 from agent_trace.cli import build_parser
 from agent_trace.server import (
@@ -30,7 +37,11 @@ from agent_trace.server import (
     REFUSED_LIMIT,
     REQUEST_ID_HEADER,
     SESSION_UNREADABLE,
+    _no_line_breaks,
     cmd_server,
+    contract_version_from,
+    new_request_id,
+    request_id_from,
 )
 
 try:
@@ -46,11 +57,18 @@ CONTRACT_DOC = ROOT / "docs" / "collector-contract.md"
 CREDENTIAL = "ast_" + "c0" * 16
 # The manifest's optional capabilities that agent-strace server has.
 SERVER_CAPABILITIES = frozenset({"echo-request-id"})
+# The capabilities of _FakeSignInReceiver.
+SIGN_IN_CAPABILITIES = frozenset({"echo-request-id", "device-sign-in"})
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
 _FIXTURE_KEYS = {"name", "summary", "requires", "pending", "steps"}
 _STEP_KEYS = {"request", "response"}
+_USER_ACTIONS = {"approve", "deny"}
+_WAITS = {"interval", "expires_in"}
 _REQUEST_KEYS = {"method", "path", "headers", "json", "ndjson", "text"}
-_RESPONSE_KEYS = {"status", "status_only", "headers", "json", "ndjson"}
+_RESPONSE_KEYS = {"status", "status_only", "headers", "json", "ndjson", "save"}
+_PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
+_BUILT_IN_NAMES = {"credential", "fixture", "step"}
 _BODY_KEYS = ("json", "ndjson", "text")
 _METHODS = {"GET", "POST", "DELETE"}
 _TYPES = {
@@ -81,16 +99,17 @@ def match(expected, actual, where: str = "$") -> list[str]:
 
     An object in the fixture must be a subset of the actual object, except
     a matcher object with "$type" (and an optional "$pattern" searched in a
-    string), and a key whose value is {"$absent": true}, which the actual
-    object must not have. An array must have the same length, matched item
-    by item. Other values must be equal; numbers compare by value.
+    string, with $ read as in ECMAScript and RE2), and a key whose value is
+    {"$absent": true}, which the actual object must not have. An array must
+    have the same length, matched item by item. Other values must be equal;
+    numbers compare by value.
     """
     if isinstance(expected, dict) and "$type" in expected:
         problems = []
         if not _TYPES[expected["$type"]](actual):
             return [f"{where}: expected a {expected['$type']}, got {actual!r}"]
         pattern = expected.get("$pattern")
-        if pattern is not None and not re.search(pattern, actual):
+        if pattern is not None and not re.search(end_only(pattern), actual):
             problems.append(f"{where}: {actual!r} does not match {pattern}")
         return problems
     if isinstance(expected, dict):
@@ -122,13 +141,66 @@ def match(expected, actual, where: str = "$") -> list[str]:
     return [] if same else [f"{where}: expected {expected!r}, got {actual!r}"]
 
 
-def request_headers(fixture: str, step: int, overrides: dict) -> list[tuple[str, str]]:
+def end_only(pattern: str) -> str:
+    """Return *pattern* with each $ anchor written as \\Z.
+
+    In ECMAScript and RE2, $ matches only at the end of the text. Python's $
+    also matches before a final line break, so "^abc$" would match "abc\\n"
+    here and nowhere else. An escaped \\$ and a $ in a character class stay
+    as they are.
+    """
+    out = []
+    escaped = in_class = False
+    for char in pattern:
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char == "$":
+            char = "\\Z"
+        out.append(char)
+    return "".join(out)
+
+
+def fill(text: str, names: dict) -> str:
+    """Replace each {name} in *text* with its value from *names*.
+
+    A {name} that *names* lacks is an error in the fixture or the manifest,
+    so it raises instead of being sent as it is.
+    """
+    def value(m: re.Match) -> str:
+        if m.group(1) not in names:
+            raise ValueError(f"no value for {{{m.group(1)}}} in {text!r}")
+        return str(names[m.group(1)])
+
+    return _PLACEHOLDER.sub(value, text)
+
+
+def fill_json(value, names: dict):
+    """Return the JSON *value* with fill() applied to every string in it."""
+    if isinstance(value, str):
+        return fill(value, names)
+    if isinstance(value, list):
+        return [fill_json(item, names) for item in value]
+    if isinstance(value, dict):
+        return {key: fill_json(item, names) for key, item in value.items()}
+    return value
+
+
+def request_headers(
+    fixture: str, step: int, overrides: dict, saved: dict | None = None
+) -> list[tuple[str, str]]:
     """Return the header lines one step sends: the manifest's, then the step's.
 
     A step value of null leaves that header out, and a list sends one line
-    for each item. {credential}, {fixture} and {step} in a value are
-    replaced.
+    for each item. {credential}, {fixture}, {step} and the names of values
+    saved by earlier steps are replaced.
     """
+    names = {"credential": CREDENTIAL, "fixture": fixture, "step": step, **(saved or {})}
     merged = {name.lower(): (name, value) for name, value in MANIFEST["request_headers"].items()}
     for name, value in overrides.items():
         merged[name.lower()] = (name, value)
@@ -136,9 +208,7 @@ def request_headers(fixture: str, step: int, overrides: dict) -> list[tuple[str,
     for name, value in merged.values():
         for item in value if isinstance(value, list) else [value]:
             if item is not None:
-                lines.append(
-                    (name, item.format(credential=CREDENTIAL, fixture=fixture, step=step))
-                )
+                lines.append((name, fill(item, names)))
     return lines
 
 
@@ -169,9 +239,10 @@ def send(port: int, method: str, path: str, headers: list[tuple[str, str]], body
         conn.close()
 
 
-def request_body(request: dict) -> bytes | None:
+def request_body(request: dict, saved: dict | None = None) -> bytes | None:
     if "json" in request:
-        return json.dumps(request["json"], separators=(",", ":")).encode("utf-8")
+        value = fill_json(request["json"], saved or {})
+        return json.dumps(value, separators=(",", ":")).encode("utf-8")
     if "ndjson" in request:
         return "".join(
             json.dumps(line, separators=(",", ":")) + "\n" for line in request["ndjson"]
@@ -185,14 +256,14 @@ def media_type(response: http.client.HTTPResponse) -> str:
     return (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
 
 
-def start_server(test: unittest.TestCase) -> int:
-    """Start ``agent-strace server`` with an auth key and return its port."""
+def start_server(test: unittest.TestCase, auth_key: str | None = CREDENTIAL) -> int:
+    """Start ``agent-strace server`` with *auth_key*, if any, and return its port."""
     tmp = tempfile.TemporaryDirectory()
     test.addCleanup(tmp.cleanup)
-    args = build_parser().parse_args([
-        "server", "--port", "0", "--host", "127.0.0.1",
-        "--storage", tmp.name, "--auth-key", CREDENTIAL,
-    ])
+    argv = ["server", "--port", "0", "--host", "127.0.0.1", "--storage", tmp.name]
+    if auth_key is not None:
+        argv += ["--auth-key", auth_key]
+    args = build_parser().parse_args(argv)
     servers = []
     started = threading.Event()
 
@@ -220,30 +291,79 @@ def start_server(test: unittest.TestCase) -> int:
     return server.server_address[1]
 
 
-class CollectorContractTest(unittest.TestCase):
-    """One test per fixture, added below."""
+class FixtureState:
+    """What one fixture keeps between steps.
+
+    ``saved`` holds the fields that a response's ``save`` named, and
+    ``slow_downs`` counts the slow_down answers, which each add 5 seconds to
+    the client's interval.
+    """
+
+    def __init__(self) -> None:
+        self.saved: dict = {}
+        self.slow_downs = 0
+
+    def wait_seconds(self, wait: str) -> int:
+        if wait == "interval":
+            return self.saved["interval"] + 5 * self.slow_downs
+        return self.saved["expires_in"]
+
+
+class ReceiverUnderTest:
+    """A running receiver: its port, and how the user and the clock act on it.
+
+    A real receiver waits by sleeping. It has no hook for the user, so a
+    fixture with a ``user`` step needs a receiver that overrides ``user``.
+    """
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+
+    def user(self, action: str, user_code: str) -> None:
+        raise AssertionError(f"this receiver has no hook to {action} a user code")
+
+    def wait(self, seconds: int) -> None:
+        time.sleep(seconds)
+
+
+class _FixtureRunner:
+    """Runs fixtures; mixed into a TestCase."""
 
     maxDiff = None
 
-    def run_fixture(self, fixture: dict, capabilities=SERVER_CAPABILITIES) -> None:
+    def run_fixture(
+        self, fixture: dict, capabilities=SERVER_CAPABILITIES, start=None
+    ) -> None:
+        """Run *fixture* against a receiver from *start*, by default agent-strace server."""
         missing = sorted(set(fixture.get("requires", [])) - set(capabilities))
         if missing:
             self.skipTest(f"needs {', '.join(missing)}, which this receiver does not have")
         if fixture.get("pending"):
             self.skipTest(f"pending: {fixture['pending']}")
-        port = start_server(self)
+        receiver = start(self) if start is not None else ReceiverUnderTest(start_server(self))
+        state = FixtureState()
         for number, step in enumerate(fixture["steps"], start=1):
             with self.subTest(step=number):
-                self.run_step(fixture["name"], number, step, port, capabilities)
+                if "user" in step:
+                    receiver.user(step["user"], state.saved["user_code"])
+                elif "wait" in step:
+                    receiver.wait(state.wait_seconds(step["wait"]))
+                else:
+                    self.run_step(
+                        fixture["name"], number, step, receiver.port, capabilities, state
+                    )
 
     def run_step(
         self, name: str, number: int, step: dict, port: int,
-        capabilities=SERVER_CAPABILITIES,
+        capabilities=SERVER_CAPABILITIES, state: FixtureState | None = None,
     ) -> None:
+        if state is None:
+            state = FixtureState()
         request, expected = step["request"], step["response"]
-        headers = request_headers(name, number, request.get("headers", {}))
+        headers = request_headers(name, number, request.get("headers", {}), state.saved)
         response, body = send(
-            port, request["method"], request["path"], headers, request_body(request)
+            port, request["method"], request["path"], headers,
+            request_body(request, state.saved),
         )
         label = f"{request['method']} {request['path']}"
         self.assertEqual(response.status, expected["status"], f"{label}: {body[:500]!r}")
@@ -256,12 +376,12 @@ class CollectorContractTest(unittest.TestCase):
         # for a receiver that echoes request IDs, the client's usable one.
         ids = response.headers.get_all(REQUEST_ID_HEADER) or []
         self.assertEqual(len(ids), 1, f"{label}: one {REQUEST_ID_HEADER} header")
-        self.assertRegex(ids[0], MANIFEST["request_id_pattern"])
+        self.assertRegex(ids[0], end_only(MANIFEST["request_id_pattern"]))
         sent_ids = [v for k, v in headers if k.lower() == REQUEST_ID_HEADER.lower()]
         if (
             "echo-request-id" in capabilities
             and len(sent_ids) == 1
-            and re.search(MANIFEST["request_id_pattern"], sent_ids[0])
+            and re.search(end_only(MANIFEST["request_id_pattern"]), sent_ids[0])
         ):
             self.assertEqual(ids[0], sent_ids[0], f"{label}: echoes the request ID")
         self.assertEqual(response.getheader(CONTRACT_HEADER), str(MANIFEST["version"]))
@@ -281,10 +401,14 @@ class CollectorContractTest(unittest.TestCase):
             self.assertEqual(match(expected["ndjson"], lines), [], label)
             return
         if expected["status"] >= 400:
-            self.check_error(label, response, body)
+            if self.check_error(label, response, body)["code"] == "slow_down":
+                state.slow_downs += 1
         if "json" in expected:
             self.assertEqual(media_type(response), "application/json", label)
-            self.assertEqual(match(expected["json"], json.loads(body)), [], label)
+            document = json.loads(body)
+            self.assertEqual(match(expected["json"], document), [], label)
+            for field in expected.get("save", []):
+                state.saved[field] = document[field]
         if (
             request["method"] == "POST"
             and request["path"].rstrip("/") == "/events"
@@ -319,8 +443,11 @@ class CollectorContractTest(unittest.TestCase):
                 seq = entry["seq"]
                 self.assertTrue(_TYPES["integer"](seq) and 1 <= seq <= _MAX_SEQ, label)
 
-    def check_error(self, label: str, response, body: bytes) -> None:
-        """Every error is the envelope, with a listed code for its status."""
+    def check_error(self, label: str, response, body: bytes) -> dict:
+        """Check that an error is the envelope, with a listed code for its status.
+
+        Returns the envelope's ``error`` object.
+        """
         self.assertEqual(media_type(response), "application/json", label)
         document = json.loads(body)
         self.assertEqual(set(document), {"error"}, label)
@@ -335,22 +462,390 @@ class CollectorContractTest(unittest.TestCase):
         if "retry_after" in error:
             self.assertTrue(_TYPES["integer"](error["retry_after"]), label)
             self.assertGreaterEqual(error["retry_after"], 0, label)
+        return error
+
+
+class CollectorContractTest(_FixtureRunner, unittest.TestCase):
+    """One test per fixture against agent-strace server, added below."""
+
+
+class SignInContractTest(_FixtureRunner, unittest.TestCase):
+    """One test per device-sign-in fixture against _FakeSignInReceiver, added below."""
+
+    def run_sign_in_fixture(self, fixture: dict, quirk: str | None = None) -> None:
+        self.run_fixture(
+            fixture,
+            capabilities=SIGN_IN_CAPABILITIES,
+            start=lambda test: _FakeSignInReceiver.start(test, quirk),
+        )
+
+
+# ---------------------------------------------------------------------------
+# A receiver with sign-in
+# ---------------------------------------------------------------------------
+
+_MACHINE_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# RFC 8628, section 6.1: 20 consonants, 8 of them give about 34 bits.
+_USER_CODE_LETTERS = "BCDFGHJKLMNPQRSTVWXZ"
+
+
+class _FakeSignInReceiver(ReceiverUnderTest):
+    """A receiver that offers sign-in, for the device-sign-in fixtures.
+
+    It serves POST /auth/device, POST /auth/token and GET /sessions, which
+    answers [] to CREDENTIAL and to every key that sign-in gave. Its clock
+    moves only when a fixture waits. *quirk* names one way it differs from
+    that plain receiver: a broken rule that a fixture must catch, or an
+    allowed variation that every fixture must accept.
+    """
+
+    INTERVAL = 5
+    EXPIRES_IN = 900
+
+    def __init__(self, port: int, quirk: str | None) -> None:
+        super().__init__(port)
+        self.quirk = quirk
+        self.now = 0
+        self.lock = threading.Lock()
+        self.codes: dict[str, dict] = {}
+        self.keys = {CREDENTIAL}
+
+    @classmethod
+    def start(cls, test: unittest.TestCase, quirk: str | None = None) -> _FakeSignInReceiver:
+        handler = type("Handler", (_FakeSignInHandler,), {})
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        receiver = cls(server.server_address[1], quirk)
+        handler.receiver = receiver
+        # A short poll interval keeps shutdown() from adding half a second
+        # to each of the many short runs.
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        ).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        return receiver
+
+    def user(self, action: str, user_code: str) -> None:
+        with self.lock:
+            for record in self.codes.values():
+                if (
+                    record["user_code"] == user_code
+                    and record["state"] == "pending"
+                    and self.now < record["expires_at"]
+                ):
+                    record["state"] = "approved" if action == "approve" else "denied"
+                    return
+        raise AssertionError(f"no pending user code {user_code!r} to {action}")
+
+    def wait(self, seconds: int) -> None:
+        with self.lock:
+            self.now += seconds
+
+    def new_device(self, machine_name: str) -> dict:
+        letters = "".join(secrets.choice(_USER_CODE_LETTERS) for _ in range(8))
+        user_code = f"{letters[:4]}-{letters[4:]}"
+        device_code = secrets.token_urlsafe(32)
+        with self.lock:
+            self.codes[device_code] = {
+                "machine_name": machine_name,
+                "user_code": user_code,
+                "state": "pending",
+                "expires_at": self.now + self.EXPIRES_IN,
+                "last_poll": self.now,
+                "interval": self.INTERVAL,
+            }
+        uri = _VERIFICATION_URIS.get(self.quirk, "https://receiver.example/device")
+        return {
+            "device_code": device_code,
+            "user_code": user_code,
+            "verification_uri": uri,
+            "verification_uri_complete": f"{uri}?user_code={user_code}",
+            "expires_in": self.EXPIRES_IN,
+            "interval": self.INTERVAL,
+        }
+
+    def poll(self, device_code: str) -> str:
+        """Return the outcome of one poll: "key" or an error code."""
+        with self.lock:
+            record = self.codes.get(device_code)
+            if (
+                self.quirk == "approved-never-expires"
+                and record is not None
+                and record["state"] == "approved"
+            ):
+                record["state"] = "spent"
+                return "key"
+            if (
+                record is None
+                or record["state"] == "spent"
+                or (self.now >= record["expires_at"] and self.quirk != "no-expiry")
+            ):
+                return "expired_token"
+            too_soon = self.now - record["last_poll"] < record["interval"]
+            if too_soon and self.quirk == "slow-down-first":
+                return "slow_down"
+            if record["state"] == "denied":
+                if self.quirk != "denial-repeats":
+                    record["state"] = "spent"
+                return "access_denied"
+            if record["state"] == "approved":
+                if self.quirk != "reusable-code":
+                    record["state"] = "spent"
+                return "key"
+            # Only a pending code is slowed down.
+            record["last_poll"] = self.now
+            if too_soon and self.quirk != "no-slow-down":
+                record["interval"] += 10 if self.quirk == "slow-down-by-10" else 5
+                return "slow_down"
+            return "authorization_pending"
+
+    def touch(self, body) -> None:
+        """Reset the poll clock of the code a bad request names, if any."""
+        code = body.get("device_code") if isinstance(body, dict) else None
+        with self.lock:
+            if isinstance(code, str) and code in self.codes:
+                self.codes[code]["last_poll"] = self.now
+
+    def new_key(self) -> dict:
+        prefix = "pvd_" if self.quirk == "provider-token" else "ast_"
+        key = prefix + secrets.token_hex(16)
+        with self.lock:
+            self.keys.add(key)
+        key_id = "key-" + secrets.token_hex(4)
+        if self.quirk == "key-id-line-break":
+            # Python's $ matches before this; the fixture's pattern must not.
+            key_id += "\n"
+        return {"access_token": key, "token_type": "Bearer", "key_id": key_id}
+
+
+# The verification_uri for a quirk. http is allowed on loopback only.
+_VERIFICATION_URIS = {
+    "http-public-uri": "http://receiver.example/device",
+    "http-loopback-lookalike": "http://localhost.receiver.example/device",
+    "http-userinfo-lookalike": "http://localhost:8080@receiver.example/device",
+    "http-on-localhost": "http://localhost:8080/device",
+    "http-on-127": "http://127.0.0.1/device",
+    "http-on-ipv6-loopback": "http://[::1]:8080/device",
+}
+
+_POLL_MESSAGES = {
+    "authorization_pending": "the user has not approved the code yet",
+    "slow_down": "polled too soon; add 5 seconds to the interval",
+    "expired_token": "the code expired or was used; sign in again",
+    "access_denied": "the user denied the sign-in",
+}
+
+
+class _FakeSignInHandler(BaseHTTPRequestHandler):
+    receiver: _FakeSignInReceiver
+
+    def log_message(self, fmt, *args):  # noqa: ANN001
+        pass
+
+    def answer(self, status: int, data, headers: tuple = ()) -> None:
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header(REQUEST_ID_HEADER, self.request_id)
+        self.send_header(CONTRACT_HEADER, str(CONTRACT_VERSION))
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def fail(self, status: int, code: str, message: str) -> None:
+        names_contract = contract_version_from(self.headers.get_all(CONTRACT_HEADER) or [])
+        if self.receiver.quirk == "old-error-body" and not names_contract:
+            self.answer(status, {"error": message})
+            return
+        self.answer(
+            status,
+            {"error": {"code": code, "message": message, "request_id": self.request_id}},
+        )
+
+    def start_request(self) -> str:
+        self.request_id = (
+            _no_line_breaks(request_id_from(self.headers.get_all(REQUEST_ID_HEADER) or []))
+            or new_request_id()
+        )
+        return urlparse(self.path).path.rstrip("/")
+
+    def do_GET(self):
+        path = self.start_request()
+        if path != "/sessions":
+            self.fail(404, "not_found", "not found")
+            return
+        scheme, _, key = self.headers.get("Authorization", "").partition(" ")
+        if scheme != "Bearer" or key not in self.receiver.keys:
+            self.fail(401, "unauthorized", "a key is required")
+            return
+        self.answer(200, [])
+
+    def do_POST(self):
+        path = self.start_request()
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        if path == "/auth/device":
+            self.device(body)
+        elif path == "/auth/token":
+            if self.receiver.quirk == "accept-form" and body is None:
+                body = {name: values[0] for name, values in parse_qs(raw.decode()).items()}
+            self.token(body)
+        else:
+            self.fail(404, "not_found", "not found")
+
+    def device(self, body) -> None:
+        name = body.get("machine_name") if isinstance(body, dict) else None
+        if self.receiver.quirk == "dollar-machine-name":
+            # $ also matches before a final line break, so "laptop\n" passes.
+            valid = isinstance(name, str) and re.match(r"^[A-Za-z0-9._-]{1,64}$", name)
+        else:
+            valid = isinstance(name, str) and (
+                self.receiver.quirk == "loose-machine-name" or _MACHINE_NAME.fullmatch(name)
+            )
+        if not valid:
+            self.fail(
+                400, "invalid_request",
+                "machine_name must be 1 to 64 characters from A-Z a-z 0-9 . _ -",
+            )
+            return
+        headers = (
+            () if self.receiver.quirk == "cacheable-device-code"
+            else (("Cache-Control", "no-store"),)
+        )
+        self.answer(200, self.receiver.new_device(name), headers)
+
+    def token(self, body) -> None:
+        if (
+            not isinstance(body, dict)
+            or body.get("grant_type") != DEVICE_GRANT
+            or not isinstance(body.get("device_code"), str)
+        ):
+            if self.receiver.quirk == "bad-request-resets-clock":
+                self.receiver.touch(body)
+            self.fail(
+                400, "invalid_request",
+                f"the body must be a JSON object with grant_type {DEVICE_GRANT} and a device_code",
+            )
+            return
+        outcome = self.receiver.poll(body["device_code"])
+        if outcome != "key":
+            self.fail(400, outcome, _POLL_MESSAGES[outcome])
+            return
+        headers = () if self.receiver.quirk == "cacheable-key" else (("Cache-Control", "no-store"),)
+        self.answer(200, self.receiver.new_key(), headers)
 
 
 def _add_fixture_tests() -> None:
     for fixture in load_fixtures():
+        name = "test_" + fixture["name"].replace("-", "_")
+
         def test(self, fixture=fixture):
             self.run_fixture(fixture)
 
         test.__doc__ = fixture["summary"]
-        setattr(
-            CollectorContractTest,
-            "test_" + fixture["name"].replace("-", "_"),
-            test,
-        )
+        setattr(CollectorContractTest, name, test)
+        if "device-sign-in" in fixture.get("requires", []):
+            def sign_in_test(self, fixture=fixture):
+                self.run_sign_in_fixture(fixture)
+
+            sign_in_test.__doc__ = fixture["summary"]
+            setattr(SignInContractTest, name, sign_in_test)
 
 
 _add_fixture_tests()
+
+
+class TestAgentStraceServerHasNoSignIn(unittest.TestCase):
+    """agent-strace server answers the sign-in paths as the contract page says."""
+
+    def post(self, port: int, path: str, key: str | None = None) -> tuple[int, str]:
+        headers = [(CONTRACT_HEADER, "1"), ("Content-Type", "application/json")]
+        if key is not None:
+            headers.append(("Authorization", f"Bearer {key}"))
+        body = json.dumps(
+            {"machine_name": "contract-laptop", "grant_type": DEVICE_GRANT, "device_code": "x"}
+        ).encode("utf-8")
+        response, data = send(port, "POST", path, headers, body)
+        return response.status, json.loads(data)["error"]["code"]
+
+    def test_with_a_key_it_answers_401_without_the_key_and_404_with_it(self):
+        port = start_server(self)
+        for path in ("/auth/device", "/auth/token"):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(port, path), (401, "unauthorized"))
+                self.assertEqual(self.post(port, path, CREDENTIAL), (404, "not_found"))
+
+    def test_without_a_key_it_answers_404(self):
+        port = start_server(self, auth_key=None)
+        for path in ("/auth/device", "/auth/token"):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(port, path), (404, "not_found"))
+
+    def test_it_lacks_the_sign_in_capability(self):
+        self.assertNotIn("device-sign-in", SERVER_CAPABILITIES)
+
+
+class TestSignInFixturesAcceptVariations(unittest.TestCase):
+    """Every sign-in fixture passes on a receiver that differs only as allowed."""
+
+    VARIATIONS = ("http-on-localhost", "http-on-127", "http-on-ipv6-loopback")
+
+    def test_every_sign_in_fixture_passes(self):
+        fixtures = [f for f in load_fixtures() if "device-sign-in" in f.get("requires", [])]
+        for quirk in self.VARIATIONS:
+            for fixture in fixtures:
+                with self.subTest(quirk=quirk, fixture=fixture["name"]):
+                    case = SignInContractTest("run_sign_in_fixture")
+                    self.addCleanup(case.doCleanups)
+                    case.run_sign_in_fixture(fixture, quirk)
+
+
+class TestSignInFixturesCatchMistakes(unittest.TestCase):
+    """Each sign-in fixture fails on a receiver that breaks the rule it pins."""
+
+    MISTAKES = {
+        "provider-token": "sign-in-flow",
+        "cacheable-key": "sign-in-flow",
+        "key-id-line-break": "sign-in-flow",
+        "cacheable-device-code": "sign-in-flow",
+        "http-public-uri": "sign-in-flow",
+        "http-loopback-lookalike": "sign-in-flow",
+        "http-userinfo-lookalike": "sign-in-flow",
+        "loose-machine-name": "sign-in-invalid-machine-name",
+        "dollar-machine-name": "sign-in-invalid-machine-name",
+        "no-slow-down": "sign-in-poll-too-fast",
+        "slow-down-by-10": "sign-in-slow-down",
+        "no-expiry": "sign-in-expired",
+        "approved-never-expires": "sign-in-expired-after-approval",
+        "denial-repeats": "sign-in-denied",
+        "reusable-code": "sign-in-reused-device-code",
+        "slow-down-first": "sign-in-reused-device-code",
+        "accept-form": "sign-in-invalid-token-request",
+        "bad-request-resets-clock": "sign-in-invalid-token-request",
+        "old-error-body": "sign-in-invalid-token-request",
+    }
+
+    def test_every_sign_in_fixture_has_a_mistake_it_catches(self):
+        sign_in = {
+            f["name"] for f in load_fixtures() if "device-sign-in" in f.get("requires", [])
+        }
+        self.assertEqual(set(self.MISTAKES.values()), sign_in)
+
+    def test_the_fixture_fails_on_the_mistake(self):
+        for quirk, name in self.MISTAKES.items():
+            with self.subTest(quirk=quirk, fixture=name):
+                fixture = json.loads((FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
+                # A case that is not running does not catch failures in
+                # subTest, so the first failing step raises here.
+                case = SignInContractTest("run_sign_in_fixture")
+                self.addCleanup(case.doCleanups)
+                with self.assertRaises(AssertionError):
+                    case.run_sign_in_fixture(fixture, quirk)
 
 
 class TestFixtureFiles(unittest.TestCase):
@@ -388,6 +883,14 @@ class TestFixtureFiles(unittest.TestCase):
                     self.assertLessEqual(set(fixture["requires"]), set(MANIFEST["capabilities"]))
                 self.assertTrue(fixture["steps"])
                 for step in fixture["steps"]:
+                    if "user" in step:
+                        self.assertEqual(set(step), {"user"})
+                        self.assertIn(step["user"], _USER_ACTIONS)
+                        continue
+                    if "wait" in step:
+                        self.assertEqual(set(step), {"wait"})
+                        self.assertIn(step["wait"], _WAITS)
+                        continue
                     self.assertEqual(set(step), _STEP_KEYS)
                     request, response = step["request"], step["response"]
                     self.assertLessEqual(set(request), _REQUEST_KEYS)
@@ -430,6 +933,45 @@ class TestFixtureFiles(unittest.TestCase):
                                     listed for listed in MANIFEST["refusal_codes"]
                                     if not match(code, listed)
                                 ])
+                    if "save" in response:
+                        # A saved field is one the json matcher requires, so
+                        # the answer is checked to have it.
+                        self.assertIsInstance(response["save"], list)
+                        self.assertTrue(response["save"])
+                        self.assertIsInstance(response.get("json"), dict)
+                        self.assertLessEqual(set(response["save"]), set(response["json"]))
+
+    def test_every_placeholder_and_action_has_a_value(self):
+        # A {name}, a user step or a wait uses only what an earlier step
+        # saved, so a typo cannot send a placeholder as it is. The manifest's
+        # headers use only the built-in names.
+        manifest_names = {
+            name for value in MANIFEST["request_headers"].values()
+            for name in _PLACEHOLDER.findall(value)
+        }
+        self.assertLessEqual(manifest_names, _BUILT_IN_NAMES)
+        for fixture in load_fixtures():
+            saved: set[str] = set()
+            for number, step in enumerate(fixture["steps"], start=1):
+                with self.subTest(fixture=fixture["name"], step=number):
+                    if "user" in step:
+                        self.assertIn("user_code", saved)
+                        continue
+                    if "wait" in step:
+                        self.assertIn(step["wait"], saved)
+                        continue
+                    request = step["request"]
+                    headers = [
+                        item
+                        for value in request.get("headers", {}).values()
+                        for item in (value if isinstance(value, list) else [value])
+                        if item is not None
+                    ]
+                    used = {n for item in headers for n in _PLACEHOLDER.findall(item)}
+                    self.assertLessEqual(used, _BUILT_IN_NAMES | saved)
+                    strings = json.dumps(request.get("json"))
+                    self.assertLessEqual(set(_PLACEHOLDER.findall(strings)), saved)
+                    saved.update(step["response"].get("save", []))
 
     def test_docs_list_the_same_error_codes(self):
         rows = re.findall(
@@ -459,7 +1001,7 @@ class TestFixtureFiles(unittest.TestCase):
             entry["code"]
             for fixture in load_fixtures()
             for step in fixture["steps"]
-            if isinstance(step["response"].get("json"), dict)
+            if isinstance(step.get("response", {}).get("json"), dict)
             for entry in step["response"]["json"].get("refused", [])
             if isinstance(entry, dict) and isinstance(entry["code"], str)
         }
@@ -518,6 +1060,21 @@ class TestCapabilities(unittest.TestCase):
         readme = (FIXTURE_DIR.parent / "README.md").read_text(encoding="utf-8")
         listed = set(re.findall(r"^- `([a-z0-9-]+)`: ", readme, re.M))
         self.assertEqual(listed, set(MANIFEST["capabilities"]))
+
+    def test_sign_in_is_tested_only_by_fixtures_that_require_it(self):
+        # A receiver without sign-in answers /auth/ as a path it does not
+        # serve, so every fixture that uses sign-in must be skippable.
+        for fixture in load_fixtures():
+            with self.subTest(fixture=fixture["name"]):
+                uses = any(
+                    "user" in step
+                    or "wait" in step
+                    or step["request"]["path"].startswith("/auth/")
+                    for step in fixture["steps"]
+                )
+                requires = "device-sign-in" in fixture.get("requires", [])
+                self.assertEqual(uses, requires)
+                self.assertEqual(fixture["name"].startswith("sign-in-"), requires)
 
     def test_the_single_rule_fixtures_run_on_every_receiver(self):
         # One tenant rule and one rule for a line without seq: no receiver
@@ -709,6 +1266,46 @@ class TestMatcher(unittest.TestCase):
         self.assertIn(("X-Request-Id", "f.2"), headers)
         self.assertIn(("X-Extra", "x"), headers)
         self.assertEqual([v for k, v in headers if k == "Content-Length"], ["5", "7"])
+
+    def test_saved_values_fill_headers_and_json_strings_only(self):
+        saved = {"device_code": "dc-1", "access_token": "ast_1"}
+        headers = request_headers("f", 1, {"Authorization": "Bearer {access_token}"}, saved)
+        self.assertIn(("Authorization", "Bearer ast_1"), headers)
+        body = request_body(
+            {"json": {"device_code": "{device_code}", "n": 7, "list": ["{device_code}"]}},
+            saved,
+        )
+        self.assertEqual(json.loads(body), {"device_code": "dc-1", "n": 7, "list": ["dc-1"]})
+        self.assertEqual(request_body({"text": "{device_code}"}, saved), b"{device_code}")
+        self.assertEqual(fill('{"device_code": 1}', saved), '{"device_code": 1}')
+
+    def test_a_placeholder_without_a_value_raises(self):
+        with self.assertRaises(ValueError):
+            request_body({"json": {"device_code": "{not_saved}"}}, {"device_code": "dc-1"})
+        with self.assertRaises(ValueError):
+            request_body({"json": {"device_code": "{device_code}"}})
+        with self.assertRaises(ValueError):
+            request_headers("f", 1, {"Authorization": "Bearer {access_token}"})
+        headers = dict(MANIFEST["request_headers"], **{"X-Request-Id": "{fixture}.{unknown}"})
+        with mock.patch.dict(MANIFEST, {"request_headers": headers}):
+            with self.assertRaises(ValueError):
+                request_headers("f", 1, {})
+
+    def test_dollar_matches_only_at_the_end(self):
+        pattern = {"$type": "string", "$pattern": "^abc$"}
+        self.assertEqual(match(pattern, "abc"), [])
+        self.assertTrue(match(pattern, "abc\n"))
+        self.assertTrue(match({"$type": "string", "$pattern": "^[a-z]{1,8}$"}, "laptop\n"))
+        self.assertEqual(end_only(r"^a\$[$]$"), r"^a\$[$]\Z")
+        self.assertEqual(match({"$type": "string", "$pattern": r"^a\$[$]$"}, "a$$"), [])
+
+    def test_a_wait_adds_5_seconds_for_each_slow_down(self):
+        state = FixtureState()
+        state.saved.update(interval=5, expires_in=900)
+        self.assertEqual(state.wait_seconds("interval"), 5)
+        state.slow_downs = 2
+        self.assertEqual(state.wait_seconds("interval"), 15)
+        self.assertEqual(state.wait_seconds("expires_in"), 900)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,231 @@
+{
+  "name": "sign-in-invalid-token-request",
+  "summary": "A token request with another grant_type or none, without a string device_code, or with a form-encoded body gets 400 invalid_request and leaves the code pending. Errors use the envelope with or without Agent-Strace-Contract.",
+  "requires": [
+    "device-sign-in"
+  ],
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/device",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "machine_name": "contract-laptop"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": {
+            "$type": "string",
+            "$pattern": "no-store"
+          }
+        },
+        "json": {
+          "device_code": {
+            "$type": "string"
+          },
+          "user_code": {
+            "$type": "string"
+          },
+          "verification_uri": {
+            "$type": "string",
+            "$pattern": "^(https://|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?([/?#]|$))"
+          },
+          "expires_in": {
+            "$type": "integer"
+          },
+          "interval": {
+            "$type": "integer"
+          }
+        },
+        "save": [
+          "device_code",
+          "user_code",
+          "interval",
+          "expires_in"
+        ]
+      }
+    },
+    {
+      "wait": "interval"
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/token",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "grant_type": "device_code",
+          "device_code": "{device_code}"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/token",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "grant_type": "authorization_code",
+          "device_code": "{device_code}"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/token",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "device_code": "{device_code}"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/token",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/token",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null
+        },
+        "json": {
+          "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+          "device_code": 7
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/token",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Authorization": null
+        },
+        "text": "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=contract-form-body"
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/token",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null,
+          "Agent-Strace-Contract": null
+        },
+        "json": {
+          "grant_type": "device_code",
+          "device_code": "{device_code}"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "invalid_request"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/auth/token",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": null,
+          "Agent-Strace-Contract": null
+        },
+        "json": {
+          "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+          "device_code": "{device_code}"
+        }
+      },
+      "response": {
+        "status": 400,
+        "json": {
+          "error": {
+            "code": "authorization_pending"
+          }
+        }
+      }
+    }
+  ]
+}

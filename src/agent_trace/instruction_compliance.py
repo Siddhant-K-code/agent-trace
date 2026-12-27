@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .context_score import context_file_load_events
-from .event_data import event_paths, is_edit
+from .event_data import edited_paths
 from .models import EventType, TraceEvent
 from .postmortem import _detect_agents_md_violations, _load_agents_md
 from .review import is_test_command
@@ -82,12 +82,11 @@ def _tool_command(event: TraceEvent) -> str:
 def _file_writes(event: TraceEvent, root: str) -> list[tuple[str, str]]:
     """Return ``(as_stored, resolved)`` for each file *event* writes.
 
-    Shell commands never write here, even when they redirect to a file.
+    A patch call writes every file its patch names, whatever its result
+    says, since this is evidence of recorded actions. Shell commands never
+    write here, even when they redirect to a file.
     """
-    name = _tool_name(event)
-    if not is_edit(event, name):
-        return []
-    writes = [(raw, _resolve(raw, root)) for raw in event_paths(event, name)]
+    writes = [(raw, _resolve(raw, root)) for raw in edited_paths(event, _tool_name(event))]
     return [write for write in writes if write[1]]
 
 

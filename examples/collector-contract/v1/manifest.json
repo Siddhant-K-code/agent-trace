@@ -11,6 +11,10 @@
   "error_codes": {
     "invalid_request": 400,
     "session_unreadable": 400,
+    "authorization_pending": 400,
+    "slow_down": 400,
+    "expired_token": 400,
+    "access_denied": 400,
     "unauthorized": 401,
     "forbidden": 403,
     "not_found": 404,
@@ -38,7 +42,8 @@
   ],
   "refused_limit": 100,
   "capabilities": {
-    "echo-request-id": "The receiver echoes every usable X-Request-Id a client sends unchanged. A receiver that may replace one with an ID it generates, such as a value that looks like a credential, does not have it."
+    "echo-request-id": "The receiver echoes every usable X-Request-Id a client sends unchanged. A receiver that may replace one with an ID it generates, such as a value that looks like a credential, does not have it.",
+    "device-sign-in": "The receiver offers sign-in: POST /auth/device and POST /auth/token. A runner for it approves or denies a user_code as the user would, and waits by sleeping or by moving a test receiver's clock forward."
   },
   "fixtures": [
     "health.json",
@@ -76,6 +81,15 @@
     "post-sessions-ignores-counts.json",
     "delete-session.json",
     "delete-sessions.json",
-    "delete-requires-auth.json"
+    "delete-requires-auth.json",
+    "sign-in-flow.json",
+    "sign-in-invalid-machine-name.json",
+    "sign-in-poll-too-fast.json",
+    "sign-in-slow-down.json",
+    "sign-in-expired.json",
+    "sign-in-expired-after-approval.json",
+    "sign-in-denied.json",
+    "sign-in-reused-device-code.json",
+    "sign-in-invalid-token-request.json"
   ]
 }

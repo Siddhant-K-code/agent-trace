@@ -76,6 +76,51 @@ or incorrectly ordered records are ambiguous gaps. A later operation is
 associated with a recorded denial only when its timestamp is at or after that
 denial became effective.
 
+## How tool calls are classified
+
+Each tool call gets one or more categories. File writes, code execution,
+network calls and inter-agent calls are sensitive, and so is a read of a
+sensitive file such as `.env`. File writes and code execution are also change
+activity. Tool names are matched without regard to case.
+
+- **File read**: `Read`, `read_file`, `file_read`, `view`, `open_file`,
+  `get_file_contents`, `grep` and `glob`, and an editor call such as
+  `str_replace_editor` whose command is `view`. A read is of a sensitive file
+  when any path it names is one, whichever argument holds it: `file_path`,
+  `path`, `absolute_path`, `filePath`, `target_file`, `notebook_path` or
+  `uri`.
+- **File write**: `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `create`,
+  `insert`, `replace`, `str_replace`, `search_replace`, `edit_file`,
+  `file_edit`, `write_file`, `write_to_file` and `delete_file`, an editor
+  call with any command but `view`, and the patch tools `apply_patch` and
+  OpenCode's `patch`, however the patch is stored. These are the tools
+  `audit` counts as edits. A `file_write` tool counts too.
+- **Code execution**: a shell tool such as `Bash`, `shell`, `exec`,
+  `exec_command`, `execute_command`, `run`, `run_command`, `run_in_terminal`,
+  `terminal`, `powershell`, `execute` or `python`, and any other call with a
+  `command` or `cmd` argument, such as Gemini's `run_shell_command` or
+  Cursor's `run_terminal_cmd`. A read, an edit, a slash command (`Skill`,
+  `SlashCommand`) and an MCP tool are not code execution. A package install
+  in the `command` argument, such as `pip install`, is supply-chain activity.
+- **Network**: a `fetch`, `http`, `request`, `web`, `web_fetch` or `curl`
+  tool, or a `command` argument that holds a URL.
+- **Inter-agent**: `Task`, `agent`, `subagent`, `spawn_agent`,
+  `send_message`, `followup_task` or `delegate`, or any tool whose name
+  holds `agent` or `delegate`.
+- **Generic**: any other call.
+
+An MCP tool, `mcp__<server>__<tool>`, counts as the tool its last part names
+when that is a read tool, or a write tool with an underscore in its name,
+such as `mcp__filesystem__write_file`. Any other MCP tool, such as
+`mcp__x__edit` or `mcp__x__bash`, is generic unless the network or
+inter-agent rules match it.
+
+`--policy` checks each call the way `agent-strace audit` does, and checks an
+MCP read or write tool as the tool it names. File write rules cover the tools
+`audit` counts as edits. File read rules cover only `Read`, `view`, `grep`
+and `glob`, and command and network rules cover only `Bash`. Other calls are
+`not_covered`.
+
 ## Privacy and integrity
 
 Session and persisted identity values become deterministic report-local

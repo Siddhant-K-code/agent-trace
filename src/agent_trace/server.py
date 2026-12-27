@@ -49,9 +49,10 @@ import secrets
 import sys
 import threading
 from collections.abc import Iterable, Mapping
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .collector_client import check_session_meta
@@ -483,14 +484,7 @@ DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_BODY_BYTES_ENV = "AGENT_STRACE_MAX_BODY_BYTES"
 
 _CONTENT_LENGTH = re.compile(r"[0-9]+")
-_LENGTH_REQUIRED = {"error": "Content-Length required: send the body with a Content-Length header"}
-_TRANSFER_ENCODING_REFUSED = {
-    "error": "Transfer-Encoding is not supported: send the body with a Content-Length header"
-}
-_BAD_CONTENT_LENGTH = {
-    "error": "invalid Content-Length: send one header with the body length in decimal digits"
-}
-_SHORT_BODY = {"error": "request body ended before Content-Length bytes arrived"}
+_SEND_A_LENGTH = "send the body with a Content-Length header"
 
 
 def max_body_bytes(value: str) -> int:
@@ -509,13 +503,70 @@ def max_body_bytes(value: str) -> int:
     return int(digits)
 
 
-def _too_large(limit: int) -> dict[str, str]:
-    return {
-        "error": (
-            f"request body too large: this collector accepts at most {limit} bytes "
-            "(set with --max-body-bytes)"
+class BodyRefused(Exception):
+    """A request body refused from its headers, or one that ended early.
+
+    ``status`` is the HTTP status to answer. ``reason`` names the refusal in
+    a few words, such as ``invalid Content-Length``, for a log line.
+    ``message`` is the error text for the reply: the reason, then ``": "``
+    and *detail* when there is one. None of them holds a header value.
+    """
+
+    def __init__(self, status: int, reason: str, detail: str = "") -> None:
+        self.status = status
+        self.reason = reason
+        self.message = f"{reason}: {detail}" if detail else reason
+        super().__init__(self.message)
+
+
+def read_request_body(
+    headers: Message, rfile: BinaryIO, limit: int, *, reader: str
+) -> bytes:
+    """Read a request body of at most *limit* bytes, or raise BodyRefused.
+
+    The length comes from one Content-Length header of ASCII digits, and
+    the decision is made before any of the body is read:
+
+    - Transfer-Encoding, such as chunked, gets 411, with or without a
+      Content-Length. The server does not decode it, and a request with
+      both can be read two ways.
+    - No Content-Length gets 411.
+    - More than one Content-Length, or one that is not digits, such as
+      ``-1``, ``+5``, ``5_0`` or ``0x10``, gets 400.
+    - A length over *limit* gets 413. *reader* names the server in its
+      message, such as ``collector``.
+    - A body that ends before the length gets 400.
+
+    The caller closes the connection after each refusal, so a body left
+    unread is never parsed as the next request. The collector and
+    ``record-http`` both read POST bodies with this.
+    """
+    if "Transfer-Encoding" in headers:
+        raise BodyRefused(411, "Transfer-Encoding is not supported", _SEND_A_LENGTH)
+    values = headers.get_all("Content-Length") or []
+    if not values:
+        raise BodyRefused(411, "Content-Length required", _SEND_A_LENGTH)
+    value = values[0].strip(" \t")
+    if len(values) > 1 or not _CONTENT_LENGTH.fullmatch(value):
+        raise BodyRefused(
+            400,
+            "invalid Content-Length",
+            "send one header with the body length in decimal digits",
         )
-    }
+    digits = value.lstrip("0")
+    # A length with more digits than the limit is over it, so int() never
+    # sees a long one: it refuses those above 4300 digits.
+    if len(digits) > len(str(limit)) or int(digits or "0") > limit:
+        raise BodyRefused(
+            413,
+            "request body too large",
+            f"this {reader} accepts at most {limit} bytes (set with --max-body-bytes)",
+        )
+    length = int(digits or "0")
+    body = rfile.read(length) if length else b""
+    if len(body) != length:
+        raise BodyRefused(400, "request body ended before Content-Length bytes arrived")
+    return body
 
 
 # ---------------------------------------------------------------------------
@@ -686,40 +737,17 @@ class CollectorHandler(BaseHTTPRequestHandler):
     def _read_body(self) -> bytes | None:
         """Return the request body, or None after an error reply.
 
-        The length comes from one Content-Length header of ASCII digits, and
-        the decision is made before any of the body is read:
-
-        - Transfer-Encoding, such as chunked, gets 411, with or without a
-          Content-Length. The server does not decode it, and a request with
-          both can be read two ways.
-        - No Content-Length gets 411.
-        - More than one Content-Length, or one that is not digits, such as
-          ``-1``, ``+5``, ``5_0`` or ``0x10``, gets 400.
-        - A length over ``_max_body_bytes`` gets 413.
-        - A body that ends before the length gets 400.
-
-        Each refusal closes the connection, so a body left unread is never
-        parsed as the next request.
+        :func:`read_request_body` decides from the headers, before it reads
+        any of the body, and allows at most ``_max_body_bytes``. Each refusal
+        closes the connection, so a body left unread is never parsed as the
+        next request.
         """
-        if "Transfer-Encoding" in self.headers:
-            return self._refuse_body(411, _TRANSFER_ENCODING_REFUSED)
-        values = self.headers.get_all("Content-Length") or []
-        if not values:
-            return self._refuse_body(411, _LENGTH_REQUIRED)
-        value = values[0].strip(" \t")
-        if len(values) > 1 or not _CONTENT_LENGTH.fullmatch(value):
-            return self._refuse_body(400, _BAD_CONTENT_LENGTH)
-        limit = self._max_body_bytes
-        digits = value.lstrip("0")
-        # A length with more digits than the limit is over it, so int() never
-        # sees a long one: it refuses those above 4300 digits.
-        if len(digits) > len(str(limit)) or int(digits or "0") > limit:
-            return self._refuse_body(413, _too_large(limit))
-        length = int(digits or "0")
-        body = self.rfile.read(length) if length else b""
-        if len(body) != length:
-            return self._refuse_body(400, _SHORT_BODY)
-        return body
+        try:
+            return read_request_body(
+                self.headers, self.rfile, self._max_body_bytes, reader="collector"
+            )
+        except BodyRefused as refusal:
+            return self._refuse_body(refusal.status, {"error": refusal.message})
 
     def _refuse_body(self, status: int, data: dict) -> None:
         """Answer an error for a body that was not read, and close the connection.
