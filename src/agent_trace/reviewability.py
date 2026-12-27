@@ -103,7 +103,7 @@ from .external_evidence import (
 from .dependency_changes import MAX_LISTED, dependency_changes
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
-from .forge_actions import ForgeAction, mcp_action, shell_actions
+from .forge_actions import ForgeAction, has_repeater, mcp_action, run_scripts, shell_actions
 from .installed_packages import (
     UNKNOWN_HOST,
     InstallTarget,
@@ -1085,14 +1085,15 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     return Finding("rationale", "missing", "high", source, detail, facts)
 
 
-def _part_result(command: str, outcome: tuple[str, int | None, str]) -> str:
+def _part_result(scripts: Iterable[str], outcome: tuple[str, int | None, str]) -> str:
     """Return the result of the commands in a shell call with *outcome*.
 
-    As in Validation, the exit status is theirs only when the call is one
-    command or an ``&&`` chain that passed. That also holds for the script of
-    a ``bash -c``. ``!`` turns the exit status around, after ``time`` too.
+    *scripts* are the call and the scripts of each ``bash -c`` in it. As in
+    Validation, the exit status is theirs only when each is one command or an
+    ``&&`` chain that passed. ``!`` turns the exit status around, after
+    ``time`` too.
     """
-    for script in shell_scripts(command):
+    for script in scripts:
         shape = _shell_shape(script)
         if any(segment[0] == "!" or segment[0] == "time" and "!" in segment for segment in shape.segments):
             return "unknown"
@@ -1129,7 +1130,7 @@ def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
                 continue
             if outcomes is None:
                 outcomes = _call_outcomes(session.events)[0]
-            result = _part_result(command, outcomes.get(index, ("unknown", None, "")))
+            result = _part_result(shell_scripts(command), outcomes.get(index, ("unknown", None, "")))
             calls.append((
                 session.session_id, event, turn if session.session_id in roots and turn else None, result, targets,
             ))
@@ -1796,7 +1797,10 @@ def _forge_actions(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
             if outcomes is None:
                 outcomes = _call_outcomes(session.events)[0]
             outcome = outcomes.get(index, ("unknown", None, ""))
-            result = _part_result(command, outcome) if command else outcome[0]
+            result = outcome[0]
+            if command:
+                scripts = [script for script, _ in run_scripts(command)]
+                result = "unknown" if any(map(has_repeater, scripts)) else _part_result(scripts, outcome)
             found.extend(
                 {
                     "action": action.action,
@@ -1805,6 +1809,7 @@ def _forge_actions(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
                     "number": action.number,
                     "auto": action.auto,
                     "admin": action.admin,
+                    "timestamp": event.timestamp,
                     "turn": turn if session.session_id in roots and turn else None,
                     "result": result,
                     "session_id": session.session_id,

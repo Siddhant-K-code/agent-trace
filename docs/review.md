@@ -314,11 +314,13 @@ Each one is in `facts.forge_actions`:
 | Field | Holds |
 |---|---|
 | `action`, `forge` | `approve` or `merge`, and `github` or `gitlab` |
-| `repository`, `number` | the pull request, as far as the call names it. Both are empty for the pull request of the current branch, a branch name, a shell variable or a GraphQL node ID. |
-| `auto` | whether the merge waits for the checks: `--auto`, `--when-pipeline-succeeds`, `--auto-merge` or `enablePullRequestAutoMerge` |
+| `repository` | the repository, when the call names it: with `-R`, a URL, an API path or `GH_REPO=` before `gh`. Else empty, as for a shell variable, a GraphQL node ID or a numeric GitLab project ID. |
+| `number` | the number, when the call has it. Else empty, as for the pull request of the current branch, a branch name, a shell variable, a GraphQL node ID or a number that `xargs` reads. |
+| `auto` | whether the merge waits for the checks: `--auto`, `--when-pipeline-succeeds`, `--auto-merge`, `enablePullRequestAutoMerge`, or `merge_when_pipeline_succeeds` or `auto_merge` in a GitLab request |
 | `admin` | whether it skips the requirements of the branch, with `--admin` |
+| `timestamp` | when the call was made |
 | `turn` | how many prompts came before the call. `null` in a subagent. |
-| `result` | `passed`, `failed` or `unknown`. A shell call that also runs other commands gives `unknown`, unless it is an `&&` chain that passed. |
+| `result` | `passed`, `failed` or `unknown`. A shell call that also runs other commands gives `unknown`, unless it is an `&&` chain that passed. So does one with `xargs` or `watch`. |
 | `session_id`, `event_id` | the tool call |
 
 It does not change Stewardship's status, so no check result changes. Whether a
@@ -328,10 +330,20 @@ prompt of that turn. The text of the review is never written.
 Read are `gh pr review --approve`, `gh pr merge`, `glab mr approve` and
 `glab mr merge`, the same through the REST API with `gh api` and `glab api`,
 GitHub's review, merge and auto-merge mutations with `gh api graphql`, and the
-review and merge tools of the GitHub and GitLab MCP servers. Not detected: a
-request sent another way, such as `curl` or a script file, a review in a file
-that another call wrote, a `gh` alias, and an approval given with a comment
-such as `/approve`.
+review and merge tools of the GitHub and GitLab MCP servers. `sudo`, `timeout`,
+`exec`, `nice`, `xargs`, `watch` and `bash -c` in front of them are read too.
+
+Not detected:
+
+- a request sent another way, such as `curl`, a script file or a `gh` alias
+- a script that a shell reads from stdin, as in `bash <<'EOF'`, and a command in
+  backquotes
+- a review in a file that another call wrote, and a GraphQL query read from a
+  file with `-F query=@q.graphql`
+- a review whose event is only in a request body, when the call sends more than
+  one body with `--input`: which request a body belongs to is not known
+- GitLab's mutations with `glab api graphql`
+- an approval given with a comment such as `/approve`
 
 ### Scripts the session wrote and ran
 

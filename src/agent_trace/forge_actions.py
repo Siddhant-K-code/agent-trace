@@ -14,12 +14,14 @@ a branch name or a token in the command is not.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote
 
-from .installed_packages import run_commands, shell_scripts
+from .installed_packages import _unwrap
+from .masked_exit import _command_words, _skip_options, shell_script
+from .shell_split import segment_words
 
 
 @dataclass(frozen=True)
@@ -52,10 +54,19 @@ _PULL_PATH = {
 }
 
 
+def _path(value: str) -> str:
+    """Return the path of a URL, or *value* when it is not one.
+
+    ``urlsplit`` raises for some of the words that a command can have here.
+    """
+    if "://" in value:
+        value = re.split("[?#]", value.partition("://")[2], maxsplit=1)[0].partition("/")[2]
+    return value.strip("/")
+
+
 def _repository(value: str, forge: str) -> str:
     """Return *value* as ``OWNER/NAME``, or "" when it is not a repository."""
-    path = urlsplit(value).path.strip("/") if "://" in value else value
-    path = path.removesuffix(".git")
+    path = _path(value).removesuffix(".git")
     if forge == "github" and path.count("/") == 2:
         # ``HOST/OWNER/NAME``
         path = path.partition("/")[2]
@@ -70,7 +81,7 @@ def _pull(word: str, forge: str) -> tuple[str, str]:
     """Return ``(repository, number)`` from the pull request a command names."""
     if "://" not in word:
         return "", _number(word.removeprefix("#" if forge == "github" else "!"))
-    match = _PULL_PATH[forge].fullmatch(urlsplit(word).path.strip("/"))
+    match = _PULL_PATH[forge].fullmatch(_path(word))
     return (_repository(match["repository"], forge), _number(match["number"])) if match else ("", "")
 
 
@@ -146,7 +157,7 @@ def _parse(words: Sequence[str], options: _Options, plain_words: int = -1) -> tu
                 found.append((options.values[name], value))
             elif name in options.switches and value.lower() not in _OFF:
                 found.append((options.switches[name], ""))
-        elif word.startswith("-") and word != "-":
+        elif word.startswith("-"):
             for place, letter in enumerate(word[1:], start=2):
                 name = "-" + letter
                 if name in options.values:
@@ -191,22 +202,32 @@ _COMMANDS = {
 }
 
 
-def _command_action(words: Sequence[str], script: str) -> ForgeAction | None:
-    tool = words[0].rsplit("/", 1)[-1] if words else ""
-    if tool not in ("gh", "glab"):
-        return None
+def _tool(words: Sequence[str]) -> str:
+    """Return ``gh`` or ``glab`` when the command is one of them, else ""."""
+    name = words[0].rsplit("/", 1)[-1] if words else ""
+    return name if name in ("gh", "glab") else ""
+
+
+def _command_actions(words: Sequence[str], repository: str, body: str) -> list[ForgeAction]:
+    """Return what a command submits. *repository* is its ``GH_REPO``."""
+    tool = _tool(words)
+    if not tool:
+        return []
+    if tool == "glab":
+        repository = ""
     # ``gh pr --repo OWNER/NAME merge``
     group, pairs, read = _parse(words[1:], _REPO, 1)
     if group == ["api"]:
-        return _api_action("github" if tool == "gh" else "gitlab", words[1 + read:], script)
+        return _api_actions("github" if tool == "gh" else "gitlab", words[1 + read:], repository, body)
     command, more, further = _parse(words[1 + read:], _REPO, 1)
     known = _COMMANDS.get((tool, *group, *command))
     if known is None:
-        return None
+        return []
     action, forge, options = known
-    return _pull_command(
-        action, forge, words[1 + read + further:], options, dict([*pairs, *more]).get("--repo", ""),
+    submitted = _pull_command(
+        action, forge, words[1 + read + further:], options, dict([*pairs, *more]).get("--repo", repository),
     )
+    return [submitted] if submitted else []
 
 
 # ---------------------------------------------------------------------------
@@ -224,26 +245,36 @@ _REST = {
     ),
 }
 _JSON_APPROVE = re.compile(r'"event"\s*:\s*"APPROVE"')
+_JSON_AUTO = re.compile(r'"(?:merge_when_pipeline_succeeds|auto_merge)"\s*:\s*true\b')
+# ``gh`` fills these in from ``GH_REPO``.
+_PLACEHOLDERS = frozenset({"{owner}/{repo}", ":owner/:repo"})
 
 
-def _api_action(forge: str, words: Sequence[str], script: str) -> ForgeAction | None:
+def _waits(fields: Mapping[str, Any]) -> bool:
+    """Whether the fields of a GitLab merge make it wait for the pipeline."""
+    return any(
+        str(fields.get(name)).lower() in ("true", "1") for name in ("merge_when_pipeline_succeeds", "auto_merge")
+    )
+
+
+def _api_actions(forge: str, words: Sequence[str], repository: str, body: str) -> list[ForgeAction]:
     plain, pairs, _ = _parse(words, _API)
     options = dict(pairs)
     if not plain or "--help" in options:
-        return None
-    fields: dict[str, str] = {}
+        return []
+    endpoint, _, query = plain[0].partition("?")
+    fields = dict(parse_qsl(query)) if forge == "gitlab" else {}
     for name, value in pairs:
         if name in ("--field", "--raw-field"):
             key, _, text = value.partition("=")
             fields[key] = text
-    # The request body of ``--input -`` is in the script when a heredoc holds it.
-    body = script if "--input" in options else ""
-    endpoint = plain[0]
-    path = (urlsplit(endpoint).path if "://" in endpoint else endpoint.partition("?")[0]).strip("/")
-    path = re.sub(r"\Aapi/v[0-9]+/", "", path)
+    if "--input" not in options:
+        body = ""
+    path = re.sub(r"\Aapi/v[0-9]+/", "", _path(endpoint))
     if path in ("graphql", "api/graphql"):
-        return _graphql_action(fields, body) if forge == "github" else None
-    method = options.get("--method", "POST" if fields or body else "GET").upper()
+        return _graphql_actions(fields, body) if forge == "github" else []
+    sends = {"--field", "--raw-field", "--input"} & options.keys()
+    method = options.get("--method", "POST" if sends else "GET").upper()
     for pattern, verb, action in _REST[forge]:
         match = pattern.fullmatch(path)
         if match is None or method != verb:
@@ -251,9 +282,14 @@ def _api_action(forge: str, words: Sequence[str], script: str) -> ForgeAction | 
         if forge == "github" and action == "approve" and not (
             fields.get("event") == "APPROVE" or _JSON_APPROVE.search(body)
         ):
-            return None
-        return ForgeAction(action, forge, _repository(unquote(match[1]), forge), _number(match[2]))
-    return None
+            return []
+        return [ForgeAction(
+            action, forge,
+            _repository(repository if match[1] in _PLACEHOLDERS else unquote(match[1]), forge),
+            _number(match[2]),
+            auto=forge == "gitlab" and action == "merge" and (_waits(fields) or bool(_JSON_AUTO.search(body))),
+        )]
+    return []
 
 
 # A string or a comment in a GraphQL document, which can hold any other word. One
@@ -267,23 +303,86 @@ _GRAPHQL_ACTIONS = (
 _GRAPHQL_EVENT = re.compile(r"\bevent\s*:\s*(?:(APPROVE)\b|\$(\w+))")
 
 
-def _graphql_action(fields: Mapping[str, str], body: str) -> ForgeAction | None:
+def _graphql_actions(fields: Mapping[str, str], body: str) -> list[ForgeAction]:
+    """Return what the mutations of a document submit, in their order.
+
+    A mutation names the pull request by a node ID, which does not give its number.
+    """
     query = _GRAPHQL_TEXT.sub(" ", fields.get("query", "")) if "query" in fields else body
     if not re.search(r"\bmutation\b", query):
-        return None
-    for pattern, action in _GRAPHQL_ACTIONS:
-        if not pattern.search(query):
-            continue
-        if action.action == "approve":
-            event = _GRAPHQL_EVENT.search(query)
-            given = event and (event[1] or fields.get(event[2]))
-            # ``input: $input`` with ``-f input[event]=APPROVE``, or variables in a body.
-            nested = any(name.endswith("[event]") and value == "APPROVE" for name, value in fields.items())
-            if given != "APPROVE" and not nested and not _JSON_APPROVE.search(body):
-                continue
-        # A mutation names the pull request by a node ID, which does not give its number.
-        return action
-    return None
+        return []
+    found = [(match.start(), action) for pattern, action in _GRAPHQL_ACTIONS if (match := pattern.search(query))]
+    approves = (
+        any((event[1] or fields.get(event[2])) == "APPROVE" for event in _GRAPHQL_EVENT.finditer(query))
+        # ``input: $input`` with ``-f input[event]=APPROVE``, or variables in a body.
+        or any(name.endswith("[event]") and value == "APPROVE" for name, value in fields.items())
+        or bool(_JSON_APPROVE.search(body))
+    )
+    return [
+        action for _, action in sorted(found, key=lambda item: item[0]) if approves or action.action != "approve"
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Shell calls
+# ---------------------------------------------------------------------------
+
+# Commands that run the rest of the line, more than once or for each line of their
+# input, with the options of each that take a value.
+_REPEATERS = {
+    "xargs": frozenset(
+        "-I -n -L -P -d -E -s -a -J -R -S --max-args --max-procs --max-chars --delimiter --arg-file".split()
+    ),
+    "watch": frozenset({"-n", "--interval", "-q", "--equexit"}),
+}
+# More of them in a row are not followed, so a long line of them is read only so often.
+_MAX_WRAPPERS = 8
+
+
+def _run_command(words: list[str]) -> tuple[list[str], str]:
+    """Return the command that a line runs in the end, and the ``GH_REPO`` set for it.
+
+    That is without ``sudo``, ``timeout``, ``xargs`` and the like.
+    """
+    rest = words
+    for _ in range(_MAX_WRAPPERS):
+        start = rest
+        rest = _command_words(_unwrap(rest)[1])
+        if rest and rest[0] in _REPEATERS:
+            rest = rest[_skip_options(rest, 1, _REPEATERS[rest[0]]):]
+        if len(rest) == len(start):
+            break
+    repository = ""
+    for word in words[:len(words) - len(rest)]:
+        if word.startswith("GH_REPO="):
+            repository = word.partition("=")[2]
+    if "watch" in words[:-1] and len(rest) == 1:
+        # ``watch 'gh pr merge 5'`` gives its words to a shell.
+        rest = ["sh", "-c", rest[0]]
+    return rest, repository
+
+
+def run_scripts(command: str) -> Iterator[tuple[str, list[tuple[list[str], str]]]]:
+    """Yield *command* and each script a shell in it runs, with the commands of each.
+
+    A command is its words and the ``GH_REPO`` set for it.
+    """
+    commands = [_run_command(words) for words in segment_words(command)]
+    yield command, commands
+    for words, _ in commands:
+        script = shell_script(words)
+        if script is not None:
+            yield from run_scripts(script)
+
+
+def has_repeater(script: str) -> bool:
+    """Whether ``xargs`` or ``watch`` is in *script*. Its exit status is not that of one run."""
+    return any(_REPEATERS.keys() & words for words in segment_words(script))
+
+
+def _has_body(words: Sequence[str]) -> bool:
+    """Whether a command is a request whose body comes from a file or stdin."""
+    return bool(_tool(words)) and any(word == "--input" or word.startswith("--input=") for word in words)
 
 
 _TOOL = re.compile(r"\b(?:gh|glab)\b")
@@ -291,15 +390,18 @@ _TOOL = re.compile(r"\b(?:gh|glab)\b")
 
 def shell_actions(command: str) -> list[ForgeAction]:
     """Return each approval and merge that *command* submits, in order."""
-    found: list[ForgeAction] = []
     if not _TOOL.search(command):
-        return found
-    for script in shell_scripts(command):
-        for words in run_commands(script):
-            action = _command_action(words, script)
-            if action is not None:
-                found.append(action)
-    return list(dict.fromkeys(found))
+        return []
+    scripts = list(run_scripts(command))
+    # The body of ``--input -`` is in the script when a heredoc holds it. With two
+    # requests it is not known which one a body belongs to.
+    one_body = sum(_has_body(words) for _, commands in scripts for words, _ in commands) == 1
+    return list(dict.fromkeys(
+        action
+        for script, commands in scripts
+        for words, repository in commands
+        for action in _command_actions(words, repository, script if one_body else "")
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +444,12 @@ def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
             return None
         repository = f"{_argument(arguments, 'owner')}/{_argument(arguments, 'repo')}"
         number = _argument(arguments, "pullNumber", "pull_number")
-    return replace(action, repository=_repository(repository, action.forge), number=_number(number))
+    return replace(
+        action,
+        repository=_repository(repository, action.forge),
+        number=_number(number),
+        auto=action.forge == "gitlab" and action.action == "merge" and _waits(arguments),
+    )
 
 
-__all__ = ["ForgeAction", "mcp_action", "shell_actions"]
+__all__ = ["ForgeAction", "has_repeater", "mcp_action", "run_scripts", "shell_actions"]

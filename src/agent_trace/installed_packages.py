@@ -429,12 +429,6 @@ def shell_scripts(command: str) -> Iterator[str]:
             yield from shell_scripts(script)
 
 
-def run_commands(command: str) -> Iterator[list[str]]:
-    """Yield the words of each command in *command*, without ``sudo`` and the like."""
-    for words in segment_words(command):
-        yield _unwrap(words)[1]
-
-
 def _installs(words: list[str]) -> Iterator[InstallTarget]:
     environment, words = _unwrap(words)
     script = shell_script(words)
@@ -536,12 +530,4 @@ def first_named(targets: Iterable[InstallTarget], prompts: Iterable[tuple[float,
     return {target: min(times) for target, times in found.items() if times}
 
 
-__all__ = [
-    "UNKNOWN_HOST",
-    "InstallTarget",
-    "first_named",
-    "install_targets",
-    "package_key",
-    "run_commands",
-    "shell_scripts",
-]
+__all__ = ["UNKNOWN_HOST", "InstallTarget", "first_named", "install_targets", "package_key", "shell_scripts"]
