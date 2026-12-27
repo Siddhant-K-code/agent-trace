@@ -111,6 +111,7 @@ jobs:
           tests.test_store.TestEventIndex
           tests.test_store.TestAppendEventOnce
           tests.test_server.TestDuplicateSafeEvents
+          tests.test_push
           tests.test_watch_paths.TestTailFollowsReplacedFile
           tests.test_proxy.StdioProxyLifecycleTest
           tests.test_auto_runner

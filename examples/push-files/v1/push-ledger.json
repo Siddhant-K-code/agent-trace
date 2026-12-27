@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "endpoints": {
+    "https://collector.example.com": {
+      "sessions": {
+        "2f4c9a1b7e3d4c55": {
+          "confirmed_seq": 214,
+          "confirmed_count": 213,
+          "confirmed_bytes": 98304,
+          "meta_sha256": "9b1d0c6f3e2a4d5b8c7e6f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+          "status": "uploaded",
+          "tier": "metadata",
+          "sanitizer_version": "1",
+          "updated_at": 1798373100
+        },
+        "8a1d3e5f7b9c0d2e": {
+          "confirmed_seq": 0,
+          "confirmed_count": 0,
+          "confirmed_bytes": 0,
+          "meta_sha256": "",
+          "status": "sending",
+          "tier": "metadata",
+          "sanitizer_version": "1",
+          "updated_at": 1798373160,
+          "error": "count_mismatch"
+        }
+      }
+    }
+  }
+}

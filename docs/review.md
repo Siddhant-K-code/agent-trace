@@ -38,7 +38,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
 | Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
 | Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
-| Stewardship | Human turns, interventions after the agent started, approval decisions | `user_prompt` events, approval requests, recorded permission modes |
+| Stewardship | Human turns, interventions after the agent started, approval decisions, pull requests the session approved or merged | `user_prompt` events, approval requests, recorded permission modes, shell and MCP tool calls |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
 
 Review skips recognized Codex app suggestion prompts when counting captured
@@ -302,6 +302,54 @@ can fail a run after its summary is printed. `high` is kept for an exit code
 the check owns.
 
 Stewardship counts turns and decisions. It does not rank or score people.
+
+### Approvals and merges the session submitted
+
+An agent with `gh` or an API token can approve or merge a pull request, and the
+forge then shows it as done by the person whose token it used. Stewardship lists
+these calls under `Approvals and merges the session submitted`, with
+`auto-merge`, `as an administrator`, and `failed` when every such call failed.
+Each one is in `facts.forge_actions`:
+
+| Field | Holds |
+|---|---|
+| `action`, `forge` | `approve` or `merge`, and `github` or `gitlab` |
+| `repository` | the repository, when the call names it: with `-R`, a URL, an API path or `GH_REPO=` before `gh`. Else empty, as for a shell variable, a GraphQL node ID or a numeric GitLab project ID. |
+| `number` | the number, when the call has it. Else empty, as for the pull request of the current branch, a branch name, a shell variable, a GraphQL node ID or a number that `xargs` reads. |
+| `auto` | whether the merge waits for the checks: `--auto`, `--when-pipeline-succeeds`, `--auto-merge`, `enablePullRequestAutoMerge`, or `merge_when_pipeline_succeeds` or `auto_merge` in a GitLab request |
+| `admin` | whether it skips the requirements of the branch, with `--admin` |
+| `timestamp` | when the call was made |
+| `turn` | how many prompts came before the call. `null` in a subagent. |
+| `result` | `passed`, `failed` or `unknown`. A shell call that also runs other commands gives `unknown`, unless it is an `&&` chain that passed. So does one with `xargs` or `watch`. |
+| `session_id`, `event_id` | the tool call |
+
+It does not change Stewardship's status, so no check result changes. Whether a
+person asked for the approval or merge is not known from the call: read the
+prompt of that turn. The text of the review is never written.
+
+Read are `gh pr review --approve`, `gh pr merge`, `glab mr approve` and
+`glab mr merge`, the same through the REST API with `gh api` and `glab api`,
+GitHub's review, merge and auto-merge mutations with `gh api graphql`, and the
+review and merge tools of the GitHub and GitLab MCP servers. `sudo`, `timeout`,
+`exec`, `nice`, `xargs`, `watch` and `bash -c` in front of them are read too.
+
+Not detected:
+
+- a request sent another way, such as `curl`, a script file or a `gh` alias
+- a script that a shell reads from stdin, as in `bash <<'EOF'`, and a command in
+  backquotes
+- a review in a file that another call wrote, and a GraphQL query read from a
+  file with `-F query=@q.graphql`
+- a review whose event is only in a request body, when the call sends more than
+  one body with `--input`: which request a body belongs to is not known. The same
+  goes for a call that also holds another event, such as `REQUEST_CHANGES`, and
+  for a file from `--input` that the call does not name before the request
+- GitLab's mutations with `glab api graphql`
+- an approval given with a comment such as `/approve`
+
+A request body that names no event can still be read as an approval when the call
+also writes one that it does not send, as in
+`gh api … --input - <<< '{"body": "x"}'; echo '{"event": "APPROVE"}' > next.json`.
 
 ### Scripts the session wrote and ran
 

@@ -715,78 +715,104 @@ def verify_chain_lines(
       UTF-8 JSON object. The check stops at that line.
 
     Only ``unanchored`` sets ``ok``. Only ``broken`` sets ``broken``.
+    ChainVerifier runs the same check one line at a time.
     """
-    import hashlib
+    verifier = ChainVerifier()
+    for line in lines:
+        verifier.add(line)
+    return verifier.result(session_id=session_id)
 
-    total = len(lines)
-    root_hash = ""
-    if lines:
-        try:
-            root_hash = hashlib.sha256(
-                lines[-1].encode("utf-8", "surrogateescape")
-            ).hexdigest()
-        except UnicodeEncodeError:
-            root_hash = ""
 
-    links = 0
-    unlinked = 0
-    first_unlinked: int | None = None
-    broken_at: int | None = None
-    broken_event_id = ""
-    prev_digest = ""
-    for i, line in enumerate(lines):
+class ChainVerifier:
+    """verify_chain_lines for a reader that has one line at a time.
+
+    Call add() with each line, in order, then result(). Only the last line
+    and the digest of the one before it are held, so a reader of a large
+    file never holds all of it.
+    """
+
+    def __init__(self) -> None:
+        self.total = 0
+        self._last: str | None = None
+        self._links = 0
+        self._unlinked = 0
+        self._first_unlinked: int | None = None
+        self._broken_at: int | None = None
+        self._broken_event_id = ""
+        self._prev_digest = ""
+
+    def add(self, line: str) -> None:
+        import hashlib
+
+        i = self.total
+        self.total += 1
+        self._last = line
+        if self._broken_at is not None:
+            return
         try:
             obj = json.loads(line)
         except (ValueError, RecursionError):
-            broken_at = i
-            break
+            self._broken_at = i
+            return
         if not isinstance(obj, dict):
-            broken_at = i
-            break
+            self._broken_at = i
+            return
         event_id = obj.get("event_id", "")
         stored = obj.get("prev_hash", "")
         try:
             raw = line.encode("utf-8")
         except UnicodeEncodeError:
-            broken_at, broken_event_id = i, event_id
-            break
+            self._broken_at, self._broken_event_id = i, event_id
+            return
         if i == 0:
             if stored != "":
-                broken_at, broken_event_id = i, event_id
-                break
-        elif not isinstance(stored, str) or (stored and stored != prev_digest):
-            broken_at, broken_event_id = i, event_id
-            break
+                self._broken_at, self._broken_event_id = i, event_id
+                return
+        elif not isinstance(stored, str) or (stored and stored != self._prev_digest):
+            self._broken_at, self._broken_event_id = i, event_id
+            return
         elif stored:
-            links += 1
+            self._links += 1
         else:
-            unlinked += 1
-            if first_unlinked is None:
-                first_unlinked = i
-        prev_digest = hashlib.sha256(raw).hexdigest()
+            self._unlinked += 1
+            if self._first_unlinked is None:
+                self._first_unlinked = i
+        self._prev_digest = hashlib.sha256(raw).hexdigest()
 
-    if broken_at is not None:
-        state = "broken"
-    elif total == 0:
-        state = "empty"
-    elif unlinked == 0:
-        state = "unanchored"
-    elif unlinked == total - 1:
-        state = "legacy"
-    else:
-        state = "partial"
-    return ChainVerifyResult(
-        session_id=session_id,
-        ok=state == "unanchored",
-        total_events=total,
-        broken_at=broken_at,
-        broken_event_id=broken_event_id,
-        state=state,
-        broken=state == "broken",
-        links_verified=links,
-        first_unlinked_at=first_unlinked,
-        root_hash=root_hash,
-    )
+    def result(self, *, session_id: str = "") -> ChainVerifyResult:
+        import hashlib
+
+        total = self.total
+        root_hash = ""
+        if self._last is not None:
+            try:
+                root_hash = hashlib.sha256(
+                    self._last.encode("utf-8", "surrogateescape")
+                ).hexdigest()
+            except UnicodeEncodeError:
+                root_hash = ""
+        if self._broken_at is not None:
+            state = "broken"
+        elif total == 0:
+            state = "empty"
+        elif self._unlinked == 0:
+            state = "unanchored"
+        elif self._unlinked == total - 1:
+            state = "legacy"
+        else:
+            state = "partial"
+        return ChainVerifyResult(
+            session_id=session_id,
+            ok=state == "unanchored",
+            total_events=total,
+            broken_at=self._broken_at,
+            broken_event_id=self._broken_event_id,
+            state=state,
+            broken=state == "broken",
+            links_verified=self._links,
+            first_unlinked_at=self._first_unlinked,
+            root_hash=root_hash,
+        )
 
 
 # ---------------------------------------------------------------------------

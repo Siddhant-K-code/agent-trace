@@ -17,9 +17,9 @@ saves it in ``~/.agent-strace/push.json``. ``logout`` removes it.
   from the last 30 days, all on, and asks which to turn off. The key and the
   choices are written together, so a ``push.json`` with a key always has them.
 
-No command uploads sessions with this key yet, and nothing reads the project
-choices. The hooks send events to a collector only when AGENT_STRACE_ENDPOINT
-is set, with AGENT_STRACE_AUTH_KEY, as before.
+``agent-strace push`` (push.py) uploads the sessions of the projects left on
+with this key, when the user runs it. The hooks send events to a collector
+only when AGENT_STRACE_ENDPOINT is set, with AGENT_STRACE_AUTH_KEY, as before.
 """
 
 from __future__ import annotations
@@ -54,7 +54,23 @@ from .store import TraceStore, default_trace_dir
 # The notice login shows before the projects step. It is one constant, so
 # the text changes in one place.
 CONSENT_NOTICE = (
-    "No command uploads sessions with this key yet. This step records which projects may upload."
+    "agent-strace push uploads the sessions of the projects left on to this collector, "
+    "only when you run it. It sends each session's IDs (the conversation ID too), tenant, "
+    "times, counts, depth, trace flags, redaction flag, agent name, agent provider and version, "
+    "upload tier and whether its hash chain verifies, and each event's type, time, IDs, line "
+    "number, duration, redaction flag and the session's tenant, a capture: metadata-only "
+    "marker, and these data "
+    "fields as recorded: mode, provider, source, model, "
+    "permission_mode, redaction, tool_name, tool_use_id, turn_id, hook_event, hook_event_name, "
+    "stop_reason, reason, status, duration_ms, agent_id, agent_type, agent_name, "
+    "child_session_id, child_link, token_usage, input_tokens, output_tokens and total_tokens. "
+    "Of those, source, reason, stop_reason and status go only as a short label such as "
+    "end_turn, other text as [OMITTED], and a decision's reason as [OMITTED]; one that holds "
+    "an object sends its key names, with "
+    "each value by the rule below, and one that holds a list sends it empty. Anywhere else, a "
+    "number, true, false or null goes as recorded, text as [OMITTED], an object as its key "
+    "names and a list empty. The session's command, tickets, team and workspace stay here. "
+    "agent-strace push --dry-run --show prints what would be sent."
 )
 
 PUSH_FILE_NAME = "push.json"
@@ -88,9 +104,14 @@ ENDPOINT_LIMIT = 2048
 # What the user opens: printable ASCII without spaces.
 _URI = re.compile(r"[!-~]{1,2048}")
 _DEVICE_CODE = re.compile(r"[!-~]{1,4096}")
+# The shortest key login saves and push sends. The keys the device flow gives
+# (ast_...) are longer; a shorter one is too easy to guess.
+KEY_MIN_LENGTH = 16
 # A pasted key goes into the Authorization header, so it must be one header
-# token: printable ASCII without spaces.
-_PASTED_KEY = re.compile(r"[!-~]{1,4096}")
+# token: printable ASCII without spaces, at least KEY_MIN_LENGTH long, so it
+# and the short-key message use one minimum.
+_PASTED_KEY = re.compile(rf"[!-~]{{{KEY_MIN_LENGTH},4096}}")
+_PRINTABLE_TOKEN = re.compile(r"[!-~]+")
 # Text in the shape of a key the contract makes, which login never prints.
 _KEY_SHAPE = re.compile(r"ast_[A-Za-z0-9._~+/-]+")
 REDACTED = "[redacted]"
@@ -555,6 +576,10 @@ def _key_answer(answer: _Answer) -> tuple[str, str]:
     key = document.get("access_token")
     if not isinstance(key, str) or not _SIGN_IN_KEY.fullmatch(key):
         raise LoginError("the collector's key answer has no usable access_token")
+    if len(key) < KEY_MIN_LENGTH:
+        raise LoginError(
+            f"the collector's key is shorter than {KEY_MIN_LENGTH} characters, which push does not send"
+        )
     token_type = document.get("token_type")
     if not isinstance(token_type, str) or token_type.lower() != "bearer":
         raise LoginError("the collector's key answer is not a Bearer key")
@@ -759,9 +784,30 @@ class Project:
     sessions: int
     upload: bool = True
     # The contract's upload_tier for the project's sessions, "metadata" or
-    # "content". No command uploads with this key yet, so it is always None
-    # and login shows none.
+    # "content". push sends only the metadata tier, so it is always None and
+    # login shows none.
     upload_tier: str | None = None
+
+
+def project_fallback(store: TraceStore) -> str:
+    """Return the project of a session that recorded no working directory.
+
+    That is the directory that holds the trace store.
+    """
+    return os.path.dirname(os.path.abspath(str(store.storage_root)))
+
+
+def session_project(meta, fallback: str) -> str:
+    """Return the project of a session: the working directory it recorded.
+
+    A session that recorded none, or a relative one, belongs to *fallback*.
+    login lists projects by this rule and push looks up their choices by it.
+    """
+    attribution = meta.attribution if isinstance(meta.attribution, dict) else {}
+    directory = attribution.get("working_dir")
+    if not isinstance(directory, str) or not os.path.isabs(directory):
+        directory = fallback
+    return os.path.normpath(directory)
 
 
 def find_projects(trace_dir: str, now: float) -> list[Project]:
@@ -777,7 +823,7 @@ def find_projects(trace_dir: str, now: float) -> list[Project]:
     except (OSError, ValueError) as exc:
         raise LoginError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
     cutoff = now - PROJECT_WINDOW_DAYS * 86400
-    fallback = os.path.dirname(os.path.abspath(str(store.storage_root)))
+    fallback = project_fallback(store)
     counts: dict[str, int] = {}
     for meta in sessions:
         # A session without a usable start time is listed: leaving it out
@@ -785,11 +831,7 @@ def find_projects(trace_dir: str, now: float) -> list[Project]:
         started = usable_number(meta.started_at)
         if started is not None and started < cutoff:
             continue
-        attribution = meta.attribution if isinstance(meta.attribution, dict) else {}
-        directory = attribution.get("working_dir")
-        if not isinstance(directory, str) or not os.path.isabs(directory):
-            directory = fallback
-        directory = os.path.normpath(directory)
+        directory = session_project(meta, fallback)
         counts[directory] = counts.get(directory, 0) + 1
     return [Project(directory, count) for directory, count in sorted(counts.items())]
 
@@ -876,8 +918,18 @@ def _read_key_from_stdin() -> str:
     if not key:
         raise LoginError("no key on standard input", EXIT_USAGE)
     if not _PASTED_KEY.fullmatch(key):
-        raise LoginError("the key must be printable ASCII without spaces", EXIT_USAGE)
+        raise LoginError(_pasted_key_problem(key), EXIT_USAGE)
     return key
+
+
+def _pasted_key_problem(key: str) -> str:
+    """Say why login does not take *key*, which _PASTED_KEY refuses."""
+    if len(key) < KEY_MIN_LENGTH and _PRINTABLE_TOKEN.fullmatch(key):
+        return (
+            f"the key is shorter than {KEY_MIN_LENGTH} characters, which push does not send; "
+            "get a longer key from the collector"
+        )
+    return "the key must be printable ASCII without spaces"
 
 
 def _confirm_replace(existing: dict | None, path: Path, out) -> bool:
@@ -896,7 +948,7 @@ def _read_pasted_key(read_secret: Callable[[str], str]) -> str:
     if not key:
         raise LoginError("no key given")
     if not _PASTED_KEY.fullmatch(key):
-        raise LoginError("the key must be printable ASCII without spaces")
+        raise LoginError(_pasted_key_problem(key))
     return key
 
 
@@ -1178,6 +1230,12 @@ def run_login_status(args: argparse.Namespace) -> int:
     named = f"the key {key_id}" if key_id else "a key"
     where = f" for {inert(endpoint)}" if endpoint else ""
     out.write(f"Logged in: this machine has {named}{where} in {inert(path)}.\n")
+    if len(data["key"]) < KEY_MIN_LENGTH:
+        # An older login saved any key; push does not send this one.
+        out.write(
+            f"The key is shorter than {KEY_MIN_LENGTH} characters, which push does not send; "
+            "get a longer key from the collector, then run agent-strace login again.\n"
+        )
     return 0
 
 
