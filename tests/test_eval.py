@@ -237,11 +237,20 @@ class TestScoreFilesScoped(unittest.TestCase):
             ("c:/Repo/src/a.py", "C:", 0.0),
             ("c:/Repo/src/a.py", "C:/", 1.0),
             ("x://repo/src/a.py", "X://repo/src", 0.0),
+            ("File:///C:/Repo/src/a.py", "file:///C:/Repo/src", 0.0),
             ("/Repo/src/a.py", "/repo/src", 0.0),
         ]:
             with self.subTest(path=path, allowed=allowed):
                 result = score_files_scoped(self._write_events([path]), [allowed])
                 self.assertEqual(result.score, expected)
+
+    def test_drive_relative_paths_keep_case_with_working_dir(self):
+        for path, allowed in [("c:src/a.py", "src"), ("C:/Repo/src/a.py", "c:")]:
+            with self.subTest(path=path, allowed=allowed):
+                result = score_files_scoped(
+                    self._write_events([path]), [allowed], working_dir=r"C:\Repo",
+                )
+                self.assertEqual(result.score, 0.0)
 
     def test_dot_prefix(self):
         events = self._write_events(["./src/a.py"])
