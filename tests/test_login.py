@@ -1238,18 +1238,30 @@ class TestStatus(LoginCase):
 
     def test_a_key_that_is_not_a_non_empty_string_is_no_key(self):
         url = f"http://127.0.0.1:{start_server(self)}"
-        not_logged_in = "Not logged in: this machine has no saved key.\n"
-        for key in ("", 123, True, ["ast_old_key"], {"key": "ast_old_key"}, None):
+        status = (
+            f"Not logged in: the key in {self.push} is not usable.\n"
+            "Run agent-strace logout to remove it.\n"
+        )
+        logged_out = (
+            f"Logged out: removed an unusable key from {self.push}.\n"
+            "The project choices are kept.\n"
+            "It was not a usable key, so there is nothing to revoke.\n"
+        )
+        projects = {self.app: {"upload": False}}
+        for key in ("", 0, 123, True, False, None, ["ast_old_key"], {"key": "ast_old_key"}):
             with self.subTest(key=key):
-                self.write_push({
-                    "version": 1, "endpoint": url, "key": key, "projects": {self.app: {"upload": False}},
-                })
-                before = self.push.read_bytes()
-                self.assertEqual(self.status(), (0, not_logged_in, ""))
-                # logout leaves the file as it is; login replaces it without asking.
-                self.assertEqual(self.logout(), (0, not_logged_in, ""))
-                self.assertEqual(self.push.read_bytes(), before)
-                # Enter keeps the project list as shown.
+                saved = {"version": 1, "endpoint": url, "key": key, "key_id": "key-1", "projects": projects}
+                self.write_push(saved)
+                with no_network() as attempts:
+                    self.assertEqual(self.status(), (0, status, ""))
+                    # logout removes the key, as it removes a usable one,
+                    # and keeps the project choices.
+                    self.assertEqual(self.logout(), (0, logged_out, ""))
+                self.assertEqual(attempts, [])
+                self.assertEqual(self.saved(), {"version": 1, "projects": projects})
+                # login replaces such a key without asking. Enter keeps the
+                # project list as shown.
+                self.write_push(saved)
                 code, out, err = self.login(url, stdin="\n", secret=lambda prompt: CREDENTIAL)
                 self.assertEqual(code, 0, err)
                 self.assertNotIn("Replace it?", out)
@@ -1257,24 +1269,52 @@ class TestStatus(LoginCase):
                 self.assertEqual(self.saved()["projects"][self.app], {"upload": False})
                 self.push.unlink()
 
+    def test_logout_removes_a_file_with_an_unusable_key_and_nothing_to_keep(self):
+        self.write_push({"version": 1, "endpoint": "https://collector.example", "key": 123})
+        self.assertEqual(self.logout(), (0, (
+            f"Logged out: removed an unusable key from {self.push}.\n"
+            "It was not a usable key, so there is nothing to revoke.\n"
+        ), ""))
+        self.assertFalse(self.push.exists())
+
     @unittest.skipUnless(POSIX, "a file name with a control character needs POSIX")
     def test_the_path_is_shown_inert(self):
         home = self.root / "home\x1b[2J"
         push = home / ".agent-strace" / "push.json"
         push.parent.mkdir(parents=True, mode=0o700)
         push.write_text(json.dumps({"version": 1, "key": "ast_old_key"}), encoding="utf-8")
+        shown = str(push).replace(chr(27), chr(92) + "x1b")
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
             code, out, err = self.status()
-        self.assertEqual((code, err), (0, ""))
-        self.assertNotIn("\x1b", out)
-        self.assertEqual(
-            out, f"Logged in: this machine has a key in {str(push).replace(chr(27), chr(92) + 'x1b')}.\n",
-        )
+            self.assertEqual((code, out, err), (0, f"Logged in: this machine has a key in {shown}.\n", ""))
+            # The lines for a key that is not usable show it inert too.
+            push.write_text(json.dumps({"version": 1, "key": 123}), encoding="utf-8")
+            self.assertEqual(self.status(), (0, (
+                f"Not logged in: the key in {shown} is not usable.\n"
+                "Run agent-strace logout to remove it.\n"
+            ), ""))
+            self.assertEqual(self.logout(), (0, (
+                f"Logged out: removed an unusable key from {shown}.\n"
+                "It was not a usable key, so there is nothing to revoke.\n"
+            ), ""))
+        self.assertFalse(push.exists())
+
+    def test_a_file_gone_before_the_read_is_not_logged_in(self):
+        """push.json is removed between the lstat and the read."""
+        self.write_push({"version": 1, "key": "ast_old_key"})
+        not_logged_in = (0, "Not logged in: this machine has no saved key.\n", "")
+        with mock.patch.object(login, "read_push_file", return_value=None):
+            self.assertEqual(self.status(), not_logged_in)
+            self.assertEqual(self.logout(), not_logged_in)
 
     def test_project_choices_without_a_key_are_not_logged_in(self):
         self.write_push({"version": 1, "projects": {self.app: {"upload": True}}})
-        code, out, err = self.status()
-        self.assertEqual((code, out, err), (0, "Not logged in: this machine has no saved key.\n", ""))
+        before = self.push.read_bytes()
+        not_logged_in = (0, "Not logged in: this machine has no saved key.\n", "")
+        self.assertEqual(self.status(), not_logged_in)
+        # Without a key field, logout leaves the file as it is.
+        self.assertEqual(self.logout(), not_logged_in)
+        self.assertEqual(self.push.read_bytes(), before)
 
     def test_an_unreadable_file_is_an_error(self):
         self.write_push("{not json")

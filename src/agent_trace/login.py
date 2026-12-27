@@ -221,6 +221,11 @@ def _has_key(data: dict | None) -> bool:
     return isinstance(key, str) and key != ""
 
 
+def _has_key_field(data: dict | None) -> bool:
+    """Tell whether push.json has a key field, usable or not."""
+    return data is not None and "key" in data
+
+
 _NOT_LOGGED_IN = "Not logged in: this machine has no saved key.\n"
 
 
@@ -955,10 +960,13 @@ def run_logout(args: argparse.Namespace) -> int:
         with _locked(path, "agent-strace logout"):
             try:
                 data = read_push_file(path)
-                holds_key = _has_key(data)
+                # A key login cannot use goes too, so it does not stay in
+                # the file. login never saves one, so nothing issued it.
+                holds_key = _has_key_field(data)
+                unusable = holds_key and not _has_key(data)
             except _UnreadablePushFile:
                 # It may hold a key, and nothing can read the rest.
-                data, holds_key = {}, True
+                data, holds_key, unusable = {}, True, False
             if not holds_key:
                 out.write(not_logged_in)
                 return 0
@@ -976,10 +984,16 @@ def run_logout(args: argparse.Namespace) -> int:
     except LoginError as exc:
         err.write(f"Error: {exc}.\n")
         return exc.code
-    where = f" for {inert(endpoint)}" if endpoint else ""
-    out.write(f"Logged out: removed this machine's key{where} from {inert(path)}.\n")
+    if unusable:
+        out.write(f"Logged out: removed an unusable key from {inert(path)}.\n")
+    else:
+        where = f" for {inert(endpoint)}" if endpoint else ""
+        out.write(f"Logged out: removed this machine's key{where} from {inert(path)}.\n")
     if projects:
         out.write("The project choices are kept.\n")
+    if unusable:
+        out.write("It was not a usable key, so there is nothing to revoke.\n")
+        return 0
     # The key_id finds the key in the collector's list of keys.
     named = f"the key {key_id}" if key_id else "the key"
     out.write(f"The collector accepts {named} until it is revoked there.\n")
@@ -1025,7 +1039,13 @@ def run_login_status(args: argparse.Namespace) -> int:
         err.write(f"Error: {exc}.\n")
         return exc.code
     if not _has_key(data):
-        out.write(_NOT_LOGGED_IN)
+        if _has_key_field(data):
+            out.write(
+                f"Not logged in: the key in {inert(path)} is not usable.\n"
+                "Run agent-strace logout to remove it.\n"
+            )
+        else:
+            out.write(_NOT_LOGGED_IN)
         return 0
     endpoint, key_id = _saved_key_names(data)
     named = f"the key {key_id}" if key_id else "a key"

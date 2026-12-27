@@ -1309,9 +1309,17 @@ It never prints the key, sends no request, takes no lock and creates nothing.
 the same rules.
 
 A saved key is a `key` that is a string and not empty. For any other `key`,
-such as `""`, a number or a list, `login --status` and `logout` say the
-machine is not logged in, `logout` leaves the file as it is, and `login`
-replaces it without asking.
+such as `""`, `0`, `true`, `null`, a list or an object, `login --status`
+says the machine is not logged in, and that `logout` removes the key:
+
+```
+Not logged in: the key in /home/dev/.agent-strace/push.json is not usable.
+Run agent-strace logout to remove it.
+```
+
+`logout` removes such a key as it removes a usable one, keeping the project
+choices, and says `It was not a usable key, so there is nothing to revoke.`
+`login` replaces it without asking.
 
 `login`, `logout` and `login --status` replace the deprecated labs
 [`auth login`, `auth logout` and `auth status`](#auth). `login` does not read
@@ -1378,8 +1386,10 @@ Remove this machine's key from `~/.agent-strace/push.json`. `logout` keeps
 `projects`, so a later `login` starts with the same choices, and removes the
 file when there are none. It sends no request, so the collector accepts the
 key until it is revoked there. `logout` names the key's `key_id`, when
-`push.json` has one, to find it in the collector's list of keys. A `push.json` that cannot be read is
-removed. Without a saved key, it prints
+`push.json` has one, to find it in the collector's list of keys. A `key`
+that is not usable is removed the same way, and `logout` then says there is
+nothing to revoke. A `push.json` that cannot be read is removed. Without a
+`key` field, it leaves `push.json` as it is, prints
 `Not logged in: this machine has no saved key.` and exits 0. It exits 1 when
 `~/.agent-strace` cannot be read, or `push.json` is locked, a symlink or not
 a regular file, or cannot be written or removed.
