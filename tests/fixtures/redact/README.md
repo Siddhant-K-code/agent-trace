@@ -85,15 +85,28 @@ run token in it keeps the markers of the patterns, so a text with no run gives
 the output of the patterns alone. `description` says which markers a stretch
 with a run token gets.
 
+A run can also end in a context: a header option, an assignment, or a URL with
+a password or a sensitive parameter right after a token. The body of the token
+can take the start of the context, as the `-H` of a header option or the name
+of an assignment, or the first character of the context keeps a token of fixed
+length from ending. `header-option`, `env-assignment`, `basic-auth` and
+`url-parameter` then miss it. `description` says where the rule reads a
+context and what it hides. The run without the context stays, so a context
+only adds to what is hidden too. A context is read only where the token can
+end before it: when the token's body before the context is shorter than the
+token's shortest body, no context is read there, and the output is as
+without contexts.
+
 `text_cases` and `data_cases` pass with or without the rule, so a port can add
 it later. Among them are runs that a pattern already hides whole, as in the
 value of a `Bearer` token, where the rule must keep the output of the patterns.
 The `adjacent_tokens` cases pass only with the rule: each redacted case gives
 another output with the patterns alone. `regex_features` of the rule lists the
 features of the regexes it builds from the token patterns, without their
-boundaries, and of its helper regexes. Where the cases do not decide what a
-port should do, `_token_runs` and `_with_runs` in `src/agent_trace/redact.py`
-are the reference.
+boundaries, and of its helper regexes, which read the contexts with the
+regexes of those four patterns without their left boundaries. Where the cases
+do not decide what a port should do, `_token_runs` and `_with_runs` in
+`src/agent_trace/redact.py` are the reference.
 
 ## Confidence
 

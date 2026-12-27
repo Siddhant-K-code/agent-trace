@@ -350,6 +350,54 @@ one-off runs such as `npx` and `uvx`, and an install made by a script file. A
 registry set in a config file is not read either. A prompt that uses a package's
 name as an ordinary word, such as `is`, counts as naming it.
 
+### Dependency changes
+
+When review knows the change's commits, from `--commits` or the pull request's
+target branch in CI, Scope lists what the change does to its dependencies. It
+reads the manifests at the merge base and at the head, so what the target branch
+did in the meantime is not listed:
+
+```
+Dependencies changed: left-pad 1.3.0 added (not named in a prompt), lodash ^4.17.0 to ^4.17.21, moment removed
+Lockfiles changed without a manifest: api/uv.lock
+New kind of lockfile: pnpm-lock.yaml (the base has package-lock.json)
+New package sources: npm.corp.example in .npmrc
+```
+
+`facts.dependencies` holds these lists, each with at most 200 items:
+
+| Field | Holds |
+|---|---|
+| `packages` | one item for each package whose entry in a manifest was added, removed or changed. `packages_count` is the full number. |
+| `lockfiles` | each changed lockfile: `path`, `ecosystem`, `manager`, `change`, `manifest_changed`, which is whether a manifest of the same ecosystem in its folder or below changed too, and `replaces`, the lockfiles of other package managers that the base has in the same folder |
+| `sources` | each host of an index or registry that a file did not name before and that is not the default: `path`, `ecosystem` and `host` |
+| `unread` | each manifest that was not compared, with the `reason`, such as a file larger than 1 MB, one that is not valid, or TOML on Python 3.10. Of all manifests together, the first 10 MB are read. `unread_count` is the full number. |
+
+Each item in `packages` has:
+
+| Field | Holds |
+|---|---|
+| `name`, `ecosystem`, `manifest` | the package, `pypi`, `npm`, `cargo`, `go`, `rubygems` or `maven`, and the path of the manifest. A Maven package is `group:artifact`. |
+| `change` | `added`, `removed` or `changed`. A new extra, marker or git tag is a change too, and so is a move to another section or group. |
+| `old_version`, `new_version` | as written in the manifest, so usually a range. Empty when the entry has none, and `null` on the side without the entry. Two entries for one package are joined with `or`, up to five. |
+| `old_section`, `new_section` | the part of the manifest that lists the package, such as `dependencies`, `devDependencies`, `project.optional-dependencies` or `workspace.dependencies`, or more than one with commas. For Maven it is `parent`, `dependencyManagement`, `plugin` or a scope other than the default `compile`, and for a Gemfile `group`. Empty when there is none, and `null` on the side without the entry. The name of an extra, group or target is compared and not shown. |
+| `source`, `host` | `registry`, `git`, `url` or `path`, and the host when it is not the default registry. `unknown` for a registry that is only named, as in Cargo. Never a path, user name or token from the URL. |
+| `purl` | the [package URL](https://github.com/package-url/purl-spec), with the version when the manifest pins one release. `null` when the package does not come from the default registry. |
+| `named_in_prompt` | whether a prompt from a person has the name as a whole word. `null` without a linked session. |
+| `installed` | the first install of the package that did not fail, from [`installed_packages`](#packages-the-session-installed): `turn`, `session_id` and `event_id`. `null` when there is none. |
+
+It does not change Scope's status, so no check result changes.
+
+Read are `pyproject.toml` (also the tables of Poetry, uv and PDM), any
+`*requirements*.txt` and any `.txt` file in a `requirements` folder,
+`Pipfile`, `package.json`, `.npmrc`, `Cargo.toml`, `go.mod`, `Gemfile` and
+`pom.xml`, in any folder but `node_modules`, `site-packages` and `vendor`.
+Lockfiles are not opened, so a package that only another package needs is not
+listed, and neither is an `// indirect` line of `go.mod`. Not read either are
+`replace` in `go.mod`, `overrides` and `resolutions` in `package.json`,
+`[patch]` in `Cargo.toml`, and Maven plugins, though the dependencies of a
+plugin are listed.
+
 ### Changes to the files that control capture
 
 Hooks run from config files the agent can write. When a session changed one of
@@ -689,7 +737,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.151.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -899,7 +947,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.151.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -1167,7 +1215,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.151.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -1233,7 +1281,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.151.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -1457,7 +1505,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.151.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1591,7 +1639,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.151.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1641,7 +1689,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.151.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1779,7 +1827,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.150.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.151.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -1871,7 +1919,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.150.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.151.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -1932,6 +1980,7 @@ artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 | `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. Its source branch is the pull request's head branch that review read to link sessions (see [merge queues](#merge-queues)). When review did not read it, because the API call failed or `--branch` was given, it is the queue's branch, and `limits` says so. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
 | `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, its [`tickets`](#tickets), and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
 | `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
+| `dependencies` | the [dependency changes](#dependency-changes) of the change, moved here from the facts of `evidence.scope`. `null` when review did not know the change's commits. `name`, `new_version` and `purl` fit a CycloneDX component. Take the exact version from the lockfile when the manifest has a range. |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. With `--approvals`, the GitHub pull request's approvals as they were when the record was written: see [approvals](#approvals). |
 | `gate` | result, exit code, threshold and failing findings, plus the cognitive debt and disclosure results when those checks are on |
 | `maps_to` | the criteria the record is evidence toward. It is not an attestation that they are met. |
@@ -2044,7 +2093,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.151.0
         with:
           review-attest: "true"
 ```

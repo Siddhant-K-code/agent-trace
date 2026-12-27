@@ -540,7 +540,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.150.0
+  - uses: Siddhant-K-code/agent-trace@v0.151.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -1271,7 +1271,9 @@ reads the key from standard input instead and skips sign-in. A key is never
 taken as a flag value, which would leave it in the shell history. A typed or
 piped key is 16 to 4096 printable ASCII characters without spaces: `push`
 does not send a shorter one, so `login` does not save one, and says to get a
-longer key from the collector.
+longer key from the collector. A key from sign-in shorter than 16 characters
+stops `login` the same way: it saves nothing, and says the collector may
+have made a key.
 
 `login` then checks the key once with `GET /sessions`, and stops with the
 collector's answer if it is not `200`. Those are the only requests it makes.
@@ -1468,7 +1470,9 @@ counted apart.
   `reason`, `stop_reason` and `status` go only as a short label: up to 64
   letters, digits, `_`, `.`, `:` or `-`, such as `end_turn`, or
   `no session-start`. Other text there becomes `[OMITTED]`, so an imported
-  session's transcript path and the reason given to `log_decision` stay here.
+  session's transcript path stays here, and a `decision` event's `reason`,
+  the words given to `log_decision`, goes as `[OMITTED]` even when it is one
+  word.
   One of these keys that holds an object sends its key names, with each value
   by the rule below, and one that holds a list sends it empty, so no text
   below a kept key leaves. Every value in `read`
@@ -1511,10 +1515,16 @@ file again: the hooks only append to it. `push` reads one session at a time.
 Only full lines go: bytes after the last line break, such as a line a hook
 is still writing, wait for the next run. A blank line keeps its number. A
 session with a line that is not an event `push` can read, that names another
-session or that has no usable timestamp is not sent, and `push` names the
-line. The ledger, `push-ledger.json` in the trace store, keeps the confirmed
-`seq` for each endpoint and session; [push-files.md](push-files.md) has its
-format.
+session, that has no usable timestamp, or whose `event_id` is missing, empty
+or not a string is not sent, and `push` names the line. Nor is a session
+whose `tenant_id`, as written, is one a receiver may refuse under the
+[contract](collector-contract.md#bodies-and-lines-a-receiver-may-refuse):
+more than 256 code points, one with a control character (category Cc), or
+only white space. `push` sends nothing of such a session, so no collector
+refuses it; each run names it with the reason (`not sent: ...`) and exits 1
+until the file is fixed. The ledger, `push-ledger.json` in the trace store,
+keeps the confirmed `seq` for each endpoint and session;
+[push-files.md](push-files.md) has its format.
 
 **Retries.**
 
@@ -1592,10 +1602,11 @@ block of `key: value` lines with the URL on the `endpoint:` line (YAML),
 and a YAML file with an explicit `? key`. `push:` with nothing, `null`, `~`
 or `{}` after it names no endpoint.
 
-`push` reads `push.json` as `login --status` does: a symlinked `push.json`,
-or one that is not a regular file, such as a FIFO or a directory, stops it at
-once, with exit 1, and so does a saved endpoint that `login --endpoint` would
-not take, such as one over 2048 characters.
+`push` reads `push.json` as `login --status` does: a symlinked
+`~/.agent-strace` or `push.json`, or a `push.json` that is not a regular
+file, such as a FIFO or a directory, stops it at once, with exit 1, and so
+does a saved endpoint that `login --endpoint` would not take, such as one
+over 2048 characters.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
 streaming. Hooks run with `--metadata-only` stream with these rules: see
@@ -4402,11 +4413,55 @@ policy audit and exits 1.
 }
 ```
 
+Tool names are matched without regard to case. An MCP tool,
+`mcp__<server>__<tool>`, is checked as the tool its last part names when that
+is a read tool, or a write tool with an underscore in its name, such as
+`mcp__filesystem__read_file` or `mcp__filesystem__write_file`.
+
+`files.read` applies to every read tool call: `Read`, `read_file`,
+`file_read`, `view`, `open_file`, `grep` and `glob`, and an editor call such
+as `str_replace_editor` whose command is `view`. A read is checked once for
+each local path it names, under `file_path`, `path`, `absolute_path`,
+`filePath`, `target_file`, `notebook_path` or `uri`. `grep` and `glob` are
+checked on their `file_path`, `path` or `pattern` argument, the first one
+set, so their search pattern can match a path rule. No other tool's
+`pattern` is read as a path: an MCP `grep` or `glob` is checked on its path
+only.
+
+Remote reads are not checked by `files.read`, and are listed as
+`Tool: <name>`. That is a read whose paths are all URLs with a scheme other
+than `file`, such as `https://` or `s3://`, and a `get_file_contents` call,
+such as GitHub's, which reads a file in another repository. A `file://` URI
+is a local path. Other reads, such as Gemini's `read_many_files`, the
+filesystem MCP server's `read_text_file` and `read_multiple_files`,
+`NotebookRead` and `LS`, are listed as `Tool: <name>` too.
+
 `files.write` applies to every edit tool call. An `apply_patch` call, or a
 call to OpenCode's `patch` tool, is checked once for each file its patch
 names. The patch text can be the whole arguments, or a `command`, `input`,
 `patch` or `patchText` argument, as a string or as a list of strings such as
-`["apply_patch", "<patch>"]`. `policy backtest` reads edits the same way.
+`["apply_patch", "<patch>"]`.
+
+`commands` and `network` apply to every shell call: `Bash`, `shell`, `exec`,
+`exec_command`, `execute_command`, `run`, `run_command`, `run_in_terminal`,
+`terminal` and `powershell` (Copilot CLI, and Claude Code's `PowerShell`
+tool on Windows), and any other tool with a `command` or `cmd` argument,
+such as Gemini's `run_shell_command`, Cursor's `run_terminal_cmd` or Codex's
+`local_shell`. A command recorded as a list is joined with spaces, and
+`["bash", "-lc", SCRIPT]` is checked as its script. The network check reads
+the URLs in the same command. An edit, an editor `view`, a slash command
+(`Skill`, `SlashCommand`), a `task` call and an MCP tool run no command.
+OpenCode's `task` records the slash command that started a subtask as its
+`command`. A command rule matches the whole command as a glob, or its start
+up to a space, so `rm -rf` does not match `cd /repo && rm -rf build`, and
+`git *` allows `git status; rm -rf /`.
+
+Any other tool call is listed under No policy as `Tool: <name>`, and so is a
+read, edit or shell call that names no path or command. A `Read`, `View`,
+`Grep`, `Glob` or `Bash` call that names none is not listed.
+
+`policy backtest` and `policy generate` read reads, edits and commands the
+same way.
 
 ### `audit-tools`
 ```
@@ -4468,8 +4523,27 @@ form remains an alias for `policy generate`.
 literal. `audit` reads every entry as a glob, so a `*`, `?` or `[` is written
 as `[*]`, `[?]` or `[[]`. A file such as `pages/[id].tsx` is then allowed as
 itself, and a host such as `*.example.com` from a command allows no
-subdomain. When 3 or more files sit under one top-level directory, they still
-become `dir/**`, and a command seen with arguments becomes `name *`.
+subdomain. When 3 or more relative paths that do not start with `./` sit
+under one top-level directory, such as `src/a.py`, `src/b.py` and `src/c.py`,
+they still become `dir/**` (here `src/**`), and a command seen with arguments
+becomes `name *`.
+
+Absolute, home, `..` and `./` paths are never collapsed and are kept as
+written. That is a path that starts with `/` or `\`, a drive such as `C:\` or
+`C:/`, a UNC share, a `file:` URI, `~` or `~user`, a path whose first
+directory is `..`, and a path that starts with `./`. Any other path whose
+first part starts with `~` or holds a colon, such as `~build/a.py` or
+`a:b/c.py`, is kept as written too. A session that read `/repo/a.py`,
+`/repo/b.py` and `/repo/c.py` gives those three paths, not a pattern for all
+of `/repo`, and one that read `./src/a.py`, `./src/b.py` and `./src/c.py`
+gives those three paths, since `audit` does not match `src/**` against them.
+
+Earlier versions wrote `//**` for 3 or more absolute paths. `audit` does not
+match `//**` against a path such as `/repo/a.py`, so that policy denied those
+paths in the session it came from. They wrote `src/**` for 3 or more
+`./src/` paths, which denied them in the same way. They could also write
+`~/**`, `../**` or `C:/**`, which allow more than the session touched.
+Generate such a policy again.
 
 Backtesting is read-only and uses the same matching semantics as `audit`; it
 never enforces a policy or contacts a remote service.

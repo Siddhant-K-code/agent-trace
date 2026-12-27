@@ -13,13 +13,24 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import Literal, NamedTuple, TextIO
 
 from .capture_config import CaptureConfigChange, capture_config_changes
-from .event_data import edited_paths, object_field, require_object_event_data, str_field
+from .event_data import (
+    EDIT_TOOLS,
+    edited_paths,
+    event_paths,
+    is_edit,
+    is_editor_view,
+    object_field,
+    require_object_event_data,
+    str_field,
+)
 from .inert import inert
+from .masked_exit import call_command
 from .models import EventType, TraceEvent
 from .own_scripts import OwnScriptRun, own_script_runs
+from .read_context import FILE_READ_TOOLS
 from .sensitive_paths import (  # noqa: F401  re-exported for callers and tests
     SENSITIVE_PATTERNS,
     _glob_match,
@@ -27,6 +38,8 @@ from .sensitive_paths import (  # noqa: F401  re-exported for callers and tests
     _match_parts,
     is_sensitive_path,
 )
+from .session_paths import runs_command
+from .skills import READ_TOOLS
 from .store import TraceStore
 
 
@@ -254,6 +267,120 @@ def _url_allowed(host: str, policy: Policy) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# What a policy checks in a tool call
+# ---------------------------------------------------------------------------
+
+# Lower-cased names of tools that read files: the shared read tool sets, and
+# the search tools audit has always checked as reads. An editor call whose
+# command is "view" reads too (see is_editor_view).
+_READ_TOOLS = FILE_READ_TOOLS | READ_TOOLS | {"grep", "glob"}
+# Tools that write files besides those is_edit counts. compliance-report
+# counts them as writes. No policy rule checks them.
+_EXTRA_WRITE_TOOLS = frozenset({"file_write"})
+# Write tools that still count as the last part of an MCP tool name, such as
+# mcp__filesystem__write_file. Single words such as "edit" or "create" are
+# too common in other MCP tools to count there, as in cognitive-debt.
+_MCP_WRITE_TOOLS = frozenset(
+    name for name in EDIT_TOOLS | _EXTRA_WRITE_TOOLS if "_" in name
+)
+# The tools audit checked before it used the shared definitions. A call to
+# one of them that names no path or command still adds no entry.
+_FIRST_CHECKED_TOOLS = frozenset({"read", "view", "grep", "glob", "bash"})
+# Tools with a "command" argument that start an agent, not a process:
+# OpenCode's task tool records the slash command that started a subtask.
+_NOT_SHELL_TOOLS = frozenset({"task"})
+# Read tools whose path is a file in another repository, such as GitHub's
+# get_file_contents with its owner and repo. No local files.read rule
+# checks them.
+_REMOTE_READ_TOOLS = frozenset({"get_file_contents"})
+# A path such as https://host/x or s3://bucket/x names no local file. A
+# file:// URI does.
+_URL_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+://")
+
+
+def _is_local_path(value: str) -> bool:
+    """Return False for a URL with a scheme other than ``file``."""
+    match = _URL_SCHEME_RE.match(value.lstrip())
+    return match is None or match.group().lower() == "file://"
+
+
+def _operation_name(name: str) -> str:
+    """Return the tool name that classifies a call to *name*.
+
+    *name* is lower-cased. An MCP tool, ``mcp__<server>__<tool>``, counts as
+    its last part when that part is a _READ_TOOLS tool, as hooks read it for
+    read metadata (see read_context), or a _MCP_WRITE_TOOLS tool. Any other
+    name stays as given. audit, the policy commands and compliance-report
+    all classify a call by this name.
+    """
+    if name.startswith("mcp__") and "__" in name[5:]:
+        suffix = name.split("__")[-1]
+        if suffix in _READ_TOOLS or suffix in _MCP_WRITE_TOOLS:
+            return suffix
+    return name
+
+
+class PolicyCheck(NamedTuple):
+    """The policy rule that checks one tool call, and what it checks."""
+
+    # "read" for files.read, "write" for files.write, "command" for commands
+    # and network, or "" when no rule checks the call.
+    rule: str
+    # The tool name the call counts as (see _operation_name).
+    tool: str
+    # The paths the files rule checks, in order, or the one command.
+    values: list[str]
+
+
+def policy_check(event: TraceEvent) -> PolicyCheck:
+    """Return the rule that checks a tool call, and the paths or command it checks.
+
+    The tool name is the call's ``tool_name``, lower-cased, read as
+    :func:`_operation_name` reads it.
+
+    - ``grep`` and ``glob`` are reads of their ``file_path``, ``path`` or
+      ``pattern`` argument, the first one set. A pattern is a search
+      pattern, but it can name a file. No other tool's pattern is a path,
+      not even that of an MCP ``grep`` or ``glob``.
+    - Any other _READ_TOOLS tool, and an editor call whose command is
+      "view", reads every local path :func:`event_paths` returns. A URL
+      with a scheme other than ``file``, such as ``https://`` or ``s3://``,
+      is not a local path. A read that names only such URLs, and a
+      _REMOTE_READ_TOOLS call, is checked by no rule.
+    - A call :func:`is_edit` counts writes every path :func:`edited_paths`
+      returns, each file of a patch included.
+    - A call :func:`runs_command` counts runs the command
+      :func:`call_command` returns, stripped. That is a SHELL_TOOLS call,
+      or another tool with a ``command`` or ``cmd`` argument. A list such
+      as ``["ls", "-la"]`` is joined, and ``["bash", "-lc", SCRIPT]`` gives
+      its script. An edit, an editor view, a slash command, a
+      _NOT_SHELL_TOOLS call and an MCP tool run no command.
+
+    ``values`` is empty when the call names no path or command.
+    """
+    name = str_field(event.data, "tool_name", "").lower()
+    tool = _operation_name(name)
+    # The recorded name: an MCP search tool's pattern is a search pattern.
+    if name in ("grep", "glob"):
+        args = object_field(event.data, "arguments", {}) or {}
+        path = str(args.get("file_path") or args.get("path") or args.get("pattern") or "")
+        return PolicyCheck("read", tool, [path] if path else [])
+    if tool in _REMOTE_READ_TOOLS:
+        return PolicyCheck("", tool, [])
+    if tool in _READ_TOOLS or is_editor_view(event, tool):
+        paths = event_paths(event, tool)
+        local = [path for path in paths if _is_local_path(path)]
+        return PolicyCheck("read" if local or not paths else "", tool, local)
+    if is_edit(event, tool):
+        return PolicyCheck("write", tool, edited_paths(event, tool))
+    # The recorded name, so that an MCP tool never counts as a shell call.
+    if name not in _NOT_SHELL_TOOLS and runs_command(event, name):
+        command = call_command(event).strip()
+        return PolicyCheck("command", tool, [command] if command else [])
+    return PolicyCheck("", tool, [])
+
+
+# ---------------------------------------------------------------------------
 # Per-event audit logic
 # ---------------------------------------------------------------------------
 
@@ -262,22 +389,22 @@ def _audit_event(
     index: int,
     policy: Policy | None,
 ) -> list[AuditEntry]:
-    """Return zero or more AuditEntry objects for a single tool_call event."""
+    """Return zero or more AuditEntry objects for a single tool_call event.
+
+    :func:`policy_check` decides which rule checks the call. A read adds one
+    entry per local path and an edit one per file. A command adds one entry
+    per URL host and one for the command. Any other call, and a read, edit
+    or command that names nothing to check, adds one generic entry, except a
+    Read, View, Grep, Glob or Bash call that names nothing, which adds none.
+    """
     entries: list[AuditEntry] = []
     data = event.data
-    tool_name = str_field(data, "tool_name", "").lower()
-    args = object_field(data, "arguments", {}) or {}
+    rule, tool, values = policy_check(event)
 
-    # --- File read (Read, View, Grep, Glob) ---
-    if tool_name in ("read", "view", "grep", "glob"):
-        # Grep uses "path" or "pattern"; Glob uses "pattern" or "path"
-        path = str(
-            args.get("file_path")
-            or args.get("path")
-            or args.get("pattern")
-            or ""
-        )
-        if path:
+    # --- File read: Read, Grep, read_file, an editor view, an MCP read ---
+    if rule == "read" and values:
+        action_verb = "Glob" if tool == "glob" else ("Grep" if tool == "grep" else "Read")
+        for path in values:
             sensitive = _is_sensitive(path)
             if policy and (policy.file_read_allow or policy.file_read_deny):
                 if _glob_match(path, policy.file_read_deny):
@@ -288,7 +415,6 @@ def _audit_event(
                     verdict, reason = "allowed", "matches files.read.allow"
             else:
                 verdict, reason = "no_policy", "no file read policy"
-            action_verb = "Glob" if tool_name == "glob" else ("Grep" if tool_name == "grep" else "Read")
             entries.append(AuditEntry(
                 event=event, event_index=index,
                 action=f"{action_verb} {path}",
@@ -296,9 +422,8 @@ def _audit_event(
             ))
 
     # --- File write / edit ---
-    # An edit that names no file falls through to the generic entry.
-    elif paths := edited_paths(event):
-        for path in paths:
+    elif rule == "write" and values:
+        for path in values:
             sensitive = _is_sensitive(path)
             if policy and (policy.file_write_allow or policy.file_write_deny):
                 if _glob_match(path, policy.file_write_deny):
@@ -315,10 +440,9 @@ def _audit_event(
                 verdict=verdict, reason=reason, sensitive=sensitive,
             ))
 
-    # --- Bash / command execution ---
-    elif tool_name == "bash":
-        cmd = str(args.get("command", "")).strip()
-        if cmd:
+    # --- Shell command: Bash, exec_command, run_shell_command, powershell ---
+    elif rule == "command" and values:
+        for cmd in values:
             # Network access check: scan command for URLs
             urls = _extract_urls(cmd)
             network_denied = False
@@ -362,6 +486,10 @@ def _audit_event(
                     action=f"Ran: {cmd[:80]}{'...' if len(cmd) > 80 else ''}",
                     verdict=verdict, reason=reason,
                 ))
+
+    # A Read, View, Grep, Glob or Bash call that names nothing, as before.
+    elif rule and str_field(data, "tool_name", "").lower() in _FIRST_CHECKED_TOOLS:
+        pass
 
     # --- Generic tool call (MCP tools, Agent, TodoWrite, etc.) ---
     # No policy rules cover arbitrary tool types; always no_policy regardless

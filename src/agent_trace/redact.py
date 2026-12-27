@@ -26,7 +26,8 @@ Patterns detected:
   - URL parameters with a sensitive key name, such as ?api_key=* or
     ;password=* in a JDBC URL
   - Tokens with nothing between them, as when two keys are printed
-    together: each gets its own marker
+    together: each gets its own marker. A header, an assignment or a URL
+    with a password right after a token is redacted too.
   - Headers with a sensitive name in a command, such as curl -H "x-api-key: *"
   - Values of assignments whose name ends in a sensitive key name, such as
     DATABASE_PASSWORD=* in a .env file, export GITHUB_TOKEN=* or
@@ -39,6 +40,7 @@ from __future__ import annotations
 
 import bisect
 import functools
+import heapq
 import os
 import re
 from dataclasses import dataclass
@@ -453,11 +455,18 @@ def _basic_auth_hidden(match: re.Match[str]) -> tuple[tuple[int, int], ...]:
     if (run[0].isascii() and run[0].isalpha() and at_boundary) or (
         _INNER_SCHEME_START.search(run)
     ):
-        # The user name and the password, between "://" and "@". Its own
-        # marker there stands for them already, so it hides nothing.
-        begin, end = match.end(1) + 3, match.end() - 1
-        if match.string[begin:end] != _BASIC_AUTH_MARKER:
-            return ((begin, end),)
+        return _user_info(match.string, match.end(1), match.end())
+    return ()
+
+
+def _user_info(text: str, scheme_end: int, end: int) -> tuple[tuple[int, int], ...]:
+    """Return the user name and the password, between "://" and the "@" before end.
+
+    Its own marker there stands for them already, so it hides nothing.
+    """
+    begin, end = scheme_end + 3, end - 1
+    if text[begin:end] != _BASIC_AUTH_MARKER:
+        return ((begin, end),)
     return ()
 
 
@@ -934,6 +943,19 @@ def _read_assignment(
     secret, and the span of the text inside a kept value to scan on its own.
     The value ends by endpos.
     """
+    start = _assignment_start(text, head, floor)
+    if start is None:
+        return None
+    before = text[max(0, start - 2) : start]
+    return _read_value(text, head.end(), head.lastgroup == "colon", before, endpos, finder)
+
+
+def _assignment_start(text: str, head: re.Match[str], floor: int) -> int | None:
+    """Return where the name of the assignment that head ends starts, or None.
+
+    None when the name is not sensitive, or what comes before it does not
+    make it an assignment. floor is as for _stands_alone.
+    """
     mapping = head.lastgroup == "colon"
     if head.lastgroup == "setx":
         start, name_end = head.span("setx")
@@ -950,13 +972,24 @@ def _read_assignment(
             return None
     elif head.lastgroup != "setx" and not _stands_alone(text, start, name, floor):
         return None
-    value = _ASSIGNMENT_VALUE.match(text, head.end(), endpos)
+    return start
+
+
+def _read_value(
+    text: str, pos: int, mapping: bool, before: str, endpos: int, finder: _NextText
+) -> tuple[int, int, int, bool, int, int]:
+    """Read the value of an assignment that starts at pos, as _read_assignment does.
+
+    before holds the two characters before the name, or fewer at the start
+    of the text. mapping is set for NAME: value.
+    """
+    value = _ASSIGNMENT_VALUE.match(text, pos, endpos)
     kind = value.lastgroup
     begin, end = value.span(kind)
     after = value.end()
     if kind == "bare":
         end = after = _bare_value_end(text, begin, end, endpos)
-    elif text.endswith(text[value.start() : begin].lstrip("$"), 0, start) or (
+    elif before.endswith(text[value.start() : begin].lstrip("$")) or (
         _AFTER_STRING.match(text, begin, endpos)
     ):
         # The quote closes a string that opened before the name, as in
@@ -1057,6 +1090,8 @@ class _AssignmentPattern(SecretPattern):
 # The scan for tokens next to each other reads hex strings on their own:
 # they have no prefix.
 _HEX_TOKEN = SecretPattern("hex-token", re.compile(r"[0-9a-f]{40,}"))
+# It also reads assignments after a token on its own.
+_ASSIGNMENTS = _AssignmentPattern("sensitive", _ASSIGNMENT)
 
 # Regex patterns that match secret-looking values. Order matters: each one
 # runs on the output of the one before. tests/fixtures/redact/secret-patterns.json
@@ -1227,7 +1262,7 @@ SECRET_PATTERNS = [
     SecretPattern("sensitive", _HEADER_OPTION, hide=_header_option_hidden),
     # A value that a pattern above redacted whole keeps its marker. One it
     # redacted in part gets this marker, as in a URL parameter.
-    _AssignmentPattern("sensitive", _ASSIGNMENT),
+    _ASSIGNMENTS,
 ]
 
 
@@ -1252,10 +1287,12 @@ SECRET_PATTERNS = [
 # run token in it keeps the markers of the patterns, and one with a run token
 # gets one marker for each token and each marker of the patterns that reaches
 # past those before it. So a run can only hide more, and a scan that misses
-# a run hides what the patterns hide. Text shorter than _SHORTEST_RUN, or
-# where no prefix follows a character a token can end with and no hex
-# character follows a token with a right boundary, holds no run and goes
-# through the patterns alone.
+# a run hides what the patterns hide. A run can also end in a secret that a
+# token's body cuts into: see "Secrets right after a token". Text shorter
+# than _SHORTEST_RUN, or where no prefix follows a character a token can end
+# with, no hex character follows a token with a right boundary, and no head
+# of such a secret comes with a token, holds no run and goes through the
+# patterns alone.
 
 # Bearer tokens and connection strings count as tokens too. basic-auth has no
 # prefix: it is not read.
@@ -1329,6 +1366,236 @@ def _hex_start(text: str, low: int, end: int) -> int:
     """Return where the run of hex digits that ends at end starts, not before low."""
     chunk = text[low:end]
     return end - (len(chunk) - len(chunk.rstrip(_HEX_DIGITS)))
+
+
+# Secrets right after a token.
+#
+# A token can also sit right before text that a later pattern reads, its
+# context: a header option, an assignment, or a URL with a password or a
+# sensitive parameter. That pattern checks the character before it, which is
+# then the last character of the token, or a body takes the start of it: the
+# -H of a header option, the name of an assignment or the option or word
+# before the name, or the scheme of a URL. The pattern then misses it, and
+# what it would hide stays visible. A token of fixed length that its first
+# character keeps from ending stays visible too.
+#
+# The scan reads a context after each token of a run, and after a hex
+# string, which starts no run without a prefix after it. The token ends at
+# the place where the context starts, as before a token, and the context is
+# read there as if the text started there, with the regex of its pattern
+# without its left boundary. The tokens of the run up to that token, the
+# token up to the place, and what the context hides then form one more run,
+# with the marker of the pattern for the context. The run without the
+# context stays as it was, so this can only hide more. The place is at most
+# _CONTEXT_REACH before the end of the token's body, and a URL scheme has at
+# most _SCHEME_LENGTH characters. A context uses up its value as its pattern
+# does, so one inside it is not read again.
+_HEADER_CORE = re.compile(_without_groups(_HEADER_OPTION.pattern, "(?<![", ")"))
+# The head of a header option, up to its value: its name is read before the
+# value, which can run to the end of its line.
+_HEADER_HEAD = re.compile(
+    _without_groups(
+        _HEADER_OPTION.pattern[: _HEADER_OPTION.pattern.index("(?P<value>")], "(?<![", ")"
+    )
+)
+_BASIC_AUTH_CORE = re.compile(_without_groups(_BASIC_AUTH.pattern, "(?<![", ")"))
+_ASSIGNMENT_CORE = re.compile(_without_groups(_ASSIGNMENT.pattern, "(?<![", ")"))
+_LEAD_CORE = re.compile(_without_groups(_ASSIGNMENT_LEAD.pattern, "(?<![", ")"))
+# A header option, an option or word before a name, or a name, up to its ":"
+# or "=", is shorter than this.
+_CONTEXT_REACH = _LEAD_WINDOW + _NAME_LENGTH + 16
+_SCHEME_LENGTH = 64
+_URL_SCHEME_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-:"
+)
+
+
+class _Context(NamedTuple):
+    """What a pattern hides in a context: (start, end, marker kind) spans.
+
+    end is where the last span ends. uses is the kind of the context and
+    the span of its value, which it uses up as its pattern does: a context
+    of the kind that starts in that span is part of the value.
+    """
+
+    spans: tuple[tuple[int, int, str], ...]
+    end: int
+    uses: tuple[str, int, int] | None = None
+
+
+def _context_of(
+    spans: list[tuple[int, int, str]], uses: tuple[str, int, int] | None = None
+) -> _Context | None:
+    spans = [span for span in spans if span[0] < span[1]]
+    return _Context(tuple(spans), spans[-1][1], uses) if spans else None
+
+
+def _header_context(text: str, place: int) -> _Context | None:
+    """Read a header option that starts at place."""
+    head = _HEADER_HEAD.match(text, place)
+    if head is None or not _is_sensitive_key(head.group("name")):
+        return None
+    match = _HEADER_CORE.match(text, place)
+    if match is None:
+        return None
+    spans = [(a, b, "sensitive") for a, b in _header_option_hidden(match)]
+    return _context_of(spans, ("header", match.end("head"), match.end()))
+
+
+class _Url(NamedTuple):
+    """What a URL hides when its scheme starts at a place before its "://".
+
+    Its scheme starts at a letter from bottom on, and from auth on, after
+    the last ":" in it, at any place up to inner too, where a later part of
+    it starts. Up to auth it hides parameters, from there letter at a letter
+    and other at another place.
+    """
+
+    bottom: int
+    auth: int
+    inner: int
+    parameters: _Context | None
+    letter: _Context | None
+    other: _Context | None
+
+
+def _url_at(text: str, end: int, parameters: list[tuple[int, int]]) -> _Url:
+    """Read the URL whose "://" is at end, with the spans url-parameter hides after it.
+
+    Its scheme is read as if the text started at the place it starts, so
+    basic-auth's check that a scheme starts a word holds there. A scheme
+    such as jdbc:sqlserver holds a ":", which basic-auth does not take.
+    """
+    bottom = end
+    while bottom > end - _SCHEME_LENGTH and text[bottom - 1] in _URL_SCHEME_CHARS:
+        bottom -= 1
+    auth_start = max(bottom, text.rfind(":", bottom, end) + 1)
+    auth: tuple[tuple[int, int, str], ...] = ()
+    inner = -1
+    match = _BASIC_AUTH_CORE.match(text, auth_start) if auth_start < end else None
+    if match is not None:
+        # basic-auth hides it after a scheme that starts with a letter, or
+        # that has a later part that does, as _basic_auth_hidden reads it.
+        auth = tuple((a, b, "basic-auth") for a, b in _user_info(text, end, match.end()))
+        inner = max(
+            (found.start() for found in _INNER_SCHEME_START.finditer(text, auth_start, end)),
+            default=-1,
+        )
+    hidden = [(a, b, "sensitive") for a, b in parameters]
+    return _Url(
+        bottom,
+        auth_start,
+        inner,
+        _context_of(hidden),
+        _context_of([*auth, *hidden]),
+        _context_of(list(auth)),
+    )
+
+
+def _assignment_context(
+    text: str, place: int, head: re.Match[str], finder: _NextText
+) -> _Context | None:
+    """Read the assignment that head ends as if the text started at place.
+
+    The name, and the option or word before it, are read on a copy of the
+    text from place to the end of head, after a line break. The assignment
+    must start at place: its name, an option prefix or diff marker before
+    the name, its setx, or the word or option before the name starts there.
+    _head_places gives a setx head only the place of its setx.
+    """
+    local = "\n" + text[place : head.end()]
+    local_head = _ASSIGNMENT.match(local, head.start() - place + 1)
+    if local_head is None:
+        return None
+    start = _assignment_start(local, local_head, 1)
+    if start is None:
+        return None
+    if local_head.lastgroup != "setx" and not (
+        start == 1
+        or (start == 3 and local.startswith(_OPTION_PREFIXES, 1))
+        or (start == 2 and local[1] == "-")
+        or _ASSIGNMENT_LEAD.match(local, 1, start) is not None
+    ):
+        return None
+    mapping = local_head.lastgroup == "colon"
+    before = local[max(0, start - 2) : start]
+    begin, end, after, secret, inside, inside_end = _read_value(
+        text, head.end(), mapping, before, len(text), finder
+    )
+    if secret:
+        spans = [(begin, end)]
+    elif inside < inside_end:
+        depth = _AssignmentPattern._INSIDE_DEPTH - 1
+        spans = list(_ASSIGNMENTS._range_spans(text, inside, inside_end, begin, finder, depth))
+    else:
+        spans = []
+    return _context_of([(a, b, "sensitive") for a, b in spans], ("assignment", head.end(), after))
+
+
+def _head_places(text: str, head: re.Match[str]) -> list[int]:
+    """Return where the assignment that head ends can start, in order.
+
+    That is its setx, or a place in its name from which the rest of the name
+    is sensitive, at a character that can start a name or at a "-", or an
+    option or word before the name. _assignment_context checks each one.
+    """
+    name_end = head.start()
+    if head.lastgroup == "setx":
+        return [name_end]
+    colon = head.lastgroup == "colon"
+    chars = _ENV_NAME_CHARS if colon else _NAME_CHARS
+    low = max(0, name_end - _NAME_LENGTH - 2)
+    chunk = text[low:name_end]
+    bottom = name_end - (len(chunk) - len(chunk.rstrip(chars)))
+    places = []
+    if bottom < name_end and _is_sensitive_name(text[bottom:name_end]):
+        # A name that a longer one ends is sensitive up to some place: find
+        # the last one.
+        lo, hi = bottom, name_end - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _is_sensitive_name(text[mid:name_end]):
+                lo = mid
+            else:
+                hi = mid - 1
+        places = [
+            place
+            for place in range(bottom, lo + 1)
+            if text[place] in _NAME_FIRST or text[place] == "-"
+        ]
+    if not colon:
+        name = _name_start(text, name_end, _NAME_CHARS)
+        leads = []
+        if name is not None:
+            lead = _LEAD_CORE.search(text, max(0, name - _LEAD_WINDOW), name)
+            while lead is not None:
+                leads.append(lead.start())
+                lead = _LEAD_CORE.search(text, lead.start() + 1, name)
+        places = sorted({*leads, *places})
+    return places
+
+
+# Each hex digit as "x" and every other byte as a space. A character outside
+# ASCII takes more than one byte in UTF-8, each one of them 128 or more.
+_HEX_BYTES = bytes(120 if chr(byte) in _HEX_DIGITS else 32 for byte in range(256))
+
+
+def _has_hex_string(text: str) -> bool:
+    """Check that text holds 40 hex digits in a row, as _HEX_TOKEN matches.
+
+    This is much faster than the regex on a text without one.
+    """
+    data = text.encode("utf-8", "surrogatepass").translate(_HEX_BYTES)
+    return data.find(b"x" * 40) >= 0
+
+
+def _context_heads(text: str) -> bool:
+    """Check that text holds the head of a context: "://", a header option or an assignment."""
+    return (
+        "://" in text
+        or _HEADER_HEAD.search(text) is not None
+        or _ASSIGNMENT_CORE.search(text) is not None
+    )
 
 
 @dataclass(frozen=True, eq=False)
@@ -1478,13 +1745,15 @@ def _hex_after(text: str, pos: int, tokens: tuple[_Token, ...]) -> bool:
     return False
 
 
-def _token_places(text: str) -> tuple[list[int], list[int]] | None:
+def _token_places(text: str) -> tuple[list[int], list[int], bool] | None:
     """Return each place in text where a prefix of a token starts, in order.
 
-    With the places comes the index in _FIRST_STARTS of the start at each.
-    None means no token in text can touch a token before it: no prefix
-    follows a character a token can end with, and no hex character follows
-    a token with a right boundary. Such a text holds no run.
+    With the places comes the index in _FIRST_STARTS of the start at each,
+    and whether a token can touch a token before it: a prefix follows a
+    character a token can end with, or a hex character follows a token with
+    a right boundary. Without that, the text holds no run of tokens alone.
+    None means it holds no run either way: it also holds no token or no head
+    of a context.
     """
     found: list[int] = []
     touching = False
@@ -1509,10 +1778,10 @@ def _token_places(text: str) -> tuple[list[int], list[int]] | None:
                 # The prefixes hold no shorter prefix: no other one starts here.
                 break
             at = text.find(anchor, at + 1)
-    if not touching:
+    if not touching and (not _context_heads(text) or not (found or _has_hex_string(text))):
         return None
     found.sort()
-    return [value // kinds for value in found], [value % kinds for value in found]
+    return [value // kinds for value in found], [value % kinds for value in found], touching
 
 
 def _inside(last: tuple[int, int] | None, place: int, token: _Token) -> bool:
@@ -1532,16 +1801,24 @@ def _inside(last: tuple[int, int] | None, place: int, token: _Token) -> bool:
 
 
 class _Piece(NamedTuple):
-    """A token of a run.
+    """A token of a run, or the context that ends it.
 
     It spans start to end. own is where it ends with a space before it, or
-    None when it cannot end on its own.
+    None when it cannot end on its own. A context ends where its last span
+    ends, on its own too.
     """
 
     start: int
     end: int
-    token: _Token
+    token: _Token | _Context
     own: int | None
+
+
+def _piece_spans(piece: _Piece) -> tuple[tuple[int, int, str], ...]:
+    """Return what a piece of a run hides: (start, end, marker kind) spans."""
+    if type(piece.token) is _Context:
+        return piece.token.spans
+    return ((piece.start, piece.end, piece.token.secret.kind),)
 
 
 def _settled(pieces: list[_Piece]) -> list[_Piece]:
@@ -1576,6 +1853,16 @@ class _RunScan:
         # that was no token or that started no run: a match from inside it is
         # none either and starts none.
         self.seen: dict[_Token, tuple[int, int] | None] = {}
+        # What was read of contexts, each read once: by kind and place.
+        self.read: dict[tuple, object] = {}
+        self.finder = _NextText(text)
+        self.urls: list[tuple[int, int, tuple[tuple[int, int], ...], list[int]]] | None = None
+        self.url_starts: list[int] = []
+        self.heads: list[re.Match[str]] | None = None
+        self.head_starts: list[int] = []
+        # For each kind of context, the value that the last one read after a
+        # token used up.
+        self.used: dict[str, tuple[int, int]] = {}
 
     def tokens_at(self, index: int) -> list[_Token]:
         """Return the token patterns with a prefix at a place, in their order.
@@ -1621,15 +1908,19 @@ class _RunScan:
                     self.seen[token] = token.recorded(text, match)
         return None
 
-    def run(self, start: int, token: _Token) -> list[_Piece]:
-        """Return the tokens of the run that starts at start.
+    def run(self, start: int, token: _Token) -> tuple[list[_Piece], list[_Piece]]:
+        """Return the tokens of the run that starts at start, and its contexts.
 
-        A run of one token or none is no run.
+        A run of one token or none is no run. The contexts are the tokens of
+        the run up to the last one that a context follows, that token up to
+        the context, and the context: see "Secrets right after a token".
         """
         text = self.text
         first = start, token
         first_match = None
         pieces: list[_Piece] = []
+        contexts: list[_Piece] = []
+        before = 0
         alone = token.secret.pattern
         closed = False
         while True:
@@ -1640,7 +1931,12 @@ class _RunScan:
                 break
             if first_match is None:
                 first_match = loose_match
-            following = self._next(start, token, alone, own, loose_match.end())
+            loose = loose_match.end()
+            ended = self._ended(start, token, alone, own, loose)
+            if ended:
+                before = len(pieces)
+                contexts += ended
+            following = self._next(start, token, alone, own, loose)
             if following is None:
                 if own is not None:
                     pieces.append(_Piece(start, own, token, own))
@@ -1649,6 +1945,7 @@ class _RunScan:
             pieces.append(_Piece(start, following[0], token, own))
             start, token = following
             alone = token.core
+        contexts = pieces[:before] + contexts if contexts else contexts
         if not closed:
             # The last token read cannot end. The run ends at the last token
             # before it that can end on its own.
@@ -1662,7 +1959,35 @@ class _RunScan:
             # A match of the same pattern from inside this token starts no
             # run either.
             self.seen[first[1]] = first[1].recorded(text, first_match)
-        return pieces
+        return pieces, contexts
+
+    def hex_context(self, start: int) -> list[_Piece]:
+        """Return a hex string at start and the context after it, if one follows.
+
+        No run starts at a hex string with no prefix after it, but a context
+        can follow one.
+        """
+        token = self.tables.hex
+        loose_match = token.loose.match(self.text, start)
+        if not token.holds(loose_match):
+            return []
+        alone = token.secret.pattern
+        own_match = alone.match(self.text, start)
+        own = own_match.end() if token.holds(own_match) else None
+        return self._ended(start, token, alone, own, loose_match.end())
+
+    def _ended(
+        self, start: int, token: _Token, alone: re.Pattern[str], own: int | None, loose: int
+    ) -> list[_Piece]:
+        """Return the token at start up to a context after it, and the context.
+
+        Empty when no context follows it. alone, own and loose are as for _next.
+        """
+        found = self._context_after(start, token, alone, loose if own is None else own, loose)
+        if found is None:
+            return []
+        place, context = found
+        return [_Piece(start, place, token, own), _Piece(place, context.end, context, context.end)]
 
     def _next(
         self, start: int, token: _Token, alone: re.Pattern[str], own: int | None, loose: int
@@ -1725,38 +2050,194 @@ class _RunScan:
         cut = alone.match(self.text, start, end)
         return cut is not None and cut.end() == end and token.holds(cut)
 
+    def _context_after(
+        self, start: int, token: _Token, alone: re.Pattern[str], reach: int, loose: int
+    ) -> tuple[int, _Context] | None:
+        """Return the context that the token at start ends before, and its place.
+
+        The place is the last one up to loose where a context starts that
+        runs past reach and the token can end, at most _CONTEXT_REACH
+        before loose: any of them hides the same text after the token, and
+        the last one hides the most of the token. A token of fixed length
+        ends only at loose.
+        """
+        low = loose if token.fixed else max(start + 1, loose - _CONTEXT_REACH)
+
+        # A header or an assignment value can run to the end of its line, and
+        # one that is not used is read again after the next token. So it is
+        # read only where the token can end.
+        def can_end(place: int) -> bool:
+            return self._ends_at(start, place, token, alone)
+
+        candidates = heapq.merge(
+            self._header_contexts(low, loose, can_end),
+            self._url_contexts(low, loose),
+            self._assignment_contexts(low, loose, can_end),
+            key=lambda item: -item[0],
+        )
+        for place, context in candidates:
+            if context.end > reach and self._ends_at(start, place, token, alone):
+                if context.uses is not None:
+                    kind, begin, end = context.uses
+                    if end > self.used.get(kind, (0, 0))[1]:
+                        self.used[kind] = begin, end
+                return place, context
+        return None
+
+    def _header_contexts(self, low: int, high: int, can_end: Callable[[int], bool]):
+        """Yield (place, context) for header options from low to high, the last first.
+
+        A context is read only at a place where can_end holds.
+        """
+        text, read = self.text, self.read
+        used = self.used.get("header", (0, 0))
+        place = text.rfind("-", low, high + 1)
+        while place >= 0:
+            # A header option in the value of one read after a token is part
+            # of that value, as for the pattern.
+            if not used[0] <= place < used[1]:
+                key = ("header", place)
+                if key not in read:
+                    head = _HEADER_HEAD.match(text, place)
+                    if head is None or not _is_sensitive_key(head.group("name")):
+                        read[key] = None
+                    elif can_end(place):
+                        read[key] = _header_context(text, place)
+                if read.get(key) is not None:
+                    yield place, read[key]
+            place = text.rfind("-", low, place)
+
+    def _url_contexts(self, low: int, high: int):
+        """Yield (place, context) for URL schemes from low to high, the last first.
+
+        The "://" of each comes at most _SCHEME_LENGTH after high.
+        """
+        text, read = self.text, self.read
+        ends = []
+        end = self.finder.find("://", high)
+        while 0 <= end <= high + _SCHEME_LENGTH:
+            ends.append(end)
+            end = self.finder.find("://", end + 1)
+        for end in reversed(ends):
+            key = ("url", end)
+            if key not in read:
+                read[key] = _url_at(text, end, self._parameters_after(end))
+            url = read[key]
+            if url.letter is None:
+                continue
+            for place in range(min(high, end - 1), max(low, url.bottom) - 1, -1):
+                letter = text[place].isascii() and text[place].isalpha()
+                if place < url.auth:
+                    if letter and url.parameters is not None:
+                        yield place, url.parameters
+                elif letter:
+                    yield place, url.letter
+                elif place <= url.inner and url.other is not None:
+                    yield place, url.other
+
+    def _parameters_after(self, end: int) -> list[tuple[int, int]]:
+        """Return the first span that url-parameter hides after the "://" at end.
+
+        It comes from the URL that holds it: the URLs are read once, as the
+        pattern reads them. url-parameter hides the rest in the text alone.
+        """
+        if self.urls is None:
+            self.urls = []
+            for match in _URL_REST.finditer(self.text):
+                spans = _url_parameters_hidden(match)
+                self.urls.append((match.start(), match.end(), spans, [a for a, _ in spans]))
+            self.url_starts = [start for start, *_ in self.urls]
+        index = bisect.bisect_right(self.url_starts, end) - 1
+        if index < 0 or self.urls[index][1] <= end:
+            return []
+        _, _, spans, starts = self.urls[index]
+        found = bisect.bisect_right(starts, end)
+        return list(spans[found : found + 1])
+
+    def _assignment_contexts(self, low: int, high: int, can_end: Callable[[int], bool]):
+        """Yield (place, context) for assignments from low to high, the last first.
+
+        A context is read only at a place where can_end holds.
+        """
+        if self.heads is None:
+            self.heads = list(_ASSIGNMENT_CORE.finditer(self.text))
+            self.head_starts = [head.start() for head in self.heads]
+        text, read = self.text, self.read
+        used = self.used.get("assignment", (0, 0))
+        first = bisect.bisect_left(self.head_starts, low)
+        last = bisect.bisect_right(self.head_starts, high + _CONTEXT_REACH)
+        for index in range(last - 1, first - 1, -1):
+            head = self.heads[index]
+            # A head in the value of an assignment read after a token is
+            # part of that value, as for the pattern.
+            if used[0] <= head.start() < used[1]:
+                continue
+            key = ("places", index)
+            if key not in read:
+                read[key] = _head_places(text, head)
+            places = read[key]
+            if not places or places[0] > high or places[-1] < low:
+                continue
+            bottom = bisect.bisect_left(places, low)
+            for place in reversed(places[bottom : bisect.bisect_right(places, high)]):
+                key = ("assignment", index, place)
+                if key not in read and can_end(place):
+                    read[key] = _assignment_context(text, place, head, self.finder)
+                if read.get(key) is not None:
+                    yield place, read[key]
+
 
 # No run is shorter: the shortest tokens, of Bearer tokens and connection
-# strings, are 8 characters. Most strings that hooks redact are shorter than
-# that or hold no prefix, so they cost one length check or the prefix search.
-_SHORTEST_RUN = 16
+# strings, are 8 characters, and the shortest contexts, as token=x or
+# a://:x@, are 7. Most strings that hooks redact are shorter than that or
+# hold no prefix, so they cost one length check or the prefix search.
+_SHORTEST_RUN = 15
 
 
 def _token_runs(text: str, first: bool = False) -> list[list[tuple[int, int, str]]]:
     """Return the runs of tokens next to each other in text, in order.
 
     A run is two or more tokens, each (start, end, marker kind), where each
-    token starts where the one before it ends. first stops at the first run.
+    token starts where the one before it ends. A context can end a run
+    instead, with the spans it hides: then the run holds the run of tokens
+    without it too, which may reach past where the context starts. The
+    spans of a run are in order of where they start. first stops at the
+    first run.
     """
     if len(text) < _SHORTEST_RUN:
         return []
-    places = _token_places(text)
-    if places is None:
+    found_places = _token_places(text)
+    if found_places is None:
         return []
-    scan = _RunScan(text, *places)
+    places, kinds, touching = found_places
+    scan = _RunScan(text, places, kinds)
     runs = []
     pos = 0
     while (found := scan.next_start(pos)) is not None:
         start, token = found
-        pieces = scan.run(start, token)
+        pieces, contexts = scan.run(start, token)
         if len(pieces) < 2:
             # No run starts here, but one can start inside the token.
+            pieces = []
             pos = start + 1
-            continue
-        runs.append([(begin, end, piece.secret.kind) for begin, end, piece, _ in pieces])
-        if first:
-            break
-        pos = pieces[-1][1]
+        else:
+            pos = pieces[-1][1]
+            if not touching:
+                # A run of tokens alone counts only where _token_places finds
+                # a token that touches another. Here only contexts count.
+                pieces = []
+        if pieces or contexts:
+            runs.append(sorted(span for piece in pieces + contexts for span in _piece_spans(piece)))
+            if first:
+                return runs
+    # A hex string with no prefix after it starts no run, but a context can
+    # follow it.
+    for match in _HEX_TOKEN.pattern.finditer(text) if _has_hex_string(text) else ():
+        contexts = scan.hex_context(match.start())
+        if contexts:
+            runs.append(sorted(span for piece in contexts for span in _piece_spans(piece)))
+            if first:
+                return runs
     return runs
 
 
@@ -1848,7 +2329,7 @@ def _with_runs(
     run token of the same input: it gets its marker when it reaches past all
     read before it.
     """
-    tokens = [token for run in runs for token in run]
+    tokens = sorted(token for run in runs for token in run)
     hidden = sorted(
         [(low, high, False) for _, _, low, high in pieces if low < high]
         + [(start, end, True) for start, end, _ in tokens]
@@ -1933,9 +2414,10 @@ def redact_value(value: str) -> str:
     """Redact secrets from a string value.
 
     Replaces matched patterns with typed redaction markers inline. The
-    tokens of a run of tokens next to each other are hidden too: see
-    "Tokens next to each other" above. Without such a run, the output is
-    that of the patterns alone.
+    tokens of a run of tokens next to each other are hidden too, and so is
+    a secret right after a token: see "Tokens next to each other" and
+    "Secrets right after a token" above. Without either, the output is that
+    of the patterns alone.
     """
     runs = _token_runs(value)
     if not runs:

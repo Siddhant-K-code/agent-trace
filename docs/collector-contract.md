@@ -35,6 +35,16 @@ This is contract version **1**.
   response fields, new endpoints and new error or refusal codes. Clients
   ignore response fields they do not know. Removing or renaming a field, or
   changing its type or meaning, needs version 2.
+- Version 1 may also let a receiver refuse the bodies and lines in
+  [Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse),
+  with an existing code: `invalid_request` for a body and `invalid_event`
+  for a line.
+- Version 1 may also require a receiver to refuse, or fill in, a line that
+  [trace schema v1](trace-schema.md) already makes invalid, such as one
+  without `event_type`, which every receiver refuses.
+  [GET /sessions/<id>/events](#get-sessionsevents) says what each stored
+  line has, and [POST /events](#post-events) which lines are refused. A
+  client sends `event_type`, `event_id` and `timestamp` on every line.
 
 ## Transport
 
@@ -137,7 +147,9 @@ JSON object: the session metadata, as in the
 
 - `session_id` is required: 1 to 128 characters from `A-Z a-z 0-9 . _ -`.
 - A create stores the fields it is sent. A field the receiver does not know is
-  accepted; a receiver may keep or drop it.
+  accepted; a receiver may keep or drop it. The only names a receiver may
+  refuse instead are those in
+  [Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse).
 - An update sets only the fields it is sent. Fields it leaves out keep their
   stored values.
 - Once a session has a `tenant_id`, an update that changes or clears it gets
@@ -178,8 +190,10 @@ is stored or refused on its own. The answer is `{"accepted": N, "errors": M}`:
 `200` when every line was accepted, `202` when one or more was refused. A
 refused line is not stored, and the answer lists it in `refused` (see
 [Refused lines](#refused-lines)). Lines are refused when they are not a JSON
-object or have an invalid `session_id`, a `data` that is not an object, a
-`timestamp` that is not a Unix time in seconds, or an invalid `seq`;
+object or have no `event_type`, an invalid `session_id`, a `data` that is
+not an object, a `timestamp` that is not a Unix time in seconds, or an
+invalid `seq`. A receiver may also refuse the lines in
+[Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse);
 [server.md](server.md#api-reference) lists the other limits of
 `agent-strace server`.
 
@@ -246,10 +260,14 @@ one that matches two or more sessions.
 ### GET /sessions/<id>/events
 
 Answers the session's stored lines as NDJSON, in the order they were stored.
-Each line carries the `seq` it was sent with, when it had one. A receiver
-never adds content a client did not send, so a session uploaded with only
-metadata comes back with only metadata. An unknown ID answers 404
-`not_found`.
+Each line carries the `seq` it was sent with, when it had one. Each line has
+`event_type`, `event_id` and `timestamp`, and one value for each name in
+every object. A receiver never adds content a client did not send, so a
+session uploaded with only metadata comes back with only metadata. The one
+exception: a receiver that stores a line without `event_id` or `timestamp`
+fills in the missing field (see
+[Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse)).
+An unknown ID answers 404 `not_found`.
 
 ### DELETE /sessions/<id>
 
@@ -454,6 +472,84 @@ Events and metadata otherwise follow the
 [public trace schema](trace-schema.md). Trace schema v1 describes the files
 on disk and does not list `seq` or the fields above.
 
+## Bodies and lines a receiver may refuse
+
+This section is about a `POST /sessions` body, for a create or an update,
+and a `POST /events` line. A receiver may refuse a body or line that
+repeats a member name in any object, has a top-level name starting with
+`_` (reserved for receivers), or has a top-level name that differs from a
+contract field only in ASCII letter case: 400 `invalid_request` for a
+body, or a refused line counted in `errors`. A receiver may refuse the
+same way:
+
+- a `tenant_id` of more than 256 Unicode code points, with a character of
+  general category Cc, or of only Unicode White_Space characters;
+- a line without `event_id` or `timestamp`.
+
+A line without `event_type` is always refused (see
+[POST /events](#post-events)).
+
+A client does not send them. One that gets such a refusal does not resend
+the body or line, as for any other `invalid_request` or `invalid_event`.
+
+The words above mean:
+
+- **Repeats a member name in any object:** the body or line, or an object
+  at any depth inside it, names one member twice.
+- **Contract field:** a name in the manifest's `contract_fields`, the same
+  list for a body and a line: the event and session metadata fields of
+  [trace schema v1](trace-schema.md), the
+  [contract session fields](#session-fields), and `seq`. Names that only
+  answers carry, such as `event_count`, `status` or `device_code`, are not
+  on it.
+- **Differs only in ASCII letter case:** the name is not a contract field,
+  but is one once each ASCII letter `A` to `Z` in it is read as `a` to
+  `z`. No other code point counts as another case of a letter. So
+  `TENANT_ID` in a body and `Agent_Name` in a line are such names, and a
+  name with U+212A KELVIN SIGN where a field has `k` is not.
+- **Unicode code points:** the length counts code points, not UTF-16 code
+  units or UTF-8 bytes, so U+1F600 counts once.
+- **General category Cc:** U+0000 to U+001F and U+007F to U+009F.
+- **Unicode White_Space characters:** U+0009 to U+000D, U+0020, U+0085,
+  U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and
+  U+3000. An empty `tenant_id` is no tenant, not white space.
+
+A refused body changes nothing: a refused create leaves no session, and a
+refused update leaves the session as it was. A refused line is not stored,
+and `refused` lists it with the code `invalid_event`; the other lines of
+its batch are stored or refused on their own. A receiver may instead store
+any of these, but each line it stores reads back with `event_type`,
+`event_id` and `timestamp` and with one value for each name, as
+[GET /sessions/<id>/events](#get-sessionsevents) says. So it fills in a
+missing `event_id` or `timestamp`, and keeps one value of a repeated name.
+It has nothing to fill in for `event_type`, which is why a line without one
+is always refused. A name that differs from a contract field only in case
+is kept apart from that field, or dropped. Every other field a receiver
+does not know is still accepted, as [POST /sessions](#post-sessions) says.
+
+Why a receiver may refuse each one:
+
+- **Repeated name:** [RFC 8259, section 4](https://www.rfc-editor.org/rfc/rfc8259#section-4)
+  leaves which value a parser keeps unpredictable, so two programs can
+  read one body differently.
+- **Name starting with `_`:** a receiver may keep fields of its own under
+  `_` beside the ones a client sends.
+- **Case variant:** some stores bind column names without regard to case,
+  so `TENANT_ID` would land in the `tenant_id` column.
+- **Long `tenant_id`:** it goes into every log line and exported attribute
+  of its sessions, so a long one grows each of them.
+- **Control character in `tenant_id`:** a `tenant_id` ends up in logs and
+  terminals, where a control character can change what is shown.
+- **`tenant_id` of only white space:** it is a tenant that reads as none.
+- **Line without `event_id` or `timestamp`:** storing it means making up
+  the ID or the time, and agent-strace's `org-report --endpoint` stops on a
+  session with a line that lacks either.
+
+agent-strace's own clients add none of these names and send all three
+event fields on every line, so nothing changes for them.
+[What agent-strace server implements](#what-agent-strace-server-implements)
+says which ones that server refuses.
+
 ## Refused lines
 
 A `POST /events` answer lists the lines it refused in `refused`, so a client
@@ -502,7 +598,7 @@ without `seq` is stored again each time it is sent.
 | `invalid_timestamp` | `timestamp` is there but is not a Unix time in seconds | No; fix the line |
 | `invalid_seq` | `seq` is there but is not valid (see [POST /events](#post-events)) | No; fix the line |
 | `tenant_mismatch` | `tenant_id` differs from its session's | No; fix the line |
-| `invalid_event` | Any refusal that no other code names | No |
+| `invalid_event` | Any refusal that no other code names, such as a line without `event_type` or one in [Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse) | No |
 | `session_unreadable` | The stored session cannot take the line, such as one whose stored events cannot be read | No |
 | `internal_error` | The receiver failed to store the line | Yes, with backoff |
 
@@ -549,7 +645,7 @@ request ID.
 
 | Code | Status | Meaning | Retry |
 |---|---|---|---|
-| `invalid_request` | 400 | The request is malformed or fails validation: not JSON, missing `session_id`, an invalid ID, a field of the wrong type, a `Content-Length` that is not decimal digits or two that differ, `DELETE /sessions` without `confirm=all` | No; fix the request |
+| `invalid_request` | 400 | The request is malformed or fails validation: not JSON, missing `session_id`, an invalid ID, a field of the wrong type, a `Content-Length` that is not decimal digits or two that differ, `DELETE /sessions` without `confirm=all`, or a body in [Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse) | No; fix the request |
 | `session_unreadable` | 400 | The stored session cannot be served, such as a corrupt `meta.json` or events that name another session | No |
 | `authorization_pending` | 400 | Sign-in: the user has not approved or denied the code yet | After the client's interval |
 | `slow_down` | 400 | Sign-in: the poll came sooner than the client's interval | After the interval plus 5 seconds, kept for later polls |
@@ -579,7 +675,8 @@ envelope; a client treats all three as "not supported here".
 
 The fixtures are JSON files in
 [`examples/collector-contract/v1/`](https://github.com/Siddhant-K-code/agent-trace/tree/main/examples/collector-contract/v1).
-`manifest.json` lists them in order and holds what a runner needs:
+The fixtures with `may_refuse` are in `v1/may-refuse/`. `manifest.json`
+lists them all in order and holds what a runner needs:
 
 | Key | Meaning |
 |---|---|
@@ -590,7 +687,10 @@ The fixtures are JSON files in
 | `refusal_codes` | Each refusal code for a line of `POST /events` |
 | `refused_limit` | The most entries one `refused` list holds |
 | `capabilities` | Optional receiver behaviors a fixture can require, each with what it means |
-| `fixtures` | The fixture files |
+| `optional_refusals` | The [bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse) or store, each with what it is |
+| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse), sorted: the names a case variant differs from |
+| `fixtures` | The fixture files that steps 1 to 5 below run |
+| `may_refuse_fixtures` | The fixture files with `may_refuse`, which need step 6 too. A runner without step 6 reads only `fixtures` |
 
 Each fixture is one object:
 
@@ -615,6 +715,17 @@ client's request ID (`echo-request-id`) or [sign-in](#sign-in)
 (`device-sign-in`). A runner for a receiver without one of them skips the
 fixture and says which. `agent-strace server` has `echo-request-id` but not
 `device-sign-in`.
+
+A fixture may also have `may_refuse`: a name from `optional_refusals`.
+Such a fixture is listed in `may_refuse_fixtures`, not `fixtures`. It
+sends a body or line that a receiver may refuse or store, and passes either
+way. Its steps that send one have `outcomes` in place of `response`:
+`stored` and `refused`, each an object with the `response` to expect and
+`then`, a list of steps that check what that outcome left, such as a `GET`
+that finds the session or answers 404. The two responses have different
+statuses, so the status says which outcome the receiver took. No response
+in `outcomes` or `then` has `save` or `status_only`. `{step}` in a `then`
+step is its step's number, a dot and its own number from 1, such as `2.1`.
 
 The sign-in fixtures carry values from one step to the next, and have steps
 that are not requests:
@@ -647,7 +758,8 @@ To run a fixture:
     - `status` is equal.
     - Each header in `headers` appears once and matches.
     - `json` matches the body; `ndjson` matches the list of non-empty body
-      lines, each parsed as JSON.
+      lines, each parsed as JSON. Each line must also have `event_type`,
+      `event_id` and `timestamp`, and name no member twice in any object.
     - With `"status_only": true`, check only `status` and skip steps 4 and 5. The
       step tests a framing error or a size limit that the receiver's HTTP
       stack may refuse in its own format (see [Transport](#transport)); a reply with the envelope
@@ -666,6 +778,11 @@ To run a fixture:
    [Refused lines](#refused-lines): a `line` that is an integer from 1, a
    `code` from `refusal_codes`, and any `seq` an integer from 1 to
    2^53 - 1.
+6. For a step with `outcomes`, steps 3 to 5 use the `response` of the
+   outcome whose `status` is the response's; a status that neither has
+   fails the step. Then run that outcome's `then` steps as in steps 2 to 5.
+   Only the fixtures in `may_refuse_fixtures` have such steps, so a runner
+   without this step reads only `fixtures` and never meets one.
 
 Matching: an object in the fixture matches an object that has at least its
 keys, each matching, except a key whose value is `{"$absent": true}`, which
@@ -701,6 +818,10 @@ receivers run every fixture whose `requires` they meet.
 | `post-sessions-invalid-session-id` | 400 for an ID with `/` or over 128 characters |
 | `post-sessions-tenant-conflict` | 409 for a change of `tenant_id` |
 | `post-sessions-ignores-counts` | `event_count` and `max_seq` cannot be set |
+| `post-sessions-repeated-name` | A create that repeats a member name at the top, one that repeats it in `attribution`, and an update that repeats one: each 400 and no change, or stored with one of the values |
+| `post-sessions-reserved-name` | A create and an update with a top-level name starting with `_`: each 400 and no change, or stored |
+| `post-sessions-case-variant-name` | A create with `tenant_id` and `TENANT_ID`, one with `Event_Type`, and an update with `TENANT_ID`: each 400 and no change, or stored with `tenant_id` as sent and no `event_type` |
+| `post-sessions-invalid-tenant-id` | A create with a `tenant_id` of 257 code points, one with a control character (BEL) and one of only spaces, and an update with the long one: each 400 and no change, or stored |
 | `post-events-batch` | A batch is stored, and read back with `seq` |
 | `post-events-partial` | 202 when some lines are refused |
 | `post-events-without-seq` | A line without `seq` is stored each time it is sent |
@@ -712,6 +833,12 @@ receivers run every fixture whose `requires` they meet.
 | `post-events-duplicate-seq` | A repeated (`session_id`, `seq`) is accepted once |
 | `post-events-invalid-seq` | A `seq` that is not an integer from 1 is refused |
 | `post-events-refused-invalid-seq` | A line refused for its `seq` is listed as `invalid_seq`, without the `seq` |
+| `post-events-repeated-name` | A valid line, then one that repeats a member name at the top or in `data`: the second refused as `invalid_event` and the first stored, or both stored with one of the values |
+| `post-events-reserved-name` | A valid line, then one with a top-level name starting with `_`: the second refused as `invalid_event` and the first stored, or both stored |
+| `post-events-case-variant-name` | A valid line, then one with `tenant_id` and `TENANT_ID` or one with `Agent_Name`: the second refused as `invalid_event` and the first stored, or both stored with `tenant_id` as sent and no `agent_name` |
+| `post-events-invalid-tenant-id` | A valid line, then one with a `tenant_id` of 257 code points, a control character (BEL) or only spaces: the second refused as `invalid_event` and the first stored, or both stored |
+| `post-events-missing-event-field` | A valid line, then one without `event_id` or without `timestamp`: the second refused as `invalid_event` and the first stored, or both stored with the field filled in |
+| `post-events-no-event-type` | A valid line, then one without `event_type`: the second is refused as `invalid_event` and the first stored |
 | `get-sessions-list` | `GET /sessions` |
 | `get-session-counts` | `event_count` and `max_seq`, before and after a repeat |
 | `get-session-not-found` | 404 for an unknown session |
@@ -730,11 +857,14 @@ receivers run every fixture whose `requires` they meet.
 | `sign-in-reused-device-code` | The key right after the approval, then `expired_token` |
 | `sign-in-invalid-token-request` | 400 for another `grant_type`, no `device_code` or a form body, with or without `Agent-Strace-Contract`; the code stays pending |
 
-Every `sign-in-` fixture requires `device-sign-in`.
+Every `sign-in-` fixture requires `device-sign-in`. Every fixture whose
+checks say "or stored" has `may_refuse`.
 
 `tests/test_collector_contract.py` runs the fixtures against
 `agent-strace server`, and the `device-sign-in` fixtures against a small fake
-receiver in the same file, since that server has no sign-in:
+receiver in the same file, since that server has no sign-in. It also runs
+each `may_refuse` fixture against a fake receiver that refuses what the
+fixture sends and one that stores it:
 
 ```bash
 python -m unittest discover -s tests -p 'test_collector_contract.py' -v
@@ -756,6 +886,23 @@ error body for requests without `Agent-Strace-Contract`, and keeps `seq` and
 the contract session fields in `events.ndjson` and `meta.json` as sent. Trace
 schema v1 does not list them, so `agent-strace validate` reports such a
 session as `schema_invalid`.
+
+Of the [bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse),
+it refuses three: a create that names `_unknown_fields`, a line without
+`event_type`, and a bad `tenant_id`. Every receiver refuses the second.
+It measures a `tenant_id` after trimming white space from both ends, and
+stores the trimmed value. Trimming removes the code points Python's
+`str.isspace()` matches: the Unicode White_Space characters above and
+U+001C to U+001F. It refuses the trimmed value when it is empty, has more
+than 256 code points or holds a character of category Cc. So it stores
+`"x" * 256 + " "` as 256 code points and `"\tteam\t"` as `team`, and
+refuses U+3000 or U+0085 alone. It stores the
+rest: it keeps the last value of a repeated name at any depth, treats any
+other name that starts with `_`, and a name that differs from a field only
+in case, as a field it does not know, and fills in a missing `event_id`
+with an ID it makes and a missing `timestamp` with the time it stores the
+line. An update ignores `_unknown_fields`, and a line keeps it (see
+[server.md](server.md#api-reference)).
 
 Its Python `http.server` base answers a few errors before it has read the
 request headers, so it cannot see `Agent-Strace-Contract` and sends an HTML

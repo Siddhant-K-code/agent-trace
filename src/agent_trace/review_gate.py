@@ -1142,8 +1142,12 @@ def build_change_record(
     change = change_context() if change is None else change
     sessions = [dict(session) for session in sessions]
     evidence = {}
+    dependencies = None
     for finding in report.findings:
         section, question = CHANGE_SECTIONS[finding.name]
+        facts = dict(finding.facts)
+        if finding.name == "scope":
+            dependencies = facts.pop("dependencies", None)
         evidence[section] = {
             "finding": finding.name,
             "question": question,
@@ -1152,7 +1156,7 @@ def build_change_record(
             "fails_gate": report.threshold.fails(finding),
             "source": finding.source,
             "detail": finding.detail,
-            "facts": finding.facts,
+            "facts": facts,
         }
     gate: dict[str, Any] = {
         "result": "pass" if report.passed else "fail",
@@ -1186,6 +1190,7 @@ def build_change_record(
             ],
         },
         "evidence": evidence,
+        "dependencies": dependencies,
         "approval": approval,
         "gate": gate,
         "maps_to": {

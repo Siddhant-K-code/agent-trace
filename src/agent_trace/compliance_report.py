@@ -28,15 +28,23 @@ from pathlib import Path
 from typing import Any, Iterable, TextIO
 
 from .approval import APPROVAL_STATES, DECIDED_STATES, PENDING, ApprovalRequest
-from .audit import Policy, _audit_event, _extract_urls, _is_sensitive
-from .event_data import EDIT_TOOLS, edited_paths, event_paths, is_edit, is_editor_view, str_field
+from .audit import (
+    _EXTRA_WRITE_TOOLS,
+    _READ_TOOLS,
+    Policy,
+    _audit_event,
+    _extract_urls,
+    _is_sensitive,
+    _operation_name,
+    policy_check,
+)
+from .event_data import event_paths, is_edit, is_editor_view, str_field
 from .fileutil import has_untrusted_symlink
 from .models import EventType, SessionMeta, TraceEvent
 from .correlation import correlate_tool_events
-from .read_context import FILE_READ_TOOLS, pop_content_digests
+from .read_context import pop_content_digests
 from .redact import contains_redaction_marker, redact_data
 from .session_paths import runs_command
-from .skills import READ_TOOLS
 from .store import TraceStore, resolve_trace_dir
 from .team_report import session_engineer_attribution
 from .tenancy import enumerate_trace_stores
@@ -115,20 +123,11 @@ _RECORDED_ALLOWED = {"allow", "allowed", "approve", "approved", "authorized"}
 _RECORDED_DENIED = {"deny", "denied", "reject", "rejected", "unauthorized"}
 _RECORDED_PENDING = {"pending", "requested", "awaiting_approval"}
 
-# Lower-cased names of tools that read files: the shared read tool sets, and
-# the search tools this report has always counted as reads. An editor call
-# whose command is "view" reads too (see is_editor_view).
-_READ_TOOLS = FILE_READ_TOOLS | READ_TOOLS | {"grep", "glob"}
-# Tools that write files besides those is_edit counts.
-_EXTRA_WRITE_TOOLS = frozenset({"file_write"})
+# The read tools (_READ_TOOLS), the extra write tools (_EXTRA_WRITE_TOOLS)
+# and the MCP name rule (_operation_name) come from audit, so that this
+# report's --policy check and audit classify a call the same way.
 # Tools that run code besides those runs_command counts.
 _EXTRA_EXECUTION_TOOLS = frozenset({"execute", "python"})
-# Write tools that still count as the last part of an MCP tool name, such as
-# mcp__filesystem__write_file. Single words such as "edit" or "create" are
-# too common in other MCP tools to count there, as in cognitive-debt.
-_MCP_WRITE_TOOLS = frozenset(
-    name for name in EDIT_TOOLS | _EXTRA_WRITE_TOOLS if "_" in name
-)
 _NETWORK_TOOLS = frozenset({"fetch", "http", "request", "web", "web_fetch", "curl"})
 _INTER_AGENT_TOOLS = frozenset({
     "agent", "task", "spawn_agent", "send_message", "followup_task",
@@ -805,21 +804,6 @@ def _tool_data(event: TraceEvent) -> tuple[str, dict[str, Any]]:
     return name, arguments
 
 
-def _operation_name(name: str) -> str:
-    """Return the tool name that classifies a call to *name*.
-
-    *name* is lower-cased, as :func:`_tool_data` returns it. An MCP tool,
-    ``mcp__<server>__<tool>``, counts as its last part when that part is a
-    _READ_TOOLS tool, as hooks read it for read metadata (see read_context),
-    or a _MCP_WRITE_TOOLS tool. Any other name stays as given.
-    """
-    if name.startswith("mcp__") and "__" in name[5:]:
-        suffix = name.split("__")[-1]
-        if suffix in _READ_TOOLS or suffix in _MCP_WRITE_TOOLS:
-            return suffix
-    return name
-
-
 def _classify_operation(event: TraceEvent) -> tuple[set[str], str, bool, bool]:
     """Return a tool call's categories, resource class, sensitivity and package flag.
 
@@ -969,13 +953,14 @@ def _authorization(
         safe_event = copy.copy(event)
         raw = event.data.get("arguments")
         # A patch can be stored as plain text, which still names its files.
-        # An MCP read or write tool is checked as the tool it names, as
-        # _classify_operation counts it.
+        # policy_check reads an MCP read or write tool as the tool it names,
+        # as _classify_operation counts it.
         safe_event.data = {
-            "tool_name": _operation_name(tool_name),
+            "tool_name": tool_name,
             "arguments": raw if isinstance(raw, str) else arguments,
         }
-        observed_values.extend(edited_paths(safe_event))
+        # Each path or command the policy check reads, under any argument name.
+        observed_values.extend(policy_check(safe_event).values)
         if any(
             len(value) > 8192
             or len(value.replace("\\", "/").split("/")) > 128

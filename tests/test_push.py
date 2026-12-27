@@ -1341,6 +1341,73 @@ class TestMetadataTier(PushCase):
             1, "sess-0001", "", push.Counter())
         self.assertEqual(json.loads(line)["data"]["tool_name"], "mcp__github two words")
 
+    def test_each_label_key_omits_free_text(self):
+        # Named here, not read from LABEL_KEYS, so dropping one from the set fails.
+        for name in ("source", "reason", "stop_reason", "status"):
+            with self.subTest(name=name):
+                line = push.metadata_tier_event(
+                    {"event_type": "session_end", "timestamp": NOW, "data": {name: f"{MARKER} said so"}},
+                    1, "sess-0001", "", push.Counter())
+                self.assertEqual(json.loads(line)["data"][name], "[OMITTED]")
+        self.assertEqual(push.LABEL_KEYS, {"source", "reason", "stop_reason", "status"})
+
+    def test_a_decision_reason_is_never_sent(self):
+        for event_type, sent in (("decision", "[OMITTED]"), ("session_end", "clear")):
+            with self.subTest(event_type=event_type):
+                line = push.metadata_tier_event(
+                    {"event_type": event_type, "timestamp": NOW, "data": {"choice": "x", "reason": "clear"}},
+                    1, "sess-0001", "", push.Counter())
+                self.assertEqual(json.loads(line)["data"]["reason"], sent)
+        # An empty or missing reason has nothing to leave out.
+        for data in ({"choice": "x", "reason": ""}, {"choice": "x"}):
+            with self.subTest(data=data):
+                line = push.metadata_tier_event(
+                    {"event_type": "decision", "timestamp": NOW, "data": data}, 1, "sess-0001", "", push.Counter())
+                self.assertEqual(json.loads(line)["data"].get("reason"), data.get("reason"))
+
+    def test_what_the_contract_says_a_client_does_not_send_is_not_sent(self):
+        for name, meta_extra, line_extra, problem in (
+            ("no event_id", {}, {"event_id": None}, "line 1 of events.ndjson has no event_id"),
+            ("empty event_id", {}, {"event_id": ""}, "line 1 of events.ndjson has no event_id"),
+            ("object event_id", {}, {"event_id": {"x": 1}}, "line 1 of events.ndjson has no event_id"),
+            ("control tenant", {"tenant_id": "team\x01a"}, {"event_id": "e1"}, "its tenant_id is not one"),
+            ("blank tenant", {"tenant_id": "\u00a0 "}, {"event_id": "e1"}, "its tenant_id is not one"),
+            ("long tenant", {"tenant_id": "t" * 257}, {"event_id": "e1"}, "its tenant_id is not one"),
+            # As written: the store would strip these, but push sends them as they are.
+            ("padded tenant", {"tenant_id": "t" * 256 + " "}, {"event_id": "e1"}, "its tenant_id is not one"),
+            ("line break tenant", {"tenant_id": "team\n"}, {"event_id": "e1"}, "its tenant_id is not one"),
+        ):
+            with self.subTest(name=name):
+                sid = "sess-" + name.replace(" ", "-")
+                directory = self.traces / sid
+                directory.mkdir(parents=True)
+                (directory / "meta.json").write_text(json.dumps(
+                    {"session_id": sid, "started_at": NOW, **meta_extra}), encoding="utf-8")
+                record = {"event_type": "session_start", "timestamp": NOW, "data": {}, **line_extra}
+                if record["event_id"] is None:
+                    del record["event_id"]
+                (directory / "events.ndjson").write_text(json.dumps(record) + "\n", encoding="utf-8")
+                with self.assertRaises(push._Unreadable) as caught:
+                    push.plan_session(self.store, self.store.load_meta(sid), self.project)
+                self.assertIn(problem, str(caught.exception))
+
+    def test_tenant_ids_a_receiver_may_refuse(self):
+        # The table of test_collector_contract's test of the same name.
+        for value, refusable in (
+            ("x" * 256, False), ("x" * 257, True), ("x" * 256 + " ", True),
+            ("\U0001f600" * 256, False), ("\U0001f600" * 257, True),
+            ("", False), (" team ", False), ("téam", False),
+            ("te\x1bam", True), ("te\nam", True), ("\x7f", True), ("\x9f", True),
+            ("   ", True), ("\u3000", True), ("\x85", True), ("\u00a0\u00a0", True),
+            ("\u2028", True), ("te\u202eam", False),
+        ):
+            with self.subTest(value=value):
+                self.assertIs(push.refusable_tenant_id(value), refusable)
+        # Python's str.isspace() also matches U+001C-U+001F, control characters
+        # without the White_Space property.
+        spaces = {chr(code) for code in range(0x110000) if chr(code).isspace()}
+        self.assertEqual(push._WHITE_SPACE, spaces - {chr(code) for code in range(0x1C, 0x20)})
+
     def test_no_imported_path_or_decision_reason_leaves(self):
         from agent_trace import decorator
         from agent_trace.agent_transcript_import import import_transcript
@@ -1746,6 +1813,23 @@ class TestMetadataTier(PushCase):
                 with self.assertRaisesRegex(push._Unreadable, f"line 1 of events.ndjson {problem}"):
                     push.plan_session(self.store, meta, self.project)
 
+    def test_a_tenant_id_a_receiver_may_refuse_keeps_the_session_home(self):
+        self.make_session("sess-0001", 2)
+        self.make_session("sess-0002", 2)
+        # As a hand-edited meta.json could have it; the store would not write it.
+        meta_path = self.traces / "sess-0001" / "meta.json"
+        written = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta_path.write_text(json.dumps({**written, "tenant_id": "team\x01a"}), encoding="utf-8")
+        proxy, port, _storage = self.proxied(forward)
+        for _run in range(2):
+            code, out, _err = self.run_push()
+            # Named on every run, and never sent.
+            self.assertEqual(code, 1)
+            self.assertIn("sess-0001  not sent: its tenant_id is not one the collector contract accepts", out)
+        self.assertTrue(all(b"sess-0001" not in seen.body and "sess-0001" not in seen.path
+                            for seen in proxy.seen))
+        self.assert_stored_once(port, "sess-0002", 2)
+
     def test_a_session_id_outside_the_contract_is_not_sent(self):
         meta = SessionMeta(session_id="sess 0001", started_at=NOW, tenant_id="")
         with self.assertRaisesRegex(push._Unreadable, "not one the collector contract accepts"):
@@ -1990,6 +2074,23 @@ class TestEndpointOrder(PushCase):
         self.assertEqual(code, 1)
         self.assertIn("Error: not logged in: this machine has no saved key. "
                       "Run agent-strace login --endpoint URL first.", err)
+
+    def test_a_symlinked_push_json_folder_stops_it(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (elsewhere / "push.json").write_text(json.dumps({"version": 1, "endpoint": self.url, "key": MACHINE_KEY}))
+        if self.push_json.parent.exists():
+            shutil.rmtree(self.push_json.parent)
+        self.push_json.parent.symlink_to(elsewhere)
+        with no_network():
+            code, out, err = self.run_push()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"refusing to read a symlinked {self.push_json.parent}", err)
+        # --dry-run reads it the same way.
+        with no_network():
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"refusing to read a symlinked {self.push_json.parent}", err)
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs os.mkfifo")
     def test_a_push_json_that_is_not_a_regular_file_stops_it_at_once(self):

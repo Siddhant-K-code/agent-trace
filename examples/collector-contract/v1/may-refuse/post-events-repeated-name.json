@@ -1,0 +1,223 @@
+{
+  "name": "post-events-repeated-name",
+  "summary": "A receiver may refuse a POST /events line that repeats a member name in any object, counting it in errors and storing the batch's other lines, or store it.",
+  "may_refuse": "repeated-name",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-1",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-1",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson"
+        },
+        "text": "{\"event_type\": \"tool_call\", \"timestamp\": 1767225601, \"event_id\": \"contract-valid\", \"session_id\": \"contract-session-1\", \"data\": {}}\n{\"event_type\":\"tool_call\",\"timestamp\":1767225601,\"event_id\":\"contract-repeat-1\",\"event_id\":\"contract-repeat-2\",\"session_id\":\"contract-session-1\",\"data\":{}}\n"
+      },
+      "outcomes": {
+        "stored": {
+          "response": {
+            "status": 200,
+            "json": {
+              "accepted": 2,
+              "errors": 0
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-1/events"
+              },
+              "response": {
+                "status": 200,
+                "ndjson": [
+                  {
+                    "event_type": "tool_call",
+                    "timestamp": 1767225601,
+                    "event_id": "contract-valid",
+                    "session_id": "contract-session-1",
+                    "data": {}
+                  },
+                  {
+                    "event_type": "tool_call",
+                    "timestamp": 1767225601,
+                    "event_id": {
+                      "$type": "string",
+                      "$pattern": "^(contract-repeat-1|contract-repeat-2)$"
+                    },
+                    "session_id": "contract-session-1",
+                    "data": {}
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "refused": {
+          "response": {
+            "status": 202,
+            "json": {
+              "accepted": 1,
+              "errors": 1,
+              "refused": [
+                {
+                  "line": 2,
+                  "code": "invalid_event"
+                }
+              ]
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-1/events"
+              },
+              "response": {
+                "status": 200,
+                "ndjson": [
+                  {
+                    "event_type": "tool_call",
+                    "timestamp": 1767225601,
+                    "event_id": "contract-valid",
+                    "session_id": "contract-session-1",
+                    "data": {}
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-2",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-2",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/events",
+        "headers": {
+          "Content-Type": "application/x-ndjson"
+        },
+        "text": "{\"event_type\": \"tool_call\", \"timestamp\": 1767225601, \"event_id\": \"contract-valid\", \"session_id\": \"contract-session-2\", \"data\": {}}\n{\"event_type\":\"tool_call\",\"timestamp\":1767225601,\"event_id\":\"contract-e2\",\"session_id\":\"contract-session-2\",\"data\":{\"tool_name\":\"contract-tool-1\",\"tool_name\":\"contract-tool-2\"}}\n"
+      },
+      "outcomes": {
+        "stored": {
+          "response": {
+            "status": 200,
+            "json": {
+              "accepted": 2,
+              "errors": 0
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-2/events"
+              },
+              "response": {
+                "status": 200,
+                "ndjson": [
+                  {
+                    "event_type": "tool_call",
+                    "timestamp": 1767225601,
+                    "event_id": "contract-valid",
+                    "session_id": "contract-session-2",
+                    "data": {}
+                  },
+                  {
+                    "event_type": "tool_call",
+                    "timestamp": 1767225601,
+                    "event_id": "contract-e2",
+                    "session_id": "contract-session-2",
+                    "data": {
+                      "tool_name": {
+                        "$type": "string",
+                        "$pattern": "^(contract-tool-1|contract-tool-2)$"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "refused": {
+          "response": {
+            "status": 202,
+            "json": {
+              "accepted": 1,
+              "errors": 1,
+              "refused": [
+                {
+                  "line": 2,
+                  "code": "invalid_event"
+                }
+              ]
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-2/events"
+              },
+              "response": {
+                "status": 200,
+                "ndjson": [
+                  {
+                    "event_type": "tool_call",
+                    "timestamp": 1767225601,
+                    "event_id": "contract-valid",
+                    "session_id": "contract-session-2",
+                    "data": {}
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
