@@ -26,6 +26,7 @@ from typing import Any
 from .assertion_changes import _HUNK, recorded_update
 from .coverage_report import is_test_path
 from .event_data import MAX_ARGUMENT_CHARS, is_edit, is_redacted
+from .fileutil import split_lf_lines
 from .models import EventType, TraceEvent
 from .session_paths import normalise_path
 
@@ -103,7 +104,7 @@ def added_markers(path: str, diff: str) -> list[dict[str, Any]]:
     removed: Counter[str] = Counter()
     new_line: int | None = None
     new_left = old_left = 0
-    for row in diff.splitlines():
+    for row in split_lf_lines(diff):
         header = _HUNK.fullmatch(row)
         if header:
             new_line = int(header[3])

@@ -11,6 +11,7 @@ import re
 from collections.abc import Mapping
 
 from .event_data import MAX_ARGUMENT_CHARS, event_arguments, is_redacted
+from .fileutil import split_lf_lines
 from .models import TraceEvent
 from .runner_summary import _ANSI_RE, _pytest_totals, _single_retry_summary
 from .session_paths import normalise_path
@@ -34,7 +35,7 @@ def codex_assertion_patch(call: TraceEvent) -> tuple[str, list[str]] | None:
     if (call.data.get("tool_name") != "apply_patch" or not isinstance(command, str)
             or len(command) > MAX_ARGUMENT_CHARS or is_redacted(call) or "[REDACTED" in command):
         return None
-    lines = command.splitlines()
+    lines = split_lf_lines(command)
     if (len(lines) < 5 or lines[0] != "*** Begin Patch" or not lines[1].startswith("*** Update File: ")
             or not re.fullmatch(r"@@(?: .*)?", lines[2]) or lines[-1] != "*** End Patch"):
         return None
@@ -200,7 +201,7 @@ def _relaxed_contains(before: str, after: str, context: list[str], indent: str, 
 
 def _change(diff: str, line: int, assertion: str | None, observed: str = "") -> str | None:
     """Accept one complete unified hunk with an old-side location."""
-    lines = diff.splitlines()
+    lines = split_lf_lines(diff)
     header = _HUNK.fullmatch(lines[0]) if lines else None
     if not header:
         return None
