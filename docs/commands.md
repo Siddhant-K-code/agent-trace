@@ -2929,8 +2929,9 @@ of the `session_start` event if absolute. It collapses `.`, `..` and repeated
 slashes without reading the filesystem. Without an absolute directory,
 relative paths match only relative entries and absolute paths match only
 absolute entries. In that case, `.` excludes paths like `~/file`, Windows
-drive paths and URIs.
-Violations show the paths as recorded.
+drive paths and URIs. For absolute Windows paths, only the drive letter
+ignores case: `C:/Repo` matches `c:/Repo` but not `C:/repo`. Violations show
+the paths as recorded.
 
 When a scorer type appears more than once in `scorers`, `compare` numbers its
 rows in configuration order, such as `regex [1]` and `regex [2]`.

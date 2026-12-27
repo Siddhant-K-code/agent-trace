@@ -200,6 +200,49 @@ class TestScoreFilesScoped(unittest.TestCase):
         result = run_scorer("files_scoped", config, [event], store, "s1")
         self.assertEqual(result.score, 1.0)
 
+    def test_windows_drive_case_counts_each_edit(self):
+        cwd = "C:\\Repo\\"
+        paths = ["C:/Repo/src/a.py", "c:/Repo/src/a.py"]
+        events = [_make_event(EventType.SESSION_START, 0.0, cwd=cwd)]
+        for i, path in enumerate(paths, 1):
+            events.append(_make_event(EventType.TOOL_CALL, float(i),
+                                      tool_name="edit", arguments={"path": path}))
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        meta = store.load_meta("s1")
+        meta.attribution["working_dir"] = cwd
+        store.update_meta(meta)
+        config = {"allowed_paths": ["src"]}
+        self.assertEqual(run_scorer("files_scoped", config, events, store, "s1").score, 1.0)
+        events.append(_make_event(EventType.TOOL_CALL, 3.0, tool_name="edit",
+                                  arguments={"path": "d:/Repo/src/a.py"}))
+        result = run_scorer("files_scoped", config, events, store, "s1")
+        self.assertAlmostEqual(result.score, 2 / 3)
+        self.assertIn("d:/Repo/src/a.py", result.reason)
+
+    def test_relative_edit_under_absolute_windows_scope(self):
+        start = _make_event(EventType.SESSION_START, 0.0, cwd="C:/Repo")
+        events = [start, *self._write_events(["src/a.py"])]
+        result = run_scorer("files_scoped", {"allowed_paths": [r"c:\Repo\src"]}, events)
+        self.assertEqual(result.score, 1.0)
+
+    def test_only_absolute_drive_letters_ignore_case(self):
+        for path, allowed, expected in [
+            ("C:/Repo/src/a.py", r"c:\Repo\src", 1.0),
+            (r"c:\Repo\src\a.py", "C:/Repo/src", 1.0),
+            ("C:/repo/src/a.py", "C:/Repo/src", 0.0),
+            ("C:/Repo/src/A.py", "C:/Repo/src/a.py", 0.0),
+            ("D:/Repo/src/a.py", "C:/Repo/src", 0.0),
+            ("c:src/a.py", "C:src", 0.0),
+            ("c:/Repo/src/a.py", "C:", 0.0),
+            ("c:/Repo/src/a.py", "C:/", 1.0),
+            ("x://repo/src/a.py", "X://repo/src", 0.0),
+            ("/Repo/src/a.py", "/repo/src", 0.0),
+        ]:
+            with self.subTest(path=path, allowed=allowed):
+                result = score_files_scoped(self._write_events([path]), [allowed])
+                self.assertEqual(result.score, expected)
+
     def test_dot_prefix(self):
         events = self._write_events(["./src/a.py"])
         self.assertEqual(score_files_scoped(events, ["src/"]).score, 1.0)
