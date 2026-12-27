@@ -4798,7 +4798,7 @@ array data`.
 These commands refuse such sessions: `a2a-tree`, `audit`, `budget-report`,
 `cognitive-debt`, `compaction`, `compare`, `compliance export`,
 `context-score --file`, `cost`, `dashboard --trend`, `diff`, `explain`,
-`export` with `--format otlp`, `otlp-genai`, `temporal`, `eu-ai-act`, `ocsf`, or `atif`
+`export` with `--format otlp`, `otlp-genai`, `temporal`, `eu-ai-act`, `ocsf`, `atif`, `aw-session`, or `autofa`
 or with `--backend`, `inflation`, `lint`, `mcp-scan --session`, `oncall`, `optimize`,
 `policy generate`, `postmortem`, `pr-comment`, `replay`, `sample`, `share`,
 `standup`, `stats`, `team-report`, `tenant report`, `timeline`, `token-budget`,
@@ -4923,7 +4923,7 @@ Commands that read more than one session name the session, for example
 seconds: event 3 of 7 (tool_call) has an array timestamp`.
 
 These commands check every event of the session: `annotate --at`, `compare`,
-`cost`, `diff`, `explain`, `export --format eu-ai-act`, `ocsf` and `atif`, `postmortem`,
+`cost`, `diff`, `explain`, `export --format eu-ai-act`, `ocsf`, `atif`, `aw-session` and `autofa`, `postmortem`,
 `pr-comment`, `replay`, `review`, `share` without `--assignment`, `standup`,
 `tenant report`, and `timeline`. `cost --tenant` checks each session it
 prices. `replay` checks every event even when `--filter` or `--limit` hides

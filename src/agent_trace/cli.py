@@ -866,8 +866,10 @@ def _export_aw_session(
     from .aw_session_export import session_to_aw_session, summary_lines
 
     # Tool pairing reads each event's data, so a session with a non-object one
-    # is refused in one line, as the OTLP exports refuse it.
+    # is refused in one line, as the OTLP exports refuse it. Tool pairing and
+    # times also read timestamps, so an unusable one is refused the same way.
     require_object_event_data(events, session_id=session_id)
+    require_usable_timestamps(events)
     raw, summary = session_to_aw_session(events, store.load_meta(session_id))
     output_path = getattr(args, "output", "") or ""
     if output_path:
@@ -906,8 +908,10 @@ def _export_autofa(
     )
 
     # Tool pairing reads each event's data, so a session with a non-object one
-    # is refused in one line, as aw-session refuses it.
+    # is refused in one line, as aw-session refuses it. Tool pairing and times
+    # also read timestamps, so an unusable one is refused the same way.
     require_object_event_data(events, session_id=session_id)
+    require_usable_timestamps(events)
     meta = store.load_meta(session_id)
     label = getattr(args, "label", None)
     label_from = getattr(args, "label_from", None)
