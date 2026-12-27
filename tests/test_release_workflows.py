@@ -365,6 +365,12 @@ class TestReleaseWorkflows(unittest.TestCase):
             "tests.test_fileutil",
             "tests.test_store.TestStoreWriteLock",
             "tests.test_config_watch",
+            "tests.test_store.TestStoredSeq",
+            "tests.test_store.TestSeqRuns",
+            "tests.test_store.TestEventIndex",
+            "tests.test_store.TestAppendEventOnce",
+            "tests.test_server.TestDuplicateSafeEvents",
+            "tests.test_code_state",
             "tests.test_login.TestNotARegularFile",
         ):
             self.assertIn(target, windows_job)
