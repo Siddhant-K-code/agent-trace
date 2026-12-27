@@ -174,6 +174,38 @@ class TestBuiltinRules(unittest.TestCase):
         self.assertNotIn(home, out)
         self.assertIn("~/", out)
 
+    def _rules_for(self, host, home):
+        with patch("agent_trace.anonymize._get_hostname", return_value=host), \
+                patch("agent_trace.anonymize._get_home_dir", return_value=home), \
+                patch("agent_trace.anonymize._get_username", return_value="zz"):
+            return _build_builtin_rules()
+
+    def _anon(self, rules, text):
+        return _apply_rules_to_string(text, rules, AnonymizationResult())
+
+    def test_hostname_is_matched_as_a_whole_word(self):
+        rules = self._rules_for("mail", "/home/zz")
+        self.assertEqual(self._anon(rules, "the mailbox"), "the mailbox")
+        rules = self._rules_for("db1", "/home/zz")
+        self.assertEqual(
+            self._anon(rules, "db1 and db10 and mydb1x"),
+            "<hostname> and db10 and mydb1x",
+        )
+
+    def test_hostname_next_to_punctuation_is_replaced(self):
+        rules = self._rules_for("mail", "/home/zz")
+        self.assertEqual(self._anon(rules, "(mail)"), "(<hostname>)")
+        self.assertEqual(self._anon(rules, "mail: up"), "<hostname>: up")
+
+    def test_home_dir_stops_at_the_end_of_the_last_name(self):
+        rules = self._rules_for("box", "/Users/alice")
+        self.assertEqual(
+            self._anon(rules, "open /Users/alice2/notes.txt"),
+            "open /Users/alice2/notes.txt",
+        )
+        self.assertEqual(self._anon(rules, "/Users/alice"), "~")
+        self.assertEqual(self._anon(rules, "/Users/alice/x"), "~/x")
+        self.assertEqual(self._anon(rules, 'path "/Users/alice"'), 'path "~"')
     def test_email_that_holds_username_or_hostname_replaced(self):
         with patch("agent_trace.anonymize._get_username", return_value="alice"), \
                 patch("agent_trace.anonymize._get_hostname", return_value="acme"):
