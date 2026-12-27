@@ -2916,15 +2916,38 @@ def _command_summaries(parser: argparse.ArgumentParser) -> dict[str, str]:
     return {}
 
 
+def _subcommand_parsers(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    """Map each subcommand of *parser* to its parser."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+def _deprecated_commands(parser: argparse.ArgumentParser) -> set[str]:
+    """Return the commands help marks (deprecated).
+
+    A command is marked when it is deprecated, or when each of its
+    subcommands is. A command with one deprecated subcommand of two is not.
+    """
+    marked = set()
+    for name, command in _subcommand_parsers(parser).items():
+        subcommands = _subcommand_parsers(command)
+        if name in DEPRECATED or (
+            subcommands and all(f"{name} {sub}" in DEPRECATED for sub in subcommands)
+        ):
+            marked.add(name)
+    return marked
+
+
 def _format_command_groups(
     groups: tuple[tuple[str, tuple[str, ...]], ...],
     summaries: dict[str, str],
+    deprecated: set[str],
 ) -> str:
     import textwrap
 
     names = [name for _, members in groups for name in members]
-    # A command is marked when it, or a subcommand of it, is deprecated.
-    deprecated = {name.split()[0] for name in DEPRECATED}
     column = max(len(name) for name in names) + 4
     width = max(min(shutil.get_terminal_size().columns - 2, 100), column + 30)
     lines: list[str] = []
@@ -2956,8 +2979,10 @@ def _help_groups(include_all: bool) -> tuple[tuple[str, tuple[str, ...]], ...]:
     )
 
 
-def _root_description(summaries: dict[str, str], include_all: bool = False) -> str:
-    return JOB_SENTENCE + "\n\n" + _format_command_groups(_help_groups(include_all), summaries)
+def _root_description(parser: argparse.ArgumentParser, include_all: bool = False) -> str:
+    return JOB_SENTENCE + "\n\n" + _format_command_groups(
+        _help_groups(include_all), _command_summaries(parser), _deprecated_commands(parser),
+    )
 
 
 class _HelpAllAction(argparse.Action):
@@ -2969,19 +2994,20 @@ class _HelpAllAction(argparse.Action):
                          nargs=0, help=help)
 
     def __call__(self, parser, namespace, values, option_string=None):
-        parser.description = _root_description(_command_summaries(parser), include_all=True)
+        parser.description = _root_description(parser, include_all=True)
         parser.print_help()
         parser.exit()
 
 
 def cmd_labs(args: argparse.Namespace) -> int:
     """List the labs commands by group."""
-    summaries = _command_summaries(build_parser())
+    parser = build_parser()
+    summaries = _command_summaries(parser)
     print("Experimental and specialist commands. Each works as before, with the same")
     print("flags and output, but is left out of 'agent-strace --help'.")
     print(f"Docs: {LABS_DOCS_URL}")
     print()
-    print(_format_command_groups(LABS_GROUPS, summaries))
+    print(_format_command_groups(LABS_GROUPS, summaries, _deprecated_commands(parser)))
     print()
     print("Run 'agent-strace <command> -h' for a command's options.")
     return 0
@@ -4726,7 +4752,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("labs", help="list experimental and specialist commands")
 
-    parser.description = _root_description(_command_summaries(parser))
+    parser.description = _root_description(parser)
     return parser
 
 

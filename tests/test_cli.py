@@ -9,6 +9,7 @@ and the commands they need; ``labs`` and ``--help-all`` list the rest. A
 deprecated command adds one warning line on stderr and otherwise runs as before.
 """
 
+import argparse
 import concurrent.futures
 import contextlib
 import io
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -281,7 +283,9 @@ class TestDeprecatedCommands(SessionArgumentCase):
         recorded.mkdir()
         cases = SRC_ROOT.parent / "examples" / "skills-eval" / "cases.json"
         # With a token saved for one server, auth login exits 0 without
-        # asking for one. Each auth command here only reads auth.json.
+        # asking for one. None of the auth commands here changes auth.json:
+        # auth logout names a server without a token, so it takes the lock
+        # and writes nothing.
         saved, other = "http://127.0.0.1:9", "http://127.0.0.1:10"
         auth_file = self.root / "home" / ".agent-strace" / "auth.json"
         auth_file.parent.mkdir(mode=0o700)
@@ -328,6 +332,14 @@ class TestDeprecatedCommands(SessionArgumentCase):
                     f"use {replacement}",
                 )
 
+    def test_auth_without_a_subcommand_prints_only_its_usage(self):
+        [(warned, quiet)] = self.run_pairs(self.root / "traces", [["auth"]])
+        self.assertEqual(
+            (warned.returncode, warned.stdout, self.text(warned.stderr)),
+            (1, b"", "Usage: agent-strace auth <login|logout|status>\n"),
+        )
+        self.assertEqual(warned.stderr, quiet.stderr)
+
     def test_skills_eval_spelled_as_two_words_does_not_warn(self):
         recorded = self.root / "recorded"
         recorded.mkdir()
@@ -370,8 +382,9 @@ class TestFocusedHelp(unittest.TestCase):
 
     @staticmethod
     def deprecated_commands() -> set[str]:
-        """Commands marked (deprecated): each deprecated one, and each with a deprecated subcommand."""
-        return {name.split()[0] for name in cli.DEPRECATED}
+        """Commands marked (deprecated): the deprecated ones, and auth, whose
+        subcommands are all deprecated."""
+        return {"skills-eval", "standup", "curve", "inflation", "auth"}
 
     def setUp(self):
         self.parser = cli.build_parser()
@@ -393,6 +406,31 @@ class TestFocusedHelp(unittest.TestCase):
 
     def test_no_command_joins_labs(self):
         self.assertEqual(set(self.flat(cli.LABS_GROUPS)) - FROZEN_LABS_COMMANDS, set())
+
+    def test_the_marked_commands_are_the_deprecated_ones(self):
+        self.assertEqual(
+            {name for name in cli.DEPRECATED if " " not in name},
+            self.deprecated_commands() - {"auth"},
+        )
+        self.assertEqual(cli._deprecated_commands(self.parser), self.deprecated_commands())
+
+    def test_a_command_is_marked_only_when_each_subcommand_is_deprecated(self):
+        parser = argparse.ArgumentParser()
+        commands = parser.add_subparsers(dest="command")
+        pair = commands.add_parser("pair", help="a pair").add_subparsers(dest="pair_cmd")
+        pair.add_parser("old")
+        pair.add_parser("new")
+        commands.add_parser("plain", help="plain")
+        groups = (("Group", ("pair", "plain")),)
+        summaries = {"pair": "a pair", "plain": "plain"}
+        one = {"pair old": ("agent-strace pair new", "1.0.0")}
+        both = {**one, "pair new": (None, "1.0.0")}
+        for deprecated, marked in ((one, set()), (both, {"pair"})):
+            with self.subTest(deprecated=sorted(deprecated)), \
+                    mock.patch.dict(cli.DEPRECATED, deprecated, clear=True):
+                self.assertEqual(cli._deprecated_commands(parser), marked)
+                text = cli._format_command_groups(groups, summaries, cli._deprecated_commands(parser))
+                self.assertEqual(self.marked_deprecated(text), marked)
 
     def test_default_help_lists_only_the_focused_commands(self):
         text = self.parser.format_help()

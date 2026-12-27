@@ -162,8 +162,9 @@ before 1.0.0. The release notes announce each change.
 
 These labs commands are deprecated and will be removed in 1.0.0. Each still
 parses and runs as before, with the same flags, output and exit code.
-`agent-strace labs` and `agent-strace --help-all` mark them `(deprecated)`, and
-mark `auth` for its three subcommands.
+`agent-strace labs` and `agent-strace --help-all` mark them `(deprecated)`. They
+mark a command with subcommands only when each of its subcommands is
+deprecated, as all three of `auth`'s are.
 
 | Command | Use instead |
 |---|---|
