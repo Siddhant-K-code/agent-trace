@@ -696,7 +696,7 @@ receivers run every fixture whose `requires` they meet.
 | `post-sessions-invalid-session-id` | 400 for an ID with `/` or over 128 characters |
 | `post-sessions-tenant-conflict` | 409 for a change of `tenant_id` |
 | `post-sessions-ignores-counts` | `event_count` and `max_seq` cannot be set |
-| `post-events-batch` | A batch is stored, and read back with `seq`; the answer has no `refused` |
+| `post-events-batch` | A batch is stored, and read back with `seq` |
 | `post-events-partial` | 202 when some lines are refused |
 | `post-events-without-seq` | A line without `seq` is stored each time it is sent |
 | `post-events-refused-lines` | `refused` names each refused line by `line`, with its `seq` when it has a valid one, and a code for each rule; skipped lines keep their numbers |
