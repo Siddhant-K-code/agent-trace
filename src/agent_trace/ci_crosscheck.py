@@ -412,7 +412,8 @@ def head_sha(rev_range: str = "", cwd: str | Path = ".") -> str:
     rev = _range_end(rev_range) if rev_range else _range_end(merge_group_range()) or "HEAD"
     if rev.startswith("-"):
         raise _CIReadError("the --commits range is not a revision range")
-    full = _git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+    # A replacement object that is a tag would give another commit.
+    full = _git(cwd, "--no-replace-objects", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
     if not _SHA_RE.match(full):
         raise _CIReadError("the head commit cannot be resolved")
     return full.lower()

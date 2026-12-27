@@ -3724,6 +3724,8 @@ def report_by_evidence_order(
 
 def cmd_review(args: argparse.Namespace) -> int:
     """CLI handler for ``agent-strace review``."""
+    from .code_match import with_code_state
+
     try:
         threshold = threshold_from_args(args)
         disclosure = disclosure_from_args(args)
@@ -3782,6 +3784,9 @@ def cmd_review(args: argparse.Namespace) -> int:
             rev_range=rev_range, changed_files=changed, on_report=on_report,
             strict_links=bool(getattr(args, "strict_links", False)),
             ci=read_ci(rev_range=rev_range, prog="review") if ci_checks else None,
+        )
+        report = with_code_state(
+            report, rev_range=rev_range, trace_dir=args.trace_dir, published=publish,
         )
         report = with_coverage(report, coverage_from_args(args, prog="review"), changed)
         if publish:

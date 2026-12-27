@@ -164,7 +164,7 @@ If the settings file cannot be read or is not valid, global hooks record nothing
 
 ### Code state around checks
 
-A recorded test run shows that the tests passed, not which code they ran on. `--code-state` records that too. It is off by default, and `review` does not use it yet.
+A recorded test run shows that the tests passed, not which code they ran on. `--code-state` records that too, and `review` then [compares it with the code under review](review.md#check-which-code-the-tests-ran-on). It is off by default.
 
 ```bash
 agent-strace setup --code-state                # Claude Code
