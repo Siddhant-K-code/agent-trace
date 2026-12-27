@@ -905,6 +905,25 @@ fixture sends and one that stores it:
 python -m unittest discover -s tests -p 'test_collector_contract.py' -v
 ```
 
+In this runner, a warning from step 3 above is a Python warning of class
+`ContractWarning`, a `UserWarning` defined in that file. Its text names the
+fixture, the step and the request, such as `get-session-not-found step 1:
+GET /sessions/contract-missing: a JSON answer repeats a name: ...`. A
+warning never fails a step. The `agent-strace server` run records them, and
+fails if it gets one, since that server names each member once in every
+JSON answer. A run that does not record them shows them as Python shows any
+warning: unittest prints each one on stderr, and the run still passes. To
+make them errors, put `tests` on `PYTHONPATH`, so that Python can import the
+class when it starts:
+
+```bash
+PYTHONPATH=tests python -W error::test_collector_contract.ContractWarning \
+  -m unittest discover -s tests -p 'test_collector_contract.py' -v
+```
+
+Without `tests` on `PYTHONPATH`, Python prints `Invalid -W option ignored`
+and the warnings stay warnings.
+
 ## What agent-strace server implements
 
 `agent-strace server` serves version 1 except:

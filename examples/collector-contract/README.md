@@ -44,4 +44,7 @@ The contract, the fixture format and the matching rules are in
 [docs/collector-contract.md](../../docs/collector-contract.md#conformance-fixtures).
 `tests/test_collector_contract.py` runs the fixtures against
 `agent-strace server`, and the `device-sign-in` fixtures against a small fake
-receiver in the same file.
+receiver in the same file. A JSON answer other than a session read that
+repeats a name, or is not JSON, gives a `ContractWarning` there, not a
+failure; [Conformance fixtures](../../docs/collector-contract.md#conformance-fixtures)
+says how it shows up and how to make it an error.

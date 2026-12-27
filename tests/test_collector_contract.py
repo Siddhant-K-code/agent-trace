@@ -2075,6 +2075,32 @@ class TestOptionalRefusals(unittest.TestCase):
             self.section("Errors"),
         )
 
+    def test_docs_say_how_a_contract_warning_shows_up(self):
+        text = " ".join(CONTRACT_DOC.read_text(encoding="utf-8").split())
+        for words in (
+            "In this runner, a warning from step 3 above is a Python warning of class"
+            " `ContractWarning`, a `UserWarning` defined in that file. Its text names the fixture,"
+            " the step and the request, such as `get-session-not-found step 1: GET"
+            " /sessions/contract-missing: a JSON answer repeats a name: ...`. A warning never"
+            " fails a step. The `agent-strace server` run records them, and fails if it gets one,"
+            " since that server names each member once in every JSON answer. A run that does not"
+            " record them shows them as Python shows any warning: unittest prints each one on"
+            " stderr, and the run still passes. To make them errors, put `tests` on `PYTHONPATH`,"
+            " so that Python can import the class when it starts:",
+            "PYTHONPATH=tests python -W error::test_collector_contract.ContractWarning \\ -m"
+            " unittest discover -s tests -p 'test_collector_contract.py' -v",
+            "Without `tests` on `PYTHONPATH`, Python prints `Invalid -W option ignored` and the"
+            " warnings stay warnings.",
+        ):
+            with self.subTest(words=words[:50]):
+                self.assertIn(words, text)
+        readme = " ".join((FIXTURE_DIR.parent / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn(
+            "A JSON answer other than a session read that repeats a name, or is not JSON, gives a"
+            " `ContractWarning` there, not a failure;", readme,
+        )
+        self.assertTrue(issubclass(ContractWarning, UserWarning))
+
     def test_docs_say_a_stored_session_names_each_member_once(self):
         self.assertIn(
             "Each session names each member once in every object, as in [GET"
