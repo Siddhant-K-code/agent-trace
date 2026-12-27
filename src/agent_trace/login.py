@@ -121,11 +121,18 @@ class _AnswerTooLarge(LoginError):
 
 
 class _Unreachable(Exception):
-    """The request got no HTTP answer. ``retry`` tells whether to back off and try again."""
+    """The request got no HTTP answer.
 
-    def __init__(self, detail: str, *, retry: bool) -> None:
+    ``retry`` tells whether to back off and try again. ``sent`` tells whether
+    the collector may have got the request: urllib wraps in URLError only
+    the errors from connecting and sending, so any other error came after
+    the request was sent.
+    """
+
+    def __init__(self, detail: str, *, retry: bool, sent: bool) -> None:
         super().__init__(detail)
         self.retry = retry
+        self.sent = sent
 
 
 # ---------------------------------------------------------------------------
@@ -436,17 +443,17 @@ class _Collector:
         except LoginError:
             raise
         except TimeoutError:
-            raise _Unreachable("timed out", retry=True) from None
+            raise _Unreachable("timed out", retry=True, sent=True) from None
         except urllib.error.URLError as exc:
             # The reason can hold text the collector sent, such as a bad
             # status line.
             reason = exc.reason
             retry = isinstance(reason, (TimeoutError, ConnectionError))
-            raise _Unreachable(receiver_text(reason, secrets), retry=retry) from None
+            raise _Unreachable(receiver_text(reason, secrets), retry=retry, sent=False) from None
         except ConnectionError as exc:
-            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=True) from None
+            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=True, sent=True) from None
         except (http.client.HTTPException, OSError) as exc:
-            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=False) from None
+            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=False, sent=True) from None
 
 
 # ---------------------------------------------------------------------------
@@ -575,12 +582,15 @@ class Clock:
 class _Polling:
     """What wait_for_key knows of lost answers, which run_login reads when login stops."""
 
-    # A poll since the last authorization_pending or slow_down got no answer,
-    # so the approval may have gone through: the error says so.
+    # A poll since the last authorization_pending or slow_down may have spent
+    # the code: it timed out or lost its connection after it was sent, or got
+    # a 500, 502, 503 or 504. So the approval may have gone through, and the
+    # error says so.
     lost: bool = False
-    # A poll got no answer, and no access_denied came: the collector may have
-    # made a key, so login says to revoke one it lists. A pending answer does
-    # not clear this: a poll that timed out can still be served after it.
+    # A poll the collector may have served got no answer login could read,
+    # and no access_denied came: the collector may have made a key, so login
+    # says to revoke one it lists. A pending answer does not clear this: a
+    # poll that timed out can still be served after it.
     key_may_exist: bool = False
 
 
@@ -597,9 +607,11 @@ def wait_for_key(
     stops before a wait that would end after the code expires, since no poll
     can follow that wait.
 
-    A poll that failed that way may have spent the code: the collector can
-    give the key for an approval and its answer still be lost. *polling*
-    keeps note of that for run_login, whatever stops the wait; see _Polling.
+    A poll that timed out or lost its connection after it was sent, or got a
+    500, 502, 503 or 504, may have spent the code: the collector can give the
+    key for an approval and its answer still be lost. One that never reached
+    the collector, or got a 429, cannot have. *polling* keeps note of that
+    for run_login, whatever stops the wait; see _Polling.
     """
     interval = device.interval
     deadline = clock.monotonic() + device.expires_in
@@ -629,13 +641,14 @@ def wait_for_key(
                 polling.key_may_exist = True
             raise
         except _Unreachable as exc:
-            # The poll may still have been served, and its answer held the key.
-            polling.key_may_exist = True
+            # A poll the collector got may have been served, and its answer
+            # held the key. One that never reached it changes neither note.
+            polling.key_may_exist = polling.key_may_exist or exc.sent
             if not exc.retry:
                 raise LoginError(f"could not reach the collector: {exc}") from None
             wait *= 2
             retry = f"Could not reach the collector ({exc})"
-            polling.lost = True
+            polling.lost = polling.lost or exc.sent
             continue
         if answer.status == 200:
             return answer
@@ -643,7 +656,10 @@ def wait_for_key(
             retry_after = answer.error().get("retry_after")
             wait = max(wait * 2, retry_after if _whole_seconds(retry_after) else 0)
             retry = f"The collector answered {answer.describe()}"
-            polling.lost = polling.key_may_exist = True
+            # A 429 refused the poll, so it changes neither note. The others
+            # can come after the collector served it.
+            polling.lost = polling.lost or answer.status != 429
+            polling.key_may_exist = polling.key_may_exist or answer.status != 429
             continue
         code = answer.code()
         # Both answers are for a code still pending, so it was not spent then.

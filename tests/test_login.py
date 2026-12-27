@@ -55,6 +55,7 @@ POSIX = os.name != "nt"
 LOST = "Error: the sign-in may have been approved, but the collector's answer was lost, and the code cannot be used again; run agent-strace login again.\n"
 MAYBE = "The collector may have made a key for this sign-in; if it lists one, revoke it there.\n"
 
+
 class FakeTime:
     """A clock for login's polling that moves the fake receiver's clock too.
 
@@ -522,7 +523,7 @@ class TestDeviceSignIn(LoginCase):
         # The code was still pending after the lost answer, so the approval did
         # not go through then. But a poll that timed out can still be served
         # after that and make a key, so login still says to revoke one.
-        lost_answers = {"503": 503, "504": 504, "timeout": urllib.error.URLError(TimeoutError("timed out"))}
+        lost_answers = {"503": 503, "504": 504, "read timeout": TimeoutError("timed out")}
         for lost, answer in lost_answers.items():
             for between in ("authorization_pending", "slow_down"):
                 with self.subTest(lost=lost, between=between):
@@ -545,7 +546,7 @@ class TestDeviceSignIn(LoginCase):
         # timed-out poll may have been served since and used it.
         receiver, url = self.fake_receiver("no-expiry")
         fake = FakeTime(receiver, max_sleeps=900 // 5)
-        with self.scripted_polls(urllib.error.URLError(TimeoutError("timed out")), "authorization_pending"):
+        with self.scripted_polls(TimeoutError("timed out"), "authorization_pending"):
             code, _out, err = self.login(url, "--yes", clock=fake.clock())
         self.assertEqual(code, 1)
         self.assertTrue(err.endswith(
@@ -573,21 +574,71 @@ class TestDeviceSignIn(LoginCase):
         self.assertIn("Could not reach the collector (Connection reset by peer); trying again in 10 s.", err)
         self.assertTrue(err.endswith(LOST + "Nothing was saved.\n" + MAYBE), err)
 
+    def test_a_read_timeout_on_every_poll_says_an_answer_may_be_lost(self):
+        # A raw TimeoutError comes from reading the answer, after the poll was sent.
+        receiver, url = self.fake_receiver()
+        fake = FakeTime(receiver)
+        with self.scripted_polls(*[TimeoutError("timed out")] * 10):
+            code, _out, err = self.login(url, "--yes", clock=fake.clock())
+        self.assertEqual(code, 1)
+        self.assertEqual(fake.sleeps, [5, 10, 20, 40, 80, 160, 320])
+        self.assertIn("Could not reach the collector (timed out); trying again in 10 s.", err)
+        self.assertTrue(err.endswith(LOST + "Nothing was saved.\n" + MAYBE), err)
+
+    def test_a_refused_connection_on_every_poll_means_the_code_expired(self):
+        # urllib wraps a refused connection in URLError: the collector never got the poll.
+        receiver, url = self.fake_receiver()
+        fake = FakeTime(receiver)
+        with self.scripted_polls(*[urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))] * 10):
+            code, _out, err = self.login(url, "--yes", clock=fake.clock())
+        self.assertEqual(code, 1)
+        self.assertEqual(fake.sleeps, [5, 10, 20, 40, 80, 160, 320])
+        self.assertTrue(err.endswith(
+            "Error: the code expired before it was approved; run agent-strace login again.\n"
+            "Nothing was saved.\n"), err)
+        # Nor does a refused retry clear an earlier lost answer.
+        receiver, url = self.fake_receiver()
+        refused = urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
+        with self.scripted_polls(503, refused, "expired_token"):
+            code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
+        self.assertTrue(err.endswith(LOST + "Nothing was saved.\n" + MAYBE), err)
+
+    def test_a_429_changes_neither_note(self):
+        # A 429 refused the poll, so the code was not spent then.
+        expired = "Error: the code expired or was already used; run agent-strace login again.\nNothing was saved.\n"
+        rate_limited = (429, "rate_limited")
+        for polls, ending in (
+            ((rate_limited, "expired_token"), expired),
+            (("authorization_pending", rate_limited, "expired_token"), expired),
+            # Nor does it clear a lost answer before it.
+            ((503, rate_limited, "expired_token"), LOST + "Nothing was saved.\n" + MAYBE),
+        ):
+            with self.subTest(polls=polls):
+                receiver, url = self.fake_receiver()
+                with self.scripted_polls(*polls):
+                    code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
+                self.assertEqual(code, 1)
+                self.assertIn("The collector answered HTTP 429 rate_limited; trying again in", err)
+                self.assertTrue(err.endswith(ending), err)
+
     def test_ctrl_c_after_a_lost_answer_says_a_key_may_exist(self):
         receiver, url = self.fake_receiver()
 
         def on_sleep(number, seconds):
-            if number == 2:
+            if seconds == 10:
                 raise KeyboardInterrupt  # during the wait after the 503
 
-        with self.scripted_polls(503):
+        # Pending, then the collector spends the code and its answer is a 503.
+        with self.scripted_polls("authorization_pending", 503):
             code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver, on_sleep).clock())
         self.assertEqual(code, 130)
+        self.assertIn("The collector answered HTTP 503 unavailable; trying again in 10 s.\n", err)
         self.assertTrue(err.endswith("Stopped. Nothing was saved.\n" + MAYBE), err)
         self.assertFalse(self.push.exists())
 
     def test_a_refusal_after_a_lost_answer_says_a_key_may_exist(self):
-        for refusal, said in (("invalid_grant", "HTTP 400 invalid_grant"), ((401, "unauthorized"), "HTTP 401 unauthorized")):
+        for refusal, said in (("invalid_grant", "HTTP 400 invalid_grant"), ("invalid_request", "HTTP 400 invalid_request"),
+                              ((401, "unauthorized"), "HTTP 401 unauthorized")):
             with self.subTest(refusal=refusal):
                 receiver, url = self.fake_receiver()
                 with self.scripted_polls(503, refusal):
@@ -614,6 +665,14 @@ class TestDeviceSignIn(LoginCase):
         self.assertIn("Error: could not reach the collector: ", err)
         self.assertNotIn("trying again", err)
         self.assertTrue(err.endswith("Nothing was saved.\n" + MAYBE), err)
+        # A name that does not resolve is a URLError: the poll never left.
+        receiver, url = self.fake_receiver()
+        with self.scripted_polls(urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided"))):
+            code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
+        self.assertEqual(code, 1)
+        self.assertTrue(err.endswith(
+            "Error: could not reach the collector: [Errno 8] nodename nor servname provided.\n"
+            "Nothing was saved.\n"), err)
 
     def test_a_key_answer_too_large_to_read_says_a_key_may_exist(self):
         # A 200 from POST /auth/token holds the key, even one login cannot read.
@@ -634,7 +693,7 @@ class TestDeviceSignIn(LoginCase):
     def test_a_denial_after_a_lost_answer_says_no_key_was_made(self):
         # A denied code was never approved, so the lost answer held no key.
         receiver, url = self.fake_receiver()
-        with self.scripted_polls(urllib.error.URLError(TimeoutError("timed out")), "access_denied"):
+        with self.scripted_polls(TimeoutError("timed out"), "access_denied"):
             code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
         self.assertEqual(code, 1)
         self.assertTrue(err.endswith(
@@ -666,8 +725,9 @@ class TestDeviceSignIn(LoginCase):
         with mock.patch.object(urllib.request.OpenerDirector, "open", timing_out_open):
             code, out, err = self.login(url, "--yes", clock=fake.clock())
         self.assertEqual(code, 1)
-        # A poll that timed out may have got the key for an approval.
-        self.assertTrue(err.endswith(LOST + "Nothing was saved.\n" + MAYBE), err)
+        self.assertIn("Error: the code expired before it was approved; run agent-strace login again.", err)
+        # A connect timeout is a URLError: the collector never got the poll.
+        self.assertNotIn("may have made a key", err)
         # Doubled after each timeout. The next wait, 640 s, would end after
         # the code expires at 900 s, so login stops at 635 s.
         self.assertEqual(fake.sleeps, [5, 10, 20, 40, 80, 160, 320])
@@ -712,9 +772,11 @@ class TestDeviceSignIn(LoginCase):
         self.assertEqual(fake.sleeps, [5])
         self.assertIn(
             "The collector answered HTTP 429 rate_limited (request ID req-429); the code expires before the next try.\n"
-            + LOST,
+            "Error: the code expired before it was approved; run agent-strace login again.\n",
             err,
         )
+        # A 429 refused the poll, so it cannot have spent the code.
+        self.assertNotIn("may have made a key", err)
         self.assertFalse(self.push.exists())
 
     def test_the_interval_comes_back_after_a_long_retry_after(self):
