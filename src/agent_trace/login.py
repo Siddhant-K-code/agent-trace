@@ -112,6 +112,10 @@ class _KeyRefused(LoginError):
     """The collector answered the key check with 401 or 403."""
 
 
+class _AnswerLost(LoginError):
+    """The code ran out after a poll whose answer, perhaps the key, was lost."""
+
+
 class _Unreachable(Exception):
     """The request got no HTTP answer. ``retry`` tells whether to back off and try again."""
 
@@ -574,11 +578,19 @@ def wait_for_key(
     ``authorization_pending`` or ``slow_down`` brings back the interval. It
     stops before a wait that would end after the code expires, since no poll
     can follow that wait.
+
+    A poll that failed that way may have spent the code: the collector can
+    give the key for an approval and its answer still be lost. So when the
+    code runs out, or the collector answers ``expired_token``, after such a
+    poll and before the next ``authorization_pending`` or ``slow_down``, it
+    raises _AnswerLost, which says the sign-in may have been approved.
     """
     interval = device.interval
     deadline = clock.monotonic() + device.expires_in
     body = {"grant_type": DEVICE_GRANT, "device_code": device.device_code}
     retry = ""
+    # A poll since the last pending answer got no answer login could read.
+    lost = False
     wait = interval
     while True:
         if clock.monotonic() + wait > deadline:
@@ -586,14 +598,14 @@ def wait_for_key(
             if retry:
                 err.write(f"{retry}; the code expires before the next try.\n")
                 err.flush()
-            raise LoginError(_EXPIRED)
+            raise _code_ran_out(lost, _EXPIRED)
         if retry:
             err.write(f"{retry}; trying again in {round(wait)} s.\n")
             err.flush()
             retry = ""
         clock.sleep(wait)
         if clock.monotonic() > deadline:
-            raise LoginError(_EXPIRED)
+            raise _code_ran_out(lost, _EXPIRED)
         try:
             answer = collector.request("POST", "/auth/token", body=body)
         except _Unreachable as exc:
@@ -601,6 +613,7 @@ def wait_for_key(
                 raise LoginError(f"could not reach the collector: {exc}") from None
             wait *= 2
             retry = f"Could not reach the collector ({exc})"
+            lost = True
             continue
         if answer.status == 200:
             return answer
@@ -608,23 +621,38 @@ def wait_for_key(
             retry_after = answer.error().get("retry_after")
             wait = max(wait * 2, retry_after if _whole_seconds(retry_after) else 0)
             retry = f"The collector answered {answer.describe()}"
+            lost = True
             continue
         code = answer.code()
+        # Both answers are for a code still pending, so no key was lost before them.
         if code == "authorization_pending":
             wait = interval
+            lost = False
             continue
         if code == "slow_down":
             interval += SLOW_DOWN_SECONDS
             wait = interval
+            lost = False
             continue
         if code == "expired_token":
-            raise LoginError(_EXPIRED)
+            raise _code_ran_out(lost, _EXPIRED_OR_USED)
         if code == "access_denied":
             raise LoginError("the sign-in was denied on the collector's page")
         raise LoginError(f"the collector refused the sign-in: {answer.describe()}")
 
 
 _EXPIRED = "the code expired before it was approved; run agent-strace login again"
+# The contract's expired_token is for a code that expired and for one already used.
+_EXPIRED_OR_USED = "the code expired or was already used; run agent-strace login again"
+_ANSWER_LOST = (
+    "the sign-in may have been approved, but the collector's answer was lost, and the code "
+    "cannot be used again; run agent-strace login again"
+)
+
+
+def _code_ran_out(lost: bool, message: str) -> LoginError:
+    """Return the error for a code that ran out: *message*, unless an answer was lost."""
+    return _AnswerLost(_ANSWER_LOST) if lost else LoginError(message)
 
 
 def check_key(collector: _Collector, key: str) -> None:
@@ -855,7 +883,12 @@ def run_login(
                     key = _read_pasted_key(read_secret)
                 else:
                     _show_sign_in(device, endpoint, machine_name, out)
-                    answer = wait_for_key(collector, device, clock or Clock(), err)
+                    try:
+                        answer = wait_for_key(collector, device, clock or Clock(), err)
+                    except _AnswerLost:
+                        # The lost answer may have held a key.
+                        unsaved = _MAYBE_KEY
+                        raise
                     unsaved = _MAYBE_KEY
                     key, key_id = _key_answer(answer)
                     unsaved = _UNSAVED_KEY

@@ -50,6 +50,10 @@ DAY = 86400
 POSIX = os.name != "nt"
 
 
+# What login says when the code runs out after a poll whose answer was lost.
+LOST = "Error: the sign-in may have been approved, but the collector's answer was lost, and the code cannot be used again; run agent-strace login again.\n"
+MAYBE = "The collector may have made a key for this sign-in; if it lists one, revoke it there.\n"
+
 class FakeTime:
     """A clock for login's polling that moves the fake receiver's clock too.
 
@@ -387,8 +391,10 @@ class TestDeviceSignIn(LoginCase):
         fake = FakeTime(receiver)
         code, out, err = self.login(url, "--yes", clock=fake.clock())
         self.assertEqual(code, 1)
-        self.assertIn("Error: the code expired before it was approved; run agent-strace login again.", err)
-        self.assertIn("Nothing was saved.", err)
+        # expired_token is for a code that expired and for one already used.
+        self.assertTrue(err.endswith(
+            "Error: the code expired or was already used; run agent-strace login again.\n"
+            "Nothing was saved.\n"), err)
         # The receiver answered expired_token to the poll at 900 seconds.
         self.assertEqual(len(fake.sleeps), 900 // 5)
         self.assertFalse(self.push.exists())
@@ -444,6 +450,91 @@ class TestDeviceSignIn(LoginCase):
         self.assertIn("Could not reach the collector (timed out", err)
         self.assertIn("trying again in 10 s.", err)
         self.assertIn("HTTP 503 unavailable (request ID req-503); trying again in 30 s.", err)
+        self.assertNotIn("may have been approved", err)
+        self.assertNotIn("may have made a key", err)
+
+    def test_a_lost_key_answer_says_the_sign_in_may_have_been_approved(self):
+        # The collector spends the code on the key, then its answer fails with
+        # a 503; the retry then gets expired_token for the spent code.
+        receiver, url = self.fake_receiver()
+        original = urllib.request.OpenerDirector.open
+        answers = []
+
+        def losing_open(opener, request, *args, **kwargs):
+            try:
+                response = original(opener, request, *args, **kwargs)
+            except urllib.error.HTTPError as exc:
+                data = exc.read()
+                exc.close()
+                answers.append(json.loads(data)["error"]["code"])
+                raise urllib.error.HTTPError(exc.url, exc.code, exc.msg, exc.headers, io.BytesIO(data)) from None
+            if request.full_url.endswith("/auth/token") and "key" not in answers:
+                response.read()
+                response.close()
+                answers.append("key")
+                headers = Message()
+                headers["X-Request-Id"] = "req-lost"
+                body = b'{"error": {"code": "unavailable", "request_id": "req-lost"}}'
+                raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", headers, io.BytesIO(body))
+            return response
+
+        with mock.patch.object(urllib.request.OpenerDirector, "open", losing_open):
+            code, out, err, fake = self.sign_in(receiver, url, "--yes", approve_at=2)
+        self.assertEqual(code, 1)
+        self.assertEqual(answers, ["authorization_pending", "key", "expired_token"])
+        self.assertEqual(fake.sleeps, [5, 5, 10])
+        self.assertTrue(err.endswith(
+            "The collector answered HTTP 503 unavailable (request ID req-lost); trying again in 10 s.\n"
+            + LOST + "Nothing was saved.\n" + MAYBE), err)
+        self.assertNotIn("Approved.", out)
+        self.assertNotIn("ast_", out + err)
+        self.assertFalse(self.push.exists())
+
+    def scripted_polls(self, *answers):
+        """Answer each POST /auth/token with the next of *answers*: a status, or an error code with 400."""
+        original = urllib.request.OpenerDirector.open
+        left = list(answers)
+
+        def scripted_open(opener, request, *args, **kwargs):
+            if request.full_url.endswith("/auth/token"):
+                answer = left.pop(0)
+                status, code = (answer, "unavailable") if isinstance(answer, int) else (400, answer)
+                body = json.dumps({"error": {"code": code, "request_id": "req-1"}}).encode()
+                raise urllib.error.HTTPError(request.full_url, status, "Scripted", Message(), io.BytesIO(body))
+            return original(opener, request, *args, **kwargs)
+
+        return mock.patch.object(urllib.request.OpenerDirector, "open", scripted_open)
+
+    def test_a_pending_answer_after_a_retry_means_the_code_expired(self):
+        # The code was still pending after the 503, so no key was lost.
+        for between in ("authorization_pending", "slow_down"):
+            with self.subTest(between=between):
+                receiver, url = self.fake_receiver()
+                with self.scripted_polls(503, between, "expired_token"):
+                    code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
+                self.assertEqual(code, 1)
+                self.assertTrue(err.endswith(
+                    "Error: the code expired or was already used; run agent-strace login again.\n"
+                    "Nothing was saved.\n"), err)
+        # Without the pending answer, the 503 may have lost the key.
+        receiver, url = self.fake_receiver()
+        with self.scripted_polls(503, "expired_token"):
+            code, _out, err = self.login(url, "--yes", clock=FakeTime(receiver).clock())
+        self.assertEqual(code, 1)
+        self.assertTrue(err.endswith(LOST + "Nothing was saved.\n" + MAYBE), err)
+
+    def test_a_sleep_past_the_expiry_after_a_503_says_an_answer_may_be_lost(self):
+        receiver, url = self.fake_receiver("no-expiry")
+
+        def on_sleep(number, seconds):
+            return 1000 if number == 2 else None  # the machine slept through the retry wait
+
+        fake = FakeTime(receiver, on_sleep)
+        with self.scripted_polls(503):
+            code, _out, err = self.login(url, "--yes", clock=fake.clock())
+        self.assertEqual(code, 1)
+        self.assertEqual(fake.sleeps, [5, 10])
+        self.assertTrue(err.endswith(LOST + "Nothing was saved.\n" + MAYBE), err)
 
     def test_a_long_backoff_stops_at_expires_in(self):
         receiver, url = self.fake_receiver()
@@ -458,7 +549,8 @@ class TestDeviceSignIn(LoginCase):
         with mock.patch.object(urllib.request.OpenerDirector, "open", timing_out_open):
             code, out, err = self.login(url, "--yes", clock=fake.clock())
         self.assertEqual(code, 1)
-        self.assertIn("Error: the code expired before it was approved; run agent-strace login again.", err)
+        # A poll that timed out may have got the key for an approval.
+        self.assertTrue(err.endswith(LOST + "Nothing was saved.\n" + MAYBE), err)
         # Doubled after each timeout. The next wait, 640 s, would end after
         # the code expires at 900 s, so login stops at 635 s.
         self.assertEqual(fake.sleeps, [5, 10, 20, 40, 80, 160, 320])
@@ -503,7 +595,7 @@ class TestDeviceSignIn(LoginCase):
         self.assertEqual(fake.sleeps, [5])
         self.assertIn(
             "The collector answered HTTP 429 rate_limited (request ID req-429); the code expires before the next try.\n"
-            "Error: the code expired before it was approved; run agent-strace login again.\n",
+            + LOST,
             err,
         )
         self.assertFalse(self.push.exists())

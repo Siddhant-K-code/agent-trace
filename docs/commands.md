@@ -1259,7 +1259,13 @@ collector only when `AGENT_STRACE_ENDPOINT` is set, with
    back `interval`. It stops before a wait that would end after the code
    expires.
 3. It stops when the code expires, when the user denies it on the
-   collector's page, on any other error, or on Ctrl-C.
+   collector's page, on any other error, or on Ctrl-C. A poll that failed
+   in one of the ways above may have spent the code: the collector can give
+   the key for an approval and its answer still be lost. So when the code
+   runs out, or the collector answers `expired_token`, after such a poll and
+   before the next `authorization_pending` or `slow_down`, `login` says the
+   sign-in may have been approved and its answer lost. Otherwise
+   `expired_token` reads `the code expired or was already used`.
 
 A collector that answers `POST /auth/device` with 401, 404, 405 or 501 does
 not offer sign-in. `agent-strace server` has none: it answers 401 when it has
@@ -1293,7 +1299,8 @@ list as shown.
 it stops early, nothing is saved. When sign-in made a key that `login` did
 not save, `login` says so: the key works at the collector until it is revoked
 there, unless the key check refused it. When the collector's key answer
-cannot be used, `login` says the collector may have made a key.
+cannot be used, or the code ran out after a lost answer, `login` says the
+collector may have made a key.
 
 This machine has one key. When `push.json` already has one, or cannot be
 read, `login` asks before it replaces it, before it sends any request;
