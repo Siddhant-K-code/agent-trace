@@ -588,7 +588,7 @@ class TestStreamedLineIsPushsLine(StreamCase):
 
     def test_a_session_whose_tenant_a_receiver_may_refuse_streams_nothing(self):
         store = TraceStore(self.traces, redact=True)
-        for index, tenant in enumerate(("t" * 257, "team\x07a", "　 ")):
+        for index, tenant in enumerate(("t" * 257, "team\x07a", "\u3000 ")):
             session_id = f"streamrefuse{index:04d}"
             store.create_session(SessionMeta(session_id=session_id, started_at=NOW, tenant_id=""))
             meta = self.traces / session_id / "meta.json"
@@ -697,7 +697,7 @@ class TestWithoutMetadataOnly(StreamCase):
                            tenant_id="", data={"prompt": MARKER})
         # Keys out of sorted order, an object, and text outside ASCII: the
         # body goes as json.dumps writes it, as push's POST /sessions does.
-        body = {"session_id": "s", "started_at": NOW, "agent_name": "agent é",
+        body = {"session_id": "s", "started_at": NOW, "agent_name": "agent \u00e9",
                 "attribution": {"agent_provider": "claude", "os_user": "[OMITTED]"}, "upload_tier": "metadata"}
         with mock.patch("agent_trace.http_post.no_redirect_opener", return_value=Opener()), \
                 mock.patch.dict(os.environ, {"AGENT_STRACE_AUTH_KEY": KEY}), \
