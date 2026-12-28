@@ -167,14 +167,41 @@ The rules also apply to the exported session metadata. In `attribution`,
 `actor_id`, `engineer_id`, `user_id`, `git_author`, and `os_user` are
 replaced with `<user>`, `git_author_email` with `<email>`, and `hostname`
 with `<hostname>`. Empty and null fields are preserved. Elsewhere, in events
-and metadata, the same recorded values are replaced as whole words (the host
-name in any case, the others as recorded), and `/Users/<os_user>` and
-`/home/<os_user>` become `~`, so it does not matter
-which machine runs the export. Values shorter than 3 characters are only
-replaced in `attribution` and in those two paths. Home paths, user names and
-hostnames of the machine that runs the export are replaced too, the same way: the host name as a
-whole word in any case, and the home path only where its last folder name ends, so
-`/Users/alice2` is kept.
+and metadata, the same recorded values are replaced, and so are the home
+path, user name and host name of the machine that runs the export, so it
+does not matter which machine runs the export:
+
+- Host names match in any case, as whole words. A letter or digit next to
+  the name makes it part of a longer word and `_` does not, so
+  `mybox_backup` becomes `<hostname>_backup`. A full host name such as
+  `alices-mbp.local` also replaces its first label, `alices-mbp`, the short
+  name a shell prompt shows, unless the label is all digits or `localhost`.
+  A longer user or host name that holds the label as a word, such as
+  `john.smith` for the host `john.corp.example`, is replaced whole first.
+- User names match as recorded, as whole words. A letter, digit or `_` next
+  to the name makes it part of a longer word, so `alice_x` is kept.
+- Home paths match in any case, since macOS and Windows ignore it, with `/`
+  or `\` between folder names, also as JSON writes them (`\/`, `\\`) and
+  URL-encoded (`%2F`, `%5C`). A Windows home matches on any drive, written
+  as `C:`, `c%3A` or `/c`. A home ends where its last folder name ends, so
+  `/Users/alice2` and `/Users/alice.bak` are other folders, and a home at the
+  end of a sentence is still a home. Every home in a list such as `PATH` is
+  replaced. `~alice`, or `%7Ealice` in a URL, is a home too, for the user
+  name of the machine that runs the export and for the recorded `os_user`.
+  For the recorded `os_user`, `/Users/<os_user>` and `/home/<os_user>` become
+  `~` anywhere in a path. The backslashes in front of a home are replaced
+  with it, so JSON text inside a string still decodes.
+- A name right after a terminal escape sequence such as a colour code, also
+  in caret notation (`^[`), URL-encoded or as an HTML character reference,
+  after another control character in caret notation such as `^M`, after an
+  escape written as text such as `\n`, `\u001b[32m` or `\E[1m`, also in text
+  escaped more than once as JSON inside JSON is, or after a URL-encoded byte
+  such as `%20` is replaced, and the escape is kept.
+
+Recorded values shorter than 3 characters are only replaced in `attribution`
+and in home paths, and a shorter user name of the machine that runs the
+export only in home paths. The first label of a host name is replaced from 3
+characters.
 
 Add custom patterns via `.agent-strace/anonymize.yaml`:
 
