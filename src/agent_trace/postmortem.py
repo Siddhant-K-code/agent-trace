@@ -25,6 +25,7 @@ from .event_data import (
     without_code_state,
 )
 from .explain import explain_session
+from .fileutil import write_atomic
 from .inert import inert
 from .models import EventType, TraceEvent, usable_number, usable_time
 from .session_outcome import final_session_end, final_session_end_index
@@ -194,13 +195,15 @@ def write_heartbeat(
 
     ``agent_pid`` is the PID watch signals, or null when it has none. The
     VS Code extension reads it to refuse a pause that would do nothing.
+
+    The heartbeat goes to a new file that then replaces the path, so a
+    reader never sees half of one and whatever is at the path is never
+    opened. A symbolic link there raises ValueError (see write_atomic).
     """
     path = heartbeat_path(store, session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"session_id": session_id, "updated_at": time.time(), "agent_pid": agent_pid}
-    path.write_text(
-        json.dumps(payload, separators=(",", ":")), encoding="utf-8", newline="\n"
-    )
+    write_atomic(path, json.dumps(payload, separators=(",", ":")))
 
 
 def clear_heartbeat(store: TraceStore, session_id: str) -> None:
