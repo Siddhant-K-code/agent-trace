@@ -485,6 +485,12 @@ def _argument(arguments: Mapping[str, Any], *names: str) -> str:
     return ""
 
 
+def _agreed(*values: str) -> str:
+    """Return the value that all of *values* that are not empty have in common, or ""."""
+    given = {value for value in values if value}
+    return given.pop() if len(given) == 1 else ""
+
+
 def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
     """Return the approval or merge that a call of an MCP tool submits, or None.
 
@@ -499,8 +505,13 @@ def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
     else:
         if action.action == "approve" and _argument(arguments, "event").upper() != "APPROVE":
             return None
-        repository = f"{_argument(arguments, 'owner')}/{_argument(arguments, 'repo')}"
-        number = _argument(arguments, "pullNumber", "pull_number")
+        owner, repo = _argument(arguments, "owner"), _argument(arguments, "repo")
+        # Two spellings that differ do not say which pull request the call is for.
+        repository = _agreed(
+            f"{owner}/{repo}" if owner or repo else "",
+            _argument(arguments, "repository_full_name"),
+        )
+        number = _agreed(*(_argument(arguments, name) for name in ("pullNumber", "pull_number", "pr_number")))
     return replace(
         action,
         repository=_repository(repository, action.forge),

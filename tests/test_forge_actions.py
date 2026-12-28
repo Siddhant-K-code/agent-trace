@@ -327,6 +327,7 @@ class ShellActionsTest(unittest.TestCase):
 class McpActionTest(unittest.TestCase):
     def test_tools(self):
         pull = {"owner": "o", "repo": "r", "pullNumber": 5}
+        full = {"repository_full_name": "o/r", "pr_number": 5}
         for tool, arguments, expected in (
             ("mcp__github__merge_pull_request", pull, merge("5", "o/r")),
             ("merge_pull_request", {"owner": "o", "repo": "r", "pull_number": "5"}, merge("5", "o/r")),
@@ -355,6 +356,17 @@ class McpActionTest(unittest.TestCase):
              merge("4", "g/p", "gitlab")),
             ("mcp__github__merge_pull_request", {**pull, "auto_merge": True}, merge("5", "o/r")),
             ("mcp__github__merge_pull_request", {"owner": True, "repo": "r", "pullNumber": ["5"]}, merge()),
+            ("mcp__github__merge_pull_request", full, merge("5", "o/r")),
+            ("mcp__github__create_pull_request_review", {**full, "event": "APPROVE"}, approve("5", "o/r")),
+            ("mcp__github__create_pull_request_review", {**full, "event": "COMMENT"}, None),
+            ("mcp__github__create_pull_request_review", full, None),
+            ("mcp__github__merge_pull_request", {**pull, **full}, merge("5", "o/r")),
+            ("mcp__github__merge_pull_request", {**pull, "repository_full_name": "o/other"}, merge("5")),
+            ("mcp__github__merge_pull_request", {**full, "repo": "other"}, merge("5")),
+            ("mcp__github__merge_pull_request", {**pull, "pr_number": 6}, merge(repository="o/r")),
+            ("mcp__github__merge_pull_request", {**full, "pr_number": True}, merge(repository="o/r")),
+            ("mcp__github__merge_pull_request", {**full, "repository_full_name": True}, merge("5")),
+            ("mcp__github__merge_pull_request", {**full, "repository_full_name": "r"}, merge("5")),
             ("mcp__github__merge_pull_request", None, None),
             ("mcp__github__get_pull_request", pull, None),
             ("Bash", {"command": "merge_pull_request"}, None),
