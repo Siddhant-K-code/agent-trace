@@ -22,7 +22,8 @@ hooks stream them. For a session with lines here, its bodies then leave
 ``local_chain_ok`` out, and the ledger records the difference. For one with
 no lines here whose collector events all lack a ``seq``, hooks streamed them
 with the session's metadata, so push posts nothing and records the session
-as streamed.
+as streamed. A body claims a passed ``local_chain_ok`` only in a run whose
+counts read first found no event of the session, or no such session.
 
 The upload ledger, ``push-ledger.json`` in the trace store, records for each
 endpoint and session the confirmed ``seq`` and count, the tier and the
@@ -993,13 +994,13 @@ def _streamed_before(entry: dict | None) -> int:
     return (_count(entry.get(STREAMED_COUNT)) or 0) if entry else 0
 
 
-def _as_sent(plan: SessionPlan, streamed: int) -> SessionPlan:
-    """Return *plan* with the body push posts while the collector has *streamed* lines.
+def _as_sent(plan: SessionPlan, claims: bool) -> SessionPlan:
+    """Return *plan* with the body push posts: with local_chain_ok only when it *claims* a chain result.
 
-    Those are lines a hook streamed, which this machine never had, so while
-    there are any the body claims no chain result for the collector's copy.
+    While the collector may hold lines a hook streamed, which this machine
+    never had, the body claims no chain result for the collector's copy.
     """
-    if not streamed:
+    if claims:
         return plan
     return replace(plan, body={name: value for name, value in plan.body.items() if name != "local_chain_ok"})
 
@@ -1501,19 +1502,18 @@ class Uploader:
     # -- one session -----------------------------------------------------------
 
     def streamed_counts(self, session_id: str) -> tuple[int, int] | None:
-        """Read the counts before anything is sent; return them when some lines have no seq.
+        """Read the counts before anything is sent; return them, or None for no such session.
 
         A line with a seq is stored once, so when a collector has more events
         than its max_seq, at least the difference have none, as hooks stream
-        them. Any other answer it can count by, including no such session, is
-        None.
+        them.
         """
         found = self.counts(session_id, missing_ok=True)
         if found is None:
             return None
         # It reports the counts, so this run's check before a batch is done.
         self.counts_checked = True
-        return found if found[0] > found[1] else None
+        return found
 
     def upload(self, plan: SessionPlan, start_seq: int) -> tuple[int, int]:
         """Send the lines after *start_seq* and the metadata; return the collector's counts."""
@@ -1758,7 +1758,9 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
     rows = []
     for plan in plans(store, selection):
         entry = ledger_entry(ledger, settings.endpoint, plan.session_id) if settings.endpoint else None
-        plan = _as_sent(plan, _streamed_before(entry))
+        # As a run whose counts read first find nothing of the session: one
+        # that reads none first claims no passed chain.
+        plan = _as_sent(plan, not _streamed_before(entry) and (_reads_counts_first(plan, entry) or not plan.chain_ok))
         start = entry["confirmed_seq"] if entry else 0
         pending = [line for line in plan.lines if line.seq > start]
         posts = 2 if pending else 1
@@ -1831,7 +1833,16 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         record["earlier_rules"] = earlier
     record.update(tier=TIER_METADATA, sanitizer_version=METADATA_RULES_VERSION)
     try:
-        found = uploader.streamed_counts(plan.session_id) if _reads_counts_first(plan, entry) else None
+        first = _reads_counts_first(plan, entry)
+        found = uploader.streamed_counts(plan.session_id) if first else None
+        # Only a first read that found no event of the session, or no such
+        # session, shows that the collector holds no line this machine never
+        # had: streamed lines can hide in the counts next to lines with a seq,
+        # in seq gaps or behind lost lines, and a run that reads nothing first
+        # cannot see lines streamed since.
+        empty = first and (found is None or found[0] == 0)
+        if found is not None and found[0] <= found[1]:
+            found = None
         if found is not None and not plan.lines and found[1] == 0:
             # No event there has a seq: the hooks sent the session's metadata
             # with its lines, with or without --metadata-only, so push posts
@@ -1843,7 +1854,9 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
                 # least the events beyond max_seq, as a line with a seq is
                 # stored once.
                 streamed_before = record[STREAMED_COUNT] = found[0] - found[1]
-            plan = _as_sent(plan, streamed_before)
+            # A failed chain claims nothing, so it goes whenever no streamed
+            # line is known; a passed one only after such a first read.
+            plan = _as_sent(plan, not streamed_before and (empty or not plan.chain_ok))
             count, max_seq = uploader.upload(plan, start)
     except _SessionFailed as exc:
         record.update(status=SENDING, error=exc.code, updated_at=int(time.time()))

@@ -1510,7 +1510,13 @@ counted apart.
 result of [`verify`](#verify) on the full lines of `events.ndjson` as `push`
 read them, when it read at least one event line and knows of no streamed
 lines at the collector for the session (see below, and
-[Session fields](collector-contract.md#session-fields)). Nothing in the trace
+[Session fields](collector-contract.md#session-fields)). `true` goes only in
+a run whose counts read first found no event of the session, or no such
+session: counts with events there cannot tell a line the collector lost, or
+a gap in the file's `seq`, from a line the hooks streamed, and a run that
+goes on from confirmed lines reads no counts first. `false` goes whenever
+`push` knows of no streamed line. Leaving the field out does not clear a
+value the collector stored before. Nothing in the trace
 store changes: `push` reads it and writes only its own ledger.
 
 **How.** For each session, `push`:
@@ -1717,13 +1723,15 @@ The ledger gets `streamed_count` in two more ways:
   more events than the file, at least `streamed_count` more when the ledger
   has one: the ledger then records every event beyond the file's. When every
   streamed line hides, the difference is 0 or less, so the counts read first
-  find none, and that run still posts `local_chain_ok`, as in the next case.
+  find none streamed. They find events, though, so that run still leaves a
+  passed `local_chain_ok` out.
 - A session already uploaded gains streamed lines. `push` reads no counts
-  before it sends such a session, so the first run that sends it again still
-  posts `local_chain_ok`, and a collector that stores contract fields on
-  update may keep that value. When that run finds the file's `max_seq` and
-  more events than the file, the ledger records the difference as
-  `streamed_count`, and later runs leave `local_chain_ok` out.
+  before it sends such a session, so it cannot see them, and no run that
+  goes on from confirmed lines posts a passed `local_chain_ok`. A collector
+  that stores contract fields on update keeps the value it stored before.
+  When that run finds the file's `max_seq` and more events than the file,
+  the ledger records the difference as `streamed_count`, and later runs
+  leave `local_chain_ok` out whatever the chain result.
 
 `push` cannot tell how the hooks ran, so two cases mix the tiers:
 
@@ -1761,8 +1769,11 @@ leave, the values left out or replaced by field, and the sessions left out.
 It sends nothing, writes nothing, and works without a key. `--show` also
 prints each `POST /sessions` body and `POST /events` line as it would be
 sent, on your own terminal. For a session `push` would read the counts for
-first, the dry run cannot know whether the collector has streamed lines for
-it, and shows the metadata `push` posts when it has none.
+first, the dry run cannot know what the collector has for it, and shows the
+metadata `push` posts when it has no event of the session. For one with
+confirmed lines and no `streamed_count`, it shows the metadata without
+`local_chain_ok` unless the chain fails, as a run that goes on from those
+lines posts it.
 
 | Flag | Default | Description |
 |---|---|---|

@@ -1271,7 +1271,8 @@ class TestCollectorRoundTrip(StreamCase):
         # 2 events up to seq 3: the gap is a blank line here, not a line the
         # collector lacks a seq for. The difference is below 0, so the counts
         # read first find nothing streamed, in a run that fails and in one
-        # that uploads, and every body claims the chain result.
+        # that uploads. They find events, though, and a line streamed into the
+        # gap would give the same counts, so no body claims a passed chain.
         session_id = "seqgapnostream01"
         self.sent_with_a_seq_gap_then_last_get_failed(session_id)
         posted = len(self.collector.received)
@@ -1285,15 +1286,15 @@ class TestCollectorRoundTrip(StreamCase):
         code, out = self.push()
         self.assertEqual(code, 0, out)
         self.assertEqual(self.collector.requests[before], ("GET", f"/sessions/{session_id}"))
-        self.assertEqual(self.chain_claims(posted), (2, [True, True]))
+        self.assertEqual(self.chain_claims(posted), (2, []))
         self.assertIn(f"  {session_id}  uploaded: 2 events confirmed (2 sent in this run)\n", out)
         self.assertNotIn("streamed_count", self.ledger_entry(session_id))
 
     def test_lines_streamed_after_an_upload_are_learned_from_the_counts(self):
         # Uploaded first, streamed after: the ledger confirms lines, so push
-        # does not read the counts first, and that run claims a chain result.
-        # The collector has more events than the file, up to its max_seq, so
-        # the entry learns streamed_count, and later runs claim none.
+        # does not read the counts first, and that run claims no passed chain
+        # either. The collector has more events than the file, up to its
+        # max_seq, so the entry learns streamed_count, and later runs claim none.
         session_id = "uploadedthenstr1"
         self.record_locally(session_id)
         self.login_for(session_id)
@@ -1305,8 +1306,7 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertEqual(code, 1, out)
         self.assertIn(f"  {session_id}  not uploaded: the collector has 4 events up to seq 3, "
                       "and this machine has 3 up to seq 3\n", out)
-        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
-        self.assertEqual([body["local_chain_ok"] for body in bodies], [True, True])
+        self.assertEqual(self.chain_claims(posted), (2, []))
         entry = self.ledger_entry(session_id)
         self.assertEqual((entry["error"], entry["streamed_count"]), ("count_mismatch", 1))
         posted = len(self.collector.received)
@@ -1314,6 +1314,96 @@ class TestCollectorRoundTrip(StreamCase):
         bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
         self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (2, []))
         self.assertEqual(self.ledger_entry(session_id)["streamed_count"], 1)
+
+    def test_a_line_streamed_into_a_seq_gap_gets_no_chain_claim(self):
+        # One streamed line hides in the gap at seq 2: 3 events up to seq 3,
+        # so the counts read first show none beyond max_seq. They show events,
+        # though, so no body claims a passed chain, and the counts at the end
+        # learn the hidden line.
+        session_id = "seqgaphidden0001"
+        self.sent_with_a_seq_gap_then_last_get_failed(session_id)
+        self.stream(session_id, ("user-prompt",), 2)
+        self.assertEqual(self.stored(session_id), (3, 3))
+        before, posted = len(self.collector.requests), len(self.collector.received)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.collector.requests[before], ("GET", f"/sessions/{session_id}"))
+        self.assertEqual(self.chain_claims(posted), (2, []))
+        entry = self.ledger_entry(session_id)
+        self.assertEqual((entry["error"], entry["streamed_count"]), ("count_mismatch", 1))
+
+    def break_chain(self, session_id: str) -> None:
+        """Append a line whose prev_hash does not chain, so verify fails on this copy."""
+        path = self.traces / session_id / "events.ndjson"
+        last = json.loads(path.read_bytes().splitlines()[-1])
+        last.update(event_id="broken-1", prev_hash="0" * 64)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(last) + "\n")
+
+    def test_a_run_with_confirmed_lines_still_sends_a_broken_chain(self):
+        # The first run's counts read first find no such session, so it
+        # claims the chain. The next reads nothing first; a chain that fails
+        # claims nothing about lines this machine never had, so it goes.
+        session_id = "brokenchain00001"
+        self.record_locally(session_id)
+        self.login_for(session_id)
+        posted = len(self.collector.received)
+        self.assertEqual(self.push()[0], 0)
+        self.assertEqual(self.chain_claims(posted), (2, [True, True]))
+        self.break_chain(session_id)
+        before, posted = len(self.collector.requests), len(self.collector.received)
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.collector.requests[before], ("POST", "/sessions"))
+        self.assertEqual(self.chain_claims(posted), (2, [False, False]))
+
+    def test_counts_read_first_with_no_event_still_claim_the_chain(self):
+        # The first run posts the session and its batch fails: the collector
+        # holds the session with no event. The next run's counts read first
+        # find that, so no line there can be one this machine never had.
+        session_id = "postednoevents01"
+        self.record_locally(session_id)
+        self.login_for(session_id)
+        failed = push._SessionFailed("http_503", "the collector answered HTTP 503")
+        with mock.patch.object(push.Uploader, "post_events", side_effect=failed):
+            self.assertEqual(self.push()[0], 1)
+        self.assertEqual(self.stored(session_id), (0, 0))
+        before, posted = len(self.collector.requests), len(self.collector.received)
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.collector.requests[before], ("GET", f"/sessions/{session_id}"))
+        self.assertEqual(self.chain_claims(posted), (2, [True, True]))
+
+    def test_the_dry_run_shows_the_chain_a_run_sends(self):
+        session_id = "dryconfirmed0001"
+        self.record_locally(session_id)
+        self.login_for(session_id)
+        # Nothing confirmed: the dry run shows what a run sends when its
+        # counts read first find nothing of the session.
+        code, out = self.push("--dry-run", "--show")
+        self.assertEqual(code, 0, out)
+        self.assertIn('"local_chain_ok": true', out)
+        posted = len(self.collector.received)
+        self.assertEqual(self.push()[0], 0)
+        self.assertEqual(self.chain_claims(posted), (2, [True, True]))
+        # Confirmed lines and a new one: the run reads nothing first, and so
+        # claims no passed chain; the dry run shows the same body.
+        self.record_locally(session_id, events=("stop",))
+        code, out = self.push("--dry-run", "--show")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"--- {session_id}: POST /sessions\n", out)
+        self.assertNotIn("local_chain_ok", out)
+        posted = len(self.collector.received)
+        self.assertEqual(self.push()[0], 0)
+        self.assertEqual(self.chain_claims(posted), (2, []))
+        # A chain that does not verify goes as false in both.
+        self.break_chain(session_id)
+        code, out = self.push("--dry-run", "--show")
+        self.assertEqual(code, 0, out)
+        self.assertIn('"local_chain_ok": false', out)
+        posted = len(self.collector.received)
+        self.assertEqual(self.push()[0], 0)
+        self.assertEqual(self.chain_claims(posted), (2, [False, False]))
 
     def test_a_streamed_session_deleted_at_the_collector_is_not_uploaded_at_zero(self):
         session_id = "streamdeleted001"
