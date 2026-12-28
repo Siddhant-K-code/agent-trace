@@ -14,7 +14,7 @@ a branch name or a token in the command is not.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import parse_qsl, unquote
@@ -485,10 +485,14 @@ def _argument(arguments: Mapping[str, Any], *names: str) -> str:
     return ""
 
 
-def _agreed(*values: str) -> str:
-    """Return the value that all of *values* that are not empty have in common, or ""."""
-    given = {value for value in values if value}
-    return given.pop() if len(given) == 1 else ""
+def _agreed(values: Iterable[str], read: Callable[[str], str]) -> str:
+    """Return what all of *values* that are not empty name, as *read* gives it, or "".
+
+    It is "" when one of them names nothing or two name different things. GitHub
+    ignores the case of a repository, so names that differ only in case agree.
+    """
+    named = [read(value) for value in values if value]
+    return named[0] if named and all(named) and len({name.lower() for name in named}) == 1 else ""
 
 
 def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
@@ -508,10 +512,11 @@ def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
         owner, repo = _argument(arguments, "owner"), _argument(arguments, "repo")
         # Two spellings that differ do not say which pull request the call is for.
         repository = _agreed(
-            f"{owner}/{repo}" if owner or repo else "",
-            _argument(arguments, "repository_full_name"),
+            (f"{owner}/{repo}" if owner or repo else "", _argument(arguments, "repository_full_name")),
+            # OWNER/NAME: o/r/x is not HOST/OWNER/NAME here, as it can be after gh -R.
+            lambda name: _repository(name, "github") if _path(name).count("/") == 1 else "",
         )
-        number = _agreed(*(_argument(arguments, name) for name in ("pullNumber", "pull_number", "pr_number")))
+        number = _agreed((_argument(arguments, name) for name in ("pullNumber", "pull_number", "pr_number")), _number)
     return replace(
         action,
         repository=_repository(repository, action.forge),

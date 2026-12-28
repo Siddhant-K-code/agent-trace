@@ -314,8 +314,8 @@ Each one is in `facts.forge_actions`:
 | Field | Holds |
 |---|---|
 | `action`, `forge` | `approve` or `merge`, and `github` or `gitlab` |
-| `repository` | the repository, when the call names it: with `-R`, a URL, an API path or `GH_REPO=` before `gh`. Else empty, as for a shell variable, a GraphQL node ID or a numeric GitLab project ID. |
-| `number` | the number, when the call has it. Else empty, as for the pull request of the current branch, a branch name, a shell variable, a GraphQL node ID or a number that `xargs` reads. |
+| `repository` | the repository, when the call names it: with `-R`, a URL, an API path or `GH_REPO=` before `gh`. Else empty, as for a shell variable, a GraphQL node ID, a numeric GitLab project ID or an MCP call whose fields name two different ones. |
+| `number` | the number, when the call has it. Else empty, as for the pull request of the current branch, a branch name, a shell variable, a GraphQL node ID, a number that `xargs` reads or an MCP call whose fields name two different ones. |
 | `auto` | whether the merge waits for the checks: `--auto`, `--when-pipeline-succeeds`, `--auto-merge`, `enablePullRequestAutoMerge`, or `merge_when_pipeline_succeeds` or `auto_merge` in a GitLab request |
 | `admin` | whether it skips the requirements of the branch, with `--admin` |
 | `timestamp` | when the call was made |
