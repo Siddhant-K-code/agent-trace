@@ -16,6 +16,7 @@ on:
       - ".github/requirements/conformance.txt"
       - ".github/workflows/conformance.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
     paths: *paths
   workflow_dispatch:
@@ -24,12 +25,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: conformance-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   conformance:
     name: Compare with the recorded findings
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
