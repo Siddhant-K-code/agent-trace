@@ -3399,7 +3399,8 @@ takes `base_url`, `api_key` and `model` from its entry under `scorers`, and a
 missing or empty one from the same environment variables as [`optimize`](#optimize).
 
 The legacy `files_scoped` scorer measures the fraction of file operations inside
-`allowed_paths`. It counts `Read` and `View` calls and files named by edit tools
+`allowed_paths`. It counts direct file-read calls (`Read`, `View`, `read_file`,
+`file_read`, and `open_file`) and files named by edit tools
 such as `Write`, `Edit`, `MultiEdit` and `NotebookEdit`. Each file in an
 `apply_patch` call counts once. Only tool calls count. Searches such as
 `Grep`, shell commands and `FILE_WRITE` events are excluded. An empty list
