@@ -97,7 +97,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.153.0
+      - uses: Siddhant-K-code/agent-trace@v0.154.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
 ```
@@ -107,6 +107,8 @@ With the defaults, the Action reviews on every run and comments on `pull_request
 On GitLab, Azure Pipelines, Bitbucket Pipelines or Jenkins, `agent-strace review --junit FILE` writes the findings as a JUnit test report, and the job's exit code gates the merge. `--change-record FILE` also writes a JSON record of the change for change-management evidence. On GitLab, the [`agent-review` CI/CD component](docs/review.md#gitlab-component) adds the job. See [gate merges on any forge](docs/review.md#gate-merges-on-any-forge).
 
 No CI? Paste `agent-strace review --format markdown` into the pull request body. That is the author's own claim, so the Action is the stronger path. See the [pull request evidence workflow](docs/ai-agent-pr-evidence.md) and the [Action reference](docs/review.md#github-action).
+
+Have a PR URL and no session ID? [Find recorded approvals, merge attempts and reviewer replies](docs/review.md#investigate-a-github-pr) across the trace stores your team selects.
 
 ## What review checks
 

@@ -21,7 +21,7 @@ from urllib.parse import parse_qsl, unquote
 
 from .installed_packages import _unwrap
 from .masked_exit import _command_words, _skip_options, shell_script
-from .shell_split import is_break, segment_words, split_tokens
+from .shell_split import is_break, segment_words, simple_commands, split_tokens
 
 
 @dataclass(frozen=True)
@@ -445,11 +445,45 @@ def _body(script: str) -> str:
 _TOOL = re.compile(r"\b(?:gh|glab)\b")
 
 
-def shell_actions(command: str) -> list[ForgeAction]:
+def _github_com_target(words: Sequence[str], repository: str) -> bool:
+    """Check the raw gh target before the host-agnostic reader drops its host."""
+    if _tool(words) != "gh":
+        return False
+    group, pairs, read = _parse(words[1:], _REPO, 1)
+    api = group == ["api"]
+    if api:
+        plain, options, _ = _parse(words[1 + read:], _API)
+        if any(value.lower() != "github.com" for name, value in options if name == "--hostname"):
+            return False
+    else:
+        command, more, further = _parse(words[1 + read:], _REPO, 1)
+        known = _COMMANDS.get(("gh", *group, *command))
+        if not known:
+            return False
+        plain, options, _ = _parse(words[1 + read + further:], known[2])
+        repository = dict([*pairs, *more, *options]).get("--repo", repository)
+    if plain and "://" in plain[0]:
+        host = plain[0].partition("://")[2].partition("/")[0].lower()
+        if host != ("api.github.com" if api else "github.com"):
+            return False
+    if "://" in repository:
+        return repository.partition("://")[2].partition("/")[0].lower() == "github.com"
+    name = repository.strip("/")
+    return name.count("/") < 2 or name.partition("/")[0].lower() == "github.com"
+
+
+def shell_actions(command: str, *, github_com_only: bool = False) -> list[ForgeAction]:
     """Return each approval and merge that *command* submits, in order."""
     if not _TOOL.search(command):
         return []
     scripts = list(run_scripts(command))
+    # A shell assignment can also affect later or nested commands. Decline
+    # exact attribution when a non-public or dynamic host may be in scope.
+    if github_com_only and "GH_HOST=" in command and any(
+        word.startswith("GH_HOST=") and word.partition("=")[2].lower() != "github.com"
+        for script, _ in scripts for words in segment_words(script) for word in words
+    ):
+        return []
     # With two requests it is not known which one a body belongs to.
     sources = [script for script, commands in scripts for words, _ in commands if _has_body(words)]
     body = _body(sources[0]) if len(sources) == 1 else ""
@@ -457,8 +491,46 @@ def shell_actions(command: str) -> list[ForgeAction]:
         action
         for _, commands in scripts
         for words, repository in commands
+        if not github_com_only or _github_com_target(words, repository)
         for action in _command_actions(words, repository, body)
     ))
+
+
+_REPO_ASSIGNMENT = re.compile(
+    r"(?:export[ \t]+(?P<export>[a-zA-Z_]\w*)=[\w./:@+=-]*[ \t]*[;\n][ \t\n]*)?"
+    r"""(?P<name>[a-zA-Z_]\w*)=(?P<quote>['"]?)(?P<repo>[\w.-]+/[\w.-]+)(?P=quote)[ \t]*[;\n][ \t\n]*"""
+    r"(?P<call>gh[ \t]+pr[ \t]+(?:merge|review)[ \t]+[^;\n]+)", re.ASCII,
+)
+
+
+def literal_repository(command: str, action: ForgeAction) -> str:
+    """Return a lead from ``R=owner/repo; gh pr merge 17 -R "$R"``, never a verified target."""
+    if action.forge != "github" or action.repository or not action.number:
+        return ""
+    script = command.strip(" \t\n")
+    match = _REPO_ASSIGNMENT.match(script)
+    if not match or not _REPOSITORY["github"].fullmatch(match["repo"]):
+        return ""
+    if match["name"] == match["export"] or "IFS" in (match["export"], match["name"]):
+        return ""
+    if not simple_commands(script) or shell_actions(script[match.end():]):
+        return ""
+    # Check raw words: shell tokenization makes '$R' and \$R look like $R.
+    name = match["name"]
+    references = {f"${name}", "${" + name + "}"}
+    references |= {f'"{ref}"' for ref in references}
+    words = re.split(r"[ \t]+", match["call"].rstrip(" \t"))
+    if any(
+        word.removeprefix("--repo=") not in references and not re.fullmatch(r"[\w./=-]+", word, re.ASCII)
+        for word in words
+    ):
+        return ""
+    if _command_actions(words, "", "") != [action]:
+        return ""
+    options = _GH_MERGE if action.action == "merge" else _GH_REVIEW
+    _, pairs, _ = _parse(words[3:], options)
+    repos = [value for key, value in pairs if key == "--repo"]
+    return match["repo"] if len(repos) == 1 and repos[0] in references else ""
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +557,26 @@ def _argument(arguments: Mapping[str, Any], *names: str) -> str:
     return ""
 
 
+def _github_target(arguments: Mapping[str, Any]) -> tuple[str, str]:
+    """Keep each part of the target only when its supplied spellings agree."""
+    owner, repo = _argument(arguments, "owner"), _argument(arguments, "repo")
+    repository = f"{owner}/{repo}"
+    if "repository_full_name" in arguments:
+        repository = _argument(arguments, "repository_full_name")
+        full_owner, _, full_repo = repository.partition("/")
+        if ("owner" in arguments and owner.lower() != full_owner.lower()) or (
+            "repo" in arguments and repo.lower() != full_repo.lower()
+        ):
+            repository = ""
+    # These fields name OWNER/REPO directly. Do not interpret an extra component as a host.
+    if not _REPOSITORY["github"].fullmatch(repository):
+        repository = ""
+    numbers = {
+        _argument(arguments, key) for key in ("pullNumber", "pull_number", "pr_number") if key in arguments
+    }
+    return repository, numbers.pop() if len(numbers) == 1 else ""
+
+
 def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
     """Return the approval or merge that a call of an MCP tool submits, or None.
 
@@ -499,8 +591,7 @@ def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
     else:
         if action.action == "approve" and _argument(arguments, "event").upper() != "APPROVE":
             return None
-        repository = f"{_argument(arguments, 'owner')}/{_argument(arguments, 'repo')}"
-        number = _argument(arguments, "pullNumber", "pull_number")
+        repository, number = _github_target(arguments)
     return replace(
         action,
         repository=_repository(repository, action.forge),
@@ -509,4 +600,4 @@ def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
     )
 
 
-__all__ = ["ForgeAction", "has_repeater", "mcp_action", "run_scripts", "shell_actions"]
+__all__ = ["ForgeAction", "has_repeater", "literal_repository", "mcp_action", "run_scripts", "shell_actions"]

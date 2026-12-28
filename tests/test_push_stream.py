@@ -56,7 +56,10 @@ SEQUENCE = (
 )
 # The event types those hooks record. llm_request, file_read and decision
 # come from other recorders.
-HOOK_EVENT_TYPES = frozenset(EventType) - {EventType.LLM_REQUEST, EventType.FILE_READ, EventType.DECISION}
+# A background OpenCode completion requires a shell launch, absent from SEQUENCE.
+HOOK_EVENT_TYPES = frozenset(EventType) - {
+    EventType.LLM_REQUEST, EventType.FILE_READ, EventType.DECISION, EventType.SHELL_COMPLETION,
+}
 # Providers whose subagent is a session of its own, named by agent_id.
 CHILD_SESSION_PROVIDERS = frozenset({"copilot", "opencode"})
 HOOK_SETTINGS = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "agent-strace hook stop"}]}]}}
@@ -421,7 +424,25 @@ class TestStreamedLineIsPushsLine(StreamCase):
             with self.assertRaises(SystemExit):
                 hooks.hook_main(["no-such-event"])
         valid = errors.getvalue().split("Valid events: ", 1)[1].strip().split(", ")
-        self.assertEqual(sorted(valid), sorted(set(SEQUENCE)))
+        self.assertEqual(sorted(valid), sorted(set(SEQUENCE) | {"shell-completion"}))
+
+    def test_opencode_shell_receipt_streams_only_its_lifecycle(self):
+        wire = Wire(self)
+        args = ["--provider", "opencode", "--metadata-only"]
+        shared = {"session_id": "stream-shell-001", "cwd": str(self.cwd)}
+        with wire.installed():
+            self.hook([*args, "session-start"], shared)
+            self.hook([*args, "shell-completion"], {
+                **shared, "shell_id": "job123", "state": "completed", "completed_ms": 1234000,
+                "exit_code": 0, "output": MARKER,
+            })
+        sent = json.loads(wire.lines[-1])
+        self.assertEqual(sent["event_type"], "shell_completion")
+        self.assertEqual(sent["data"]["exit_code"], 0)
+        self.assertEqual(sent["data"]["completed_at"], 1234)
+        self.assertRegex(sent["data"]["opencode_shell_ref"], "^[0-9a-f]{24}$")
+        self.assertNotIn("job123", wire.lines[-1])
+        self.assertNotIn(MARKER, wire.lines[-1])
 
     def test_a_negative_duration_is_dropped_as_push_drops_it(self):
         store = TraceStore(self.traces, redact=True)

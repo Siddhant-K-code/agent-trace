@@ -26,6 +26,8 @@ from agent_trace.evidence_health import assess_evidence_health
 from agent_trace.health import assess_session, load_capture_matrix
 from agent_trace.hooks import _PROVIDER_ENV, hook_main
 from agent_trace.models import EventType
+from agent_trace.opencode_shell import shell_evidence
+from agent_trace.reviewability import Threshold, _Session, assess_validation
 from agent_trace.store import TraceStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +81,66 @@ class _HookTest(unittest.TestCase):
 
 
 class TestOpenCodeHooks(_HookTest):
+    def test_shell_metadata_only_and_unmatched_notices(self):
+        self.dispatch("session-start", PARENT)
+
+        def send(event, **fields):
+            data = {"session_id": PARENT, "cwd": str(self.tmp), **fields}
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(data))):
+                hook_main(["--provider", "opencode", "--metadata-only", event])
+
+        send("pre-tool", tool_name="shell", tool_use_id="a", tool_input={"command": "private-command"},
+             shell_launch_ms=1000)
+        send("post-tool", tool_name="shell", tool_use_id="a", background_shell=True, shell_id="private-id",
+             tool_response="private-output")
+        for sid in ("other", "", "private-id"):
+            send("shell-completion", shell_id=sid, state="cancelled", completed_ms=2000, output="private-notice")
+        events = self.events(PARENT)
+        self.assertEqual(len(events), 4)
+        self.assertNotIn("private-", "".join(event.to_json() for event in events))
+        job = shell_evidence(events)[1]
+        self.assertEqual(job.outcome[0], "unknown")
+        self.assertEqual(job.facts["status"], "cancelled")
+        self.assertEqual(events[-1].parent_id, events[1].event_id)
+        session = _Session(local(PARENT), "branch", self.store().load_meta(local(PARENT)), events, "opencode", None)
+        facts = assess_validation([session]).facts
+        self.assertEqual(facts["runs"], [])
+        self.assertEqual(facts["background_shells"][0]["status"], "cancelled")
+
+    def test_unclassified_job_does_not_turn_into_a_validation_pass(self):
+        self.dispatch("session-start", PARENT)
+        self.dispatch("pre-tool", PARENT, tool_name="shell", tool_use_id="a", shell_launch_ms=1000,
+                      tool_input={"command": "make project-specific"})
+        self.dispatch("post-tool", PARENT, tool_name="shell", tool_use_id="a", background_shell=True,
+                      shell_id="s1", tool_response="launch acknowledged")
+        sid = local(PARENT)
+        session = _Session(sid, "branch", self.store().load_meta(sid), self.events(PARENT), "opencode", None)
+        prior = assess_validation([session])
+        self.dispatch("shell-completion", PARENT, shell_id="s1", state="completed", completed_ms=3000, exit_code=0)
+        session.events = self.events(PARENT)
+        finding = assess_validation([session])
+        self.assertEqual((finding.status, finding.confidence), ("missing", "medium"))
+        self.assertEqual(Threshold().fails(finding), Threshold().fails(prior))
+        self.assertTrue(Threshold().fails(finding))
+        self.assertEqual(finding.facts["runs"], [])
+        self.assertEqual(finding.facts["background_shells"][0]["exit_code"], 0)
+        self.assertNotIn("project-specific", json.dumps(finding.facts))
+
+    def test_shell_without_a_reference_or_receipt_is_not_a_pass(self):
+        self.dispatch("session-start", PARENT)
+        for call, ref in (("one", None), ("two", "job2")):
+            common = dict(tool_name="shell", tool_use_id=call)
+            self.dispatch("pre-tool", PARENT, tool_input={"command": "pytest"}, **common)
+            self.dispatch("post-tool", PARENT, background_shell=True, shell_id=ref,
+                          tool_response="Exit code 0", **common)
+        self.dispatch("session-end", PARENT, last_assistant_message="Tests passed")
+        events = self.events(PARENT)
+        session = _Session(local(PARENT), "branch", self.store().load_meta(local(PARENT)), events, "opencode", None)
+        runs = assess_validation([session]).facts["runs"]
+        self.assertEqual([r["outcome"] for r in runs], ["unknown", "unknown"])
+        self.assertIn("no usable job reference", runs[0]["background_shell"]["reason"])
+        self.assertIn("completion not recorded", runs[1]["background_shell"]["reason"])
+
     def test_runs_end_and_resume_one_session(self):
         self.dispatch("session-start", PARENT, source="startup")
         self.dispatch("user-prompt", PARENT, prompt="list files")
@@ -383,6 +445,38 @@ _HARNESS = textwrap.dedent(
     const after = (sessionID, tool, id, input, extra) => hooks["execute.after"]({ sessionID, tool, id, input, ...extra })
 
     const stop = await plugin.setup(ctx)
+    if (process.env.TEST_SHELL_EVENTS) {
+      // The 2.6.7 tool result and session.synthetic metadata. No job is executed.
+      const input = { command: "pytest" }
+      for (const id of ["one", "two"]) {
+        before(PARENT, "shell", id, input)
+        after(PARENT, "shell", id, input, {
+          status: "completed",
+          result: {
+            ...(id === "one" ? { metadata: { status: "running", shellID: id } } : { output: { shellID: id } }),
+            content: "launch acknowledged",
+          },
+        })
+      }
+      await settle(5)
+      emit("session.execution.succeeded", { sessionID: PARENT })
+      await settle(6)
+      const notice = (id, exit) => ({
+        sessionID: PARENT, text: "private-job-output", description: "private-command",
+        metadata: { source: "shell", jobID: id, shellID: id, state: "completed", exit },
+      })
+      const now = Date.now()
+      emit("session.synthetic", { sessionID: PARENT, text: "exit 0" })
+      emit("session.synthetic", notice("two", 1), now)
+      emit("session.execution.started", { sessionID: PARENT })
+      await settle(8)
+      emit("session.synthetic", notice("two", 1), now)
+      emit("session.synthetic", notice("one", 0))
+      emit("session.execution.succeeded", { sessionID: PARENT })
+      await settle(11)
+      stop()
+      process.exit(0)
+    }
     prompt(PARENT, "hello")
     emit("session.execution.started", { sessionID: PARENT })
     before(PARENT, "subagent", "call_1", { agent: "explore", prompt: "look" })
@@ -634,6 +728,38 @@ class TestOpenCodePlugin(unittest.TestCase):
             self.assertTrue(reply.data["text"].endswith(" END"))
             self.assertIsNotNone(store.load_meta(local(PARENT)).ended_at)
             self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_background_shell_across_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            repo = tmp / "repo"
+            (repo / ".git").mkdir(parents=True)
+            log, plugin, harness, env = self._setup(tmp, _HARNESS)
+            proc = subprocess.run(
+                ["node", str(harness), plugin.as_uri(), str(repo), "", "", str(log)],
+                env={**env, "TEST_SHELL_EVENTS": "1"}, capture_output=True, text=True, timeout=90,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("agent-trace:", proc.stderr)
+            store = TraceStore(repo / ".agent-traces")
+            sid = local(PARENT)
+            events = store.load_events(sid)
+            self.assertNotIn("private-", "".join(e.to_json() for e in events))
+            self.assertEqual(sum(e.event_type == EventType.SHELL_COMPLETION for e in events), 2)
+            self.assertEqual([e.data["result"] for e in events if e.event_type == EventType.TOOL_RESULT],
+                             ["launch acknowledged"] * 2)
+            jobs = shell_evidence(events)
+            self.assertEqual(jobs[1].outcome, ("passed", 0, ""))
+            self.assertEqual(jobs[3].outcome[:2], ("failed", 1))
+            self.assertLess(jobs[3].completion_index, jobs[1].completion_index)
+            cutoff = jobs[1].facts["completed_at"]
+            self.assertEqual(shell_evidence(events, before=cutoff)[1].outcome[0], "unknown")
+            session = _Session(sid, "branch", store.load_meta(sid), events, "opencode", None)
+            validation = assess_validation([session])
+            self.assertEqual([r["outcome"] for r in validation.facts["runs"]], ["failed", "passed"])
+            self.assertEqual(validation.facts["latest"][0]["background_shell"], jobs[1].facts)
+            health = assess_evidence_health(events, provider="opencode")
+            self.assertNotIn("events_after_session_end", [r.code for r in health.reasons])
 
     def test_records_runs_subagents_and_failures(self):
         with tempfile.TemporaryDirectory() as tmp:

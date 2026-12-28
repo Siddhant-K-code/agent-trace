@@ -140,6 +140,25 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--junit FILE] [--change-record FILE] [--approvals]
                     [--pr-artifact]
 ```
+A separate, read-only mode [investigates one GitHub PR](review.md#investigate-a-github-pr).
+
+```
+agent-strace review --pr URL [--pr-store DIR ...] [--pr-metadata FILE] [--format text|json]
+```
+
+| Option | Behavior |
+|---|---|
+| `--pr` | GitHub.com pull request URL or `OWNER/REPO#NUMBER`. Search tool calls, independently of the checkout, branch and changed files. |
+| `--pr-store DIR` | Repeat once per local store. The supplied list replaces the default store. Without it, use the global `--trace-dir`, `AGENT_TRACE_DIR` or the current directory's `.agent-traces`, in that order. The configured workspace still applies. |
+| `--pr-metadata FILE` | Read up to 64 KiB of GitHub CLI JSON from a file or `-` for stdin. Supply `url` and `headRefOid`. Include `mergedAt` and `mergeCommit` to compare times and merge IDs. A different PR or malformed metadata fails the lookup. |
+| `--format` | `text` (default) or `json`. Store numbers follow the selection order. Summaries omit commands, prompts, paths and response bodies. Treat the returned identifiers as internal. |
+
+This mode makes no network requests, sends no telemetry and writes no trace
+files. Run it separately from grading, approval checks and publication. Exit
+0 means the selected stores were read, even for zero matches. Exit 1 means
+incomplete coverage. Check each store's `status`, `read` and `skipped` counts.
+Exit 2 signals invalid arguments or metadata.
+
 Report what the linked sessions can show a PR reviewer: rationale, scope,
 validation, stewardship, and evidence health. Each finding has a status
 (`present`, `partial`, `missing`, `inconclusive`), a confidence (`high`,
@@ -540,7 +559,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.153.0
+  - uses: Siddhant-K-code/agent-trace@v0.154.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -2740,9 +2759,11 @@ session outside the window. That line is
 
 ### `inspect`
 ```
-agent-strace inspect <session-id>
+agent-strace inspect <session-id> [--event ID]
 ```
-Dump full session as JSON (meta + events).
+Dump the full session as JSON (meta and events). With `--event`, read just
+one event by exact ID. Missing or duplicate IDs fail. The event can include
+sensitive text. Use this locally on a trusted terminal.
 
 ### `tree`
 ```
