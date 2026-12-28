@@ -605,24 +605,29 @@ class CollectorContractTest(_FixtureRunner, unittest.TestCase):
         ignored, and fails on any. Where the filters make one an error, the
         step fails where it is raised instead.
 
-        start_server swaps sys.stderr for a buffer, so a warning shown there
-        would be lost: record them instead, and show any other warning again.
+        start_server swaps sys.stderr for a buffer until the test's cleanups
+        run, so a warning shown during the run would be lost. The run records
+        every other warning too, and shows it once stderr is back.
         """
         with warnings.catch_warnings(record=True) as caught:
+            # Cleanups run last first, so this one runs after start_server's.
+            self.addCleanup(_show_other_warnings, caught)
             if not contract_warnings_raise():
                 warnings.simplefilter("always", ContractWarning)
             self.run_fixture(fixture)
-        found = []
-        for warning in caught:
-            if issubclass(warning.category, ContractWarning):
-                found.append(str(warning.message))
-            else:
-                warnings.warn_explicit(
-                    warning.message, warning.category, warning.filename, warning.lineno,
-                    source=warning.source,
-                )
+        found = [str(w.message) for w in caught if issubclass(w.category, ContractWarning)]
         if found:
             self.fail("agent-strace server gave a ContractWarning:\n" + "\n".join(found))
+
+
+def _show_other_warnings(caught: list) -> None:
+    """Show each recorded warning in *caught* that is not a ContractWarning."""
+    for warning in caught:
+        if not issubclass(warning.category, ContractWarning):
+            warnings.warn_explicit(
+                warning.message, warning.category, warning.filename, warning.lineno,
+                source=warning.source,
+            )
 
 
 class SignInContractTest(_FixtureRunner, unittest.TestCase):
@@ -2791,15 +2796,24 @@ class TestReadBackRule(unittest.TestCase):
         )
         self.assertEqual((result.stdout, result.stderr), ("an error\n", ""))
 
-    def test_the_server_run_shows_other_warnings_again(self):
-        case = CollectorContractTest("test_health")
+    def test_the_server_run_shows_other_warnings_on_stderr(self):
+        # A real run: start_server swaps sys.stderr for a buffer until the
+        # test's cleanups, so a warning shown during the run would be lost.
+        real_send = send
 
-        def run_fixture(fixture):
+        def warn_then_send(*args, **kwargs):
             warnings.warn("not a contract warning", RuntimeWarning)
+            return real_send(*args, **kwargs)
 
-        with mock.patch.object(case, "run_fixture", run_fixture), \
-                self.assertWarnsRegex(RuntimeWarning, "^not a contract warning$"):
-            case.run_server_fixture({})
+        case = CollectorContractTest("test_health")
+        result = unittest.TestResult()
+        stderr = io.StringIO()
+        with mock.patch(f"{__name__}.send", warn_then_send), mock.patch("sys.stderr", stderr), \
+                warnings.catch_warnings():
+            warnings.simplefilter("default")
+            case.run(result)
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+        self.assertIn("RuntimeWarning: not a contract warning", stderr.getvalue())
 
     def test_only_a_whole_line_passes(self):
         server = HTTPServer(("127.0.0.1", 0), _NdjsonStub)
