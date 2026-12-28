@@ -226,9 +226,10 @@ Of those, this collector refuses a bad `tenant_id`, a line without
 `event_type`, and on a create the name `_unknown_fields`. That create gets
 400 `_unknown_fields is a reserved key`. It measures a `tenant_id` after
 trimming white space from both ends, as Python's `str.strip()` does, and
-stores the trimmed value. It refuses one that is then empty, more than 256
-characters long or holding a character of Unicode category Cc, so
-`"x" * 256 + " "` is stored as 256 characters and `"\tteam\t"` as `team`.
+stores the trimmed value. It refuses one that is then empty, has more than
+256 Unicode code points or holds a character of Unicode category Cc, so
+`"x" * 256 + " "` is stored as 256 Unicode code points and `"\tteam\t"` as
+`team`.
 This applies to a session's `tenant_id` and to a line's. It stores the rest: it keeps the last value of
 a repeated name, treats any other top-level name that starts with `_`, and
 one that differs from a field only in letter case, such as `TENANT_ID`, as a
@@ -306,7 +307,7 @@ lists them in `refused`, as the
 | has a `timestamp` that is not a Unix time in seconds | `invalid_timestamp` |
 | has a `seq` that is not a JSON integer from 1 to 2^53 - 1, such as `0`, `2.0` or `"1"` | `invalid_seq` |
 | has a `tenant_id` other than its session's | `tenant_mismatch` |
-| has no `event_type` or an unknown one, nests more than 128 levels, or has a `tenant_id` that is not a string, is only white space, is over 256 characters or holds a control character | `invalid_event` |
+| has no `event_type` or an unknown one, nests more than 128 levels, or has a `tenant_id` that is not a string, is only white space, has more than 256 Unicode code points or holds a character of Unicode category Cc | `invalid_event` |
 | is for a session that `agent-strace tenant delete` erased, or whose directory or `meta.json` is a symlink | `invalid_event` |
 | is for a session whose stored files cannot be read, such as an `events.ndjson` with bytes that are not UTF-8, or a corrupt `meta.json` when the line has a `tenant_id` | `session_unreadable` |
 | could not be written, such as to a read-only storage directory | `internal_error` |
