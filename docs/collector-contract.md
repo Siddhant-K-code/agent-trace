@@ -792,9 +792,9 @@ To run a fixture:
       without one trailing `/`, is JSON that names no member twice in any
       object, whether or not the step gives `json`. Any other
       `application/json` answer that repeats a name, or is not JSON, gets a
-      warning, not a failure; the other checks still apply.
-      `GET /sessions/<id>/events` answers NDJSON, whose lines the check above
-      covers, so a JSON answer there only warns.
+      warning, not a failure, though the step's other checks still apply.
+      So does a JSON answer to `GET /sessions/<id>/events`, which answers
+      NDJSON whose lines the check above covers.
     - With `"status_only": true`, check only `status` and skip steps 4 and 5. The
       step tests a framing error or a size limit that the receiver's HTTP
       stack may refuse in its own format (see [Transport](#transport)); a reply with the envelope
@@ -909,11 +909,11 @@ In this runner, a warning from step 3 above is a Python warning of class
 `ContractWarning`, a `UserWarning` defined in that file. Its text names the
 fixture, the step and the request, such as `get-session-not-found step 1:
 GET /sessions/contract-missing: a JSON answer repeats a name: ...`. By
-default a warning never fails a step. The `agent-strace server` run records
-them, even where warnings are ignored, and fails if it gets one, since that
-server names each member once in every JSON answer. A run that does not
-record them shows them as Python shows any warning: unittest prints each
-one on stderr, and the run still passes.
+default a warning never fails a step, though the step's other checks still
+apply. The `agent-strace server` run records them, even where warnings are
+ignored, and fails if it gets one, since that server names each member once
+in every JSON answer. A run that does not record them shows them as Python
+shows any warning: unittest prints each one on stderr.
 
 To make them errors, put both `tests` and `src` on `PYTHONPATH`. Python
 reads `-W` before it adds site-packages to its path, so the class, and the

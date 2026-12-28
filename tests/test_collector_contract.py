@@ -2104,10 +2104,11 @@ class TestOptionalRefusals(unittest.TestCase):
             " `ContractWarning`, a `UserWarning` defined in that file. Its text names the fixture,"
             " the step and the request, such as `get-session-not-found step 1: GET"
             " /sessions/contract-missing: a JSON answer repeats a name: ...`. By default a warning"
-            " never fails a step. The `agent-strace server` run records them, even where warnings"
-            " are ignored, and fails if it gets one, since that server names each member once in"
-            " every JSON answer. A run that does not record them shows them as Python shows any"
-            " warning: unittest prints each one on stderr, and the run still passes.",
+            " never fails a step, though the step's other checks still apply. The `agent-strace"
+            " server` run records them, even where warnings are ignored, and fails if it gets one,"
+            " since that server names each member once in every JSON answer. A run that does not"
+            " record them shows them as Python shows any warning: unittest prints each one on"
+            " stderr.",
             "To make them errors, put both `tests` and `src` on `PYTHONPATH`. Python reads `-W`"
             " before it adds site-packages to its path, so the class, and the `agent_trace` package"
             " it imports, must come from there, even after `pip install -e .`. A step then fails"
@@ -2122,7 +2123,8 @@ class TestOptionalRefusals(unittest.TestCase):
         readme = " ".join((FIXTURE_DIR.parent / "README.md").read_text(encoding="utf-8").split())
         self.assertIn(
             "A JSON answer other than a session read that repeats a name, or is not JSON, gives a"
-            " `ContractWarning` there, not a failure;", readme,
+            " `ContractWarning` there, not a failure, though the step's other checks still apply;",
+            readme,
         )
         self.assertTrue(issubclass(ContractWarning, UserWarning))
 
@@ -2213,9 +2215,9 @@ class TestOptionalRefusals(unittest.TestCase):
             "- A `200` answer to `GET /sessions` or `GET /sessions/<id>`, with or without one"
             " trailing `/`, is JSON that names no member twice in any object, whether or not the"
             " step gives `json`. Any other `application/json` answer that repeats a name, or is not"
-            " JSON, gets a warning, not a failure; the other checks still apply."
-            " `GET /sessions/<id>/events` answers NDJSON, whose lines the check above covers, so a"
-            " JSON answer there only warns.",
+            " JSON, gets a warning, not a failure, though the step's other checks still apply. So"
+            " does a JSON answer to `GET /sessions/<id>/events`, which answers NDJSON whose lines"
+            " the check above covers.",
             "| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse),"
             " sorted and fixed for version 1:",
         ):
@@ -2651,7 +2653,8 @@ class _JsonStub(BaseHTTPRequestHandler):
 
 class TestReadBackRule(unittest.TestCase):
     """The runner checks that every NDJSON line reads back whole, and that a session read
-    names each member once; any other JSON answer only warns."""
+    names each member once. Any other JSON answer gets a warning, not a failure, though the
+    step's other checks still apply."""
 
     def test_only_a_session_read_fails_on_a_repeated_name(self):
         server = HTTPServer(("127.0.0.1", 0), _JsonStub)
