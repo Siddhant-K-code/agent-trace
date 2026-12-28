@@ -1508,8 +1508,15 @@ counted apart.
 
 `push` adds `upload_tier: "metadata"` to the session, and `local_chain_ok`, the
 result of [`verify`](#verify) on the full lines of `events.ndjson` as `push`
-read them (see
-[Session fields](collector-contract.md#session-fields)). Nothing in the trace
+read them, when it read at least one event line and knows of no streamed
+lines at the collector for the session (see below, and
+[Session fields](collector-contract.md#session-fields)). `true` goes only in
+a run whose counts read first found no event of the session, or no such
+session: counts with events there cannot tell a line the collector lost, or
+a gap in the file's `seq`, from a line the hooks streamed, and a run that
+goes on from confirmed lines reads no counts first. `false` goes whenever
+`push` knows of no streamed line. Leaving the field out does not clear a
+value the collector stored before. Nothing in the trace
 store changes: `push` reads it and writes only its own ledger.
 
 **How.** For each session, `push`:
@@ -1524,8 +1531,21 @@ store changes: `push` reads it and writes only its own ledger.
 4. reads `GET /sessions/<id>`, and marks the session `uploaded` in the ledger
    only when `event_count` and `max_seq` equal the local file's.
 
-Before the first batch of a run, `push` reads `GET /sessions/<id>` and stops
-when the collector does not report `event_count` and `max_seq`: such a
+A session starts with `GET /sessions/<id>` when it has no event lines here,
+or when the ledger has confirmed no line of it and has no `streamed_count` for
+it: a new session, or one whose runs all failed. A line with a `seq` is
+stored once, so when the collector has more events than its `max_seq`, at
+least the difference have no `seq`, as the hooks stream them. For a session
+with event lines here, its bodies then leave `local_chain_ok` out (see
+below). For one with none, when no event there has a `seq` (a `max_seq` of
+`0`), the hooks streamed them all, and `push` posts nothing. A 404, or other
+counts, lead to the steps above. Any other answer fails the session, or
+stops the run, as it would for the other requests, before anything is
+posted.
+
+Before the first batch of a run, `push` reads `GET /sessions/<id>`, unless a
+read first in that run already showed the counts, and stops when the
+collector does not report `event_count` and `max_seq`: such a
 collector predates storing each (`session_id`, `seq`) once, so a batch sent
 again could be stored twice. A session that is uploaded, with no new line
 and the same metadata, sends nothing. While its `events.ndjson` keeps the size
@@ -1580,11 +1600,11 @@ keeps the confirmed `seq` for each endpoint and session;
   answered HTTP 403 to every session in this run, so this machine's key may
   not be allowed to send to it.` only when at least one session got a 403,
   every session `push` tried to send got one, and no session was uploaded,
-  up to date, left out (in a project not turned on in `push.json`, one
-  `push` cannot read, or one the collector contract says a client does not
-  send, such as one whose ID or `tenant_id` the contract does not accept)
-  or held back (sent with another tier, or with metadata rules this version
-  does not use).
+  up to date, streamed (see below), left out (in a project not turned on in
+  `push.json`, one `push` cannot read, or one the collector contract says a
+  client does not send, such as one whose ID or `tenant_id` the contract
+  does not accept) or held back (sent with another tier, or with metadata
+  rules this version does not use).
 
 One session that fails does not stop the others. A failed session stays
 `sending` in the ledger with its error code, and the next run sends it again.
@@ -1643,7 +1663,8 @@ does a saved endpoint that `login --endpoint` would not take, such as one
 over 2048 characters.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
-streaming. Without a key in `push.json` it makes no network request, and a
+streaming. Hooks run with `--metadata-only` stream with these rules: see
+[`hook`](#hook). Without a key in `push.json`, `push` makes no network request, and a
 key shorter than 16 characters stops it the same way: `push` does not send
 one, so get a longer key from the collector, then run `login` again. Text from
 the collector that `push` shows is one line of at most 200 characters, with
@@ -1655,16 +1676,104 @@ follows a redirect, sends `Agent-Strace-Contract: 1`, and uses no proxy for an
 
 `agent-strace server` stores the [contract session
 fields](collector-contract.md#what-agent-strace-server-implements) only when it
-creates a session, so it keeps `local_chain_ok` from the first upload. Lines
-the hooks stream to the same collector with `AGENT_STRACE_ENDPOINT` have no
-`seq`, so a session with both is never confirmed: its count is higher.
+creates a session, so it keeps `local_chain_ok` from the first upload.
+
+**After the hooks streamed a session.** Lines the hooks stream to the same
+collector with `AGENT_STRACE_ENDPOINT` have no `seq`, and a hook that streams
+writes no event lines, so `push` has none of them to send or to confirm the
+collector's copy by. For a session with no event lines here, `push` reads
+`GET /sessions/<id>` first. When the collector has events with a `max_seq` of
+`0`, `push` posts nothing: the hooks sent the session's metadata with its
+lines, and `push` cannot tell whether they ran with `--metadata-only`, so it
+does not post its own metadata, with `upload_tier: "metadata"`, over theirs.
+It names the session (`streamed, not confirmable: the collector has 8 events
+without seq, and this machine has none`) and counts it in the `Done:` line as
+streamed. It is not a failure. The ledger records it as `uploaded`, with the
+collector's count in `streamed_count`, so later runs send no request for it
+and count it as streamed again, until the metadata `push` sends for it
+changes or `events.ndjson` gains an event line. A change that adds neither
+sends nothing: a blank line in `events.ndjson`, or a field `push` leaves out,
+such as `command`, changing in `meta.json`. After a change that does, `push`
+reads its counts once more.
+
+While the ledger has `streamed_count` for a session, the collector holds
+lines this machine never had, so `push` posts the session's metadata without
+`local_chain_ok`. A session with local event lines that the collector also
+has streamed lines for is never confirmed: its count is higher, and it is not
+uploaded. When the counts at the end of a run have the local file's
+`max_seq` and at least `streamed_count` more events than the file, the
+streamed lines explain the difference, and the ledger sets `streamed_count`
+to the events beyond the file's: the count it had, or more, when lines were
+streamed since or hid in the file's `seq` gaps (see below). So later runs
+still leave `local_chain_ok` out, and check for lost lines against every
+streamed line those counts showed. A run in which a request fails keeps
+`streamed_count`, since `push` then has no counts to go by.
+
+The ledger gets `streamed_count` in two more ways:
+
+- The collector has lines without `seq` for a session the ledger has
+  confirmed no line of: the hooks streamed lines before this machine had
+  any, with no `push` in between, or after a run whose last `GET` failed,
+  or with an older `push` in between. When the counts read first show more
+  events than `max_seq`, every body of that run leaves `local_chain_ok` out,
+  and the ledger records the difference from that run, which a failed
+  request keeps. The difference is a lower bound: a file with blank lines
+  has gaps in its `seq`, and streamed lines can hide in them. Hidden lines
+  are learned at the end of a run whose counts have the file's `max_seq` and
+  more events than the file, at least `streamed_count` more when the ledger
+  has one: the ledger then records every event beyond the file's. When every
+  streamed line hides, the difference is 0 or less, so the counts read first
+  find none streamed. They find events, though, so that run still leaves a
+  passed `local_chain_ok` out.
+- A session already uploaded gains streamed lines. `push` reads no counts
+  before it sends such a session, so it cannot see them, and no run that
+  goes on from confirmed lines posts a passed `local_chain_ok`. A collector
+  that stores contract fields on update keeps the value it stored before.
+  When that run finds the file's `max_seq` and more events than the file,
+  the ledger records the difference as `streamed_count`, and later runs
+  leave `local_chain_ok` out whatever the chain result.
+
+`push` cannot tell how the hooks ran, so two cases mix the tiers:
+
+- When the hooks' first requests for a session were lost, such as with the
+  collector down when it started, the collector has no such session the
+  first time `push` sends it. `push` creates it with its own metadata, with
+  `upload_tier: "metadata"`, and the lines that hooks without
+  `--metadata-only` stream later land in that session.
+- A session that hooks without `--metadata-only` streamed, and that gains a
+  local event line, gets `push`'s metadata body, with
+  `upload_tier: "metadata"`, over the hooks' one: `push` posts a body for
+  every session with lines to send.
+
+When the collector then has fewer events than `streamed_count`, plus the
+lines `push` sent in that run, it lost lines the hooks streamed, or the
+session was deleted there. A collector stores every line it accepts, and
+deletes only whole sessions (see the [collector
+contract](collector-contract.md#delete-sessions)). `push` names the session
+(`not uploaded: the collector now has 2 events, fewer than the 3 streamed
+events it had; this machine has no copy of the streamed lines to send
+again`), and the run fails, as it does when a collector lost lines `push`
+confirmed. This machine has no copy to send. The ledger keeps, as
+`streamed_count`, the collector's count less the lines sent in that run, when
+that is above `0`: the streamed lines the collector still has. So later runs
+still leave `local_chain_ok` out and check for lost lines against that count,
+and a session with no event lines here is recorded as streamed with it. With
+none left, the next run goes by what the collector has then, and a session
+with no event lines here is uploaded with no events. Lines the hooks streamed
+in between count toward what the collector has, so a loss they make up for
+goes unseen.
 
 **`--dry-run`** prints the endpoint and where it came from, why a push would
 stop if it would, the tier, each session with the lines and bytes that would
 leave, the values left out or replaced by field, and the sessions left out.
 It sends nothing, writes nothing, and works without a key. `--show` also
 prints each `POST /sessions` body and `POST /events` line as it would be
-sent, on your own terminal.
+sent, on your own terminal. For a session `push` would read the counts for
+first, the dry run cannot know what the collector has for it, and shows the
+metadata `push` posts when it has no event of the session. For one with
+confirmed lines and no `streamed_count`, it shows the metadata without
+`local_chain_ok` unless the chain fails, as a run that goes on from those
+lines posts it.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -1674,7 +1783,7 @@ sent, on your own terminal.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every session that can go is uploaded or up to date, or the dry run printed |
+| `0` | Every session that can go is uploaded, up to date or streamed, or the dry run printed |
 | `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, another `push` running on the store, or a ledger of another version |
 | `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or `--show` without `--dry-run` |
 | `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger |
@@ -1998,6 +2107,43 @@ line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
 `read.url` with `[OMITTED]`. Secret redaction is always on, whatever
 `AGENT_TRACE_NO_REDACT` says, and each event records `"capture": "metadata-only"`.
 `setup --managed` uses it. See [Platform-team install](platform-install.md#metadata-only-capture).
+
+With `AGENT_STRACE_ENDPOINT` set, a `--metadata-only` hook sends the collector
+what [`push`](#push) sends under its metadata tier, so a collector that checks
+the tier by `push`'s rules accepts what the hooks stream. The local
+`meta.json` is written as without a collector, and the hooks write no event
+lines, as with any collector.
+
+- Each event goes as `push`'s line for the line the hook would have written,
+  without `seq`, since it has no line number in a local file. So `read.sha256`
+  and `prev_hash` are left out, each `hook_config` file's `path` and `digest`
+  become `[OMITTED]`, `source`, `reason`, `stop_reason` and `status` go only
+  as a short label (a `decision` event's `reason` never), and a negative
+  `duration_ms` is left out. The line names
+  the session's `tenant_id` from `meta.json`, as `push`'s lines do.
+- The session metadata goes as `push`'s body, with `upload_tier: "metadata"`:
+  `command`, `tickets`, `team` and `workspace_id` are left out, and in
+  `attribution` only `agent_provider` and `agent_version` keep their text. It
+  has no `local_chain_ok`, since there is no local copy of the lines to verify.
+- An event or a session that `push` would not send is not sent, and the hook
+  prints `agent-strace: event not sent to the collector: <reason>` or
+  `agent-strace: session metadata not sent to the collector: <reason>` to
+  stderr. That is a session without a readable `meta.json`, with an ID
+  outside the [collector contract](collector-contract.md), or with a
+  `tenant_id` a receiver [may refuse](collector-contract.md#bodies-and-lines-a-receiver-may-refuse),
+  and an event with no usable timestamp or `event_id`, or that names another
+  session or another tenant than its session's, which the store would not
+  write. The hook still exits 0.
+- What goes is built from the local `meta.json`, so a hook that cannot write
+  the trace store sends nothing, and prints the reason to stderr. Earlier
+  versions still streamed most events in that case, such as each prompt and
+  tool call, and hooks without `--metadata-only` still do.
+
+A later `push` has none of a streamed session's lines to send: it names the
+session as streamed, and does not count it as a failure. See [`push`](#push).
+
+Without `--metadata-only`, the hooks send each event and the session metadata
+as recorded, after secret redaction unless it is turned off.
 
 `--code-state` on `pre-tool` records the git state of the code as `code_state`
 when the tool call runs a test or check that `review` recognizes. The hook that

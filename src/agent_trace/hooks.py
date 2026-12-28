@@ -524,10 +524,32 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
                 if not event.redacted:
                     sys.stderr.write("agent-strace: redacted secrets from trace event\n")
                 event.redacted = True
+        if metadata_only:
+            _stream_metadata_line(store, session_id, event, endpoint)
+            return
         from .server import send_event_to_endpoint
         send_event_to_endpoint(event, endpoint)
     else:
         store.append_event(session_id, event)
+
+
+def _stream_metadata_line(store: TraceStore, session_id: str, event: TraceEvent, endpoint: str) -> None:
+    """Send *event* as ``push`` sends the line the hook would have written for it.
+
+    The event is the one the local store would get. Its line goes through
+    push's metadata tier, so the collector gets what ``push`` sends of it,
+    without ``seq``. One that push would not send is not sent.
+    """
+    # Imported here: push imports this module.
+    from .push import NotSent, stream_line
+    from .server import send_event_line_to_endpoint
+
+    try:
+        line = stream_line(store, session_id, event)
+    except NotSent as exc:
+        sys.stderr.write(f"agent-strace: event not sent to the collector: {exc}\n")
+        return
+    send_event_line_to_endpoint(line, endpoint)
 
 
 # Additive ``session_start`` data field: the secret-redaction mode this hook
@@ -562,10 +584,26 @@ def _add_hook_config(event_data: dict, input_data: dict, provider: str) -> None:
         sys.stderr.write(f"agent-strace: hook config not recorded: {exc}\n")
 
 
-def _write_session_meta(meta: SessionMeta) -> None:
-    """Best-effort metadata propagation to a configured remote collector."""
+def _write_session_meta(store: TraceStore, meta: SessionMeta) -> None:
+    """Best-effort metadata propagation to a configured remote collector.
+
+    Under ``--metadata-only`` the body is the one ``push`` sends for the
+    session's meta.json in *store*.
+    """
     endpoint = _get_remote_endpoint()
     if not endpoint:
+        return
+    if _HOOK_METADATA_ONLY.get():
+        # Imported here: push imports this module.
+        from .push import NotSent, stream_session
+        from .server import send_session_body_to_endpoint
+
+        try:
+            body, _tenant_id = stream_session(store, meta.session_id)
+        except NotSent as exc:
+            sys.stderr.write(f"agent-strace: session metadata not sent to the collector: {exc}\n")
+            return
+        send_session_body_to_endpoint(body, endpoint)
         return
     from .server import send_session_meta_to_endpoint
     send_session_meta_to_endpoint(meta, endpoint)
@@ -635,7 +673,7 @@ def _ensure_session_meta(
             tickets=start_tickets(attr.working_dir, attr.git_branch),
         )
         if store.create_session(meta, if_missing=True) is not None:
-            _write_session_meta(meta)
+            _write_session_meta(store, meta)
     except (OSError, ValueError):
         # Invalid or erased sessions keep the previous behaviour: the event
         # write below decides whether the hook can record anything.
@@ -1120,7 +1158,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         # A subagent's metadata may already carry the link recorded by its
         # parent's subagent hooks; a real SessionStart must not drop it.
         store.create_session(meta, preserve_parent_link=True)
-    _write_session_meta(meta)
+    _write_session_meta(store, meta)
 
     if session_id:
         os.environ[_provider_env(provider)] = session_id
@@ -1237,7 +1275,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
                 data=event_data,
             ),
         )
-        _write_session_meta(meta)
+        _write_session_meta(store, meta)
         properties = {
             "provider": provider,
             "capture_method": "hooks",
@@ -1809,7 +1847,7 @@ def _link_subagent_session(
     except (OSError, ValueError):
         return "link_failed"
     if linked is not None:
-        _write_session_meta(linked)
+        _write_session_meta(store, linked)
     return "already_linked" if already else "linked"
 
 
