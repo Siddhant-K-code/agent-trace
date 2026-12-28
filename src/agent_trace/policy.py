@@ -198,7 +198,7 @@ def observe_session(store: TraceStore, session_id: str) -> dict:
         if rule == "read":
             for value in values:
                 path = value.strip()
-                if path and not path.startswith("/proc") and not path.startswith("/sys"):
+                if path and path not in ("/proc", "/sys") and not path.startswith(("/proc/", "/sys/")):
                     files_read.append(path)
 
         elif rule == "write":

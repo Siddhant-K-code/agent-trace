@@ -222,6 +222,26 @@ class TestObserveSession(unittest.TestCase):
         ])
         self.assertEqual(observe_session(store, sid)["files_read"], ["src/a.py"])
 
+    def test_reads_only_skip_exact_proc_and_sys_dirs(self):
+        cases = [("/proc", False),
+            ("/proc/1/status", False),
+            ("/sys", False),
+            ("/sys/kernel/x", False),
+            ("/system/etc/hosts", True),
+            ("/sysroot/usr/include/a.h", True),
+            ("/procedures/run.md", True),
+            ("/workspace/a.py", True),
+        ]
+
+        for path, kept in cases:
+            with self.subTest(path=path):
+                store, sid = _make_store_with_session([
+                    _tool("Read", file_path=path),
+                ])
+
+                expected = [path] if kept else []
+                self.assertEqual(observe_session(store, sid) ["files_read"], expected)
+
     def test_bash_commands(self):
         events = [
             TraceEvent(event_type=EventType.TOOL_CALL, data={
