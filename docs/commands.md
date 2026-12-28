@@ -1259,7 +1259,23 @@ collector only when `AGENT_STRACE_ENDPOINT` is set, with
    back `interval`. It stops before a wait that would end after the code
    expires.
 3. It stops when the code expires, when the user denies it on the
-   collector's page, on any other error, or on Ctrl-C.
+   collector's page, on any other error, or on Ctrl-C. When the code runs
+   out, or the collector answers `expired_token`, what `login` says depends
+   on the polls before it:
+
+    - **May have spent the code:** a poll that timed out or lost its
+      connection after it was sent, or got a 500, 502, 503 or 504. The
+      collector can give the key for an approval and its answer still be
+      lost.
+    - **Cannot have spent it:** a poll that never reached the collector,
+      such as one whose connection was refused, or that got a 429.
+    - **What `login` says:** after a poll that may have spent the code, and
+      before the next `authorization_pending` or `slow_down`, that the
+      sign-in may have been approved and its answer lost. After such a poll
+      and a later pending answer, `the code expired or was already used`,
+      since a poll that timed out can still be served after it. Without such
+      a poll, `the code expired or was already used` for `expired_token`, and
+      `the code expired before it was approved` when the code runs out.
 
 A collector that answers `POST /auth/device` with 401, 404, 405 or 501 does
 not offer sign-in. `agent-strace server` has none: it answers 401 when it has
@@ -1298,7 +1314,11 @@ list as shown.
 it stops early, nothing is saved. When sign-in made a key that `login` did
 not save, `login` says so: the key works at the collector until it is revoked
 there, unless the key check refused it. When the collector's key answer
-cannot be used, `login` says the collector may have made a key.
+cannot be used, one over 64 KiB included, or a poll the collector may have
+served got no answer `login` could read (as in step 3, a bad status line, a
+500, 502, 503 or 504 over 64 KiB, or Ctrl-C while a poll is in flight, after
+its connection opened), `login` says the collector may have made a key,
+whatever stops it then, Ctrl-C included, unless the user denied the sign-in.
 
 This machine has one key. When `push.json` already has one, or cannot be
 read, `login` asks before it replaces it, before it sends any request;
