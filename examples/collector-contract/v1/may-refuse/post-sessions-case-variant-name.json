@@ -42,6 +42,18 @@
                   "tenant_id": "contract-tenant-1"
                 }
               }
+            },
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "$type": "array"
+                }
+              }
             }
           ]
         },
@@ -117,6 +129,18 @@
                   "event_type": {
                     "$absent": true
                   }
+                }
+              }
+            },
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "$type": "array"
                 }
               }
             }
@@ -213,6 +237,18 @@
                   "started_at": 1767225600,
                   "agent_name": "contract-agent-updated",
                   "tenant_id": "contract-tenant-1"
+                }
+              }
+            },
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "$type": "array"
                 }
               }
             }

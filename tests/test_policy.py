@@ -524,7 +524,9 @@ class TestGeneratedPolicyMatchesOnlyWhatTheSessionsTouched(unittest.TestCase):
             policy["files"]["read"]["allow"], ["./src/a.py", "./src/b.py", "./src/c.py", "src/**"],
         )
         self.assertEqual(self._denied(policy, None, store, sid), [])
-        self.assertEqual(len(self._denied(policy, [_tool("Read", file_path="./src/g.py")])), 1)
+        # audit resolves the "./", so src/** covers ./src/g.py too.
+        self.assertEqual(self._denied(policy, [_tool("Read", file_path="./src/g.py")]), [])
+        self.assertEqual(len(self._denied(policy, [_tool("Read", file_path="./lib/g.py")])), 1)
 
     def test_absolute_paths_with_glob_characters_match_only_themselves(self):
         store, sid, policy = self._policy(

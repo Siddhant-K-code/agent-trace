@@ -181,6 +181,9 @@ class FaultProxy:
     def events_posts(self) -> list[Seen]:
         return [seen for seen in self.seen if (seen.method, seen.path) == ("POST", "/events")]
 
+    def session_posts(self) -> list[Seen]:
+        return [seen for seen in self.seen if (seen.method, seen.path) == ("POST", "/sessions")]
+
     def _serve(self) -> None:
         while True:
             try:
@@ -419,9 +422,11 @@ class TestUpload(PushCase):
         self.assertEqual(code, 0, err)
         self.assertIn("sess-big-0001  uploaded: 1200 events confirmed (1200 sent in this run)", out)
         self.assertEqual([len(seen.seqs()) for seen in proxy.events_posts()], [500, 500, 200])
+        # A new session starts with GET /sessions/<id>: the hooks may have
+        # streamed lines for it. Here the collector has no such session.
         self.assertEqual(
             [(seen.method, seen.path) for seen in proxy.seen],
-            [("POST", "/sessions"), ("GET", "/sessions/sess-big-0001")]
+            [("GET", "/sessions/sess-big-0001"), ("POST", "/sessions"), ("GET", "/sessions/sess-big-0001")]
             + [("POST", "/events")] * 3
             + [("POST", "/sessions"), ("GET", "/sessions/sess-big-0001")],
         )
@@ -619,7 +624,9 @@ class TestConnectionCut(PushCase):
         state = {"cut": True}
 
         def decide(seen, _length):
-            if state["cut"] and (seen.method, seen.path) == ("POST", "/events") and seen.number > 3:
+            # Requests 1 to 3 are GET /sessions/<id>, POST /sessions and the
+            # counts check; the first batch goes through.
+            if state["cut"] and (seen.method, seen.path) == ("POST", "/events") and seen.number > 4:
                 return "cut_mid_body"
             return "forward"
 
@@ -648,14 +655,16 @@ class TestConnectionCut(PushCase):
         def decide(seen, _length):
             if seen.method == "GET":
                 gets.append(seen)
-                if len(gets) == 2:
+                # After the GET a new session starts with, and the counts
+                # check: the GET that confirms the upload.
+                if len(gets) == 3:
                     return "reset"
             return "forward"
 
         proxy, port, _storage = self.proxied(decide)
         code, _out, err = self.run_push()
         self.assertEqual(code, 0, err)
-        self.assertEqual(len(gets), 3)
+        self.assertEqual(len(gets), 4)
         self.assertEqual(self.fake.sleeps, [1.0])
         self.assertIn("Could not reach the collector", err)
         self.assert_stored_once(port, "sess-0001", 3)
@@ -1377,8 +1386,11 @@ class TestConfirmation(PushCase):
         self.make_session("sess-0002", 2)
         proxy, _port, _storage = self.proxied(forward)
         self.assertEqual(self.run_push()[0], 0)
+        # Each new session starts with a GET, and the first one sent also has
+        # the counts check before its first batch; the second has none.
         self.assertEqual([seen.path for seen in proxy.seen if seen.method == "GET"],
-                         ["/sessions/sess-0001", "/sessions/sess-0001", "/sessions/sess-0002"])
+                         ["/sessions/sess-0001", "/sessions/sess-0001", "/sessions/sess-0001",
+                          "/sessions/sess-0002", "/sessions/sess-0002"])
 
     def test_a_batch_answer_that_is_not_json_stops_its_session(self):
         self.make_session("sess-0001", 2)
@@ -1920,7 +1932,7 @@ class TestMetadataTier(PushCase):
         self.make_session("sess-0001", 3)
         proxy, port, _storage = self.proxied(forward)
         self.assertEqual(self.run_push()[0], 0)
-        body = json.loads(proxy.seen[0].body)
+        body = json.loads(proxy.session_posts()[0].body)
         self.assertEqual((body["upload_tier"], body["local_chain_ok"]), ("metadata", True))
         self.assertNotIn("research_opt_in", body)
         self.assertTrue(stored_meta(port, "sess-0001")["local_chain_ok"])
@@ -1935,7 +1947,7 @@ class TestMetadataTier(PushCase):
         path.write_text("\n".join(lines) + "\n")
         proxy, port, _storage = self.proxied(forward)
         self.assertEqual(self.run_push()[0], 0)
-        self.assertIs(json.loads(proxy.seen[0].body)["local_chain_ok"], False)
+        self.assertIs(json.loads(proxy.session_posts()[0].body)["local_chain_ok"], False)
         self.assertIs(stored_meta(port, "sess-0001")["local_chain_ok"], False)
 
     def test_seq_is_the_line_number_and_a_blank_line_keeps_its_number(self):
@@ -1960,7 +1972,7 @@ class TestMetadataTier(PushCase):
         self.assertEqual(self.run_push()[0], 0)
         self.assertEqual(proxy.events_posts()[0].seqs(), [1])
         # verify ran on the full lines only, so the chain is intact.
-        self.assertIs(json.loads(proxy.seen[0].body)["local_chain_ok"], True)
+        self.assertIs(json.loads(proxy.session_posts()[0].body)["local_chain_ok"], True)
         path.write_bytes(full)
         self.assertEqual(self.run_push()[0], 0)
         self.assert_stored_once(port, "sess-0001", 2)
@@ -2505,7 +2517,7 @@ class TestKeyNeverShown(PushCase):
         self.assertIn("sess-dev-1", out)
         self.assertNotIn("[redacted]", out + err)
         # The shortest key push sends.
-        self.save_login("http://127.0.0.1:9", key="k" * push.MIN_KEY_LENGTH)
+        self.save_login("http://127.0.0.1:9", key="k" * login.KEY_MIN_LENGTH)
         with no_network():
             code, out, _err = self.run_push("--dry-run")
         self.assertNotIn("A push would stop", out)
