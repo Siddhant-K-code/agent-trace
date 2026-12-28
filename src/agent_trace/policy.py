@@ -20,6 +20,7 @@ from .event_data import require_object_event_data
 from .inert import inert
 from .models import EventType
 from .store import TraceStore
+from .sensitive_paths import normalize_path
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +199,14 @@ def observe_session(store: TraceStore, session_id: str) -> dict:
         if rule == "read":
             for value in values:
                 path = value.strip()
-                if path and not path.startswith("/proc") and not path.startswith("/sys"):
+                # audit checks a read with "." and ".." resolved, so skip
+                # /proc and /sys as audit reads the path.
+                resolved = normalize_path(path)
+                if (
+                    path
+                    and resolved not in ("/proc", "/sys")
+                    and not resolved.startswith(("/proc/", "/sys/"))
+                ):
                     files_read.append(path)
 
         elif rule == "write":
