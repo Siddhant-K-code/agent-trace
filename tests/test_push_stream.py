@@ -151,7 +151,6 @@ class Collector:
                 if parsed:
                     requests.append((self.command, self.path))
                 return parsed
-
             def _read_body(self):
                 body = super()._read_body()
                 if body is not None:
@@ -999,10 +998,11 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertNotIn("streamed_count", entry)
 
     def test_the_streamed_lines_explain_counts_only_with_every_local_line(self):
-        # No push writes a confirmed seq on an entry with streamed_count, but
-        # the ledger is a file, and here it says line 1 was confirmed. push
-        # sends line 2 only, so the collector has the 2 streamed lines and
-        # that one: enough for the lines sent, not for every line of the file.
+        # An entry has a confirmed seq and streamed_count when push learns
+        # streamed lines for a session it uploaded first. Here the ledger says
+        # line 1 was confirmed, and push sends line 2 only, so the collector
+        # has the 2 streamed lines and that one: enough for the lines sent,
+        # not for every line of the file.
         session_id = "streamconfirmed1"
         self.stream(session_id, ("session-start", "user-prompt"))
         self.login_for(session_id)
@@ -1102,6 +1102,96 @@ class TestCollectorRoundTrip(StreamCase):
         bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
         self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (6, []))
 
+    def test_a_session_streamed_then_recorded_claims_no_chain_result_from_its_first_push(self):
+        # The hooks streamed, then one ran without AGENT_STRACE_ENDPOINT, with
+        # no push in between, so the ledger has no entry. push reads the counts
+        # first, finds the streamed lines, and leaves local_chain_ok out of
+        # every body, the first one too.
+        session_id = "mixedfirstpush01"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.record_locally(session_id, events=("user-prompt",))
+        self.login_for(session_id)
+        before, posted = len(self.collector.requests), len(self.collector.received)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        # The counts read first also show the collector reports them, so no
+        # other GET comes before the batch.
+        self.assertEqual(self.collector.requests[before:], [
+            ("GET", f"/sessions/{session_id}"), ("POST", "/sessions"), ("POST", "/events"),
+            ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 1, "
+                      "and this machine has 1 up to seq 1\n", out)
+        entry = self.ledger_entry(session_id)
+        self.assertEqual((entry["error"], entry["streamed_count"]), ("count_mismatch", 2))
+        # A line streamed since: counts the streamed lines explain keep the count recorded.
+        self.stream(session_id, ("stop",), 2)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 4 events up to seq 1", out)
+        self.assertEqual(self.ledger_entry(session_id)["streamed_count"], 2)
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
+        self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (4, []))
+
+    def test_a_failure_after_the_counts_read_first_keeps_what_they_showed(self):
+        session_id = "mixedfirstfail01"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.record_locally(session_id, events=("user-prompt",))
+        self.login_for(session_id)
+        failed = push._SessionFailed("http_503", "the collector answered HTTP 503")
+        with mock.patch.object(push.Uploader, "upload", side_effect=failed):
+            self.assertEqual(self.push()[0], 1)
+        entry = self.ledger_entry(session_id)
+        self.assertEqual((entry["error"], entry["streamed_count"]), ("http_503", 2))
+        posted = len(self.collector.received)
+        self.assertEqual(self.push()[0], 1)
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
+        self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (2, []))
+
+    def test_a_session_whose_runs_all_failed_reads_the_counts_first_again(self):
+        # The first run failed before the hooks streamed anything, so its entry
+        # has confirmed no line and found none streamed. The next run reads the
+        # counts first too, and finds the line streamed since.
+        session_id = "failedthenstrm01"
+        self.record_locally(session_id, events=("session-start",))
+        self.login_for(session_id)
+        failed = push._SessionFailed("http_503", "the collector answered HTTP 503")
+        with mock.patch.object(push.Uploader, "upload", side_effect=failed):
+            self.assertEqual(self.push()[0], 1)
+        self.assertNotIn("streamed_count", self.ledger_entry(session_id))
+        self.stream(session_id, ("user-prompt",), 1)
+        before, posted = len(self.collector.requests), len(self.collector.received)
+        self.assertEqual(self.push()[0], 1)
+        self.assertEqual(self.collector.requests[before], ("GET", f"/sessions/{session_id}"))
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
+        self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (2, []))
+        self.assertEqual(self.ledger_entry(session_id)["streamed_count"], 1)
+
+    def test_lines_streamed_after_an_upload_are_learned_from_the_counts(self):
+        # Uploaded first, streamed after: the ledger confirms lines, so push
+        # does not read the counts first, and that run claims a chain result.
+        # The collector has more events than the file, up to its max_seq, so
+        # the entry learns streamed_count, and later runs claim none.
+        session_id = "uploadedthenstr1"
+        self.record_locally(session_id)
+        self.login_for(session_id)
+        self.assertEqual(self.push()[0], 0)
+        self.stream(session_id, ("user-prompt",), 2)
+        self.record_locally(session_id, events=("stop",))
+        posted = len(self.collector.received)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 4 events up to seq 3, "
+                      "and this machine has 3 up to seq 3\n", out)
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
+        self.assertEqual([body["local_chain_ok"] for body in bodies], [True, True])
+        entry = self.ledger_entry(session_id)
+        self.assertEqual((entry["error"], entry["streamed_count"]), ("count_mismatch", 1))
+        posted = len(self.collector.received)
+        self.assertEqual(self.push()[0], 1)
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
+        self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (2, []))
+        self.assertEqual(self.ledger_entry(session_id)["streamed_count"], 1)
+
     def test_a_streamed_session_deleted_at_the_collector_is_not_uploaded_at_zero(self):
         session_id = "streamdeleted001"
         self.stream(session_id, ("session-start", "user-prompt"))
@@ -1161,7 +1251,8 @@ class TestCollectorRoundTrip(StreamCase):
         session_id = "neverstreamed001"
         self.record_locally(session_id)
         self.login_for(session_id)
-        with mock.patch.object(push.Uploader, "counts", lambda uploader, sid: (1, 2)):
+        with mock.patch.object(push.Uploader, "counts",
+                               lambda uploader, sid, missing_ok=False: None if missing_ok else (1, 2)):
             code, out = self.push()
         self.assertEqual(code, 1, out)
         self.assertIn(f"  {session_id}  not uploaded: the collector has 1 event up to seq 2, and this machine "
@@ -1201,7 +1292,7 @@ class TestCollectorRoundTrip(StreamCase):
         self.stream(session_id, ("session-start", "user-prompt"))
         self.login_for(session_id)
         failed = push._SessionFailed("http_503", "the collector answered HTTP 503")
-        with mock.patch.object(push.Uploader, "upload", side_effect=failed):
+        with mock.patch.object(push.Uploader, "streamed_counts", side_effect=failed):
             code, out = self.push()
         self.assertEqual(code, 1, out)
         self.assertEqual(self.ledger_entry(session_id)["error"], "http_503")
@@ -1266,7 +1357,8 @@ class TestCollectorRoundTrip(StreamCase):
         session_id = "localnoseq000001"
         self.record_locally(session_id)
         self.login_for(session_id)
-        with mock.patch.object(push.Uploader, "counts", lambda uploader, sid: (3, 0)):
+        with mock.patch.object(push.Uploader, "counts",
+                               lambda uploader, sid, missing_ok=False: None if missing_ok else (3, 0)):
             code, out = self.push()
         self.assertEqual(code, 1, out)
         self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 0, "
@@ -1324,6 +1416,7 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertIn(f"  {refused}  not uploaded: the collector refused this session for this key", out)
         self.assertIn("Done: 0 uploaded, 0 up to date, 1 not uploaded, 1 streamed.\n", out)
         self.assertNotIn(push._REFUSED_EVERY_SESSION, out)
+
 
 
 # ---------------------------------------------------------------------------

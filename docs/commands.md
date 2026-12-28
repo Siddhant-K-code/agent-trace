@@ -1508,8 +1508,8 @@ counted apart.
 
 `push` adds `upload_tier: "metadata"` to the session, and `local_chain_ok`, the
 result of [`verify`](#verify) on the full lines of `events.ndjson` as `push`
-read them, when it read at least one event line and the ledger has no
-`streamed_count` for the session (see below, and
+read them, when it read at least one event line and knows of no streamed
+lines at the collector for the session (see below, and
 [Session fields](collector-contract.md#session-fields)). Nothing in the trace
 store changes: `push` reads it and writes only its own ledger.
 
@@ -1525,12 +1525,18 @@ store changes: `push` reads it and writes only its own ledger.
 4. reads `GET /sessions/<id>`, and marks the session `uploaded` in the ledger
    only when `event_count` and `max_seq` equal the local file's.
 
-A session with no event lines here starts with `GET /sessions/<id>`, and
-posts nothing when the collector has events with a `max_seq` of `0` (see
-below).
+A session starts with `GET /sessions/<id>` when it has no event lines here,
+or when the ledger has confirmed no line of it and has no `streamed_count` for
+it: a new session, or one whose runs all failed. When the collector has
+events with a `max_seq` of `0`, the hooks streamed them: for a session with
+no event lines here, `push` posts nothing, and for one with lines, its bodies
+leave `local_chain_ok` out (see below). A 404, or other counts, lead to the
+steps above. Any other answer fails the session, or stops the run, as it
+would for the other requests, before anything is posted.
 
-Before the first batch of a run, `push` reads `GET /sessions/<id>` and stops
-when the collector does not report `event_count` and `max_seq`: such a
+Before the first batch of a run, `push` reads `GET /sessions/<id>`, unless a
+read first in that run already showed the counts, and stops when the
+collector does not report `event_count` and `max_seq`: such a
 collector predates storing each (`session_id`, `seq`) once, so a batch sent
 again could be stored twice. A session that is uploaded, with no new line
 and the same metadata, sends nothing. While its `events.ndjson` keeps the size
@@ -1688,10 +1694,21 @@ has streamed lines for is never confirmed: its count is higher, and it is not
 uploaded. When the collector has the local file's `max_seq` and at least
 `streamed_count` more events than the file, the streamed lines explain the
 difference, and the ledger keeps `streamed_count`, so later runs still leave
-`local_chain_ok` out and still check for lost lines. So does a run in which a
-request fails, since `push` then has no counts to go by. A session that had local event lines before the
-hooks streamed lines for it has no `streamed_count`, so its metadata has
-`local_chain_ok` for the lines this machine has.
+`local_chain_ok` out and still check for lost lines. A run in which a request
+fails keeps it too, since `push` then has no counts to go by.
+
+The ledger gets `streamed_count` in two more ways:
+
+- The hooks streamed lines for a session before this machine had any, with
+  no `push` in between. The counts read first show them, so `local_chain_ok`
+  is left out from the first body, and the ledger records the count from
+  that run, whether the run fails or not.
+- A session already uploaded gains streamed lines. `push` reads no counts
+  before it sends such a session, so the first run that sends it again still
+  posts `local_chain_ok`, and a collector that stores contract fields on
+  update may keep that value. When that run finds the file's `max_seq` and
+  more events than the file, the ledger records the difference as
+  `streamed_count`, and later runs leave `local_chain_ok` out.
 
 When the collector then has fewer events than `streamed_count`, plus the
 lines `push` sent in that run, it lost lines the hooks streamed, or the
@@ -1716,9 +1733,9 @@ stop if it would, the tier, each session with the lines and bytes that would
 leave, the values left out or replaced by field, and the sessions left out.
 It sends nothing, writes nothing, and works without a key. `--show` also
 prints each `POST /sessions` body and `POST /events` line as it would be
-sent, on your own terminal. For a session with no event lines, the dry run
-cannot know whether the collector has streamed lines for it, and shows the
-metadata `push` posts when it has none.
+sent, on your own terminal. For a session `push` would read the counts for
+first, the dry run cannot know whether the collector has streamed lines for
+it, and shows the metadata `push` posts when it has none.
 
 | Flag | Default | Description |
 |---|---|---|
