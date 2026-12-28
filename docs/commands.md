@@ -1623,11 +1623,11 @@ keeps the confirmed `seq` for each endpoint and session;
   answered HTTP 403 to every session in this run, so this machine's key may
   not be allowed to send to it.` only when at least one session got a 403,
   every session `push` tried to send got one, and no session was uploaded,
-  up to date, streamed (see below), left out (in a project not turned on in
-  `push.json`, one `push` cannot read, or one the collector contract says a
-  client does not send, such as one whose ID or `tenant_id` the contract
-  does not accept) or held back (sent with another tier, or with metadata
-  rules this version does not use).
+  up to date, streamed or settled by exact count (see below), left out (in
+  a project not turned on in `push.json`, one `push` cannot read, or one the
+  collector contract says a client does not send, such as one whose ID or
+  `tenant_id` the contract does not accept) or held back (sent with another
+  tier, or with metadata rules this version does not use).
 
 One session that fails does not stop the others. A failed session stays
 `sending` in the ledger with its error code, and the next run sends it again.
@@ -1721,16 +1721,68 @@ reads its counts once more.
 
 While the ledger has `streamed_count` for a session, the collector holds
 lines this machine never had, so `push` posts the session's metadata without
-`local_chain_ok`. A session with local event lines that the collector also
-has streamed lines for is never confirmed: its count is higher, and it is not
-uploaded. When the counts at the end of a run have the local file's
-`max_seq` and at least `streamed_count` more events than the file, the
-streamed lines explain the difference, and the ledger sets `streamed_count`
-to the events beyond the file's: the count it had, or more, when lines were
-streamed since or hid in the file's `seq` gaps (see below). So later runs
-still leave `local_chain_ok` out, and check for lost lines against every
-streamed line those counts showed. A run in which a request fails keeps
-`streamed_count`, since `push` then has no counts to go by.
+`local_chain_ok`.
+
+**Local lines next to streamed ones.** A session can have event lines here,
+from hooks run without `AGENT_STRACE_ENDPOINT`, and lines the hooks streamed
+to the same collector. `push` counts the streamed lines exactly from counts
+it reads before it posts anything of the session, with a `max_seq` of `0`,
+for a session the collector stores with `upload_tier: "metadata"`, as a
+`--metadata-only` hook sends it, while the ledger shows that no `push`
+posted the session there: it has no entry for the session, or one a run
+wrote after such counts, for a session with no event lines here then, and
+no run has sent the session since. Before `push` posts such a session, it
+writes the ledger with a `sending` entry for it, so a run that stops or is
+killed after the post leaves that entry. For a session the ledger has no
+entry for, the entry goes with the ledger write after the session before it
+in the run. Otherwise, as for the run's first session, `push` writes it just
+before the post. So a first push of sessions with event lines here writes
+the ledger once for each session it can read, once more for the first of
+those, and once more for each session it cannot read that comes right after
+one it can. When the counts at the end of a run then
+have the local file's `max_seq`, and the local lines plus exactly that many
+events, `push` settles the session by exact count: the local lines
+are confirmed by count, as for any session. So a local line the collector
+lost at any time after `push` counted the streamed lines, in that run or
+between runs, goes unseen when the hooks streamed one more line since: a
+later run that settles the session again goes by the same count. It names
+the session (`settled by exact count: 3 events confirmed (3 sent in this
+run), next to the 2 events without seq the hooks streamed`), counts it in
+the `Done:` line (`1 settled by exact count`), and exits 0. The ledger marks
+it `uploaded`, with `settled: "exact_count"` and the count in
+`streamed_count` and `streamed_exact` (see
+[push-files.md](push-files.md#the-upload-ledger)). So later runs send nothing
+for it while it is unchanged, count it as up to date, as the dry run does,
+and leave `local_chain_ok` out. When it gains local lines and no streamed
+ones, the run settles it again. The run that settles a session costs the
+requests of any run that sends it, then 0 while it is unchanged: 5 for a
+session streamed and then recorded here, with no `push` in between, since
+its read first gives the count; 4 for one first pushed while it had no event
+lines here, or settled before, and 5 when its batch is the run's first and
+no read first in that run showed the counts (see above).
+
+Other counts settle nothing, since a lost local line and one more streamed
+line give the same count, and every run that sends such a session fails it
+with `count_mismatch`. That is the case for a session the hooks streamed
+lines for after `push` counted them, also while it sent the session; one
+whose local lines `push` confirmed before the hooks streamed (see below);
+one whose counts read first had lines with a `seq`; one the collector does
+not store as the metadata tier, such as one the hooks streamed without
+`--metadata-only`, whose lines may hold content; one a `push` posted before
+it counted: in a run that failed, including one that failed before it
+posted anything, since the ledger does not tell the two apart, in a run that
+stopped or was killed once it wrote that `sending` entry, even before it read
+the session's counts, or in a version of `push` that does not write
+`streamed_exact`; and one the collector did
+not have when `push` read it first. When the counts at the end of a run
+have the local file's `max_seq` and at least `streamed_count`
+more events than the file, the streamed lines explain the difference, and
+the ledger sets `streamed_count` to the events beyond the file's: the count
+it had, or more, when lines were streamed since or hid in the file's `seq`
+gaps (see below). So later runs still leave `local_chain_ok` out, and check
+for lost lines against every streamed line those counts showed. A run in
+which a request fails keeps `streamed_count`, since `push` then has no
+counts to go by.
 
 The ledger gets `streamed_count` in two more ways:
 
@@ -1767,6 +1819,22 @@ The ledger gets `streamed_count` in two more ways:
   local event line, gets `push`'s metadata body, with
   `upload_tier: "metadata"`, over the hooks' one: `push` posts a body for
   every session with lines to send.
+
+For the same reason, a count can be exact for streamed lines that are not
+all the metadata tier's, and `push` can settle the local lines next to
+streamed lines that may hold content:
+
+- The hooks streamed with `--metadata-only` and then without it, to the same
+  session ID: the collector still stores the session as the metadata tier,
+  and the counts cannot tell those lines apart.
+- They streamed without it and then with it, at a receiver that sets the
+  fields an update sends.
+- The ledger was deleted, or replaced because `push` could not read it,
+  after a `push` posted the session, or a `push` of 0.152.0, 0.153.0,
+  0.154.0 or 0.155.0, which writes no entry before it posts, stopped or was
+  killed after it posted a session the ledger had no entry for: with no
+  entry, `push` takes the `upload_tier` that `push` posted for the hooks'
+  own.
 
 When the collector then has fewer events than `streamed_count`, plus the
 lines `push` sent in that run, it lost lines the hooks streamed, or the
@@ -1806,7 +1874,7 @@ lines posts it.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every session that can go is uploaded, up to date or streamed, or the dry run printed |
+| `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run printed |
 | `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, another `push` running on the store, or a ledger of another version |
 | `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or `--show` without `--dry-run` |
 | `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger |
