@@ -34,6 +34,16 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertIn("agent-strace-interoperability-v1.zip", workflow)
         self.assertIn("src/agent_trace/corpus/v1", workflow)
 
+    def test_core_release_runs_one_at_a_time(self):
+        workflow = (WORKFLOWS / "release.yml").read_text()
+        top = workflow.partition("\njobs:\n")[0]
+        # One group for every run, never cancelled: a second push waits, then
+        # finds the release the first run created and skips.
+        self.assertIn(
+            "\nconcurrency:\n  group: ${{ github.workflow }}\n  cancel-in-progress: false\n",
+            top,
+        )
+
     def test_action_and_component_pins_match_package_version(self):
         from agent_trace import __version__
 
