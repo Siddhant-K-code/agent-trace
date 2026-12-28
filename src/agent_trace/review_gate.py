@@ -42,7 +42,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -936,12 +936,13 @@ def _session_approvals(
     join_on: Mapping[str, Any],
     sessions: Sequence[Mapping[str, Any]],
     actions: Sequence[Mapping[str, Any]],
-) -> set[tuple[str, float]]:
-    """Return those of the *submitted* approvals that a tool call of a session sent.
+) -> tuple[set[tuple[str, float]], int]:
+    """Return those of the *submitted* reviews that a tool call of a session sent.
 
-    A call names neither the account nor the commit, so the approval is found
-    by time: of those submitted between the call and its result, the one
-    closest to the result. *actions* are Stewardship's ``forge_actions``.
+    A call names neither the account nor the commit, so the review is found by
+    time: of those submitted between the call and its result, the one closest
+    to the result. Also return how many calls had more than one to choose
+    from. *actions* are Stewardship's ``forge_actions``.
     """
     # The calls of an undated Entire checkpoint carry the time it was read.
     undated = {
@@ -963,7 +964,7 @@ def _session_approvals(
         ):
             continue
         calls.add((start, start if end is None else end))
-    found = set()
+    found, unsure = set(), 0
     for start, end in calls:
         near = [
             (abs(at - end), at, login) for login, at in submitted
@@ -972,21 +973,23 @@ def _session_approvals(
         if near:
             _, at, login = min(near)
             found.add((login, at))
-    return found
+        unsure += len(near) > 1
+    return found, unsure
 
 
 def _approval(
     join_on: dict[str, Any],
     read: Mapping[str, Any] | None,
     sessions: Sequence[Mapping[str, Any]],
-    actions: Sequence[Mapping[str, Any]] = (),
+    by_session: Collection[tuple[str, float]],
 ) -> dict[str, Any]:
     """Return the change record's approval block from what --approvals read.
 
     Approvals are compared with the head the record describes,
     ``join_on["head_sha"]``, so they are the approvals of the commit the
     findings are about. Only when the record names no head, as in a merge
-    queue, are they compared with the head GitHub reports now.
+    queue, are they compared with the head GitHub reports now. *by_session*
+    comes from :func:`_session_approvals`.
     """
     if read is None:
         return {"recorded": False, "join_on": join_on}
@@ -1001,7 +1004,6 @@ def _approval(
     operators = {
         _operator_login(s["driven_by"]) for s in sessions if isinstance(s.get("driven_by"), str)
     }
-    by_session = _session_approvals(read.get("submitted", ()), join_on, sessions, actions)
     approvals, changes_requested = [], []
     for decision in read["decisions"]:
         reviewer = decision["reviewer"]
@@ -1016,8 +1018,9 @@ def _approval(
                 "is_author": login == author,
                 "authored_commits": login in committers,
                 "matches_operator": login in operators,
-                "submitted_by_session": (login, decision.get("submitted_at")) in by_session,
             }
+            if sessions:
+                approval["submitted_by_session"] = (login, decision.get("submitted_at")) in by_session
             if bot_author:
                 approval["is_assignee"] = login in assignees
                 approval["is_coauthor"] = login in coauthors
@@ -1055,6 +1058,7 @@ def _approval(
 
 def _approval_limits(
     approval: Mapping[str, Any], sessions: list[dict[str, Any]], github_head: str | None,
+    unsure_calls: int = 0,
 ) -> list[str]:
     reason = approval.get("reason")
     if not approval["recorded"] and reason is None:
@@ -1097,11 +1101,16 @@ def _approval_limits(
             f"{bots} approval(s) are from accounts GitHub reports as bots. They are listed "
             "but do not count as independent."
         )
-    submitted = sum(item["submitted_by_session"] for item in approval["approvals"])
+    submitted = sum(item.get("submitted_by_session", False) for item in approval["approvals"])
     if submitted:
         limits.append(
             f"{submitted} approval(s) were submitted by a tool call of a linked session, going "
             "by the time of the call. They are listed but do not count as independent."
+        )
+    if unsure_calls:
+        limits.append(
+            f"{unsure_calls} tool call(s) that approved had more than one review in their time, "
+            "so the approval marked for them may be another one."
         )
     notes = sum(session["evidence_source"] == "review_note" for session in sessions)
     if notes:
@@ -1123,12 +1132,13 @@ def _limits(
     refused: Sequence[LinkedSession],
     approval: Mapping[str, Any],
     github_head: str | None = None,
-    *, reads_ci: bool = False,
+    *, unsure_calls: int = 0,
+    reads_ci: bool = False,
     signatures: Sequence[CheckpointSignature] = (),
 ) -> list[str]:
     states = {item.checkpoint_id: item.state for item in signatures}
     limits = [
-        *_approval_limits(approval, sessions, github_head),
+        *_approval_limits(approval, sessions, github_head, unsure_calls),
         "CI check runs and statuses on the head commit were read once, into "
         "evidence.testing.facts.crosscheck.ci. The pipeline record holds them in full."
         if reads_ci else "CI results are not read. The pipeline record holds them.",
@@ -1254,12 +1264,16 @@ def build_change_record(
         gate["artifacts"] = report.artifacts.to_dict()
     if report.disclosure is not None:
         gate["disclosure"] = report.disclosure.to_dict()
-    approval = _approval({
+    join_on = {
         "forge": change["forge"],
         "repository": change["repository"],
         "change_id": change["id"],
         "head_sha": change["head_sha"],
-    }, approvals, sessions, actions)
+    }
+    by_session, unsure_calls = _session_approvals(
+        (approvals or {}).get("submitted", ()), join_on, sessions, actions,
+    )
+    approval = _approval(join_on, approvals, sessions, by_session)
     record: dict[str, Any] = {
         "schema": CHANGE_RECORD_SCHEMA,
         "generated_by": {"tool": "agent-strace", "version": __version__, "command": "review"},
@@ -1286,6 +1300,7 @@ def build_change_record(
         "limits": _limits(
             change, sessions, report.refused, approval,
             approvals.get("head_sha") if approvals is not None else None,
+            unsure_calls=unsure_calls,
             reads_ci=report_reads_ci(report),
             signatures=report.checkpoint_signatures,
         ),

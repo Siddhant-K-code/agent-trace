@@ -2285,7 +2285,7 @@ The `approval` block then holds:
 | `recorded`, `source` | `true` and `github`. `source` names the API the approvals were read from, not the forge. |
 | `author` | the pull request author's login |
 | `head_sha` | the head approvals are compared with: `change.head_sha`, the head the findings describe. A merge queue record has no `change.head_sha`, so it is the pull request's head as GitHub reports it. |
-| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request), `matches_operator` and [`submitted_by_session`](#approvals-a-session-submitted). When a `Bot` opened the pull request, also `is_assignee` and `is_coauthor`; see [bot-opened pull requests](#bot-opened-pull-requests) |
+| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request), `matches_operator` and, when a session is linked, [`submitted_by_session`](#approvals-a-session-submitted). When a `Bot` opened the pull request, also `is_assignee` and `is_coauthor`; see [bot-opened pull requests](#bot-opened-pull-requests) |
 | `changes_requested` | each reviewer whose deciding review requested changes, with its `commit_id` and `on_head` |
 | `commit_authors` | the logins GitHub links to the authors and committers of the pull request's commits, without `web-flow`, the committer of changes made in GitHub's web UI. No email or name is written. |
 | `independent` | `none` when no approval is on the head; `no` when every approval of the head is from a bot, the author, a commit author, a session operator, a session's tool call or, on a bot-opened pull request, an assignee or co-author; `unknown` when a bot opened the pull request, an approval of the head would otherwise qualify, and nothing names who asked for the change (see [bot-opened pull requests](#bot-opened-pull-requests)); `yes` when an approval of the head qualifies |
@@ -2347,23 +2347,32 @@ file.
 An agent that approves a pull request with `gh` or an API token does so in the
 name of the token's owner, so GitHub shows a person's approval.
 `submitted_by_session` is `true` when a linked session's tool call submitted the
-approval. It is not independent, and `limits` says how many there are.
+approval. It is not independent, and `limits` says how many there are. Without
+a linked session, the field is left out.
 
 The calls are the `approve` ones in
 [`facts.forge_actions`](#approvals-and-merges-the-session-submitted) that did
 not fail. A call does not say whose token it used or which commit it approved,
-so it is matched to the approval by time: of the approvals submitted between the
-call and its result, with 30 seconds on each side for clocks that differ, it is
-the one closest to the result. A call that names another repository or number
-does not match, and one that names none can.
+so it is matched by time to one of the pull request's approvals and dismissed
+reviews, which may have been approvals or change requests. Of those submitted
+between the call and its result, with 30 seconds on each side for clocks that
+differ, it is the one closest to the result. A call without a result only
+matches within 30 seconds of the call itself. A call that names another
+repository or number does not match, and one that names none can.
+
+When there was more than one to choose from, the marked approval may be
+another one, and the approval of a session can then count as independent.
+`limits` says for how many calls this is so.
 
 `false` is not proof that a person submitted the approval. It is `false` for a
 call that is [not detected](#approvals-and-merges-the-session-submitted), one in
 a session that is not linked, comes from a review note or is an Entire
-checkpoint without timestamps, and one whose approval came after its result, as
-with a command in the background. It can also be `true` for a person's approval,
-when the result of the call is `unknown`, the call submitted nothing and the
-person approved in that time.
+checkpoint without timestamps, one whose approval came more than 30 seconds
+after its result, as with a command in the background, and one with another
+review closer to its result. It can also be `true` for a person's approval: when
+it is closer to the result than the session's own, or when the result of the
+call is `unknown`, the call submitted nothing and the person approved in that
+time.
 
 ##### Bot-opened pull requests
 

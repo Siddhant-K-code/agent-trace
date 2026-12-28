@@ -1189,7 +1189,7 @@ class TestApprovals(_ApprovalsCase):
             "approvals": [{
                 "reviewer": "reviewer1", "reviewer_type": "User", "commit_id": SHA,
                 "on_head": True, "is_author": False, "authored_commits": False,
-                "matches_operator": False, "submitted_by_session": False,
+                "matches_operator": False,
             }],
             "changes_requested": [],
             "commit_authors": ["author1"],
@@ -1282,7 +1282,6 @@ class TestApprovals(_ApprovalsCase):
         self.assertEqual(approval["approvals"][0], {
             "reviewer": "alice", "reviewer_type": "User", "commit_id": SHA, "on_head": True,
             "is_author": False, "authored_commits": False, "matches_operator": False,
-            "submitted_by_session": False,
             "is_assignee": True, "is_coauthor": False,
         })
         self.assertEqual(approval["author"], "agent[bot]")
@@ -1381,7 +1380,7 @@ class TestApprovals(_ApprovalsCase):
         self.assertEqual(approval["approvals"], [{
             "reviewer": "ci-app[bot]", "reviewer_type": "Bot", "commit_id": SHA,
             "on_head": True, "is_author": False, "authored_commits": False,
-            "matches_operator": False, "submitted_by_session": False,
+            "matches_operator": False,
         }])
         self.assertEqual(approval["independent"], "no")
         self.assertIn("1 approval(s) are from accounts GitHub reports as bots. They are "
@@ -1505,13 +1504,11 @@ class TestApprovals(_ApprovalsCase):
         self.assertEqual(approval["approvals"], [
             {"reviewer": "ci-app[bot]", "reviewer_type": "Bot", "commit_id": SHA,
              "on_head": True, "is_author": False, "authored_commits": False,
-             "matches_operator": False, "submitted_by_session": False},
+             "matches_operator": False},
             {"reviewer": "rev-c", "reviewer_type": None, "commit_id": None, "on_head": False,
-             "is_author": False, "authored_commits": False, "matches_operator": False,
-             "submitted_by_session": False},
+             "is_author": False, "authored_commits": False, "matches_operator": False},
             {"reviewer": "rev-d", "reviewer_type": "User", "commit_id": None, "on_head": False,
-             "is_author": False, "authored_commits": False, "matches_operator": False,
-             "submitted_by_session": False},
+             "is_author": False, "authored_commits": False, "matches_operator": False},
         ])
         self.assertEqual(approval["commit_authors"], ["author1"])
         self.assertEqual((approval["independent"], approval["truncated"]), ("no", False))
@@ -1663,6 +1660,10 @@ class TestSessionApprovals(_ApprovalsCase):
     def marked(self, approval):
         return [item["reviewer"] for item in approval["approvals"] if item["submitted_by_session"]]
 
+    def unsure(self, record):
+        """Return the lines of the record's limits about calls with more than one review."""
+        return [line for line in record["limits"] if "more than one review" in line]
+
     def test_it_is_marked_and_not_independent(self):
         sid = self.calls(("gh pr review 12 -R octo/app --approve -b 'Looks good to me'", 0, 2, False))
         record = self.record(_FakeGitHub([_review("Lead", at=1)]), sid)
@@ -1673,9 +1674,11 @@ class TestSessionApprovals(_ApprovalsCase):
             "call. They are listed but do not count as independent.", record["limits"],
         )
         self.assertNotIn("Looks good to me", json.dumps(record))
-        # Without the session, nothing says so.
+        self.assertEqual(self.unsure(record), [])
+        # Without the session, nothing is known about it.
         record = self.record(_FakeGitHub([_review("lead", at=1)]))
-        self.assertEqual((self.marked(record["approval"]), record["approval"]["independent"]), ([], "yes"))
+        self.assertNotIn("submitted_by_session", record["approval"]["approvals"][0])
+        self.assertEqual(record["approval"]["independent"], "yes")
         self.assertFalse(any("tool call" in line for line in record["limits"]))
 
     def test_which_calls_match(self):
@@ -1702,6 +1705,12 @@ class TestSessionApprovals(_ApprovalsCase):
                 approval = self.record(_FakeGitHub([_review("lead", at=1)]), sid)["approval"]
                 self.assertEqual(self.marked(approval), ["lead"] if expected else [])
                 self.assertEqual(approval["independent"], "no" if expected else "yes")
+
+    def test_the_case_of_a_repository_does_not_matter(self):
+        sid = self.calls(("gh pr review 12 -R octo/app --approve", 0, 2, False))
+        change = {**GITHUB_CHANGE, "repository": "Octo/App"}
+        approval = self.record(_FakeGitHub([_review("lead", at=1)]), sid, change=change)["approval"]
+        self.assertEqual(self.marked(approval), ["lead"])
 
     def test_the_time_of_the_approval(self):
         # The seconds from the call to the approval, how long the call took, and the answer.
@@ -1738,6 +1747,42 @@ class TestSessionApprovals(_ApprovalsCase):
             with self.subTest(name):
                 approval = self.record(_FakeGitHub(reviews), sid)["approval"]
                 self.assertEqual((self.marked(approval), approval["independent"]), (marked, independent))
+
+    def test_a_call_with_more_than_one_review_in_its_time_is_reported(self):
+        sid = self.calls(("gh pr review 12 --approve", 0, 2, False))
+        bot = {"kind": "Bot", "at": 2}
+        cases = {
+            # The agent approved as lead, and the bot's approval is closer to the result.
+            "a bot": ([_review("lead", at=1), _review("autoapprove[bot]", **bot)], ["autoapprove[bot]"], "yes"),
+            "GitHub's clock is ahead": ([_review("lead", at=11), _review("alice", at=3)], ["alice"], "yes"),
+            "a dismissed review": ([_review("lead", at=1), _review("alice", "DISMISSED", at=2)], [], "yes"),
+            "the same account": ([_review("lead", at=-20), _review("lead", at=1)], ["lead"], "no"),
+        }
+        for name, (reviews, marked, independent) in cases.items():
+            with self.subTest(name):
+                record = self.record(_FakeGitHub(reviews), sid)
+                approval = record["approval"]
+                self.assertEqual((self.marked(approval), approval["independent"]), (marked, independent))
+                self.assertEqual(self.unsure(record), [
+                    "1 tool call(s) that approved had more than one review in their time, so the "
+                    "approval marked for them may be another one.",
+                ])
+        # A review that no approve call can have sent, or one outside the time, is no other choice.
+        for other in (_review("alice", "CHANGES_REQUESTED", at=2), _review("alice", at=33)):
+            with self.subTest(other=other):
+                record = self.record(_FakeGitHub([_review("lead", at=1), other]), sid)
+                self.assertEqual((self.marked(record["approval"]), self.unsure(record)), (["lead"], []))
+
+    def test_each_call_with_more_than_one_review_counts(self):
+        sid = self.calls(
+            ("gh pr review 12 --approve", 0, 2, False), ("gh pr review 12 --approve", 500, 2, False),
+            ("gh pr review 12 --approve", 1000, 2, False),
+        )
+        reviews = [_review(login, at=at) for login, at in (
+            ("lead", 1), ("alice", 2), ("bob", 501), ("carol", 502), ("dave", 1001))]
+        record = self.record(_FakeGitHub(reviews), sid)
+        self.assertEqual(self.marked(record["approval"]), ["alice", "carol", "dave"])
+        self.assertTrue(self.unsure(record)[0].startswith("2 tool call(s) "))
 
     def test_a_time_that_is_not_valid_matches_nothing(self):
         sid = self.calls(("gh pr review 12 --approve", 0, 2, False))
