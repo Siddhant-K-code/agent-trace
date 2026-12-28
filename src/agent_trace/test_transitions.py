@@ -59,6 +59,10 @@ def _junit(text: str) -> dict[str, bool]:
     return cases
 
 
+def _has_vitest_count(line: str) -> bool:
+    return re.search(r"\(\d+\)$", _JS_TIME.sub("", line)) is not None
+
+
 def _result_lines(label: str, text: str) -> Iterator[str]:
     previous = ""
     previous_indent = 0
@@ -72,11 +76,12 @@ def _result_lines(label: str, text: str) -> Iterator[str]:
             continue
         if not _VITEST_ROW.fullmatch(line):
             continue
+        # ❯ also starts stack frames and annotations. Failed suites end in a count.
+        if line[0] == "❯" and not _has_vitest_count(line):
+            continue
         indent = len(clean) - len(line)
         # A trailing count denotes a suite only if the next tree row is nested.
-        if previous and (
-            indent <= previous_indent or not re.search(r"\(\d+\)$", _JS_TIME.sub("", previous))
-        ):
+        if previous and (indent <= previous_indent or not _has_vitest_count(previous)):
             yield previous
         previous = line if _JS.fullmatch(line) else ""
         previous_indent = indent

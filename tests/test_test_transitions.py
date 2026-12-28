@@ -100,18 +100,41 @@ class TestTransitions(_StoreCase):
 
     def test_vitest_keeps_a_count_name_before_a_failed_suite(self):
         from agent_trace.test_transitions import outcomes
-        output = (
-            " ❯ a.test.mjs (3 tests | 1 failed) 12ms\n"
-            "   ✓ west (2) 1ms\n"
-            "   ❯ arc (2)\n"
-            "     × east 2ms\n"
-            "     ✓ north 1ms\n"
-        )
-        self.assertEqual(outcomes("vitest", output),
-                         {"west (2)": True, "east": False, "north": True})
+        for duration in ("", " 1200ms"):
+            tree = (
+                " ❯ a.test.mjs (3 tests | 1 failed) 12ms\n"
+                "   ✓ west (2) 1ms\n"
+                f"   ❯ arc (2){duration}\n"
+                "     × east 2ms\n"
+                "     ✓ north 1ms\n"
+            )
+            self.assertEqual(outcomes("vitest", tree),
+                             {"west (2)": True, "east": False, "north": True}, tree)
         for marker in ("↓", "□"):
             tree = f"   ✓ west (2) 1ms\n   ✓ arc (1)\n     {marker} east\n"
             self.assertEqual(outcomes("vitest", tree), {"west (2)": True}, tree)
+
+    def test_vitest_verbose_annotations_do_not_hide_tests(self):
+        from agent_trace.test_transitions import compare, outcomes
+        output = (
+            " × a.test.mjs:9 > breaks (3) 2ms\n"
+            "   → expected 1 to be 2\n"
+            "\n"
+            "   ❯ a.test.mjs:10:5 notice\n"
+            "     ↳ saved a screenshot\n"
+            "\n"
+            " ✓ a.test.mjs:12 > plain 1ms\n"
+            " ✓ a.test.mjs:14 > handles (2) 1ms\n"
+            "   ❯ a.test.mjs:15:5 notice\n"
+            "     ↳ saved a screenshot\n"
+        )
+        final = outcomes("vitest", output)
+        self.assertEqual(final, {"a.test.mjs:9 > breaks (3)": False,
+                                 "a.test.mjs:12 > plain": True,
+                                 "a.test.mjs:14 > handles (2)": True})
+        baseline = {"a.test.mjs:9 > breaks (3)": True}
+        fact = compare("session", "vitest", baseline, final, set())
+        self.assertEqual(fact["broken"], ["a.test.mjs:9 > breaks (3)"])
 
     def test_vitest_suite_counts_durations_and_detail_lines(self):
         from agent_trace.test_transitions import outcomes
