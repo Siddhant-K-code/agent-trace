@@ -203,10 +203,10 @@ def observe_session(store: TraceStore, session_id: str) -> dict:
                 # /proc and /sys as audit reads the path.
                 resolved = normalize_path(path)
                 if (
-                    path 
-                    and resolved not in ("/proc", "/sys") 
+                    path
+                    and resolved not in ("/proc", "/sys")
                     and not resolved.startswith(("/proc/", "/sys/"))
-                    ):
+                ):
                     files_read.append(path)
 
         elif rule == "write":
