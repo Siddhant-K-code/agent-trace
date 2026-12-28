@@ -142,15 +142,22 @@ class Collector:
         self.received: list[tuple[str, str, bytes]] = []
         # Every request, with or without a body: (method, path).
         self.requests: list[tuple[str, str]] = []
+        # A status to answer every request with, as agent-strace server sends an error.
+        self.refuse_with: int | None = None
         handler = server_module._make_handler(TraceStore(self.storage), threading.Lock(), auth_key=KEY)
-        received, requests = self.received, self.requests
+        received, requests, collector = self.received, self.requests, self
 
         class Recording(handler):
             def parse_request(self):
                 parsed = super().parse_request()
                 if parsed:
                     requests.append((self.command, self.path))
+                    if collector.refuse_with:
+                        self.close_connection = True
+                        self._send_json(collector.refuse_with, {"error": "refused in this test"})
+                        return False
                 return parsed
+
             def _read_body(self):
                 body = super()._read_body()
                 if body is not None:
@@ -1417,6 +1424,40 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertIn("Done: 0 uploaded, 0 up to date, 1 not uploaded, 1 streamed.\n", out)
         self.assertNotIn(push._REFUSED_EVERY_SESSION, out)
 
+
+    def test_a_collector_that_answers_403_to_everything_gets_one_get_a_session(self):
+        # The counts read first get the 403: each session fails there, nothing
+        # is posted, and the run says every session got a 403.
+        streamed, local = "refusedstream001", "refusedlocal0001"
+        self.stream(streamed, ("session-start", "user-prompt"))
+        self.record_locally(local)
+        self.login_for(streamed, local)
+        self.collector.refuse_with = 403
+        before = len(self.collector.requests)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(sorted(self.collector.requests[before:]),
+                         [("GET", f"/sessions/{local}"), ("GET", f"/sessions/{streamed}")])
+        self.assertIn(push._REFUSED_EVERY_SESSION, out)
+        for session_id in (streamed, local):
+            self.assertIn(f"  {session_id}  not uploaded: the collector refused this session for this key", out)
+            self.assertEqual(self.ledger_entry(session_id)["error"], "forbidden")
+
+    def test_only_a_404_to_the_counts_read_first_means_no_such_session(self):
+        # Any other answer fails the session there, and push posts nothing.
+        streamed, local = "readfailedstrm01", "readfailedlocl01"
+        self.stream(streamed, ("session-start", "user-prompt"))
+        self.record_locally(local)
+        self.login_for(streamed, local)
+        self.collector.refuse_with = 400
+        before = len(self.collector.requests)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(sorted(self.collector.requests[before:]),
+                         [("GET", f"/sessions/{local}"), ("GET", f"/sessions/{streamed}")])
+        for session_id in (streamed, local):
+            self.assertIn(f"  {session_id}  not uploaded: could not read the collector's counts: HTTP 400", out)
+        self.assertNotIn(push._REFUSED_EVERY_SESSION, out)
 
 
 # ---------------------------------------------------------------------------
