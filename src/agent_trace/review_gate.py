@@ -22,8 +22,9 @@ join it on. It holds no prompt text or command strings.
 ``--approvals`` also reads a GitHub pull request's reviews and commits from the
 GitHub API into the record's approval block, and says whether an approval of
 the head the record describes came from someone other than the pull request's
-author, a commit author or a linked session's operator. A bot's approval is
-listed but never counts as independent. It never changes the gate.
+author, a commit author or a linked session's operator. A bot's approval, and
+one that a linked session submitted, is listed but never counts as independent.
+It never changes the gate.
 
 Both files are written before the review prints, and only when the review
 exits 0 or 1. When both are asked for, both are written or neither is, and
@@ -48,6 +49,7 @@ from urllib.parse import quote, unquote, urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 from . import __version__
+from .ci_crosscheck import _parse_timestamp
 from .entire_checkpoint import ImportedSession
 from .entire_signature import CheckpointSignature
 from .evidence_packet import canonical_digest, source_trace_digest
@@ -129,7 +131,11 @@ _WEB_COMMITTER = "web-flow"
 # GitHub's noreply email domain: ID+login@ or, for older accounts, login@.
 _NOREPLY_DOMAIN = "users.noreply.github.com"
 # An approval with any of these is not independent of the change.
-_NOT_INDEPENDENT = ("is_author", "is_assignee", "authored_commits", "is_coauthor", "matches_operator")
+_NOT_INDEPENDENT = (
+    "is_author", "is_assignee", "authored_commits", "is_coauthor", "matches_operator", "submitted_by_session",
+)
+# How many seconds the clock that timed a tool call may be off from GitHub's.
+_CLOCK_DIFFERENCE = 30
 _PAGE_SIZE = 100
 _REVIEW_PAGES = 10
 # GitHub lists at most 250 commits of a pull request.
@@ -707,6 +713,15 @@ def _login(account: Any) -> str | None:
     return login if _LOGIN_RE.fullmatch(name) else None
 
 
+def _moment(value: Any) -> float | None:
+    """Return an API time such as ``2026-01-02T03:04:05Z`` in Unix seconds, or None."""
+    try:
+        parsed = _parse_timestamp(value)
+        return usable_time(parsed.timestamp()) if parsed else None
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _account_type(account: Any) -> str | None:
     kind = account.get("type") if isinstance(account, dict) else None
     return kind if isinstance(kind, str) and _ACCOUNT_TYPE_RE.fullmatch(kind) else None
@@ -738,7 +753,8 @@ def read_github_approvals(
 
     Returns the pull request's author and its head SHA on GitHub now, each
     reviewer's latest review in a deciding state (``APPROVED``,
-    ``CHANGES_REQUESTED`` or ``DISMISSED``; a comment never changes it), the
+    ``CHANGES_REQUESTED`` or ``DISMISSED``; a comment never changes it), when
+    each approval was submitted, also those that are not the latest, the
     logins that authored or committed its commits, and whether a list had
     more than was read. When a bot opened the pull request, also returns its
     non-bot assignees, the logins its commits' ``Co-authored-by`` trailers may
@@ -794,6 +810,7 @@ def read_github_approvals(
     except (OSError, ValueError, http.client.HTTPException) as exc:
         return _unread("unreadable", f"GitHub API request failed: {post_error_detail(exc)}")
     decisions: dict[str, dict[str, Any]] = {}
+    submitted: list[tuple[str, float]] = []
     # GitHub lists reviews oldest first, so a later one replaces an earlier one.
     for review in reviews:
         if not isinstance(review, dict) or review.get("state") not in _DECISIVE_STATES:
@@ -801,11 +818,16 @@ def read_github_approvals(
         reviewer = _login(review.get("user"))
         if reviewer is None:
             continue
+        at = _moment(review.get("submitted_at"))
+        # A dismissed review was an approval or asked for changes. Which one is not known.
+        if at is not None and review["state"] != "CHANGES_REQUESTED":
+            submitted.append((reviewer.lower(), at))
         decisions[reviewer.lower()] = {
             "reviewer": reviewer,
             "reviewer_type": _account_type(review.get("user")),
             "state": review["state"],
             "commit_id": _sha(review.get("commit_id")),
+            "submitted_at": at,
         }
     bot_author = _account_type(pull["user"]) == _BOT_TYPE
     # Every account GitHub reports as a bot, so a trailer naming one is not a person.
@@ -852,6 +874,7 @@ def read_github_approvals(
         "named_coauthors": sorted(noreply - agents),
         "head_sha": head_sha,
         "decisions": [decisions[key] for key in sorted(decisions)],
+        "submitted": submitted,
         "commit_authors": [authors[key] for key in sorted(authors)],
         "truncated": more_reviews or more_commits or unlisted,
     }
@@ -908,10 +931,55 @@ def _coauthor_identities(message: Any) -> list[str]:
     return identities
 
 
+def _session_approvals(
+    submitted: Sequence[tuple[str, float]],
+    join_on: Mapping[str, Any],
+    sessions: Sequence[Mapping[str, Any]],
+    actions: Sequence[Mapping[str, Any]],
+) -> set[tuple[str, float]]:
+    """Return those of the *submitted* approvals that a tool call of a session sent.
+
+    A call names neither the account nor the commit, so the approval is found
+    by time: of those submitted between the call and its result, the one
+    closest to the result. *actions* are Stewardship's ``forge_actions``.
+    """
+    # The calls of an undated Entire checkpoint carry the time it was read.
+    undated = {
+        session["session_id"] for session in sessions
+        if session["evidence_source"] == "entire_checkpoint" and session["started_at"] is None
+    }
+    calls = set()
+    for action in actions:
+        start, end = usable_time(action["timestamp"]), usable_time(action["result_timestamp"])
+        if (
+            (action["action"], action["forge"]) != ("approve", "github")
+            or action["result"] == "failed" or start is None or action["session_id"] in undated
+        ):
+            continue
+        # A call that names no pull request, or only its number, may be for this one.
+        if any(
+            named and named.lower() != str(join_on[key]).lower()
+            for named, key in ((action["repository"], "repository"), (action["number"], "change_id"))
+        ):
+            continue
+        calls.add((start, start if end is None else end))
+    found = set()
+    for start, end in calls:
+        near = [
+            (abs(at - end), at, login) for login, at in submitted
+            if start - _CLOCK_DIFFERENCE <= at <= end + _CLOCK_DIFFERENCE
+        ]
+        if near:
+            _, at, login = min(near)
+            found.add((login, at))
+    return found
+
+
 def _approval(
     join_on: dict[str, Any],
     read: Mapping[str, Any] | None,
     sessions: Sequence[Mapping[str, Any]],
+    actions: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Return the change record's approval block from what --approvals read.
 
@@ -933,6 +1001,7 @@ def _approval(
     operators = {
         _operator_login(s["driven_by"]) for s in sessions if isinstance(s.get("driven_by"), str)
     }
+    by_session = _session_approvals(read.get("submitted", ()), join_on, sessions, actions)
     approvals, changes_requested = [], []
     for decision in read["decisions"]:
         reviewer = decision["reviewer"]
@@ -947,6 +1016,7 @@ def _approval(
                 "is_author": login == author,
                 "authored_commits": login in committers,
                 "matches_operator": login in operators,
+                "submitted_by_session": (login, decision.get("submitted_at")) in by_session,
             }
             if bot_author:
                 approval["is_assignee"] = login in assignees
@@ -1026,6 +1096,18 @@ def _approval_limits(
         limits.append(
             f"{bots} approval(s) are from accounts GitHub reports as bots. They are listed "
             "but do not count as independent."
+        )
+    submitted = sum(item["submitted_by_session"] for item in approval["approvals"])
+    if submitted:
+        limits.append(
+            f"{submitted} approval(s) were submitted by a tool call of a linked session, going "
+            "by the time of the call. They are listed but do not count as independent."
+        )
+    notes = sum(session["evidence_source"] == "review_note" for session in sessions)
+    if notes:
+        limits.append(
+            f"{notes} session(s) come from a review note, which does not list their tool calls, "
+            "so an approval that one of them submitted is not marked."
         )
     if approval["truncated"]:
         limits.append(
@@ -1143,11 +1225,14 @@ def build_change_record(
     sessions = [dict(session) for session in sessions]
     evidence = {}
     dependencies = None
+    actions: Sequence[Mapping[str, Any]] = ()
     for finding in report.findings:
         section, question = CHANGE_SECTIONS[finding.name]
         facts = dict(finding.facts)
         if finding.name == "scope":
             dependencies = facts.pop("dependencies", None)
+        elif finding.name == "stewardship":
+            actions = facts.get("forge_actions", ())
         evidence[section] = {
             "finding": finding.name,
             "question": question,
@@ -1174,7 +1259,7 @@ def build_change_record(
         "repository": change["repository"],
         "change_id": change["id"],
         "head_sha": change["head_sha"],
-    }, approvals, sessions)
+    }, approvals, sessions, actions)
     record: dict[str, Any] = {
         "schema": CHANGE_RECORD_SCHEMA,
         "generated_by": {"tool": "agent-strace", "version": __version__, "command": "review"},

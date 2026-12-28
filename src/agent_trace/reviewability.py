@@ -1777,6 +1777,7 @@ def _forge_actions(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     for session in sessions:
         outcomes: dict[int, tuple[str, int | None, str]] | None = None
+        results: dict[int, int] = {}
         turn = 0
         for index, event in enumerate(session.events):
             if event.event_type == EventType.USER_PROMPT and not _app_generated(event):
@@ -1795,9 +1796,10 @@ def _forge_actions(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
             if not actions:
                 continue
             if outcomes is None:
-                outcomes = _call_outcomes(session.events)[0]
+                outcomes, results = _call_outcomes(session.events)
             outcome = outcomes.get(index, ("unknown", None, ""))
             result = outcome[0]
+            returned = session.events[results[index]].timestamp if index in results else None
             if command:
                 scripts = [script for script, _ in run_scripts(command)]
                 result = "unknown" if any(map(has_repeater, scripts)) else _part_result(scripts, outcome)
@@ -1810,6 +1812,7 @@ def _forge_actions(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
                     "auto": action.auto,
                     "admin": action.admin,
                     "timestamp": event.timestamp,
+                    "result_timestamp": returned,
                     "turn": turn if session.session_id in roots and turn else None,
                     "result": result,
                     "session_id": session.session_id,
