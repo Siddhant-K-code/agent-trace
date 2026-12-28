@@ -2,6 +2,8 @@
 
 Three ways to capture agent sessions. Pick the one that matches your agent.
 
+For [Amp](amp.md), use the project plugin example to check one Python test run before a push, or connect the MCP server to read existing traces.
+
 ---
 
 ## Option 1: CLI hooks (recommended)

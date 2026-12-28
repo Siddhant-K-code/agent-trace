@@ -114,6 +114,10 @@ Install the CLI first (`uv tool install agent-strace` or `pip install agent-stra
 
 The server reads `.agent-traces/` in the directory the client starts it from. Clients do not always start servers in your project, so point it at a fixed store with `--trace-dir` or `AGENT_TRACE_DIR` when in doubt. See [Global options](commands.md#global-options).
 
+**Amp**
+
+See [Read existing traces in Amp](amp.md#read-existing-traces-in-amp) for a project-scoped stdio configuration. An orb needs its own copy of the CLI and the traces.
+
 **Claude Code**
 
 ```bash

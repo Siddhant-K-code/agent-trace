@@ -2,6 +2,8 @@
 
 Instrument any supported agent framework without modifying application code.
 
+For Amp, see [Check a test run before shipping](amp.md). The example uses an Amp project plugin and runs independently of `agent-strace auto`.
+
 ---
 
 ## Quick start
