@@ -32,6 +32,7 @@ from .global_scope import (
     git_root,
     is_agent_strace_hook_command,
 )
+from .hooks import OMITTED
 from .models import EventType, SessionMeta, TraceEvent, usable_text, usable_time
 from .store import TraceStore
 
@@ -239,9 +240,8 @@ class HookConfigReport:
 
 _Files = dict[str, tuple[str, bool]]
 
-# What a metadata-only collector keeps in place of a path, digest or directory.
+# A metadata-only collector keeps OMITTED in place of a path, digest or directory.
 # It says nothing about the settings, so two of them never compare equal.
-_OMITTED = "[OMITTED]"
 
 
 def _recorded(event: TraceEvent) -> _Files | None:
@@ -257,7 +257,7 @@ def _recorded(event: TraceEvent) -> _Files | None:
             and isinstance(item.get("path"), str)
             and isinstance(item.get("digest"), str)
             and isinstance(item.get("agent_strace"), bool)
-            and _OMITTED not in (item["path"], item["digest"])
+            and OMITTED not in (item["path"], item["digest"])
         ):
             return None
         files[item["path"]] = (item["digest"], item["agent_strace"])
@@ -280,7 +280,7 @@ def _compare(before: _Files, after: _Files) -> Iterator[HookConfigChange]:
 def _working_dir(meta: SessionMeta) -> str:
     attribution = meta.attribution if isinstance(meta.attribution, dict) else {}
     working_dir = usable_text(attribution.get("working_dir"))
-    return "" if working_dir == _OMITTED else working_dir
+    return "" if working_dir == OMITTED else working_dir
 
 
 def _earlier_start(

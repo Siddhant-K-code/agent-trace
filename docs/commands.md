@@ -838,6 +838,9 @@ Hooks:     changed since session abc123def456ghij
   - ~/.claude/settings.json: hook settings added
 ```
 
+On a metadata-only copy where the path, digest or directory is omitted,
+`compared_with` is `null` and `changes` is empty: the comparison is unavailable.
+
 - The digest covers only the settings that decide which hooks run. A permission
   Claude Code saves in the same file is not a change.
 - A resumed session also compares its own starts.
