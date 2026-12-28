@@ -1130,12 +1130,13 @@ class TestCollectorRoundTrip(StreamCase):
                       "and this machine has 1 up to seq 1\n", out)
         entry = self.ledger_entry(session_id)
         self.assertEqual((entry["error"], entry["streamed_count"]), ("count_mismatch", 2))
-        # A line streamed since: counts the streamed lines explain keep the count recorded.
+        # A line streamed since: counts the streamed lines explain raise the
+        # count recorded to the events beyond the file's.
         self.stream(session_id, ("stop",), 2)
         code, out = self.push()
         self.assertEqual(code, 1, out)
         self.assertIn(f"  {session_id}  not uploaded: the collector has 4 events up to seq 1", out)
-        self.assertEqual(self.ledger_entry(session_id)["streamed_count"], 2)
+        self.assertEqual(self.ledger_entry(session_id)["streamed_count"], 3)
         bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
         self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (4, []))
 
@@ -1210,6 +1211,83 @@ class TestCollectorRoundTrip(StreamCase):
                       "and this machine has 2 up to seq 2\n", out)
         entry = self.ledger_entry(session_id)
         self.assertEqual((entry["error"], entry["streamed_count"]), ("count_mismatch", 1))
+
+    def sent_with_a_seq_gap_then_last_get_failed(self, session_id):
+        """Record two lines around a blank one, seq 1 and 3; push them, failing the last GET."""
+        self.record_locally(session_id)
+        path = self.traces / session_id / "events.ndjson"
+        first, rest = path.read_bytes().split(b"\n", 1)
+        path.write_bytes(first + b"\n\n" + rest)
+        self.login_for(session_id)
+        real, calls = push.Uploader.counts, []
+
+        def counts(uploader, sid, missing_ok=False):
+            calls.append(missing_ok)
+            if len(calls) == 3:
+                raise push._SessionFailed("http_500", "the collector answered HTTP 500")
+            return real(uploader, sid, missing_ok=missing_ok)
+
+        with mock.patch.object(push.Uploader, "counts", counts):
+            self.assertEqual(self.push()[0], 1)
+        self.assertEqual(calls, [True, False, False])
+        self.assertEqual(self.stored(session_id), (2, 3))
+        self.assertEqual(self.ledger_entry(session_id)["confirmed_count"], 0)
+
+    def chain_claims(self, posted):
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
+        return len(bodies), [body["local_chain_ok"] for body in bodies if "local_chain_ok" in body]
+
+    def test_streamed_lines_hidden_in_a_seq_gap_are_learned_from_the_counts_at_the_end(self):
+        # Two streamed lines: 4 events up to seq 3. The counts read first show
+        # 1 beyond max_seq, as one hides in the gap at seq 2. The counts at
+        # the end have the file's max_seq and 2 more events than its 2 lines,
+        # so the ledger records 2, and a later loss of one is caught.
+        session_id = "seqgapstreamed01"
+        self.sent_with_a_seq_gap_then_last_get_failed(session_id)
+        self.stream(session_id, ("user-prompt", "stop"), 2)
+        self.assertEqual(self.stored(session_id), (4, 3))
+        posted = len(self.collector.received)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.chain_claims(posted), (2, []))
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 4 events up to seq 3, "
+                      "and this machine has 2 up to seq 3\n", out)
+        entry = self.ledger_entry(session_id)
+        self.assertEqual((entry["error"], entry["streamed_count"]), ("count_mismatch", 2))
+        events = self.collector.storage / session_id / "events.ndjson"
+        lines = events.read_bytes().splitlines(keepends=True)
+        streamed = [n for n, line in enumerate(lines) if "seq" not in json.loads(line)]
+        events.write_bytes(b"".join(line for n, line in enumerate(lines) if n != streamed[-1]))
+        self.assertEqual(self.stored(session_id), (3, 3))
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector now has 3 events, fewer than the 2 streamed "
+                      "events it had plus the 2 lines sent in this run; this machine has no copy of the streamed "
+                      "lines to send again\n", out)
+        entry = self.ledger_entry(session_id)
+        self.assertEqual((entry["error"], entry["streamed_count"]), ("streamed_lost", 1))
+
+    def test_a_seq_gap_with_nothing_streamed_is_no_streamed_line(self):
+        # 2 events up to seq 3: the gap is a blank line here, not a line the
+        # collector lacks a seq for. The difference is below 0, so the counts
+        # read first find nothing streamed, in a run that fails and in one
+        # that uploads, and every body claims the chain result.
+        session_id = "seqgapnostream01"
+        self.sent_with_a_seq_gap_then_last_get_failed(session_id)
+        posted = len(self.collector.received)
+        failed = push._SessionFailed("http_503", "the collector answered HTTP 503")
+        with mock.patch.object(push.Uploader, "upload", side_effect=failed):
+            self.assertEqual(self.push()[0], 1)
+        entry = self.ledger_entry(session_id)
+        self.assertEqual((entry["error"], entry["confirmed_count"]), ("http_503", 0))
+        self.assertNotIn("streamed_count", entry)
+        before = len(self.collector.requests)
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.collector.requests[before], ("GET", f"/sessions/{session_id}"))
+        self.assertEqual(self.chain_claims(posted), (2, [True, True]))
+        self.assertIn(f"  {session_id}  uploaded: 2 events confirmed (2 sent in this run)\n", out)
+        self.assertNotIn("streamed_count", self.ledger_entry(session_id))
 
     def test_lines_streamed_after_an_upload_are_learned_from_the_counts(self):
         # Uploaded first, streamed after: the ledger confirms lines, so push

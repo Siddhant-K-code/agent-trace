@@ -1694,11 +1694,14 @@ While the ledger has `streamed_count` for a session, the collector holds
 lines this machine never had, so `push` posts the session's metadata without
 `local_chain_ok`. A session with local event lines that the collector also
 has streamed lines for is never confirmed: its count is higher, and it is not
-uploaded. When the collector has the local file's `max_seq` and at least
-`streamed_count` more events than the file, the streamed lines explain the
-difference, and the ledger keeps `streamed_count`, so later runs still leave
-`local_chain_ok` out and still check for lost lines. A run in which a request
-fails keeps it too, since `push` then has no counts to go by.
+uploaded. When the counts at the end of a run have the local file's
+`max_seq` and at least `streamed_count` more events than the file, the
+streamed lines explain the difference, and the ledger sets `streamed_count`
+to the events beyond the file's: the count it had, or more, when lines were
+streamed since or hid in the file's `seq` gaps (see below). So later runs
+still leave `local_chain_ok` out, and check for lost lines against every
+streamed line those counts showed. A run in which a request fails keeps
+`streamed_count`, since `push` then has no counts to go by.
 
 The ledger gets `streamed_count` in two more ways:
 
@@ -1707,11 +1710,14 @@ The ledger gets `streamed_count` in two more ways:
   any, with no `push` in between, or after a run whose last `GET` failed,
   or with an older `push` in between. When the counts read first show more
   events than `max_seq`, every body of that run leaves `local_chain_ok` out,
-  and the ledger records the difference from that run; a failed request, or
-  counts the streamed lines explain, keep it. The difference is a lower
-  bound: a file with blank lines has gaps in its `seq`, and streamed lines
-  can hide in them. Those are learned from the counts at the end of the run,
-  which still posts `local_chain_ok`, as in the next case.
+  and the ledger records the difference from that run, which a failed
+  request keeps. The difference is a lower bound: a file with blank lines
+  has gaps in its `seq`, and streamed lines can hide in them. Hidden lines
+  are learned at the end of a run whose counts have the file's `max_seq` and
+  more events than the file, at least `streamed_count` more when the ledger
+  has one: the ledger then records every event beyond the file's. When every
+  streamed line hides, the difference is 0 or less, so the counts read first
+  find none, and that run still posts `local_chain_ok`, as in the next case.
 - A session already uploaded gains streamed lines. `push` reads no counts
   before it sends such a session, so the first run that sends it again still
   posts `local_chain_ok`, and a collector that stores contract fields on

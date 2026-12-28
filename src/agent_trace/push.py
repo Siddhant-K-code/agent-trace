@@ -1907,9 +1907,12 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         record.update(status=SENDING, error="count_mismatch", updated_at=int(time.time()))
         if max_seq == plan.max_seq and count >= streamed_before + plan.count:
             # Every line of the file, as far as counts tell, and more: lines
-            # this machine never had, as the hooks stream them. Keep the count
-            # found earlier, or learn one, so later runs claim no chain result.
-            record[STREAMED_COUNT] = streamed_before or count - plan.count
+            # this machine never had, as the hooks stream them. This condition
+            # makes the events beyond the file's at least the count found
+            # earlier, so recording them raises it to every streamed line the
+            # counts show, as those hidden in seq gaps or streamed since. Later
+            # runs claim no chain result, and check for lost lines against it.
+            record[STREAMED_COUNT] = count - plan.count
         else:
             # Counts the streamed lines do not explain: what an earlier run
             # found streamed no longer holds.
