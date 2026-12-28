@@ -5,6 +5,7 @@
 // - Sends each session's prompts, tool calls, tool results and final reply to `agent-strace hook --provider opencode`,
 //   which writes them to <session directory>/.agent-traces/.
 // - Sends each model step's model, token counts and cost, so reviews and evidence packets can price the session.
+// - Links a background shell launch to its completion by OpenCode metadata, without copying job output.
 // - Ends the recorded session when an OpenCode run ends (succeeded, failed, interrupted, deleted or archived). The
 //   next prompt or tool call in that session resumes it.
 // - Records a subagent's child session on its own and links it to the parent session's trace.
@@ -54,6 +55,23 @@ const STEP_STARTED = "session.step.started"
 const STEP_ENDS = ["session.step.ended", "session.step.failed"]
 // Steps whose start was seen and whose end was not, at most this many.
 const STEP_LIMIT = 1_000
+const NOTICE_LIMIT = 1_000
+
+// OpenCode 2.6.7: a running shell's execute.after has metadata.status and shellID.
+// Its terminal session.synthetic has data.metadata.source = "shell". Send only
+// its lifecycle fields. The synthetic message body contains command output.
+function shellCompletion(event) {
+  const meta = event.data?.metadata
+  if (meta?.source !== "shell" || typeof meta.shellID !== "string" || !meta.shellID) return
+  if (!["completed", "error", "cancelled"].includes(meta.state)) return
+  return {
+    shell_id: meta.shellID,
+    state: meta.state,
+    completed_ms: event.created,
+    exit_code: Number.isInteger(meta.exit) ? meta.exit : null,
+    interrupted: !!(meta.signal || meta.killed || meta.timeout),
+  }
+}
 
 function removeQuietly(path) {
   try {
@@ -254,6 +272,12 @@ export default {
       state.recorded = true
       state.open = true
       state.openedAt = arrivedAt
+      // The notice can precede the execution.started event that resumes a
+      // session. Never reopen an ended run solely to record a notice.
+      for (const notice of state.completions ?? []) {
+        await hook("shell-completion", { ...notice, session_id: sessionID, cwd: info.directory })
+      }
+      state.completions = []
       // A subagent's session: link it to the parent's trace once the child exists.
       if (info.parentID) {
         recordIfOpen(info.parentID, "subagent-start", { agent_id: sessionID, agent_type: info.agent ?? "" })
@@ -352,6 +376,22 @@ export default {
     const onEvent = (event) => {
       const sessionID = event?.data?.sessionID
       if (!sessionID) return
+      if (event.type === "session.synthetic") {
+        const notice = shellCompletion(event)
+        if (!notice) return
+        enqueue(sessionID, "shell-completion", async () => {
+          const state = session(sessionID)
+          const info = await state.info
+          if (!info.here || state.recorded === false) return
+          if (state.open) {
+            await hook("shell-completion", { ...notice, session_id: sessionID, cwd: info.directory })
+          } else {
+            state.completions ??= []
+            if (state.completions.length < NOTICE_LIMIT) state.completions.push(notice)
+          }
+        })
+        return
+      }
       if (event.type === STEP_STARTED || STEP_ENDS.includes(event.type)) {
         onStep(event, sessionID)
         return
@@ -374,7 +414,7 @@ export default {
       while (!controller.signal.aborted) {
         try {
           for await (const event of ctx.event.subscribe({
-            types: ["session.execution.started", ...Object.keys(RUN_ENDS), STEP_STARTED, ...STEP_ENDS],
+            types: ["session.execution.started", "session.synthetic", ...Object.keys(RUN_ENDS), STEP_STARTED, ...STEP_ENDS],
             signal: controller.signal,
           })) {
             onEvent(event)
@@ -408,6 +448,7 @@ export default {
           tool_name: event.tool,
           tool_input: snapshot(event.input) ?? {},
           tool_use_id: event.id,
+          ...(event.tool === "shell" ? { shell_launch_ms: Date.now() } : {}),
         })
       })
       await ctx.tool.hook("execute.after", (event) => {
@@ -415,6 +456,15 @@ export default {
         if (event.status === "error") {
           record(event.sessionID, "post-tool-failure", { ...base, error: errorText(event.error) })
         } else {
+          const metadata = event.result?.metadata
+          // The typed shell output also names a shellID, and only for an
+          // ongoing job. Some recovered shells supply only result metadata.
+          const outputID = event.result?.output?.shellID
+          if (event.tool === "shell" && (metadata?.status === "running" || outputID != null)) {
+            base.background_shell = true
+            const ref = metadata?.shellID ?? outputID
+            if (typeof ref === "string" && (outputID == null || outputID === ref)) base.shell_id = ref
+          }
           record(event.sessionID, "post-tool", { ...base, tool_response: resultText(event.result) })
         }
       })

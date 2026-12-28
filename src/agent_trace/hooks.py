@@ -212,6 +212,8 @@ def metadata_only_data(data: dict) -> tuple[dict, bool]:
             sanitized_read, read_changed = _metadata_only_read(value)
             result[key] = sanitized_read
             changed = changed or read_changed
+        elif key == "opencode_shell_ref" and isinstance(value, str) and re.fullmatch("[0-9a-f]{24}", value):
+            result[key] = value
         elif key in _METADATA_KEYS or value is None or isinstance(value, (bool, int, float)):
             result[key] = value
         elif isinstance(value, str):
@@ -1318,6 +1320,11 @@ def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
         "tool_name": tool_name,
         "arguments": tool_input,
     }
+    if provider == "opencode" and tool_name == "shell":
+        from .opencode_shell import shell_time
+
+        if (launched := shell_time(input_data.get("shell_launch_ms"))) is not None:
+            event_data["shell_launched_at"] = launched
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
@@ -2040,6 +2047,40 @@ def _redact_tool_output_with_status(tool_output: object) -> tuple[object, bool]:
         return redact_data_with_status(_tool_output_text(tool_output))
 
 
+def handle_shell_completion(input_data: dict, provider: str) -> None:
+    """Record OpenCode's terminal metadata separately from its launch acknowledgement."""
+    if provider != "opencode":
+        return
+    from .opencode_shell import completion_data
+
+    data = completion_data(input_data)
+    session_id = _resolve_session_id(input_data, provider=provider)
+    if not data or not session_id:
+        return
+    store = _get_store()
+    parent = ""
+    # Plugin hooks for a session are serialized. Consult the original stream
+    # rather than pending calls, which are cleared when the first run ends.
+    # Streaming stores have no local events. The reader joins by reference.
+    if not _get_remote_endpoint():
+        ref = data["opencode_shell_ref"]
+        matches = []
+        for row in _events_containing(store, session_id, ref):
+            payload = row.get("data")
+            if not isinstance(payload, dict) or payload.get("opencode_shell_ref") != ref:
+                continue
+            if row.get("event_type") == EventType.SHELL_COMPLETION and payload == data:
+                return
+            if row.get("event_type") == EventType.TOOL_RESULT and payload.get("background_shell") is True:
+                matches.append(row.get("parent_id"))
+        if len(matches) != 1 or not isinstance(matches[0], str) or not matches[0]:
+            return
+        parent = matches[0]
+    _write_event(store, session_id, TraceEvent(
+        event_type=EventType.SHELL_COMPLETION, session_id=session_id, parent_id=parent, data=data,
+    ))
+
+
 def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "claude") -> None:
     """Handle PostToolUse / PostToolUseFailure hook event."""
     store = _get_store()
@@ -2140,6 +2181,12 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
         }
         if read_meta is not None:
             event_data["read"] = read_meta
+        if provider == "opencode" and tool_name == "shell" and input_data.get("background_shell") is True:
+            from .opencode_shell import shell_ref
+
+            event_data.update(provider=provider, background_shell=True)
+            if ref := shell_ref(input_data):
+                event_data["opencode_shell_ref"] = ref
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
@@ -2173,7 +2220,8 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
             before = call_info.get(CODE_STATE_KEY)
 
     # Outside the lock: a capture can take up to its time limit.
-    if before is not None and _keeps_code_state():
+    # A launch acknowledgement cannot establish the tree after the check.
+    if before is not None and not event_data.get("background_shell") and _keeps_code_state():
         from .code_state import after_check
 
         after = after_check(before, store.storage_root)
@@ -2325,7 +2373,7 @@ def hook_main(args: list[str]) -> None:
 
     if not args:
         sys.stderr.write("Usage: agent-strace hook <event>\n")
-        sys.stderr.write("Events: session-start, session-end, pre-tool, post-tool, post-tool-failure, user-prompt, stop, subagent-start, subagent-stop, post-model-request\n")
+        sys.stderr.write("Events: session-start, session-end, pre-tool, post-tool, post-tool-failure, shell-completion, user-prompt, stop, subagent-start, subagent-stop, post-model-request\n")
         sys.exit(1)
 
     if provider not in _PROVIDER_AGENT:
@@ -2389,6 +2437,7 @@ def hook_main(args: list[str]) -> None:
         "pre-tool": lambda d: handle_pre_tool(d, provider=provider),
         "post-tool": lambda d: handle_post_tool(d, failed=False, provider=provider),
         "post-tool-failure": lambda d: handle_post_tool(d, failed=True, provider=provider),
+        "shell-completion": lambda d: handle_shell_completion(d, provider=provider),
         "user-prompt": lambda d: handle_user_prompt(d, provider=provider),
         "file-write": lambda d: handle_file_write(d, provider=provider),
         "stop": lambda d: handle_stop(d, provider=provider),

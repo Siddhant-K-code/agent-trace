@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -113,6 +115,102 @@ class TestWriteAtomic(unittest.TestCase):
                 write_atomic(path, "new")
         self.assertEqual(path.read_text(), "old")
         self.assertEqual([p.name for p in self.dir.iterdir()], ["config.json"])
+
+
+def _release_a_reader(path):
+    """Let go a reader that waits in its open of the pipe at *path*."""
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError:  # nothing waits on it, or it is gone
+        pass
+
+
+class TestFsyncDirectory(unittest.TestCase):
+    """fsync_directory opens only a folder, and does not wait on a pipe."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def _returns_at_once(self, call, pipe):
+        """Run *call*; fail, after letting it go, when it waits on *pipe*."""
+        done = threading.Event()
+        errors = []
+
+        def run():
+            try:
+                call()
+            except BaseException as exc:  # raised in the test's thread
+                errors.append(exc)
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        # The call takes milliseconds; one that waited would still be
+        # waiting after 5 seconds. Opening the other end then lets it go, so
+        # the test fails instead of hanging.
+        waited = not done.wait(5.0)
+        deadline = time.monotonic() + 10
+        while not done.is_set() and time.monotonic() < deadline:
+            _release_a_reader(pipe)
+            done.wait(0.05)
+        thread.join(timeout=5)
+        self.assertFalse(waited, "the call waited on the pipe")
+        if errors:
+            raise errors[0]
+
+    @unittest.skipIf(os.name == "nt", "Windows does not open a folder")
+    def test_a_folder_is_synced(self):
+        with patch("agent_trace.fileutil.os.fsync") as fsync:
+            fileutil.fsync_directory(self.dir)
+        fsync.assert_called_once()
+
+    @unittest.skipUnless(hasattr(os, "O_DIRECTORY"), "needs O_DIRECTORY")
+    def test_a_file_that_is_not_a_folder_is_not_opened(self):
+        path = self.dir / "file.txt"
+        path.write_text("x")
+        with patch("agent_trace.fileutil.os.fsync") as fsync:
+            fileutil.fsync_directory(path)
+        fsync.assert_not_called()
+
+    def test_without_the_flags_the_open_is_a_plain_one(self):
+        # Windows has neither O_DIRECTORY nor O_NONBLOCK.
+        opened = []
+
+        def plain_open(path, flags):
+            opened.append(flags)
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+        bare = types.SimpleNamespace(O_RDONLY=os.O_RDONLY, open=plain_open)
+        with patch.object(fileutil, "os", bare):
+            fileutil.fsync_directory(self.dir)
+        self.assertEqual(opened, [os.O_RDONLY])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_pipe_is_not_waited_on(self):
+        pipe = self.dir / "p.fifo"
+        os.mkfifo(pipe)
+        self._returns_at_once(lambda: fileutil.fsync_directory(pipe), pipe)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_write_atomic_does_not_wait_when_its_folder_becomes_a_pipe(self):
+        # The folder is checked and written before the rename. Here it is a
+        # pipe by the time write_atomic syncs it.
+        folder = self.dir / "session"
+        folder.mkdir()
+        aside = self.dir / "aside"
+        real = fileutil._replace
+
+        def replace_then_change(source, target, real=real):
+            real(source, target)
+            folder.rename(aside)
+            os.mkfifo(folder)
+
+        with patch("agent_trace.fileutil._replace", replace_then_change):
+            self._returns_at_once(lambda: write_atomic(folder / "heartbeat", "x"), folder)
+        self.assertEqual((aside / "heartbeat").read_text(), "x")
 
 
 class TestFileLock(unittest.TestCase):
@@ -424,6 +522,289 @@ class TestSplitLfLines(unittest.TestCase):
                 text = "".join(line + newline for line in lines)
                 self.assertEqual(fileutil.split_lf_lines(text), text.splitlines())
                 self.assertEqual(fileutil.split_lf_lines(text), lines)
+
+
+class TestOpenRegularFile(unittest.TestCase):
+    """open_regular_file opens without waiting for a writer, and refuses
+    anything but a regular file, checked on the open descriptor."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _read(self, path):
+        with open(fileutil.open_regular_file(path), "rb") as f:
+            return f.read()
+
+    def test_a_regular_file_is_opened_for_reading(self):
+        path = self.root / "a.json"
+        path.write_bytes(b'{"a": 1}\r\n')
+        self.assertEqual(self._read(path), b'{"a": 1}\r\n')
+        self.assertEqual(self._read(str(path)), b'{"a": 1}\r\n')
+        link = self.root / "link.json"
+        try:
+            link.symlink_to(path)
+        except (OSError, NotImplementedError):
+            return  # Windows without the symlink privilege
+        self.assertEqual(self._read(link), b'{"a": 1}\r\n')
+
+    def test_a_missing_file_or_a_folder_raises_as_a_plain_read_does(self):
+        with self.assertRaises(FileNotFoundError):
+            fileutil.open_regular_file(self.root / "missing.json")
+        folder = self.root / "folder"
+        folder.mkdir()
+        with self.assertRaises(OSError) as expected:
+            folder.read_bytes()
+        with self.assertRaises(OSError) as ctx:
+            fileutil.open_regular_file(folder)
+        self.assertIs(type(ctx.exception), type(expected.exception))
+        self.assertEqual(ctx.exception.strerror, expected.exception.strerror)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_pipe_is_refused_without_waiting_for_a_writer(self):
+        fifo = self.root / "p.fifo"
+        os.mkfifo(fifo)
+        done, waited = threading.Event(), threading.Event()
+
+        def release():
+            # An open that waited would still be waiting after 2 seconds.
+            # Opening the other end then lets it go, so the test fails
+            # instead of hanging.
+            if done.wait(2.0):
+                return
+            while not done.is_set():
+                try:
+                    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                except OSError:
+                    done.wait(0.02)
+                    continue
+                waited.set()
+
+        thread = threading.Thread(target=release, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(fileutil.NotRegularFileError) as ctx:
+                fileutil.open_regular_file(fifo)
+        finally:
+            done.set()
+            thread.join(timeout=10)
+        self.assertFalse(waited.is_set(), "the open waited for a writer")
+        self.assertIsInstance(ctx.exception, OSError)
+        self.assertEqual(str(ctx.exception), "not a regular file")
+
+    @unittest.skipUnless(os.name == "posix", "needs a POSIX device file")
+    def test_a_device_is_refused(self):
+        with self.assertRaises(fileutil.NotRegularFileError):
+            fileutil.open_regular_file(os.devnull)
+
+    def test_a_refused_descriptor_is_closed(self):
+        folder = self.root / "folder"
+        folder.mkdir()
+        real_open = os.open
+        for target in (folder, *([os.devnull] if os.name == "posix" else [])):
+            with self.subTest(target=str(target)):
+                opened = []
+
+                def recording_open(*args, **kwargs):
+                    descriptor = real_open(*args, **kwargs)
+                    opened.append(descriptor)
+                    return descriptor
+
+                with patch("agent_trace.fileutil.os.open", side_effect=recording_open), \
+                        patch("agent_trace.fileutil.os.close", wraps=os.close) as close:
+                    with self.assertRaises(OSError):
+                        fileutil.open_regular_file(target)
+                # Opening a folder fails on Windows, so nothing is left to close.
+                self.assertEqual([entry.args[0] for entry in close.call_args_list], opened)
+
+
+class TestOpenRegularFileForAppend(unittest.TestCase):
+    """open_regular_file_for_append appends without waiting for a reader,
+    and refuses anything but a regular file, checked on the open descriptor."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _append(self, path, data, **kwargs):
+        with open(fileutil.open_regular_file_for_append(path, **kwargs), "ab") as f:
+            f.write(data)
+
+    def test_a_regular_file_is_created_then_appended_to(self):
+        path = self.root / "a.log"
+        self._append(path, b"one\n", mode=0o600)
+        self._append(str(path), b"two\n")
+        self.assertEqual(path.read_bytes(), b"one\ntwo\n")
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o077, 0)
+
+    @unittest.skipUnless(hasattr(os, "link"), "needs hard links")
+    def test_a_file_with_another_name_is_refused_unless_links_are_followed(self):
+        other = self.root / "elsewhere.txt"
+        other.write_bytes(b"kept\n")
+        path = self.root / "a.log"
+        try:
+            os.link(other, path)
+        except OSError:
+            self.skipTest("cannot create a hard link here")
+        with self.assertRaises(OSError) as ctx:
+            self._append(path, b"x\n", follow_symlinks=False)
+        self.assertEqual(ctx.exception.errno, errno.EMLINK)
+        self.assertEqual(other.read_bytes(), b"kept\n")
+        self._append(path, b"x\n")
+        self.assertEqual(other.read_bytes(), b"kept\nx\n")
+
+    def test_a_link_count_other_than_1_is_refused_unless_links_are_followed(self):
+        # A count of 0 means the file lost its name after the open.
+        real_fstat = os.fstat
+
+        def with_links(count):
+            def fstat(descriptor):
+                fields = list(real_fstat(descriptor)[:10])
+                fields[3] = count  # st_nlink
+                return os.stat_result(fields)
+            return fstat
+
+        real_open = os.open
+        for count in (0, 2):
+            with self.subTest(links=count):
+                path = self.root / f"links-{count}.log"
+                opened = []
+
+                def recording_open(*args, **kwargs):
+                    descriptor = real_open(*args, **kwargs)
+                    opened.append(descriptor)
+                    return descriptor
+
+                with patch.object(fileutil.os, "fstat", with_links(count)), \
+                        patch("agent_trace.fileutil.os.open", side_effect=recording_open), \
+                        patch("agent_trace.fileutil.os.close", wraps=os.close) as close:
+                    with self.assertRaises(OSError) as ctx:
+                        fileutil.open_regular_file_for_append(path, follow_symlinks=False)
+                    self.assertEqual(ctx.exception.errno, errno.EMLINK)
+                    # The refused descriptor is closed.
+                    self.assertEqual([entry.args[0] for entry in close.call_args_list], opened)
+                    os.close(fileutil.open_regular_file_for_append(path))
+
+    def test_a_folder_raises_as_a_plain_open_does(self):
+        folder = self.root / "folder"
+        folder.mkdir()
+        with self.assertRaises(OSError) as expected:
+            open(folder, "ab")
+        with self.assertRaises(OSError) as ctx:
+            fileutil.open_regular_file_for_append(folder)
+        self.assertIs(type(ctx.exception), type(expected.exception))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_pipe_is_refused_without_waiting_for_a_reader(self):
+        fifo = self.root / "p.fifo"
+        os.mkfifo(fifo)
+        done, waited = threading.Event(), threading.Event()
+
+        def release():
+            # An open that waited would still be waiting after 2 seconds.
+            # Opening the other end then lets it go, so the test fails
+            # instead of hanging.
+            if done.wait(2.0):
+                return
+            waited.set()
+            while not done.is_set():
+                descriptor = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    done.wait(0.1)
+                finally:
+                    os.close(descriptor)
+
+        thread = threading.Thread(target=release, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(fileutil.NotRegularFileError) as ctx:
+                self._append(fifo, b"x")
+        finally:
+            done.set()
+            thread.join(timeout=10)
+        self.assertFalse(waited.is_set(), "the open waited for a reader")
+        self.assertEqual(str(ctx.exception), "not a regular file")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_pipe_that_something_reads_is_refused_and_gets_nothing(self):
+        fifo = self.root / "p.fifo"
+        os.mkfifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        with self.assertRaises(fileutil.NotRegularFileError):
+            self._append(fifo, b"x")
+        try:
+            data = os.read(reader, 1024)
+        except BlockingIOError:
+            data = b""
+        self.assertEqual(data, b"")
+
+    @unittest.skipUnless(os.name == "posix", "needs a POSIX device file")
+    def test_a_device_is_refused(self):
+        with self.assertRaises(fileutil.NotRegularFileError):
+            fileutil.open_regular_file_for_append(os.devnull)
+
+    def _link(self):
+        target = self.root / "target.log"
+        target.write_bytes(b"kept\n")
+        link = self.root / "link.log"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a symbolic link here")
+        return target, link
+
+    def test_a_symbolic_link_is_followed_only_when_asked(self):
+        target, link = self._link()
+        self._append(link, b"more\n")
+        self.assertEqual(target.read_bytes(), b"kept\nmore\n")
+        with self.assertRaises(OSError):
+            self._append(link, b"refused\n", follow_symlinks=False)
+        self.assertEqual(target.read_bytes(), b"kept\nmore\n")
+
+    def test_a_symbolic_link_is_refused_where_there_is_no_o_nofollow(self):
+        target, link = self._link()
+        without = types.ModuleType("os")
+        without.__dict__.update({k: v for k, v in vars(os).items() if k != "O_NOFOLLOW"})
+        with patch.object(fileutil, "os", without):
+            with self.assertRaises(OSError) as ctx:
+                self._append(link, b"refused\n", follow_symlinks=False)
+            self._append(self.root / "plain.log", b"ok\n", follow_symlinks=False)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertEqual(target.read_bytes(), b"kept\n")
+        self.assertEqual((self.root / "plain.log").read_bytes(), b"ok\n")
+
+    def test_a_refused_descriptor_is_closed(self):
+        targets = []
+        if hasattr(os, "mkfifo"):
+            fifo = self.root / "p.fifo"
+            os.mkfifo(fifo)
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            self.addCleanup(os.close, reader)
+            targets.append(fifo)
+        if os.name == "posix":
+            targets.append(os.devnull)
+        if not targets:
+            self.skipTest("needs a pipe or a device file")
+        real_open = os.open
+        for target in targets:
+            with self.subTest(target=str(target)):
+                opened = []
+
+                def recording_open(*args, **kwargs):
+                    descriptor = real_open(*args, **kwargs)
+                    opened.append(descriptor)
+                    return descriptor
+
+                with patch("agent_trace.fileutil.os.open", side_effect=recording_open), \
+                        patch("agent_trace.fileutil.os.close", wraps=os.close) as close:
+                    with self.assertRaises(fileutil.NotRegularFileError):
+                        fileutil.open_regular_file_for_append(target)
+                self.assertEqual(len(opened), 1)
+                self.assertEqual([entry.args[0] for entry in close.call_args_list], opened)
 
 
 if __name__ == "__main__":

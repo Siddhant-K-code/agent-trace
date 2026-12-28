@@ -8,6 +8,8 @@ import os
 import re
 import signal
 import socket
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,6 +23,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import call, patch, MagicMock
 
+try:  # keeps product telemetry off in this process and its children
+    from _no_telemetry import without_telemetry
+except ImportError:  # pragma: no cover - run as a package module
+    from tests._no_telemetry import without_telemetry
+
+import agent_trace
 from agent_trace.cli import build_parser
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.otlp_proto import PROTOCOL_ENV_VARS
@@ -48,6 +56,7 @@ from agent_trace.watch import (
     cmd_watch,
     watch_session,
 )
+import agent_trace.watch as watch_module
 
 
 # ---------------------------------------------------------------------------
@@ -60,6 +69,115 @@ def _make_event(event_type: EventType, ts: float, session_id: str = "s1", **data
 
 def _bash_event(cmd: str, ts: float = 0.0) -> TraceEvent:
     return _make_event(EventType.TOOL_CALL, ts, tool_name="Bash", arguments={"command": cmd})
+
+
+class _PipeGuard:
+    """Find, and let go, anything that waits on the pipe at *path* to read it.
+
+    A pipe opens to write without waiting only while something holds it
+    open to read, so the guard finds a watch that opened the pipe and waits
+    for a writer. It sets ``opened``, writes *feed* and closes its end, so
+    the reader goes on and a broken build fails instead of hanging. With
+    *hold* it keeps its end open, so the reader keeps waiting, until
+    ``stop``. It starts looking after *delay* seconds.
+
+    The guard also sees the brief open of a reader that does not wait, as
+    open_regular_file makes before it refuses a pipe. Where the code under
+    test opens the pipe that way, give a *delay* and stop the guard as soon
+    as the call returns, so only a reader still waiting is seen.
+    """
+
+    def __init__(self, path, feed=b"", hold=False, delay=0.0):
+        self.path = path
+        self.feed = feed
+        self.hold = hold
+        self.delay = delay
+        self.opened = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        if self._stop.wait(self.delay):
+            return
+        while not self._stop.is_set():
+            try:
+                fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:  # nothing has it open to read, or it is gone
+                self._stop.wait(0.02)
+                continue
+            try:
+                if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                    self._stop.wait(0.02)
+                    continue
+                self.opened.set()
+                if self.hold:
+                    self._stop.wait()
+                if self.feed:
+                    os.write(fd, self.feed)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=10)
+
+
+class _PipeWriteGuard:
+    """Find, and let go, anything that waits on the pipe at *path* to write it.
+
+    After *delay* seconds the guard opens the pipe to read, without waiting,
+    again and again, and keeps each open for a moment. A writer that waits
+    in its open goes on then, so a broken build fails instead of hanging.
+    Stop the guard as soon as the call under test returns: then ``opened``
+    is set only when the call was still running after *delay*, so it
+    waited. Whatever a writer writes is kept in ``data`` and sets ``wrote``.
+    Code that refuses the pipe at once sets neither.
+    """
+
+    def __init__(self, path, delay=2.0):
+        self.path = path
+        self.delay = delay
+        self.data = bytearray()
+        self.opened = threading.Event()
+        self.wrote = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        if self._stop.wait(self.delay):
+            return
+        while not self._stop.is_set():
+            try:
+                fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:  # it is gone
+                self._stop.wait(0.02)
+                continue
+            try:
+                if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                    self._stop.wait(0.02)
+                    continue
+                self.opened.set()
+                # A writer let go now writes at once; give it time to.
+                deadline = time.monotonic() + 0.3
+                while time.monotonic() < deadline:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        chunk = b""
+                    if chunk:
+                        self.data += chunk
+                        self.wrote.set()
+                    time.sleep(0.01)
+            finally:
+                os.close(fd)
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=10)
 
 
 def _default_config(**kwargs) -> WatcherConfig:
@@ -1097,6 +1215,9 @@ class TestWatchConfigFile(unittest.TestCase):
         (self.trace_dir / ".gitignore").unlink(missing_ok=True)
         self.config = self.root / "watch.json"
         self._write({})
+        # The scope policy _FILE names. A policy file the config file names
+        # must be usable, as a given --policy must.
+        (self.root / "file-scope.json").write_text("{}")
         # cmd_watch also reads project budget files from the working directory.
         cwd = os.getcwd()
         os.chdir(self.root)
@@ -1497,37 +1618,150 @@ class TestWatchConfigFile(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
     def test_a_given_policy_pipe_is_refused(self):
-        # Watch reads the policy again on each edit, and a pipe such as
-        # <(...) holds it once, so the next read would block the watch loop.
+        # Watch reads the policy only from a regular file. A name that is
+        # not printable is shown quoted.
+        for name, shown in (("policy.fifo", "policy.fifo"), ("esc\x1b[31m.fifo", "'esc\\x1b[31m.fifo'")):
+            with self.subTest(name=name):
+                fifo = self.root / name
+                os.mkfifo(fifo)
+
+                def write_once(fifo=fifo):
+                    try:
+                        with open(fifo, "w", encoding="utf-8") as f:
+                            f.write('{"files": {"write": {"deny": [".env"]}}}')
+                    except OSError:
+                        pass
+
+                writer = threading.Thread(target=write_once, daemon=True)
+                writer.start()
+
+                def release_the_writer(fifo=fifo, writer=writer):
+                    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                    try:
+                        writer.join(timeout=5)
+                    finally:
+                        os.close(fd)
+
+                self.addCleanup(release_the_writer)
+                before = self._snapshot()
+                status, out, err, watch_session_mock = self._run("--policy", name)
+                self.assertEqual(
+                    (status, out, err),
+                    (2, "", f"[watch] policy file {shown} is not a regular file\n"),
+                )
+                watch_session_mock.assert_not_called()
+                self.assertEqual(self._snapshot(), before)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_policy_pipe_with_no_writer_is_refused_at_once(self):
+        # The open does not wait for a writer. One that did would still be
+        # waiting when the guard looks, well after watch should have exited.
         fifo = self.root / "policy.fifo"
         os.mkfifo(fifo)
+        self._write({"watchers": {"scope": {"policy": "policy.fifo"}}})
+        for flags, config in ((("--policy", "policy.fifo"), None), ((), str(self.config))):
+            with self.subTest(flags=flags, config=config):
+                guard = _PipeGuard(fifo, delay=2.0)
+                self.addCleanup(guard.stop)
+                status, out, err, watch_session_mock = self._run(*flags, config=config)
+                guard.stop()
+                self.assertFalse(guard.opened.is_set(), "watch waited for a writer")
+                self.assertEqual(
+                    (status, out, err), (2, "", "[watch] policy file policy.fifo is not a regular file\n"),
+                )
+                watch_session_mock.assert_not_called()
 
-        def write_once():
-            try:
-                with open(fifo, "w", encoding="utf-8") as f:
-                    f.write('{"files": {"write": {"deny": [".env"]}}}')
-            except OSError:
-                pass
+    def test_a_config_file_policy_it_cannot_use_is_refused(self):
+        # The --config file's watchers.scope.policy is checked as a given
+        # --policy is: exit 2 for a file that can't be used, 1 for rules of
+        # the wrong shape, before anything is read or written.
+        (self.root / "dir.json").mkdir()
+        (self.root / "bad.json").write_text("{not json")
+        (self.root / "list.json").write_text("[]")
+        (self.root / "latin1.json").write_bytes(b'{"files": {"write": {"deny": ["\xe9"]}}}')
+        (self.root / "shape.json").write_text(json.dumps({"files": {"write": {"deny": ".env"}}}))
+        for value, status_wanted, problem in (
+            ("missing.json", 2, "policy file not found: missing.json\n"),
+            ("dir.json", 2, "could not read policy file dir.json: "),
+            ("bad.json", 2, "policy file bad.json is not valid JSON: "),
+            ("list.json", 2, "policy file list.json does not hold a JSON object\n"),
+            ("latin1.json", 2, "policy file latin1.json is not valid JSON: "),
+            ("shape.json", 1, "policy file shape.json: policy field 'files.write.deny' must be a list of strings\n"),
+            (".agent-scope.json", 2, "policy file not found: .agent-scope.json\n"),
+            ("a\x00b", 2, "could not read policy file 'a\\x00b': the name holds a NUL character\n"),
+        ):
+            self._write({"watchers": {"scope": {"policy": value}}})
+            for session in ("config-file", "missing-session"):
+                with self.subTest(value=value, session=session):
+                    before = self._snapshot()
+                    status, out, err, watch_session_mock = self._run(
+                        session=session, config=str(self.config),
+                    )
+                    self.assertEqual((status, out), (status_wanted, ""))
+                    self.assertTrue(err.startswith(f"[watch] {problem}"), err)
+                    watch_session_mock.assert_not_called()
+                    self.assertEqual(self._snapshot(), before)
+        # A given --policy replaces the file's, which is then not read, and
+        # --policy '' means the default file, which may be missing.
+        self._write({"watchers": {"scope": {"policy": "missing.json"}}})
+        (self.root / "flag-scope.json").write_text(json.dumps({"files": {"write": {"deny": ["*.env"]}}}))
+        config = self._config_for("--policy", "flag-scope.json", config=str(self.config))
+        self.assertEqual(config.scope_rules.file_write_deny, ["*.env"])
+        config = self._config_for("--policy", "", config=str(self.config))
+        self.assertEqual((config.scope_policy, config.scope_rules), (".agent-scope.json", None))
 
-        writer = threading.Thread(target=write_once, daemon=True)
-        writer.start()
+    def test_a_config_file_policy_is_read_at_startup(self):
+        (self.root / "file-scope.json").write_text(json.dumps({"files": {"write": {"deny": ["*.env"]}}}))
+        self._write(self._FILE)
+        config = self._config_for(config=str(self.config))
+        self.assertTrue(config.scope_rules_read)
+        self.assertEqual(config.scope_rules.file_write_deny, ["*.env"])
 
-        def release_the_writer():
-            fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-            try:
-                writer.join(timeout=5)
-            finally:
-                os.close(fd)
-
-        self.addCleanup(release_the_writer)
-        before = self._snapshot()
-        status, out, err, watch_session_mock = self._run("--policy", "policy.fifo")
-        self.assertEqual(
-            (status, out, err),
-            (2, "", "[watch] policy file policy.fifo is not a regular file; watch reads it again on each edit\n"),
-        )
-        watch_session_mock.assert_not_called()
-        self.assertEqual(self._snapshot(), before)
+    def test_a_default_policy_file_it_cannot_use_does_not_stop_watch(self):
+        # As before, a default .agent-scope.json that can't be used means no
+        # scope check, and watch runs. It says so once, at startup.
+        default = self.root / ".agent-scope.json"
+        off = "; watch runs without the scope check\n"
+        cases = [
+            ("not JSON", lambda: default.write_text("{not json"),
+             "[watch] policy file .agent-scope.json is not valid JSON: "),
+            ("a list", lambda: default.write_text("[]"),
+             f"[watch] policy file .agent-scope.json does not hold a JSON object{off}"),
+            ("not UTF-8", lambda: default.write_bytes(b'{"files": {"write": {"deny": ["\xe9"]}}}'),
+             "[watch] policy file .agent-scope.json is not valid JSON: "),
+            ("a folder", default.mkdir, "[watch] could not read policy file .agent-scope.json: "),
+            ("a section that is not an object", lambda: default.write_text('{"files": "nope"}'),
+             f"[watch] policy file .agent-scope.json: a section is not an object{off}"),
+        ]
+        if hasattr(os, "mkfifo"):
+            cases.append(("a pipe", lambda: os.mkfifo(default),
+                          f"[watch] policy file .agent-scope.json is not a regular file{off}"))
+        for label, make, line in cases:
+            with self.subTest(label):
+                _clear(default)
+                make()
+                guard = _PipeGuard(default, delay=2.0) if label == "a pipe" else None
+                try:
+                    status, out, err, watch_session_mock = self._run()
+                finally:
+                    if guard:
+                        guard.stop()
+                if guard:
+                    self.assertFalse(guard.opened.is_set(), "watch waited for a writer")
+                self.assertEqual((status, out), (0, ""))
+                self.assertTrue(err.startswith(line) and err.endswith(off) and err.count("\n") == 1, err)
+                config = watch_session_mock.call_args.args[2]
+                self.assertEqual((config.scope_rules_read, config.scope_rules), (True, None))
+        # A missing default file is no scope check and no warning; rules of
+        # another shape that still parse are read as written, as before.
+        _clear(default)
+        status, out, err, watch_session_mock = self._run()
+        self.assertEqual((status, out, err), (0, "", ""))
+        self.assertEqual(watch_session_mock.call_args.args[2].scope_rules, None)
+        default.write_text(json.dumps({"files": {"write": {"deny": ".env"}}}))
+        status, out, err, watch_session_mock = self._run()
+        self.assertEqual((status, out, err), (0, "", ""))
+        self.assertEqual(watch_session_mock.call_args.args[2].scope_rules.file_write_deny, ".env")
 
     def test_without_a_given_policy_file_the_default_may_be_missing(self):
         self.assertFalse((self.root / ".agent-scope.json").exists())
@@ -1594,6 +1828,999 @@ class TestWatchConfigFile(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# The scope policy is read once, at startup
+# ---------------------------------------------------------------------------
+
+_DENY_ENV = {"files": {"write": {"deny": ["**/*.env"]}}}
+_DENY_PY = {"files": {"write": {"deny": ["**/*.py"]}}}
+
+
+def _rewrite(path: Path) -> None:
+    path.write_text(json.dumps(_DENY_PY))
+
+
+def _replace(path: Path) -> None:
+    other = path.with_name("other.json")
+    other.write_text(json.dumps(_DENY_PY))
+    os.replace(other, path)
+
+
+def _delete(path: Path) -> None:
+    path.unlink()
+
+
+def _corrupt(path: Path) -> None:
+    path.write_text("{not json")
+
+
+def _make_folder(path: Path) -> None:
+    path.unlink()
+    path.mkdir()
+
+
+def _clear(path: Path) -> None:
+    """Remove the file, folder or pipe at *path*, if any.
+
+    A test that fails can leave a pipe there, and writing to a pipe waits for
+    a reader, so a path is always cleared before it is written.
+    """
+    if path.is_dir() and not path.is_symlink():
+        path.rmdir()
+    elif os.path.lexists(path):
+        path.unlink()
+
+
+class TestScopePolicyIsReadOnce(unittest.TestCase):
+    """watch reads its scope policy at startup and enforces those rules for
+    the whole run: what happens to the file afterwards changes no alert."""
+
+    SESSION = "scope-once"
+    SOURCES = ("--policy", "--config", "default")
+    CHANGES = (
+        ("rewritten", _rewrite),
+        ("replaced", _replace),
+        ("deleted", _delete),
+        ("corrupted", _corrupt),
+        ("made a folder", _make_folder),
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.parser = build_parser()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.trace_dir = self.root / "traces"
+        self.store = TraceStore(self.trace_dir, redact=False)
+        self.store.create_session(SessionMeta(session_id=self.SESSION, started_at=1.0))
+        self.store.append_event(
+            self.SESSION, _make_event(EventType.SESSION_START, 1.0, session_id=self.SESSION),
+        )
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AGENT_STRACE_TENANT_ID", None)
+        self.denied = f"ScopeWatcher: write to {self.root / 'a.env'} denied by policy"
+
+    def _policy(self, source: str) -> tuple[Path, tuple[str, ...]]:
+        """Write the policy that *source* names; return its path and the flags."""
+        for name in (".agent-scope.json", "scope.json"):
+            _clear(self.root / name)
+        name = ".agent-scope.json" if source == "default" else "scope.json"
+        path = self.root / name
+        path.write_text(json.dumps(_DENY_ENV))
+        if source == "--policy":
+            return path, ("--policy", name)
+        if source == "--config":
+            (self.root / "watch.json").write_text(json.dumps({"watchers": {"scope": {"policy": name}}}))
+            return path, ("--config", "watch.json")
+        return path, ()
+
+    def _edits(self):
+        """Edit a.env, which the policy denies, and b.py, which it allows."""
+        for ts, name in ((3.0, "a.env"), (4.0, "b.py")):
+            yield _make_event(
+                EventType.TOOL_CALL, ts, session_id=self.SESSION, tool_name="Write",
+                arguments={"file_path": str(self.root / name), "content": "x"},
+            )
+        yield _make_event(EventType.SESSION_END, 5.0, session_id=self.SESSION, exit_code=0)
+
+    def _watch(self, flags, during_tail=None, before_loop=None):
+        """Run cmd_watch on the scripted edits; return its status, alerts and output.
+
+        *before_loop* runs after cmd_watch has read the policy, before
+        watch_session starts; *during_tail* runs once watch is tailing,
+        before the first edit.
+        """
+        out = io.StringIO()
+
+        def tail(events_file, poll_interval=0.5):
+            if during_tail:
+                during_tail()
+            yield from self._edits()
+
+        def watch(*args, **kwargs):
+            if before_loop:
+                before_loop()
+            return watch_session(*args, out=out, **kwargs)
+
+        argv = ["--trace-dir", str(self.trace_dir), "watch", self.SESSION, *flags]
+        err = io.StringIO()
+        with patch("agent_trace.watch._tail_events", side_effect=tail), \
+                patch("agent_trace.watch._dispatch_alert") as alert, \
+                patch("agent_trace.watch.watch_session", side_effect=watch), \
+                redirect_stderr(err):
+            status = cmd_watch(self.parser.parse_args(argv))
+        return status, [entry.args[0] for entry in alert.call_args_list], err.getvalue() + out.getvalue()
+
+    def _assert_unchanged(self, flags, **when):
+        status, alerts, output = self._watch(flags, **when)
+        self.assertEqual((status, alerts), (0, [self.denied]))
+        self.assertIn("[watch] Session ended (", output)
+        self.assertNotIn("policy", output)
+
+    def test_a_change_after_startup_changes_no_alert(self):
+        for source in self.SOURCES:
+            for label, change in self.CHANGES:
+                with self.subTest(source=source, change=label):
+                    path, flags = self._policy(source)
+                    self._assert_unchanged(flags, during_tail=partial(change, path))
+
+    def test_a_change_before_the_watch_loop_changes_no_alert(self):
+        # cmd_watch read the policy; watch_session does not read it again.
+        for source in self.SOURCES:
+            for label, change in self.CHANGES:
+                with self.subTest(source=source, change=label):
+                    path, flags = self._policy(source)
+                    self._assert_unchanged(flags, before_loop=partial(change, path))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_policy_that_becomes_a_pipe_changes_no_alert(self):
+        for source in self.SOURCES:
+            for when in ("during_tail", "before_loop"):
+                with self.subTest(source=source, when=when):
+                    path, flags = self._policy(source)
+                    guards = []
+
+                    def make_pipe(path=path, guards=guards):
+                        path.unlink()
+                        os.mkfifo(path)
+                        # A build that opens it again gets {} and goes on.
+                        guards.append(_PipeGuard(path, feed=b"{}"))
+
+                    try:
+                        status, alerts, output = self._watch(flags, **{when: make_pipe})
+                    finally:
+                        for guard in guards:
+                            guard.stop()
+                    self.assertFalse(guards[0].opened.is_set(), "watch opened the policy pipe")
+                    self.assertEqual((status, alerts), (0, [self.denied]))
+                    self.assertNotIn("policy", output)
+
+    def test_watch_session_reads_the_policy_once_before_the_first_event(self):
+        # A caller other than cmd_watch passes a config nobody has read.
+        path = self.root / "scope.json"
+        for label, change in self.CHANGES:
+            with self.subTest(change=label):
+                _clear(path)
+                path.write_text(json.dumps(_DENY_ENV))
+
+                def tail(events_file, poll_interval=0.5, change=change):
+                    change(path)
+                    yield from self._edits()
+
+                out = io.StringIO()
+                with patch("agent_trace.watch._tail_events", side_effect=tail), \
+                        patch("agent_trace.watch._dispatch_alert") as alert:
+                    watch_session(self.store, self.SESSION, WatcherConfig(scope_policy=str(path)), out=out)
+                self.assertEqual([entry.args[0] for entry in alert.call_args_list], [self.denied])
+                self.assertNotIn("policy", out.getvalue())
+
+    def test_each_read_replaces_the_rules(self):
+        path = self.root / "scope.json"
+        path.write_text(json.dumps(_DENY_ENV))
+        config = WatcherConfig(scope_policy=str(path))
+        config.read_scope_policy()
+        self.assertEqual(config.scope_rules.file_write_deny, ["**/*.env"])
+        for change in (_delete, _make_folder):
+            with self.subTest(change=change.__name__):
+                _clear(path)
+                path.write_text(json.dumps(_DENY_ENV))
+                config.read_scope_policy()
+                change(path)
+                config.read_scope_policy(out=io.StringIO())
+                self.assertEqual((config.scope_rules_read, config.scope_rules), (True, None))
+
+    def test_check_event_never_opens_the_policy_file(self):
+        path = self.root / "scope.json"
+        path.write_text(json.dumps(_DENY_ENV))
+        config = _default_config(scope_policy=str(path))
+        config.read_scope_policy()
+        event = next(self._edits())
+        with patch("agent_trace.audit.read_policy_file") as read, \
+                patch("pathlib.Path.read_text") as read_text, \
+                patch("agent_trace.fileutil.os.open") as os_open:
+            self.assertEqual(check_event(event, config, WatchState()), [self.denied])
+        read.assert_not_called()
+        read_text.assert_not_called()
+        os_open.assert_not_called()
+
+
+@unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+class TestScopePolicyLive(unittest.TestCase):
+    """The real CLI enforces the rules it read at startup, whatever the
+    policy path names later, and --timeout fires as set."""
+
+    SESSION = "scope-live"
+    # Each step takes watch well under 2 seconds.
+    WAIT = 30.0
+
+    @staticmethod
+    def _stop(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=30)
+
+    def _start(self, source):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for folder in ("home", "tmp"):
+            (root / folder).mkdir()
+        trace_dir = root / "traces"
+        store = TraceStore(trace_dir, redact=False)
+        store.create_session(SessionMeta(session_id=self.SESSION, started_at=time.time()))
+        name = ".agent-scope.json" if source == "default" else "scope.json"
+        policy = root / name
+        policy.write_text(json.dumps(_DENY_ENV))
+        flags = []
+        if source == "--policy":
+            flags = ["--policy", name]
+        elif source == "--config":
+            (root / "watch.json").write_text(json.dumps({"watchers": {"scope": {"policy": name}}}))
+            flags = ["--config", "watch.json"]
+        env = without_telemetry({
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(root / "home"),
+            "TMPDIR": str(root / "tmp"),
+            "PYTHONPATH": str(Path(agent_trace.__file__).resolve().parents[1]),
+            "PYTHONUNBUFFERED": "1",
+        })
+        log = root / "watch.log"
+        with open(log, "wb") as log_file:
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-m", "agent_trace.cli", "--trace-dir", str(trace_dir),
+                    "watch", self.SESSION, "--dry-run", "--timeout", "3s", *flags,
+                ],
+                cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+        self.addCleanup(self._stop, proc)
+        return {"root": root, "store": store, "policy": policy, "proc": proc, "log": log, "guard": None}
+
+    def _output(self, run):
+        return run["log"].read_bytes().decode("utf-8", errors="replace")
+
+    def _wait(self, run, done, what):
+        deadline = time.monotonic() + self.WAIT
+        while not done():
+            guard = run["guard"]
+            if guard is not None and guard.opened.is_set():
+                self.fail(f"watch opened the policy pipe while waiting for {what}:\n{self._output(run)}")
+            if run["proc"].poll() is not None:
+                self.fail(f"watch exited while waiting for {what}:\n{self._output(run)}")
+            if time.monotonic() > deadline:
+                self.fail(f"no {what} after {self.WAIT:.0f}s:\n{self._output(run)}")
+            time.sleep(0.05)
+
+    def _edit(self, run, name):
+        run["store"].append_event(self.SESSION, _make_event(
+            EventType.TOOL_CALL, time.time(), session_id=self.SESSION, tool_name="Write",
+            arguments={"file_path": str(run["root"] / name), "content": "x"},
+        ))
+
+    def _alert(self, run, name):
+        return f"ScopeWatcher: write to {run['root'] / name} denied by policy"
+
+    def test_a_policy_that_becomes_a_pipe_changes_nothing(self):
+        from agent_trace.postmortem import heartbeat_path
+
+        runs = {source: self._start(source) for source in ("--policy", "--config", "default")}
+        for run in runs.values():
+            # The heartbeat is written once watch tails the events file.
+            self._wait(run, heartbeat_path(run["store"], self.SESSION).exists, "heartbeat")
+            self._edit(run, "a.env")
+        for run in runs.values():
+            self._wait(run, lambda run=run: self._alert(run, "a.env") in self._output(run), "first alert")
+            run["policy"].unlink()
+            os.mkfifo(run["policy"])
+            # A build that opens the pipe waits there until the guard stops.
+            run["guard"] = _PipeGuard(run["policy"], hold=True)
+            self.addCleanup(run["guard"].stop)
+            self._edit(run, "b.env")
+        for source, run in runs.items():
+            with self.subTest(source=source):
+                self._wait(run, lambda run=run: self._alert(run, "b.env") in self._output(run), "second alert")
+                self._wait(run, lambda run=run: "DurationWatcher:" in self._output(run), "--timeout alert")
+                run["store"].append_event(self.SESSION, _make_event(
+                    EventType.SESSION_END, time.time(), session_id=self.SESSION, exit_code=0,
+                ))
+                self.assertEqual(run["proc"].wait(timeout=self.WAIT), 0, self._output(run))
+                output = self._output(run)
+                self.assertFalse(run["guard"].opened.is_set(), output)
+                for name in ("a.env", "b.env"):
+                    self.assertEqual(output.count(self._alert(run, name)), 1, output)
+                self.assertNotIn("policy file", output)
+
+
+@unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+class TestRuntimeFilesThatAreNotRegular(unittest.TestCase):
+    """The files watch reads again while it runs are opened without waiting
+    for a writer, and are not read when they are not regular files."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_a_pause_marker_that_is_a_pipe_is_not_read(self):
+        from agent_trace.watch import _editor_wants_pause
+
+        store = TraceStore(self.root / "traces", redact=False)
+        store.base_dir.mkdir(parents=True, exist_ok=True)
+        marker = store.base_dir / ".pause-request"
+        os.mkfifo(marker)
+        # The read opens the pipe for a moment without waiting, so the
+        # guard looks only once the read should long be over.
+        guard = _PipeGuard(marker, feed=b"other-session", delay=2.0)
+        self.addCleanup(guard.stop)
+        try:
+            wants_pause = _editor_wants_pause(store, "s1")
+        finally:
+            guard.stop()
+        self.assertFalse(guard.opened.is_set(), "the marker read waited on the pipe")
+        self.assertIsNone(wants_pause)
+        marker.unlink()
+        marker.write_text("s1")
+        self.assertTrue(_editor_wants_pause(store, "s1"))
+
+    def test_an_events_file_that_becomes_a_pipe_is_not_read(self):
+        from agent_trace.watch import _IDLE_SENTINEL, _tail_events
+
+        events_file = self.root / "events.ndjson"
+        first = _make_event(EventType.TOOL_CALL, 1.0, tool_name="Bash").to_json() + "\n"
+        events_file.write_text(first)
+        tail = _tail_events(events_file, poll_interval=0.01)
+        self.addCleanup(tail.close)
+        self.assertIs(next(tail), _IDLE_SENTINEL)
+        events_file.unlink()
+        os.mkfifo(events_file)
+        # Each read opens the pipe for a moment without waiting, so the
+        # guard looks only once the read should long be over.
+        for _ in range(3):
+            guard = _PipeGuard(events_file, delay=2.0)
+            self.addCleanup(guard.stop)
+            try:
+                item = next(tail)
+            finally:
+                guard.stop()
+            self.assertFalse(guard.opened.is_set(), "the tail waited on the events pipe")
+            self.assertIs(item, _IDLE_SENTINEL)
+        # A regular file there again is read on from where the tail was.
+        events_file.unlink()
+        later = _make_event(EventType.TOOL_RESULT, 2.0, content="ok").to_json() + "\n"
+        events_file.write_text(first + later)
+        self.assertEqual(next(tail).event_type, EventType.TOOL_RESULT)
+
+    def test_an_events_file_that_is_a_pipe_at_startup_is_refused(self):
+        # watch_session refuses a path that is not a regular file when it
+        # looks the file up; this is the open of a path that changed since.
+        from agent_trace.watch import _tail_events
+
+        events_file = self.root / "events.ndjson"
+        os.mkfifo(events_file)
+        start = _make_event(EventType.SESSION_START, 1.0, cwd="/app").to_json() + "\n"
+        guard = _PipeGuard(events_file, feed=start.encode(), delay=2.0)
+        self.addCleanup(guard.stop)
+        tail = _tail_events(events_file, poll_interval=0.01)
+        self.addCleanup(tail.close)
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                next(tail)
+        finally:
+            guard.stop()
+        self.assertFalse(guard.opened.is_set(), "the startup open waited on the events pipe")
+        self.assertEqual(str(ctx.exception), "event stream is not a regular file")
+
+    def test_the_startup_cwd_read_does_not_wait_on_a_pipe(self):
+        # _tail_events opens the events file again to find the session's cwd.
+        from agent_trace.watch import _startup_session_cwd
+
+        events_file = self.root / "events.ndjson"
+        os.mkfifo(events_file)
+        start = _make_event(EventType.SESSION_START, 1.0, cwd="/app").to_json() + "\n"
+        guard = _PipeGuard(events_file, feed=start.encode(), delay=2.0)
+        self.addCleanup(guard.stop)
+        try:
+            cwd = _startup_session_cwd(events_file, len(start))
+        finally:
+            guard.stop()
+        self.assertFalse(guard.opened.is_set(), "the cwd read waited on the events pipe")
+        self.assertEqual(cwd, "")
+
+    def test_an_approval_request_that_is_a_pipe_is_not_read(self):
+        # watch reads the request on every poll while it holds the pause.
+        from agent_trace.approval import ApprovalRequest, _request_path
+        from agent_trace.watch import PAUSE_APPROVAL, _check_approval_decision
+
+        store = TraceStore(self.root / "traces", redact=False)
+        request = ApprovalRequest(request_id="abcdefabcdef", session_id="s1", state="approved")
+        path = _request_path(store, request.request_id)
+        path.parent.mkdir(parents=True)
+        os.mkfifo(path)
+        state = WatchState(agent_pid=4242, session_id="s1")
+        state.pause_owner = PAUSE_APPROVAL
+        state.approval_request_id = request.request_id
+        out = io.StringIO()
+        guard = _PipeGuard(path, feed=request.to_json().encode(), delay=2.0)
+        self.addCleanup(guard.stop)
+        try:
+            _check_approval_decision(store, state, out)
+        finally:
+            guard.stop()
+        self.assertFalse(guard.opened.is_set(), "the request read waited on the pipe")
+        # Nothing was read, so watch still holds the approval pause.
+        self.assertEqual(state.pause_owner, PAUSE_APPROVAL)
+        self.assertEqual(state.approval_request_id, request.request_id)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_the_post_mortem_reads_do_not_wait_on_a_pipe(self):
+        # The store checks each session file before it opens it. Here the
+        # path becomes a pipe between the two.
+        from agent_trace.watch import _write_watchdog_postmortem
+
+        for name in ("events.ndjson", "meta.json"):
+            with self.subTest(name=name):
+                store = TraceStore(self.root / name / "traces", redact=False)
+                store.create_session(SessionMeta(session_id="s1", started_at=1.0))
+                store.append_event("s1", _make_event(EventType.TOOL_CALL, 2.0, tool_name="Bash"))
+                path = store._session_dir("s1") / name
+                feed = (
+                    SessionMeta(session_id="s1", started_at=1.0).to_json() if name == "meta.json"
+                    else _make_event(EventType.TOOL_CALL, 2.0, tool_name="Bash").to_json() + "\n"
+                )
+                real = TraceStore._session_file
+
+                def swap(self_, session_id, file_name, kind, real=real, name=name):
+                    found = real(self_, session_id, file_name, kind)
+                    if file_name == name and not stat.S_ISFIFO(os.lstat(found).st_mode):
+                        found.unlink()
+                        os.mkfifo(found)
+                    return found
+
+                guard = _PipeGuard(path, feed=feed.encode(), delay=2.0)
+                self.addCleanup(guard.stop)
+                state = WatchState(start_time=time.time(), session_id="s1")
+                err = io.StringIO()
+                try:
+                    with patch.object(TraceStore, "_session_file", swap), redirect_stderr(err):
+                        written = _write_watchdog_postmortem(store, "s1", state, reason="r")
+                finally:
+                    guard.stop()
+                self.assertFalse(guard.opened.is_set(), f"the {name} read waited on the pipe")
+                self.assertIsNone(written)
+                self.assertFalse((store._session_dir("s1") / "watchdog-postmortem.json").exists())
+
+
+def _saturated_request(ts: float, session_id: str = "s1") -> TraceEvent:
+    """An LLM request that fills 95% of its context window."""
+    return _make_event(
+        EventType.LLM_REQUEST, ts, session_id=session_id,
+        input_tokens=190_000, context_window=200_000,
+    )
+
+
+@unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+class TestWatchWritesOnlyRegularFiles(unittest.TestCase):
+    """watch writes its logs and markers only to regular files. A path that
+    is something else is reported once and watch goes on: an alert still
+    pauses or kills."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        _clear_notify_env(self)
+
+    def _store(self, *events):
+        store = TraceStore(self.root / "traces", redact=False)
+        store.create_session(SessionMeta(session_id="s1", started_at=1.0))
+        for event in events:
+            store.append_event("s1", event)
+        return store
+
+    def _guarded(self, path, call):
+        """Run *call* with a guard on the pipe at *path*; return its result."""
+        guard = _PipeWriteGuard(path)
+        self.addCleanup(guard.stop)
+        try:
+            return call()
+        finally:
+            guard.stop()
+            self.assertFalse(
+                guard.opened.is_set() or guard.wrote.is_set(),
+                f"the write waited on the pipe; it wrote {bytes(guard.data)!r}",
+            )
+
+    def test_an_alert_log_that_is_a_pipe_is_not_written(self):
+        log = self.root / "alerts.log"
+        os.mkfifo(log)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self._guarded(log, lambda: _alert_file("RetryWatcher: retried", str(log)))
+        self.assertEqual(err.getvalue(), "[watch] Could not write alert log: not a regular file\n")
+        self.assertTrue(stat.S_ISFIFO(os.lstat(log).st_mode))
+
+    def test_an_alert_log_pipe_that_something_reads_gets_nothing(self):
+        # With a reader there, the pipe opens at once, so the type check on
+        # the open descriptor is what refuses it.
+        log = self.root / "alerts.log"
+        os.mkfifo(log)
+        reader = os.open(log, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            _alert_file("RetryWatcher: retried", str(log))
+        try:
+            data = os.read(reader, 65536)
+        except BlockingIOError:
+            data = b""
+        self.assertEqual(data, b"")
+        self.assertEqual(err.getvalue(), "[watch] Could not write alert log: not a regular file\n")
+
+    def test_an_alert_log_that_is_a_symbolic_link_is_not_followed(self):
+        target = self.root / "elsewhere.txt"
+        target.write_text("kept\n")
+        log = self.root / "alerts.log"
+        try:
+            log.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a symbolic link here")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            _alert_file("RetryWatcher: retried", str(log))
+        self.assertEqual(target.read_text(), "kept\n")
+        self.assertRegex(err.getvalue(), r"\A\[watch\] Could not write alert log: [^\n]+\n\Z")
+
+    @unittest.skipUnless(hasattr(os, "link"), "needs hard links")
+    def test_an_alert_log_with_another_name_is_not_written(self):
+        target = self.root / "elsewhere.txt"
+        target.write_text("kept\n")
+        log = self.root / "alerts.log"
+        try:
+            os.link(target, log)
+        except OSError:
+            self.skipTest("cannot create a hard link here")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            _alert_file("RetryWatcher: retried", str(log))
+            _alert_file("RetryWatcher: retried again", str(log))
+        self.assertEqual(target.read_text(), "kept\n")
+        self.assertRegex(err.getvalue(), r"\A\[watch\] Could not write alert log: [^\n]+\n\Z")
+
+    def test_an_alert_still_pauses_or_kills_when_its_log_is_a_pipe(self):
+        for action, target in (("kill", "_kill_process"), ("pause", "_pause_process")):
+            with self.subTest(action=action):
+                log = self.root / f"{action}-alerts.log"
+                os.mkfifo(log)
+                config = WatcherConfig(on_violation=action, alert_log=str(log))
+                # None: SIGSTOP was sent. True: SIGTERM was sent.
+                sent = None if action == "pause" else True
+                err = io.StringIO()
+                with patch(f"agent_trace.watch.{target}", return_value=sent) as signal_mock, \
+                        patch("agent_trace.watch.pid_reused", return_value=False), \
+                        patch("agent_trace.watch._alert_terminal"), \
+                        redirect_stderr(err):
+                    self._guarded(log, lambda config=config: _dispatch_alert(
+                        "RetryWatcher: retried", config, WatchState(agent_pid=4242),
+                    ))
+                self.assertEqual(signal_mock.call_args.args[0], 4242)
+                self.assertEqual(
+                    err.getvalue(), "[watch] Could not write alert log: not a regular file\n",
+                )
+
+    def test_a_path_watch_cannot_write_is_reported_once_a_run(self):
+        blocker = self.root / "not-a-folder"
+        blocker.write_text("")
+        log = str(blocker / "alerts.log")
+        other = str(blocker / "other.log")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            _alert_file("first", log)
+            _alert_file("second", log)
+            _alert_file("third", other)
+        self.assertEqual(err.getvalue().count("[watch] Could not write alert log:"), 2, err.getvalue())
+        # A new run reports the path again.
+        store = self._store()
+        end = _make_event(EventType.SESSION_END, 3.0)
+        err = io.StringIO()
+        with patch("agent_trace.watch._tail_events", lambda _path, poll_interval=0.5: iter([end])), \
+                redirect_stderr(err):
+            watch_session(store, "s1", WatcherConfig(alert_log=log), out=io.StringIO())
+            _alert_file("fourth", log)
+            _alert_file("fifth", log)
+        self.assertEqual(err.getvalue().count("[watch] Could not write alert log:"), 1, err.getvalue())
+
+    def test_the_heartbeat_replaces_a_pipe(self):
+        from agent_trace.postmortem import heartbeat_path, write_heartbeat
+
+        store = self._store()
+        path = heartbeat_path(store, "s1")
+        os.mkfifo(path)
+        self._guarded(path, lambda: write_heartbeat(store, "s1", agent_pid=4242))
+        self.assertTrue(stat.S_ISREG(os.lstat(path).st_mode))
+        self.assertEqual(json.loads(path.read_text())["agent_pid"], 4242)
+
+    def test_the_post_mortem_replaces_a_pipe(self):
+        from agent_trace.watch import _write_watchdog_postmortem
+
+        store = self._store(_make_event(EventType.TOOL_CALL, 2.0, tool_name="Bash"))
+        path = store._session_dir("s1") / "watchdog-postmortem.json"
+        os.mkfifo(path)
+        state = WatchState(start_time=time.time(), session_id="s1")
+        written = self._guarded(
+            path, lambda: _write_watchdog_postmortem(store, "s1", state, reason="budget"),
+        )
+        self.assertEqual(written, path)
+        self.assertTrue(stat.S_ISREG(os.lstat(path).st_mode))
+        self.assertEqual(json.loads(path.read_text())["reason"], "budget")
+
+    def test_a_post_mortem_watch_cannot_write_is_reported_and_the_kill_goes_on(self):
+        store = self._store(_make_event(EventType.TOOL_CALL, 2.0, tool_name="Bash"))
+        (store._session_dir("s1") / "watchdog-postmortem.json").mkdir()
+        config = WatcherConfig(on_violation="kill", alert_log=str(self.root / "alerts.log"))
+        err = io.StringIO()
+        with patch("agent_trace.watch._kill_process", return_value=True) as kill, \
+                patch("agent_trace.watch.pid_reused", return_value=False), \
+                patch("agent_trace.watch._invoke_on_death") as on_death, \
+                patch("agent_trace.watch._alert_terminal"), \
+                redirect_stderr(err):
+            config.on_death_cmd = "true"
+            _dispatch_alert(
+                "RetryWatcher: retried", config, WatchState(agent_pid=4242, session_id="s1"),
+                store=store, session_id="s1",
+            )
+        self.assertEqual(kill.call_args.args[0], 4242)
+        on_death.assert_called_once_with("true", None)
+        self.assertRegex(err.getvalue(), r"\A\[watch\] Could not write post-mortem: [^\n]+\n\Z")
+
+    def test_a_session_folder_refused_at_the_post_mortem_still_runs_on_death(self):
+        # The store checks the session folder when watch reads the session,
+        # and again when it names the post-mortem. Here only the second check
+        # refuses it, as when the folder changed in between.
+        store = self._store(_make_event(EventType.TOOL_CALL, 2.0, tool_name="Bash"))
+        real = TraceStore._session_dir
+
+        def refuse_for_the_post_mortem(self_, session_id, real=real):
+            if sys._getframe(1).f_code.co_name == "_write_watchdog_postmortem":
+                raise ValueError("refusing symlinked session directory")
+            return real(self_, session_id)
+
+        config = WatcherConfig(on_violation="kill", alert_log=str(self.root / "alerts.log"))
+        config.on_death_cmd = "true"
+        err = io.StringIO()
+        with patch.object(TraceStore, "_session_dir", refuse_for_the_post_mortem), \
+                patch("agent_trace.watch._kill_process", return_value=True) as kill, \
+                patch("agent_trace.watch.pid_reused", return_value=False), \
+                patch("agent_trace.watch._invoke_on_death") as on_death, \
+                patch("agent_trace.watch._alert_terminal"), \
+                redirect_stderr(err):
+            _dispatch_alert(
+                "RetryWatcher: retried", config, WatchState(agent_pid=4242, session_id="s1"),
+                store=store, session_id="s1",
+            )
+        self.assertEqual(kill.call_args.args[0], 4242)
+        on_death.assert_called_once_with("true", None)
+        self.assertEqual(
+            err.getvalue(),
+            "[watch] Could not write post-mortem: refusing symlinked session directory\n",
+        )
+
+    def test_a_checkpoint_path_that_becomes_a_pipe_is_replaced(self):
+        # The store refuses a checkpoint path that is not a regular file when
+        # it checks it. Here the path becomes a pipe right after the check.
+        from agent_trace.compaction import write_checkpoint
+
+        store = self._store()
+        path = store.checkpoint_path("s1")
+        real = TraceStore.checkpoint_path
+
+        def swap(self_, session_id, real=real):
+            found = real(self_, session_id)
+            found.parent.mkdir(parents=True, exist_ok=True)
+            os.mkfifo(found)
+            return found
+
+        with patch.object(TraceStore, "checkpoint_path", swap):
+            written = self._guarded(
+                path, lambda: write_checkpoint(store, "s1", events=[_saturated_request(2.0)]),
+            )
+        self.assertEqual(written, path)
+        self.assertTrue(stat.S_ISREG(os.lstat(path).st_mode))
+        self.assertIn("s1", path.read_text())
+
+    def test_watch_goes_on_when_it_cannot_write_its_heartbeat_or_checkpoint(self):
+        from agent_trace.compaction import CompactionCheckpointWatcher
+        from agent_trace.postmortem import heartbeat_path
+
+        store = self._store(_saturated_request(2.0))
+        heartbeat_path(store, "s1").mkdir()
+        store.checkpoint_path("s1").mkdir(parents=True)
+        checkpoints = CompactionCheckpointWatcher(store, "s1", checkpoint_at=0.8)
+        events = [_saturated_request(3.0), _make_event(EventType.SESSION_END, 4.0)]
+        out = io.StringIO()
+        with patch("agent_trace.watch._tail_events", lambda _path, poll_interval=0.5: iter(events)):
+            watch_session(
+                store, "s1", WatcherConfig(alert_log=str(self.root / "alerts.log")), out=out,
+                checkpoint_watcher=checkpoints,
+            )
+        text = out.getvalue()
+        self.assertIn("[watch] Session ended (2 events", text)
+        self.assertEqual(text.count("[watch] Could not write heartbeat:"), 1, text)
+        self.assertEqual(text.count("[watch] Could not write compaction checkpoint:"), 1, text)
+        # The heartbeat path was reported already, so its removal says nothing.
+        self.assertNotIn("Could not remove heartbeat", text)
+
+    def test_watch_goes_on_when_a_later_checkpoint_cannot_be_written(self):
+        from agent_trace.compaction import CompactionCheckpointWatcher
+
+        store = self._store(_make_event(
+            EventType.LLM_REQUEST, 2.0, input_tokens=10_000, context_window=200_000,
+        ))
+        store.checkpoint_path("s1").mkdir(parents=True)
+        checkpoints = CompactionCheckpointWatcher(store, "s1", checkpoint_at=0.8)
+        compacted = _make_event(EventType.LLM_REQUEST, 4.0, input_tokens=10_000, context_window=200_000)
+        # Two checkpoints come due while watch tails: the second after the
+        # context was compacted and filled again.
+        events = [
+            _saturated_request(3.0), compacted, _saturated_request(5.0),
+            _make_event(EventType.SESSION_END, 6.0),
+        ]
+        out = io.StringIO()
+        with patch("agent_trace.watch._tail_events", lambda _path, poll_interval=0.5: iter(events)):
+            watch_session(
+                store, "s1", WatcherConfig(alert_log=str(self.root / "alerts.log")), out=out,
+                checkpoint_watcher=checkpoints,
+            )
+        text = out.getvalue()
+        self.assertIn("[watch] Session ended (4 events", text)
+        self.assertEqual(text.count("[watch] Could not write compaction checkpoint:"), 1, text)
+
+    def test_a_heartbeat_or_post_mortem_that_is_a_symbolic_link_is_not_followed(self):
+        from agent_trace.postmortem import heartbeat_path, write_heartbeat
+        from agent_trace.watch import _write_watchdog_postmortem
+
+        store = self._store(_make_event(EventType.TOOL_CALL, 2.0, tool_name="Bash"))
+        target = self.root / "elsewhere.txt"
+        target.write_text("kept\n")
+        heartbeat = heartbeat_path(store, "s1")
+        post_mortem = store._session_dir("s1") / "watchdog-postmortem.json"
+        try:
+            heartbeat.symlink_to(target)
+            post_mortem.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a symbolic link here")
+        with self.assertRaises(ValueError):
+            write_heartbeat(store, "s1", agent_pid=4242)
+        state = WatchState(start_time=time.time(), session_id="s1")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertIsNone(_write_watchdog_postmortem(store, "s1", state, reason="r"))
+        self.assertEqual(target.read_text(), "kept\n")
+        self.assertTrue(heartbeat.is_symlink() and post_mortem.is_symlink())
+        self.assertRegex(err.getvalue(), r"\A\[watch\] Could not write post-mortem: [^\n]+\n\Z")
+
+    def test_watch_goes_on_when_its_heartbeat_path_is_a_symbolic_link(self):
+        from agent_trace.postmortem import heartbeat_path
+
+        store = self._store()
+        target = self.root / "elsewhere.txt"
+        target.write_text("kept\n")
+        try:
+            heartbeat_path(store, "s1").symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a symbolic link here")
+        events = [_make_event(EventType.SESSION_END, 3.0)]
+        out = io.StringIO()
+        with patch("agent_trace.watch._tail_events", lambda _path, poll_interval=0.5: iter(events)):
+            watch_session(store, "s1", WatcherConfig(alert_log=str(self.root / "alerts.log")), out=out)
+        text = out.getvalue()
+        self.assertIn("[watch] Session ended (1 events", text)
+        self.assertEqual(text.count("[watch] Could not write heartbeat:"), 1, text)
+        self.assertEqual(target.read_text(), "kept\n")
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_a_new_heartbeat_post_mortem_or_checkpoint_is_owner_only(self):
+        from agent_trace.compaction import write_checkpoint
+        from agent_trace.postmortem import heartbeat_path, write_heartbeat
+        from agent_trace.watch import _write_watchdog_postmortem
+
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+        store = self._store(_make_event(EventType.TOOL_CALL, 2.0, tool_name="Bash"))
+        write_heartbeat(store, "s1", agent_pid=4242)
+        state = WatchState(start_time=time.time(), session_id="s1")
+        post_mortem = _write_watchdog_postmortem(store, "s1", state, reason="r")
+        checkpoint = write_checkpoint(store, "s1", events=[_saturated_request(2.0)])
+        for path in (heartbeat_path(store, "s1"), post_mortem, checkpoint):
+            with self.subTest(path=path.name):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(hasattr(os, "link"), "needs hard links")
+    def test_the_tenant_audit_is_not_appended_to_a_file_with_another_name(self):
+        store = self._store()
+        store.base_dir.mkdir(parents=True, exist_ok=True)
+        target = self.root / "elsewhere.txt"
+        target.write_text("kept\n")
+        try:
+            os.link(target, store.base_dir / "tenant-audit.ndjson")
+        except OSError:
+            self.skipTest("cannot create a hard link here")
+        with self.assertRaises(OSError) as ctx:
+            store._append_tenant_audit({"action": "probe"})
+        self.assertEqual(ctx.exception.errno, errno.EMLINK)
+        self.assertEqual(target.read_text(), "kept\n")
+        # watch --tenant refuses it as any tenant assignment it can't finish.
+        args = build_parser().parse_args([
+            "--trace-dir", str(store.base_dir), "watch", "s1", "--tenant-id", "t1",
+        ])
+        err = io.StringIO()
+        with patch("agent_trace.watch.watch_session") as monitor, redirect_stderr(err):
+            self.assertEqual(cmd_watch(args), 1)
+        monitor.assert_not_called()
+        self.assertRegex(err.getvalue(), r"\A\[watch\] could not assign tenant: [^\n]+\n\Z")
+        self.assertEqual(target.read_text(), "kept\n")
+
+    def test_the_tenant_audit_append_at_startup_does_not_wait(self):
+        # watch --tenant tags the session before it starts. The store checks
+        # the audit file before each use; here it becomes a pipe after each.
+        store = self._store(_make_event(EventType.TOOL_CALL, 2.0, tool_name="Bash"))
+        audit = store.base_dir / "tenant-audit.ndjson"
+        real = TraceStore._store_file
+
+        def swap(self_, name, kind, real=real):
+            if name == audit.name and os.path.lexists(audit):
+                audit.unlink()  # so this check passes, as it would before a swap
+            found = real(self_, name, kind)
+            if name == audit.name:
+                os.mkfifo(found)
+            return found
+
+        reader_guard = _PipeGuard(audit, delay=2.0)
+        self.addCleanup(reader_guard.stop)
+        with patch.object(TraceStore, "_store_file", swap):
+            try:
+                with self.assertRaises(OSError):
+                    self._guarded(audit, lambda: store.tag_session("s1", "t1"))
+            finally:
+                reader_guard.stop()
+        self.assertFalse(reader_guard.opened.is_set(), "the audit read waited on the pipe")
+
+    def test_the_tenant_audit_is_not_appended_through_a_link(self):
+        # The store refuses a linked audit file when it checks the path.
+        # Here the link appears right after the check.
+        store = self._store()
+        audit = store.base_dir / "tenant-audit.ndjson"
+        target = self.root / "elsewhere.txt"
+        target.write_text("kept\n")
+        try:
+            (self.root / "probe-link").symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a symbolic link here")
+        real = TraceStore._store_file
+
+        def swap(self_, name, kind, real=real):
+            found = real(self_, name, kind)
+            if name == audit.name:
+                found.symlink_to(target)
+            return found
+
+        with patch.object(TraceStore, "_store_file", swap):
+            with self.assertRaises(OSError):
+                store._append_tenant_audit({"action": "probe"})
+        self.assertEqual(target.read_text(), "kept\n")
+
+
+@unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+class TestWatchFilesLive(unittest.TestCase):
+    """The real CLI kills at --timeout and exits when its alert log,
+    heartbeat and post-mortem paths are pipes."""
+
+    SESSION = "files-live"
+    # watch kills about 2 seconds after it starts.
+    WAIT = 30.0
+
+    def test_a_timeout_kill_goes_ahead(self):
+        from agent_trace.postmortem import heartbeat_path
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for folder in ("home", "tmp"):
+            (root / folder).mkdir()
+        trace_dir = root / "traces"
+        store = TraceStore(trace_dir, redact=False)
+        store.create_session(SessionMeta(session_id=self.SESSION, started_at=time.time()))
+        # The alert log is .agent-traces/alerts.log in watch's working folder.
+        log = root / ".agent-traces" / "alerts.log"
+        log.parent.mkdir()
+        pipes = (
+            log,
+            heartbeat_path(store, self.SESSION),
+            store._session_dir(self.SESSION) / "watchdog-postmortem.json",
+        )
+        guards = []
+        for pipe in pipes:
+            os.mkfifo(pipe)
+            # A build that waits on a pipe is let go only after the test has
+            # given up on the kill, so the wait is what fails it.
+            guard = _PipeWriteGuard(pipe, delay=self.WAIT)
+            self.addCleanup(guard.stop)
+            guards.append(guard)
+        agent = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (agent.poll() is None and agent.kill(), agent.wait(timeout=30)))
+        env = without_telemetry({
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(root / "home"),
+            "TMPDIR": str(root / "tmp"),
+            "PYTHONPATH": str(Path(agent_trace.__file__).resolve().parents[1]),
+            "PYTHONUNBUFFERED": "1",
+        })
+        output = root / "watch.log"
+        with open(output, "wb") as output_file:
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-m", "agent_trace.cli", "--trace-dir", str(trace_dir),
+                    "watch", self.SESSION, "--agent-pid", str(agent.pid), "--timeout", "2s",
+                ],
+                cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=output_file,
+                stderr=subprocess.STDOUT,
+            )
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(timeout=30)))
+
+        def shown():
+            return output.read_bytes().decode("utf-8", errors="replace")
+
+        try:
+            status = agent.wait(timeout=self.WAIT)
+        except subprocess.TimeoutExpired:
+            self.fail(f"watch did not kill the agent within {self.WAIT:.0f}s:\n{shown()}")
+        self.assertEqual(status, -signal.SIGTERM, shown())
+        store.append_event(self.SESSION, _make_event(
+            EventType.SESSION_END, time.time(), session_id=self.SESSION, exit_code=0,
+        ))
+        self.assertEqual(proc.wait(timeout=self.WAIT), 0, shown())
+        for guard in guards:
+            guard.stop()
+            self.assertFalse(guard.opened.is_set() or guard.wrote.is_set(), shown())
+        text = shown()
+        self.assertIn("DurationWatcher:", text)
+        self.assertEqual(text.count("Could not write alert log: not a regular file"), 1, text)
+        self.assertIn("Post-mortem written to", text)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(log).st_mode))
+        post_mortem = json.loads(pipes[2].read_text())
+        self.assertIn("DurationWatcher", post_mortem["reason"])
+
+
+# ---------------------------------------------------------------------------
 # Alert channels: the alert log, --webhook, and Slack/Teams through notify.py
 # ---------------------------------------------------------------------------
 
@@ -1614,6 +2841,16 @@ def _closed_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def _forget_unwritable_paths(test: unittest.TestCase) -> None:
+    """Clear the paths watch said it could not write, now and after *test*.
+
+    watch_session clears them when it starts. A test that calls the alert
+    channels itself is a run of its own, so it starts with none.
+    """
+    watch_module._unwritable_paths.clear()
+    test.addCleanup(watch_module._unwritable_paths.clear)
 
 
 def _clear_notify_env(test: unittest.TestCase) -> None:
@@ -1829,6 +3066,7 @@ class TestAlertLogFailures(unittest.TestCase):
         self.blocked_log = str(blocker / "alerts.log")
         self.log = str(Path(tmp.name) / "alerts.log")
         _clear_notify_env(self)
+        _forget_unwritable_paths(self)
 
     def _write(self, message: str, log_path: str) -> str:
         err = io.StringIO()
@@ -1850,6 +3088,8 @@ class TestAlertLogFailures(unittest.TestCase):
     def test_pause_and_kill_run_when_the_alert_log_fails(self):
         for action, target in (("kill", "_kill_process"), ("pause", "_pause_process")):
             with self.subTest(action=action):
+                # Each subtest stands for a new run, which reports the path again.
+                watch_module._unwritable_paths.clear()
                 config = WatcherConfig(on_violation=action, alert_log=self.blocked_log)
                 err = io.StringIO()
                 # None: SIGSTOP was sent. True: SIGTERM was sent.

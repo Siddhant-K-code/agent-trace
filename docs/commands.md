@@ -140,6 +140,25 @@ agent-strace review [SESSION_ID ...] [--format text|json|markdown]
                     [--junit FILE] [--change-record FILE] [--approvals]
                     [--pr-artifact]
 ```
+A separate, read-only mode [investigates one GitHub PR](review.md#investigate-a-github-pr).
+
+```
+agent-strace review --pr URL [--pr-store DIR ...] [--pr-metadata FILE] [--format text|json]
+```
+
+| Option | Behavior |
+|---|---|
+| `--pr` | GitHub.com pull request URL or `OWNER/REPO#NUMBER`. Search tool calls, independently of the checkout, branch and changed files. |
+| `--pr-store DIR` | Repeat once per local store. The supplied list replaces the default store. Without it, use the global `--trace-dir`, `AGENT_TRACE_DIR` or the current directory's `.agent-traces`, in that order. The configured workspace still applies. |
+| `--pr-metadata FILE` | Read up to 64 KiB of GitHub CLI JSON from a file or `-` for stdin. Supply `url` and `headRefOid`. Include `mergedAt` and `mergeCommit` to compare times and merge IDs. A different PR or malformed metadata fails the lookup. |
+| `--format` | `text` (default) or `json`. Store numbers follow the selection order. Summaries omit commands, prompts, paths and response bodies. Treat the returned identifiers as internal. |
+
+This mode makes no network requests, sends no telemetry and writes no trace
+files. Run it separately from grading, approval checks and publication. Exit
+0 means the selected stores were read, even for zero matches. Exit 1 means
+incomplete coverage. Check each store's `status`, `read` and `skipped` counts.
+Exit 2 signals invalid arguments or metadata.
+
 Report what the linked sessions can show a PR reviewer: rationale, scope,
 validation, stewardship, and evidence health. Each finding has a status
 (`present`, `partial`, `missing`, `inconclusive`), a confidence (`high`,
@@ -540,7 +559,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.153.0
+  - uses: Siddhant-K-code/agent-trace@v0.155.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -838,6 +857,10 @@ Hooks:     changed since session abc123def456ghij
   - ~/.claude/settings.json: hook settings added
 ```
 
+- On a copy a collector received in the metadata tier, the hook file paths,
+  digests and directory are `[OMITTED]`. `health` then prints `not compared`
+  instead of a comparison, and the JSON has `"omitted": true` with
+  `compared_with` `null` and no changes.
 - The digest covers only the settings that decide which hooks run. A permission
   Claude Code saves in the same file is not a change.
 - A resumed session also compares its own starts.
@@ -857,7 +880,7 @@ Hooks:     changed since session abc123def456ghij
 | `provider_source` | `hook_events`, `hook_metadata`, `checkpoint_import` (an Entire checkpoint session), `action_output_import` (a Claude Code Action run) or `null` |
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
-| `hook_config` | Only when the session's hooks recorded it: `compared_with` (the earlier session, or `null`) and `changes`, each with `path` and `change` (`changed`, `added`, `removed` or `agent_strace_entry_removed`) |
+| `hook_config` | Only when the session's hooks recorded it, even if this copy omits it: `compared_with` (the earlier session, or `null`), `changes`, each with `path` and `change` (`changed`, `added`, `removed` or `agent_strace_entry_removed`), and `omitted` (`true` only on a metadata-tier copy that omits the hook file paths, digests or directory) |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
 | `external` | Only with `--commits`, `--otel-logs` or `--agent-trace-records`: `commits`, `otel_logs` (file name), `agent_trace_records` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `assisted_by`, `generated_by`, `made_with`, `agent_coauthor`, `agent_author`, `aider_name`, `claude_code_otel`, `commit_trailers`, `git_ai_notes` or `agent_trace_records`), `subject`, `status`, `confidence`, `detail` and `facts` |
 | `checkpoint_signatures` | Only for a session read from an Entire checkpoint: one entry per checkpoint with `checkpoint_id`, `state` (see [checkpoint signatures](review.md#checkpoint-signatures)), `commit`, `key`, `checked_by` (`git`, `github` or `null`), `head_commit` and `reason` |
@@ -2740,9 +2763,11 @@ session outside the window. That line is
 
 ### `inspect`
 ```
-agent-strace inspect <session-id>
+agent-strace inspect <session-id> [--event ID]
 ```
-Dump full session as JSON (meta + events).
+Dump the full session as JSON (meta and events). With `--event`, read just
+one event by exact ID. Missing or duplicate IDs fail. The event can include
+sensitive text. Use this locally on a trusted terminal.
 
 ### `tree`
 ```
@@ -3977,7 +4002,7 @@ Live session monitor with kill-switch rules.
 | `--on-death CMD` | Shell command that watch runs once, after it sends the agent `SIGTERM`, and only if it sent it: not on `--dry-run`, without `--agent-pid`, or when the signal could not be sent (see below). `{post_mortem_path}` is replaced with the path of the post-mortem JSON file, or with nothing if watch could not write it |
 | `--compaction-checkpoint` | Write a recovery checkpoint before context saturation |
 | `--checkpoint-at RATIO` | Context fill ratio that triggers a checkpoint (default: `0.80`). The limit is the one a request records in `context_window`, `context_window_tokens` or `max_context_tokens`, or else is found as for [`token-budget`](#token-budget). A model with no known limit uses 200,000 tokens |
-| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below. A given file that is missing, can't be read or is not a JSON object exits 2, as does a pipe or other file that is not a regular file, since watch reads the policy again on each edit. One whose rules have the wrong shape exits 1. Both happen before watch starts; `--policy ''` keeps the default file, which may be missing |
+| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below. Watch reads the policy once, at startup, so a run enforces the rules it started with. Restart watch to apply an edit. A given file that is missing, can't be read, is not a JSON object, or is a pipe or another file that is not a regular file exits 2. One whose rules have the wrong shape exits 1. Both happen before watch starts; `--policy ''` keeps the default file, which may be missing. A default `.agent-scope.json` that can't be used means no scope check, and watch says so once at startup |
 | `--rules FILE_OR_BUILTINS` | A JSON or YAML rules file (see **Rules file format** below), or comma-separated built-in rules such as `mcp-poisoning,loop:3/10,budget:5,timeout:30m,cognitive-debt:0.8` (see **Built-in rules** below). A value that names an existing file is a rules file. Watch refuses a value it cannot use, with one line and exit 1, before it reads the session or writes anything |
 | `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with no host, a bad port, spaces or control characters, or a user name or password. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
 | `--stream-otlp` | With `--stream-to`, POST OTLP/HTTP spans instead of NDJSON, as JSON unless `--protocol` says otherwise. Trailing slashes are dropped from the URL path and `/v1/traces` is appended unless the path already ends with it; the query is kept. Pass the collector base URL, such as `http://localhost:4318`. See [Live OTLP streaming](production.md#live-otlp-streaming) |
@@ -4021,6 +4046,17 @@ notification (`AGENT_STRACE_SLACK_WEBHOOK`, `AGENT_STRACE_TEAMS_WEBHOOK`) after
 the pause or kill, the post-mortem and the `--on-death` command. A channel that
 fails prints one line and watch goes on; a webhook, Slack or Teams line names
 only the URL's `scheme://host[:port]`.
+
+Watch writes its logs and markers only to regular files, and warns and goes on
+when a path is something else. It adds to the alert log only when that is a
+regular file with a single link, and does not follow a symbolic link there.
+The heartbeat, the post-mortem and the compaction checkpoint go to a new file
+that then replaces the path. A path that watch cannot write gets one
+`Could not write` line, the first time in a run, and the alert's pause or kill
+still happens, as does `--on-death`. The files watch reads while it runs, such
+as the events file, the VS Code pause request and an approval request, are
+read only when they are regular files. A pause request longer than 4 KiB, or
+one that is not UTF-8, is not read, and the pause state stays as it is.
 
 Each alert is one line on the terminal and one line in the alert log
 (`.agent-traces/alerts.log`). The agent writes the text of its tool calls, so
@@ -4165,8 +4201,8 @@ Other top-level keys are ignored, and a file that sets no budget keys sets
 no budget, so a file that holds only other config, such as a `review` or
 `retention` block or the [`apply`](#apply) sections, works as before.
 
-The file must be UTF-8, and may start with a byte order mark. A `.json`
-file that is not empty must hold a JSON object. YAML is read in a small
+The file must be a regular file and UTF-8, and may start with a byte order
+mark. A `.json` file that is not empty must hold a JSON object. YAML is read in a small
 subset: one `key: value` per line, every `budget` key indented the same,
 values plain or quoted, and comments after ` #`. Flow style such as
 `budget: {weekly: 20}`, anchors, tags and block scalars are refused in the
@@ -4399,6 +4435,9 @@ item, a rule listed twice, and a rules file listed with built-in rules:
 ```
 
 Every key is optional. A key that is not in the file keeps its default.
+The sample names `.agent-scope.json` in `watchers.scope.policy`, so watch
+exits 2 when that file is missing. Leave the key out to keep the default
+file, which may be missing.
 
 | Key | Value | Default | Overridden by |
 |---|---|---|---|
@@ -4410,7 +4449,7 @@ Every key is optional. A key that is not in the file keeps its default.
 | `watchers.loop.window` | Whole number, 1 or more: recent events to scan for identical tool calls | `10` | `--loop-window` |
 | `watchers.loop.sequence_length` | Whole number, 1 or more: length of a repeated event sequence | `3` | |
 | `watchers.loop.max_repeats` | Whole number, 1 or more: repeats of that sequence before an alert | `3` | |
-| `watchers.scope.policy` | Non-empty string: scope policy file | `.agent-scope.json` | `--policy` |
+| `watchers.scope.policy` | Non-empty string: scope policy file. Watch reads it once, at startup, and checks it as it checks a given `--policy`: a file it can't use exits 2, and rules of the wrong shape exit 1 | `.agent-scope.json` | `--policy` |
 | `webhook.url` | String: the URL alerts are POSTed to. Empty means no webhook. When `--webhook` is not given, watch refuses at startup a URL it cannot POST to, as for `--webhook` | `""` | `--webhook` |
 | `operation_rules` | Array of objects, each with `tool` (string, default `*`), `pattern` (glob, default `*`), `action` (`alert` or `block`, default `alert`) and `reason` (string). `action` only changes the alert text; what watch does is set by `watchers.retry.alert` | `[]` | |
 | `max_context_pct` | Whole number from 1 to 100 | `90` | `--max-context-pct` |

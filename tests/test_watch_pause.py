@@ -141,6 +141,62 @@ class TestEditorPause(PauseTestCase):
         self.mocks["pause"].assert_not_called()
         self.assertFalse(self.state.paused)
 
+    def test_a_marker_that_is_not_utf8_or_too_long_is_not_read(self):
+        from agent_trace.watch import _PAUSE_MARKER_LIMIT, _editor_wants_pause
+
+        name = SESSION.encode()
+        for content, wanted in (
+            (b"\xff", None),
+            (name + b" " * (_PAUSE_MARKER_LIMIT - len(name) + 1), None),
+            (name + b" " * (_PAUSE_MARKER_LIMIT - len(name)), True),
+            (name + b"\r\n", True),
+            (b"other", False),
+        ):
+            with self.subTest(size=len(content)):
+                self.marker.write_bytes(content)
+                self.assertIs(_editor_wants_pause(self.store, SESSION), wanted)
+
+    def test_a_long_marker_is_read_no_further_than_the_limit(self):
+        import agent_trace.watch as watch_module
+        from agent_trace.watch import _PAUSE_MARKER_LIMIT, _editor_wants_pause
+
+        read = []
+
+        class Counting:
+            def __init__(self, f):
+                self._f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._f.__exit__(*exc)
+
+            def read(self, *args):
+                data = self._f.read(*args)
+                read.append(len(data))
+                return data
+
+        self.marker.write_bytes(b"x" * (_PAUSE_MARKER_LIMIT * 8))
+        with patch.object(watch_module, "open", lambda *a, **k: Counting(open(*a, **k)), create=True):
+            self.assertIsNone(_editor_wants_pause(self.store, SESSION))
+        self.assertTrue(read)
+        self.assertLessEqual(sum(read), _PAUSE_MARKER_LIMIT + 1)
+
+    def test_a_marker_it_cannot_read_keeps_the_pause(self):
+        from agent_trace.watch import _PAUSE_MARKER_LIMIT
+
+        self.marker.write_text(SESSION)
+        self.tick()
+        self.assertEqual(self.state.pause_owner, PAUSE_EDITOR)
+        # Each would name another session if it were read.
+        for content in (b"other\xff", b"other" + b" " * _PAUSE_MARKER_LIMIT):
+            with self.subTest(size=len(content)):
+                self.marker.write_bytes(content)
+                self.tick(2)
+                self.mocks["resume"].assert_not_called()
+                self.assertEqual(self.state.pause_owner, PAUSE_EDITOR)
+
 
 class TestNoAgentPid(PauseTestCase):
     def setUp(self):
@@ -592,6 +648,13 @@ class TestWatchSessionLoop(PauseTestCase):
 
     def heartbeat(self) -> dict:
         return json.loads((Path(self._tmp.name) / SESSION / ".heartbeat").read_text())
+
+    def test_a_pause_marker_that_is_not_utf8_does_not_stop_watch(self):
+        self.marker.write_bytes(b"\xff")
+        end = TraceEvent(event_type=EventType.SESSION_END, timestamp=3.0, session_id=SESSION, data={})
+        self._run([_IDLE_SENTINEL, _IDLE_SENTINEL, end])
+        self.assertIn("[watch] Session ended (1 events", self.out.getvalue())
+        self.mocks["pause"].assert_not_called()
 
     def test_agent_pid_reaches_state_and_heartbeat(self):
         self._run([_IDLE_SENTINEL])

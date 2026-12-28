@@ -330,6 +330,7 @@ class EventType(str, Enum):
     SESSION_END = "session_end"
     TOOL_CALL = "tool_call"
     TOOL_RESULT = "tool_result"
+    SHELL_COMPLETION = "shell_completion"
     LLM_REQUEST = "llm_request"
     LLM_RESPONSE = "llm_response"
     FILE_READ = "file_read"

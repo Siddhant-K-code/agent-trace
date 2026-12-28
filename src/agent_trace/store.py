@@ -44,6 +44,8 @@ from typing import BinaryIO, NamedTuple
 
 from .fileutil import fsync_directory as _fsync_directory
 from .fileutil import lock_descriptor as _lock_descriptor
+from .fileutil import open_regular_file as _open_regular_file
+from .fileutil import open_regular_file_for_append as _open_regular_file_for_append
 from .fileutil import split_lf_lines as _split_lf_lines
 from .fileutil import unlock_descriptor as _unlock_descriptor
 from .fileutil import write_atomic as _write_atomic
@@ -238,10 +240,13 @@ class AmbiguousSessionPrefixError(ValueError):
 def _read_meta_file(path: Path, session_id: str) -> SessionMeta:
     """Parse the meta.json at ``path``, or raise CorruptSessionMetaError.
 
-    A missing or unreadable file raises OSError, as before.
+    A missing or unreadable file raises OSError, as before. So does a path
+    that is not a regular file when it is opened: the open does not wait
+    for a writer.
     """
     try:
-        return SessionMeta.from_json(path.read_text())
+        with open(_open_regular_file(path)) as handle:
+            return SessionMeta.from_json(handle.read())
     except ValueError as exc:
         raise CorruptSessionMetaError(session_id, exc) from exc
 
@@ -1195,7 +1200,11 @@ class TraceStore:
         if path.is_symlink():
             raise ValueError("refusing symlinked tenant audit")
         try:
-            for line in _split_lf_lines(path.read_text(encoding="utf-8")):
+            # The open does not wait for a writer, and a path that is not a
+            # regular file reads as no operation, as a missing one does.
+            with open(_open_regular_file(path), encoding="utf-8") as handle:
+                text = handle.read()
+            for line in _split_lf_lines(text):
                 try:
                     if json.loads(line).get("operation_id") == operation_id:
                         return True
@@ -1208,7 +1217,9 @@ class TraceStore:
     def _append_tenant_audit(self, record: dict) -> Path:
         path = self._store_file("tenant-audit.ndjson", "tenant audit")
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8", newline="\n") as audit_file:
+        # _store_file checked the path; the open checks the file it opens.
+        descriptor = _open_regular_file_for_append(path, follow_symlinks=False)
+        with open(descriptor, "a", encoding="utf-8", newline="\n") as audit_file:
             audit_file.write(json.dumps(record, separators=(",", ":")) + "\n")
             audit_file.flush()
             os.fsync(audit_file.fileno())
@@ -2160,7 +2171,11 @@ class TraceStore:
         events = []
         unreadable: list[tuple[int, str]] = []
         # A byte that is not UTF-8 makes its line unreadable, not the file.
-        text = f.read_text(encoding="utf-8", errors="surrogateescape")
+        # _session_file checked the path, but the open checks the file it
+        # opens, so a path that is no longer a regular file raises OSError
+        # instead of waiting for a writer.
+        with open(_open_regular_file(f), encoding="utf-8", errors="surrogateescape") as handle:
+            text = handle.read()
         for line_number, line in _event_lines(text):
             record, problem = _read_event_record(line)
             if problem:

@@ -21,6 +21,11 @@ trusted.
 LF only. ``str.splitlines`` also splits at U+2028, U+2029 and U+0085, which JSON
 allows raw inside a string, so it can cut one record in two. A form feed or one
 of those inside a source line would cut a diff row in two the same way.
+
+``open_regular_file`` opens a file for reading without waiting for a writer,
+and refuses anything but a regular file, checked on the open descriptor.
+``open_regular_file_for_append`` does the same for an append, without waiting
+for a reader.
 """
 
 from __future__ import annotations
@@ -337,9 +342,14 @@ def _replace(source: str, target: Path) -> None:
 
 
 def fsync_directory(path: str | Path) -> None:
-    """Best-effort directory fsync for durable rename/unlink operations."""
+    """Best-effort directory fsync for durable rename/unlink operations.
+
+    Only a folder is opened, and the open does not wait for a writer. Where
+    the platform has neither flag, as on Windows, the open is a plain one.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        descriptor = os.open(path, os.O_RDONLY)
+        descriptor = os.open(path, flags)
     except OSError:
         return
     try:
@@ -348,6 +358,78 @@ def fsync_directory(path: str | Path) -> None:
         pass
     finally:
         os.close(descriptor)
+
+
+class NotRegularFileError(OSError):
+    """The path names something other than a regular file or a folder, such as a pipe."""
+
+
+def open_regular_file(path: str | Path) -> int:
+    """Open the regular file at *path* for reading and return its descriptor.
+
+    The open does not wait for a writer, as a plain open of a pipe does, and
+    the type is checked on the open descriptor, so the file checked is the
+    file read. Raises OSError as os.open does, IsADirectoryError for a
+    folder, and NotRegularFileError for anything else that is not a regular
+    file, such as a pipe or a device.
+    """
+    # O_NONBLOCK changes nothing for a regular file.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        mode = os.fstat(descriptor).st_mode
+        if stat.S_ISDIR(mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+        if not stat.S_ISREG(mode):
+            raise NotRegularFileError("not a regular file")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def open_regular_file_for_append(
+    path: str | Path, mode: int = 0o666, *, follow_symlinks: bool = True,
+) -> int:
+    """Open the regular file at *path* to append to it and return its descriptor.
+
+    A missing file is created with *mode*, less the umask, as ``open(path,
+    "a")`` does. The open does not wait for a reader, as a plain open of a
+    pipe does, and the type is checked on the open descriptor. Raises OSError
+    as os.open does, and NotRegularFileError for anything that is not a
+    regular file, such as a pipe or a device. With *follow_symlinks* False a
+    symbolic link at *path* raises OSError: ``O_NOFOLLOW`` refuses it, and
+    where the platform has no ``O_NOFOLLOW`` a link that lstat finds is
+    refused before the open. With *follow_symlinks* False a file whose link
+    count is not 1, such as one with another name, raises OSError too, so
+    the append goes only to a file that has no other name.
+    """
+    flags = (
+        os.O_WRONLY | os.O_APPEND | os.O_CREAT
+        | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    )
+    if not follow_symlinks:
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        elif os.path.islink(path):
+            raise OSError(errno.ELOOP, "refusing a symbolic link", str(path))
+    try:
+        descriptor = os.open(path, flags, mode)
+    except OSError as exc:
+        # A pipe that nothing reads refuses a writer that does not wait.
+        if exc.errno == errno.ENXIO:
+            raise NotRegularFileError("not a regular file") from None
+        raise
+    try:
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode):
+            raise NotRegularFileError("not a regular file")
+        if not follow_symlinks and status.st_nlink != 1:
+            raise OSError(errno.EMLINK, "refusing a file whose link count is not 1", str(path))
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 def split_lf_lines(text: str) -> list[str]:

@@ -50,6 +50,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 from . import __version__
 from .ci_crosscheck import _parse_timestamp
+from .delegated_review import for_pull_request
 from .entire_checkpoint import ImportedSession
 from .entire_signature import CheckpointSignature
 from .evidence_packet import canonical_digest, source_trace_digest
@@ -1313,6 +1314,12 @@ def build_change_record(
             "record_digest_scope": "canonical record with integrity.record_sha256 omitted",
         },
     }
+    if report.delegated_reviews and change["forge"] == "github":
+        reviews = for_pull_request(
+            report.delegated_reviews, change["repository"], change["id"], change["head_sha"],
+        )
+        if reviews:
+            record["delegated_reviews"] = reviews
     record = _scrub(record)
     record["integrity"]["record_sha256"] = canonical_digest(record)
     return record
