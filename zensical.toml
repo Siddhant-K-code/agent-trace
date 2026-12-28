@@ -36,6 +36,7 @@ nav = [
     "evidence-health.md",
     "git-ai-and-agent-trace.md",
     "platform-install.md",
+    "amp.md",
     "claude-code-session-replay.md",
     "claude-code-plugin.md",
     "codex-trace-viewer.md",
