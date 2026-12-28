@@ -318,7 +318,7 @@ Each one is in `facts.forge_actions`:
 | `number` | the number, when the call has it. Else empty, as for the pull request of the current branch, a branch name, a shell variable, a GraphQL node ID or a number that `xargs` reads. |
 | `auto` | whether the merge waits for the checks: `--auto`, `--when-pipeline-succeeds`, `--auto-merge`, `enablePullRequestAutoMerge`, or `merge_when_pipeline_succeeds` or `auto_merge` in a GitLab request |
 | `admin` | whether it skips the requirements of the branch, with `--admin` |
-| `timestamp`, `result_timestamp` | when the call was made and when its result came, `null` when there is none |
+| `timestamp`, `result_timestamp` | when the call was made and when its result came, `null` when there is none. For an OpenCode background shell, when its job ended. |
 | `turn` | how many prompts came before the call. `null` in a subagent. |
 | `result` | `passed`, `failed` or `unknown`. A shell call that also runs other commands gives `unknown`, unless it is an `&&` chain that passed. So does one with `xargs` or `watch`. |
 | `session_id`, `event_id` | the tool call |

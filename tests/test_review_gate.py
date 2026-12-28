@@ -1729,6 +1729,30 @@ class TestSessionApprovals(_ApprovalsCase):
                 approval = self.record(_FakeGitHub([_review("lead", at=at)]), sid)["approval"]
                 self.assertEqual(self.marked(approval), ["lead"] if expected else [])
 
+    def test_a_background_shell_returns_when_its_job_ends(self):
+        # The plugin was resumed, and recorded the notice ten minutes after the job.
+        ref = "1" * 24
+        builder = _Builder(self.store, "agent0001dddd", start=CALL_TIME - 100)
+        builder.prompt()
+        builder.ts = CALL_TIME - 1
+        call = builder.add(
+            EventType.TOOL_CALL, tool_name="shell", arguments={"command": "gh pr review 12 --approve"},
+        )
+        builder.add(
+            EventType.TOOL_RESULT, parent=call.event_id, tool_name="shell", provider="opencode",
+            background_shell=True, opencode_shell_ref=ref,
+        )
+        builder.ts = CALL_TIME + 599
+        builder.add(
+            EventType.SHELL_COMPLETION, parent=call.event_id, provider="opencode", status="completed",
+            opencode_shell_ref=ref, completed_at=CALL_TIME + 2, exit_code=0,
+        )
+        sid = builder.save()
+        for at, expected in ((1, True), (590, False)):
+            with self.subTest(at=at):
+                record = self.record(_FakeGitHub([_review("lead", at=at)]), sid)
+                self.assertEqual(self.marked(record["approval"]), ["lead"] if expected else [])
+
     def test_a_call_submits_one_approval(self):
         sid = self.calls(("gh pr review 12 --approve", 0, 20, False))
         cases = {
