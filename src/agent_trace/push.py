@@ -14,6 +14,11 @@ the collector contract (docs/collector-contract.md):
 4. ``GET /sessions/<id>``. Only when its ``event_count`` and ``max_seq`` equal
    the local file's does the upload ledger mark the session ``uploaded``.
 
+A session with no event lines here starts with ``GET /sessions/<id>``. When
+the collector has events and none has a ``seq``, hooks streamed them with the
+session's metadata, so push posts nothing and records the session as
+streamed.
+
 The upload ledger, ``push-ledger.json`` in the trace store, records for each
 endpoint and session the confirmed ``seq`` and count, the tier and the
 version of the rules that prepared the lines. The next run resumes from it.
@@ -1353,8 +1358,11 @@ class Uploader:
             raise _SessionFailed(answer.public_code(),
                                  f"the collector refused its metadata: {answer.describe()}")
 
-    def counts(self, session_id: str) -> tuple[int, int]:
-        """Return the collector's event_count and max_seq for the session."""
+    def counts(self, session_id: str, *, missing_ok: bool = False) -> tuple[int, int] | None:
+        """Return the collector's event_count and max_seq for the session.
+
+        With *missing_ok*, a session the collector does not have is None.
+        """
         path = "/sessions/" + urllib.parse.quote(session_id, safe="")
         try:
             answer = self.call("GET", path)
@@ -1362,6 +1370,8 @@ class Uploader:
             raise PushError(f"could not reach the collector: {exc}") from None
         self._check_answer(answer, "GET /sessions/<id>")
         if answer.status == 404:
+            if missing_ok:
+                return None
             raise _SessionFailed("not_found", f"the collector has no such session: {answer.describe()}")
         if answer.status != 200:
             raise _SessionFailed(answer.public_code(),
@@ -1474,7 +1484,17 @@ class Uploader:
     # -- one session -----------------------------------------------------------
 
     def upload(self, plan: SessionPlan, start_seq: int) -> tuple[int, int]:
-        """Send the lines after *start_seq* and the metadata; return the collector's counts."""
+        """Send the lines after *start_seq* and the metadata; return the collector's counts.
+
+        A session with no event lines here reads the counts first. When the
+        collector has events and none has a seq, hooks streamed them, and the
+        session's metadata with them, with or without --metadata-only: push
+        posts nothing over it, and returns those counts.
+        """
+        if not plan.lines:
+            found = self.counts(plan.session_id, missing_ok=True)
+            if found is not None and found[0] > 0 and found[1] == 0:
+                return found
         pending = [line for line in plan.lines if line.seq > start_seq]
         if pending:
             self.post_session(plan.body)

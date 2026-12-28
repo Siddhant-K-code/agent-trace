@@ -1525,6 +1525,10 @@ store changes: `push` reads it and writes only its own ledger.
 4. reads `GET /sessions/<id>`, and marks the session `uploaded` in the ledger
    only when `event_count` and `max_seq` equal the local file's.
 
+A session with no event lines here starts with `GET /sessions/<id>`, and
+posts nothing when the collector has events with a `max_seq` of `0` (see
+below).
+
 Before the first batch of a run, `push` reads `GET /sessions/<id>` and stops
 when the collector does not report `event_count` and `max_seq`: such a
 collector predates storing each (`session_id`, `seq`) once, so a batch sent
@@ -1662,19 +1666,20 @@ creates a session, so it keeps `local_chain_ok` from the first upload.
 **After the hooks streamed a session.** Lines the hooks stream to the same
 collector with `AGENT_STRACE_ENDPOINT` have no `seq`, and a hook that streams
 writes no event lines, so `push` has none of them to send or to confirm the
-collector's copy by. It posts the session's metadata, without
-`local_chain_ok`, and reads its counts, as for any session it sends. When
-this machine has no event lines for the session and the collector has events
-with a `max_seq` of `0`, `push` names the session (`streamed, not
-confirmable: the collector has 8 events without seq, and this machine has
-none`) and counts it in the `Done:` line as streamed. It is not a failure.
-The ledger records it as `uploaded`, with the collector's count in
-`streamed_count`, so later runs send no request for it and count it as
-streamed again, until the metadata `push` sends for it changes or
-`events.ndjson` gains an event line. A change that adds neither sends
-nothing: a blank line in `events.ndjson`, or a field `push` leaves out, such
-as `command`, changing in `meta.json`. After a change that does, `push` sends
-its metadata and reads its counts once more.
+collector's copy by. For a session with no event lines here, `push` reads
+`GET /sessions/<id>` first. When the collector has events with a `max_seq` of
+`0`, `push` posts nothing: the hooks sent the session's metadata with its
+lines, and `push` cannot tell whether they ran with `--metadata-only`, so it
+does not post its own metadata, with `upload_tier: "metadata"`, over theirs.
+It names the session (`streamed, not confirmable: the collector has 8 events
+without seq, and this machine has none`) and counts it in the `Done:` line as
+streamed. It is not a failure. The ledger records it as `uploaded`, with the
+collector's count in `streamed_count`, so later runs send no request for it
+and count it as streamed again, until the metadata `push` sends for it
+changes or `events.ndjson` gains an event line. A change that adds neither
+sends nothing: a blank line in `events.ndjson`, or a field `push` leaves out,
+such as `command`, changing in `meta.json`. After a change that does, `push`
+reads its counts once more.
 
 While the ledger has `streamed_count` for a session, the collector holds
 lines this machine never had, so `push` posts the session's metadata without
@@ -1706,7 +1711,9 @@ stop if it would, the tier, each session with the lines and bytes that would
 leave, the values left out or replaced by field, and the sessions left out.
 It sends nothing, writes nothing, and works without a key. `--show` also
 prints each `POST /sessions` body and `POST /events` line as it would be
-sent, on your own terminal.
+sent, on your own terminal. For a session with no event lines, the dry run
+cannot know whether the collector has streamed lines for it, and shows the
+metadata `push` posts when it has none.
 
 | Flag | Default | Description |
 |---|---|---|

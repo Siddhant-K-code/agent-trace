@@ -892,13 +892,11 @@ class TestCollectorRoundTrip(StreamCase):
             return out, self.collector.requests[before:]
 
         out, requests = run()
-        self.assertEqual(requests, [("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+        # With no event lines here, push reads the counts first. The hooks sent
+        # the metadata with the lines, so push posts nothing over it.
+        self.assertEqual(requests, [("GET", f"/sessions/{session_id}")])
         self.assertIn(named, out)
         self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 streamed.\n", out)
-        # push's body is the streamed one: no local_chain_ok for a copy with no lines.
-        bodies = [body for _method, path, body in self.collector.received if path == "/sessions"]
-        self.assertNotIn(b"local_chain_ok", bodies[-1])
-        self.assertEqual(bodies[-1], bodies[-2])
         # The ledger records it as an earlier push reads an uploaded session
         # with no lines, with the collector's count.
         entry = self.ledger_entry(session_id)
@@ -932,7 +930,7 @@ class TestCollectorRoundTrip(StreamCase):
         for step, event in enumerate(("stop", "session-end"), 2):
             self.hook(["--metadata-only", event], payload("claude", event, session_id, self.cwd, step))
         out, requests = run()
-        self.assertEqual(requests, [("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+        self.assertEqual(requests, [("GET", f"/sessions/{session_id}")])
         self.assertIn(f"  {session_id}  streamed, not confirmable: the collector has 4 events without seq", out)
         entry = self.ledger_entry(session_id)
         # It covers the blank line, so the next run does not read the file.
@@ -1023,6 +1021,25 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertEqual((entry["status"], entry["error"]), ("sending", "count_mismatch"))
         self.assertNotIn("streamed_count", entry)
 
+    def test_push_posts_no_body_over_a_session_hooks_streamed_without_metadata_only(self):
+        # Without --metadata-only the hooks send each event and the session as
+        # recorded. push cannot tell that from a --metadata-only stream, so it
+        # posts no metadata of its own over it.
+        session_id = "streamnoflag0001"
+        for step, event in enumerate(("session-start", "user-prompt")):
+            self.hook([event], payload("claude", event, session_id, self.cwd, step))
+        stored = json.loads(self.collector.get(f"/sessions/{session_id}"))
+        self.assertNotIn("upload_tier", stored)
+        self.assertIn("command", stored)
+        self.login_for(session_id)
+        before, posted = len(self.collector.requests), len(self.collector.received)
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.collector.requests[before:], [("GET", f"/sessions/{session_id}")])
+        self.assertEqual(self.collector.received[posted:], [])
+        self.assertIn(f"  {session_id}  streamed, not confirmable: the collector has 2 events without seq", out)
+        self.assertEqual(self.ledger_entry(session_id)["streamed_count"], 2)
+
     def test_streamed_lines_the_collector_lost_fail_the_run_that_finds_them(self):
         session_id = "streamlost000001"
         self.stream(session_id, ("session-start", "user-prompt", "stop"))
@@ -1059,15 +1076,23 @@ class TestCollectorRoundTrip(StreamCase):
         # sends changes, with no event line; push's POST /sessions creates it again.
         shutil.rmtree(self.collector.storage / session_id)
         self.edit_meta(session_id, ended_at=NOW + 60)
+        before = len(self.collector.requests)
         code, out = self.push()
         self.assertEqual(code, 1, out)
+        # The collector has no such session, so push posts the metadata as for any.
+        self.assertEqual(self.collector.requests[before:], [
+            ("GET", f"/sessions/{session_id}"), ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
         self.assertIn(f"  {session_id}  not uploaded: the collector now has 0 events, fewer than the 2 streamed "
                       "events it had; this machine has no copy of the streamed lines to send again\n", out)
         self.assertNotIn("uploaded: 0 events confirmed", out)
         self.assertEqual(self.ledger_entry(session_id)["error"], "streamed_lost")
-        # The next run: the collector has no events for it, and neither has this machine.
+        # The next run: the collector has no events for it, and neither has this
+        # machine. With no lines there, push posts the metadata before it confirms.
+        before = len(self.collector.requests)
         code, out = self.push()
         self.assertEqual(code, 0, out)
+        self.assertEqual(self.collector.requests[before:], [
+            ("GET", f"/sessions/{session_id}"), ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
         self.assertIn(f"  {session_id}  uploaded: 0 events confirmed (0 sent in this run)\n", out)
         self.assertNotIn("error", self.ledger_entry(session_id))
 
@@ -1219,15 +1244,18 @@ class TestCollectorRoundTrip(StreamCase):
         code, out = self.push()
         self.assertEqual((code, self.stored(session_id)), (0, (2, 2)), out)
         (self.traces / session_id / "events.ndjson").write_bytes(b"")
+        before = len(self.collector.requests)
         code, out = self.push()
         self.assertEqual(code, 1, out)
+        self.assertEqual(self.collector.requests[before:], [
+            ("GET", f"/sessions/{session_id}"), ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
         self.assertIn(f"  {session_id}  not uploaded: the collector has 2 events up to seq 2, "
                       "and this machine has 0 up to seq 0\n", out)
         self.assertNotIn("streamed", out)
 
     def test_a_streamed_session_is_not_a_403_to_every_session(self):
         # One session gets a 403 and the other was streamed: the collector
-        # took the streamed one's metadata, so the run does not say every
+        # answered for the streamed one, so the run does not say every
         # session got a 403. Alone in the store, the 403 session does.
         refused = "refused403000001"
         store = TraceStore(self.traces, redact=True)
