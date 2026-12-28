@@ -2714,25 +2714,35 @@ class TestReadBackRule(unittest.TestCase):
                         [w for w in caught if issubclass(w.category, ContractWarning)], []
                     )
 
-    def test_a_warning_from_an_outcome_step_names_its_step(self):
+    def test_each_warning_names_its_fixture_and_step(self):
         server = HTTPServer(("127.0.0.1", 0), _JsonStub)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        # The stub answers POST /sessions with 200 and status named twice.
-        step = {
-            "request": {"method": "POST", "path": "/sessions",
-                        "json": {"session_id": "s", "started_at": 1767225600}},
-            "outcomes": {"stored": {"response": {"status": 200}, "then": []},
-                         "refused": {"response": {"status": 400}, "then": []}},
-        }
-        with self.assertWarnsRegex(
-            ContractWarning, "^" + re.escape("f step 2: POST /sessions: a JSON answer repeats a name")
-        ):
-            taken = CollectorContractTest("test_health").run_outcome_step(
-                "f", 2, step, server.server_address[1], capabilities=frozenset()
+        # The stub names status twice in its answers to GET /health and
+        # POST /sessions, and answers GET /sessions/whole whole.
+        health = {"request": {"method": "GET", "path": "/health"}, "response": {"status": 200}}
+        fixture = {"name": "two-warnings", "steps": [
+            {"request": {"method": "GET", "path": "/sessions/whole"}, "response": {"status": 200}},
+            health,
+            {"request": {"method": "POST", "path": "/sessions",
+                         "json": {"session_id": "s", "started_at": 1767225600}},
+             "outcomes": {"stored": {"response": {"status": 200}, "then": [health]},
+                          "refused": {"response": {"status": 400}, "then": []}}},
+        ]}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            taken = CollectorContractTest("test_health").run_fixture(
+                fixture, capabilities=frozenset(),
+                start=lambda test: ReceiverUnderTest(server.server_address[1]),
             )
-        self.assertEqual(taken, "stored")
+        self.assertEqual(taken, ["stored"])
+        self.assertEqual(
+            [str(w.message).split(": a JSON answer")[0] for w in caught
+             if issubclass(w.category, ContractWarning)],
+            ["two-warnings step 2: GET /health", "two-warnings step 3: POST /sessions",
+             "two-warnings step 3.1: GET /health"],
+        )
 
     def test_the_server_run_fails_on_a_contract_warning(self):
         # A 404 envelope that names message twice only warns in step 3, so
