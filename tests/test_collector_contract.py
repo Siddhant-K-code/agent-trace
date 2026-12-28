@@ -24,6 +24,8 @@ import os
 import re
 import secrets
 import string
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -103,6 +105,16 @@ _SESSION_READ = re.compile(r"/sessions(?:/[^/?]+)?/?")
 
 class ContractWarning(UserWarning):
     """A response that breaks a SHOULD of the contract, which a step does not fail on."""
+
+
+def contract_warnings_raise() -> bool:
+    """Whether the warning filters make a ContractWarning from this file an error."""
+    with warnings.catch_warnings(record=True):
+        try:
+            warnings.warn("is this an error?", ContractWarning)
+        except ContractWarning:
+            return True
+    return False
 
 
 def fixture_paths() -> list[str]:
@@ -588,12 +600,17 @@ class CollectorContractTest(_FixtureRunner, unittest.TestCase):
     def run_server_fixture(self, fixture: dict) -> None:
         """Run *fixture* against agent-strace server, which must give no ContractWarning.
 
-        agent-strace server names each member once in every JSON answer.
+        agent-strace server names each member once in every JSON answer, so
+        the run records each ContractWarning, even where warnings are
+        ignored, and fails on any. Where the filters make one an error, the
+        step fails where it is raised instead.
+
         start_server swaps sys.stderr for a buffer, so a warning shown there
         would be lost: record them instead, and show any other warning again.
         """
         with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", ContractWarning)
+            if not contract_warnings_raise():
+                warnings.simplefilter("always", ContractWarning)
             self.run_fixture(fixture)
         found = []
         for warning in caught:
@@ -2081,16 +2098,19 @@ class TestOptionalRefusals(unittest.TestCase):
             "In this runner, a warning from step 3 above is a Python warning of class"
             " `ContractWarning`, a `UserWarning` defined in that file. Its text names the fixture,"
             " the step and the request, such as `get-session-not-found step 1: GET"
-            " /sessions/contract-missing: a JSON answer repeats a name: ...`. A warning never"
-            " fails a step. The `agent-strace server` run records them, and fails if it gets one,"
-            " since that server names each member once in every JSON answer. A run that does not"
-            " record them shows them as Python shows any warning: unittest prints each one on"
-            " stderr, and the run still passes. To make them errors, put `tests` on `PYTHONPATH`,"
-            " so that Python can import the class when it starts:",
-            "PYTHONPATH=tests python -W error::test_collector_contract.ContractWarning \\ -m"
+            " /sessions/contract-missing: a JSON answer repeats a name: ...`. By default a warning"
+            " never fails a step. The `agent-strace server` run records them, even where warnings"
+            " are ignored, and fails if it gets one, since that server names each member once in"
+            " every JSON answer. A run that does not record them shows them as Python shows any"
+            " warning: unittest prints each one on stderr, and the run still passes.",
+            "To make them errors, put both `tests` and `src` on `PYTHONPATH`. Python reads `-W`"
+            " before it adds site-packages to its path, so the class, and the `agent_trace` package"
+            " it imports, must come from there, even after `pip install -e .`. A step then fails"
+            " where its warning is raised, in the `agent-strace server` run too:",
+            "PYTHONPATH=tests:src python -W error::test_collector_contract.ContractWarning \\ -m"
             " unittest discover -s tests -p 'test_collector_contract.py' -v",
-            "Without `tests` on `PYTHONPATH`, Python prints `Invalid -W option ignored` and the"
-            " warnings stay warnings.",
+            "Without both on `PYTHONPATH`, Python prints `Invalid -W option ignored: invalid module"
+            " name: 'test_collector_contract'`, and the warnings stay warnings.",
         ):
             with self.subTest(words=words[:50]):
                 self.assertIn(words, text)
@@ -2712,26 +2732,64 @@ class TestReadBackRule(unittest.TestCase):
     def test_the_server_run_fails_on_a_contract_warning(self):
         # A 404 envelope that names message twice only warns in step 3, so
         # get-session-not-found passes the runner. The agent-strace server
-        # run fails on the warning, even where warnings are ignored.
+        # run fails on the warning under every filter. Where the filters make
+        # it an error, the step fails where it is raised.
         def repeat_message(data, *args, **kwargs):
             text = finite_json_dumps(data, *args, **kwargs)
             if isinstance(data, dict) and isinstance(data.get("error"), dict):
                 text = text.replace('"message": ', '"message": "first", "message": ', 1)
             return text
 
-        case = CollectorContractTest("test_get_session_not_found")
-        result = unittest.TestResult()
-        with mock.patch("agent_trace.server.finite_json_dumps", repeat_message), \
-                warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            case.run(result)
-        self.assertEqual(result.errors, [])
-        ((_, trace),) = result.failures
-        self.assertIn("agent-strace server gave a ContractWarning:", trace)
-        self.assertIn(
+        warning = (
             "get-session-not-found step 1: GET /sessions/contract-missing: a JSON answer repeats"
-            " a name: [(('error', 'message'), ['first',", trace,
+            " a name: [(('error', 'message'), ['first',"
         )
+        for action in ("default", "always", "once", "module", "ignore", "error"):
+            with self.subTest(action=action):
+                case = CollectorContractTest("test_get_session_not_found")
+                result = unittest.TestResult()
+                with mock.patch("agent_trace.server.finite_json_dumps", repeat_message), \
+                        warnings.catch_warnings():
+                    warnings.simplefilter(action)
+                    case.run(result)
+                if action == "error":
+                    self.assertEqual(result.failures, [])
+                    ((_, trace),) = result.errors
+                    self.assertIn(f"ContractWarning: {warning}", trace)
+                else:
+                    self.assertEqual(result.errors, [])
+                    ((_, trace),) = result.failures
+                    self.assertIn("agent-strace server gave a ContractWarning:", trace)
+                    self.assertIn(warning, trace)
+
+    def test_the_documented_w_error_command_makes_a_contract_warning_an_error(self):
+        # Start Python with the documented PYTHONPATH and -W, from the
+        # repository root and with nothing else on PYTHONPATH. Python reads
+        # -W before site-packages are on its path, so the option must work
+        # from PYTHONPATH alone.
+        found = re.search(
+            r"```bash\nPYTHONPATH=(\S+) python -W (\S+) \\\n"
+            r"  -m unittest discover -s tests -p 'test_collector_contract\.py' -v\n```\n",
+            CONTRACT_DOC.read_text(encoding="utf-8"),
+        )
+        self.assertIsNotNone(found, "the documented -W error command")
+        pythonpath, option = found.groups()
+        env = _no_telemetry.without_telemetry(
+            {**os.environ, "PYTHONPATH": pythonpath.replace(":", os.pathsep)}
+        )
+        code = (
+            "import warnings\n"
+            "import test_collector_contract as t\n"
+            "try:\n"
+            "    warnings.warn('x', t.ContractWarning)\n"
+            "except t.ContractWarning:\n"
+            "    print('an error')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-W", option, "-c", code], cwd=ROOT, env=env,
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual((result.stdout, result.stderr), ("an error\n", ""))
 
     def test_the_server_run_shows_other_warnings_again(self):
         case = CollectorContractTest("test_health")
