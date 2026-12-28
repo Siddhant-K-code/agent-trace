@@ -530,6 +530,8 @@ def _hook_config_text(hook_config: HookConfigReport) -> str:
     earlier = hook_config.compared_with
     if hook_config.changes:
         return f"changed since session {earlier}" if earlier else "changed during this session"
+    if hook_config.omitted:
+        return "not compared: this copy omits the hook file paths, digests or directory"
     return f"unchanged since session {earlier}" if earlier else "no earlier session to compare with"
 
 

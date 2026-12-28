@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from agent_trace import hooks
 from agent_trace.health import cmd_health
-from agent_trace.hook_config import hook_config, hook_config_report
+from agent_trace.hook_config import HookConfigReport, hook_config, hook_config_report
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.opencode_setup import GENERATED_MARKER
 from agent_trace.store import TraceStore
@@ -198,6 +198,25 @@ class TestSessionStart(HookConfigCase):
         self.assertIsNone(self.report("session-a"))
         self.assertNotIn("Hooks:", self.health("session-a"))
 
+    def test_a_metadata_only_copy_says_it_did_not_compare(self):
+        omitted = "[OMITTED]"
+        store = TraceStore(self.store_dir)
+        for session_id, started in (("session-a", 1.0), ("session-b", 2.0)):
+            store.create_session(SessionMeta(
+                session_id=session_id, started_at=started, attribution={"working_dir": omitted},
+            ))
+            store.append_event(session_id, TraceEvent(
+                event_type=EventType.SESSION_START, session_id=session_id, timestamp=started,
+                data={"hook_config": [{"path": omitted, "digest": omitted, "agent_strace": True}]},
+            ))
+        self.assertEqual(
+            self.report("session-b"), {"compared_with": None, "changes": [], "omitted": True},
+        )
+        self.assertIn(
+            "Hooks:     not compared: this copy omits the hook file paths, digests or directory\n",
+            self.health("session-b"),
+        )
+
     def test_first_session_then_unchanged(self):
         self.project(settings())
         self.start("session-a")
@@ -347,9 +366,10 @@ class TestStoredValues(unittest.TestCase):
         """A metadata-only collector keeps only placeholders: nothing to compare."""
         omitted = "[OMITTED]"
 
-        def start(store, session_id, started, files):
+        def start(store, session_id, started, files, working_dir=omitted):
             meta = SessionMeta(
-                session_id=session_id, started_at=started, attribution={"working_dir": omitted},
+                session_id=session_id, started_at=started,
+                attribution={"working_dir": working_dir},
             )
             store.create_session(meta)
             store.append_event(session_id, TraceEvent(
@@ -358,18 +378,31 @@ class TestStoredValues(unittest.TestCase):
             ))
             return meta
 
-        placeholders = [{"path": omitted, "digest": omitted, "agent_strace": True}]
         usable = [{"path": "a", "digest": "b", "agent_strace": True}]
+        good = usable[0]
+        withheld = (
+            [{**good, "path": omitted}],
+            [{**good, "digest": omitted}],
+            [good, {**good, "path": omitted, "digest": omitted}],
+        )
+        for placeholders in withheld:
+            with self.subTest(placeholders=placeholders), tempfile.TemporaryDirectory() as directory:
+                store = TraceStore(directory)
+                # The directory is usable: only the omitted file values withhold the comparison.
+                start(store, "session-a", 1.0, placeholders, "/work")
+                meta = start(store, "session-b", 2.0, placeholders, "/work")
+                report = hook_config_report(store, meta, store.load_events("session-b"))
+                self.assertEqual(report, HookConfigReport(None, (), omitted=True))
+                self.assertEqual(
+                    report.to_dict(), {"compared_with": None, "changes": [], "omitted": True},
+                )
         with tempfile.TemporaryDirectory() as directory:
             store = TraceStore(directory)
-            start(store, "session-a", 1.0, placeholders)
-            meta = start(store, "session-b", 2.0, placeholders)
-            self.assertIsNone(hook_config_report(store, meta, store.load_events("session-b")))
+            start(store, "session-a", 1.0, usable)
             # A usable start whose directory is omitted has no baseline either.
             meta = start(store, "session-c", 3.0, usable)
             report = hook_config_report(store, meta, store.load_events("session-c"))
-            self.assertIsNone(report.compared_with)
-            self.assertEqual(report.changes, ())
+            self.assertEqual(report, HookConfigReport(None, (), omitted=True))
 
     def test_an_omitted_directory_is_not_a_baseline(self):
         """Two usable sessions in a directory that is only a placeholder do not compare."""
