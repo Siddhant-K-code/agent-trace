@@ -343,6 +343,34 @@ class TestStoredValues(unittest.TestCase):
                 self.assertEqual(self.compared_with(1.0, bad, 3.0), "session-1")
                 self.assertIsNone(self.compared_with(1.0, 2.0, bad))
 
+    def test_omitted_values_are_not_compared(self):
+        """A metadata-only collector keeps only placeholders: nothing to compare (#1003)."""
+        omitted = "[OMITTED]"
+
+        def start(store, session_id, started, files):
+            meta = SessionMeta(
+                session_id=session_id, started_at=started, attribution={"working_dir": omitted},
+            )
+            store.create_session(meta)
+            store.append_event(session_id, TraceEvent(
+                event_type=EventType.SESSION_START, session_id=session_id,
+                timestamp=started, data={"hook_config": files},
+            ))
+            return meta
+
+        placeholders = [{"path": omitted, "digest": omitted, "agent_strace": True}]
+        usable = [{"path": "a", "digest": "b", "agent_strace": True}]
+        with tempfile.TemporaryDirectory() as directory:
+            store = TraceStore(directory)
+            start(store, "session-a", 1.0, placeholders)
+            meta = start(store, "session-b", 2.0, placeholders)
+            self.assertIsNone(hook_config_report(store, meta, store.load_events("session-b")))
+            # A usable start whose directory is omitted has no baseline either.
+            meta = start(store, "session-c", 3.0, usable)
+            report = hook_config_report(store, meta, store.load_events("session-c"))
+            self.assertIsNone(report.compared_with)
+            self.assertEqual(report.changes, ())
+
 
 if __name__ == "__main__":
     unittest.main()
