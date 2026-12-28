@@ -1056,9 +1056,11 @@ class TestCollectorRoundTrip(StreamCase):
                       "events it had; this machine has no copy of the streamed lines to send again\n", out)
         self.assertIn("Done: 0 uploaded, 0 up to date, 1 not uploaded.\n", out)
         entry = self.ledger_entry(session_id)
+        # It keeps, as streamed_count, the 2 streamed lines the collector still has.
         self.assertEqual({name: value for name, value in entry.items() if name != "updated_at"}, {
             "confirmed_seq": 0, "confirmed_count": 0, "confirmed_bytes": 0, "meta_sha256": "",
-            "status": "sending", "tier": "metadata", "sanitizer_version": "1", "error": "streamed_lost"})
+            "status": "sending", "tier": "metadata", "sanitizer_version": "1", "error": "streamed_lost",
+            "streamed_count": 2})
         # This machine has no copy to send: the next run takes what the collector has.
         code, out = self.push()
         self.assertEqual(code, 0, out)
@@ -1066,6 +1068,39 @@ class TestCollectorRoundTrip(StreamCase):
         entry = self.ledger_entry(session_id)
         self.assertEqual(entry["streamed_count"], 2)
         self.assertNotIn("error", entry)
+
+    def test_lines_lost_in_the_run_that_sends_a_local_line_leave_the_rest_streamed(self):
+        # The collector loses a streamed line in the run that sends a new local
+        # line. That run fails; the entry keeps the streamed lines still there,
+        # so no later run claims a chain result for the collector's copy.
+        session_id = "streamlostlocal1"
+        self.stream(session_id, ("session-start", "user-prompt", "stop"))
+        self.login_for(session_id)
+        self.assertEqual(self.push()[0], 0)
+        self.lose_collector_lines(session_id, keep=2)
+        self.record_locally(session_id, events=("user-prompt",))
+        posted = len(self.collector.received)
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector now has 3 events, fewer than the 3 streamed "
+                      "events it had plus the 1 line sent in this run", out)
+        entry = self.ledger_entry(session_id)
+        # 3 events, less the line sent: 2 streamed lines left.
+        self.assertEqual((entry["error"], entry["streamed_count"]), ("streamed_lost", 2))
+        for _run in range(2):
+            before = len(self.collector.requests)
+            code, out = self.push()
+            self.assertEqual(code, 1, out)
+            # The entry has the streamed count, so push does not read the counts first.
+            self.assertEqual(self.collector.requests[before:], [
+                ("POST", "/sessions"), ("GET", f"/sessions/{session_id}"), ("POST", "/events"),
+                ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+            self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 1, "
+                          "and this machine has 1 up to seq 1\n", out)
+            entry = self.ledger_entry(session_id)
+            self.assertEqual((entry["error"], entry["streamed_count"]), ("count_mismatch", 2))
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
+        self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (6, []))
 
     def test_a_streamed_session_deleted_at_the_collector_is_not_uploaded_at_zero(self):
         session_id = "streamdeleted001"
@@ -1085,7 +1120,10 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertIn(f"  {session_id}  not uploaded: the collector now has 0 events, fewer than the 2 streamed "
                       "events it had; this machine has no copy of the streamed lines to send again\n", out)
         self.assertNotIn("uploaded: 0 events confirmed", out)
-        self.assertEqual(self.ledger_entry(session_id)["error"], "streamed_lost")
+        entry = self.ledger_entry(session_id)
+        # No streamed line is left there, so the entry has no streamed_count.
+        self.assertEqual(entry["error"], "streamed_lost")
+        self.assertNotIn("streamed_count", entry)
         # The next run: the collector has no events for it, and neither has this
         # machine. With no lines there, push posts the metadata before it confirms.
         before = len(self.collector.requests)

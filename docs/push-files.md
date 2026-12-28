@@ -122,7 +122,7 @@ confirmed does not count at another.
 | Code | Meaning |
 |---|---|
 | `count_mismatch` | The collector's `event_count` or `max_seq` differs from the local file's, for example because it also holds lines without `seq` for the session, because it lost lines, or because the local file got shorter |
-| `streamed_lost` | The collector has fewer events than the `streamed_count` an earlier run recorded, plus the lines sent in this run: it lost lines the hooks streamed, or the session was deleted there. This machine has no copy of them, so `confirmed_seq`, `confirmed_count` and `confirmed_bytes` go back to `0` and `meta_sha256` to `""`, and the next run records what the collector has then |
+| `streamed_lost` | The collector has fewer events than the `streamed_count` an earlier run recorded, plus the lines sent in this run: it lost lines the hooks streamed, or the session was deleted there. This machine has no copy of them, so `confirmed_seq`, `confirmed_count` and `confirmed_bytes` go back to `0` and `meta_sha256` to `""`. `streamed_count` becomes the collector's count less the lines sent in this run, the streamed lines it still has, when that is above `0`; the next run checks against it, or, with none left, records what the collector has then |
 | `refused` | The collector refused a line with a code other than `internal_error`, or without listing which line |
 | `connection_reset` | The collector closed the connection on a one-line batch, maybe one over its body limit |
 | `payload_too_large` | A one-line batch is over the collector's body limit |

@@ -1701,10 +1701,15 @@ contract](collector-contract.md#delete-sessions)). `push` names the session
 (`not uploaded: the collector now has 2 events, fewer than the 3 streamed
 events it had; this machine has no copy of the streamed lines to send
 again`), and the run fails, as it does when a collector lost lines `push`
-confirmed. This machine has no copy to send, so the next run goes by what the
-collector has then: it records the session as streamed with the new count,
-or as uploaded with no events. Lines the hooks streamed in between count
-toward what the collector has, so a loss they make up for goes unseen.
+confirmed. This machine has no copy to send. The ledger keeps, as
+`streamed_count`, the collector's count less the lines sent in that run, when
+that is above `0`: the streamed lines the collector still has. So later runs
+still leave `local_chain_ok` out and check for lost lines against that count,
+and a session with no event lines here is recorded as streamed with it. With
+none left, the next run goes by what the collector has then, and a session
+with no event lines here is uploaded with no events. Lines the hooks streamed
+in between count toward what the collector has, so a loss they make up for
+goes unseen.
 
 **`--dry-run`** prints the endpoint and where it came from, why a push would
 stop if it would, the tier, each session with the lines and bytes that would

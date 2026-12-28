@@ -1832,6 +1832,10 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
             "error": "streamed_lost",
             "updated_at": int(time.time()),
         }
+        if count > sent:
+            # The streamed lines the collector still has: while there are
+            # any, the next run claims no chain result and checks for more lost.
+            record[STREAMED_COUNT] = count - sent
         _set_entry(ledger, endpoint, plan.session_id, record)
         had = f"the {_plural(streamed_before, 'streamed event')} it had"
         if sent:
