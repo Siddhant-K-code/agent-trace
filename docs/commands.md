@@ -1527,12 +1527,15 @@ store changes: `push` reads it and writes only its own ledger.
 
 A session starts with `GET /sessions/<id>` when it has no event lines here,
 or when the ledger has confirmed no line of it and has no `streamed_count` for
-it: a new session, or one whose runs all failed. When the collector has
-events with a `max_seq` of `0`, the hooks streamed them: for a session with
-no event lines here, `push` posts nothing, and for one with lines, its bodies
-leave `local_chain_ok` out (see below). A 404, or other counts, lead to the
-steps above. Any other answer fails the session, or stops the run, as it
-would for the other requests, before anything is posted.
+it: a new session, or one whose runs all failed. A line with a `seq` is
+stored once, so when the collector has more events than its `max_seq`, at
+least the difference have no `seq`, as the hooks stream them. For a session
+with event lines here, its bodies then leave `local_chain_ok` out (see
+below). For one with none, when no event there has a `seq` (a `max_seq` of
+`0`), the hooks streamed them all, and `push` posts nothing. A 404, or other
+counts, lead to the steps above. Any other answer fails the session, or
+stops the run, as it would for the other requests, before anything is
+posted.
 
 Before the first batch of a run, `push` reads `GET /sessions/<id>`, unless a
 read first in that run already showed the counts, and stops when the
@@ -1699,10 +1702,16 @@ fails keeps it too, since `push` then has no counts to go by.
 
 The ledger gets `streamed_count` in two more ways:
 
-- The hooks streamed lines for a session before this machine had any, with
-  no `push` in between. The counts read first show them, so `local_chain_ok`
-  is left out from the first body, and the ledger records the count from
-  that run, whether the run fails or not.
+- The collector has lines without `seq` for a session the ledger has
+  confirmed no line of: the hooks streamed lines before this machine had
+  any, with no `push` in between, or after a run whose last `GET` failed,
+  or with an older `push` in between. When the counts read first show more
+  events than `max_seq`, every body of that run leaves `local_chain_ok` out,
+  and the ledger records the difference from that run; a failed request, or
+  counts the streamed lines explain, keep it. The difference is a lower
+  bound: a file with blank lines has gaps in its `seq`, and streamed lines
+  can hide in them. Those are learned from the counts at the end of the run,
+  which still posts `local_chain_ok`, as in the next case.
 - A session already uploaded gains streamed lines. `push` reads no counts
   before it sends such a session, so the first run that sends it again still
   posts `local_chain_ok`, and a collector that stores contract fields on

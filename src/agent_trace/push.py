@@ -16,10 +16,13 @@ the collector contract (docs/collector-contract.md):
 
 A session with no event lines here starts with ``GET /sessions/<id>``, and so
 does one the upload ledger has confirmed no line of and found no streamed
-lines for. When the collector has events and none has a ``seq``, hooks
-streamed them with the session's metadata: for a session with no lines here,
-push posts nothing and records the session as streamed; for one with lines,
-its bodies leave ``local_chain_ok`` out.
+lines for. A line with a ``seq`` is stored once, so when a collector has
+more events than its ``max_seq``, at least the difference have no ``seq``, as
+hooks stream them. For a session with lines here, its bodies then leave
+``local_chain_ok`` out, and the ledger records the difference. For one with
+no lines here whose collector events all lack a ``seq``, hooks streamed them
+with the session's metadata, so push posts nothing and records the session
+as streamed.
 
 The upload ledger, ``push-ledger.json`` in the trace store, records for each
 endpoint and session the confirmed ``seq`` and count, the tier and the
@@ -1498,17 +1501,19 @@ class Uploader:
     # -- one session -----------------------------------------------------------
 
     def streamed_counts(self, session_id: str) -> tuple[int, int] | None:
-        """Read the counts before anything is sent; return them when hooks streamed the lines.
+        """Read the counts before anything is sent; return them when some lines have no seq.
 
-        That is a collector with events, none of which has a seq. Any other
-        answer it can count by, including no such session, is None.
+        A line with a seq is stored once, so when a collector has more events
+        than its max_seq, at least the difference have none, as hooks stream
+        them. Any other answer it can count by, including no such session, is
+        None.
         """
         found = self.counts(session_id, missing_ok=True)
         if found is None:
             return None
         # It reports the counts, so this run's check before a batch is done.
         self.counts_checked = True
-        return found if found[0] > 0 and found[1] == 0 else None
+        return found if found[0] > found[1] else None
 
     def upload(self, plan: SessionPlan, start_seq: int) -> tuple[int, int]:
         """Send the lines after *start_seq* and the metadata; return the collector's counts."""
@@ -1803,9 +1808,9 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
     A collector that has fewer events than that count, plus the lines this
     run sent, lost lines the hooks streamed: a failure. While the entry has
     the count, the session's body has no local_chain_ok, and a failure keeps
-    the count unless it shows those lines gone. A new session whose
-    collector already has streamed lines gets the count before its first
-    body, from the counts read first.
+    the count unless it shows those lines gone. A session the ledger has
+    confirmed no line of gets the count before its first body when the
+    counts read first show more events than max_seq: at least the difference.
     """
     entry = ledger_entry(ledger, endpoint, plan.session_id)
     start = entry["confirmed_seq"] if entry else 0
@@ -1827,14 +1832,17 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
     record.update(tier=TIER_METADATA, sanitizer_version=METADATA_RULES_VERSION)
     try:
         found = uploader.streamed_counts(plan.session_id) if _reads_counts_first(plan, entry) else None
-        if found is not None and not plan.lines:
-            # The hooks sent the session's metadata with its lines, with or
-            # without --metadata-only, so push posts none of its own over it.
+        if found is not None and not plan.lines and found[1] == 0:
+            # No event there has a seq: the hooks sent the session's metadata
+            # with its lines, with or without --metadata-only, so push posts
+            # none of its own over it.
             count, max_seq = found
         else:
-            if found is not None:
-                # Lines the hooks streamed before this machine had any.
-                streamed_before = record[STREAMED_COUNT] = found[0]
+            if found is not None and plan.lines:
+                # Lines the hooks streamed before the ledger confirmed any: at
+                # least the events beyond max_seq, as a line with a seq is
+                # stored once.
+                streamed_before = record[STREAMED_COUNT] = found[0] - found[1]
             plan = _as_sent(plan, streamed_before)
             count, max_seq = uploader.upload(plan, start)
     except _SessionFailed as exc:
