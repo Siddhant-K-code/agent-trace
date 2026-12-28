@@ -98,6 +98,33 @@ class TestTransitions(_StoreCase):
         output = "   \x1b[32m✓\x1b[0m west (2)\n   × east (3)"
         self.assertEqual(outcomes("vitest", output), {"west (2)": True, "east (3)": False})
 
+    def test_vitest_keeps_a_count_name_before_a_failed_suite(self):
+        from agent_trace.test_transitions import outcomes
+        output = (
+            " ❯ a.test.mjs (3 tests | 1 failed) 12ms\n"
+            "   ✓ west (2) 1ms\n"
+            "   ❯ arc (2)\n"
+            "     × east 2ms\n"
+            "     ✓ north 1ms\n"
+        )
+        self.assertEqual(outcomes("vitest", output),
+                         {"west (2)": True, "east": False, "north": True})
+        for marker in ("↓", "□"):
+            tree = f"   ✓ west (2) 1ms\n   ✓ arc (1)\n     {marker} east\n"
+            self.assertEqual(outcomes("vitest", tree), {"west (2)": True}, tree)
+
+    def test_vitest_suite_counts_durations_and_detail_lines(self):
+        from agent_trace.test_transitions import outcomes
+        output = (
+            "   ✓ big (12) 1200ms\n"
+            "     × west (2) 3ms\n"
+            "       → expected 1 to be 2\n"
+            "     ✓ east 1ms\n"
+        )
+        self.assertEqual(outcomes("vitest", output), {"west (2)": False, "east": True})
+        jest = "  ✓ west (2) (5 ms)\n  nested\n    ✓ east (3 ms)\n"
+        self.assertEqual(outcomes("jest", jest), {"west (2)": True, "east": True})
+
     def test_missing_output_does_not_fall_back_to_an_intermediate_run(self):
         b = _Builder(self.store, "named0000003")
         b.tool("Bash", command="pytest", result="FAILED test_x.py::test_one")

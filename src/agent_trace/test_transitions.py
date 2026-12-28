@@ -16,6 +16,8 @@ _VERBOSE = re.compile(_NODE + r"\s+(PASSED|FAILED|ERROR)(?:\s+\[\s*\d+%\])?")
 _SHORT = re.compile(r"(PASSED|FAILED|ERROR)\s+" + _NODE + r"(?: - .*)?")
 _GO = re.compile(r"--- (PASS|FAIL): (\S+) \([\d.]+s\)")
 _JS = re.compile(r"([✓✔√×✕✗✖])\s+(.+)")
+# Failed suites (❯), skipped (↓) and todo (□) rows also mark Vitest tree boundaries.
+_VITEST_ROW = re.compile(r"[✓✔√×✕✗✖❯↓□]\s+.+")
 _JS_TIME = re.compile(r"(?<!\s)\s+\(?[\d.]+\s*m?s\)?$")
 _GROUPS = ("fixed", "still_passing", "broken", "new", "not_rerun")
 
@@ -68,15 +70,16 @@ def _result_lines(label: str, text: str) -> Iterator[str]:
         if label != "vitest":
             yield line
             continue
-        if not _JS.fullmatch(line):
+        if not _VITEST_ROW.fullmatch(line):
             continue
         indent = len(clean) - len(line)
-        # A trailing count denotes a suite only if the next result is nested.
+        # A trailing count denotes a suite only if the next tree row is nested.
         if previous and (
             indent <= previous_indent or not re.search(r"\(\d+\)$", _JS_TIME.sub("", previous))
         ):
             yield previous
-        previous, previous_indent = line, indent
+        previous = line if _JS.fullmatch(line) else ""
+        previous_indent = indent
     if previous:
         yield previous
 
