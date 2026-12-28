@@ -461,7 +461,8 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     """Inspect a session: show full event data as JSON."""
-    store = TraceStore(args.trace_dir)
+    event_id = getattr(args, "event", None)
+    store = TraceStore(args.trace_dir, read_only=event_id is not None)
 
     session_id = args.session_id
     if not store.session_exists(session_id):
@@ -471,6 +472,15 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         else:
             sys.stderr.write(f"Session not found: {session_id}\n")
             return 1
+
+    if event_id is not None:
+        events = store.load_events(session_id, validate_tenant_ids=True, strict_event_tenants=True)
+        matches = [e for e in events if event_id and event_id_of(e) == event_id]
+        if len(matches) != 1:
+            sys.stderr.write("Expected exactly one matching event in the session.\n")
+            return 1
+        print(matches[0].to_json())
+        return 0
 
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
@@ -3170,6 +3180,7 @@ def build_parser() -> argparse.ArgumentParser:
     # inspect
     p_inspect = sub.add_parser("inspect", help="inspect a session as raw JSON")
     p_inspect.add_argument("session_id", help="session ID or prefix")
+    p_inspect.add_argument("--event", metavar="ID", help="show just this exact event as raw JSON (may contain sensitive text)")
 
     # export
     p_export = sub.add_parser("export", help="export a session")
@@ -3644,6 +3655,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_review.add_argument(
         "--branch", default="", metavar="NAME",
         help="branch to link sessions by (default: from CI or git)",
+    )
+    p_review.add_argument(
+        "--pr", metavar="URL", help="look up local actions by GitHub PR URL or OWNER/REPO#N (read only)",
+    )
+    p_review.add_argument(
+        "--pr-store", action="append", metavar="DIR",
+        help="store to search with --pr, repeat for multiple stores (replaces the default store)",
+    )
+    p_review.add_argument(
+        "--pr-metadata", metavar="FILE", help="optional gh pr view JSON for --pr, or - for stdin",
     )
     add_review_threshold_arguments(p_review)
     add_review_disclosure_arguments(p_review)
@@ -5125,6 +5146,27 @@ def main() -> None:
     if not args.command:
         parser.print_help()
         sys.exit(1)
+
+    if args.command == "inspect" and args.event is not None:
+        try:
+            sys.exit(cmd_inspect(args))
+        except (OSError, ValueError, TypeError, RecursionError):
+            sys.stderr.write("Cannot read the requested event. Check the session and store.\n")
+            sys.exit(1)
+
+    # Local PR investigations must never publish, invoke git, or send telemetry.
+    if args.command == "review" and any(
+        value is not None for value in (args.pr, args.pr_store, args.pr_metadata)
+    ):
+        from .pr_lookup import cmd_pr_lookup
+
+        allowed = {"pr", "pr_store", "pr_metadata", "format", "trace_dir"}
+        defaults = vars(parser.parse_args(["review"]))
+        if not args.pr or args.format == "markdown" or any(
+            key not in allowed and value != defaults.get(key) for key, value in vars(args).items()
+        ):
+            parser.error("PR lookup takes --pr, --pr-store, --pr-metadata and --format text|json only")
+        sys.exit(cmd_pr_lookup(args))
 
     # hook subcommand is handled separately (reads stdin)
     if args.command == "hook":

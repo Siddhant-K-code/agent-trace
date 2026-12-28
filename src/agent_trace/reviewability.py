@@ -100,6 +100,7 @@ from .external_evidence import (
     read_commits,
     signal_lines,
 )
+from .delegated_review import session_reviews
 from .dependency_changes import MAX_LISTED, dependency_changes
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
@@ -122,6 +123,7 @@ from .models import (
 )
 from .capture_config import capture_config_changes
 from .masked_exit import call_command
+from .opencode_shell import ShellEvidence, shell_evidence
 from .own_scripts import own_script_runs
 from .read_context import format_read_summary
 from .pr_comment import (
@@ -523,6 +525,9 @@ class ReviewReport:
         default_factory=dict, repr=False, compare=False,
     )
 
+    # Informational child recommendations, outside the findings and gate.
+    delegated_reviews: tuple[dict[str, Any], ...] = ()
+
     @property
     def failing(self) -> tuple[Finding, ...]:
         return tuple(finding for finding in self.findings if self.threshold.fails(finding))
@@ -587,6 +592,8 @@ class ReviewReport:
             payload["artifacts"] = self.artifacts.to_dict()
         if self.note is not None:
             payload["note"] = self.note.to_dict()
+        if self.delegated_reviews:
+            payload["delegated_reviews"] = [dict(row) for row in self.delegated_reviews]
         if self.checkpoint_signatures:
             payload["checkpoint_signatures"] = [
                 signature.to_dict() for signature in self.checkpoint_signatures
@@ -958,7 +965,8 @@ _MASKED_REASONS = frozenset({
 
 
 def _call_outcomes(
-    events: Sequence[TraceEvent],
+    events: Sequence[TraceEvent], *, background: dict[int, ShellEvidence] | None = None,
+    before: float | None = None,
 ) -> tuple[dict[int, tuple[str, int | None, str]], dict[int, int]]:
     """Map each tool call index to its single correlated terminal outcome.
 
@@ -980,6 +988,17 @@ def _call_outcomes(
             outcomes[call_index] = (
                 "unknown", None, _CORRELATION_REASONS.get(state, "no single valid result"),
             )
+    # A background acknowledgement remains a normal tool result in replay.
+    # Only its uniquely linked terminal notice can supply the process outcome.
+    jobs = shell_evidence(events, correlation=correlation, before=before)
+    for index, job in jobs.items():
+        outcomes[index] = job.outcome
+        if job.completion_index is None:
+            results.pop(index, None)
+        else:
+            results[index] = job.completion_index
+    if background is not None:
+        background.update(jobs)
     return outcomes, results
 
 
@@ -1469,10 +1488,17 @@ def _validation(
     claim: Claim | None = None
     transitions = []
     shell_calls = 0
+    background_shells: list[dict[str, Any]] = []
     tool_calls = 0
     for rank, session in enumerate(_ordered(sessions)):
         cwd = _session_cwd(session.events)
-        outcomes, results = _call_outcomes(session.events)
+        background: dict[int, ShellEvidence] = {}
+        outcomes, results = _call_outcomes(session.events, background=background)
+        # Keep the process evidence visible even if the command was omitted
+        # or the target is project-specific. Only classified checks enter runs.
+        background_shells.extend(
+            {"session_id": session.session_id, **job.facts} for job in background.values()
+        )
         first_run = len(runs)
         retries = retry_evidence(session.events, results)
         unapplied = _unapplied_patches(session.events)
@@ -1495,6 +1521,8 @@ def _validation(
             # batches, so an edit can start after a test run yet finish first.
             done = results.get(index, index)
             key = (float(session.events[done].timestamp), rank, done)
+            if index in background and background[index].completion_index is not None:
+                key = (background[index].facts["completed_at"], rank, done)
             if event.event_type == EventType.SESSION_START:
                 selections.start(event)
             if event.event_type == EventType.TOOL_CALL:
@@ -1577,6 +1605,7 @@ def _validation(
                     "exit_code": run_code,
                     "outcome_source": outcome_source,
                     "reason": run_reason,
+                    **({"background_shell": background[index].facts} if index in background else {}),
                     **({"skipped_tests": summary.skipped} if isinstance(summary, NoPass) else {}),
                     **retries.get(index, {}),
                     "session_id": session.session_id,
@@ -1661,6 +1690,8 @@ def _validation(
 
     if not runs:
         facts = {"runs": [], "shell_commands": shell_calls, "writes_after_last_run": 0}
+        if background_shells:
+            facts["background_shells"] = background_shells
         if suppressions:
             facts["suppressions"] = [fact for _, _, fact in suppressions]
         if tool_calls:
@@ -1687,7 +1718,7 @@ def _validation(
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "session_id",
-                "summary_from_log", "retry_test_counts", "assertion_change",
+                "summary_from_log", "retry_test_counts", "assertion_change", "background_shell",
             ) if key in run}
             for run in runs
         ],
@@ -1695,13 +1726,15 @@ def _validation(
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "changed_after",
-                "summary_from_log", "retry_test_counts", "assertion_change",
+                "summary_from_log", "retry_test_counts", "assertion_change", "background_shell",
             ) if key in run}
             for run in final
         ],
         "shell_commands": shell_calls,
         "writes_after_last_run": sum(1 for key, _ in writes if key > last_key),
     }
+    if background_shells:
+        facts["background_shells"] = background_shells
     if transitions:
         facts["transitions"] = transitions
     unresolved = uncovered_failures(runs)
@@ -1770,6 +1803,30 @@ def _validation(
     return finding, runs, claim, tool_calls
 
 
+def _event_actions(event: TraceEvent) -> tuple[str, list[ForgeAction]]:
+    """Read only the executable input of a recorded tool call."""
+    if event.event_type != EventType.TOOL_CALL:
+        return "", []
+    command = ""
+    arguments = event.data.get("arguments")
+    if not isinstance(arguments, dict):
+        arguments = event.data.get("tool_input")
+    action = mcp_action(str(event.data.get("tool_name") or ""), arguments)
+    actions: list[ForgeAction] = [action] if action else []
+    if not actions and _is_shell_call(event) and not _is_apply_patch(event):
+        command = call_command(event)
+        actions = shell_actions(command)
+    return command, actions
+
+
+def _action_result(command: str, outcome: tuple[str, int | None, str]) -> str:
+    result = outcome[0]
+    if command:
+        scripts = [script for script, _ in run_scripts(command)]
+        result = "unknown" if any(map(has_repeater, scripts)) else _part_result(scripts, outcome)
+    return result
+
+
 def _forge_actions(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
     """Return each approval and merge of a pull request that a tool call submitted."""
     # A subagent's prompts are written by its parent, not by a person.
@@ -1783,24 +1840,13 @@ def _forge_actions(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
                 turn += 1
             if event.event_type != EventType.TOOL_CALL:
                 continue
-            command = ""
-            arguments = event.data.get("arguments")
-            if not isinstance(arguments, dict):
-                arguments = event.data.get("tool_input")
-            action = mcp_action(str(event.data.get("tool_name") or ""), arguments)
-            actions: list[ForgeAction] = [action] if action else []
-            if not actions and _is_shell_call(event) and not _is_apply_patch(event):
-                command = call_command(event)
-                actions = shell_actions(command)
+            command, actions = _event_actions(event)
             if not actions:
                 continue
             if outcomes is None:
                 outcomes = _call_outcomes(session.events)[0]
             outcome = outcomes.get(index, ("unknown", None, ""))
-            result = outcome[0]
-            if command:
-                scripts = [script for script, _ in run_scripts(command)]
-                result = "unknown" if any(map(has_repeater, scripts)) else _part_result(scripts, outcome)
+            result = _action_result(command, outcome)
             found.extend(
                 {
                     "action": action.action,
@@ -2825,6 +2871,10 @@ def build_report(
     report = ReviewReport(
         branch, tuple(linked), findings, threshold, artifacts, external, result,
         assessed={s.session_id: (s.meta, s.events) for s in sessions},
+        delegated_reviews=tuple(
+            row for session in sessions
+            for row in session_reviews(store, session.meta, session.events)
+        ),
     )
     if report.evidence == "weak":
         report = replace(report, findings=_capped(findings))
