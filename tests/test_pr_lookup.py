@@ -68,7 +68,7 @@ class LookupTests(unittest.TestCase):
                 patch("subprocess.Popen", side_effect=AssertionError), self.assertRaises(SystemExit) as exc:
             main()
         self.assertEqual(exc.exception.code, code, err.getvalue())
-        for value in (SECRET, str(self.base)):
+        for value in (SECRET, "{truncated", str(self.base)):
             self.assertNotIn(value, out.getvalue() + err.getvalue())
         return out.getvalue()
 
@@ -103,6 +103,22 @@ class LookupTests(unittest.TestCase):
         self.assertTrue(all(r["store"] == 2 and r["parent_session_id"] == "lead" for r in rows))
         self.assertEqual(rows[0]["result_event_id"], "first-reply")
         self.assertIn("first-reply", self.run_cli(*args))
+
+    def test_github_com_does_not_claim_enterprise_or_dynamic_targets(self):
+        self.save(self.a, "actor",
+                  shell("url", "gh pr merge https://ghe.example.com/acme/api/pull/17"),
+                  shell("host", "gh pr merge 17 --repo ghe.example.com/acme/api"),
+                  shell("dynamic", "gh pr merge 17 -R $HOST/acme/api"),
+                  shell("env", "GH_HOST=ghe.example.com gh pr merge 17 -R acme/api"),
+                  shell("api", "gh api --hostname ghe.example.com -XPUT repos/acme/api/pulls/17/merge"),
+                  shell("endpoint", "gh api -XPUT https://ghe.example.com/api/v3/repos/acme/api/pulls/17/merge"),
+                  shell("mixed", "gh pr merge 17 -R ghe.example.com/acme/api; gh pr review 17 -R acme/api -a"),
+                  shell("public", "gh pr merge 17 --repo github.com/acme/api"),
+                  shell("rest", "gh api -XPUT https://api.github.com/repos/acme/api/pulls/17/merge"))
+        report = lookup(Target("acme/api", "17"), [str(self.a)])
+        self.assertEqual([(r["event_id"], r["action"]) for r in report["actions"]], [
+            ("mixed", "approve"), ("public", "merge"), ("rest", "merge"),
+        ])
 
     def test_never_credit_unresolved_target_or_output(self):
         self.save(self.a, "actor",
@@ -158,7 +174,7 @@ class LookupTests(unittest.TestCase):
         self.assertIn("0 sessions read", self.run_cli("--pr", URL))
         self.assertEqual(list(self.a.iterdir()), [])
         self.save(self.a, "invalid")
-        (self.a / "invalid/events.ndjson").write_text(SECRET + "\n", encoding="utf-8")
+        (self.a / "invalid/events.ndjson").write_text("{truncated\n", encoding="utf-8")
         self.save(self.a, "valid", shell("ok", "gh pr merge 17 -R acme/api"))
         record = json.loads(self.run_cli("--pr", URL, "--format", "json", code=1))
         self.assertEqual(record["coverage"], [{"store": 1, "status": "partial", "read": 1, "skipped": 1}])

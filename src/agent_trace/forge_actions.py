@@ -445,11 +445,45 @@ def _body(script: str) -> str:
 _TOOL = re.compile(r"\b(?:gh|glab)\b")
 
 
-def shell_actions(command: str) -> list[ForgeAction]:
+def _github_com_target(words: Sequence[str], repository: str) -> bool:
+    """Check the raw gh target before the host-agnostic reader drops its host."""
+    if _tool(words) != "gh":
+        return False
+    group, pairs, read = _parse(words[1:], _REPO, 1)
+    api = group == ["api"]
+    if api:
+        plain, options, _ = _parse(words[1 + read:], _API)
+        if any(value.lower() != "github.com" for name, value in options if name == "--hostname"):
+            return False
+    else:
+        command, more, further = _parse(words[1 + read:], _REPO, 1)
+        known = _COMMANDS.get(("gh", *group, *command))
+        if not known:
+            return False
+        plain, options, _ = _parse(words[1 + read + further:], known[2])
+        repository = dict([*pairs, *more, *options]).get("--repo", repository)
+    if plain and "://" in plain[0]:
+        host = plain[0].partition("://")[2].partition("/")[0].lower()
+        if host != ("api.github.com" if api else "github.com"):
+            return False
+    if "://" in repository:
+        return repository.partition("://")[2].partition("/")[0].lower() == "github.com"
+    name = repository.strip("/")
+    return name.count("/") < 2 or name.partition("/")[0].lower() == "github.com"
+
+
+def shell_actions(command: str, *, github_com_only: bool = False) -> list[ForgeAction]:
     """Return each approval and merge that *command* submits, in order."""
     if not _TOOL.search(command):
         return []
     scripts = list(run_scripts(command))
+    # A shell assignment can also affect later or nested commands. Decline
+    # exact attribution when a non-public or dynamic host may be in scope.
+    if github_com_only and "GH_HOST=" in command and any(
+        word.startswith("GH_HOST=") and word.partition("=")[2].lower() != "github.com"
+        for script, _ in scripts for words in segment_words(script) for word in words
+    ):
+        return []
     # With two requests it is not known which one a body belongs to.
     sources = [script for script, commands in scripts for words, _ in commands if _has_body(words)]
     body = _body(sources[0]) if len(sources) == 1 else ""
@@ -457,6 +491,7 @@ def shell_actions(command: str) -> list[ForgeAction]:
         action
         for _, commands in scripts
         for words, repository in commands
+        if not github_com_only or _github_com_target(words, repository)
         for action in _command_actions(words, repository, body)
     ))
 

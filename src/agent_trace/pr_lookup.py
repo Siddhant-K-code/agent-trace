@@ -142,6 +142,10 @@ def _actions(events: list[TraceEvent], target: Target) -> list[dict[str, Any]]:
         elif event.event_type == EventType.TOOL_CALL:
             command, actions = _event_actions(event)
             if any(a.forge == "github" and a.number == target.number for a in actions):
+                # Preserve the host-agnostic stewardship reader. For a GitHub.com
+                # lookup, check candidate commands before host normalization.
+                if command:
+                    actions = forge_actions.shell_actions(command, github_com_only=True)
                 candidates[index] = (command, actions)
             elif actions:
                 # Exclude output-only hints for calls with a different explicit action.
