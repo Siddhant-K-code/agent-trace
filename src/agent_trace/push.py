@@ -58,7 +58,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
@@ -978,6 +978,23 @@ def _found_streamed(entry: dict) -> bool:
     return bool(_count(entry.get(STREAMED_COUNT)))
 
 
+def _streamed_before(entry: dict | None) -> int:
+    """Return the streamed_count of *entry*, whatever its status, or 0."""
+    return (_count(entry.get(STREAMED_COUNT)) or 0) if entry else 0
+
+
+def _as_sent(plan: SessionPlan, entry: dict | None) -> SessionPlan:
+    """Return *plan* with the body push posts for a session with this ledger entry.
+
+    While the entry has streamed_count, the collector holds lines a hook
+    streamed, which this machine never had, so the body claims no chain
+    result for its copy.
+    """
+    if not _streamed_before(entry):
+        return plan
+    return replace(plan, body={name: value for name, value in plan.body.items() if name != "local_chain_ok"})
+
+
 def earlier_rules(entry: dict | None) -> list[dict]:
     """Return the entry's ``earlier_rules``: each {sanitizer_version, up_to_seq} that is usable."""
     found = entry.get("earlier_rules") if entry is not None else None
@@ -1699,6 +1716,7 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
     rows = []
     for plan in plans(store, selection):
         entry = ledger_entry(ledger, settings.endpoint, plan.session_id) if settings.endpoint else None
+        plan = _as_sent(plan, entry)
         start = entry["confirmed_seq"] if entry else 0
         pending = [line for line in plan.lines if line.seq > start]
         posts = 2 if pending else 1
@@ -1746,17 +1764,20 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
     neither uploaded nor a failure. Its entry records that, with the
     collector's count, so later runs skip it until the local copy changes.
     A collector that has fewer events than that count, plus the lines this
-    run sent, lost lines the hooks streamed: a failure.
+    run sent, lost lines the hooks streamed: a failure. While the entry has
+    the count, the session's body has no local_chain_ok, and a failure that
+    does not show those lines gone keeps the count.
     """
     entry = ledger_entry(ledger, endpoint, plan.session_id)
     start = entry["confirmed_seq"] if entry else 0
-    streamed_before = (_count(entry.get(STREAMED_COUNT)) or 0) if entry else 0
+    streamed_before = _streamed_before(entry)
+    plan = _as_sent(plan, entry)
+    # A failure keeps streamed_count: the collector still has those lines,
+    # so the next run claims no chain result and checks for lost ones.
     record = dict(entry) if entry else {
         "confirmed_seq": 0, "confirmed_count": 0, "confirmed_bytes": 0,
         "meta_sha256": "", "status": SENDING,
     }
-    # Whatever this run finds, it is not what an earlier run found streamed.
-    record.pop(STREAMED_COUNT, None)
     # Lines after the confirmed seq go with these rules; the entry says up to
     # which seq the earlier ones were used.
     earlier = earlier_rules(entry)
@@ -1824,6 +1845,10 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         )
     if (count, max_seq) != (plan.count, plan.max_seq):
         record.update(status=SENDING, error="count_mismatch", updated_at=int(time.time()))
+        if not (max_seq == plan.max_seq and count >= streamed_before + plan.count):
+            # Counts the streamed lines do not explain: what an earlier run
+            # found streamed no longer holds.
+            record.pop(STREAMED_COUNT, None)
         # Fewer than this machine has: the collector lost lines it confirmed
         # before, so what the ledger says it confirmed no longer holds.
         lost = count < plan.count or max_seq < plan.max_seq

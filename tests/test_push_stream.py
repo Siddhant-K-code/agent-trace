@@ -940,13 +940,85 @@ class TestCollectorRoundTrip(StreamCase):
         out, requests = run()
         self.assertEqual(requests, [])
         # A local line: the session is looked at again, and is a failure now.
+        # The collector holds 4 lines this machine never had, so no body of
+        # this run or the next claims a chain result, and the dry run shows none.
         self.record_locally(session_id, events=("user-prompt",))
-        before = len(self.collector.requests)
+        code, out = self.push("--dry-run", "--show")
+        self.assertEqual(code, 0, out)
+        self.assertIn("POST /sessions", out)
+        self.assertNotIn("local_chain_ok", out)
+        for _run in range(2):
+            before, posted = len(self.collector.requests), len(self.collector.received)
+            code, out = self.push()
+            self.assertEqual(code, 1, out)
+            self.assertGreater(len(self.collector.requests), before)
+            bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:]
+                      if path == "/sessions"]
+            self.assertEqual(len(bodies), 2)
+            self.assertEqual([body for body in bodies if "local_chain_ok" in body], [])
+            # The blank line keeps its number, so the local line has seq 2.
+            self.assertIn(f"  {session_id}  not uploaded: the collector has 5 events up to seq 2", out)
+            entry = self.ledger_entry(session_id)
+            # The streamed lines explain the counts, so the entry keeps them.
+            self.assertEqual((entry["status"], entry["error"], entry["streamed_count"]),
+                             ("sending", "count_mismatch", 4))
+
+    def test_a_failed_run_keeps_what_an_earlier_one_found_streamed(self):
+        session_id = "streamthenfail01"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.login_for(session_id)
+        self.assertEqual(self.push()[0], 0)
+        self.record_locally(session_id, events=("user-prompt",))
+        failed = push._SessionFailed("http_503", "the collector answered HTTP 503")
+        with mock.patch.object(push.Uploader, "upload", side_effect=failed):
+            code, out = self.push()
+        self.assertEqual(code, 1, out)
+        entry = self.ledger_entry(session_id)
+        # The run read no counts, so the collector still has the streamed lines.
+        self.assertEqual((entry["status"], entry["error"], entry["streamed_count"]), ("sending", "http_503", 2))
+        posted = len(self.collector.received)
         code, out = self.push()
         self.assertEqual(code, 1, out)
-        self.assertGreater(len(self.collector.requests), before)
-        # The blank line keeps its number, so the local line has seq 2.
-        self.assertIn(f"  {session_id}  not uploaded: the collector has 5 events up to seq 2", out)
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
+        self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (2, []))
+        self.assertEqual(self.ledger_entry(session_id)["streamed_count"], 2)
+
+    def test_counts_the_streamed_lines_do_not_explain_drop_them(self):
+        # The collector has as many events as the streamed ones and the line
+        # push sent, but no seq: not the line push sent, so not what was streamed.
+        session_id = "streamunexplain1"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.login_for(session_id)
+        self.assertEqual(self.push()[0], 0)
+        self.record_locally(session_id, events=("user-prompt",))
+        with mock.patch.object(push.Uploader, "counts", lambda uploader, sid, missing_ok=False: (3, 0)):
+            code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 0, "
+                      "and this machine has 1 up to seq 1", out)
+        entry = self.ledger_entry(session_id)
+        self.assertEqual((entry["status"], entry["error"]), ("sending", "count_mismatch"))
+        self.assertNotIn("streamed_count", entry)
+
+    def test_the_streamed_lines_explain_counts_only_with_every_local_line(self):
+        # No push writes a confirmed seq on an entry with streamed_count, but
+        # the ledger is a file, and here it says line 1 was confirmed. push
+        # sends line 2 only, so the collector has the 2 streamed lines and
+        # that one: enough for the lines sent, not for every line of the file.
+        session_id = "streamconfirmed1"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.login_for(session_id)
+        self.assertEqual(self.push()[0], 0)
+        self.record_locally(session_id, events=("user-prompt", "stop"))
+        path = self.traces / push.LEDGER_FILE
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        ledger["endpoints"][self.collector.url]["sessions"][session_id].update(
+            status="sending", confirmed_seq=1, confirmed_count=1)
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 2, "
+                      "and this machine has 2 up to seq 2\n", out)
         entry = self.ledger_entry(session_id)
         self.assertEqual((entry["status"], entry["error"]), ("sending", "count_mismatch"))
         self.assertNotIn("streamed_count", entry)

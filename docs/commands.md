@@ -1508,7 +1508,8 @@ counted apart.
 
 `push` adds `upload_tier: "metadata"` to the session, and `local_chain_ok`, the
 result of [`verify`](#verify) on the full lines of `events.ndjson` as `push`
-read them, when it read at least one event line (see
+read them, when it read at least one event line and the ledger has no
+`streamed_count` for the session (see below, and
 [Session fields](collector-contract.md#session-fields)). Nothing in the trace
 store changes: `push` reads it and writes only its own ledger.
 
@@ -1673,9 +1674,19 @@ streamed again, until the metadata `push` sends for it changes or
 `events.ndjson` gains an event line. A change that adds neither sends
 nothing: a blank line in `events.ndjson`, or a field `push` leaves out, such
 as `command`, changing in `meta.json`. After a change that does, `push` sends
-its metadata and reads its counts once more. A session with local event
-lines that the collector also has streamed lines for is never confirmed: its
-count is higher, and it is not uploaded.
+its metadata and reads its counts once more.
+
+While the ledger has `streamed_count` for a session, the collector holds
+lines this machine never had, so `push` posts the session's metadata without
+`local_chain_ok`. A session with local event lines that the collector also
+has streamed lines for is never confirmed: its count is higher, and it is not
+uploaded. When the collector has the local file's `max_seq` and at least
+`streamed_count` more events than the file, the streamed lines explain the
+difference, and the ledger keeps `streamed_count`, so later runs still leave
+`local_chain_ok` out and still check for lost lines. So does a run in which a
+request fails, since `push` then has no counts to go by. A session that had local event lines before the
+hooks streamed lines for it has no `streamed_count`, so its metadata has
+`local_chain_ok` for the lines this machine has.
 
 When the collector then has fewer events than `streamed_count`, plus the
 lines `push` sent in that run, it lost lines the hooks streamed, or the
