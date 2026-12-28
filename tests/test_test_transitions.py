@@ -78,6 +78,26 @@ class TestTransitions(_StoreCase):
         self.assertEqual([f["fixed"] for f in facts],
                          [["TestA"], ["checks input"], ["checks input"], ["a"]])
 
+    def test_vitest_nested_suites_do_not_inflate_still_passing(self):
+        output = (
+            " ✓ orbit.test.mjs (2 tests) 908ms\n"
+            "   ✓ orbit (2)\n"
+            "     ✓ arc (2)\n"
+            "       ✓ west (2) 454ms\n"
+            "       ✓ east 452ms\n"
+        )
+        b = _Builder(self.store, "vitest000001")
+        b.tool("Bash", command="vitest run", result=output)
+        b.tool("Edit", file_path="orbit.mjs")
+        b.tool("Bash", command="vitest run", result=output)
+        fact, = self.finding(self.report(b.save()), "validation").facts["transitions"]
+        self.assertEqual(fact["still_passing"], ["east", "west (2)"])
+
+    def test_vitest_keeps_numeric_suffixes_on_sibling_and_final_tests(self):
+        from agent_trace.test_transitions import outcomes
+        output = "   \x1b[32m✓\x1b[0m west (2)\n   × east (3)"
+        self.assertEqual(outcomes("vitest", output), {"west (2)": True, "east (3)": False})
+
     def test_missing_output_does_not_fall_back_to_an_intermediate_run(self):
         b = _Builder(self.store, "named0000003")
         b.tool("Bash", command="pytest", result="FAILED test_x.py::test_one")

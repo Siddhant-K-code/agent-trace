@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from typing import Any
 from xml.etree import ElementTree
 
@@ -56,6 +57,30 @@ def _junit(text: str) -> dict[str, bool]:
     return cases
 
 
+def _result_lines(label: str, text: str) -> Iterator[str]:
+    previous = ""
+    previous_indent = 0
+    for raw in text.splitlines():
+        if len(raw) > 2048:
+            continue
+        clean = _ANSI_RE.sub("", raw).rstrip()
+        line = clean.lstrip()
+        if label != "vitest":
+            yield line
+            continue
+        if not _JS.fullmatch(line):
+            continue
+        indent = len(clean) - len(line)
+        # A trailing count denotes a suite only if the next result is nested.
+        if previous and (
+            indent <= previous_indent or not re.search(r"\(\d+\)$", _JS_TIME.sub("", previous))
+        ):
+            yield previous
+        previous, previous_indent = line, indent
+    if previous:
+        yield previous
+
+
 def outcomes(label: str, text: str | None) -> dict[str, bool]:
     """A missing or ambiguous observation cannot establish a transition."""
     if not text or len(text) > 1_000_000:
@@ -65,10 +90,7 @@ def outcomes(label: str, text: str | None) -> dict[str, bool]:
     else:
         cases = {}
         errors = set()
-        for line in text.splitlines():
-            if len(line) > 2048:
-                continue
-            line = _ANSI_RE.sub("", line).strip()
+        for line in _result_lines(label, text):
             error = False
             if label == "pytest" and (m := _VERBOSE.fullmatch(line)):
                 name, passed, error = m[1], m[2] == "PASSED", m[2] == "ERROR"
