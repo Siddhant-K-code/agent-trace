@@ -171,6 +171,8 @@ class TestParseYaml(unittest.TestCase):
             "list in a list": (2, "  - - user: alice\n"),
             "item without a key": (2, "  - alice\n"),
             "flow item": (2, "  - {user: alice, role: admin}\n"),
+            "quoted key": (2, '  - "user": alice\n    role: admin\n'),
+            "anchor on an item": (2, "  - &a user: alice\n    role: admin\n"),
             "no space after the colon": (3, "  - user: alice\n    role:admin\n"),
             "text at the margin": (3, "  - user: alice\nrole\n"),
         }
@@ -178,6 +180,15 @@ class TestParseYaml(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaisesRegex(ConfigError, f"^line {number}: .* rbac$"):
                     _parse_yaml("rbac:\n" + block)
+
+    def test_section_line_with_a_value_or_quotes_is_refused(self):
+        for line in ("rbac: []", "rbac: ~", "rbac: [{user: alice, role: admin}]",
+                     "rbac: &a", "rbac: # note\nrbac: []", '"rbac":', "'rbac' :"):
+            with self.subTest(line):
+                number = 3 + line.count("\n")
+                with self.assertRaisesRegex(ConfigError, f"^line {number}: write 'rbac:' alone"):
+                    _parse_yaml(f"workspaces:\n  - name: prod\n{line}\n"
+                                "  - user: alice\n    role: admin\n")
 
     def test_bare_dash_starts_a_new_item(self):
         yaml = "rbac:\n  - user: alice\n    role: admin\n  -\n    user: bob\n"
@@ -226,6 +237,17 @@ class TestLoadConfig(unittest.TestCase):
         f = Path(self._tmp) / ".agent-strace.yaml"
         f.write_text("workspaces:\n  - name: prod\n")
         self.assertEqual(load_config(f)["workspaces"], [{"name": "prod"}])
+
+    def test_byte_order_mark_is_dropped(self):
+        f = Path(self._tmp) / ".agent-strace.yaml"
+        f.write_bytes(b"\xef\xbb\xbfrbac:\r\n  - user: jos\xc3\xa9\r\n    role: admin\r\n")
+        self.assertEqual(load_config(f), {"rbac": [{"user": "jos\u00e9", "role": "admin"}]})
+
+    def test_config_that_is_not_utf8_is_refused(self):
+        f = Path(self._tmp) / ".agent-strace.yaml"
+        f.write_text("rbac:\n  - user: alice\n    role: admin\n", encoding="utf-16")
+        with self.assertRaisesRegex(ConfigError, "^it is not valid UTF-8$"):
+            load_config(f)
 
 
 class TestApplyWorkspaces(unittest.TestCase):
@@ -388,19 +410,20 @@ class TestCLIApply(unittest.TestCase):
 
     def test_refused_line_applies_nothing_and_exits_1(self):
         cfg_file = Path(self._tmp) / "config.yaml"
-        cfg_file.write_text("workspaces:\n  - name: prod\n"
-                            "rbac:\n  - user: alice\n   role: admin\n")
         store = Path(self._tmp) / "store"
         store.mkdir()
         args = {"config": str(cfg_file), "server": "", "auth_key": "",
                 "dry_run": False, "dir": str(store)}
-        for cmd in (cmd_apply, cmd_config_diff):
-            with self.subTest(cmd.__name__):
-                with mock.patch("sys.stderr", new_callable=StringIO) as err:
-                    rc, out = _run(cmd, args)
-                self.assertEqual((rc, out), (1, ""))
-                self.assertIn(f"Invalid config {cfg_file}: line 5: ", err.getvalue())
-                self.assertEqual(list(store.iterdir()), [])
+        for number, rbac in ((5, "rbac:\n  - user: alice\n   role: admin\n"),
+                             (3, "rbac: []\n")):
+            cfg_file.write_text("workspaces:\n  - name: prod\n" + rbac)
+            for cmd in (cmd_apply, cmd_config_diff):
+                with self.subTest(cmd.__name__, line=number):
+                    with mock.patch("sys.stderr", new_callable=StringIO) as err:
+                        rc, out = _run(cmd, args)
+                    self.assertEqual((rc, out), (1, ""))
+                    self.assertIn(f"Invalid config {cfg_file}: line {number}: ", err.getvalue())
+                    self.assertEqual(list(store.iterdir()), [])
 
     def test_apply_dry_run(self):
         cfg_file = Path(self._tmp) / ".agent-strace.yaml"
