@@ -3552,7 +3552,7 @@ such as `Write`, `Edit`, `MultiEdit` and `NotebookEdit`. Each file in an
 or no file operations gives a score of 1.0.
 
 Each allowed path covers itself and its descendants. Both `src` and `src/`
-allow `src/a.py` but exclude `src-old/a.py` and `src/../.env`. The scorer
+allow `src/a.py` but exclude `src-old/a.py` and `src/../a.py`. The scorer
 resolves relative paths on both sides against the session's
 `attribution.working_dir`. If that is missing or relative, it uses the `cwd`
 of the `session_start` event if absolute. It collapses `.`, `..` and repeated
@@ -3977,7 +3977,7 @@ Live session monitor with kill-switch rules.
 | `--on-death CMD` | Shell command that watch runs once, after it sends the agent `SIGTERM`, and only if it sent it: not on `--dry-run`, without `--agent-pid`, or when the signal could not be sent (see below). `{post_mortem_path}` is replaced with the path of the post-mortem JSON file, or with nothing if watch could not write it |
 | `--compaction-checkpoint` | Write a recovery checkpoint before context saturation |
 | `--checkpoint-at RATIO` | Context fill ratio that triggers a checkpoint (default: `0.80`). The limit is the one a request records in `context_window`, `context_window_tokens` or `max_context_tokens`, or else is found as for [`token-budget`](#token-budget). A model with no known limit uses 200,000 tokens |
-| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below |
+| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below. A given file that is missing, can't be read or is not a JSON object exits 2, as does a pipe or other file that is not a regular file, since watch reads the policy again on each edit. One whose rules have the wrong shape exits 1. Both happen before watch starts; `--policy ''` keeps the default file, which may be missing |
 | `--rules FILE_OR_BUILTINS` | A JSON or YAML rules file (see **Rules file format** below), or comma-separated built-in rules such as `mcp-poisoning,loop:3/10,budget:5,timeout:30m,cognitive-debt:0.8` (see **Built-in rules** below). A value that names an existing file is a rules file. Watch refuses a value it cannot use, with one line and exit 1, before it reads the session or writes anything |
 | `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with no host, a bad port, spaces or control characters, or a user name or password. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
 | `--stream-otlp` | With `--stream-to`, POST OTLP/HTTP spans instead of NDJSON, as JSON unless `--protocol` says otherwise. Trailing slashes are dropped from the URL path and `/v1/traces` is appended unless the path already ends with it; the query is kept. Pass the collector base URL, such as `http://localhost:4318`. See [Live OTLP streaming](production.md#live-otlp-streaming) |
@@ -4276,9 +4276,14 @@ relative path is matched as stored. Watch never falls back to its own
 directory or to the `working_dir` saved in the session metadata: watch may
 run elsewhere, and a wrong base could kill the agent for a file it never
 touched. `file_path matches` and `--policy` test the resolved
-path and the path as stored. `files_modified` counts distinct resolved
-paths, so `/app/a.py` and `a.py` with cwd `/app` count once. A URI such as
-`file:///app/x` and a path that starts with `~` are matched as stored.
+path, the path as stored, and the stored path with its `.`, `..` and
+repeated slashes resolved as text; an `operation_rules` pattern tests a path
+the same way, and a command as stored. Like a deny rule in [`audit`](#audit),
+these tests also read a leading drive letter, `~` or `scheme://` start as an
+ordinary folder. `files_modified` counts distinct
+resolved paths, so `/app/a.py` and `a.py` with cwd `/app` count once. A URI
+such as `file:///app/x` and a path that starts with `~` are not joined to the
+cwd.
 
 A file whose name ends in `.json`, or whose first character other than
 whitespace is `{` or `[`, is read as JSON. Any other file is read as YAML,
@@ -4550,6 +4555,18 @@ for what counts as a change.
 does. If the chain is not intact, it prints the `verify` message, skips the
 policy audit and exits 1.
 
+A path's `.`, `..` and repeated slashes are resolved as text before a `files`
+rule or the sensitive-file check matches it, without reading the file system
+or following symlinks, so `src/lib/../a.py`, `src/./a.py` and `src//a.py` are
+all matched as `src/a.py`. An allow rule matches the resolved path. A deny rule
+or the sensitive-file check matches the path as written or resolved. A deny
+rule and the sensitive-file check also read a leading drive letter, `~` or
+`scheme://` start as an ordinary folder. A `--policy` file that is missing,
+can't be read or is not a JSON object is an error, and `audit` exits 2; one
+whose rules have the wrong shape, such as a string where a list of patterns
+belongs, exits 1, as in `policy backtest`. With no `--policy`, a missing
+`.agent-scope.json` still means no policy.
+
 **Policy file** (`.agent-scope.json`):
 ```json
 {
@@ -4665,7 +4682,7 @@ form remains an alias for `policy generate`.
 | `backtest` | Report per-rule matches and calls/sessions that would be blocked |
 | `diff OLD NEW` | Compare both policies over the identical history window |
 | `coverage` | Measure the fraction of tool calls matched by an explicit rule |
-| `--policy FILE` | Policy to evaluate (default: `.agent-scope.json`) |
+| `--policy FILE` | Policy to evaluate (default: `.agent-scope.json`). A given file that is missing, can't be read or is not a JSON object exits 2; a missing default file, or rules of the wrong shape, exit 1. Paths match as in [`audit`](#audit), with `.` and `..` resolved |
 | `--days N` | Evaluate sessions started in the last N days (default: `30`) |
 | `--show-sessions` | List session IDs containing calls that would be blocked |
 | `--show-uncovered` | List calls that did not match an explicit rule |
@@ -5373,7 +5390,7 @@ framework sources, privacy behavior, and limitations.
 | `--until UTC` | Exclusive UTC timestamp/date; default is the fixed snapshot time |
 | `--format FORMAT` | `json` (authoritative), `sarif`, or `pdf`; default is `json` |
 | `--output FILE`, `-o FILE` | Atomically write a nonsymlinked private file with mode `0600`; required for PDF. A symlink in a parent directory must be [root-owned](#symlinked-parent-directories) |
-| `--policy FILE` | Evaluate a bounded local policy at report time; outcomes are `would_allow`/`would_deny`, never historical authorization |
+| `--policy FILE` | Evaluate a bounded local policy at report time; outcomes are `would_allow`/`would_deny`, never historical authorization. Paths match as in [`audit`](#audit), with `.` and `..` resolved. A file that is missing, can't be read or is not a valid JSON object exits 2 |
 | `--rescan [installed\|FILE]` | With no value or `installed`, explicitly reuse the installed manifest; a file selects a local versioned JSON manifest. Performs no network, CVE, or SBOM scan |
 
 PDF support is optional: `pip install 'agent-strace[pdf]'`.

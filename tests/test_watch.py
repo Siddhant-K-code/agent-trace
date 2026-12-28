@@ -1417,6 +1417,8 @@ class TestWatchConfigFile(unittest.TestCase):
 
     def test_given_flags_override_the_file(self):
         self._write(self._FILE)
+        # A given --policy file must exist.
+        (self.root / "flag-scope.json").write_text("{}")
         cases = (
             (("--max-retries", "7"), {"max_retries": 7}),
             (("--max-retries", "0"), {"max_retries": 0}),
@@ -1455,6 +1457,82 @@ class TestWatchConfigFile(unittest.TestCase):
                     {name: getattr(config, name) for name in self._FILE_VALUES},
                     {**self._FILE_VALUES, **changed},
                 )
+
+    def test_a_given_policy_file_it_cannot_use_is_refused(self):
+        (self.root / "dir.json").mkdir()
+        (self.root / "bad.json").write_text("{not json")
+        (self.root / "list.json").write_text("[]")
+        (self.root / "latin1.json").write_bytes(b'{"files": {"write": {"deny": ["\xe9"]}}}')
+        for value, problem in (
+            ("missing.json", "policy file not found: missing.json\n"),
+            ("dir.json", "could not read policy file dir.json: "),
+            ("bad.json", "policy file bad.json is not valid JSON: "),
+            ("list.json", "policy file list.json does not hold a JSON object\n"),
+            ("latin1.json", "policy file latin1.json is not valid JSON: "),
+        ):
+            for session in ("config-file", "missing-session"):
+                with self.subTest(value=value, session=session):
+                    before = self._snapshot()
+                    status, out, err, watch_session_mock = self._run("--policy", value, session=session)
+                    self.assertEqual((status, out), (2, ""))
+                    self.assertTrue(err.startswith(f"[watch] {problem}"), err)
+                    watch_session_mock.assert_not_called()
+                    self.assertEqual(self._snapshot(), before)
+
+    def test_a_given_policy_file_with_rules_of_the_wrong_shape_is_refused(self):
+        # Exit 1, as policy backtest exits for the same file, with no traceback.
+        for rules, problem in (
+            ({"files": "nope"}, "policy field 'files' must be an object"),
+            ({"files": {"write": {"deny": ".env"}}}, "policy field 'files.write.deny' must be a list of strings"),
+        ):
+            with self.subTest(rules=rules):
+                (self.root / "shape.json").write_text(json.dumps(rules))
+                before = self._snapshot()
+                status, out, err, watch_session_mock = self._run("--policy", "shape.json")
+                self.assertEqual(
+                    (status, out, err), (1, "", f"[watch] policy file shape.json: {problem}\n"),
+                )
+                watch_session_mock.assert_not_called()
+                self.assertEqual(self._snapshot(), before)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_given_policy_pipe_is_refused(self):
+        # Watch reads the policy again on each edit, and a pipe such as
+        # <(...) holds it once, so the next read would block the watch loop.
+        fifo = self.root / "policy.fifo"
+        os.mkfifo(fifo)
+
+        def write_once():
+            try:
+                with open(fifo, "w", encoding="utf-8") as f:
+                    f.write('{"files": {"write": {"deny": [".env"]}}}')
+            except OSError:
+                pass
+
+        writer = threading.Thread(target=write_once, daemon=True)
+        writer.start()
+
+        def release_the_writer():
+            fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                writer.join(timeout=5)
+            finally:
+                os.close(fd)
+
+        self.addCleanup(release_the_writer)
+        before = self._snapshot()
+        status, out, err, watch_session_mock = self._run("--policy", "policy.fifo")
+        self.assertEqual(
+            (status, out, err),
+            (2, "", "[watch] policy file policy.fifo is not a regular file; watch reads it again on each edit\n"),
+        )
+        watch_session_mock.assert_not_called()
+        self.assertEqual(self._snapshot(), before)
+
+    def test_without_a_given_policy_file_the_default_may_be_missing(self):
+        self.assertFalse((self.root / ".agent-scope.json").exists())
+        self.assertEqual(self._config_for().scope_policy, ".agent-scope.json")
+        self.assertEqual(self._config_for("--policy", "").scope_policy, ".agent-scope.json")
 
     def test_max_context_pct_flag_is_applied(self):
         self.assertEqual(self._config_for().max_context_pct, 90)

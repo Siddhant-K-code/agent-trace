@@ -19,13 +19,18 @@ from pathlib import Path
 from typing import Literal, TextIO
 
 from .audit import (
+    DEFAULT_POLICY_PATH,
     Policy,
+    PolicyShapeError,
     _audit_event,
     _cmd_matches,
     _extract_urls,
-    _glob_match,
     _host_matches,
+    allow_rule_matches,
+    checked_policy,
+    deny_rule_matches,
     policy_check,
+    shown_policy_path,
 )
 from .event_data import event_id_of
 from .inert import inert
@@ -38,6 +43,11 @@ RuleEffect = Literal["allow", "deny", "default"]
 
 class PolicyBacktestError(ValueError):
     """Raised when a policy cannot be loaded or a window is invalid."""
+
+
+class PolicyFileError(PolicyBacktestError):
+    """Raised when the policy file does not exist, can't be read or does not
+    hold a JSON object."""
 
 
 @dataclass(frozen=True)
@@ -338,8 +348,10 @@ def _first_path_rule(
     effect: Literal["allow", "deny"],
     patterns: list[str],
 ) -> str | None:
+    # The same matchers audit uses, so a rule gets the calls audit gives it.
+    matches = deny_rule_matches if effect == "deny" else allow_rule_matches
     for index, pattern in enumerate(patterns):
-        if _glob_match(path, [pattern]):
+        if matches(path, [pattern]):
             return _rule_key(scope, effect, index)
     return None
 
@@ -467,54 +479,31 @@ def _evaluate_call(
     )
 
 
-def _policy_mapping(value: object, field_name: str) -> Mapping[str, object]:
-    if not isinstance(value, Mapping):
-        raise PolicyBacktestError(f"policy field {field_name!r} must be an object")
-    return value
-
-
-def _policy_patterns(section: Mapping[str, object], key: str, field_name: str) -> list[str]:
-    value = section.get(key, [])
-    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
-        raise PolicyBacktestError(
-            f"policy field {field_name!r} must be a list of strings"
-        )
-    return value
-
-
 def _load_policy(path: str | Path) -> Policy:
-    """Load and validate a policy before evaluating historical actions."""
+    """Load and validate a policy before evaluating historical actions.
+
+    Raises PolicyFileError when the file does not exist, can't be read or
+    does not hold a JSON object, and PolicyBacktestError when its rules have
+    the wrong shape (see audit.checked_policy).
+    """
+    if not str(path):
+        raise PolicyFileError("Could not load policy file: the path is empty")
     policy_path = Path(path)
+    shown = shown_policy_path(path)
     try:
-        raw = json.loads(policy_path.read_text())
+        raw = json.loads(policy_path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
-        raise PolicyBacktestError(f"Could not load policy file: {path}") from exc
+        raise PolicyFileError(f"Could not load policy file: {shown}") from exc
     except OSError as exc:
-        raise PolicyBacktestError(f"Could not load policy file: {path}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise PolicyBacktestError(f"Malformed policy file {path}: {exc}") from exc
-
-    root = _policy_mapping(raw, "<root>")
-    files = _policy_mapping(root.get("files", {}), "files")
-    reads = _policy_mapping(files.get("read", {}), "files.read")
-    writes = _policy_mapping(files.get("write", {}), "files.write")
-    commands = _policy_mapping(root.get("commands", {}), "commands")
-    network = _policy_mapping(root.get("network", {}), "network")
-
-    deny_all = network.get("deny_all", False)
-    if not isinstance(deny_all, bool):
-        raise PolicyBacktestError("policy field 'network.deny_all' must be a boolean")
-
-    return Policy(
-        file_read_allow=_policy_patterns(reads, "allow", "files.read.allow"),
-        file_read_deny=_policy_patterns(reads, "deny", "files.read.deny"),
-        file_write_allow=_policy_patterns(writes, "allow", "files.write.allow"),
-        file_write_deny=_policy_patterns(writes, "deny", "files.write.deny"),
-        cmd_allow=_policy_patterns(commands, "allow", "commands.allow"),
-        cmd_deny=_policy_patterns(commands, "deny", "commands.deny"),
-        network_deny_all=deny_all,
-        network_allow=_policy_patterns(network, "allow", "network.allow"),
-    )
+        raise PolicyFileError(f"Could not load policy file: {shown}: {exc}") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+        raise PolicyFileError(f"Malformed policy file {shown}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise PolicyFileError(f"Malformed policy file {shown}: policy field '<root>' must be an object")
+    try:
+        return checked_policy(raw)
+    except PolicyShapeError as exc:
+        raise PolicyBacktestError(str(exc)) from exc
 
 
 def _select_sessions(
@@ -783,17 +772,34 @@ def _days_arg(args: argparse.Namespace) -> int | None:
     return getattr(args, "days", 30)
 
 
+def _policy_arg(args: argparse.Namespace) -> tuple[str, bool]:
+    """Return the policy path and whether --policy gave it."""
+    value = getattr(args, "policy", None)
+    return (DEFAULT_POLICY_PATH, False) if value is None else (value, True)
+
+
+def _failed(command: str, exc: Exception, given: bool) -> int:
+    """Report *exc* and return 2 for a given --policy file that can't be used, else 1."""
+    sys.stderr.write(f"{command} failed: {exc}\n")
+    return 2 if given and isinstance(exc, PolicyFileError) else 1
+
+
 def cmd_policy_backtest(args: argparse.Namespace) -> int:
-    """CLI handler for ``policy backtest``."""
+    """CLI handler for ``policy backtest``.
+
+    A file named with ``--policy`` that is missing, can't be read or does not
+    hold a JSON object exits 2, and one whose rules have the wrong shape
+    exits 1. Without ``--policy``, a missing .agent-scope.json exits 1.
+    """
+    policy_path, given = _policy_arg(args)
     try:
         report = backtest_policy(
             TraceStore(args.trace_dir),
-            getattr(args, "policy", ".agent-scope.json"),
+            policy_path,
             days=_days_arg(args),
         )
     except (OSError, PolicyBacktestError) as exc:
-        sys.stderr.write(f"Policy backtest failed: {exc}\n")
-        return 1
+        return _failed("Policy backtest", exc, given)
     if getattr(args, "format", "text") == "json":
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
     else:
@@ -821,16 +827,16 @@ def cmd_policy_diff(args: argparse.Namespace) -> int:
 
 
 def cmd_policy_coverage(args: argparse.Namespace) -> int:
-    """CLI handler for ``policy coverage``."""
+    """CLI handler for ``policy coverage``. Exits as ``policy backtest`` does."""
+    policy_path, given = _policy_arg(args)
     try:
         report = policy_coverage(
             TraceStore(args.trace_dir),
-            getattr(args, "policy", ".agent-scope.json"),
+            policy_path,
             days=_days_arg(args),
         )
     except (OSError, PolicyBacktestError) as exc:
-        sys.stderr.write(f"Policy coverage failed: {exc}\n")
-        return 1
+        return _failed("Policy coverage", exc, given)
     show_uncovered = getattr(args, "show_uncovered", False)
     if getattr(args, "format", "text") == "json":
         sys.stdout.write(

@@ -209,7 +209,8 @@ class TestReports(unittest.TestCase):
         self.assertIn(f"/{SETTINGS}  (event #2 {change.event_id})\n", out.getvalue())
         self.assertNotIn("No violations found", out.getvalue())
         self.assertNotIn("\x07", out.getvalue())
-        args = argparse.Namespace(session_id="s", trace_dir=self.store.base_dir, policy="missing.json")
+        # No --policy: a missing default policy file means no policy.
+        args = argparse.Namespace(session_id="s", trace_dir=self.store.base_dir, policy=None)
         # format_audit writes to the stdout it was defined with.
         with mock.patch("agent_trace.audit.format_audit"), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cmd_audit(args), 0)
