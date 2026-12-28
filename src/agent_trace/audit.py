@@ -27,6 +27,7 @@ from .event_data import (
     require_object_event_data,
     str_field,
 )
+from .fileutil import NotRegularFileError, open_regular_file
 from .inert import inert
 from .masked_exit import call_command
 from .models import EventType, TraceEvent
@@ -66,6 +67,10 @@ class PolicyFileError(ValueError):
     """
 
 
+class PolicyFileNotFoundError(PolicyFileError):
+    """A policy file that does not exist."""
+
+
 class PolicyShapeError(ValueError):
     """A policy whose sections or rule lists have the wrong shape."""
 
@@ -76,19 +81,40 @@ def shown_policy_path(path: str | Path) -> str:
     return text if text and text.isprintable() else repr(text)
 
 
-def read_policy_file(path: str | Path) -> dict:
+def _read_regular_text(path: str | Path) -> str:
+    """Return the UTF-8 text of the regular file at *path* (see open_regular_file)."""
+    with open(open_regular_file(path), encoding="utf-8") as f:
+        return f.read()
+
+
+def read_policy_file(path: str | Path, *, regular_only: bool = False) -> dict:
     """Return the JSON object in the policy file at *path*.
 
     Raises PolicyFileError when *path* is empty, the file does not exist or
-    can't be read, or it does not hold a JSON object.
+    can't be read, or it does not hold a JSON object. A file that does not
+    exist raises PolicyFileNotFoundError.
+
+    With *regular_only*, as watch reads its policy, the file is opened
+    without waiting for a writer and must be a regular file: a pipe or a
+    device raises PolicyFileError.
     """
     shown = shown_policy_path(path)
     if not str(path):
         raise PolicyFileError("--policy names no file")
+    if "\0" in str(path):
+        # No file name holds one, and the open would raise ValueError.
+        raise PolicyFileError(
+            f"could not read policy file {shown}: the name holds a NUL character"
+        )
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        if regular_only:
+            text = _read_regular_text(path)
+        else:
+            text = Path(path).read_text(encoding="utf-8")
     except FileNotFoundError:
-        raise PolicyFileError(f"policy file not found: {shown}") from None
+        raise PolicyFileNotFoundError(f"policy file not found: {shown}") from None
+    except NotRegularFileError:
+        raise PolicyFileError(f"policy file {shown} is not a regular file") from None
     except OSError as exc:
         raise PolicyFileError(
             f"could not read policy file {shown}: {exc.strerror or exc}"

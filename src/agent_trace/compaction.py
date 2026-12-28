@@ -28,6 +28,7 @@ from .event_data import (
     require_object_event_data,
     require_usable_timestamps,
 )
+from .fileutil import write_atomic
 from .models import EventType, TraceEvent, usable_time
 from .store import TraceStore
 from .token_budget import DEFAULT_CONTEXT_LIMIT, _resolve_limit
@@ -1010,16 +1011,17 @@ def write_checkpoint(
     events: list[TraceEvent] | None = None,
     timestamp: float | None = None,
 ) -> Path:
-    """Write ``checkpoints/<session>.md`` without touching trace storage."""
+    """Write ``checkpoints/<session>.md`` without touching trace storage.
+
+    The checkpoint goes to a new file that then replaces the path, so what
+    is at the path is never opened.
+    """
     if events is None:
         events = store.load_events(session_id)
     path = store.checkpoint_path(session_id)
     checkpoint_dir = path.parent
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        build_checkpoint_markdown(events, session_id, timestamp), encoding="utf-8",
-        newline="\n",
-    )
+    write_atomic(path, build_checkpoint_markdown(events, session_id, timestamp))
     return path
 
 

@@ -161,9 +161,14 @@ class _WatchCase(unittest.TestCase):
         self.policy.write_text(json.dumps({"files": {"write": {"deny": list(patterns)}}}))
 
     def check(self, *events: TraceEvent, config=None):
-        """Run check_event over *events*; return the state and every violation."""
+        """Run check_event over *events*; return the state and every violation.
+
+        The scope policy is read first, as watch reads it when it starts.
+        """
         state = WatchState()
         config = config or self.config()
+        if not config.scope_rules_read:
+            config.read_scope_policy()
         violations = []
         for event in events:
             violations.extend(check_event(event, config, state))
@@ -662,6 +667,7 @@ class TestPolicyWriteDeny(_WatchCase):
         # The first patch alerts for both files; no later patch or edit alerts again.
         first, *later = [event for label, event in _patch_calls(both) if label != "whole arguments"]
         state, config = WatchState(), self.config()
+        config.read_scope_policy()
         check_event(_start("/app"), config, state)
         self.assertEqual(check_event(first, config, state), [
             ENV_DENIED, "ScopeWatcher: write to /app/secrets/key.pem denied by policy",

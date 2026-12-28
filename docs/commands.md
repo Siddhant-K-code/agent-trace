@@ -3998,7 +3998,7 @@ Live session monitor with kill-switch rules.
 | `--on-death CMD` | Shell command that watch runs once, after it sends the agent `SIGTERM`, and only if it sent it: not on `--dry-run`, without `--agent-pid`, or when the signal could not be sent (see below). `{post_mortem_path}` is replaced with the path of the post-mortem JSON file, or with nothing if watch could not write it |
 | `--compaction-checkpoint` | Write a recovery checkpoint before context saturation |
 | `--checkpoint-at RATIO` | Context fill ratio that triggers a checkpoint (default: `0.80`). The limit is the one a request records in `context_window`, `context_window_tokens` or `max_context_tokens`, or else is found as for [`token-budget`](#token-budget). A model with no known limit uses 200,000 tokens |
-| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below. A given file that is missing, can't be read or is not a JSON object exits 2, as does a pipe or other file that is not a regular file, since watch reads the policy again on each edit. One whose rules have the wrong shape exits 1. Both happen before watch starts; `--policy ''` keeps the default file, which may be missing |
+| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below. Watch reads the policy once, at startup, so a run enforces the rules it started with. Restart watch to apply an edit. A given file that is missing, can't be read, is not a JSON object, or is a pipe or another file that is not a regular file exits 2. One whose rules have the wrong shape exits 1. Both happen before watch starts; `--policy ''` keeps the default file, which may be missing. A default `.agent-scope.json` that can't be used means no scope check, and watch says so once at startup |
 | `--rules FILE_OR_BUILTINS` | A JSON or YAML rules file (see **Rules file format** below), or comma-separated built-in rules such as `mcp-poisoning,loop:3/10,budget:5,timeout:30m,cognitive-debt:0.8` (see **Built-in rules** below). A value that names an existing file is a rules file. Watch refuses a value it cannot use, with one line and exit 1, before it reads the session or writes anything |
 | `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with no host, a bad port, spaces or control characters, or a user name or password. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
 | `--stream-otlp` | With `--stream-to`, POST OTLP/HTTP spans instead of NDJSON, as JSON unless `--protocol` says otherwise. Trailing slashes are dropped from the URL path and `/v1/traces` is appended unless the path already ends with it; the query is kept. Pass the collector base URL, such as `http://localhost:4318`. See [Live OTLP streaming](production.md#live-otlp-streaming) |
@@ -4042,6 +4042,17 @@ notification (`AGENT_STRACE_SLACK_WEBHOOK`, `AGENT_STRACE_TEAMS_WEBHOOK`) after
 the pause or kill, the post-mortem and the `--on-death` command. A channel that
 fails prints one line and watch goes on; a webhook, Slack or Teams line names
 only the URL's `scheme://host[:port]`.
+
+Watch writes its logs and markers only to regular files, and warns and goes on
+when a path is something else. It adds to the alert log only when that is a
+regular file with a single link, and does not follow a symbolic link there.
+The heartbeat, the post-mortem and the compaction checkpoint go to a new file
+that then replaces the path. A path that watch cannot write gets one
+`Could not write` line, the first time in a run, and the alert's pause or kill
+still happens, as does `--on-death`. The files watch reads while it runs, such
+as the events file, the VS Code pause request and an approval request, are
+read only when they are regular files. A pause request longer than 4 KiB, or
+one that is not UTF-8, is not read, and the pause state stays as it is.
 
 Each alert is one line on the terminal and one line in the alert log
 (`.agent-traces/alerts.log`). The agent writes the text of its tool calls, so
@@ -4186,8 +4197,8 @@ Other top-level keys are ignored, and a file that sets no budget keys sets
 no budget, so a file that holds only other config, such as a `review` or
 `retention` block or the [`apply`](#apply) sections, works as before.
 
-The file must be UTF-8, and may start with a byte order mark. A `.json`
-file that is not empty must hold a JSON object. YAML is read in a small
+The file must be a regular file and UTF-8, and may start with a byte order
+mark. A `.json` file that is not empty must hold a JSON object. YAML is read in a small
 subset: one `key: value` per line, every `budget` key indented the same,
 values plain or quoted, and comments after ` #`. Flow style such as
 `budget: {weekly: 20}`, anchors, tags and block scalars are refused in the
@@ -4420,6 +4431,9 @@ item, a rule listed twice, and a rules file listed with built-in rules:
 ```
 
 Every key is optional. A key that is not in the file keeps its default.
+The sample names `.agent-scope.json` in `watchers.scope.policy`, so watch
+exits 2 when that file is missing. Leave the key out to keep the default
+file, which may be missing.
 
 | Key | Value | Default | Overridden by |
 |---|---|---|---|
@@ -4431,7 +4445,7 @@ Every key is optional. A key that is not in the file keeps its default.
 | `watchers.loop.window` | Whole number, 1 or more: recent events to scan for identical tool calls | `10` | `--loop-window` |
 | `watchers.loop.sequence_length` | Whole number, 1 or more: length of a repeated event sequence | `3` | |
 | `watchers.loop.max_repeats` | Whole number, 1 or more: repeats of that sequence before an alert | `3` | |
-| `watchers.scope.policy` | Non-empty string: scope policy file | `.agent-scope.json` | `--policy` |
+| `watchers.scope.policy` | Non-empty string: scope policy file. Watch reads it once, at startup, and checks it as it checks a given `--policy`: a file it can't use exits 2, and rules of the wrong shape exit 1 | `.agent-scope.json` | `--policy` |
 | `webhook.url` | String: the URL alerts are POSTed to. Empty means no webhook. When `--webhook` is not given, watch refuses at startup a URL it cannot POST to, as for `--webhook` | `""` | `--webhook` |
 | `operation_rules` | Array of objects, each with `tool` (string, default `*`), `pattern` (glob, default `*`), `action` (`alert` or `block`, default `alert`) and `reason` (string). `action` only changes the alert text; what watch does is set by `watchers.retry.alert` | `[]` | |
 | `max_context_pct` | Whole number from 1 to 100 | `90` | `--max-context-pct` |

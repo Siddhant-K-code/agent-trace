@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -495,6 +496,65 @@ class TestProjectBudgetConfigFile(unittest.TestCase):
         ]:
             with self.subTest(data=data[:12]):
                 self._assert_refused(data, "it is not valid UTF-8")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_pipe_under_a_standard_name_is_refused_at_once(self):
+        for name in project_budget.DEFAULT_CONFIG_PATHS:
+            with self.subTest(name=name):
+                path = Path(name)
+                os.mkfifo(path)
+                done = threading.Event()
+
+                def release(path=path, done=done):
+                    # The read takes milliseconds; one that waited would
+                    # still be waiting after 2 seconds. Opening the other
+                    # end then lets it go, so the test fails instead of
+                    # hanging.
+                    if done.wait(2.0):
+                        return
+                    while not done.is_set():
+                        try:
+                            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+                        except OSError:
+                            pass
+                        done.wait(0.05)
+
+                releaser = threading.Thread(target=release, daemon=True)
+                releaser.start()
+                started = time.monotonic()
+                try:
+                    self._assert_load_refused(
+                        f"invalid project budget in {name}: it is not a regular file"
+                    )
+                finally:
+                    done.set()
+                    releaser.join(timeout=5)
+                    # The next name is read only when this one is missing.
+                    path.unlink()
+                self.assertLess(time.monotonic() - started, 2.0)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_given_path_is_read_as_given(self):
+        path = Path("given.yaml")
+        os.mkfifo(path)
+        self.addCleanup(path.unlink)
+
+        def feed():
+            # Opening the pipe to write waits for a reader.
+            with open(path, "wb") as f:
+                f.write(b"budget:\n  weekly: 20.00\n")
+
+        writer = threading.Thread(target=feed, daemon=True)
+        writer.start()
+        try:
+            self.assertEqual(load_project_budget_config(path).weekly, 20.0)
+        finally:
+            if writer.is_alive():
+                # The read did not open the pipe: let the writer go.
+                reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                writer.join(timeout=10)
+                os.close(reader)
+        self.assertFalse(writer.is_alive())
 
     def test_a_directory_is_refused(self):
         path = Path(".agent-strace.yaml")

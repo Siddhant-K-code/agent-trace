@@ -44,6 +44,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from .fileutil import open_regular_file
 from .inert import inert
 from .process_identity import PID_REUSED_REASON, pid_reused
 from .store import TraceStore, _write_atomic, validate_stored_id
@@ -157,11 +158,15 @@ def save_request(store: TraceStore, req: ApprovalRequest) -> Path:
 
 
 def load_request(store: TraceStore, request_id: str) -> ApprovalRequest | None:
+    """Return the stored request, or None when it is missing or can't be read.
+
+    Only a regular file is read, and the open does not wait for a writer,
+    so watch can call this on every poll while it holds an approval pause.
+    """
     path = _request_path(store, request_id)
-    if not path.exists():
-        return None
     try:
-        return ApprovalRequest.from_json(path.read_text())
+        with open(open_regular_file(path)) as f:
+            return ApprovalRequest.from_json(f.read())
     except Exception:
         return None
 
