@@ -389,6 +389,55 @@ class McpActionTest(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertEqual(mcp_action("merge_pull_request", {**target, **extra}), merge("", "acme/widget"))
 
+    def test_gitlab_target_spellings(self):
+        for arguments in (
+            {"project_id": "acme/widget", "merge_request_iid": 17},
+            {"projectId": "acme%2Fwidget", "mergeRequestIid": "17"},
+            {"project_id": "acme%2Fwidget", "projectId": "Acme/Widget", "merge_request_iid": 17, "mergeRequestIid": "17"},
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(
+                    mcp_action("mcp__gitlab__merge_merge_request", arguments),
+                    merge("17", "acme/widget", "gitlab"),
+                )
+                self.assertEqual(
+                    mcp_action("mcp__gitlab__approve_merge_request", arguments),
+                    approve("17", "acme/widget", "gitlab"),
+                )
+
+    def test_gitlab_unknown_or_conflicting_targets(self):
+        target = {"project_id": "acme/widget", "merge_request_iid": 17}
+        for extra in (
+            {"projectId": "acme/other"},
+            {"projectId": "acme%2Fother"},
+            {"projectId": True},
+            {"projectId": None},
+        ):
+            with self.subTest(extra=extra):
+                self.assertEqual(
+                    mcp_action("mcp__gitlab__merge_merge_request", {**target, **extra}),
+                    merge("17", forge="gitlab"),
+                )
+                self.assertEqual(
+                    mcp_action("mcp__gitlab__approve_merge_request", {**target, **extra}),
+                    approve("17", forge="gitlab"),
+                )
+        for extra in (
+            {"mergeRequestIid": 18},
+            {"mergeRequestIid": "18"},
+            {"mergeRequestIid": True},
+            *({"merge_request_iid": value} for value in (True, False, 0, -1, None, "017", "17x")),
+        ):
+            with self.subTest(extra=extra):
+                self.assertEqual(
+                    mcp_action("mcp__gitlab__merge_merge_request", {**target, **extra}),
+                    merge("", "acme/widget", "gitlab"),
+                )
+                self.assertEqual(
+                    mcp_action("mcp__gitlab__approve_merge_request", {**target, **extra}),
+                    approve("", "acme/widget", "gitlab"),
+                )
+
     def test_tools(self):
         pull = {"owner": "o", "repo": "r", "pullNumber": 5}
         for tool, arguments, expected in (
