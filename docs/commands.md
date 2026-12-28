@@ -1710,6 +1710,18 @@ The ledger gets `streamed_count` in two more ways:
   more events than the file, the ledger records the difference as
   `streamed_count`, and later runs leave `local_chain_ok` out.
 
+`push` cannot tell how the hooks ran, so two cases mix the tiers:
+
+- When the hooks' first requests for a session were lost, such as with the
+  collector down when it started, the collector has no such session the
+  first time `push` sends it. `push` creates it with its own metadata, with
+  `upload_tier: "metadata"`, and the lines that hooks without
+  `--metadata-only` stream later land in that session.
+- A session that hooks without `--metadata-only` streamed, and that gains a
+  local event line, gets `push`'s metadata body, with
+  `upload_tier: "metadata"`, over the hooks' one: `push` posts a body for
+  every session with lines to send.
+
 When the collector then has fewer events than `streamed_count`, plus the
 lines `push` sent in that run, it lost lines the hooks streamed, or the
 session was deleted there. A collector stores every line it accepts, and
