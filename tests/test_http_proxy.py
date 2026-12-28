@@ -3499,16 +3499,20 @@ class TestHTTPProxyClientTimeout(_BodyLimitCase):
         self.assertEqual((status, json.loads(data)), (200, {"jsonrpc": "2.0", "id": 1, "result": {}}))
 
     def test_an_event_stream_quiet_for_longer_than_the_timeout_delivers_every_event(self):
+        quiet_ended = threading.Event()
+
         def quiet_stream(handler, request):
             stream = _EventStream(handler)
             stream.send(_progress(1))
             time.sleep(self.QUIET)
+            quiet_ended.set()
             stream.send(_text_result(1, "done"))
             stream.end()
 
         self.upstream.reply = quiet_stream
         for method, body in (("POST", PING), ("GET", None)):
             with self.subTest(method=method):
+                quiet_ended.clear()
                 conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
                 self.addCleanup(conn.close)
                 # Timed from before the request, since the upstream cannot
@@ -3518,6 +3522,9 @@ class TestHTTPProxyClientTimeout(_BodyLimitCase):
                 conn.request(method, "/", body, STREAMABLE_POST_HEADERS if body else {})
                 resp = conn.getresponse()
                 self.assertEqual(_next_message(resp), _progress(1))
+                # The first event came through while the upstream was still
+                # quiet, so the proxy did not hold it until the stream ended.
+                self.assertFalse(quiet_ended.is_set())
                 self.assertEqual(_next_message(resp), _text_result(1, "done"))
                 self.assertGreaterEqual(time.monotonic() - start, self.QUIET)
                 self.assertIsNone(_next_message(resp))
