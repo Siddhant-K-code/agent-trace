@@ -13,9 +13,22 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_trace.blame import BlameError, blame, cmd_blame, parse_target
+from agent_trace.blame import (
+    BlameError,
+    BlameResult,
+    blame,
+    blame_line,
+    cmd_blame,
+    format_blame,
+    parse_target,
+)
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
+
+try:
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover, run as a package module
+    from tests import _no_telemetry  # noqa: F401
 
 COMMIT_TIME = 1_700_000_000
 REMOTE = "https://github.com/owner/repo"
@@ -91,6 +104,20 @@ class BlameCase(unittest.TestCase):
                 event_type=kind, timestamp=start + index, session_id=session_id,
                 event_id=f"{session_id}-{index}", parent_id=parent_id, data=data,
             ))
+
+    def raw_session(self, session_id, cwd, *steps, start=COMMIT_TIME - 600, repo="", branch=""):
+        """Store a session that ran in *cwd*, its events written as they are, with no redaction."""
+        attribution = {"working_dir": str(cwd), **({"git_repo": repo} if repo else {}),
+                       **({"git_branch": branch} if branch else {})}
+        self.store.create_session(SessionMeta(
+            session_id=session_id, started_at=start, attribution=attribution))
+        events = [(EventType.SESSION_START, {"cwd": str(cwd)})]
+        events += [(EventType.USER_PROMPT, step) if "prompt" in step else
+                   (EventType.TOOL_CALL, {"tool_name": "Write", "arguments": step}) for step in steps]
+        rows = [TraceEvent(event_type=kind, timestamp=start + index, session_id=session_id,
+                           event_id=f"{session_id}-{index}", data=data).to_json()
+                for index, (kind, data) in enumerate(events)]
+        (self.root / "traces" / session_id / "events.ndjson").write_text("\n".join(rows) + "\n")
 
     def blame(self, line, path="calc.py"):
         return blame(self.store, str(self.repo / path), line)
@@ -280,6 +307,103 @@ class TestBlame(BlameCase):
                 self.assert_event(1, name, 3)
                 shutil.rmtree(self.root / "traces" / name)
 
+    def test_a_copy_with_other_neighbours_is_not_exact(self):
+        self.commit("a = 1\nvalue = load()\nb = 2\nc = 3\nd = 4\nvalue = load()\ne = 5\n")
+        self.session("s1", "write it", ("Write", {
+            "file_path": "calc.py", "content": "a = 1\nb = 2\nc = 3\nd = 4\nvalue = load()\ne = 5\n"}))
+        result = self.blame(2)
+        self.assertEqual((result.confidence, result.session_id), ("commit_linked", "s1"))
+        self.assertIn("on 2 lines", result.reason)
+        self.assert_event(6, "s1", 3)
+
+    def test_a_session_in_another_directory_is_not_linked(self):
+        self.commit(SOURCE)
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        for path in (str(elsewhere / "calc.py"), "calc.py"):
+            with self.subTest(path=path):
+                self.raw_session("other", elsewhere, {"file_path": path, "content": SOURCE})
+                self.assertEqual(self.blame(2).confidence, "unknown")
+                shutil.rmtree(self.root / "traces" / "other")
+
+    def test_a_session_whose_directory_is_gone_is_a_weak_link(self):
+        self.commit(SOURCE)
+        self.raw_session("gone", self.root / "gone", {"file_path": "calc.py", "content": SOURCE})
+        self.assertEqual(self.assert_event(2, "gone", 2).link, "file_overlap_unverified")
+        # Nothing says which of two such sessions wrote the line.
+        self.raw_session("gone2", self.root / "gone2", {"file_path": "calc.py", "content": SOURCE})
+        result = self.blame(2)
+        self.assertEqual((result.confidence, result.session_id), ("unknown", ""))
+        self.assertIn("equally well", result.reason)
+
+    def test_an_earlier_write_in_another_worktree_is_not_the_line(self):
+        self.commit("base = 0\n", when=COMMIT_TIME - 200_000)
+        other = self.root / "wt-b"
+        self.git("worktree", "add", "-q", "-b", "feature-b", str(other))
+        final = "base = 0\nimport json\nmain_only = 1\n"
+        self.raw_session("other-branch", other, {
+            "file_path": str(other / "calc.py"), "content": "base = 0\nimport json\nb_only = 2\n",
+        }, start=COMMIT_TIME - 3000, repo=REMOTE, branch="feature-b")
+        self.raw_session("this-branch", self.repo, {
+            "file_path": str(self.repo / "calc.py"), "content": final,
+        }, start=COMMIT_TIME - 1000, repo=REMOTE, branch="main")
+        self.commit(final)
+        self.assert_event(2, "this-branch", 2)
+
+    def test_a_commit_merged_from_a_worktree(self):
+        self.commit("base = 0\n", when=COMMIT_TIME - 200_000)
+        other = self.root / "wt-b"
+        self.git("worktree", "add", "-q", "-b", "feature-b", str(other))
+        final = "base = 0\nadded = 1\n"
+        write = {"file_path": str(other / "calc.py"), "content": final}
+        self.raw_session("there", other, write, start=COMMIT_TIME - 3000, repo=REMOTE)
+        (other / "calc.py").write_text(final)
+        self.git("-C", str(other), "commit", "-qam", "there")
+        self.git("merge", "-q", "--ff-only", "feature-b")
+        self.assert_event(2, "there", 2)
+        # The same text written in both trees could be from either.
+        self.raw_session("here", self.repo, {"file_path": "calc.py", "content": final}, repo=REMOTE)
+        result = self.blame(2)
+        self.assertEqual((result.confidence, result.session_id, result.also),
+                         ("commit_linked", "here", ("there",)))
+        self.assertIn("equally well", result.reason)
+
+    def test_one_patch_that_changes_the_file_in_two_worktrees(self):
+        self.commit("a = 1\n", when=COMMIT_TIME - 200_000)
+        other = self.root / "wt-b"
+        self.git("worktree", "add", "-q", "-b", "feature-b", str(other))
+        self.commit("a = 1\nb = 2\n")
+        self.session("s1", "start", ("apply_patch", {"command": (
+            f"*** Begin Patch\n*** Update File: {self.repo}/calc.py\n@@\n a = 1\n+b = 2\n"
+            f"*** Update File: {other}/calc.py\n@@\n a = 1\n-b = 2\n+c = 3\n*** End Patch")}))
+        self.assert_event(2, "s1", 3)
+
+    def test_a_rewrite_takes_a_line_typed_before_it(self):
+        # Documented: a trace does not hold the file as it was before the write.
+        self.commit("a = 1\n", when=COMMIT_TIME - 200_000)
+        final = "a = 1\nperson = typed()\nagent = wrote()\n"
+        self.commit(final)
+        self.session("s1", "rewrite", ("Write", {"file_path": "calc.py", "content": final}))
+        self.assert_event(2, "s1", 3)
+
+    def test_a_dry_run_did_not_write_the_line(self):
+        self.commit(SOURCE)
+        step = {"path": "calc.py", "edits": [{"oldText": "", "newText": SOURCE}]}
+        self.session("s1", "start", ("mcp__filesystem__edit_file", {**step, "dryRun": True}),
+                     ("mcp__filesystem__edit_file", step))
+        self.assert_event(2, "s1", 5)
+
+    def test_a_file_write_event_under_an_edit_call_is_that_edit(self):
+        self.commit("a = 1\n")
+        self.session("s1", "start",
+                     ("Write", {"file_path": "calc.py", "content": "a = 1\n"}),
+                     ("Edit", {"file_path": "calc.py", "old_string": "a = 1\n", "new_string": ""}))
+        self.assertEqual(self.blame(1).confidence, "commit_linked")
+        self.store.append_event("s1", TraceEvent(
+            event_type=EventType.FILE_WRITE, timestamp=COMMIT_TIME - 500, session_id="s1",
+            event_id="s1-again", parent_id="s1-2", data={"path": "calc.py", "content": "a = 1\n"}))
+        self.assertEqual(self.blame(1).confidence, "commit_linked")
+
     def test_large_writes_take_linear_time(self):
         self.commit("}\n" * 50_000 + "x = 1\n")
         flips = [{"old_string": old, "new_string": new}
@@ -376,6 +500,16 @@ class TestBlame(BlameCase):
         result = self.assert_event(2, "named", 3)
         self.assertEqual((result.link, result.also), ("commit_trailer", ()))
 
+    def test_only_the_first_trailers_are_read(self):
+        self.session("named", "start", ("Write", {"file_path": "calc.py", "content": SOURCE}))
+        rows = [f"Agent-Strace-Session: none-{number}" for number in range(50)]
+        self.commit(SOURCE, message="\n".join(["change", "", *rows, "Agent-Strace-Session: named"]))
+        result = self.blame(2)
+        self.assertEqual((result.confidence, len(result.blamed.trailers)), ("unknown", 50))
+        self.git("commit", "-q", "--amend", "-m",
+                 "\n".join(["change", "", *rows[1:], "Agent-Strace-Session: named"]))
+        self.assert_event(2, "named", 3)
+
     def test_trailer_ignores_a_write_after_the_commit(self):
         self.session("named", "start", ("Write", {"file_path": "calc.py", "content": SOURCE}),
                      start=COMMIT_TIME + 400_000)
@@ -425,6 +559,31 @@ class TestBlame(BlameCase):
         }), start=time.time() - 60)
         self.assertIsNone(self.assert_event(2, "now", 3).to_dict()["commit"])
         self.assertEqual(self.blame(1).confidence, "unknown")
+        # No commit links the session, so a line it did not write stays unknown.
+        (self.repo / "calc.py").write_text("a = 1\nb = 2\nc = 3\n")
+        result = self.blame(3)
+        self.assertEqual((result.confidence, result.session_id), ("unknown", ""))
+        self.assertIn("no recorded write added", result.reason)
+
+    def test_a_file_git_does_not_track(self):
+        self.commit("a = 1\n", path="new1.py")
+        # As a pattern, the last name would match the tracked file.
+        for path in ("pkg/new.py", "-x.py", "new[1].py"):
+            with self.subTest(path=path):
+                (self.repo / path).parent.mkdir(exist_ok=True)
+                (self.repo / path).write_text(SOURCE)
+                self.session("now", "start", ("Write", {"file_path": path, "content": SOURCE}),
+                             start=time.time() - 60)
+                result = self.assert_event(2, "now", 3, path)
+                self.assertEqual((result.blamed.commit, result.blamed.path), ("", path))
+                with self.assertRaisesRegex(BlameError, "has only 6 lines"):
+                    self.blame(7, path)
+                shutil.rmtree(self.root / "traces" / "now")
+
+    def test_a_file_name_that_looks_like_an_option(self):
+        self.commit(SOURCE, path="-x.py")
+        self.session("s1", "start", ("Write", {"file_path": "-x.py", "content": SOURCE}))
+        self.assertTrue(self.assert_event(2, "s1", 3, "-x.py").blamed.commit)
 
     def test_shallow_clone(self):
         self.commit(SOURCE, when=COMMIT_TIME - 200_000)
@@ -456,6 +615,19 @@ class TestPrompt(BlameCase):
     def test_the_last_prompt_before_the_event(self):
         self.session("s1", "first", "second", self.WRITE, "third")
         self.assertEqual(self.blame(2).prompt, "second")
+
+    def test_a_prompt_the_app_wrote_is_skipped(self):
+        self.raw_session("s1", self.repo, {"prompt": "from a person"},
+                         {"prompt": "This is an app-generated request for a suggested next user message."},
+                         {"file_path": "calc.py", "content": SOURCE}, repo=REMOTE)
+        self.assertEqual(self.assert_event(2, "s1", 4).prompt, "from a person")
+
+    def test_a_stored_prompt_with_a_secret_is_redacted(self):
+        token = "ghp_" + "a1B2c3D4e5" * 4
+        self.raw_session("raw", self.repo, {"prompt": f"use {token} now"},
+                         {"file_path": "calc.py", "content": SOURCE}, repo=REMOTE)
+        self.assertIn(token, (self.root / "traces" / "raw" / "events.ndjson").read_text())
+        self.assertEqual(self.blame(2).prompt, "use [REDACTED:github-token] now")
 
     def test_redacted_before_it_is_cut(self):
         token = "ghp_" + "a1B2c3D4e5" * 4
@@ -503,6 +675,35 @@ class TestCommand(BlameCase):
             "\nWhat led to it: agent-strace why s1 3\n\n"
         ))
         self.assertNotIn("return a + b", out)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such file names")
+    def test_control_characters_are_escaped(self):
+        name = "e\x1b[2Jf.py"
+        write = ("\x1b]0;title\x07write_file", {"path": name, "content": SOURCE})
+        self.commit(SOURCE, path=name)
+        self.session("s1", "go", write)
+        self.session("s2", "go", write, start=COMMIT_TIME - 300)
+        out = self.run_blame(f"{self.repo}/{name}:2")[1]
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\x07", out)
+        self.assertIn("(e\\x1b[2Jf.py:2)", out)
+        self.assertIn("#3 \\x1b]0;title\\x07write_file,", out)
+        err = self.run_blame(f"{self.repo}/no\x1b[2J.py:1")[2]
+        self.assertIn("no such file", err)
+        self.assertNotIn("\x1b", err)
+
+    def test_session_ids_are_escaped(self):
+        self.commit(SOURCE)
+        result = BlameResult("calc.py", 2, blame_line(str(self.repo / "calc.py"), 2), "exact", "",
+                             "s\x1b[1m", "file_overlap", 1,
+                             TraceEvent(event_type=EventType.FILE_WRITE, timestamp=1.0),
+                             "", ("other\x1b[2m",))
+        out = io.StringIO()
+        format_blame(result, out)
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("Session:     s\\x1b[1m (", out.getvalue())
+        self.assertIn("Also linked: other\\x1b[2m\n", out.getvalue())
+        self.assertIn("agent-strace why s\\x1b[1m 1\n", out.getvalue())
 
     def test_text_says_when_the_file_repeats_the_line(self):
         text = "def f():\n    pass\ndef g():\n    pass\n"

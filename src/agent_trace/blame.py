@@ -162,6 +162,34 @@ def _unquoted(path: str) -> str:
     )
 
 
+def _uncommitted(file: Path, name: str, line: int, text: str | None = None) -> BlamedLine:
+    """Return a line of the working tree that no commit has. *text* is read from *file* if None."""
+    cwd, now = str(file.parent), time.time()
+    try:
+        context = _lines(file.read_bytes())
+    except OSError:
+        context = ()
+    if text is None:
+        if line > len(context):
+            raise BlameError(f"{inert(name)} has only {len(context)} lines")
+        text = context[line - 1]
+    return BlamedLine(
+        "", name, line, text, now, (now - _WINDOW_BEFORE, now + _WINDOW_AFTER), context,
+        _namesakes(name, "", cwd),
+    )
+
+
+def _untracked_name(file: Path) -> str:
+    """Return the repository path of a file git does not track, or "" for any other."""
+    cwd = str(file.parent)
+    # 1 is for a path that is not in the index, 128 for no repository.
+    listed = _run_git(["ls-files", "--error-unmatch", "--", f":(literal){file.name}"], cwd=cwd)
+    if listed is None or listed.returncode != 1:
+        return ""
+    prefix = _git_text(["rev-parse", "--show-prefix"], cwd=cwd)
+    return "" if prefix is None else prefix.removesuffix("\n") + file.name
+
+
 def blame_line(path: str, line: int) -> BlamedLine:
     """Run ``git blame`` for one line of the working tree file."""
     file = Path(path)
@@ -174,6 +202,10 @@ def blame_line(path: str, line: int) -> BlamedLine:
         cwd=cwd,
     )
     if result is None or result.returncode != 0:
+        # git blame does not read a file that was never added.
+        untracked = _untracked_name(file)
+        if untracked:
+            return _uncommitted(file, untracked, line)
         raise BlameError(f"git blame failed: {_git_error(result)}")
     rows = result.stdout.decode("utf-8", "replace").split("\n")
     first = rows[0].split(" ")
@@ -192,15 +224,7 @@ def blame_line(path: str, line: int) -> BlamedLine:
     except (IndexError, KeyError, ValueError):
         raise BlameError("git blame gave output that could not be read") from None
     if _UNCOMMITTED.fullmatch(commit):
-        now = time.time()
-        try:
-            context = _lines(file.read_bytes())
-        except OSError:
-            context = ()
-        return BlamedLine(
-            "", name, line, text, now, (now - _WINDOW_BEFORE, now + _WINDOW_AFTER), context,
-            _namesakes(name, "", cwd),
-        )
+        return _uncommitted(file, name, line, text)
     blob = _run_git(["cat-file", "blob", f"{commit}:{name}"], cwd=cwd)
     trailers = _git_text(
         ["-c", "log.showSignature=false", "show", "-s",
@@ -375,11 +399,12 @@ class _Session:
 
 @dataclass(frozen=True)
 class _Write:
-    """What event *index* of a session changed in the file."""
+    """What event *index* of a session changed in the file, in the working tree *tree*."""
 
     when: float
     session: _Session
     index: int
+    tree: str
     changes: tuple[_Change, ...]
 
 
@@ -556,10 +581,11 @@ def _writes(session: _Session, data: _SessionData, context: _LinkContext, path: 
         if event.event_type == EventType.TOOL_CALL and is_edit(event)
     } - {""}
 
-    def names(written: str, when: float | None) -> bool:
-        files = context.files_at(written, when, data)[0]
+    def tree_of(written: str, when: float | None) -> str | None:
+        """The working tree in which *written* is the file, or None when it is another file."""
+        files, tree = context.files_at(written, when, data)
         # A path that could be one of two files with the same name is neither.
-        return path in files and (len(files) == 1 or written == path)
+        return tree if path in files and (len(files) == 1 or written == path) else None
 
     writes = []
     last = data.span[0] if data.span else float("-inf")
@@ -576,22 +602,33 @@ def _writes(session: _Session, data: _SessionData, context: _LinkContext, path: 
             _written_path(normalise_path(named, cwd), cwd)
             for named in edited_paths(event) if index not in unapplied
         )]
-        if not any(written and names(written, when) for written in paths):
+        trees = (tree_of(written, when) for written in paths if written)
+        home = next((tree for tree in trees if tree is not None), None)
+        if home is None:
             continue
-        changes = []
+        # One patch can change the file in two working trees.
+        changes: dict[str, list[_Change]] = {home: []}
         for named, change in _event_changes(event):
+            tree: str | None = home
             if named is not None:
                 written = _written_path(normalise_path(named, cwd), cwd)
-                if not written or not names(written, when):
-                    continue
-            changes.append(change)
-        writes.append(_Write(last, session, index, tuple(changes)))
+                tree = tree_of(written, when) if written else None
+            if tree is not None:
+                changes.setdefault(tree, []).append(change)
+        writes.extend(_Write(last, session, index, tree, tuple(made))
+                      for tree, made in changes.items())
     return writes
 
 
 # ---------------------------------------------------------------------------
 # Sessions
 # ---------------------------------------------------------------------------
+
+def _equal_lines(line: BlamedLine) -> int:
+    """Count the lines of the file that have this line's text, the line included."""
+    text = line.text.rstrip()
+    return max(1, sum(row.rstrip() == text for row in line.context))
+
 
 @dataclass(frozen=True)
 class BlameResult:
@@ -615,8 +652,7 @@ class BlameResult:
 
     @property
     def equal(self) -> int:
-        text = self.blamed.text.rstrip()
-        return max(1, sum(row.rstrip() == text for row in self.blamed.context))
+        return _equal_lines(self.blamed)
 
     def to_dict(self) -> dict[str, Any]:
         blamed, event = self.blamed, self.event
@@ -727,6 +763,9 @@ def _linked(
 
     Without a trailer these are review's ``file_overlap`` links, for one
     commit. No branch is given: a commit does not say which one it was made on.
+    A session not known to be from this repository is left out when its
+    directory is still there and is not a working tree of this repository: it
+    is another checkout. One whose directory is gone can have been here.
     """
     window = None if line.trailers else line.window
     context = _LinkContext(PRFiles(line.namesakes, window), branch="", cwd=cwd)
@@ -738,6 +777,9 @@ def _linked(
     sessions, writes = [], []
     for data, events in read:
         link = TRAILER_LINK if line.trailers else "file_overlap" if data.match else _WEAK_LINK
+        place = data.place.cwd
+        if link == _WEAK_LINK and place and Path(place).is_dir() and not context.trees.is_listed(place):
+            continue
         session = _Session(data.meta.session_id, link, data.meta, events)
         found = _writes(session, data, context, line.path) if data.match is not False else []
         if found or line.trailers:
@@ -748,14 +790,36 @@ def _linked(
 
 def _follow(
     line: BlamedLine, sessions: Sequence[_Session], writes: Sequence[_Write],
-) -> _Copy | None:
-    """Follow the line through the *writes* of *sessions*, given in time order."""
+) -> list[_Copy]:
+    """Follow the line through the *writes* of *sessions*, given in time order.
+
+    Each working tree has its own file, so each is followed by itself. The
+    best copy in each one that has the line is returned.
+    """
     ids = {session.session_id for session in sessions}
-    copies = _Copies(line)
+    trees: dict[str, _Copies] = {}
     for write in writes:
-        if write.session.session_id in ids:
-            copies.read(write)
-    return copies.best()
+        if write.session.session_id not in ids:
+            continue
+        if write.tree not in trees:
+            trees[write.tree] = _Copies(line)
+        trees[write.tree].read(write)
+    return [copy for copy in (copies.best() for copies in trees.values()) if copy is not None]
+
+
+def _choose(line: BlamedLine, copies: Sequence[_Copy]) -> tuple[_Copy | None, str]:
+    """Return the copy most like the line, or None and why none can be named."""
+    agreeing = max((copy.agreeing for copy in copies), default=0)
+    if not agreeing:
+        return None, ""
+    equal = _equal_lines(line)
+    if agreeing < 2 and equal > 1:
+        return None, (f"the file has the line's text on {equal} lines, and no recorded write "
+                      "of it has a line next to it that matches")
+    best = [copy for copy in copies if copy.agreeing == agreeing]
+    if len(best) > 1:
+        return None, "more than one recorded write matches the line equally well"
+    return best[0], ""
 
 
 def blame(store: TraceStore, path: str, line: int) -> BlameResult:
@@ -770,14 +834,13 @@ def blame(store: TraceStore, path: str, line: int) -> BlameResult:
     writes = sorted((write for write in writes if write.when < blamed.time + 1),
                     key=lambda write: write.when)
     strong = [session for session in linked if session.link != _WEAK_LINK]
-    found = _follow(blamed, strong, writes)
-    if found is None:
+    copies = _follow(blamed, strong, writes)
+    if not copies:
         # A session not known to be from this repository is read by itself, and
         # counts only when no other has the line.
-        weak = [_follow(blamed, [session], writes) for session in linked
-                if session.link == _WEAK_LINK]
-        found = max((copy for copy in weak if copy is not None),
-                    key=lambda copy: copy.agreeing, default=None)
+        copies = [copy for session in linked if session.link == _WEAK_LINK
+                  for copy in _follow(blamed, [session], writes)]
+    found, unsure = _choose(blamed, copies)
     if found is not None:
         session, index = found.write.session, found.write.index
         return BlameResult(
@@ -791,16 +854,17 @@ def blame(store: TraceStore, path: str, line: int) -> BlameResult:
         latest = {write.session.session_id: write.when for write in writes}
         session, *others = sorted(
             strong, key=lambda session: -latest.get(session.session_id, float("-inf")))
-        reason = ("no recorded write to the file before the commit added the line's text"
-                  if session.events else "the session's events could not be read")
+        reason = unsure or (
+            "no recorded write to the file before the commit added the line's text"
+            if session.events else "the session's events could not be read")
         return BlameResult(path, line, blamed, COMMIT_LINKED, reason, session.session_id,
                            session.link, also=tuple(other.session_id for other in others))
     if missing:
         reason = f"the {TRAILER} trailer names a session that is not in the trace store"
     elif linked:
-        reason = "a session wrote the file, but no recorded write added the line's text"
+        reason = unsure or "a session wrote the file, but no recorded write added the line's text"
         if not strong:
-            reason += ", and it is not known to be from this repository"
+            reason += ", and its session is not known to be from this repository"
     else:
         reason = "no recorded session wrote the file " + (
             "while the commit was made" if blamed.commit else "in the last 24 hours")
