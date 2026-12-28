@@ -237,8 +237,8 @@ class TestObserveSession(unittest.TestCase):
             ("/Sys", True),
             ("sys/config.py", True),
             ("src/proc/a.py", True),
-            ("/workspace/a.py", True),        
-            ]
+            ("/workspace/a.py", True),
+        ]
 
         for path, kept in cases:
             with self.subTest(path=path):
@@ -247,7 +247,7 @@ class TestObserveSession(unittest.TestCase):
                 ])
 
                 expected = [path] if kept else []
-                self.assertEqual(observe_session(store, sid) ["files_read"], expected)
+                self.assertEqual(observe_session(store, sid)["files_read"], expected)
 
     def test_bash_commands(self):
         events = [
