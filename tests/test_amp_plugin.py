@@ -2,6 +2,7 @@
 
 import json
 import os
+import py_compile
 import shutil
 import subprocess
 import sys
@@ -124,12 +125,33 @@ class AmpPluginTests(unittest.TestCase):
         result = self.check("compare")
         self.assertEqual((result["outcome"], result["action"]), ("unknown", "stop"))
 
+    def test_same_size_edit_cannot_reuse_old_bytecode(self):
+        settings = self.repo / "settings.py"
+        stamp = settings.stat().st_mtime_ns
+        with (self.repo / ".git/info/exclude").open("a") as exclude:
+            exclude.write("__pycache__/\n")
+        py_compile.compile(str(settings), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        settings.write_text("FREE_OVER = 60\n")
+        os.utime(settings, ns=(stamp, stamp))
+        self.commit()
+        result = self.check("test")
+        self.assertEqual((result["outcome"], result["action"]), ("failed", "stop"))
+
+    def test_compare_cannot_certify_a_hidden_change(self):
+        self.assertEqual(self.check("test")["action"], "matches")
+        self.git("update-index", "--assume-unchanged", "settings.py")
+        (self.repo / "settings.py").write_text("FREE_OVER = 100\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        result = self.check("compare")
+        self.assertEqual((result["match"], result["action"]), ("unknown", "stop"))
+
     def test_empty_and_skipped_suites_cannot_match(self):
         failing = SUITE.replace("assertLessEqual", "assertGreater")
         cases = {
             "empty": "",
             "all skipped": SUITE.replace("class Checkout", "@unittest.skip('later')\nclass Checkout"),
             "only expected failures": failing.replace("class Checkout", "@unittest.expectedFailure\nclass Checkout"),
+            "ambiguous output": SUITE + "\nimport atexit, sys\natexit.register(sys.stderr.write, 'extra')\n",
         }
         for name, suite in cases.items():
             with self.subTest(suite=name):
@@ -137,4 +159,7 @@ class AmpPluginTests(unittest.TestCase):
                 self.commit()
                 result = self.check("test")
                 self.assertEqual(result["action"], "stop")
+                if name != "empty":  # Empty discovery exits 5 on recent Python versions.
+                    self.assertEqual(result["exit_code"], 0)
                 self.assertNotEqual(result["outcome"], "passed")
+                self.assertNotEqual(result["validation"], "present")

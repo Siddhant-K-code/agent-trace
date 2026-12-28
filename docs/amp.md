@@ -16,10 +16,18 @@ python3 -c 'from agent_trace import code_state, code_match'
 git rev-parse --verify refs/remotes/origin/main
 ```
 
-From the target project's root, copy the example from an AgentTrace checkout. Keep the directory name and both files together. For a local trial in a fresh checkout, exclude the copy so it stays out of the push and leaves the worktree clean.
+The wheel provides the Python library. Get the two plugin files from the matching AgentTrace release. From your target project's root, run these commands and review `index.ts` and `probe.py` in the downloaded directory.
 
 ```sh
-src=/absolute/path/to/agent-trace/examples/amp/agent-trace
+version=$(python3 -c 'import agent_trace; print(agent_trace.__version__)')
+checkout=$(mktemp -d)
+git clone --depth 1 --branch "v$version" https://github.com/Siddhant-K-code/agent-trace.git "$checkout"
+src="$checkout/examples/amp/agent-trace"
+```
+
+For a local trial, keep both files together and exclude the copy so it stays out of the push and leaves the worktree clean.
+
+```sh
 mkdir -p .amp/plugins
 mkdir .amp/plugins/agent-trace &&
   cp "$src/index.ts" "$src/probe.py" .amp/plugins/agent-trace/ &&
@@ -42,13 +50,15 @@ python3 .amp/plugins/agent-trace/probe.py test T-demo
 python3 .amp/plugins/agent-trace/probe.py compare T-demo
 ```
 
-`test` records the working tree before and after discovery, the exit code and a restricted unittest summary. `compare` reads the latest run for this thread without running tests. It uses the [review code comparison](review.md#check-which-code-the-tests-ran-on) for the local `origin/main..HEAD` range. The helper never fetches, rebases or pushes.
+`test` runs discovery with a fresh Python bytecode cache path. It records the working tree before and after the run, the exit code and a restricted unittest summary. If the process exits zero without a confirmed passing test, the trace stores that value as `process_returncode` so review cannot infer a pass from the exit alone.
+
+`compare` reads the latest run for this thread without running tests. It checks the current worktree and uses the [review code comparison](review.md#check-which-code-the-tests-ran-on) for the local `origin/main..HEAD` range. The helper never fetches, rebases or pushes.
 
 | Observation | Advice |
 |---|---|
 | A passing run matches the clean candidate (`exact`) | `matches` applies to this check only. A new commit message can leave the tested tree unchanged. |
 | A branch file differs (`changed`) or other files differ (`surroundings_changed`) after a pass | `rerun` asks for a fresh test and comparison. Even when validation still says `present`, the new threshold can change the result. |
-| The suite fails, no tests pass, the checkout is dirty, or evidence is missing or incomplete | `stop`. Inspect the cause before proceeding. Treat any tool error as unknown. |
+| The suite fails, no tests pass, the checkout is dirty or cannot be captured, or evidence is missing or incomplete | `stop`. Inspect the cause before proceeding. Treat any tool error as unknown. |
 
 For a second check, rebase a disposable branch onto a base that changed the threshold and ask for `compare` again in the **same thread**. Expect `surroundings_changed` when the changed setting is outside the branch diff. If the next run fails on the new commit, the result can be both `exact` and `failed`.
 

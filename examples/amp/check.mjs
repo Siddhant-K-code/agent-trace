@@ -50,3 +50,11 @@ test('a helper error never returns the captured output', async () => {
     return true
   })
 })
+
+test('cancelling during a check discards the reply', async () => {
+  const { tool } = host()
+  const controller = new AbortController()
+  const pending = tool.execute({ mode: 'test' }, { ...ctx, signal: controller.signal })
+  controller.abort()
+  await assert.rejects(pending, /Cancelled during the check/)
+})

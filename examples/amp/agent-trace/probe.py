@@ -40,6 +40,11 @@ def record(store: TraceStore, test_env: dict[str, str]) -> str:
 
     def emit(kind, data, parent=""):
         event = TraceEvent(kind, session_id=meta.session_id, data=data, parent_id=parent)
+        # Review treats exit_code=0 as a pass. Keep an inconclusive zero as
+        # process metadata so that other readers reach the same conclusion.
+        if (kind == EventType.TOOL_RESULT and data["exit_code"] == 0
+                and summary_outcome("unittest", event) != "passed"):
+            event.data["process_returncode"] = event.data.pop("exit_code")
         store.append_event(meta.session_id, event)
         return event.event_id
 
@@ -51,7 +56,10 @@ def record(store: TraceStore, test_env: dict[str, str]) -> str:
     proc = subprocess.run(
         [sys.executable, "-m", "unittest", "discover"],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120,
-        env={**test_env, "PYTHONDONTWRITEBYTECODE": "1", "PYTHON_COLORS": "0"},
+        # Suppressing writes alone still lets Python load stale timestamp-based
+        # bytecode when a rebase changes a file's contents but not its size.
+        env={**test_env, "PYTHONDONTWRITEBYTECODE": "1", "PYTHON_COLORS": "0",
+             "PYTHONPYCACHEPREFIX": str(store.base_dir / meta.session_id / "pycache")},
     )
     after = code_state.capture(Path.cwd(), store.base_dir)
     log = proc.stderr.decode(errors="replace")
@@ -84,7 +92,12 @@ def compare(store: TraceStore, head: str, expected: str | None) -> dict:
     run, = finding.facts["runs"]
     _, call, result, _ = report.assessed[session][1]
     before = call.data["code_state"]
-    clean = not git("status", "--porcelain", "-unormal") and git("rev-parse", "HEAD") == head
+    # Git status alone can hide changes, for example with assume-unchanged.
+    current = code_state.capture(Path.cwd(), store.base_dir)
+    clean = (
+        current.get("base") == head and current.get("tree") == git("rev-parse", f"{head}^{{tree}}")
+        and not git("status", "--porcelain", "-unormal") and git("rev-parse", "HEAD") == head
+    )
     match = state.get("result", "unknown") if state.get("commit") == head and clean else "unknown"
 
     # A zero exit alone can mean no tests ran. Also require a positive runner summary.
@@ -100,7 +113,7 @@ def compare(store: TraceStore, head: str, expected: str | None) -> dict:
     return {
         "session": session, "check": run["label"], "test_base": before.get("base"),
         "tested_tree": before.get("tree"), "candidate": head, "clean": clean,
-        "outcome": outcome, "exit_code": run["exit_code"], "match": match,
+        "outcome": outcome, "exit_code": result.data.get("process_returncode", run["exit_code"]), "match": match,
         "validation": finding.status, "action": action,
     }
 

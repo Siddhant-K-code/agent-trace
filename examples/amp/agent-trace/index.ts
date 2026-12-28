@@ -35,6 +35,7 @@ export default function (amp: PluginAPI) {
       if (ctx.signal.aborted) throw new Error('Cancelled before running the check.')
       const root = amp.helpers.filePathFromURI(uri)
       const run = await amp.$`cd ${root} && python3 .amp/plugins/agent-trace/probe.py ${mode} ${ctx.thread.id}`
+      if (ctx.signal.aborted) throw new Error('Cancelled during the check. Treat as unknown.')
       if (run.exitCode !== 0) {
         throw new Error('AgentTrace unavailable. Check Python, AgentTrace, the Git root and origin/main. Treat as unknown.')
       }
