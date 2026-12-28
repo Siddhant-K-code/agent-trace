@@ -51,6 +51,7 @@ from .event_data import (
     tool_arguments,
 )
 from .failures import ERROR_MESSAGE_LIMIT, error_text
+from .fileutil import split_lf_lines
 from .models import (
     EventType,
     SessionMeta,
@@ -179,7 +180,7 @@ def _patch_changes(event: TraceEvent) -> dict[str, tuple[int, str]]:
     changes: dict[str, tuple[int, str]] = {}
     for text in (raw, *patch_texts(args)):
         path = ""
-        for line in text.splitlines() if isinstance(text, str) else ():
+        for line in split_lf_lines(text) if isinstance(text, str) else ():
             if match := _PATCH_FILE.fullmatch(line):
                 path = match[2].strip()
                 changes[path] = (_PATCH_ACTIVITIES[match[1].lower()], "")

@@ -367,13 +367,22 @@ def send_event_to_endpoint(event: TraceEvent, endpoint: str) -> bool:
     When AGENT_STRACE_AUTH_KEY is set, injects ``Authorization: Bearer``
     automatically.
     """
+    return send_event_line_to_endpoint(event.to_json(), endpoint)
+
+
+def send_event_line_to_endpoint(line: str, endpoint: str) -> bool:
+    """POST one event line, as written, to a remote collector.
+
+    ``hook --metadata-only`` sends the line push's metadata tier makes of
+    the event. Otherwise as send_event_to_endpoint.
+    """
     import urllib.request
     import urllib.error
 
     from .http_post import no_redirect_opener, post_error_detail
 
     url = endpoint.rstrip("/") + "/events"
-    body = (event.to_json() + "\n").encode("utf-8")
+    body = (line + "\n").encode("utf-8")
     headers = {"Content-Type": "application/x-ndjson", **_auth_headers()}
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
@@ -392,13 +401,26 @@ def send_session_meta_to_endpoint(meta: SessionMeta, endpoint: str) -> bool:
     When AGENT_STRACE_AUTH_KEY is set, injects ``Authorization: Bearer``
     automatically.
     """
+    return _send_session_text(meta.to_json(), endpoint)
+
+
+def send_session_body_to_endpoint(body: dict, endpoint: str) -> bool:
+    """POST a session body, such as push's metadata body, to a remote collector.
+
+    ``hook --metadata-only`` sends the body push's metadata tier makes of
+    the session. Otherwise as send_session_meta_to_endpoint.
+    """
+    return _send_session_text(json.dumps(body), endpoint)
+
+
+def _send_session_text(text: str, endpoint: str) -> bool:
     import urllib.request
     import urllib.error
 
     from .http_post import no_redirect_opener, post_error_detail
 
     url = endpoint.rstrip("/") + "/sessions"
-    body = meta.to_json().encode("utf-8")
+    body = text.encode("utf-8")
     headers = {"Content-Type": "application/json", **_auth_headers()}
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:

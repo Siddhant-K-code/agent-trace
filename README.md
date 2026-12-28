@@ -97,7 +97,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.152.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
 ```
@@ -156,7 +156,7 @@ from agent_trace import trace_tool, start_session, end_session
 
 Traces stay local in `.agent-traces/`, with secret redaction on by default ([security](docs/security.md)). Anonymous CLI telemetry is on after a [one-time notice](docs/telemetry.md#when-sending-starts) and off in CI and test environments. It never sends prompts, arguments, paths, repository data, or trace contents. Turn it off with `agent-strace telemetry disable` or `DO_NOT_TRACK=1`.
 
-[`agent-strace login`](docs/commands.md#login) saves this machine's key for a collector you name, and `logout` removes it. No command uploads sessions with it yet.
+[`agent-strace login`](docs/commands.md#login) saves this machine's key for a collector you name, [`push`](docs/commands.md#push) uploads sessions to it without their content and confirms them by count, and `logout` removes the key.
 
 For a GitHub Agentic Workflows run, [`agent-strace import --grade-firewall aw_session.jsonl`](docs/gh-aw.md#grade-firewall-evidence-locally) checks token coverage and network denials locally without storing the trace or sending telemetry.
 

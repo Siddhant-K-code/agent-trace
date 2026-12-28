@@ -64,6 +64,7 @@ from .rbac import cmd_rbac
 from .iac import cmd_apply, cmd_config_diff
 from .sso import cmd_auth
 from .login import cmd_login, cmd_logout
+from .push import cmd_push
 from .baseline import _mean, cmd_baseline
 from .compliance import (
     _parse_time_bound,
@@ -2833,7 +2834,7 @@ JOB_SENTENCE = (
 # The commands `agent-strace --help` lists, in groups.
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Review an agent pull request", ("review", "share", "cognitive-debt")),
-    ("Capture sessions", ("setup", "health", "import", "login", "logout")),
+    ("Capture sessions", ("setup", "health", "import", "login", "logout", "push")),
     ("Look at a session", ("list", "replay", "explain")),
     ("Other", ("mcp", "telemetry", "labs")),
 )
@@ -3469,8 +3470,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
     p_audit.add_argument("--verify-chain", dest="verify_chain", action="store_true",
                          help="verify SHA-256 hash chain integrity before policy audit")
-    p_audit.add_argument("--policy", default=".agent-scope.json",
-                         help="path to policy file (default: .agent-scope.json)")
+    # None tells a given --policy, which must name a usable file, from the
+    # default .agent-scope.json, which may be missing.
+    p_audit.add_argument("--policy", default=None,
+                         help="path to policy file (default: .agent-scope.json); "
+                              "a given file that is missing or not a JSON object exits 2")
 
     # verify
     p_verify = sub.add_parser("verify", help="verify session or exported trace integrity")
@@ -3791,7 +3795,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="context fill ratio for compaction checkpoints (default: 0.80)",
     )
     p_watch.add_argument("--policy", metavar="POLICY_FILE",
-                         help="path to scope policy file (default: .agent-scope.json)")
+                         help="path to scope policy file (default: .agent-scope.json); "
+                              "a given file that is missing or not a JSON object exits 2")
     p_watch.add_argument("--rules", metavar="FILE_OR_BUILTINS",
                          help="JSON or YAML rules file for rule-based kill switch (nanny mode), "
                               "or comma-separated built-in rules (mcp-poisoning, loop[:N[/W]], "
@@ -4021,8 +4026,9 @@ def build_parser() -> argparse.ArgumentParser:
         "backtest", help="simulate a policy against historical sessions"
     )
     p_policy_backtest.add_argument(
-        "--policy", default=".agent-scope.json",
-        help="policy file (default: .agent-scope.json)",
+        "--policy", default=None,
+        help="policy file (default: .agent-scope.json); "
+             "a given file that is missing or not a JSON object exits 2",
     )
     p_policy_backtest.add_argument(
         "--days", type=int, default=30, help="history window in days (default: 30)"
@@ -4052,8 +4058,9 @@ def build_parser() -> argparse.ArgumentParser:
         "coverage", help="measure explicit-rule coverage over historical sessions"
     )
     p_policy_coverage.add_argument(
-        "--policy", default=".agent-scope.json",
-        help="policy file (default: .agent-scope.json)",
+        "--policy", default=None,
+        help="policy file (default: .agent-scope.json); "
+             "a given file that is missing or not a JSON object exits 2",
     )
     p_policy_coverage.add_argument(
         "--days", type=int, default=30, help="history window in days (default: 30)"
@@ -4269,6 +4276,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("logout", help="remove this machine's saved collector key")
 
+    # push (upload sessions with this machine's collector key)
+    p_push = sub.add_parser(
+        "push", help="upload sessions to the collector this machine is signed in to",
+    )
+    p_push.add_argument(
+        "--endpoint", metavar="URL", default=None,
+        help="collector base URL to push to; it must be the one login saved the key for "
+             "(default: AGENT_STRACE_PUSH_ENDPOINT, push.endpoint in .agent-strace.yaml, "
+             "then push.json)",
+    )
+    p_push.add_argument(
+        "--dry-run", action="store_true",
+        help="print what would be sent, and send nothing",
+    )
+    p_push.add_argument(
+        "--show", action="store_true",
+        help="with --dry-run, also print each body and event line that would be sent",
+    )
+
     # auth (SSO login/logout/status)
     p_auth = sub.add_parser("auth", help="authenticate with a hosted collector via SSO")
     auth_sub = p_auth.add_subparsers(dest="auth_cmd")
@@ -4349,7 +4375,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_compliance_report.add_argument(
         "--policy", metavar="FILE",
-        help="evaluate a local policy retrospectively (never historical authorization)",
+        help="evaluate a local policy retrospectively (never historical authorization); "
+             "a file that is missing or not a JSON object exits 2",
     )
     p_compliance_report.add_argument(
         "--rescan", nargs="?", const="installed", metavar="INSTALLED_OR_FILE",
@@ -5182,6 +5209,7 @@ def main() -> None:
         "auth": cmd_auth,
         "login": cmd_login,
         "logout": cmd_logout,
+        "push": cmd_push,
         "optimize": cmd_optimize,
         "oncall": cmd_oncall,
         "freshness": cmd_freshness,

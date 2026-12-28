@@ -201,7 +201,8 @@ class TestReports(unittest.TestCase):
         result = _ev(EventType.TOOL_RESULT)
         result.data = "text"
         self._save(_start(), _call("Write", file_path="x.sh"), result, _bash("sh x.sh"))
-        args = argparse.Namespace(session_id="s", trace_dir=self.store.base_dir, policy="missing.json")
+        # No --policy: a missing default policy file means no policy.
+        args = argparse.Namespace(session_id="s", trace_dir=self.store.base_dir, policy=None)
         err = io.StringIO()
         # format_audit writes to the stdout it was defined with.
         with mock.patch("agent_trace.audit.format_audit") as show, contextlib.redirect_stderr(err):

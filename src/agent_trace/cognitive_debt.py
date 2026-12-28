@@ -39,6 +39,7 @@ from .event_data import (
     require_object_event_data,
     tool_arguments,
 )
+from .fileutil import split_lf_lines
 from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_text, usable_time
 from .pairing import pair_tool_events
@@ -669,7 +670,7 @@ def _diff_added_lines(text: str) -> int:
     """Return the added lines in a unified diff, without ``+++`` file headers."""
     added = 0
     previous = ""
-    for line in text.splitlines():
+    for line in split_lf_lines(text):
         if line.startswith("+") and not (line.startswith("+++") and previous.startswith("---")):
             added += 1
         previous = line
@@ -684,7 +685,7 @@ def _patch_sections(text: str) -> list[tuple[str, int, bool]]:
     """
     sections: list[list[Any]] = []
     current: list[Any] | None = None
-    for line in text.splitlines():
+    for line in split_lf_lines(text):
         match = _PATCH_SECTION.match(line)
         if match:
             kind, path = match.group(1), match.group(2).strip()

@@ -34,6 +34,16 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertIn("agent-strace-interoperability-v1.zip", workflow)
         self.assertIn("src/agent_trace/corpus/v1", workflow)
 
+    def test_core_release_runs_one_at_a_time(self):
+        workflow = (WORKFLOWS / "release.yml").read_text()
+        top = workflow.partition("\njobs:\n")[0]
+        # One group for every run, never cancelled: a second push waits, then
+        # finds the release the first run created and skips.
+        self.assertIn(
+            "\nconcurrency:\n  group: ${{ github.workflow }}\n  cancel-in-progress: false\n",
+            top,
+        )
+
     def test_action_and_component_pins_match_package_version(self):
         from agent_trace import __version__
 
@@ -244,6 +254,37 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertIn("language: [actions, javascript-typescript, python]", workflow)
         self.assertIn("build-mode: none", workflow)
 
+    def test_pull_request_runs_skip_drafts_and_cancel_superseded_commits(self):
+        skip = "    if: github.event_name != 'pull_request' || !github.event.pull_request.draft\n"
+        for name, jobs in (
+            ("test.yml", ("test", "lint", "windows", "action-install", "vscode-extension")),
+            ("codeql.yml", ("analyze",)),
+        ):
+            workflow = (WORKFLOWS / name).read_text()
+            triggers = workflow.split("\non:\n", 1)[1].split("\njobs:\n", 1)[0]
+            with self.subTest(workflow=name):
+                self.assertIn(
+                    "    types: [opened, synchronize, reopened, ready_for_review]\n", triggers
+                )
+                # A run on main or on a schedule has a group of its own, so it
+                # is never cancelled or replaced while it waits.
+                self.assertIn(
+                    "  group: ${{ github.workflow }}-"
+                    "${{ github.event.pull_request.number || github.run_id }}\n",
+                    triggers,
+                )
+                self.assertIn(
+                    "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
+                    triggers,
+                )
+            parts = re.split(r"\n  ([\w-]+):\n", "\n" + workflow.partition("\njobs:\n")[2])
+            sections = dict(zip(parts[1::2], parts[2::2]))
+            # A new job has to skip drafts too, or this list has to change.
+            self.assertEqual(sorted(sections), sorted(jobs))
+            for job in jobs:
+                with self.subTest(workflow=name, job=job):
+                    self.assertIn(skip, sections[job])
+
     def test_capture_matrix_freshness_runs_only_on_schedule_or_dispatch(self):
         workflow = (WORKFLOWS / "capture-matrix-freshness.yml").read_text()
         triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
@@ -372,6 +413,8 @@ class TestReleaseWorkflows(unittest.TestCase):
             "tests.test_server.TestDuplicateSafeEvents",
             "tests.test_code_state",
             "tests.test_login.TestNotARegularFile",
+            # push's ledger lock, atomic writes and the reset proxy.
+            "tests.test_push",
         ):
             self.assertIn(target, windows_job)
         self.assertIn("persist-credentials: false", windows_job)

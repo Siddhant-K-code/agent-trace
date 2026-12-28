@@ -540,7 +540,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.151.0
+  - uses: Siddhant-K-code/agent-trace@v0.152.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -1238,8 +1238,8 @@ agent-strace login --endpoint URL [--machine-name NAME] [--yes]
 agent-strace login --status
 ```
 Sign this machine in to a collector and save its key in
-`~/.agent-strace/push.json`. No command uploads sessions with this key yet:
-only `login` and `logout` read `push.json`. The hooks send events to a
+`~/.agent-strace/push.json`. [`push`](#push) uploads sessions with this key,
+from the projects left on, when you run it. The hooks send events to a
 collector only when `AGENT_STRACE_ENDPOINT` is set, with
 `AGENT_STRACE_AUTH_KEY`, as before. `--endpoint` is required, except with
 `--status`, since `login` has no default collector.
@@ -1259,7 +1259,23 @@ collector only when `AGENT_STRACE_ENDPOINT` is set, with
    back `interval`. It stops before a wait that would end after the code
    expires.
 3. It stops when the code expires, when the user denies it on the
-   collector's page, on any other error, or on Ctrl-C.
+   collector's page, on any other error, or on Ctrl-C. When the code runs
+   out, or the collector answers `expired_token`, what `login` says depends
+   on the polls before it:
+
+    - **May have spent the code:** a poll that timed out or lost its
+      connection after it was sent, or got a 500, 502, 503 or 504. The
+      collector can give the key for an approval and its answer still be
+      lost.
+    - **Cannot have spent it:** a poll that never reached the collector,
+      such as one whose connection was refused, or that got a 429.
+    - **What `login` says:** after a poll that may have spent the code, and
+      before the next `authorization_pending` or `slow_down`, that the
+      sign-in may have been approved and its answer lost. After such a poll
+      and a later pending answer, `the code expired or was already used`,
+      since a poll that timed out can still be served after it. Without such
+      a poll, `the code expired or was already used` for `expired_token`, and
+      `the code expired before it was approved` when the code runs out.
 
 A collector that answers `POST /auth/device` with 401, 404, 405 or 501 does
 not offer sign-in. `agent-strace server` has none: it answers 401 when it has
@@ -1268,7 +1284,12 @@ a key and 404 when it has none. `login` then asks for a key, such as one from
 501 it shows the status and says to give a key if the collector needs one,
 since `agent-strace server` without a key accepts any key. `--key-stdin`
 reads the key from standard input instead and skips sign-in. A key is never
-taken as a flag value, which would leave it in the shell history.
+taken as a flag value, which would leave it in the shell history. A typed or
+piped key is 16 to 4096 printable ASCII characters without spaces: `push`
+does not send a shorter one, so `login` does not save one, and says to get a
+longer key from the collector. A key from sign-in shorter than 16 characters
+stops `login` the same way: it saves nothing, and says the collector may
+have made a key.
 
 `login` then checks the key once with `GET /sessions`, and stops with the
 collector's answer if it is not `200`. Those are the only requests it makes.
@@ -1293,7 +1314,11 @@ list as shown.
 it stops early, nothing is saved. When sign-in made a key that `login` did
 not save, `login` says so: the key works at the collector until it is revoked
 there, unless the key check refused it. When the collector's key answer
-cannot be used, `login` says the collector may have made a key.
+cannot be used, one over 64 KiB included, or a poll the collector may have
+served got no answer `login` could read (as in step 3, a bad status line, a
+500, 502, 503 or 504 over 64 KiB, or Ctrl-C while a poll is in flight, after
+its connection opened), `login` says the collector may have made a key,
+whatever stops it then, Ctrl-C included, unless the user denied the sign-in.
 
 This machine has one key. When `push.json` already has one, or cannot be
 read, `login` asks before it replaces it, before it sends any request;
@@ -1315,6 +1340,10 @@ Logged in: this machine has the key key-4f1a9c for https://collector.example.com
 
 Without a saved key it prints `Not logged in: this machine has no saved key.`
 It never prints the key, sends no request, takes no lock and creates nothing.
+A saved key shorter than 16 characters, which an older `login` saved but
+`push` does not send, gets a second line: `The key is shorter than 16
+characters, which push does not send; get a longer key from the collector,
+then run agent-strace login again.`
 `logout` and the question about a saved key name the endpoint and `key_id` by
 the same rules.
 
@@ -1378,6 +1407,9 @@ choices, and says `It was not a usable key, so there is nothing to revoke.`
 | `saved_at` | When `login` saved the file, in Unix seconds |
 | `projects` | Each project directory `login` has listed, with `upload` set to `false` when the user turned it off and `true` otherwise. A directory that is not in `projects` was never listed, so the user has made no choice for it |
 
+[push-files.md](push-files.md) has this format for other clients, with how
+`push` reads it.
+
 The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`;
 an existing directory that others can read is set to `0700`. The file is
 written to a temporary file with mode `0600` and renamed over `push.json`.
@@ -1404,6 +1436,357 @@ nothing to revoke. A `push.json` that cannot be read is removed. Without a
 `Not logged in: this machine has no saved key.` and exits 0. It exits 1 when
 `~/.agent-strace` cannot be read, or `push.json` is locked, a symlink or not
 a regular file, or cannot be written or removed.
+
+### `push`
+```
+agent-strace push [--endpoint URL] [--dry-run [--show]]
+```
+Upload the sessions of the trace store (`--trace-dir`, see
+[Global options](#global-options)) to the collector this machine signed in
+to with [`login`](#login), and confirm each one by count. `push` runs once,
+when you run it.
+
+**Which sessions.** A session goes when its project is on in `push.json`. A
+project is the working directory the session recorded, as `login` lists it.
+A project turned off at `login`, or one that `login` has not listed, such as
+one with no session in the 30 days before `login`, sends nothing; `push`
+says how many sessions it left out for each reason. To choose for a project
+`login` has not listed, run `login` again. A project whose `upload` in
+`push.json` is neither `true` nor `false` sends nothing either, and is
+counted apart.
+
+**What is sent: the metadata tier.** Exactly this, and the two fields
+`push` adds below:
+
+- Of each session, for `POST /sessions`: `session_id`, `started_at`,
+  `ended_at`, `agent_name`, `tool_calls`, `llm_requests`, `errors`,
+  `total_tokens`, `total_duration_ms`, `parent_session_id`,
+  `parent_event_id`, `depth`, `trace_id`, `parent_span_id`, `trace_flags`,
+  `redacted`, `tenant_id` and `conversation_id`, as recorded, when each has
+  its own type: a string for the IDs, `agent_name`, `tenant_id` and
+  `trace_flags`, a whole number for the counts and `depth`, `true` or `false`
+  for `redacted`, and a finite number of 0 or more for the times and the
+  duration. A value of another type, NaN, an infinity or a negative number
+  is left out. A text field goes only when
+  `meta.json` holds that string as written: an object, a list, a number or
+  a bool there is left out, even under `parent_session_id`, which the store
+  reads as text. Event lines name the session's `tenant_id` only when the
+  session body does. In
+  `attribution`, `agent_provider` and `agent_version` go as recorded when
+  they are strings, and every other value goes by the rule below: the working
+  directory, the OS user and the git author become `[OMITTED]`, and a number
+  such as a process ID goes as recorded, with NaN or an infinity as `null`.
+  `command`, `tickets`, `team`,
+  `workspace_id` and fields this version does not know are left out.
+- Of each event, for `POST /events`: `event_type`, `timestamp`, `event_id`,
+  `parent_id`, `duration_ms` and `redacted`, the session's `session_id` and
+  `tenant_id`, and `seq`. In `data`, these keys go as recorded, as with
+  `hook --metadata-only`: `mode`, `provider`, `source`, `model`,
+  `permission_mode`, `redaction`, `tool_name`, `tool_use_id`, `turn_id`,
+  `hook_event`, `hook_event_name`, `stop_reason`, `reason`, `status`,
+  `duration_ms`, `agent_id`, `agent_type`, `agent_name`, `child_session_id`,
+  `child_link`, `token_usage`, `input_tokens`, `output_tokens` and
+  `total_tokens`, with `capture: "metadata-only"` added. Of those, `source`,
+  `reason`, `stop_reason` and `status` go only as a short label: up to 64
+  letters, digits, `_`, `.`, `:` or `-`, such as `end_turn`, or
+  `no session-start`. Other text there becomes `[OMITTED]`, so an imported
+  session's transcript path stays here, and a `decision` event's `reason`,
+  the words given to `log_decision`, goes as `[OMITTED]` even when it is one
+  word.
+  One of these keys that holds an object sends its key names, with each value
+  by the rule below, and one that holds a list sends it empty, so no text
+  below a kept key leaves. Every value in `read`
+  and in each `hook_config` file goes by the rule below, so `read` keeps its
+  numbers and the `summary` flag, and a hook settings file keeps whether an
+  agent-strace hook is in it. `read.sha256` is left out, since a hash can
+  confirm a guessed file, and so is `prev_hash`, since the collector chains the
+  lines it stores, and any event field this version does not know.
+- The rule for every other value: a number, `true`, `false` or `null` goes as
+  recorded; a string becomes `[OMITTED]`, and an empty one stays empty; an
+  object keeps only its key names, each with `[OMITTED]`; a list becomes
+  empty.
+
+`push` adds `upload_tier: "metadata"` to the session, and `local_chain_ok`, the
+result of [`verify`](#verify) on the full lines of `events.ndjson` as `push`
+read them, when it read at least one event line and knows of no streamed
+lines at the collector for the session (see below, and
+[Session fields](collector-contract.md#session-fields)). `true` goes only in
+a run whose counts read first found no event of the session, or no such
+session: counts with events there cannot tell a line the collector lost, or
+a gap in the file's `seq`, from a line the hooks streamed, and a run that
+goes on from confirmed lines reads no counts first. `false` goes whenever
+`push` knows of no streamed line. Leaving the field out does not clear a
+value the collector stored before. Nothing in the trace
+store changes: `push` reads it and writes only its own ledger.
+
+**How.** For each session, `push`:
+
+1. sends `POST /sessions` with the metadata, when there are lines to send;
+2. sends `POST /events` with the lines after the last confirmed `seq`, in
+   batches of at most 500 lines and 1 MB (1,000,000 bytes); a longer line
+   goes alone. Each line carries `seq`, its line number in `events.ndjson`, so
+   the collector stores it once however often it is sent;
+3. sends `POST /sessions` again with the metadata, the last request that
+   changes the session;
+4. reads `GET /sessions/<id>`, and marks the session `uploaded` in the ledger
+   only when `event_count` and `max_seq` equal the local file's.
+
+A session starts with `GET /sessions/<id>` when it has no event lines here,
+or when the ledger has confirmed no line of it and has no `streamed_count` for
+it: a new session, or one whose runs all failed. A line with a `seq` is
+stored once, so when the collector has more events than its `max_seq`, at
+least the difference have no `seq`, as the hooks stream them. For a session
+with event lines here, its bodies then leave `local_chain_ok` out (see
+below). For one with none, when no event there has a `seq` (a `max_seq` of
+`0`), the hooks streamed them all, and `push` posts nothing. A 404, or other
+counts, lead to the steps above. Any other answer fails the session, or
+stops the run, as it would for the other requests, before anything is
+posted.
+
+Before the first batch of a run, `push` reads `GET /sessions/<id>`, unless a
+read first in that run already showed the counts, and stops when the
+collector does not report `event_count` and `max_seq`: such a
+collector predates storing each (`session_id`, `seq`) once, so a batch sent
+again could be stored twice. A session that is uploaded, with no new line
+and the same metadata, sends nothing. While its `events.ndjson` keeps the size
+the ledger confirmed and its metadata is unchanged, `push` does not read the
+file again: the hooks only append to it. `push` reads one session at a time.
+
+Only full lines go: bytes after the last line break, such as a line a hook
+is still writing, wait for the next run. A blank line keeps its number. A
+session with a line that is not an event `push` can read, that names another
+session, that has no usable timestamp, or whose `event_id` is missing, empty
+or not a string is not sent, and `push` names the line. Nor is a session
+whose `tenant_id`, as written, is one a receiver may refuse under the
+[contract](collector-contract.md#bodies-and-lines-a-receiver-may-refuse):
+more than 256 code points, one with a control character (category Cc), or
+only white space. `push` sends nothing of such a session, so no collector
+refuses it; each run names it with the reason (`not sent: ...`) and exits 1
+until the file is fixed. The ledger, `push-ledger.json` in the trace store,
+keeps the confirmed `seq` for each endpoint and session;
+[push-files.md](push-files.md) has its format.
+
+**Retries.**
+
+- A 429 or 503 makes the run wait as long as `Retry-After`, or the error's
+  `retry_after`, says, and never counts as a failure. Without either, the
+  wait doubles from 1 s to at most 60 s, and starts again from 1 s after any
+  other answer. A wait of more than 300 s, or more than 900 s of waiting in
+  one run, backoff included, stops the run. Nothing is lost: the next run goes
+  on from the ledger.
+- A refused, dropped or timed-out connection, a cut TLS connection, or a 500,
+  502 or 504, is tried
+  5 times in all, waiting about 1, 2, 4 and 8 s between tries (half to all of
+  each, at random). Then a collector that cannot be reached stops the run,
+  and a 5xx answer fails that session only.
+- A reset or cut connection on a `POST /events` of two or more lines, or a 413,
+  splits the batch in two halves and sends each at once. Python's HTTP client
+  sends the whole body before it reads the answer, so a collector that
+  refuses a body over its limit can look like a reset instead of a 413. A
+  one-line batch that gets a reset is sent once more; a second reset, or a
+  413, fails that session.
+- Lines refused with `internal_error` are sent again alone, with the same
+  backoff. Any other [refusal code](collector-contract.md#refusal-codes), or a
+  refusal the answer does not list, fails the session: that line is not
+  stored, so the counts could not match.
+- A 401 stops the run: run `login` again. So do a redirect, which is not
+  followed, a 404 to a `POST`, and a 405 or 501 to any request.
+- A 403 (`forbidden`, "the key cannot do this") fails only that session,
+  such as one a collector does not take for this key's tier, and logging in
+  again would not change it. `push` names it (`not uploaded: the collector
+  refused this session for this key: ...`), does not send it again in that
+  run, and goes on with the next session. The ledger keeps the 403's code,
+  such as `forbidden` or `quota_exceeded`. The run ends with `The collector
+  answered HTTP 403 to every session in this run, so this machine's key may
+  not be allowed to send to it.` only when at least one session got a 403,
+  every session `push` tried to send got one, and no session was uploaded,
+  up to date, streamed (see below), left out (in a project not turned on in
+  `push.json`, one `push` cannot read, or one the collector contract says a
+  client does not send, such as one whose ID or `tenant_id` the contract
+  does not accept) or held back (sent with another tier, or with metadata
+  rules this version does not use).
+
+One session that fails does not stop the others. A failed session stays
+`sending` in the ledger with its error code, and the next run sends it again.
+
+**When the collector lost a session.** `push` reads the collector's counts
+only for a session it sends: one with new lines or new metadata. When the
+collector then has fewer events, or a lower `max_seq`, than the local file,
+the ledger forgets what it confirmed, and the next run sends the whole
+session. An uploaded session that has not changed is not checked again, so a
+collector that lost it gets it back only once it changes. To send every
+session again, delete `push-ledger.json` in the trace store: the collector
+stores each (`session_id`, `seq`) once, so nothing is stored twice.
+
+**When the metadata rules change.** The ledger records the version of the
+rules each session went with. After an upgrade that changes them, an
+uploaded session with no new lines stays up to date. A session's new lines go
+with the new rules: the collector keeps the first copy of each `seq`, so the
+lines it has cannot be replaced. The ledger's `earlier_rules` records up to
+which `seq` the earlier version went. A session sent with rules newer than
+this version, or with a version it does not know, gets no new lines. The
+same holds for a session the ledger says went with another tier: up to date
+while it has no new lines, and then not sent.
+
+The ledger records what `push` confirmed. Lines that a run sent but did not
+confirm, because it failed or was stopped, may be stored under that run's
+rules, whatever `sanitizer_version` and `earlier_rules` say.
+
+**Endpoint.** The first of these wins: `--endpoint`, then
+`AGENT_STRACE_PUSH_ENDPOINT`, then `push.endpoint` in the config file of the
+current directory, then `push.json`. There is no built-in default. `push`
+sends the key only to the endpoint `login` saved it for: when the first
+endpoint found is another one, `push` stops before any request and names
+both. So a project can set its collector, and a `push` run in its directory
+never sends to another one, unless `--endpoint` or
+`AGENT_STRACE_PUSH_ENDPOINT` names the endpoint, since those come first:
+
+```yaml
+# .agent-strace.yaml (or .agent-strace.yml, or "push" in .agent-strace.json)
+push:
+  endpoint: https://collector.example.com
+```
+
+`push` reads only the config file of the directory it runs in, once per run,
+not one in each session's project, and only when neither `--endpoint` nor
+`AGENT_STRACE_PUSH_ENDPOINT` is set. A config file there that it cannot read
+stops it before any request, since it could name another collector. So does
+one that is not valid JSON, or whose `push` is not an object (JSON) or a
+block of `key: value` lines with the URL on the `endpoint:` line (YAML),
+and a YAML file with an explicit `? key`. `push:` with nothing, `null`, `~`
+or `{}` after it names no endpoint.
+
+`push` reads `push.json` as `login --status` does: a symlinked
+`~/.agent-strace` or `push.json`, or a `push.json` that is not a regular
+file, such as a FIFO or a directory, stops it at once, with exit 1, and so
+does a saved endpoint that `login --endpoint` would not take, such as one
+over 2048 characters.
+
+`push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
+streaming. Hooks run with `--metadata-only` stream with these rules: see
+[`hook`](#hook). Without a key in `push.json`, `push` makes no network request, and a
+key shorter than 16 characters stops it the same way: `push` does not send
+one, so get a longer key from the collector, then run `login` again. Text from
+the collector that `push` shows is one line of at most 200 characters, with
+the key and any text in a key's shape as `[redacted]`, and `push` never
+prints the key. The ledger keeps a collector's error code only when it is a
+[public code](collector-contract.md#codes), and otherwise `http_<status>`. It never
+follows a redirect, sends `Agent-Strace-Contract: 1`, and uses no proxy for an
+`http` endpoint, as `login` does.
+
+`agent-strace server` stores the [contract session
+fields](collector-contract.md#what-agent-strace-server-implements) only when it
+creates a session, so it keeps `local_chain_ok` from the first upload.
+
+**After the hooks streamed a session.** Lines the hooks stream to the same
+collector with `AGENT_STRACE_ENDPOINT` have no `seq`, and a hook that streams
+writes no event lines, so `push` has none of them to send or to confirm the
+collector's copy by. For a session with no event lines here, `push` reads
+`GET /sessions/<id>` first. When the collector has events with a `max_seq` of
+`0`, `push` posts nothing: the hooks sent the session's metadata with its
+lines, and `push` cannot tell whether they ran with `--metadata-only`, so it
+does not post its own metadata, with `upload_tier: "metadata"`, over theirs.
+It names the session (`streamed, not confirmable: the collector has 8 events
+without seq, and this machine has none`) and counts it in the `Done:` line as
+streamed. It is not a failure. The ledger records it as `uploaded`, with the
+collector's count in `streamed_count`, so later runs send no request for it
+and count it as streamed again, until the metadata `push` sends for it
+changes or `events.ndjson` gains an event line. A change that adds neither
+sends nothing: a blank line in `events.ndjson`, or a field `push` leaves out,
+such as `command`, changing in `meta.json`. After a change that does, `push`
+reads its counts once more.
+
+While the ledger has `streamed_count` for a session, the collector holds
+lines this machine never had, so `push` posts the session's metadata without
+`local_chain_ok`. A session with local event lines that the collector also
+has streamed lines for is never confirmed: its count is higher, and it is not
+uploaded. When the counts at the end of a run have the local file's
+`max_seq` and at least `streamed_count` more events than the file, the
+streamed lines explain the difference, and the ledger sets `streamed_count`
+to the events beyond the file's: the count it had, or more, when lines were
+streamed since or hid in the file's `seq` gaps (see below). So later runs
+still leave `local_chain_ok` out, and check for lost lines against every
+streamed line those counts showed. A run in which a request fails keeps
+`streamed_count`, since `push` then has no counts to go by.
+
+The ledger gets `streamed_count` in two more ways:
+
+- The collector has lines without `seq` for a session the ledger has
+  confirmed no line of: the hooks streamed lines before this machine had
+  any, with no `push` in between, or after a run whose last `GET` failed,
+  or with an older `push` in between. When the counts read first show more
+  events than `max_seq`, every body of that run leaves `local_chain_ok` out,
+  and the ledger records the difference from that run, which a failed
+  request keeps. The difference is a lower bound: a file with blank lines
+  has gaps in its `seq`, and streamed lines can hide in them. Hidden lines
+  are learned at the end of a run whose counts have the file's `max_seq` and
+  more events than the file, at least `streamed_count` more when the ledger
+  has one: the ledger then records every event beyond the file's. When every
+  streamed line hides, the difference is 0 or less, so the counts read first
+  find none streamed. They find events, though, so that run still leaves a
+  passed `local_chain_ok` out.
+- A session already uploaded gains streamed lines. `push` reads no counts
+  before it sends such a session, so it cannot see them, and no run that
+  goes on from confirmed lines posts a passed `local_chain_ok`. A collector
+  that stores contract fields on update keeps the value it stored before.
+  When that run finds the file's `max_seq` and more events than the file,
+  the ledger records the difference as `streamed_count`, and later runs
+  leave `local_chain_ok` out whatever the chain result.
+
+`push` cannot tell how the hooks ran, so two cases mix the tiers:
+
+- When the hooks' first requests for a session were lost, such as with the
+  collector down when it started, the collector has no such session the
+  first time `push` sends it. `push` creates it with its own metadata, with
+  `upload_tier: "metadata"`, and the lines that hooks without
+  `--metadata-only` stream later land in that session.
+- A session that hooks without `--metadata-only` streamed, and that gains a
+  local event line, gets `push`'s metadata body, with
+  `upload_tier: "metadata"`, over the hooks' one: `push` posts a body for
+  every session with lines to send.
+
+When the collector then has fewer events than `streamed_count`, plus the
+lines `push` sent in that run, it lost lines the hooks streamed, or the
+session was deleted there. A collector stores every line it accepts, and
+deletes only whole sessions (see the [collector
+contract](collector-contract.md#delete-sessions)). `push` names the session
+(`not uploaded: the collector now has 2 events, fewer than the 3 streamed
+events it had; this machine has no copy of the streamed lines to send
+again`), and the run fails, as it does when a collector lost lines `push`
+confirmed. This machine has no copy to send. The ledger keeps, as
+`streamed_count`, the collector's count less the lines sent in that run, when
+that is above `0`: the streamed lines the collector still has. So later runs
+still leave `local_chain_ok` out and check for lost lines against that count,
+and a session with no event lines here is recorded as streamed with it. With
+none left, the next run goes by what the collector has then, and a session
+with no event lines here is uploaded with no events. Lines the hooks streamed
+in between count toward what the collector has, so a loss they make up for
+goes unseen.
+
+**`--dry-run`** prints the endpoint and where it came from, why a push would
+stop if it would, the tier, each session with the lines and bytes that would
+leave, the values left out or replaced by field, and the sessions left out.
+It sends nothing, writes nothing, and works without a key. `--show` also
+prints each `POST /sessions` body and `POST /events` line as it would be
+sent, on your own terminal. For a session `push` would read the counts for
+first, the dry run cannot know what the collector has for it, and shows the
+metadata `push` posts when it has no event of the session. For one with
+confirmed lines and no `streamed_count`, it shows the metadata without
+`local_chain_ok` unless the chain fails, as a run that goes on from those
+lines posts it.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--endpoint URL` | see above | The collector to push to. It must be the endpoint in `push.json`, in any spelling of it |
+| `--dry-run` | off | Print what would be sent, and send nothing |
+| `--show` | off | With `--dry-run`, also print each body and line that would be sent |
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every session that can go is uploaded, up to date or streamed, or the dry run printed |
+| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, another `push` running on the store, or a ledger of another version |
+| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or `--show` without `--dry-run` |
+| `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger |
 
 ---
 
@@ -1724,6 +2107,43 @@ line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
 `read.url` with `[OMITTED]`. Secret redaction is always on, whatever
 `AGENT_TRACE_NO_REDACT` says, and each event records `"capture": "metadata-only"`.
 `setup --managed` uses it. See [Platform-team install](platform-install.md#metadata-only-capture).
+
+With `AGENT_STRACE_ENDPOINT` set, a `--metadata-only` hook sends the collector
+what [`push`](#push) sends under its metadata tier, so a collector that checks
+the tier by `push`'s rules accepts what the hooks stream. The local
+`meta.json` is written as without a collector, and the hooks write no event
+lines, as with any collector.
+
+- Each event goes as `push`'s line for the line the hook would have written,
+  without `seq`, since it has no line number in a local file. So `read.sha256`
+  and `prev_hash` are left out, each `hook_config` file's `path` and `digest`
+  become `[OMITTED]`, `source`, `reason`, `stop_reason` and `status` go only
+  as a short label (a `decision` event's `reason` never), and a negative
+  `duration_ms` is left out. The line names
+  the session's `tenant_id` from `meta.json`, as `push`'s lines do.
+- The session metadata goes as `push`'s body, with `upload_tier: "metadata"`:
+  `command`, `tickets`, `team` and `workspace_id` are left out, and in
+  `attribution` only `agent_provider` and `agent_version` keep their text. It
+  has no `local_chain_ok`, since there is no local copy of the lines to verify.
+- An event or a session that `push` would not send is not sent, and the hook
+  prints `agent-strace: event not sent to the collector: <reason>` or
+  `agent-strace: session metadata not sent to the collector: <reason>` to
+  stderr. That is a session without a readable `meta.json`, with an ID
+  outside the [collector contract](collector-contract.md), or with a
+  `tenant_id` a receiver [may refuse](collector-contract.md#bodies-and-lines-a-receiver-may-refuse),
+  and an event with no usable timestamp or `event_id`, or that names another
+  session or another tenant than its session's, which the store would not
+  write. The hook still exits 0.
+- What goes is built from the local `meta.json`, so a hook that cannot write
+  the trace store sends nothing, and prints the reason to stderr. Earlier
+  versions still streamed most events in that case, such as each prompt and
+  tool call, and hooks without `--metadata-only` still do.
+
+A later `push` has none of a streamed session's lines to send: it names the
+session as streamed, and does not count it as a failure. See [`push`](#push).
+
+Without `--metadata-only`, the hooks send each event and the session metadata
+as recorded, after secret redaction unless it is turned off.
 
 `--code-state` on `pre-tool` records the git state of the code as `code_state`
 when the tool call runs a test or check that `review` recognizes. The hook that
@@ -3132,7 +3552,7 @@ such as `Write`, `Edit`, `MultiEdit` and `NotebookEdit`. Each file in an
 or no file operations gives a score of 1.0.
 
 Each allowed path covers itself and its descendants. Both `src` and `src/`
-allow `src/a.py` but exclude `src-old/a.py` and `src/../.env`. The scorer
+allow `src/a.py` but exclude `src-old/a.py` and `src/../a.py`. The scorer
 resolves relative paths on both sides against the session's
 `attribution.working_dir`. If that is missing or relative, it uses the `cwd`
 of the `session_start` event if absolute. It collapses `.`, `..` and repeated
@@ -3557,7 +3977,7 @@ Live session monitor with kill-switch rules.
 | `--on-death CMD` | Shell command that watch runs once, after it sends the agent `SIGTERM`, and only if it sent it: not on `--dry-run`, without `--agent-pid`, or when the signal could not be sent (see below). `{post_mortem_path}` is replaced with the path of the post-mortem JSON file, or with nothing if watch could not write it |
 | `--compaction-checkpoint` | Write a recovery checkpoint before context saturation |
 | `--checkpoint-at RATIO` | Context fill ratio that triggers a checkpoint (default: `0.80`). The limit is the one a request records in `context_window`, `context_window_tokens` or `max_context_tokens`, or else is found as for [`token-budget`](#token-budget). A model with no known limit uses 200,000 tokens |
-| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below |
+| `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below. A given file that is missing, can't be read or is not a JSON object exits 2, as does a pipe or other file that is not a regular file, since watch reads the policy again on each edit. One whose rules have the wrong shape exits 1. Both happen before watch starts; `--policy ''` keeps the default file, which may be missing |
 | `--rules FILE_OR_BUILTINS` | A JSON or YAML rules file (see **Rules file format** below), or comma-separated built-in rules such as `mcp-poisoning,loop:3/10,budget:5,timeout:30m,cognitive-debt:0.8` (see **Built-in rules** below). A value that names an existing file is a rules file. Watch refuses a value it cannot use, with one line and exit 1, before it reads the session or writes anything |
 | `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with no host, a bad port, spaces or control characters, or a user name or password. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
 | `--stream-otlp` | With `--stream-to`, POST OTLP/HTTP spans instead of NDJSON, as JSON unless `--protocol` says otherwise. Trailing slashes are dropped from the URL path and `/v1/traces` is appended unless the path already ends with it; the query is kept. Pass the collector base URL, such as `http://localhost:4318`. See [Live OTLP streaming](production.md#live-otlp-streaming) |
@@ -3856,9 +4276,14 @@ relative path is matched as stored. Watch never falls back to its own
 directory or to the `working_dir` saved in the session metadata: watch may
 run elsewhere, and a wrong base could kill the agent for a file it never
 touched. `file_path matches` and `--policy` test the resolved
-path and the path as stored. `files_modified` counts distinct resolved
-paths, so `/app/a.py` and `a.py` with cwd `/app` count once. A URI such as
-`file:///app/x` and a path that starts with `~` are matched as stored.
+path, the path as stored, and the stored path with its `.`, `..` and
+repeated slashes resolved as text; an `operation_rules` pattern tests a path
+the same way, and a command as stored. Like a deny rule in [`audit`](#audit),
+these tests also read a leading drive letter, `~` or `scheme://` start as an
+ordinary folder. `files_modified` counts distinct
+resolved paths, so `/app/a.py` and `a.py` with cwd `/app` count once. A URI
+such as `file:///app/x` and a path that starts with `~` are not joined to the
+cwd.
 
 A file whose name ends in `.json`, or whose first character other than
 whitespace is `{` or `[`, is read as JSON. Any other file is read as YAML,
@@ -4130,6 +4555,18 @@ for what counts as a change.
 does. If the chain is not intact, it prints the `verify` message, skips the
 policy audit and exits 1.
 
+A path's `.`, `..` and repeated slashes are resolved as text before a `files`
+rule or the sensitive-file check matches it, without reading the file system
+or following symlinks, so `src/lib/../a.py`, `src/./a.py` and `src//a.py` are
+all matched as `src/a.py`. An allow rule matches the resolved path. A deny rule
+or the sensitive-file check matches the path as written or resolved. A deny
+rule and the sensitive-file check also read a leading drive letter, `~` or
+`scheme://` start as an ordinary folder. A `--policy` file that is missing,
+can't be read or is not a JSON object is an error, and `audit` exits 2; one
+whose rules have the wrong shape, such as a string where a list of patterns
+belongs, exits 1, as in `policy backtest`. With no `--policy`, a missing
+`.agent-scope.json` still means no policy.
+
 **Policy file** (`.agent-scope.json`):
 ```json
 {
@@ -4245,7 +4682,7 @@ form remains an alias for `policy generate`.
 | `backtest` | Report per-rule matches and calls/sessions that would be blocked |
 | `diff OLD NEW` | Compare both policies over the identical history window |
 | `coverage` | Measure the fraction of tool calls matched by an explicit rule |
-| `--policy FILE` | Policy to evaluate (default: `.agent-scope.json`) |
+| `--policy FILE` | Policy to evaluate (default: `.agent-scope.json`). A given file that is missing, can't be read or is not a JSON object exits 2; a missing default file, or rules of the wrong shape, exit 1. Paths match as in [`audit`](#audit), with `.` and `..` resolved |
 | `--days N` | Evaluate sessions started in the last N days (default: `30`) |
 | `--show-sessions` | List session IDs containing calls that would be blocked |
 | `--show-uncovered` | List calls that did not match an explicit rule |
@@ -4720,7 +5157,7 @@ Assignments are stored in `rbac.json` in the global trace store (`--trace-dir`, 
 ```
 agent-strace apply [--config FILE] [--server URL] [--auth-key KEY] [--dry-run] [--dir DIR]
 ```
-Apply `.agent-strace.yaml` to the local store, or to a hosted collector with `--server URL` (authenticated with `--auth-key KEY`). A `--auth-key` with a character that is not printable ASCII, such as a newline, is refused before any request, also with `--dry-run`: `apply` prints `--auth-key holds a character that is not printable ASCII, such as a newline` on stderr and exits 1. The POSTs to `--server` do not follow redirects, so pass the final URL. The GET that lists the server's workspaces follows a redirect only to the same scheme, host and port. `apply` makes that GET only when the config declares a workspace with a name. If it fails, or its reply is not a list of workspaces with names, `apply` prints one `!` line, sends nothing else and exits 1, also with `--dry-run`. Use `--dry-run` to preview changes without writing. The local store is `--dir DIR` when given, else the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
+Apply `.agent-strace.yaml` to the local store, or to a hosted collector with `--server URL` (authenticated with `--auth-key KEY`). A `--auth-key` with a character that is not printable ASCII, such as a newline, is refused before any request, also with `--dry-run`: `apply` prints `--auth-key holds a character that is not printable ASCII, such as a newline` on stderr and exits 1. The POSTs to `--server` do not follow redirects, so pass the final URL. The GET that lists the server's workspaces follows a redirect only to the same scheme, host and port. `apply` makes that GET only when the config declares a workspace with a name. If it fails, or its reply is not a list of workspaces with names, `apply` prints one `!` line, sends nothing else and exits 1, also with `--dry-run`. In the config, `workspaces`, `identities`, `team_budgets` and `rbac` each hold a list of `- key: value` items. The dashes of a list share one column, which may be indented or level with the section key, and the other keys of an item start in the column of its first key. Any other line in these sections, such as a nested map or list, a key in another column or a tab indent, is refused, and so is a section key in quotes or with a value on its line, such as `rbac: []`: `apply` and `config-diff` print its line number on stderr, change nothing and exit 1. A config that is not UTF-8 is refused too. Other sections are skipped. A `#` starts a comment only at the start of a line or after a space; to keep such a `#`, quote the whole value. Escaped quotes are not supported. Use `--dry-run` to preview changes without writing. The local store is `--dir DIR` when given, else the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
 
 ### `config-diff`
 ```
@@ -4953,7 +5390,7 @@ framework sources, privacy behavior, and limitations.
 | `--until UTC` | Exclusive UTC timestamp/date; default is the fixed snapshot time |
 | `--format FORMAT` | `json` (authoritative), `sarif`, or `pdf`; default is `json` |
 | `--output FILE`, `-o FILE` | Atomically write a nonsymlinked private file with mode `0600`; required for PDF. A symlink in a parent directory must be [root-owned](#symlinked-parent-directories) |
-| `--policy FILE` | Evaluate a bounded local policy at report time; outcomes are `would_allow`/`would_deny`, never historical authorization |
+| `--policy FILE` | Evaluate a bounded local policy at report time; outcomes are `would_allow`/`would_deny`, never historical authorization. Paths match as in [`audit`](#audit), with `.` and `..` resolved. A file that is missing, can't be read or is not a valid JSON object exits 2 |
 | `--rescan [installed\|FILE]` | With no value or `installed`, explicitly reuse the installed manifest; a file selects a local versioned JSON manifest. Performs no network, CVE, or SBOM scan |
 
 PDF support is optional: `pip install 'agent-strace[pdf]'`.

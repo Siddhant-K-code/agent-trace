@@ -48,8 +48,8 @@ def esc(value: object) -> str:
     """
     return (
         html.escape(str(value))
-        .replace(" ", "&#8232;")
-        .replace(" ", "&#8233;")
+        .replace("\u2028", "&#8232;")
+        .replace("\u2029", "&#8233;")
     )
 
 

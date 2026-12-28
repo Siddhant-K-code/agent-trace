@@ -1,4 +1,4 @@
-"""Sensitive-file glob matching.
+"""Sensitive-file glob matching, and the path matching that policy rules use.
 
 Kept free of CLI imports so the hook fast path can use it.
 """
@@ -6,6 +6,8 @@ Kept free of CLI imports so the hook fast path can use it.
 from __future__ import annotations
 
 import fnmatch
+import posixpath
+import re
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -61,7 +63,9 @@ def _glob_match(path: str, patterns: list[str]) -> bool:
     Supports ``**`` as a recursive wildcard (matches zero or more path
     components) in addition to the standard fnmatch ``*`` and ``?``.
     Also matches against the bare filename so ``.env`` catches
-    ``config/.env``.
+    ``config/.env``. It matches the text as given: policy rules go through
+    :func:`allow_rule_matches` and :func:`deny_rule_matches`, which resolve
+    ``.`` and ``..`` first.
     """
     name = Path(path).name
     norm_path = path.replace("\\", "/")
@@ -113,8 +117,184 @@ def _match_parts(path_parts: list[str], pat_parts: list[str]) -> bool:
     return nxt[0]
 
 
+# ---------------------------------------------------------------------------
+# Resolving "." and ".." before a policy rule or a sensitive-file check
+# ---------------------------------------------------------------------------
+
+# A URI's scheme and host, such as "file://" or "file://host".
+_URI_ROOT_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+://[^/]*")
+_DRIVE_RE = re.compile(r"[A-Za-z]:")
+_WILDCARD_RE = re.compile(r"[*?[]")
+
+
+def _from_root(rest: str) -> str:
+    """Return *rest* normalized as a path from a root: ``/`` and its parts."""
+    return posixpath.normpath("/" + rest.lstrip("/"))
+
+
+def _below(rest: str) -> str:
+    """Return *rest* normalized as a path below a start that stays, or ""."""
+    rest = posixpath.normpath(rest) if rest else ""
+    return "" if rest == "." else rest
+
+
+def normalize_path(path: str) -> str:
+    r"""Return *path* with ``/`` for ``\`` and ``.``, ``..`` and repeated slashes collapsed.
+
+    It reads the text as ``posixpath.normpath`` does: it never reads the file
+    system and does not follow a symlink. The start of the path stays:
+
+    - a URI's scheme and host, such as ``file://``, and its path is read from the root;
+    - a drive letter, such as ``C:``;
+    - ``~`` or ``~user``, which a ``..`` does not remove;
+    - a leading ``//``, as in a UNC path such as ``//server/share``.
+
+    A ``..`` above ``/`` or above a drive's root is dropped, as the system
+    drops it. One at the start of a relative path, or right after ``~`` or a
+    drive with no slash, stays: the text does not say where it leads. A
+    trailing slash stays.
+    """
+    text = path.replace("\\", "/")
+    if not text:
+        return text
+    uri = _URI_ROOT_RE.match(text)
+    if uri:
+        rest = text[uri.end():]
+        result = uri.group() + (_from_root(rest) if rest else "")
+    elif _DRIVE_RE.match(text):
+        rest = text[2:]
+        result = text[:2] + (_from_root(rest) if rest.startswith("/") else _below(rest))
+    elif text.startswith("~"):
+        home, _, rest = text.partition("/")
+        rest = _below(rest)
+        result = f"{home}/{rest}" if rest else home
+    else:
+        # normpath keeps exactly two leading slashes and makes three or more one.
+        result = posixpath.normpath(text)
+    if text.endswith("/") and not result.endswith("/"):
+        result += "/"
+    return result
+
+
+def _unc_share_reading(text: str) -> str:
+    """Return a ``//server/share`` path with the share as its root, or "".
+
+    Windows reads a UNC path that way: a ``..`` does not leave the share.
+    """
+    if not text.startswith("//") or text.startswith("///"):
+        return ""
+    server, _, rest = text[2:].partition("/")
+    share, _, rest = rest.partition("/")
+    if server in ("", ".", "..") or share in ("", ".", ".."):
+        return ""
+    reading = f"//{server}/{share}" + (_from_root(rest) if rest else "")
+    if text.endswith("/") and not reading.endswith("/"):
+        reading += "/"
+    return reading
+
+
+def path_readings(path: str) -> list[str]:
+    """Return *path* as given and as each system reads it once ``.`` and ``..`` are resolved.
+
+    The first is *path*, the second :func:`normalize_path`. A path that
+    starts with ``//`` is also read with one leading slash, as macOS and
+    Linux read it, and a UNC path with ``//server/share`` as its root, as
+    Windows reads it. The path is also read with every part as an ordinary
+    name, as a tool that does not expand them reads a drive letter, ``~`` or
+    a ``scheme://`` start: a ``..`` can then leave that part. A deny rule or a
+    sensitive-file check matches the path when it matches any of them, so
+    resolving ``..`` never removes a match.
+    """
+    text = path.replace("\\", "/")
+    normalized = normalize_path(path)
+    readings = [path, normalized]
+    if normalized.startswith("//"):
+        readings += [normalized[1:], _unc_share_reading(text)]
+    plain = posixpath.normpath(text) if text else ""
+    if text.endswith("/") and not plain.endswith("/"):
+        plain += "/"
+    readings.append(plain)
+    return list(dict.fromkeys(reading for reading in readings if reading)) or [path]
+
+
+def _normalized_pattern(pattern: str) -> str:
+    """Return *pattern* as :func:`normalize_path` reads a path.
+
+    A pattern with a ``..`` after a part that holds ``*``, ``?`` or ``[``
+    only gets ``/`` for ``\\``: resolving that ``..`` would remove a wildcard.
+    """
+    text = pattern.replace("\\", "/")
+    wildcard = False
+    for part in text.split("/"):
+        if part == ".." and wildcard:
+            return text
+        wildcard = wildcard or bool(_WILDCARD_RE.search(part))
+    return normalize_path(text)
+
+
+def _leading_parents(normalized: str) -> tuple[str, int, str]:
+    """Split a normalized path into its start, the ``..`` parts after it, and the rest.
+
+    Only a relative path, a path below ``~`` and a drive with no slash can
+    start with ``..`` once normalized. The start is "", ``~/`` or ``C:``.
+    """
+    if normalized.startswith("~"):
+        home, slash, rest = normalized.partition("/")
+        start = home + slash
+    elif _DRIVE_RE.match(normalized) and normalized[2:3] != "/":
+        start, rest = normalized[:2], normalized[2:]
+    else:
+        start, rest = "", normalized
+    parts = rest.split("/")
+    count = 0
+    while count < len(parts) and parts[count] == "..":
+        count += 1
+    return start, count, "/".join(parts[count:])
+
+
+def allow_rule_matches(path: str, patterns: list[str]) -> bool:
+    """Return True when an allow rule in *patterns* admits *path*.
+
+    Only *path* as :func:`normalize_path` resolves it is matched, against each
+    pattern read the same way. A ``..`` that stays at the start, as in
+    ``../x`` or ``~/../x``, is matched only by the same ``..`` parts at the
+    start of a pattern, never by a wildcard or a bare file name. So a ``..``
+    only ever narrows what an allow rule admits.
+    """
+    normalized = normalize_path(path)
+    start, parents, rest = _leading_parents(normalized)
+    for pattern in patterns:
+        pat = _normalized_pattern(pattern)
+        if not parents:
+            if _glob_match(normalized, [pat]):
+                return True
+            continue
+        pat_start, pat_parents, pat_rest = _leading_parents(pat)
+        if (pat_start, pat_parents) == (start, parents) and _glob_match(rest, [pat_rest]):
+            return True
+    return False
+
+
+def deny_rule_matches(path: str, patterns: list[str]) -> bool:
+    """Return True when a deny rule in *patterns* matches *path*.
+
+    A rule matches when *path* or any of its :func:`path_readings` matches the
+    pattern as written or read as a path. So resolving ``.`` and ``..`` only
+    ever adds a match.
+    """
+    if not patterns:
+        return False
+    forms = list(dict.fromkeys(
+        form for pattern in patterns for form in (pattern, _normalized_pattern(pattern))
+    ))
+    return any(_glob_match(reading, forms) for reading in path_readings(path))
+
+
 def is_sensitive_path(path: str) -> bool:
-    """Return True when ``path`` matches a sensitive-file glob pattern."""
+    """Return True when ``path`` matches a sensitive-file glob pattern.
+
+    The path as given and each of its :func:`path_readings` are checked.
+    """
     return _matches_at_any_depth(path, SENSITIVE_PATTERNS)
 
 
@@ -126,8 +306,13 @@ def is_capture_config_path(path: str) -> bool:
 def is_capture_config_folder(path: str) -> bool:
     """Return True if path is a folder that holds files that control capture.
 
-    A ``*`` stands for one name, so a folder below it does not match.
+    A ``*`` stands for one name, so a folder below it does not match. The
+    path as given and each of its :func:`path_readings` are checked.
     """
+    return any(_is_capture_config_folder_text(reading) for reading in path_readings(path))
+
+
+def _is_capture_config_folder_text(path: str) -> bool:
     parts = path.replace("\\", "/").split("/")
     return any(
         len(parts) >= len(folder)
@@ -137,6 +322,10 @@ def is_capture_config_folder(path: str) -> bool:
 
 
 def _matches_at_any_depth(path: str, patterns: list[str]) -> bool:
+    return any(_text_matches_at_any_depth(reading, patterns) for reading in path_readings(path))
+
+
+def _text_matches_at_any_depth(path: str, patterns: list[str]) -> bool:
     if _glob_match(path, patterns):
         return True
     norm_path = path.replace("\\", "/")

@@ -7,10 +7,12 @@ Any language can implement it. Request and response fixtures in
 let you test an implementation (see [Conformance fixtures](#conformance-fixtures)).
 
 The clients are the `agent-strace hook` commands, the Python integrations,
-`watch --stream-to`, `org-report --endpoint` and `login`. See [server.md](server.md)
-for running `agent-strace server`, and
+`watch --stream-to`, `org-report --endpoint`, `login` and `push`. See [server.md](server.md)
+for running `agent-strace server`,
 [ADR-0018](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0018-collector-wire-contract.md)
-for why the contract looks like this.
+for why the contract looks like this, and [push-files.md](push-files.md) for
+the files `login` and `push` keep on the client: `push.json` and the upload
+ledger.
 
 "Must", "should" and "may" are used as in RFC 2119. A **receiver** is the
 collector that serves the contract. A **client** is a program that calls it.
@@ -43,11 +45,22 @@ This is contract version **1**.
   [GET /sessions/<id>/events](#get-sessionsevents) says what each stored
   line has, and [POST /events](#post-events) which lines are refused. A
   client sends `event_type`, `event_id` and `timestamp` on every line.
+- Version 1 may also require a receiver that stores a body or line that
+  repeats a name to read it back with one of its values, as
+  [GET /sessions/<id>](#get-sessions_1) and
+  [GET /sessions/<id>/events](#get-sessionsevents) say. RFC 8259 asks this
+  of the names in a JSON object, and I-JSON (RFC 7493) requires it of its
+  messages.
 
 ## Transport
 
 - HTTP/1.1 or HTTP/1.0 with JSON bodies in UTF-8 (ADR-0006: no gRPC). Use
   HTTPS for anything that is not loopback.
+- A session read names each member once in every object: the answers of
+  `GET /sessions` and `GET /sessions/<id>`, and every line of
+  `GET /sessions/<id>/events`. Every other JSON answer, error envelopes
+  included, should too
+  ([RFC 8259, section 4](https://www.rfc-editor.org/rfc/rfc8259#section-4)).
 - The client is given a base URL, such as `https://collector.example.com`, and
   appends the paths below to it. A receiver treats one trailing `/` on a path
   as absent.
@@ -233,7 +246,8 @@ Agent-Strace-Contract: 1
 ### GET /sessions
 
 Answers a JSON array with the metadata of every session the key can read. The
-order is not defined; sort on the client.
+order is not defined; sort on the client. Each session names each member once
+in every object, as in [GET /sessions/<id>](#get-sessions_1).
 
 ### GET /sessions/<id>
 
@@ -246,8 +260,14 @@ computes:
 | `max_seq` | Highest `seq` stored for the session, `0` when none has one |
 
 A client compares them with its local file to confirm an upload: when
-`event_count` and `max_seq` match what it sent, every line arrived once. A
+`event_count` and `max_seq` match what it sent, every line arrived once.
+[`agent-strace push`](commands.md#push) is the agent-strace client that
+uploads this way. A
 receiver ignores `event_count` and `max_seq` in a `POST /sessions` body.
+
+The answer names each member once in every object. A receiver that stores a
+body that repeats a name keeps one of its values (see
+[Bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse)).
 
 An unknown ID answers 404 `not_found`. Clients send full IDs. `agent-strace
 server` also accepts a unique ID prefix and answers 400 `invalid_request` for
@@ -495,9 +515,14 @@ The words above mean:
 - **Contract field:** a name in the manifest's `contract_fields`, the same
   list for a body and a line: the event and session metadata fields of
   [trace schema v1](trace-schema.md), the
-  [contract session fields](#session-fields), and `seq`. Names that only
-  answers carry, such as `event_count`, `status` or `device_code`, are not
-  on it.
+  [contract session fields](#session-fields), and `seq`. These are the
+  fields a receiver stores from a body or line. The list leaves out
+  `event_count` and `max_seq`, which `GET /sessions/<id>` computes and a
+  body cannot set, and the names of other requests and of answers, such as
+  `device_code` or `accepted`, which are not fields of a session or event.
+  The list is fixed for version 1: a field that version 1 gains later is
+  not on it, so a name that differs from that field only in case stays a
+  name the receiver does not know.
 - **Differs only in ASCII letter case:** the name is not a contract field,
   but is one once each ASCII letter `A` to `Z` in it is read as `a` to
   `z`. No other code point counts as another case of a letter. So
@@ -514,10 +539,11 @@ A refused body changes nothing: a refused create leaves no session, and a
 refused update leaves the session as it was. A refused line is not stored,
 and `refused` lists it with the code `invalid_event`; the other lines of
 its batch are stored or refused on their own. A receiver may instead store
-any of these, but each line it stores reads back with `event_type`,
-`event_id` and `timestamp` and with one value for each name, as
-[GET /sessions/<id>/events](#get-sessionsevents) says. So it fills in a
-missing `event_id` or `timestamp`, and keeps one value of a repeated name.
+any of these, but what it stores reads back with one value for each name,
+as [GET /sessions/<id>](#get-sessions_1) and
+[GET /sessions/<id>/events](#get-sessionsevents) say, and each line it
+stores also with `event_type`, `event_id` and `timestamp`. So it keeps one
+value of a repeated name, and fills in a missing `event_id` or `timestamp`.
 It has nothing to fill in for `event_type`, which is why a line without one
 is always refused. A name that differs from a contract field only in case
 is kept apart from that field, or dropped. Every other field a receiver
@@ -624,6 +650,12 @@ An error answer is JSON:
 | `request_id` | always | The response's `X-Request-Id` |
 | `retry_after` | with 429; with 503 when the receiver knows | Whole seconds to wait before retrying; the `Retry-After` header carries the same value |
 
+Like every JSON answer, the envelope should name each member once in every
+object (see [Transport](#transport)). Its members decide what a client does
+next: `code` says whether it retries (see [Codes](#codes)) and
+`retry_after` how long it waits. With either named twice, a client that
+keeps the first value would act differently from one that keeps the last.
+
 A receiver sends this envelope to a request with `Agent-Strace-Contract: 1`,
 except in a framing refusal from its HTTP stack (see [Transport](#transport)).
 Without that header a receiver may send the older body
@@ -684,7 +716,7 @@ lists them all in order and holds what a runner needs:
 | `refused_limit` | The most entries one `refused` list holds |
 | `capabilities` | Optional receiver behaviors a fixture can require, each with what it means |
 | `optional_refusals` | The [bodies and lines a receiver may refuse](#bodies-and-lines-a-receiver-may-refuse) or store, each with what it is |
-| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse), sorted: the names a case variant differs from |
+| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse), sorted and fixed for version 1: the names a case variant differs from |
 | `fixtures` | The fixture files that steps 1 to 5 below run |
 | `may_refuse_fixtures` | The fixture files with `may_refuse`, which need step 6 too. A runner without step 6 reads only `fixtures` |
 
@@ -756,6 +788,13 @@ To run a fixture:
     - `json` matches the body; `ndjson` matches the list of non-empty body
       lines, each parsed as JSON. Each line must also have `event_type`,
       `event_id` and `timestamp`, and name no member twice in any object.
+    - A `200` answer to `GET /sessions` or `GET /sessions/<id>`, with or
+      without one trailing `/`, is JSON that names no member twice in any
+      object, whether or not the step gives `json`. Any other
+      `application/json` answer that repeats a name, or is not JSON, gets a
+      warning, not a failure, though the step's other checks still apply.
+      So does a JSON answer to `GET /sessions/<id>/events`, which answers
+      NDJSON whose lines the check above covers.
     - With `"status_only": true`, check only `status` and skip steps 4 and 5. The
       step tests a framing error or a size limit that the receiver's HTTP
       stack may refuse in its own format (see [Transport](#transport)); a reply with the envelope
@@ -865,6 +904,31 @@ fixture sends and one that stores it:
 ```bash
 python -m unittest discover -s tests -p 'test_collector_contract.py' -v
 ```
+
+In this runner, a warning from step 3 above is a Python warning of class
+`ContractWarning`, a `UserWarning` defined in that file. Its text names the
+fixture, the step and the request, such as `get-session-not-found step 1:
+GET /sessions/contract-missing: a JSON answer repeats a name: ...`. By
+default a warning never fails a step, though the step's other checks still
+apply. The `agent-strace server` run records them, even where warnings are
+ignored, and fails if it gets one, since that server names each member once
+in every JSON answer. A run that does not record them shows them as Python
+shows any warning: unittest prints each one on stderr.
+
+To make them errors, put both `tests` and `src` on `PYTHONPATH`. Python
+reads `-W` before it adds site-packages to its path, so the class, and the
+`agent_trace` package it imports, must come from there, even after
+`pip install -e .`. A step then fails where its warning is raised, in the
+`agent-strace server` run too:
+
+```bash
+PYTHONPATH=tests:src python -W error::test_collector_contract.ContractWarning \
+  -m unittest discover -s tests -p 'test_collector_contract.py' -v
+```
+
+Without both on `PYTHONPATH`, Python prints `Invalid -W option ignored:
+invalid module name: 'test_collector_contract'`, and the warnings stay
+warnings.
 
 ## What agent-strace server implements
 

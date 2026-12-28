@@ -7,6 +7,13 @@ on:
 permissions:
   contents: read
 
+# Runs on main wait for each other, so a push that lands while a release is
+# being created finds that release and skips, rather than creating it twice
+# or at its own commit.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest

@@ -17,9 +17,9 @@ saves it in ``~/.agent-strace/push.json``. ``logout`` removes it.
   from the last 30 days, all on, and asks which to turn off. The key and the
   choices are written together, so a ``push.json`` with a key always has them.
 
-No command uploads sessions with this key yet, and nothing reads the project
-choices. The hooks send events to a collector only when AGENT_STRACE_ENDPOINT
-is set, with AGENT_STRACE_AUTH_KEY, as before.
+``agent-strace push`` (push.py) uploads the sessions of the projects left on
+with this key, when the user runs it. The hooks send events to a collector
+only when AGENT_STRACE_ENDPOINT is set, with AGENT_STRACE_AUTH_KEY, as before.
 """
 
 from __future__ import annotations
@@ -54,7 +54,23 @@ from .store import TraceStore, default_trace_dir
 # The notice login shows before the projects step. It is one constant, so
 # the text changes in one place.
 CONSENT_NOTICE = (
-    "No command uploads sessions with this key yet. This step records which projects may upload."
+    "agent-strace push uploads the sessions of the projects left on to this collector, "
+    "only when you run it. It sends each session's IDs (the conversation ID too), tenant, "
+    "times, counts, depth, trace flags, redaction flag, agent name, agent provider and version, "
+    "upload tier and whether its hash chain verifies, and each event's type, time, IDs, line "
+    "number, duration, redaction flag and the session's tenant, a capture: metadata-only "
+    "marker, and these data "
+    "fields as recorded: mode, provider, source, model, "
+    "permission_mode, redaction, tool_name, tool_use_id, turn_id, hook_event, hook_event_name, "
+    "stop_reason, reason, status, duration_ms, agent_id, agent_type, agent_name, "
+    "child_session_id, child_link, token_usage, input_tokens, output_tokens and total_tokens. "
+    "Of those, source, reason, stop_reason and status go only as a short label such as "
+    "end_turn, other text as [OMITTED], and a decision's reason as [OMITTED]; one that holds "
+    "an object sends its key names, with "
+    "each value by the rule below, and one that holds a list sends it empty. Anywhere else, a "
+    "number, true, false or null goes as recorded, text as [OMITTED], an object as its key "
+    "names and a list empty. The session's command, tickets, team and workspace stay here. "
+    "agent-strace push --dry-run --show prints what would be sent."
 )
 
 PUSH_FILE_NAME = "push.json"
@@ -88,9 +104,14 @@ ENDPOINT_LIMIT = 2048
 # What the user opens: printable ASCII without spaces.
 _URI = re.compile(r"[!-~]{1,2048}")
 _DEVICE_CODE = re.compile(r"[!-~]{1,4096}")
+# The shortest key login saves and push sends. The keys the device flow gives
+# (ast_...) are longer; a shorter one is too easy to guess.
+KEY_MIN_LENGTH = 16
 # A pasted key goes into the Authorization header, so it must be one header
-# token: printable ASCII without spaces.
-_PASTED_KEY = re.compile(r"[!-~]{1,4096}")
+# token: printable ASCII without spaces, at least KEY_MIN_LENGTH long, so it
+# and the short-key message use one minimum.
+_PASTED_KEY = re.compile(rf"[!-~]{{{KEY_MIN_LENGTH},4096}}")
+_PRINTABLE_TOKEN = re.compile(r"[!-~]+")
 # Text in the shape of a key the contract makes, which login never prints.
 _KEY_SHAPE = re.compile(r"ast_[A-Za-z0-9._~+/-]+")
 REDACTED = "[redacted]"
@@ -112,12 +133,27 @@ class _KeyRefused(LoginError):
     """The collector answered the key check with 401 or 403."""
 
 
-class _Unreachable(Exception):
-    """The request got no HTTP answer. ``retry`` tells whether to back off and try again."""
+class _AnswerTooLarge(LoginError):
+    """The collector's answer is over MAX_ANSWER_BYTES. ``status`` is its HTTP status."""
 
-    def __init__(self, detail: str, *, retry: bool) -> None:
+    def __init__(self, message: str, *, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class _Unreachable(Exception):
+    """The request got no HTTP answer.
+
+    ``retry`` tells whether to back off and try again. ``sent`` tells whether
+    the collector may have got the request: urllib wraps in URLError only
+    the errors from connecting and sending, so any other error came after
+    the request was sent.
+    """
+
+    def __init__(self, detail: str, *, retry: bool, sent: bool) -> None:
         super().__init__(detail)
         self.retry = retry
+        self.sent = sent
 
 
 # ---------------------------------------------------------------------------
@@ -415,9 +451,10 @@ class _Collector:
                 if status != 200 or read_success:
                     raw = response.read(MAX_ANSWER_BYTES + 1)
                     if len(raw) > MAX_ANSWER_BYTES:
-                        raise LoginError(
+                        raise _AnswerTooLarge(
                             f"the collector's answer to {method} {path} is over "
-                            f"{MAX_ANSWER_BYTES // 1024} KiB"
+                            f"{MAX_ANSWER_BYTES // 1024} KiB",
+                            status=status,
                         )
                     try:
                         answer.document = json.loads(raw.decode("utf-8"))
@@ -427,17 +464,17 @@ class _Collector:
         except LoginError:
             raise
         except TimeoutError:
-            raise _Unreachable("timed out", retry=True) from None
+            raise _Unreachable("timed out", retry=True, sent=True) from None
         except urllib.error.URLError as exc:
             # The reason can hold text the collector sent, such as a bad
             # status line.
             reason = exc.reason
             retry = isinstance(reason, (TimeoutError, ConnectionError))
-            raise _Unreachable(receiver_text(reason, secrets), retry=retry) from None
+            raise _Unreachable(receiver_text(reason, secrets), retry=retry, sent=False) from None
         except ConnectionError as exc:
-            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=True) from None
+            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=True, sent=True) from None
         except (http.client.HTTPException, OSError) as exc:
-            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=False) from None
+            raise _Unreachable(receiver_text(exc, secrets) or type(exc).__name__, retry=False, sent=True) from None
 
 
 # ---------------------------------------------------------------------------
@@ -539,6 +576,10 @@ def _key_answer(answer: _Answer) -> tuple[str, str]:
     key = document.get("access_token")
     if not isinstance(key, str) or not _SIGN_IN_KEY.fullmatch(key):
         raise LoginError("the collector's key answer has no usable access_token")
+    if len(key) < KEY_MIN_LENGTH:
+        raise LoginError(
+            f"the collector's key is shorter than {KEY_MIN_LENGTH} characters, which push does not send"
+        )
     token_type = document.get("token_type")
     if not isinstance(token_type, str) or token_type.lower() != "bearer":
         raise LoginError("the collector's key answer is not a Bearer key")
@@ -562,8 +603,44 @@ class Clock:
     monotonic: Callable[[], float] = time.monotonic
 
 
+# http.client resolves the name, connects, does the TLS handshake and sets up
+# a proxy tunnel in connect, before it sends any of the request.
+_CONNECTING = frozenset(
+    cls.connect.__code__
+    for cls in (http.client.HTTPConnection, getattr(http.client, "HTTPSConnection", None))
+    if cls is not None
+)
+
+
+def _while_connecting(tb) -> bool:
+    """Whether the traceback *tb* passes through http.client's connect."""
+    while tb is not None:
+        if tb.tb_frame.f_code in _CONNECTING:
+            return True
+        tb = tb.tb_next
+    return False
+
+
+@dataclass
+class _Polling:
+    """What wait_for_key knows of lost answers, which run_login reads when login stops."""
+
+    # A poll since the last authorization_pending or slow_down may have spent
+    # the code: it timed out or lost its connection after it was sent, or got
+    # a 500, 502, 503 or 504. So the approval may have gone through, and the
+    # error says so.
+    lost: bool = False
+    # A poll the collector may have served got no answer login could read,
+    # and no access_denied came: the collector may have made a key, so login
+    # says to revoke one it lists. That includes a 200, 500, 502, 503 or 504
+    # over 64 KiB, and Ctrl-C while a poll is in flight, after its connection
+    # opened. A pending answer does not clear this: a poll that timed out can
+    # still be served after it.
+    key_may_exist: bool = False
+
+
 def wait_for_key(
-    collector: _Collector, device: DeviceAnswer, clock: Clock, err,
+    collector: _Collector, device: DeviceAnswer, clock: Clock, err, polling: _Polling | None = None,
 ) -> _Answer:
     """Poll POST /auth/token until the user acts; return the 200 answer.
 
@@ -574,11 +651,23 @@ def wait_for_key(
     ``authorization_pending`` or ``slow_down`` brings back the interval. It
     stops before a wait that would end after the code expires, since no poll
     can follow that wait.
+
+    Whether a poll may have spent the code:
+
+    - May have spent it: a poll that timed out or lost its connection after
+      it was sent, or got a 500, 502, 503 or 504. The collector can give the
+      key for an approval and its answer still be lost.
+    - Cannot have spent it: a poll that never reached the collector, or that
+      got a 429.
+    - What login says: *polling* keeps note of the first kind for run_login,
+      whatever stops the wait (see _Polling), and _code_ran_out picks the
+      message when the code runs out.
     """
     interval = device.interval
     deadline = clock.monotonic() + device.expires_in
     body = {"grant_type": DEVICE_GRANT, "device_code": device.device_code}
     retry = ""
+    polling = polling if polling is not None else _Polling()
     wait = interval
     while True:
         if clock.monotonic() + wait > deadline:
@@ -586,21 +675,37 @@ def wait_for_key(
             if retry:
                 err.write(f"{retry}; the code expires before the next try.\n")
                 err.flush()
-            raise LoginError(_EXPIRED)
+            raise _code_ran_out(polling, _EXPIRED)
         if retry:
             err.write(f"{retry}; trying again in {round(wait)} s.\n")
             err.flush()
             retry = ""
         clock.sleep(wait)
         if clock.monotonic() > deadline:
-            raise LoginError(_EXPIRED)
+            raise _code_ran_out(polling, _EXPIRED)
         try:
             answer = collector.request("POST", "/auth/token", body=body)
+        except KeyboardInterrupt as exc:
+            # Ctrl-C while a poll is in flight, after its connection opened: the
+            # collector may still serve it. One that came while connecting is a
+            # poll that never reached the collector, so it changes neither note.
+            polling.key_may_exist = polling.key_may_exist or not _while_connecting(exc.__traceback__)
+            raise
+        except _AnswerTooLarge as exc:
+            if exc.status == 200 or (exc.status in RETRY_STATUSES and exc.status != 429):
+                # A 200 holds the key, even one too large to read, and a 500,
+                # 502, 503 or 504 can come after the collector served the poll.
+                polling.key_may_exist = True
+            raise
         except _Unreachable as exc:
+            # A poll the collector got may have been served, and its answer
+            # held the key. One that never reached it changes neither note.
+            polling.key_may_exist = polling.key_may_exist or exc.sent
             if not exc.retry:
                 raise LoginError(f"could not reach the collector: {exc}") from None
             wait *= 2
             retry = f"Could not reach the collector ({exc})"
+            polling.lost = polling.lost or exc.sent
             continue
         if answer.status == 200:
             return answer
@@ -608,23 +713,51 @@ def wait_for_key(
             retry_after = answer.error().get("retry_after")
             wait = max(wait * 2, retry_after if _whole_seconds(retry_after) else 0)
             retry = f"The collector answered {answer.describe()}"
+            # A 429 refused the poll, so it changes neither note. The others
+            # can come after the collector served it.
+            polling.lost = polling.lost or answer.status != 429
+            polling.key_may_exist = polling.key_may_exist or answer.status != 429
             continue
         code = answer.code()
+        # Both answers are for a code still pending, so it was not spent then.
         if code == "authorization_pending":
             wait = interval
+            polling.lost = False
             continue
         if code == "slow_down":
             interval += SLOW_DOWN_SECONDS
             wait = interval
+            polling.lost = False
             continue
         if code == "expired_token":
-            raise LoginError(_EXPIRED)
+            raise _code_ran_out(polling, _EXPIRED_OR_USED)
         if code == "access_denied":
+            # A denied code was never approved, so no key was made for it.
+            polling.key_may_exist = False
             raise LoginError("the sign-in was denied on the collector's page")
         raise LoginError(f"the collector refused the sign-in: {answer.describe()}")
 
 
 _EXPIRED = "the code expired before it was approved; run agent-strace login again"
+# The contract's expired_token is for a code that expired and for one already used.
+_EXPIRED_OR_USED = "the code expired or was already used; run agent-strace login again"
+_ANSWER_LOST = (
+    "the sign-in may have been approved, but the collector's answer was lost, and the code "
+    "cannot be used again; run agent-strace login again"
+)
+
+
+def _code_ran_out(polling: _Polling, message: str) -> LoginError:
+    """Return the error for a code that ran out: *message*, unless an answer was lost.
+
+    An answer lost since the last pending one may have been the approval's.
+    One lost before it may still have been served since, using the code.
+    """
+    if polling.lost:
+        return LoginError(_ANSWER_LOST)
+    if polling.key_may_exist:
+        return LoginError(_EXPIRED_OR_USED)
+    return LoginError(message)
 
 
 def check_key(collector: _Collector, key: str) -> None:
@@ -651,9 +784,30 @@ class Project:
     sessions: int
     upload: bool = True
     # The contract's upload_tier for the project's sessions, "metadata" or
-    # "content". No command uploads with this key yet, so it is always None
-    # and login shows none.
+    # "content". push sends only the metadata tier, so it is always None and
+    # login shows none.
     upload_tier: str | None = None
+
+
+def project_fallback(store: TraceStore) -> str:
+    """Return the project of a session that recorded no working directory.
+
+    That is the directory that holds the trace store.
+    """
+    return os.path.dirname(os.path.abspath(str(store.storage_root)))
+
+
+def session_project(meta, fallback: str) -> str:
+    """Return the project of a session: the working directory it recorded.
+
+    A session that recorded none, or a relative one, belongs to *fallback*.
+    login lists projects by this rule and push looks up their choices by it.
+    """
+    attribution = meta.attribution if isinstance(meta.attribution, dict) else {}
+    directory = attribution.get("working_dir")
+    if not isinstance(directory, str) or not os.path.isabs(directory):
+        directory = fallback
+    return os.path.normpath(directory)
 
 
 def find_projects(trace_dir: str, now: float) -> list[Project]:
@@ -669,7 +823,7 @@ def find_projects(trace_dir: str, now: float) -> list[Project]:
     except (OSError, ValueError) as exc:
         raise LoginError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
     cutoff = now - PROJECT_WINDOW_DAYS * 86400
-    fallback = os.path.dirname(os.path.abspath(str(store.storage_root)))
+    fallback = project_fallback(store)
     counts: dict[str, int] = {}
     for meta in sessions:
         # A session without a usable start time is listed: leaving it out
@@ -677,11 +831,7 @@ def find_projects(trace_dir: str, now: float) -> list[Project]:
         started = usable_number(meta.started_at)
         if started is not None and started < cutoff:
             continue
-        attribution = meta.attribution if isinstance(meta.attribution, dict) else {}
-        directory = attribution.get("working_dir")
-        if not isinstance(directory, str) or not os.path.isabs(directory):
-            directory = fallback
-        directory = os.path.normpath(directory)
+        directory = session_project(meta, fallback)
         counts[directory] = counts.get(directory, 0) + 1
     return [Project(directory, count) for directory, count in sorted(counts.items())]
 
@@ -768,8 +918,18 @@ def _read_key_from_stdin() -> str:
     if not key:
         raise LoginError("no key on standard input", EXIT_USAGE)
     if not _PASTED_KEY.fullmatch(key):
-        raise LoginError("the key must be printable ASCII without spaces", EXIT_USAGE)
+        raise LoginError(_pasted_key_problem(key), EXIT_USAGE)
     return key
+
+
+def _pasted_key_problem(key: str) -> str:
+    """Say why login does not take *key*, which _PASTED_KEY refuses."""
+    if len(key) < KEY_MIN_LENGTH and _PRINTABLE_TOKEN.fullmatch(key):
+        return (
+            f"the key is shorter than {KEY_MIN_LENGTH} characters, which push does not send; "
+            "get a longer key from the collector"
+        )
+    return "the key must be printable ASCII without spaces"
 
 
 def _confirm_replace(existing: dict | None, path: Path, out) -> bool:
@@ -788,7 +948,7 @@ def _read_pasted_key(read_secret: Callable[[str], str]) -> str:
     if not key:
         raise LoginError("no key given")
     if not _PASTED_KEY.fullmatch(key):
-        raise LoginError("the key must be printable ASCII without spaces")
+        raise LoginError(_pasted_key_problem(key))
     return key
 
 
@@ -855,7 +1015,13 @@ def run_login(
                     key = _read_pasted_key(read_secret)
                 else:
                     _show_sign_in(device, endpoint, machine_name, out)
-                    answer = wait_for_key(collector, device, clock or Clock(), err)
+                    polling = _Polling()
+                    try:
+                        answer = wait_for_key(collector, device, clock or Clock(), err, polling)
+                    finally:
+                        # Whatever stops login now, a lost answer may have held a key.
+                        if polling.key_may_exist:
+                            unsaved = _MAYBE_KEY
                     unsaved = _MAYBE_KEY
                     key, key_id = _key_answer(answer)
                     unsaved = _UNSAVED_KEY
@@ -1064,6 +1230,12 @@ def run_login_status(args: argparse.Namespace) -> int:
     named = f"the key {key_id}" if key_id else "a key"
     where = f" for {inert(endpoint)}" if endpoint else ""
     out.write(f"Logged in: this machine has {named}{where} in {inert(path)}.\n")
+    if len(data["key"]) < KEY_MIN_LENGTH:
+        # An older login saved any key; push does not send this one.
+        out.write(
+            f"The key is shorter than {KEY_MIN_LENGTH} characters, which push does not send; "
+            "get a longer key from the collector, then run agent-strace login again.\n"
+        )
     return 0
 
 
