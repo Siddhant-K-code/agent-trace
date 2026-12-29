@@ -2899,6 +2899,22 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
                 self.hook(["--provider", provider, "post-tool"], json.dumps({**payload, "exit_code": code}).encode())
                 self.assertNotIn("exit_code", self.last().data)
 
+    def test_an_amp_command_without_an_exit_code_is_unknown(self):
+        # It went on in the background, or timed out on the Mac. The last line is only what it printed.
+        for tool in ("shell_command", "mac_shell"):
+            for flags in ((), ("--metadata-only",)):
+                with self.subTest(tool=tool, flags=flags):
+                    payload = {"session_id": self.SESSION, "tool_name": tool,
+                               "tool_input": {"command": "make test"}, "tool_response": "running\nExit code 0"}
+                    self.hook(["--provider", "amp", *flags, "post-tool"], json.dumps(payload).encode())
+                    self.assertEqual(tool_result_status(self.last()), ("unknown", None, "no exit code recorded"))
+                    # A call that Amp reports as cancelled or failed is not unknown, and other agents' results are read as before.
+                    payload["tool_response"] = "cancelled"
+                    self.hook(["--provider", "amp", *flags, "post-tool-failure"], json.dumps(payload).encode())
+                    self.assertEqual(tool_result_status(self.last())[0], "failed")
+                    self.hook(["--provider", "codex", *flags, "post-tool"], json.dumps(payload).encode())
+                    self.assertNotIn("background_shell", self.last().data)
+
     def test_amp_threads_keep_their_whole_id(self):
         # The first 16 characters are the creation time, the same for both.
         one, two = "T-019b5f3a-2c41-7d2e-9a10-5b6c7d8e9f01", "T-019b5f3a-2c41-7f00-8c11-0a1b2c3d4e02"

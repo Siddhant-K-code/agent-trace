@@ -602,6 +602,9 @@ def _redaction_mode(store: TraceStore) -> str:
 
 def _add_hook_config(event_data: dict, input_data: dict, provider: str) -> None:
     """Add the hook settings the session starts with to its ``session_start`` data."""
+    if provider == "amp":
+        # hook_config does not read Amp's plugin files, and health would call them unchanged.
+        return
     # Imported here: only a session start needs it.
     from .hook_config import HOOK_CONFIG_KEY, hook_config
 
@@ -2223,9 +2226,12 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
             if ref := shell_ref(input_data):
                 event_data["opencode_shell_ref"] = ref
     # The Amp plugin sends a command's exit code beside its output, so it
-    # survives the output cut and metadata-only capture.
+    # survives the output cut and metadata-only capture. A command that went on
+    # in the background has none, and what it printed must not stand in for one.
     if provider == "amp" and type(input_data.get("exit_code")) is int:
         event_data["exit_code"] = input_data["exit_code"]
+    elif provider == "amp" and not failed and tool_name in ("shell_command", "mac_shell"):
+        event_data["background_shell"] = True
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)

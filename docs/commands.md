@@ -795,7 +795,7 @@ importer are not used. A session read from an
 hook evidence names a provider. When no matrix entry applies, no provider
 limitations are assessed and a note says why. This covers sessions recorded by
 the MCP proxy, exec wrapper or SDK, other imported sessions, providers without
-an entry (Gemini CLI, Cursor) and sessions whose events name more than one
+an entry (Gemini CLI, Cursor, Amp) and sessions whose events name more than one
 provider.
 
 For a session read from an Entire checkpoint, `health` also checks the
