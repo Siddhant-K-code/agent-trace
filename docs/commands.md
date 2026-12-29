@@ -792,7 +792,8 @@ first hook was not SessionStart. Names set with `record --name`, the SDK or an
 importer are not used. A session read from an
 [Entire checkpoint](evidence-health.md#entire-checkpoints), whose
 `session_start` mode is `entire-checkpoint`, applies the `entire` entry when no
-hook evidence names a provider. When no matrix entry applies, no provider
+hook evidence names a provider. An imported [Amp thread](#amp-threads) always
+applies the `amp-export` entry, also when hooks later add to it. When no matrix entry applies, no provider
 limitations are assessed and a note says why. This covers sessions recorded by
 the MCP proxy, exec wrapper or SDK, other imported sessions, providers without
 an entry (Gemini CLI, Cursor) and sessions whose events name more than one
@@ -1141,8 +1142,8 @@ results for calls made inside `code_exec`; the summary counts both. A command
 that went on in the background, or timed out on a Mac, has no exit code, and
 `review` reports its outcome as unknown. So it does for one still running, or
 waiting for approval, when the thread was exported. A file holds one thread.
-[`health`](#health) grades the session `partial` at best: see
-[Amp thread export](capture-matrix.md#amp-thread-export).
+[`health`](#health) grades the session `partial` at best, also after hooks add
+to it: see [Amp thread export](capture-matrix.md#amp-thread-export).
 
 #### Claude Code GitHub Action runs
 

@@ -229,11 +229,16 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
 
     A session with no hook provider whose ``session_start`` was written by the
     Entire checkpoint reader gets the ``entire`` entry, and one the Claude
-    Code Action reader wrote gets the ``claude-code-action`` entry, and one
-    imported from an Amp thread gets the ``amp-export`` entry. Their
+    Code Action reader wrote gets the ``claude-code-action`` entry. Their
     known gaps make the session ``partial`` at best, so the marker can only
     lower a status.
+
+    An Amp thread import gets the ``amp-export`` entry even when hooks wrote
+    to the session too: the plugin resumes an imported thread under the same
+    session ID, and the imported part keeps its gaps.
     """
+    if any(_is_import_start(event, AMP_MODE) for event in events):
+        return ProviderEvidence(AMP_PROVIDER, "thread_export_import")
     providers = sorted({_AGENT_PROVIDER[name] for name in hook_agent_names(list(events))})
     if len(providers) > 1:
         return ProviderEvidence(conflicting=tuple(providers))
@@ -245,8 +250,6 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
         return ProviderEvidence(ENTIRE_PROVIDER, "checkpoint_import")
     if any(_is_import_start(event, CLAUDE_ACTION_MODE) for event in events):
         return ProviderEvidence(CLAUDE_ACTION_PROVIDER, "action_output_import")
-    if any(_is_import_start(event, AMP_MODE) for event in events):
-        return ProviderEvidence(AMP_PROVIDER, "thread_export_import")
     return ProviderEvidence()
 
 

@@ -22,9 +22,9 @@ except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
 from agent_trace.agent_transcript_import import TranscriptImportError
-from agent_trace.health import assess_session, load_capture_matrix
+from agent_trace.health import assess_session, format_health_text, load_capture_matrix
 from agent_trace.jsonl_import import NotClaudeTranscript, cmd_import, import_jsonl
-from agent_trace.models import EventType
+from agent_trace.models import EventType, TraceEvent
 from agent_trace.reviewability import LinkedSession, Threshold, build_report
 from agent_trace.store import TraceStore
 from agent_trace.validation import validate_trace_directory
@@ -304,6 +304,23 @@ class TestHealthAndReview(_Case):
         findings = self.review()
         self.assertEqual(findings["validation"].status, "present")
         self.assertEqual(findings["stewardship"].facts["human_turns"], 1)
+
+    def test_hooks_that_continue_an_imported_thread_keep_it_partial(self):
+        self.say("user", {"type": "text", "text": "hi"})
+        when = self.events()[-1].timestamp
+        for name, provider in (("claude-code", "claude"), ("cursor-agent", "cursor")):  # then a second agent
+            when += 60
+            self.store.append_events(THREAD, [
+                TraceEvent(EventType.SESSION_START, when, session_id=THREAD,
+                           data={"mode": f"{name}-hooks", "provider": provider, "source": "resume"}),
+                TraceEvent(EventType.SESSION_END, when + 1, session_id=THREAD),
+            ])
+            report = assess_session(
+                self.store, THREAD, self.store.load_meta(THREAD), self.store.load_events(THREAD), load_capture_matrix())
+            self.assertEqual((report.provider.provider, report.to_dict()["status"]), ("amp-export", "partial"))
+            out = io.StringIO()
+            format_health_text(report, out)
+            self.assertIn("Provider:  amp-export (from Amp thread export import)", out.getvalue())
 
 
 if __name__ == "__main__":
