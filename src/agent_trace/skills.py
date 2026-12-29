@@ -34,6 +34,7 @@ from .cost import parse_since
 from .event_data import (
     EDIT_TOOLS as _EDIT_TOOLS,
     PATH_KEYS as _PATH_KEYS,
+    editor_access,
     event_arguments,
     event_paths,
     is_editor_view,
@@ -877,7 +878,11 @@ def _event_paths(event: TraceEvent) -> list[str]:
 def _is_edit(event: TraceEvent) -> bool:
     if event.event_type == EventType.FILE_WRITE:
         return True
-    return event.event_type == EventType.TOOL_CALL and _tool_name(event).lower() in _EDIT_TOOLS
+    if event.event_type != EventType.TOOL_CALL:
+        return False
+    name = _tool_name(event).lower()
+    # A text editor view reads the file (see editor_access).
+    return name in _EDIT_TOOLS and editor_access(event, name) != "read"
 
 
 def _session_cwd(events: list[TraceEvent]) -> str:

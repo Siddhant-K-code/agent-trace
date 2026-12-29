@@ -109,7 +109,11 @@ tools are not read.
 The session summary in the PR comment counts files read and modified from the
 same evidence: file and edit tool events plus the shell read and write targets
 described here. Its paths are relative to the session working directory, as in
-Scope. Its cost row shows an estimate only when the trace records a model name
+Scope. A text editor call (`str_replace_editor` or
+`str_replace_based_edit_tool`, also after an `mcp__<server>__` prefix) whose
+`command` is `view` is a read in Scope and in the summary: it can ground a
+written file, and it is never a written file or a change after the last test
+run. Its cost row shows an estimate only when the trace records a model name
 or token usage. In the review comment, the summary sits in a collapsed
 **Session details** block below the findings, and the Cost and Model rows are
 left out when no linked session captured them. See
@@ -879,7 +883,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.156.0
+      - uses: Siddhant-K-code/agent-trace@v0.157.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -1089,7 +1093,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.156.0
+      - uses: Siddhant-K-code/agent-trace@v0.157.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -1201,9 +1205,11 @@ are compared with the repository paths. The patch text can be the whole
 arguments, or a `command`, `input`, `patch` or `patchText` argument, as a
 string or a list of strings. An `apply_patch` or `patch` call whose result
 says it failed or was declined wrote nothing, and does not count as a write
-after the last test run either. `.` and `..` are resolved first, and a path
-that leaves the working directory, such as `../README.md`, is made absolute
-against it.
+after the last test run either. A text editor call (`str_replace_editor` or
+`str_replace_based_edit_tool`, also after an `mcp__<server>__` prefix) whose
+`command` is `view` is a read, not a write. `.` and `..` are resolved first,
+and a path that leaves the working directory, such as `../README.md`, is made
+absolute against it.
 
 An absolute path counts only when it is inside a working tree of this
 repository, so a file with the same name in another repository never
@@ -1357,7 +1363,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.156.0
+      - uses: Siddhant-K-code/agent-trace@v0.157.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -1423,7 +1429,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.156.0
+      - uses: Siddhant-K-code/agent-trace@v0.157.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -1647,7 +1653,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.156.0
+      - uses: Siddhant-K-code/agent-trace@v0.157.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1781,7 +1787,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.156.0
+      - uses: Siddhant-K-code/agent-trace@v0.157.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1831,7 +1837,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.156.0
+      - uses: Siddhant-K-code/agent-trace@v0.157.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1969,7 +1975,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.156.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.157.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -2061,7 +2067,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.156.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.157.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -2235,7 +2241,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.156.0
+      - uses: Siddhant-K-code/agent-trace@v0.157.0
         with:
           review-attest: "true"
 ```
