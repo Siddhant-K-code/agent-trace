@@ -39,7 +39,9 @@ use a strict 1–128 character ASCII format (`A-Z`, `a-z`, digits, `.`, `_`, and
 exportable, and deletable even when they contain spaces, Unicode, or exceed
 128 characters. Legacy names must still be a single path component: path
 separators, dot segments, NUL/control characters, and symlink escapes are
-rejected.
+rejected. On Windows, an ID that Windows path normalization would rewrite, such
+as one that ends in a dot or a space, is rejected too: Windows would open the
+directory without that dot or space.
 
 Parent and child sessions must resolve inside the same flat/workspace store
 and have the same tenant. A newly created untagged child inherits a tagged

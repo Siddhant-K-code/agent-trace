@@ -1026,8 +1026,10 @@ class TraceStore:
         session_id = validate_session_argument(session_id)
         # The ID must still be the one name below the store once the joined
         # path is normalized. The path is built from that checked name, so
-        # every session path comes from a contained value, as CodeQL's
-        # path-injection query requires.
+        # every session path this returns comes from a contained value, as
+        # CodeQL's path-injection query requires. Keep the startswith: it is
+        # the check CodeQL recognizes, even though the name check below
+        # refuses the same IDs.
         base = os.path.abspath(self.base_dir)
         prefix = os.path.join(base, "")
         target = os.path.abspath(os.path.join(base, session_id))
@@ -1035,7 +1037,8 @@ class TraceStore:
             raise ValueError("session path escapes the trace store")
         name = target[len(prefix):]
         if name != session_id:
-            raise ValueError("session path escapes the trace store")
+            # Windows drops a trailing dot or space, so "run1." names "run1".
+            raise ValueError("session ID names another directory in the trace store")
         candidate = self.base_dir / name
         if candidate.is_symlink():
             raise ValueError("refusing symlinked session directory")
