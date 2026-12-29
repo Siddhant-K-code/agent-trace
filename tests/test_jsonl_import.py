@@ -563,7 +563,7 @@ TOO_DEEP = b"[" * 1_000_000 + b"]" * 1_000_000
 _ABSENT = object()
 NO_CLAUDE_RECORDS = ("no Claude Code transcript records; import reads Claude Code transcripts, "
                      "gh-aw aw_session.jsonl files, GitHub Copilot events.jsonl files, "
-                     "Codex rollouts and Claude Code Action execution files only")
+                     "Codex rollouts, Claude Code Action execution files and Amp thread exports only")
 
 
 def _entry(sid="good1", **over):

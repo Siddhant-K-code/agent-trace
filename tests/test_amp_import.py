@@ -1,0 +1,188 @@
+"""Tests for importing Amp thread exports.
+
+``fixtures/amp_export/thread.json`` is a real export, trimmed and redacted. The
+other threads are built by hand in the same shape, for cases it does not have.
+"""
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+try:
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _no_telemetry  # noqa: F401
+
+from agent_trace.jsonl_import import NotClaudeTranscript, cmd_import, import_jsonl
+from agent_trace.models import EventType
+from agent_trace.store import TraceStore
+from agent_trace.validation import validate_trace_directory
+
+FIXTURE = Path(__file__).parent / "fixtures" / "amp_export" / "thread.json"
+THREAD = "T-01a2ffff-0000-7000-8000-000000000001"
+SID = THREAD[:16]
+_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+
+def _done(result):
+    return {"status": "done", "result": result}
+
+
+class _Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store = TraceStore(self.root / "traces")
+        self.messages = []
+
+    def say(self, role, *content, **extra):
+        when = f"2026-12-20T10:00:{len(self.messages):02d}.000Z"
+        self.messages.append({"role": role, "createdAt": when, "content": list(content), **extra})
+
+    def call(self, name, arguments, run, **extra):
+        call_id = f"TU-{len(self.messages)}"
+        self.say("assistant", {"type": "tool_use", "id": call_id, "name": name, "input": arguments, **extra})
+        self.say("user", {"type": "tool_result", "toolUseID": call_id, "run": run})
+
+    def write(self, indent=2):
+        path = self.root / "thread.json"
+        path.write_text(json.dumps({
+            "v": 1, "id": THREAD, "created": 1797760800000, "messages": self.messages,
+            "meta": {"threadModel": {"model": "anthropic/claude-x"}},
+            "env": {"initial": {"workingDirectory": "file:///home/user/repo", "platform": {"clientVersion": "0.0.1"}}},
+        }, indent=indent), encoding="utf-8")
+        return path
+
+    def events(self, indent=2):
+        self.assertEqual(import_jsonl(self.write(indent), self.store), SID)
+        return self.store.load_events(SID)
+
+    def outcomes(self):
+        kinds = (EventType.TOOL_RESULT, EventType.ERROR)
+        return [event for event in self.events() if event.event_type in kinds]
+
+
+class TestImport(_Case):
+    def test_a_real_export(self):
+        session = import_jsonl(FIXTURE, self.store)
+        events = self.store.load_events(session)
+        calls = {e.event_id: e.data for e in events if e.event_type == EventType.TOOL_CALL}
+        outcomes = [(calls[e.parent_id]["source_tool"], e.data.get("exit_code"), e.event_type == EventType.ERROR)
+                    for e in events if e.event_type in (EventType.TOOL_RESULT, EventType.ERROR)]
+        self.assertEqual(outcomes, [
+            ("shell_command", 1, True),  # the test fails
+            ("edit_file", None, False),
+            ("shell_command", 0, False),  # and passes after the edit
+            ("shell_command", 0, False),  # git commit
+            ("create_file", None, False),
+            ("shell_command", 3, True),
+            ("web_search", None, False),
+            ("Task", None, False),
+            ("mac_sidecar", None, False),
+            ("mac_shell", 4, True),
+            ("mac_sidecar", None, False),
+        ])
+        self.assertEqual(validate_trace_directory(self.store.base_dir / session).findings, ())
+
+    def test_a_thread_becomes_a_valid_session(self):
+        self.say("user", {"type": "text", "text": "Fix it."})
+        self.say("assistant", {"type": "thinking", "thinking": "secret plan"}, {"type": "text", "text": "On it."},
+                 protocolMessageID="M-1", usage={
+                     "model": "claude-x", "inputTokens": 2, "outputTokens": 30,
+                     "cacheReadInputTokens": 400, "cacheCreationInputTokens": 50})
+        self.call("edit_file", {"path": "/home/user/repo/a.py", "old_str": "a", "new_str": "b"}, _done({"diff": "-a\n+b"}))
+        self.call("create_file", {"path": "/home/user/repo/b.py", "content": "x"}, _done("ok"))
+        for indent in (2, None):  # as the CLI writes it, and on one line
+            with self.subTest(indent=indent):
+                self.store = TraceStore(self.root / f"traces-{indent}")
+                events = self.events(indent)
+                self.assertEqual(events[0].data["cwd"], "/home/user/repo")
+                calls = [e.data for e in events if e.event_type == EventType.TOOL_CALL]
+                self.assertEqual(
+                    [(c["tool_name"], c["source_tool"], c["arguments"]["file_path"]) for c in calls],
+                    [("Edit", "edit_file", "/home/user/repo/a.py"), ("Write", "create_file", "/home/user/repo/b.py")])
+                self.assertNotIn("secret plan", " ".join(e.to_json() for e in events))
+                meta = self.store.load_meta(SID)
+                self.assertEqual((meta.conversation_id, meta.tool_calls, meta.total_tokens), (THREAD, 2, 482))
+                self.assertEqual(validate_trace_directory(self.store.base_dir / SID).findings, ())
+
+    def test_exit_codes(self):
+        mac = "Mirrored 1 changed and 0 removed files (9 total) to /Users/runner/workspace/repo.\n"
+        cases = [
+            ("shell_command", {"output": "ok", "exitCode": 0}, 0, True),
+            ("shell_command", {"output": "no", "exitCode": 2}, 2, None),
+            ("shell_command", {"output": "", "running": True, "pid": 7}, None, None),
+            ("mac_shell", mac + "Exit code 65\n\n** TEST FAILED **", 65, None),
+            ("mac_shell", "Exit code 0\n\nExit code 1", 0, True),
+            # Only what the command printed looks like an exit code.
+            ("mac_shell", mac + "Timed out after 60s; the command may still be running on the Mac.\n\nExit code 0", None, None),
+        ]
+        for tool, result, _, _ in cases:
+            self.call(tool, {"command": "make test"}, _done(result))
+        outcomes = self.outcomes()
+        self.assertEqual([(e.data.get("exit_code"), e.data.get("success")) for e in outcomes],
+                         [(code, success) for *_, code, success in cases])
+        self.assertEqual([e.event_type == EventType.ERROR for e in outcomes], [False, True, False, True, False, False])
+
+    def test_tools_that_ran_on_amps_servers(self):
+        self.call("code_exec", {"code": "await f()"}, _done([{"type": "text", "text": "42"}, {"type": "image", "url": "x"}]),
+                  nestedToolCalls=[{"target": {"toolName": "f"}}, {"target": {"toolName": "g"}}])
+        self.call("Task", {"prompt": "look"}, _done({"id": "TU-x", "status": "completed", "message": "found"}))
+        self.call("web_search", {"objective": "x"}, {"status": "error", "error": {"message": "no credits"}})
+        self.call("ask_user_choice", {"question": "?"}, {"status": "cancelled", "reason": "dismissed"})
+        code, task, search, ask = self.outcomes()
+        self.assertEqual(code.data["result"], "42\n[image]")
+        self.assertIn("found", task.data["result"])
+        self.assertEqual((search.event_type, search.data["error"]), (EventType.ERROR, "no credits"))
+        self.assertEqual((ask.data["error"], ask.data["error_type"]), ("dismissed", "cancelled"))
+        self.assertEqual(self.store.load_events(SID)[-1].data["skipped_records"], {
+            "call inside code_exec (no result in the export)": 2,
+            "subagent (its steps are not in the export)": 1})
+
+    def test_only_a_person_is_a_human_turn(self):
+        text = {"type": "text", "text": "go"}
+        self.say("user", text, meta={"fromUserID": "user_1"})
+        self.say("user", text, {**text, "hidden": True})
+        self.say("user", text, meta={"fromExecutorThreadID": "T-2", "fromUserID": "user_1"})
+        self.say("user", text, meta={"fromAutomation": True})
+        events = self.events()
+        self.assertEqual(sum(e.event_type == EventType.USER_PROMPT for e in events), 2)
+        self.assertEqual(events[-1].data["skipped_records"], {
+            "message (another thread)": 1, "message (automation)": 1, "text (injected)": 1})
+
+    def test_secrets_are_redacted(self):
+        self.store = TraceStore(self.root / "traces", redact=True)
+        self.call("shell_command", {"command": f"curl -H 'Authorization: {_TOKEN}'"}, _done({"output": _TOKEN, "exitCode": 0}))
+        self.assertNotIn(_TOKEN, " ".join(e.to_json() for e in self.events()))
+
+    def test_other_json_is_refused(self):
+        path = self.root / "other.json"
+        for text in ('{\n "id": "T-1"\n}', '{\n "messages": []\n}', "{\n", '{"messages": [], "id": 5}'):
+            with self.subTest(text=text):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaises(NotClaudeTranscript):
+                    import_jsonl(path, self.store)
+        self.assertEqual(self.store.list_sessions(), [])
+
+    def test_cli_says_what_it_skipped_and_writes_once(self):
+        self.say("user", {"type": "text", "text": "hi"}, meta={"fromAutomation": True})
+        path = str(self.write())
+        for expected in ("Skipped 1 records not imported: message (automation) 1", "already imported"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(cmd_import(argparse.Namespace(
+                    path=path, trace_dir=str(self.store.base_dir), discover=False)), 0)
+            self.assertIn(expected, err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

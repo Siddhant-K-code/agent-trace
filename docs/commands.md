@@ -961,8 +961,8 @@ These errors print one line to stderr, exit 1 and write nothing:
   example because it is a directory, a symlink loop or a file you cannot read.
 - `Cannot import <path>: no Claude Code transcript records; import reads
   Claude Code transcripts, gh-aw aw_session.jsonl files, GitHub Copilot
-  events.jsonl files, Codex rollouts and Claude Code Action execution files
-  only`: no line is a Claude Code transcript record and the first record is
+  events.jsonl files, Codex rollouts, Claude Code Action execution files and
+  Amp thread exports only`: no line is a Claude Code transcript record and the first record is
   not a Copilot or Codex one, for example an empty file or another tool's
   JSONL. Earlier versions imported
   such a file as an empty `claude-code` session, named after the file when the
@@ -1120,6 +1120,25 @@ the file is larger or slower, or enrichment fails for any other reason, it
 adds nothing, prints one `agent-strace: enrichment skipped: <reason>` line to
 stderr and the hook still succeeds. With `AGENT_STRACE_ENDPOINT` set, the
 events are in the collector, not the local store, so enrichment is skipped.
+
+#### Amp threads
+
+```bash
+amp threads export T-... > thread.json
+agent-strace import thread.json
+```
+
+Builds a session from a whole [Amp](amp.md) thread, whether or not the
+plugin was installed. Prompts a person sent, assistant text, token usage, tool
+calls and their results are kept, with the exit codes Amp recorded for
+`shell_command` and `mac_shell`. Those two are stored as `Bash`, `create_file`
+as `Write` and `edit_file` as `Edit`, with Amp's name in `source_tool`.
+
+Reasoning and the text Amp injects are never stored. Messages another thread, a
+schedule or an event sent are counted and not stored, so `review` does not take
+them for human turns. The export has no steps for a `Task` subagent and no
+results for calls made inside `code_exec`; the summary counts both. A command
+that went on in the background, or timed out on a Mac, has no exit code.
 
 #### Claude Code GitHub Action runs
 

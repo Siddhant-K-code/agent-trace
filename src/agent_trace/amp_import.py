@@ -1,0 +1,224 @@
+"""Import an Amp thread (``amp threads export <thread-id>``) as a session.
+
+The export is one JSON object with every message of the thread. What is kept:
+
+- Text a person sent becomes ``user_prompt`` events. Messages sent by another
+  thread, a schedule or an event are not human turns; they are counted, not
+  stored, as is text Amp injects.
+- Assistant text and token usage become ``assistant_response`` events.
+- Each ``tool_use`` and the ``tool_result`` that answers it become a call and
+  its outcome. ``shell_command`` and ``mac_shell`` are stored as ``Bash``,
+  ``create_file`` as ``Write`` and ``edit_file`` as ``Edit``, with Amp's name
+  in ``source_tool``, so review reads them as it does Claude Code's.
+- A command's exit code is the recorded one. ``mac_shell`` puts it on the first
+  lines of its output. A command that went on in the background, or timed out
+  on the Mac, has none, and its outcome stays unknown.
+
+The export is Amp's own record, read after the run. It does not say which
+tools ran on Amp's servers. It holds a ``Task`` subagent's final message but
+none of its steps, and names the calls made inside ``code_exec`` without their
+results. Reasoning is never stored.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .agent_transcript_import import (
+    TranscriptImportError,
+    _Builder,
+    _finish,
+    _first_time,
+    _parts_text,
+)
+from .aw_session_import import _native_usage, import_summary_for, normalize_usage
+from .jsonl_import import _log_lines, _resolve, _too_deep, _usable_session_id
+from .models import EventType, TraceEvent
+from .store import TraceStore
+from .transcript_import import _mapping, _text
+
+IMPORT_MODE = "amp-thread-import"
+PROVIDER = "amp-export"
+AGENT = "amp"
+
+_TOOLS = {
+    "shell_command": "Bash", "mac_shell": "Bash", "create_file": "Write",
+    "edit_file": "Edit", "Read": "Read",
+}
+_ARGUMENTS = {
+    "path": "file_path", "old_str": "old_string", "new_str": "new_string", "workdir": "cwd",
+}
+# The line above it, if any, says how many files were copied to the Mac.
+_MAC_EXIT = re.compile(r"\A(?:Mirrored [^\n]*\n)?Exit code (-?\d+)$", re.MULTILINE)
+_NOT_HUMAN = {
+    "fromAutomation": "message (automation)",
+    "fromExecutorThreadID": "message (another thread)",
+    "spaceProjectEvent": "message (space event)",
+}
+
+
+def sniff_amp_export(path: str | Path) -> dict[str, Any] | None:
+    """Return the thread in ``path`` if it is an Amp export, else ``None``.
+
+    Only a file whose first line opens an object without closing it, or is a
+    whole thread, is parsed, so a JSON Lines log costs one line.
+    """
+    path = _resolve(path)
+    first = next((line.strip() for line in _log_lines(path) if line.strip()), "").lstrip("\ufeff")
+    if first != "{" and not ('"messages"' in first and first.startswith("{")):
+        return None
+    try:
+        thread = json.loads(first if first != "{" else path.read_text(encoding="utf-8-sig"))
+    except (ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(thread, dict) or not _text(thread.get("id")).startswith("T-")
+        or not isinstance(thread.get("messages"), list)
+    ):
+        return None
+    return thread
+
+
+def _output(run: Mapping[str, Any]) -> object:
+    """Return what a tool call gave back, or why it did not."""
+    result = run.get("result")
+    if result is None:
+        error = run.get("error")
+        message = error.get("message") if isinstance(error, Mapping) else error
+        return message or run.get("reason") or ""
+    if isinstance(result, Mapping):
+        return next((result[key] for key in ("output", "diff") if isinstance(result.get(key), str)), result)
+    if isinstance(result, list):
+        return _parts_text(result, ("text",)) or result
+    return result
+
+
+def _tool_result(builder: _Builder, part: Mapping[str, Any], when: object, scope: Mapping[str, Any]) -> None:
+    call_id = _text(part.get("toolUseID"))
+    run = _mapping(part.get("run"))
+    output = _output(run)
+    call = builder.calls.get(call_id)
+    tool = _text(call.data.get("source_tool")) if call else ""
+    code = _mapping(run.get("result")).get("exitCode")
+    if tool == "mac_shell" and isinstance(output, str) and (header := _MAC_EXIT.search(output)):
+        code = int(header[1])
+    if isinstance(code, bool) or not isinstance(code, int):
+        code = None
+    status = _text(run.get("status"))
+    failed: bool | None = status != "done"
+    if not failed and tool in ("shell_command", "mac_shell"):
+        failed = None if code is None else code != 0
+    builder.tool_outcome(
+        call_id, failed, output, when, "tool_result", scope,
+        error_type=status if status not in ("", "done") else "", exit_code=code,
+    )
+
+
+def _map(builder: _Builder, messages: list[Any]) -> None:
+    scope = {"context_stream": "main"}
+    for message in messages:
+        if not isinstance(message, Mapping) or not isinstance(message.get("content"), list):
+            builder.skipped["(unexpected message)"] += 1
+            continue
+        role, when = message.get("role"), message.get("createdAt")
+        meta = _mapping(message.get("meta"))
+        sender = next((name for key, name in _NOT_HUMAN.items() if meta.get(key)), "")
+        for part in message["content"]:
+            part = _mapping(part)
+            kind = _text(part.get("type")) or "(untyped)"
+            if kind == "text" and part.get("hidden"):
+                builder.skipped["text (injected)"] += 1
+            elif kind == "text" and role == "user" and sender:
+                builder.skipped[sender] += 1
+            elif kind == "text" and role == "user":
+                builder.text(EventType.USER_PROMPT, "prompt", part.get("text"), when, kind, scope)
+            elif kind == "text" and role == "assistant":
+                builder.text(EventType.ASSISTANT_RESPONSE, "text", part.get("text"), when, kind, scope)
+            elif kind == "tool_use":
+                name, arguments = _text(part.get("name")), part.get("input")
+                if name in _TOOLS and isinstance(arguments, Mapping):
+                    arguments = {_ARGUMENTS.get(key, key): value for key, value in arguments.items()}
+                builder.tool_call(
+                    _text(part.get("id")), _TOOLS.get(name, name), arguments, when, kind, scope,
+                    {"source_tool": name},
+                )
+                nested = part.get("nestedToolCalls")
+                if isinstance(nested, list):
+                    builder.skipped["call inside code_exec (no result in the export)"] += len(nested)
+                if name == "Task":
+                    builder.skipped["subagent (its steps are not in the export)"] += 1
+            elif kind == "tool_result":
+                _tool_result(builder, part, when, scope)
+            else:
+                builder.skipped[kind] += 1
+        usage = _mapping(message.get("usage"))
+        # Amp reports uncached input apart from cache reads and writes, as Anthropic does.
+        shaped = normalize_usage({
+            "input_tokens": usage.get("inputTokens"),
+            "output_tokens": usage.get("outputTokens"),
+            "cache_read_input_tokens": usage.get("cacheReadInputTokens"),
+            "cache_creation_input_tokens": usage.get("cacheCreationInputTokens"),
+        }, "anthropic")
+        if shaped is not None:
+            counts, known_input = shaped
+            builder.usage(
+                _text(message.get("protocolMessageID")), _text(usage.get("model")), "", counts,
+                known_input + counts.get("output_tokens", 0), _native_usage(usage),
+                usage.get("timestamp") or when, "usage", scope,
+            )
+
+
+def import_amp_thread(
+    path: str | Path, store: TraceStore, *, merge: bool = False,
+    thread: Mapping[str, Any] | None = None,
+) -> tuple[str, bool]:
+    """Import an Amp thread export into ``store``; return ``(session_id, written)``.
+
+    ``thread`` is what :func:`sniff_amp_export` returned, if it was called.
+    """
+    path = _resolve(path)
+    thread = thread or sniff_amp_export(path)
+    if thread is None:
+        raise TranscriptImportError("not an Amp thread export")
+    if _too_deep(thread):
+        raise TranscriptImportError("the Amp thread nests too deeply")
+    thread_id = _text(thread["id"])
+    session_id = _usable_session_id(thread_id[:16])
+    if not session_id:
+        raise TranscriptImportError("no usable thread ID in the export")
+    messages = thread["messages"]
+    records = [{"timestamp": thread.get("created")}] + [
+        {"timestamp": message.get("createdAt")} for message in messages if isinstance(message, Mapping)
+    ]
+    start = _first_time(records, path)
+    builder = _Builder(store.redact, start)
+    _map(builder, messages)
+
+    initial = _mapping(_mapping(thread.get("env")).get("initial"))
+    model = _text(_mapping(_mapping(thread.get("meta")).get("threadModel")).get("model"))
+    start_data: dict[str, Any] = {"mode": IMPORT_MODE, "transcript_path": str(path)}
+    for key, value in (
+        ("cwd", _text(initial.get("workingDirectory")).removeprefix("file://")),
+        ("cli_version", _text(_mapping(initial.get("platform")).get("clientVersion"))),
+        ("model", model.rpartition("/")[2]),
+    ):
+        if value:
+            start_data[key] = value
+    return _finish(
+        store, builder, path, records,
+        session_id=session_id, conversation_id=thread_id, agent_name=AGENT,
+        command=f"imported from {path.name} (Amp thread)",
+        start=start, start_data=start_data, merge=merge,
+    )
+
+
+def import_summary(events: list[TraceEvent]) -> str:
+    """Return the extra lines ``agent-strace import`` prints for an Amp thread."""
+    return import_summary_for(events, IMPORT_MODE)
+
+
+__all__ = ["IMPORT_MODE", "PROVIDER", "import_amp_thread", "import_summary", "sniff_amp_export"]
