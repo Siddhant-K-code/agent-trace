@@ -18,7 +18,7 @@ from agent_trace import hooks, push
 from agent_trace.config_inventory import agent_version, config_inventory, import_paths, mcp_server
 from agent_trace.store import TraceStore
 
-SECRET = "tok-51aaf0c2"
+MARKER = "arg-51aaf0c2"  # stands for a value that must never be recorded
 ENV = (
     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR", "CLAUDE_CODE_VERSION", "AI_AGENT",
     "CODEX_HOME", "COPILOT_HOME", "COPILOT_CLI_BINARY_VERSION", "COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
@@ -310,7 +310,7 @@ class TestSkillsAndPlugins(InventoryCase):
         self.write(self.home / ".codex/config.toml", (
             'project_doc_fallback_filenames = ["TEAM.md"]\n[plugins."p@m"]\nenabled = true\n'
             '[plugins."q@m"]\nenabled = false\n[plugins."../../x@m"]\n'
-            f'[mcp_servers.on]\ncommand = "npx"\nargs = ["-y", "a@1.0.0", "--key={SECRET}"]\n'
+            f'[mcp_servers.on]\ncommand = "npx"\nargs = ["-y", "a@1.0.0", "--key={MARKER}"]\n'
             '[mcp_servers.off]\ncommand = "npx"\nenabled = false\n'))
         self.write(self.repo / ".codex/config.toml", '[mcp_servers.here]\nurl = "https://x.test"\n')
         self.write(self.repo / "TEAM.md", "x")
@@ -335,23 +335,23 @@ class TestSkillsAndPlugins(InventoryCase):
 
 class TestMcpServers(InventoryCase):
     def check(self, command, args, *expected):
-        entry = mcp_server("s", "user", {"command": command, "args": args, "env": {"T": SECRET}})
-        self.assertNotIn(SECRET, json.dumps(entry))
+        entry = mcp_server("s", "user", {"command": command, "args": args, "env": {"T": MARKER}})
+        self.assertNotIn(MARKER, json.dumps(entry))
         self.assertEqual((entry["program"], entry.get("package"), entry.get("version"), entry["pinned"]),
                          expected)
 
     def test_packages(self):
         sha = "ab" * 32
         for command, args, *expected in (
-            ("npx", ["-y", "@a/b", SECRET], "npx", "@a/b", "unknown", False),
+            ("npx", ["-y", "@a/b", MARKER], "npx", "@a/b", "unknown", False),
             ("npx", ["-y", "@a/b@1.2.3"], "npx", "@a/b", "1.2.3", True),
             ("npx", ["b@latest"], "npx", "b", "latest", False),
             ("npx", ["b@^1.2.3"], "npx", "b", "^1.2.3", False),
             ("npx", ["-p", "b@1.2.3", "run"], "npx", "b", "1.2.3", True),
             ("npx", ["--package=b@1.2.3", "run"], "npx", "b", "1.2.3", True),
             ("npx", ["./local"], "npx", "unknown", "unknown", None),
-            ("npx", [f"git+https://u:{SECRET}@x.test/r"], "npx", "unknown", "unknown", False),
-            ("npx", ["--token", SECRET, "b"], "npx", "unknown", "unknown", None),
+            ("npx", [f"git+https://u:{MARKER}@x.test/r"], "npx", "unknown", "unknown", False),
+            ("npx", ["--token", MARKER, "b"], "npx", "unknown", "unknown", None),
             ("npx", [], "npx", "unknown", "unknown", None),
             (r"C:\Program Files\nodejs\npx.cmd", ["b@1.2.3"], "npx", "b", "1.2.3", True),
             ("cmd", ["/c", "npx", "-y", "b"], "npx", "b", "unknown", False),
@@ -363,24 +363,24 @@ class TestMcpServers(InventoryCase):
             ("uvx", ["b@1.2"], "uvx", "b", "1.2", True),
             ("uvx", ["b@latest"], "uvx", "b", "latest", False),
             ("uvx", ["--from", "b>=1", "run"], "uvx", "b", ">=1", False),
-            ("uvx", ["--index-url", f"https://{SECRET}@x", "b==1"], "uvx", "b", "1", True),
+            ("uvx", ["--index-url", f"https://{MARKER}@x", "b==1"], "uvx", "b", "1", True),
             ("uv", ["tool", "run", "b==1.0"], "uv", "b", "1.0", True),
             ("pipx", ["run", "--spec", "b==1.0", "c"], "pipx", "b", "1.0", True),
-            ("docker", ["run", "-i", "--rm", "-e", f"T={SECRET}", "ghcr.io/a/b"],
+            ("docker", ["run", "-i", "--rm", "-e", f"T={MARKER}", "ghcr.io/a/b"],
              "docker", "ghcr.io/a/b", "unknown", False),
             ("docker", ["run", "h:5000/b:1.0"], "docker", "h:5000/b", "1.0", False),
             ("docker", ["run", f"b:1@sha256:{sha}"], "docker", "b", f"sha256:{sha[:32]}", True),
-            ("/opt/x/server", [SECRET], "server", None, None, None),
-            (f"npx -y b --key={SECRET}", [], "unknown", None, None, None),
-            (f"KEY=a/{SECRET} run", [], "unknown", None, None, None),
-            (f"${{{SECRET}}}", [], "unknown", None, None, None),
+            ("/opt/x/server", [MARKER], "server", None, None, None),
+            (f"npx -y b --key={MARKER}", [], "unknown", None, None, None),
+            (f"KEY=a/{MARKER} run", [], "unknown", None, None, None),
+            (f"${{{MARKER}}}", [], "unknown", None, None, None),
         ):
             with self.subTest(command=command, args=args):
                 self.check(command, args, *expected)
 
     def test_a_remote_server_has_no_address(self):
-        entry = mcp_server("s", "project", {"type": "http", "url": f"https://x.test/?k={SECRET}",
-                                            "headers": {"A": SECRET}})
+        entry = mcp_server("s", "project", {"type": "http", "url": f"https://x.test/?k={MARKER}",
+                                            "headers": {"A": MARKER}})
         self.assertEqual(entry, {"name": "s", "scope": "project", "transport": "remote", "pinned": None})
 
     def test_odd_values_do_not_fail(self):
