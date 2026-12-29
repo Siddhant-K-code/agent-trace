@@ -315,12 +315,45 @@ def _config_file(root: str | Path) -> tuple[str, str, bool] | None:
     return None
 
 
-def config_endpoint(root: str | Path) -> tuple[str, str] | None:
-    """Return the file name and value of ``push.endpoint`` in *root*'s config file.
+def _yaml_mapping(name: str, text: str) -> str:
+    """Put top-level keys in column zero, ignoring comments and document markers."""
+    lines = []
+    indent = None
+    ended = False
+    for line in re.split(r"\r\n|\r|\n", text):
+        body = line.lstrip(" \t")
+        if not body or body.startswith("#"):
+            continue
+        marker = _yaml_value(body)
+        if not lines and marker == "---":
+            continue
+        if marker == "...":
+            ended = True
+            continue
+        if ended or body.startswith(("---", "%")):
+            raise _config_problem(name, "needs a single YAML mapping")
+        if indent is None:
+            indent = len(line) - len(body)
+        if len(line) - len(body) < indent:
+            raise _config_problem(name, "has inconsistent top-level indentation")
+        lines.append(line[indent:])
+    return "\n".join(lines)
+
+
+def _unique_config_keys(pairs: list[tuple[str, object]]) -> dict:
+    # A second push block or enabled flag must not erase an exclusion.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate config key")
+    return result
+
+
+def _push_config(root: str | Path) -> tuple[str, str | None, bool] | None:
+    """Read the project's endpoint and upload permission from one config snapshot.
 
     The file is the first of ``.agent-strace.yaml``, ``.agent-strace.yml`` and
     ``.agent-strace.json``. In YAML the value is an ``endpoint:`` line in the
-    top-level ``push:`` block. None when there is no such value. A file that
+    top-level ``push:`` block. The endpoint defaults to None. A file that
     cannot be read, is not valid JSON, or has a ``push`` that is not a block
     or an object raises PushError with exit code 2.
     """
@@ -330,7 +363,7 @@ def config_endpoint(root: str | Path) -> tuple[str, str] | None:
     name, text, is_json = config
     if is_json:
         try:
-            data = json.loads(text)
+            data = json.loads(text, object_pairs_hook=_unique_config_keys)
         except (ValueError, RecursionError):
             raise _config_problem(name, "is not valid JSON") from None
         if not isinstance(data, dict):
@@ -341,28 +374,37 @@ def config_endpoint(root: str | Path) -> tuple[str, str] | None:
         if not isinstance(section, dict):
             raise _config_problem(name, 'has a "push" that is not an object')
         value = section.get("endpoint")
-        if value is None:
-            return None
-        if not isinstance(value, str):
+        if value is not None and not isinstance(value, str):
             raise PushError(f"push.endpoint in {name} must be a URL string", EXIT_USAGE)
-        return name, value
+        enabled = section.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise _config_problem(name, "needs true or false for push.enabled")
+        return name, value, enabled
     # push reads block YAML only. Each shape below is valid YAML that could
     # name an endpoint push would not see, so the sessions would go elsewhere.
     block_hint = "Write push: alone, then endpoint: and the URL on one line indented below it"
-    for line in re.split(r"\r\n|\r|\n", text):
+    text = _yaml_mapping(name, text)
+    seen_push = False
+    for line in text.split("\n"):
         if line[:1] in ("", " ", "\t", "#"):
             continue
         if line[:1] in ("{", "["):
             raise _config_problem(name, "is a YAML flow collection", block_hint)
         if line[:1] == "?" and line[1:2] in ("", " ", "\t"):
             raise _config_problem(name, "has an explicit ? key", block_hint)
+        if line.startswith(("<<", "&", "!", "*")) or (line.startswith('"') and "\\" in line.partition(":")[0]):
+            raise _config_problem(name, "has an unsupported YAML key", block_hint)
         pair = yaml_pair(line.rstrip(" \t"))
         if pair is None or pair[0] != "push":
             continue
+        if seen_push:
+            raise _config_problem(name, "has more than one push block")
+        seen_push = True
         rest = _yaml_value(pair[1])
         if rest not in _YAML_NULLS and rest != "{}":
             raise _config_problem(name, "has a value on its push: line", block_hint)
     value = None
+    enabled = True
     lead = None
     value_below = False
     for indent, body in yaml_section_lines(text, "push"):
@@ -377,11 +419,24 @@ def config_endpoint(root: str | Path) -> tuple[str, str] | None:
             raise _config_problem(name, "has a line in its push: block that is not key: value", block_hint)
         value_below = False
         if pair[0] == "endpoint":
+            if value is not None:
+                raise _config_problem(name, "has more than one push.endpoint")
             value = _unquote(_yaml_value(pair[1]))
             value_below = value in _YAML_NULLS
-    if value is None or value in _YAML_NULLS:
+        elif pair[0] == "enabled":
+            flag = _yaml_value(pair[1]).lower()
+            if flag not in ("true", "false"):
+                raise _config_problem(name, "needs true or false for push.enabled")
+            enabled = enabled and flag == "true"
+    return name, None if value in _YAML_NULLS else value, enabled
+
+
+def config_endpoint(root: str | Path) -> tuple[str, str] | None:
+    """Return the file name and endpoint if a project pins a collector."""
+    config = _push_config(root)
+    if config is None or config[1] is None:
         return None
-    return name, value
+    return config[0], config[1]
 
 
 def _yaml_value(text: str) -> str:
@@ -393,36 +448,18 @@ def project_allows_upload(root: Path, endpoint: str) -> bool:
     """Check the actual project, even when push was run from somewhere else."""
     if any((root / name).is_symlink() for name in CONFIG_FILES):
         raise PushError("refusing a symlinked project configuration")
-    configured = config_endpoint(root) if endpoint else None
-    if configured:
+    config = _push_config(root)
+    if config is None:
+        return True
+    _, configured, enabled = config
+    if endpoint and configured is not None:
         try:
-            value = validate_collector_endpoint(configured[1], allow_insecure_http=True)
+            value = validate_collector_endpoint(configured, allow_insecure_http=True)
         except ValueError:
             raise PushError("invalid collector in project configuration", EXIT_USAGE) from None
         if _canonical(value) != _canonical(endpoint):
             raise PushError("the project is configured for another collector", EXIT_USAGE)
-    config = _config_file(root)
-    if config is None:
-        return True
-    name, text, is_json = config
-    if is_json:
-        try:
-            section = json.loads(text).get("push") or {}
-            enabled = section.get("enabled", True)
-        except (AttributeError, ValueError, RecursionError):
-            raise _config_problem(name, "has an invalid push configuration") from None
-        if isinstance(enabled, bool):
-            return enabled
-        raise _config_problem(name, "needs true or false for push.enabled")
-    for _, body in yaml_section_lines(text, "push"):
-        pair = yaml_pair(body)
-        if pair and pair[0] == "enabled":
-            enabled = _yaml_value(pair[1]).lower()
-            if enabled == "false":
-                return False
-            if enabled != "true":
-                raise _config_problem(name, "needs true or false for push.enabled")
-    return True
+    return enabled
 
 
 def _named_endpoint(args: argparse.Namespace, root: Path) -> tuple[str, str] | None:

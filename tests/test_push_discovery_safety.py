@@ -139,6 +139,51 @@ class DiscoverySafety(PushCase):
         self.assertEqual(saved.pop("project_stores"), {str(self.a / ".agent-traces"): [str(self.a)]})
         self.assertEqual(saved, data)
 
+    def test_two_rows_for_one_directory_cannot_override_an_exclusion(self):
+        alias = self.work / "A"
+        self.record(self.a, "upper", project=alias)
+        self.record(self.a, "lower")
+        # Also exercise this path on case-sensitive CI hosts.
+        alias.mkdir(exist_ok=True)
+        with mock.patch("os.path.samefile", side_effect=lambda a, b: str(a).lower() == str(b).lower()):
+            self.discover(answer="1\n")
+            self.assertIn("0 on, 2 off.", self.out.getvalue())
+            choices = login.read_push_file(self.push_json)["projects"]
+            self.assertEqual(choices, {str(p): {"upload": False} for p in (alias, self.a)})
+            code, shown, err = self.run_push("--all", "--dry-run", "--show")
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("POST /sessions", shown)
+
+    def test_indented_yaml_excludes_projects_and_checks_their_collectors(self):
+        self.record(self.a, "first")
+        self.discover()
+        config = self.a / ".agent-strace.yaml"
+        header = "# Settings\n---\n  capture:\n    mode: metadata-only\n  push:\n"
+        config.write_text(header + "    enabled: false\n", encoding="utf-8")
+        self.assertEqual(self.reviewed(), {})
+        config.write_text(header + "    endpoint: https://other.example.com\n", encoding="utf-8")
+        with self.assertRaises(push.PushError):
+            self.reviewed()
+        config.write_text(header + "    enabled: true\n", encoding="utf-8")
+        self.assertEqual(self.reviewed(), {self.a / ".agent-traces": {"first": str(self.a)}})
+
+    def test_ambiguous_config_cannot_silently_override_an_exclusion(self):
+        self.record(self.a, "first")
+        self.discover()
+        config = self.a / ".agent-strace.yaml"
+        for text in (
+            '{"push": {"enabled": false, "enabled": true}}',
+            '{"push": {"enabled": false}, "push": {}}',
+            "  push:\n    enabled: false\n  push:\n    enabled: true\n",
+            "  push: {enabled: false}\n",
+            '"pu\\x73h":\n  enabled: false\n',
+            "capture: {}\n---\n  push:\n    enabled: false\n",
+            "defaults: &defaults\n  push:\n    enabled: false\n<<: *defaults\n",
+        ):
+            with self.subTest(config=text), self.assertRaises(push.PushError):
+                config.write_text(text, encoding="utf-8")
+                self.reviewed()
+
     def test_concurrent_login_change_is_not_overwritten(self):
         self.record(self.a, "on")
         original = login.choose_projects

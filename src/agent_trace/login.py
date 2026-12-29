@@ -837,6 +837,16 @@ def choose_projects(
         for number in set(numbers):
             projects[number - 1].upload = not projects[number - 1].upload
         break
+    # A store can contain several spellings of one directory. Resolve
+    # conflicts before displaying the result or saving any row, so a later
+    # spelling cannot silently turn an excluded project back on.
+    from .push_controls import excluded
+
+    denied = {p.directory: {"upload": False} for p in projects if not p.upload}
+    for project in projects:
+        if project.upload and excluded(denied, project.directory):
+            project.upload = False
+            out.write(f"Keeping {inert(project.directory)} off because another name for it is off.\n")
     off = [project for project in projects if not project.upload]
     if numbers:
         out.write("\n".join(_project_lines(projects)) + "\n")

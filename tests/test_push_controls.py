@@ -123,6 +123,18 @@ class TestPushControls(unittest.TestCase):
         self.assertNotIn("auto_push", self.saved())
         self.assertEqual(self.saved()["projects"], {self.other: {"upload": False}})
 
+    def test_login_keeps_aliases_off_if_either_row_is_excluded(self):
+        alias = self.project.upper()
+        rows = [login.Project(alias, 1), login.Project(self.project, 1), login.Project(self.other, 1)]
+        with mock.patch.object(login, "find_projects", return_value=rows), \
+                mock.patch("os.path.samefile", side_effect=lambda a, b: a.lower() == b.lower()):
+            self.sign_in("1\ny\n")
+        choices = self.saved()["projects"]
+        self.assertFalse(choices[alias]["upload"])
+        self.assertFalse(choices[self.project]["upload"])
+        self.assertTrue(choices[self.other]["upload"])
+        self.assertIn("1 on, 2 off.", self.out.getvalue())
+
     def test_enable_is_local_idempotent_and_status_is_read_only(self):
         original = self.seed()
         self.assertEqual(self.change("on", all_stores=True, answer="y\n"), 0)

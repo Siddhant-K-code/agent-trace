@@ -169,6 +169,21 @@ class AutomaticUploads(PushCase):
             auto_push.drain()
             self.assertEqual(self.pending(), {})
 
+    def test_indented_yaml_blocks_hooks_and_previously_queued_uploads(self):
+        self.queue_one()
+        config = self.repo / ".agent-strace.yaml"
+        with no_network(), mock.patch.object(auto_push, "_launch") as launch, \
+                mock.patch.object(push, "_push_one", return_value=(True, "unexpected")) as attempt:
+            config.write_text("  push:\n    enabled: false\n", encoding="utf-8")
+            auto_push.drain()
+            self.assertEqual(self.pending(), {})
+            self.hook(self.repo, "disabled", "session-start")
+            config.write_text("  push:\n    endpoint: https://other.example.com\n", encoding="utf-8")
+            self.hook(self.repo, "different", "session-start")
+            self.assertEqual(self.pending(), {})
+            attempt.assert_not_called()
+            launch.assert_not_called()
+
     def test_queue_has_no_credentials_and_only_one_worker_can_send(self):
         self.queue_one()
         self.assertNotIn(MACHINE_KEY, self.queue.read_text(encoding="utf-8"))

@@ -1528,8 +1528,10 @@ the named roots, skipping symlinks, hidden directories and common dependency
 or build directories. It sends nothing. With `--dry-run` it also saves
 nothing and needs no login. Otherwise use the project numbers to toggle
 choices, or press Enter to keep them as shown. New projects start on and
-previous exclusions start off. An accepted review replaces the previous
-set of stores. Cancellation or an empty result leaves it unchanged.
+previous exclusions start off. If several names refer to the same directory,
+turning any one off keeps them all off in both discovery and login.
+An accepted review replaces the previous set of stores. Cancellation or an
+empty result leaves it unchanged.
 
 Only the last command above sends data. It uses each store's own ledger
 and includes only enabled projects reviewed for that store. Later sessions
@@ -1744,6 +1746,10 @@ holding the store and the recorded project. Set `push.enabled` to `false`
 in the project's config to exclude it from these operations and from a manual
 push run in that directory. An explicit endpoint override cannot bypass this choice or redirect uploads from a
 project configured for another collector.
+
+Use one YAML document with consistent indentation for top-level keys.
+Write the settings directly under `push:` and avoid YAML merges or duplicate
+keys. Ambiguous configuration can stop uploads.
 
 `push` reads `push.json` as `login --status` does: a symlinked
 `~/.agent-strace` or `push.json`, or a `push.json` that is not a regular
