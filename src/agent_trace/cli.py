@@ -3883,6 +3883,9 @@ def build_parser() -> argparse.ArgumentParser:
                         metavar="FILE",
                         help="also count the agent lines these Agent Trace (agent-trace.dev) "
                              "records attribute: JSON, a JSON array, or JSON Lines")
+    p_debt.add_argument("--outcome-days", dest="outcome_days", type=int, default=14, metavar="N",
+                        help="days after merge in which to follow each session's lines: "
+                             "reverted, fixed, rewritten or untouched (default: 14, 0 for no outcomes)")
 
     # context-score
     p_context_score = sub.add_parser(
