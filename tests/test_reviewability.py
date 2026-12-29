@@ -201,12 +201,26 @@ class TestClassifyValidation(unittest.TestCase):
             "cd App && xcodebuild test-without-building -scheme App": [("xcodebuild test", "test")],
             "xcodebuild -scheme App build test": [("xcodebuild test", "test")],
             "xcodebuild test -scheme App": [("xcodebuild test", "test")],
+            "xcodebuild build-for-testing -scheme App": [("xcodebuild build", "check")],
             "xcodebuild -scheme App analyze": [("xcodebuild analyze", "check")],
             "swift build -c release && swift test": [("swift build", "check"), ("swift test", "test")],
         }
         for command, expected in cases.items():
             with self.subTest(command=command):
                 self.assertEqual(classify_validation(command), expected)
+
+    def test_xcodebuild_option_values_are_not_actions(self):
+        for option in (
+            "-arch", "-archivePath", "-authenticationKeyPath", "-clonedSourcePackagesDirPath",
+            "-codeSizeProfileOutputDir", "-configuration", "-derivedDataPath", "-destination",
+            "-exportOptionsPlist", "-exportPath", "-localizationPath", "-only-test-configuration",
+            "-only-testing", "-output", "-packageCachePath", "-project", "-resultBundlePath",
+            "-resultStreamPath", "-scheme", "-sdk", "-skip-test-configuration", "-skip-testing",
+            "-target", "-test-enumeration-output-path", "-testPlan", "-testProductsPath",
+            "-toolchain", "-workspace", "-xcconfig", "-xctestrun",
+        ):
+            with self.subTest(option=option):
+                self.assertEqual(classify_validation(f"xcodebuild {option} test archive"), [])
 
     def test_non_validation_commands(self):
         for command in ("echo pytest", "ls -la", "git status", "cat pytest.ini", "xcodebuild -version",
