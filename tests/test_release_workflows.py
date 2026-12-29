@@ -259,6 +259,7 @@ class TestReleaseWorkflows(unittest.TestCase):
         for name, jobs in (
             ("test.yml", ("test", "lint", "windows", "action-install", "vscode-extension")),
             ("codeql.yml", ("analyze",)),
+            ("conformance.yml", ("conformance",)),
         ):
             workflow = (WORKFLOWS / name).read_text()
             triggers = workflow.split("\non:\n", 1)[1].split("\njobs:\n", 1)[0]
