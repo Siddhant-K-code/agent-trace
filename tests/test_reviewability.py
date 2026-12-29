@@ -202,6 +202,7 @@ class TestClassifyValidation(unittest.TestCase):
             "xcodebuild -scheme App build test": [("xcodebuild test", "test")],
             "xcodebuild test -scheme App": [("xcodebuild test", "test")],
             "xcodebuild build-for-testing -scheme App": [("xcodebuild build", "check")],
+            "xcrun xcodebuild test -scheme App": [("xcodebuild test", "test")],
             "xcodebuild -scheme App analyze": [("xcodebuild analyze", "check")],
             "swift build -c release && swift test": [("swift build", "check"), ("swift test", "test")],
         }
@@ -211,6 +212,8 @@ class TestClassifyValidation(unittest.TestCase):
 
     def test_xcodebuild_option_values_are_not_actions(self):
         for option in (
+            "-archive", "-authenticationKeyID", "-authenticationKeyIssuerID", "-exportLanguage",
+            "-framework", "-headers", "-library", "-testLanguage", "-testRegion",
             "-arch", "-archivePath", "-authenticationKeyPath", "-clonedSourcePackagesDirPath",
             "-codeSizeProfileOutputDir", "-configuration", "-derivedDataPath", "-destination",
             "-exportOptionsPlist", "-exportPath", "-localizationPath", "-only-test-configuration",
@@ -221,6 +224,14 @@ class TestClassifyValidation(unittest.TestCase):
         ):
             with self.subTest(option=option):
                 self.assertEqual(classify_validation(f"xcodebuild {option} test archive"), [])
+
+    def test_commands_that_only_print_are_not_checks(self):
+        for flag in ("-dry-run", "-help", "-list", "-n", "-showBuildSettingsForIndex", "-showsdks", "-usage", "-version"):
+            with self.subTest(flag=flag):
+                self.assertEqual(classify_validation(f"xcodebuild test -scheme App {flag}"), [])
+        for flag in ("--help", "-h", "--print-manifest-job-graph", "--show-bin-path", "--version"):
+            with self.subTest(flag=flag):
+                self.assertEqual(classify_validation(f"swift build -c release {flag}"), [])
 
     def test_non_validation_commands(self):
         for command in ("echo pytest", "ls -la", "git status", "cat pytest.ini", "xcodebuild -version",

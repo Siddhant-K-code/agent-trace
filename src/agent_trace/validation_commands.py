@@ -84,21 +84,25 @@ _VALIDATION_PREFIXES: tuple[tuple[tuple[str, ...], str, str], ...] = (
 )
 # xcodebuild options whose value could read as an action: "-scheme test".
 _XCODE_VALUE_OPTIONS = frozenset({
-    "-arch", "-archivepath", "-authenticationkeypath", "-clonedsourcepackagesdirpath",
-    "-codesizeprofileoutputdir", "-configuration", "-deriveddatapath", "-destination",
-    "-exportoptionsplist", "-exportpath", "-localizationpath", "-only-test-configuration",
-    "-only-testing", "-output", "-packagecachepath", "-project", "-resultbundlepath",
-    "-resultstreampath", "-scheme", "-sdk", "-skip-test-configuration", "-skip-testing", "-target",
-    "-test-enumeration-output-path", "-testplan", "-testproductspath", "-toolchain", "-workspace",
-    "-xcconfig", "-xctestrun",
+    "-arch", "-archive", "-archivepath", "-authenticationkeyid", "-authenticationkeyissuerid",
+    "-authenticationkeypath", "-clonedsourcepackagesdirpath", "-codesizeprofileoutputdir",
+    "-configuration", "-deriveddatapath", "-destination", "-exportlanguage", "-exportoptionsplist",
+    "-exportpath", "-framework", "-headers", "-library", "-localizationpath",
+    "-only-test-configuration", "-only-testing", "-output", "-packagecachepath", "-project",
+    "-resultbundlepath", "-resultstreampath", "-scheme", "-sdk", "-skip-test-configuration",
+    "-skip-testing", "-target", "-test-enumeration-output-path", "-testlanguage", "-testplan",
+    "-testproductspath", "-testregion", "-toolchain", "-workspace", "-xcconfig", "-xctestrun",
 })
 # xcodebuild flags that print something and exit, whatever action is named.
 _XCODE_PRINT_ONLY = frozenset({
-    "-enumerate-tests", "-showbuildsettings", "-showdestinations", "-showtestplans",
+    "-dry-run", "-enumerate-tests", "-help", "-list", "-n", "-showbuildsettings",
+    "-showbuildsettingsforindex", "-showdestinations", "-showsdks", "-showtestplans", "-usage",
+    "-version",
 })
+_SWIFT_PRINT_ONLY = frozenset({"--help", "-h", "--print-manifest-job-graph", "--show-bin-path", "--version"})
 _WRAPPERS: tuple[tuple[str, ...], ...] = (
     ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("hatch", "run"),
-    ("bundle", "exec"), ("npx",), ("bunx",), ("pnpm", "exec"), ("yarn", "exec"),
+    ("bundle", "exec"), ("xcrun",), ("npx",), ("bunx",), ("pnpm", "exec"), ("yarn", "exec"),
 )
 
 
@@ -179,6 +183,8 @@ def segment_label(segment: Sequence[str]) -> tuple[str, str] | None:
         return None
     if "/" in tokens[0] and not tokens[0].startswith("./"):
         tokens[0] = tokens[0].rsplit("/", 1)[-1]
+    if tokens[:2] == ["swift", "build"] and not _SWIFT_PRINT_ONLY.isdisjoint(tokens):
+        return None
     starts = [tokens]
     if tokens[0] == "xcodebuild":
         if not _XCODE_PRINT_ONLY.isdisjoint(tokens):
