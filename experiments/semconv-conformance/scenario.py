@@ -92,7 +92,7 @@ def _export(trace_dir: str, home: str, session_id: str, out: Path,
     if include_subagents:
         cmd.append("--include-subagents")
     subprocess.run(cmd, check=True, cwd=home, env=_clean_env(home),
-                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                   stdout=subprocess.DEVNULL)
     return json.loads(out.read_text(encoding="utf-8"))
 
 
@@ -117,7 +117,7 @@ def _record_sdk_calls(trace_dir: str, home: str, base_url: str) -> str:
     env["AGENT_TRACE_DIR"] = trace_dir
     done = subprocess.run(
         [sys.executable, str(HERE / "sdk_calls.py"), base_url],
-        check=True, cwd=home, env=env, capture_output=True, text=True,
+        check=True, cwd=home, env=env, stdout=subprocess.PIPE, text=True,
     )
     return done.stdout.strip().splitlines()[-1]
 
