@@ -2,6 +2,8 @@
 
 Three ways to capture agent sessions. Pick the one that matches your agent.
 
+For [Amp](amp.md), use the project plugin example to check one Python test run before a push, or connect the MCP server to read existing traces.
+
 ---
 
 ## Option 1: CLI hooks (recommended)
@@ -588,6 +590,22 @@ The plugin:
 - Records a subagent's child session on its own and links it to the parent session, so `tree` and `replay --expand-subagents` show it under the parent.
 - Adds the `/trace-review` command and an `agent_trace_review` tool, which run `agent-strace review` on the current branch before a pull request.
 - Records only sessions in a git repository, because `review` matches sessions to branches. Set `AGENT_STRACE_OPENCODE_SCOPE=all` in OpenCode's environment to record every session.
+
+**Background shells.** After upgrading, run `agent-strace setup --cli opencode`
+again and restart OpenCode. For clients that supply a shell ID on launch and
+terminal `session.synthetic` metadata, the plugin keeps the original
+`tool_result` and records a separate `shell_completion`. Only lifecycle fields
+and a session-scoped reference are added. No command output is copied from
+the notice. If a notice arrives after the run closes, the plugin holds it in
+memory until the next run of that session. Closing the plugin first can lose
+that notice. Missing or conflicting references leave the outcome unknown.
+Older traces cannot recover a missing completion.
+
+In `agent-strace review SESSION_ID --format json`, open the validation
+finding's `facts.background_shells`. Recognized checks also carry
+`runs[].background_shell`. Compare the completion time with the merge
+time and check the recorded state and exit code. A launch alone cannot
+prove a pass. A zero exit alone cannot identify the tested revision.
 
 The plugin runs `AGENT_STRACE_BIN` when set, else the `agent-strace` setup found on `PATH`, else `~/.local/bin/agent-strace`, else `agent-strace`. Re-run setup after upgrading agent-strace, or to change `--redact`/`--no-redact`. Setup replaces a plugin it wrote, and backs up a different `agent-trace.js` once as `agent-trace.js.agent-strace.bak`.
 

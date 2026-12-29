@@ -1091,23 +1091,29 @@ class TestHooksMetadataOnly(unittest.TestCase):
                 self.assertEqual(attrs["gen_ai.conversation.id"], native)
 
     def test_remote_endpoint_receives_metadata_only_redacted_events(self):
+        # The line and the session body are push's metadata tier's; see
+        # test_push_stream.py.
         with patch.dict(os.environ, {
             "AGENT_STRACE_ENDPOINT": "https://collector.invalid",
             "AGENT_TRACE_NO_REDACT": "1",
         }), patch(
-            "agent_trace.server.send_session_meta_to_endpoint", return_value=True
-        ), patch(
-            "agent_trace.server.send_event_to_endpoint", return_value=True
-        ) as send_event:
+            "agent_trace.server.send_session_body_to_endpoint", return_value=True
+        ) as send_body, patch(
+            "agent_trace.server.send_event_line_to_endpoint", return_value=True
+        ) as send_line:
             self._hook(["--metadata-only", "session-start"], {
                 "session_id": "remotemetaonly01",
                 "source": "startup",
                 "cwd": "/home/dev/secret-project",
             })
-        sent = send_event.call_args.args[0]
-        self.assertEqual(sent.data["redaction"], "on")
-        self.assertEqual(sent.data["capture"], "metadata-only")
-        self.assertEqual(sent.data["cwd"], "[OMITTED]")
+        sent = json.loads(send_line.call_args.args[0])
+        self.assertEqual(sent["data"]["redaction"], "on")
+        self.assertEqual(sent["data"]["capture"], "metadata-only")
+        self.assertEqual(sent["data"]["cwd"], "[OMITTED]")
+        body = send_body.call_args.args[0]
+        self.assertEqual(body["upload_tier"], "metadata")
+        self.assertNotIn("command", body)
+        self.assertEqual(body["attribution"]["working_dir"], "[OMITTED]")
 
 
 def _refuse_constant(token):

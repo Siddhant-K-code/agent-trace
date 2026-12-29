@@ -14,10 +14,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import ssl
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -106,6 +108,19 @@ def stored_meta(port: int, session_id: str) -> dict:
     return json.loads(body)
 
 
+def stream_lines(port: int, session_id: str, count: int, *, tier: str | None = "metadata") -> None:
+    """Store *count* lines without seq for the session, as hooks stream them, after its body with *tier*."""
+    body = {"session_id": session_id, "started_at": NOW}
+    if tier is not None:
+        body["upload_tier"] = tier
+    collector_request(port, "POST", "/sessions", json.dumps(body).encode())
+    for number in range(count):
+        collector_request(port, "POST", "/events", json.dumps(
+            {"event_type": "tool_call", "timestamp": NOW + number, "event_id": f"streamed-{number}",
+             "session_id": session_id, "data": {"capture": "metadata-only"}}).encode() + b"\n",
+            "application/x-ndjson")
+
+
 @dataclass
 class Seen:
     number: int
@@ -180,6 +195,9 @@ class FaultProxy:
 
     def events_posts(self) -> list[Seen]:
         return [seen for seen in self.seen if (seen.method, seen.path) == ("POST", "/events")]
+
+    def session_posts(self) -> list[Seen]:
+        return [seen for seen in self.seen if (seen.method, seen.path) == ("POST", "/sessions")]
 
     def _serve(self) -> None:
         while True:
@@ -419,9 +437,11 @@ class TestUpload(PushCase):
         self.assertEqual(code, 0, err)
         self.assertIn("sess-big-0001  uploaded: 1200 events confirmed (1200 sent in this run)", out)
         self.assertEqual([len(seen.seqs()) for seen in proxy.events_posts()], [500, 500, 200])
+        # A new session starts with GET /sessions/<id>: the hooks may have
+        # streamed lines for it. Here the collector has no such session.
         self.assertEqual(
             [(seen.method, seen.path) for seen in proxy.seen],
-            [("POST", "/sessions"), ("GET", "/sessions/sess-big-0001")]
+            [("GET", "/sessions/sess-big-0001"), ("POST", "/sessions"), ("GET", "/sessions/sess-big-0001")]
             + [("POST", "/events")] * 3
             + [("POST", "/sessions"), ("GET", "/sessions/sess-big-0001")],
         )
@@ -552,7 +572,10 @@ class TestUpload(PushCase):
         self.assertIn("Stopped. Sessions confirmed before the stop are in the upload ledger.", err)
         sessions = self.ledger()["endpoints"][proxy.url]["sessions"]
         self.assertEqual(sessions["sess-done-01"]["status"], "uploaded")
-        self.assertNotIn("sess-cut-001", sessions)
+        # Written before the session's first post: nothing confirmed, no error.
+        self.assertEqual({name: sessions["sess-cut-001"].get(name) for name in (
+            "status", "confirmed_seq", "confirmed_count", "error", "streamed_count")},
+            {"status": "sending", "confirmed_seq": 0, "confirmed_count": 0, "error": None, "streamed_count": None})
         self.assertEqual(sorted(e["seq"] for e in stored_events(port, "sess-cut-001")), list(range(1, 1001)))
         code, out, err = self.run_push()
         self.assertEqual(code, 0, err)
@@ -619,7 +642,9 @@ class TestConnectionCut(PushCase):
         state = {"cut": True}
 
         def decide(seen, _length):
-            if state["cut"] and (seen.method, seen.path) == ("POST", "/events") and seen.number > 3:
+            # Requests 1 to 3 are GET /sessions/<id>, POST /sessions and the
+            # counts check; the first batch goes through.
+            if state["cut"] and (seen.method, seen.path) == ("POST", "/events") and seen.number > 4:
                 return "cut_mid_body"
             return "forward"
 
@@ -648,14 +673,16 @@ class TestConnectionCut(PushCase):
         def decide(seen, _length):
             if seen.method == "GET":
                 gets.append(seen)
-                if len(gets) == 2:
+                # After the GET a new session starts with, and the counts
+                # check: the GET that confirms the upload.
+                if len(gets) == 3:
                     return "reset"
             return "forward"
 
         proxy, port, _storage = self.proxied(decide)
         code, _out, err = self.run_push()
         self.assertEqual(code, 0, err)
-        self.assertEqual(len(gets), 3)
+        self.assertEqual(len(gets), 4)
         self.assertEqual(self.fake.sleeps, [1.0])
         self.assertIn("Could not reach the collector", err)
         self.assert_stored_once(port, "sess-0001", 3)
@@ -1183,6 +1210,486 @@ class TestConfirmation(PushCase):
             self.assertEqual((entry["status"], entry["error"], entry["confirmed_seq"]),
                              ("sending", "count_mismatch", 0))
 
+    def test_lines_streamed_before_the_first_push_settle_by_exact_count(self):
+        self.make_session("sess-0001", 3)
+        proxy, port, _storage = self.proxied(forward)
+        stream_lines(port, "sess-0001", 2)
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        # The requests a new session costs, with no GET before the batch:
+        # the counts read first showed the collector reports them.
+        self.assertEqual([(seen.method, seen.path) for seen in proxy.seen], [
+            ("GET", "/sessions/sess-0001"), ("POST", "/sessions"), ("POST", "/events"),
+            ("POST", "/sessions"), ("GET", "/sessions/sess-0001")])
+        self.assertIn("sess-0001  settled by exact count: 3 events confirmed (3 sent in this run), "
+                      "next to the 2 events without seq the hooks streamed\n", out)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 settled by exact count.\n", out)
+        self.assertEqual([seen for seen in proxy.session_posts() if b"local_chain_ok" in seen.body], [])
+        entry = self.entry(proxy.url, "sess-0001")
+        # The fields of any uploaded entry, and the three that say how.
+        self.assertEqual({name: value for name, value in entry.items() if name not in ("meta_sha256", "updated_at")}, {
+            "confirmed_seq": 3, "confirmed_count": 3, "confirmed_bytes": self.events_path("sess-0001").stat().st_size,
+            "status": "uploaded", "tier": "metadata", "sanitizer_version": "1",
+            "streamed_count": 2, "streamed_exact": 2, "settled": "exact_count"})
+        self.assertRegex(entry["meta_sha256"], "^[0-9a-f]{64}$")
+        # Unchanged, it is up to date, in a run and in a dry run.
+        proxy.seen.clear()
+        code, out, _err = self.run_push()
+        self.assertEqual((code, proxy.seen), (0, []))
+        self.assertIn("Done: 0 uploaded, 1 up to date, 0 not uploaded.\n", out)
+        code, out, _err = self.run_push("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("Up to date: 1 session.\n", out)
+        # New lines here settle it again, with the requests any confirmed
+        # session's new lines cost.
+        self.add_events("sess-0001", 2, start=100)
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(seen.method, seen.path) for seen in proxy.seen], [
+            ("POST", "/sessions"), ("GET", "/sessions/sess-0001"), ("POST", "/events"),
+            ("POST", "/sessions"), ("GET", "/sessions/sess-0001")])
+        self.assertEqual([seen.seqs() for seen in proxy.events_posts()], [[4, 5]])
+        self.assertIn("sess-0001  settled by exact count: 5 events confirmed (2 sent in this run), "
+                      "next to the 2 events without seq the hooks streamed\n", out)
+        self.assertEqual([seen for seen in proxy.session_posts() if b"local_chain_ok" in seen.body], [])
+
+    def test_lines_without_seq_at_another_tier_settle_nothing(self):
+        for tier in ("content", None):
+            with self.subTest(tier=tier):
+                self.fresh_store()
+                self.make_session("sess-0001", 3)
+                proxy, port, _storage = self.proxied(forward)
+                stream_lines(port, "sess-0001", 2, tier=tier)
+                for _run in range(2):
+                    code, out, _err = self.run_push()
+                    self.assertEqual(code, 1)
+                    self.assertIn("sess-0001  not uploaded: the collector has 5 events up to seq 3, "
+                                  "and this machine has 3 up to seq 3\n", out)
+                    entry = self.entry(proxy.url, "sess-0001")
+                    self.assertEqual((entry["status"], entry["streamed_count"]), ("sending", 2))
+                    self.assertNotIn("streamed_exact", entry)
+
+    def test_counts_read_first_with_lines_with_a_seq_settle_nothing(self):
+        # With the ledger gone, push reads the counts first. Lines with a seq
+        # are there, and a streamed line can hide next to them, so the events
+        # beyond max_seq are no exact count.
+        self.make_session("sess-0001", 2)
+        proxy, port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        stream_lines(port, "sess-0001", 1)
+        self.ledger_file.unlink()
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  not uploaded: the collector has 3 events up to seq 2, "
+                      "and this machine has 2 up to seq 2\n", out)
+        self.assertNotIn("streamed_exact", self.entry(proxy.url, "sess-0001"))
+
+    def test_the_tier_a_failed_run_posted_counts_nothing_exactly(self):
+        # The failed run posted the session with upload_tier "metadata": that
+        # tier is push's, not the hooks', so lines streamed since, with no
+        # tier of their own, are not counted exactly.
+        self.make_session("sess-0001", 2)
+        refused = http_answer(400, {"error": {"code": "invalid_request", "message": "no", "request_id": "r"}})
+        failing = [True]
+        _proxy, port, _storage = self.proxied(
+            lambda seen, _n: ("answer", refused) if failing[0] and seen.path == "/events" else "forward")
+        self.assertEqual(self.run_push()[0], 1)
+        self.assertEqual(stored_meta(port, "sess-0001")["upload_tier"], "metadata")
+        failing[0] = False
+        stream_lines(port, "sess-0001", 1, tier=None)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  not uploaded: the collector has 3 events up to seq 2, "
+                      "and this machine has 2 up to seq 2\n", out)
+
+    def test_lines_streamed_after_push_posted_a_session_are_not_counted_exactly(self):
+        # The counts read first find the session with no event, so push posts
+        # its metadata: a line streamed after that is in a session push posted.
+        self.make_session("sess-0001", 0)
+        proxy, port, _storage = self.proxied(forward)
+        stream_lines(port, "sess-0001", 0)
+        real = push.Uploader.post_session
+
+        def post_session(uploader, body):
+            real(uploader, body)
+            stream_lines(port, "sess-0001", 1, tier=None)
+
+        with mock.patch.object(push.Uploader, "post_session", post_session):
+            code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("sess-0001  streamed, not confirmable: the collector has 1 event without seq", out)
+        self.assertNotIn("streamed_exact", self.entry(proxy.url, "sess-0001"))
+
+    def stop_after_the_first_post(self):
+        """Return a decide that resets every request after the first POST /sessions, and its switch."""
+        state = {"failing": True, "posted": False}
+
+        def decide(seen, _length):
+            if state["failing"] and state["posted"]:
+                return "reset_early"
+            if state["failing"] and (seen.method, seen.path) == ("POST", "/sessions"):
+                state["posted"] = True
+            return "forward"
+        return decide, state
+
+    def test_a_run_that_stops_after_it_posted_leaves_an_entry_so_nothing_settles(self):
+        # The run posts the session with upload_tier "metadata", then stops:
+        # the collector is gone, or Ctrl-C. Lines a hook without
+        # --metadata-only streams since land in that session, so none is
+        # counted exactly.
+        for stop, lines in (("network", 1), ("network", 0), ("ctrl_c", 1)):
+            with self.subTest(stop=stop, lines=lines):
+                self.fresh_store()
+                self.make_session("sess-0001", lines)
+                decide, state = self.stop_after_the_first_post()
+                state["failing"] = stop == "network"
+                proxy, port, _storage = self.proxied(decide)
+                if stop == "ctrl_c":
+                    with mock.patch.object(push.Uploader, "post_events", side_effect=KeyboardInterrupt):
+                        self.assertEqual(self.run_push()[0], push.EXIT_INTERRUPTED)
+                else:
+                    self.assertEqual(self.run_push()[0], 1)
+                    self.assertTrue(state["posted"])
+                state["failing"] = False
+                self.assertEqual(stored_meta(port, "sess-0001")["upload_tier"], "metadata")
+                entry = self.entry(proxy.url, "sess-0001")
+                self.assertEqual((entry["status"], entry["confirmed_count"], entry.get("error")),
+                                 ("sending", 0, None))
+                stream_lines(port, "sess-0001", 1, tier=None)
+                if not lines:
+                    self.add_events("sess-0001", 1)
+                for _run in range(2):
+                    code, out, _err = self.run_push()
+                    self.assertEqual(code, 1)
+                    self.assertIn("sess-0001  not uploaded: the collector has 2 events up to seq 1, "
+                                  "and this machine has 1 up to seq 1\n", out)
+
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "needs SIGKILL")
+    def test_a_push_killed_after_it_posted_leaves_the_entry_it_wrote_before(self):
+        # Nothing of the killed process runs after the post, so only what it
+        # wrote before shows: a sending entry, and nothing settles. The
+        # second session of a run gets it with the first one's write.
+        for first in (False, True):
+            with self.subTest(after_another_session=first):
+                self.fresh_store()
+                if first:
+                    self.make_session("sess-0000", 1, started_at=NOW - 60)
+                self.make_session("sess-0001", 1)
+                child: list = []
+                # Oldest first, one batch each: sess-0001's is the last.
+                batches = [2 if first else 1]
+
+                def decide(seen, _length):
+                    if (seen.method, seen.path) == ("POST", "/events"):
+                        batches[0] -= 1
+                    if (seen.method, seen.path) == ("POST", "/events") and not batches[0] \
+                            and child[0].poll() is None:
+                        os.kill(child[0].pid, signal.SIGKILL)
+                        child[0].wait(timeout=30)
+                        return "reset_early"
+                    return "forward"
+
+                proxy, port, _storage = self.proxied(decide)
+                src = str(Path(push.__file__).resolve().parent.parent)
+                code = (f"import sys; sys.path.insert(0, {src!r}); sys.argv = ['agent-strace'] + sys.argv[1:]; "
+                        "from agent_trace.entry import main; main()")
+                child.append(subprocess.Popen(
+                    [sys.executable, "-I", "-c", code, "--trace-dir", str(self.traces), "push"],
+                    env=without_telemetry({"PATH": os.environ.get("PATH", ""), "HOME": str(self.home),
+                                           "TMPDIR": str(self.root)}),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                self.assertEqual(child[0].wait(timeout=120), -signal.SIGKILL)
+                # Before the first batch of a run, a GET checks the counts.
+                before = [("GET", "/sessions/sess-0000"), ("POST", "/sessions"), ("GET", "/sessions/sess-0000"),
+                          ("POST", "/events"), ("POST", "/sessions"), ("GET", "/sessions/sess-0000")]
+                check = [] if first else [("GET", "/sessions/sess-0001")]
+                self.assertEqual([(seen.method, seen.path) for seen in proxy.seen], [
+                    *(before if first else []),
+                    ("GET", "/sessions/sess-0001"), ("POST", "/sessions"), *check, ("POST", "/events")])
+                entry = self.entry(proxy.url, "sess-0001")
+                self.assertEqual({name: entry.get(name) for name in (
+                    "status", "confirmed_seq", "confirmed_count", "error", "streamed_count")},
+                    {"status": "sending", "confirmed_seq": 0, "confirmed_count": 0, "error": None,
+                     "streamed_count": None})
+                if first:
+                    self.assertEqual(self.entry(proxy.url, "sess-0000")["status"], "uploaded")
+                stream_lines(port, "sess-0001", 1, tier=None)
+                code, out, _err = self.run_push()
+                self.assertEqual(code, 1)
+                self.assertIn("sess-0001  not uploaded: the collector has 2 events up to seq 1, "
+                              "and this machine has 1 up to seq 1\n", out)
+
+    def test_a_run_that_stops_before_it_posts_writes_no_ledger(self):
+        self.make_session("sess-0001", 1)
+        self.proxied(lambda _seen, _length: "reset_early")
+        self.assertEqual(self.run_push()[0], 1)
+        self.assertFalse(self.ledger_file.exists())
+
+    def test_a_first_push_has_each_entry_on_disk_before_its_post_and_writes_once_a_session(self):
+        for number in range(3):
+            self.make_session(f"sess-000{number}", 2, started_at=NOW - 30 + number)
+        on_disk = []
+        proxy, _port, _storage = self.proxied(forward)
+        request = push.Client.request
+
+        def reading(client, method, path, **kwargs):
+            if (method, path) == ("POST", "/sessions"):
+                session_id = json.loads(kwargs["body"])["session_id"]
+                ledger = json.loads(self.ledger_file.read_text(encoding="utf-8"))
+                entry = ledger["endpoints"][proxy.url]["sessions"][session_id]
+                on_disk.append((session_id, entry["status"], entry["confirmed_count"]))
+            return request(client, method, path, **kwargs)
+
+        with mock.patch.object(push.Client, "request", reading), \
+                mock.patch.object(push, "write_ledger", wraps=push.write_ledger) as writes:
+            code, _out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        # Each session's two bodies, before and after its batch.
+        self.assertEqual(on_disk, [(f"sess-000{number}", "sending", 0) for number in range(3) for _ in range(2)])
+        # The first session's entry before its post, then one write after
+        # each session, which holds the next one's entry.
+        self.assertEqual(writes.call_count, 4)
+
+    def test_an_entry_given_ahead_to_a_session_found_unreadable_is_taken_back(self):
+        # Nothing of an unreadable session is sent, so the ledger keeps what
+        # it held for it: no entry, or one that counts as none.
+        for held in (None, {"status": "bogus"}):
+            for last in (False, True):
+                with self.subTest(held=held, unreadable_last=last):
+                    self.fresh_store()
+                    self.make_session("sess-0001", 2, started_at=NOW - 30)
+                    self.make_session("sess-0002", 2, started_at=NOW - 20)
+                    if not last:
+                        self.make_session("sess-0003", 2, started_at=NOW - 10)
+                    with self.events_path("sess-0002").open("a") as handle:
+                        handle.write("{not json\n")
+                    proxy, _port, _storage = self.proxied(forward)
+                    if held is not None:
+                        self.ledger_file.write_text(json.dumps({"version": 1, "endpoints": {
+                            proxy.url: {"sessions": {"sess-0002": held}}}}), encoding="utf-8")
+                    code, out, _err = self.run_push()
+                    self.assertEqual(code, 1)
+                    self.assertIn("sess-0002  not sent: line 3 of events.ndjson is not valid JSON", out)
+                    sessions = self.ledger()["endpoints"][proxy.url]["sessions"]
+                    self.assertEqual(sessions.get("sess-0002"), held)
+                    self.assertEqual({sid: entry["status"] for sid, entry in sessions.items() if sid != "sess-0002"},
+                                     {sid: "uploaded" for sid in ("sess-0001", "sess-0003")[:1 if last else 2]})
+
+    def test_a_session_with_an_entry_keeps_it_when_it_comes_after_a_new_one(self):
+        # Only a session the ledger has no entry for gets one with the write
+        # before it. One with an entry keeps it on disk until its own post, and
+        # is sent from where it stood: no read first, only its new line.
+        self.make_session("sess-0002", 2, started_at=NOW - 20)
+        proxy, _port, _storage = self.proxied(forward)
+        self.assertEqual(self.run_push()[0], 0)
+        before = self.entry(proxy.url, "sess-0002")
+        self.add_events("sess-0002", 1, start=2)
+        self.make_session("sess-0001", 1, started_at=NOW - 30)
+        proxy.seen.clear()
+        on_disk = []
+        request = push.Client.request
+
+        def reading(client, method, path, **kwargs):
+            if not on_disk and ("sess-0002" in path or b"sess-0002" in (kwargs.get("body") or b"")):
+                on_disk.append(self.entry(proxy.url, "sess-0002"))
+            return request(client, method, path, **kwargs)
+
+        with mock.patch.object(push.Client, "request", reading):
+            code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(on_disk, [before])
+        self.assertEqual([(seen.method, seen.path) for seen in proxy.seen
+                          if "sess-0002" in seen.path or b"sess-0002" in seen.body], [
+            ("POST", "/sessions"), ("POST", "/events"), ("POST", "/sessions"), ("GET", "/sessions/sess-0002")])
+        self.assertIn("sess-0002  uploaded: 3 events confirmed (1 sent in this run)\n", out)
+
+    def test_a_stop_before_the_next_session_posts_leaves_its_entry_and_changes_no_request(self):
+        # The entry goes with the write after the session before, so a stop
+        # in this session's read first leaves it, with nothing posted. The
+        # next run sends what it would send with no entry.
+        self.make_session("sess-0001", 1, started_at=NOW - 30)
+        self.make_session("sess-0002", 2, started_at=NOW - 20)
+        stopping = [True]
+
+        def decide(seen, _length):
+            if stopping[0] and (seen.method, seen.path) == ("GET", "/sessions/sess-0002"):
+                return "reset_early"
+            return "forward"
+
+        proxy, _port, _storage = self.proxied(decide)
+        self.assertEqual(self.run_push()[0], 1)
+        self.assertNotIn("sess-0002", [json.loads(seen.body)["session_id"] for seen in proxy.seen
+                                       if (seen.method, seen.path) == ("POST", "/sessions")])
+        entry = self.entry(proxy.url, "sess-0002")
+        self.assertEqual({name: entry.get(name) for name in (
+            "status", "confirmed_seq", "confirmed_count", "error", "streamed_count")},
+            {"status": "sending", "confirmed_seq": 0, "confirmed_count": 0, "error": None, "streamed_count": None})
+        stopping[0] = False
+        proxy.seen.clear()
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(seen.method, seen.path) for seen in proxy.seen], [
+            ("GET", "/sessions/sess-0002"), ("POST", "/sessions"), ("GET", "/sessions/sess-0002"),
+            ("POST", "/events"), ("POST", "/sessions"), ("GET", "/sessions/sess-0002")])
+        self.assertEqual([json.loads(seen.body).get("local_chain_ok") for seen in proxy.seen
+                          if (seen.method, seen.path) == ("POST", "/sessions")], [True, True])
+        self.assertIn("sess-0002  uploaded: 2 events confirmed (2 sent in this run)\n", out)
+
+    def test_two_sessions_streamed_then_recorded_settle_in_one_run(self):
+        # The second gets its entry with the first one's write, and settles
+        # from the ledger as it was: no entry.
+        self.make_session("sess-0001", 1, started_at=NOW - 30)
+        self.make_session("sess-0002", 1, started_at=NOW - 20)
+        proxy, port, _storage = self.proxied(forward)
+        stream_lines(port, "sess-0001", 2)
+        stream_lines(port, "sess-0002", 2)
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        for session_id in ("sess-0001", "sess-0002"):
+            self.assertIn(f"{session_id}  settled by exact count: 1 event confirmed (1 sent in this run), "
+                          "next to the 2 events without seq the hooks streamed\n", out)
+            self.assertEqual([(seen.method, seen.path) for seen in proxy.seen
+                              if session_id in seen.path or session_id.encode() in seen.body], [
+                ("GET", f"/sessions/{session_id}"), ("POST", "/sessions"), ("POST", "/events"),
+                ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+        self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 2 settled by exact count.\n", out)
+
+    def test_after_a_stop_the_next_run_reads_and_claims_as_with_no_entry(self):
+        # The entry written before the post holds no streamed_count of its
+        # own: the next run reads the counts first, as after no entry, and
+        # claims a passed chain exactly when they show nothing of the session.
+        for case in ("nothing streamed", "streamed, then lost", "streamed"):
+            with self.subTest(case=case):
+                self.fresh_store()
+                self.make_session("sess-0001", 2)
+                proxy, port, storage = self.proxied(forward)
+                if case != "nothing streamed":
+                    stream_lines(port, "sess-0001", 1)
+                # Ctrl-C once the session is posted, before its batch.
+                with mock.patch.object(push.Uploader, "post_events", side_effect=KeyboardInterrupt):
+                    self.assertEqual(self.run_push()[0], push.EXIT_INTERRUPTED)
+                self.assertNotIn("streamed_count", self.entry(proxy.url, "sess-0001"))
+                if case == "streamed, then lost":
+                    shutil.rmtree(storage / "sess-0001")
+                proxy.seen.clear()
+                code, out, _err = self.run_push()
+                # A first read that finds no such session leaves the check
+                # before the first batch to the batch.
+                check = [("GET", "/sessions/sess-0001")] if case == "streamed, then lost" else []
+                self.assertEqual([(seen.method, seen.path) for seen in proxy.seen], [
+                    ("GET", "/sessions/sess-0001"), ("POST", "/sessions"), *check, ("POST", "/events"),
+                    ("POST", "/sessions"), ("GET", "/sessions/sess-0001")])
+                chains = [json.loads(seen.body).get("local_chain_ok") for seen in proxy.seen
+                          if (seen.method, seen.path) == ("POST", "/sessions")]
+                if case == "streamed":
+                    self.assertEqual((code, chains), (1, [None, None]))
+                    self.assertIn("sess-0001  not uploaded: the collector has 3 events up to seq 2", out)
+                else:
+                    self.assertEqual((code, chains), (0, [True, True]))
+                    self.assertIn("sess-0001  uploaded: 2 events confirmed (2 sent in this run)\n", out)
+
+    def test_a_stopped_post_of_a_session_found_streamed_counts_nothing_exactly_after(self):
+        # The entry says no push posted the session, so push writes the
+        # sending entry before it posts here too.
+        self.make_session("sess-0001", 0)
+        decide, state = self.stop_after_the_first_post()
+        state["failing"] = False
+        proxy, port, storage = self.proxied(decide)
+        stream_lines(port, "sess-0001", 2)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["streamed_exact"], 2)
+        # The collector lost the session, and the metadata here changed, so
+        # push posts its own, with upload_tier "metadata", and stops.
+        shutil.rmtree(storage / "sess-0001")
+        meta_path = self.traces / "sess-0001" / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["ended_at"] = NOW + 500
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        state["failing"] = True
+        self.assertEqual(self.run_push()[0], 1)
+        state["failing"] = False
+        self.assertTrue(state["posted"])
+        entry = self.entry(proxy.url, "sess-0001")
+        self.assertEqual((entry["status"], entry.get("streamed_exact"), entry["streamed_count"]), ("sending", None, 2))
+        # A hook without --metadata-only streams into the session push created.
+        stream_lines(port, "sess-0001", 3, tier=None)
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("sess-0001  streamed, not confirmable: the collector has 3 events without seq", out)
+        self.assertNotIn("streamed_exact", self.entry(proxy.url, "sess-0001"))
+        self.add_events("sess-0001", 1)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  not uploaded: the collector has 4 events up to seq 1, "
+                      "and this machine has 1 up to seq 1\n", out)
+
+    def test_a_settle_with_new_rules_says_which_rules_the_earlier_lines_went_with(self):
+        self.make_session("sess-0001", 1)
+        proxy, port, _storage = self.proxied(forward)
+        stream_lines(port, "sess-0001", 2)
+        self.assertEqual(self.run_push()[0], 0)
+        self.add_events("sess-0001", 1, start=10)
+        with mock.patch.object(push, "METADATA_RULES_VERSION", "2"):
+            code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("sess-0001  settled by exact count: 2 events confirmed (1 sent in this run), "
+                      "next to the 2 events without seq the hooks streamed\n", out)
+        entry = self.entry(proxy.url, "sess-0001")
+        self.assertEqual((entry["settled"], entry["sanitizer_version"], entry["earlier_rules"]),
+                         ("exact_count", "2", [{"sanitizer_version": "1", "up_to_seq": 1}]))
+
+    def test_a_lower_max_seq_next_to_an_exact_count_settles_nothing(self):
+        self.make_session("sess-0001", 3)
+        reads = []
+
+        def decide(seen, _length):
+            if seen.method == "GET":
+                reads.append(seen)
+                if len(reads) == 2:
+                    return ("rewrite", lambda r: rewrite_json(r, lambda d: {**d, "max_seq": 2}))
+            return "forward"
+
+        _proxy, port, _storage = self.proxied(decide)
+        stream_lines(port, "sess-0001", 2)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  not uploaded: the collector has 5 events up to seq 2, and this machine has 3 "
+                      "up to seq 3; the next run sends the whole session again\n", out)
+
+    def test_a_settled_session_with_no_lines_left_here_counts_nothing_exactly(self):
+        # push posted the session when it settled it, so from then on a
+        # receiver that sets the fields an update sends has push's upload_tier.
+        self.make_session("sess-0001", 2)
+        proxy, port, storage = self.proxied(forward)
+        stream_lines(port, "sess-0001", 1)
+        self.assertEqual(self.run_push()[0], 0)
+        self.assertEqual(self.entry(proxy.url, "sess-0001")["settled"], "exact_count")
+        # The collector lost the session and the hooks streamed it again, and
+        # the local file lost its lines.
+        shutil.rmtree(storage / "sess-0001")
+        stream_lines(port, "sess-0001", 2)
+        self.events_path("sess-0001").write_bytes(b"")
+        code, out, err = self.run_push()
+        self.assertEqual(code, 0, err)
+        self.assertIn("sess-0001  streamed, not confirmable: the collector has 2 events without seq", out)
+        entry = self.entry(proxy.url, "sess-0001")
+        self.assertEqual(entry["streamed_count"], 2)
+        self.assertNotIn("streamed_exact", entry)
+
+    def test_a_settled_session_is_not_a_403_to_every_session(self):
+        self.make_session("sess-0001", 2, started_at=NOW - 60)
+        self.make_session("sess-0002", 2)
+        refused = http_answer(403, {"error": {"code": "forbidden", "message": "no", "request_id": "r"}})
+        _proxy, port, _storage = self.proxied(
+            lambda seen, _n: ("answer", refused) if seen.path == "/sessions/sess-0002" else "forward")
+        stream_lines(port, "sess-0001", 1)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  settled by exact count: 2 events confirmed", out)
+        self.assertIn("sess-0002  not uploaded: the collector refused this session for this key", out)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 1 not uploaded, 1 settled by exact count.\n", out)
+        self.assertNotIn(push._REFUSED_EVERY_SESSION, out)
+
     def test_a_wrong_max_seq_is_a_mismatch(self):
         self.make_session("sess-0001", 4)
 
@@ -1377,8 +1884,11 @@ class TestConfirmation(PushCase):
         self.make_session("sess-0002", 2)
         proxy, _port, _storage = self.proxied(forward)
         self.assertEqual(self.run_push()[0], 0)
+        # Each new session starts with a GET, and the first one sent also has
+        # the counts check before its first batch; the second has none.
         self.assertEqual([seen.path for seen in proxy.seen if seen.method == "GET"],
-                         ["/sessions/sess-0001", "/sessions/sess-0001", "/sessions/sess-0002"])
+                         ["/sessions/sess-0001", "/sessions/sess-0001", "/sessions/sess-0001",
+                          "/sessions/sess-0002", "/sessions/sess-0002"])
 
     def test_a_batch_answer_that_is_not_json_stops_its_session(self):
         self.make_session("sess-0001", 2)
@@ -1920,7 +2430,7 @@ class TestMetadataTier(PushCase):
         self.make_session("sess-0001", 3)
         proxy, port, _storage = self.proxied(forward)
         self.assertEqual(self.run_push()[0], 0)
-        body = json.loads(proxy.seen[0].body)
+        body = json.loads(proxy.session_posts()[0].body)
         self.assertEqual((body["upload_tier"], body["local_chain_ok"]), ("metadata", True))
         self.assertNotIn("research_opt_in", body)
         self.assertTrue(stored_meta(port, "sess-0001")["local_chain_ok"])
@@ -1935,7 +2445,7 @@ class TestMetadataTier(PushCase):
         path.write_text("\n".join(lines) + "\n")
         proxy, port, _storage = self.proxied(forward)
         self.assertEqual(self.run_push()[0], 0)
-        self.assertIs(json.loads(proxy.seen[0].body)["local_chain_ok"], False)
+        self.assertIs(json.loads(proxy.session_posts()[0].body)["local_chain_ok"], False)
         self.assertIs(stored_meta(port, "sess-0001")["local_chain_ok"], False)
 
     def test_seq_is_the_line_number_and_a_blank_line_keeps_its_number(self):
@@ -1960,7 +2470,7 @@ class TestMetadataTier(PushCase):
         self.assertEqual(self.run_push()[0], 0)
         self.assertEqual(proxy.events_posts()[0].seqs(), [1])
         # verify ran on the full lines only, so the chain is intact.
-        self.assertIs(json.loads(proxy.seen[0].body)["local_chain_ok"], True)
+        self.assertIs(json.loads(proxy.session_posts()[0].body)["local_chain_ok"], True)
         path.write_bytes(full)
         self.assertEqual(self.run_push()[0], 0)
         self.assert_stored_once(port, "sess-0001", 2)
@@ -2505,7 +3015,7 @@ class TestKeyNeverShown(PushCase):
         self.assertIn("sess-dev-1", out)
         self.assertNotIn("[redacted]", out + err)
         # The shortest key push sends.
-        self.save_login("http://127.0.0.1:9", key="k" * push.MIN_KEY_LENGTH)
+        self.save_login("http://127.0.0.1:9", key="k" * login.KEY_MIN_LENGTH)
         with no_network():
             code, out, _err = self.run_push("--dry-run")
         self.assertNotIn("A push would stop", out)
@@ -2757,6 +3267,51 @@ class TestLedger(PushCase):
                          ("uploaded", "2", 13))
         self.assertEqual(entry["earlier_rules"], [{"sanitizer_version": "1", "up_to_seq": 10}])
         self.assert_stored_once(port, "sess-0001", 13)
+
+    def test_only_an_uploaded_entry_with_the_same_count_holds_an_exact_count(self):
+        base = {"status": "uploaded", "confirmed_count": 0, "streamed_count": 2, "streamed_exact": 2}
+        for change, exact in (({}, 2), ({"status": "sending"}, 0), ({"streamed_exact": 3}, 0),
+                              ({"streamed_count": 3}, 0), ({"streamed_exact": True}, 0),
+                              ({"streamed_exact": "2"}, 0), ({"streamed_exact": 0, "streamed_count": 0}, 0),
+                              ({"streamed_count": None}, 0)):
+            with self.subTest(change=change):
+                entry = {**base, **change}
+                self.assertEqual(push._streamed_exact(entry), exact)
+                self.assertIs(push._only_hooks_posted(entry), bool(exact))
+        self.assertEqual(push._streamed_exact(None), 0)
+        self.assertIs(push._only_hooks_posted(None), True)
+        # An entry that confirmed lines here is one push posted.
+        self.assertIs(push._only_hooks_posted({**base, "confirmed_count": 1}), False)
+        # Unchanged, a settled session is up to date; one whose count does
+        # not hold, or with another "settled", is streamed, as before.
+        for change, counts in (({"settled": "exact_count", "confirmed_count": 3}, (1, 0)),
+                               ({"settled": "exact_count", "streamed_exact": 3}, (0, 1)),
+                               ({"settled": "by_hand"}, (0, 1)), ({}, (0, 1))):
+            with self.subTest(change=change):
+                selection = push._Selection()
+                push._count_unchanged(selection, {**base, **change})
+                self.assertEqual((selection.up_to_date, selection.streamed), counts)
+
+    def test_a_ledger_from_before_the_exact_count_reads_as_before(self):
+        # 0.152.0 to 0.155.0 write streamed_count alone. Such a streamed
+        # entry is skipped as streamed, and with a line here it fails as it did.
+        self.make_session("sess-0001", 0)
+        proxy, port, _storage = self.proxied(forward)
+        stream_lines(port, "sess-0001", 2)
+        self.assertEqual(self.run_push()[0], 0)
+        ledger = self.ledger()
+        ledger["endpoints"][proxy.url]["sessions"]["sess-0001"].pop("streamed_exact", None)
+        self.ledger_file.write_text(json.dumps(ledger))
+        proxy.seen.clear()
+        code, out, _err = self.run_push()
+        self.assertEqual((code, proxy.seen), (0, []))
+        self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 streamed.\n", out)
+        self.add_events("sess-0001", 1)
+        code, out, _err = self.run_push()
+        self.assertEqual(code, 1)
+        self.assertIn("sess-0001  not uploaded: the collector has 3 events up to seq 1, "
+                      "and this machine has 1 up to seq 1\n", out)
+        self.assertNotIn("streamed_exact", self.entry(proxy.url, "sess-0001"))
 
     def test_only_usable_earlier_rules_are_read(self):
         entry = {"earlier_rules": [{"sanitizer_version": "1", "up_to_seq": 3, "note": "x"}, "junk",

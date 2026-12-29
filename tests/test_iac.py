@@ -21,6 +21,7 @@ sys.path.insert(0, "src")
 
 from agent_trace import iac
 from agent_trace.iac import (
+    ConfigError,
     _parse_yaml,
     _coerce,
     load_config,
@@ -96,15 +97,113 @@ class TestParseYaml(unittest.TestCase):
     def test_inline_comment_stripped(self):
         self.assertEqual(_parse_yaml("foo: bar  # comment\n")["foo"], "bar")
 
+    def test_hash_inside_a_value_is_kept(self):
+        yaml = ("rbac:\n"
+                '  - user: "svc #1"  # quoted\n'
+                "    role: admin  # comment\n"
+                "  - user: svc#2\n"
+                "    role: member\n")
+        self.assertEqual(_parse_yaml(yaml)["rbac"], [
+            {"user": "svc #1", "role": "admin"},
+            {"user": "svc#2", "role": "member"},
+        ])
+
+    def test_list_at_any_indent(self):
+        expected = {
+            "workspaces": [{"name": "prod"}, {"name": "staging"}],
+            "rbac": [{"user": "alice@example.com", "role": "admin"}],
+        }
+        for indent in ("", " ", "  ", "    "):
+            with self.subTest(indent=len(indent)):
+                yaml = ("workspaces:\n"
+                        f"{indent}- name: prod\n"
+                        f"{indent}- name: staging\n"
+                        "rbac:\n"
+                        f"{indent}- user: alice@example.com\n"
+                        f"{indent}  role: admin\n")
+                self.assertEqual(_parse_yaml(yaml), expected)
+
     def test_full_config(self):
         yaml = ("workspaces:\n  - name: prod\n"
                 "identities:\n  - name: billing-agent\n    team: backend\n"
                 "rbac:\n  - user: alice@example.com\n    role: admin\n"
-                "       - group: eng@example.com\n    role: member\n")
-        result = _parse_yaml(yaml)
-        self.assertEqual(len(result["workspaces"]), 1)
-        self.assertEqual(len(result["identities"]), 1)
-        self.assertGreaterEqual(len(result["rbac"]), 1)
+                "  - group: eng@example.com\n    role: member\n")
+        self.assertEqual(_parse_yaml(yaml), {
+            "workspaces": [{"name": "prod"}],
+            "identities": [{"name": "billing-agent", "team": "backend"}],
+            "rbac": [
+                {"user": "alice@example.com", "role": "admin"},
+                {"group": "eng@example.com", "role": "member"},
+            ],
+        })
+
+    def test_each_list_sets_its_own_indent(self):
+        yaml = ("workspaces:\n    - name: prod\n"
+                "identities:\n- name: billing-agent\n  team: backend\n"
+                "rbac:\n  -   user: alice\n      role: admin\n"
+                "  -\n     user: bob\n     role: member\n"
+                "  - # note\n    user: carol\n    role: viewer\n")
+        self.assertEqual(_parse_yaml(yaml), {
+            "workspaces": [{"name": "prod"}],
+            "identities": [{"name": "billing-agent", "team": "backend"}],
+            "rbac": [
+                {"user": "alice", "role": "admin"},
+                {"user": "bob", "role": "member"},
+                {"user": "carol", "role": "viewer"},
+            ],
+        })
+
+    def test_line_outside_a_plain_list_is_refused(self):
+        cases = {
+            "map before the list": (2, "  disabled:\n    - user: bob\n      role: admin\n"),
+            "tab before the dash": (2, "\t- user: alice\n\t  role: admin\n"),
+            "tab after the dash": (2, "  -\tuser: alice\n    role: admin\n"),
+            "tab before a key": (3, "  - user: alice\n\t\trole: admin\n"),
+            "key left of the first key": (3, "  - user: alice\n   role: admin\n"),
+            "key right of the first key": (3, "  - user: alice\n     role: admin\n"),
+            "key level with the dash": (3, "  - user: alice\n  role: admin\n"),
+            "key level with a bare dash": (3, "  -\n  user: alice\n"),
+            "nested list": (5, "    - user: alice\n      role: viewer\n      groups:\n"
+                               "        - user: bob\n          role: admin\n"),
+            "nested map": (4, "  - user: alice\n    meta:\n      role: admin\n"),
+            "dash left of the list": (3, "    - user: alice\n  - user: bob\n"),
+            "dash at the margin": (3, "  - user: alice\n- user: bob\n"),
+            "list in a list": (2, "  - - user: alice\n"),
+            "item without a key": (2, "  - alice\n"),
+            "flow item": (2, "  - {user: alice, role: admin}\n"),
+            "quoted key": (2, '  - "user": alice\n    role: admin\n'),
+            "anchor on an item": (2, "  - &a user: alice\n    role: admin\n"),
+            "no space after the colon": (3, "  - user: alice\n    role:admin\n"),
+            "text at the margin": (3, "  - user: alice\nrole\n"),
+        }
+        for name, (number, block) in cases.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(ConfigError, f"^line {number}: .* rbac$"):
+                    _parse_yaml("rbac:\n" + block)
+
+    def test_section_line_with_a_value_or_quotes_is_refused(self):
+        for line in ("rbac: []", "rbac: ~", "rbac: [{user: alice, role: admin}]",
+                     "rbac: &a", "rbac: # note\nrbac: []", '"rbac":', "'rbac' :"):
+            with self.subTest(line):
+                number = 3 + line.count("\n")
+                with self.assertRaisesRegex(ConfigError, f"^line {number}: write 'rbac:' alone"):
+                    _parse_yaml(f"workspaces:\n  - name: prod\n{line}\n"
+                                "  - user: alice\n    role: admin\n")
+
+    def test_bare_dash_starts_a_new_item(self):
+        yaml = "rbac:\n  - user: alice\n    role: admin\n  -\n    user: bob\n"
+        self.assertEqual(_parse_yaml(yaml)["rbac"],
+                         [{"user": "alice", "role": "admin"}, {"user": "bob"}])
+
+    def test_lines_in_other_blocks_are_skipped(self):
+        yaml = ("review:\n  paths:\n    - src\n   odd\n\t- tab: 1\n"
+                "capture:\n- rbac:\n  - user: bob\n    role: admin\n"
+                "rbac:\n  - user: alice\n    role: viewer\n"
+                "retention:\n  rules:\n      - days: 30\n")
+        self.assertEqual(_parse_yaml(yaml), {
+            "review": [], "capture": [], "retention": [],
+            "rbac": [{"user": "alice", "role": "viewer"}],
+        })
 
 
 class TestCoerce(unittest.TestCase):
@@ -138,6 +237,17 @@ class TestLoadConfig(unittest.TestCase):
         f = Path(self._tmp) / ".agent-strace.yaml"
         f.write_text("workspaces:\n  - name: prod\n")
         self.assertEqual(load_config(f)["workspaces"], [{"name": "prod"}])
+
+    def test_byte_order_mark_is_dropped(self):
+        f = Path(self._tmp) / ".agent-strace.yaml"
+        f.write_bytes(b"\xef\xbb\xbfrbac:\r\n  - user: jos\xc3\xa9\r\n    role: admin\r\n")
+        self.assertEqual(load_config(f), {"rbac": [{"user": "jos\u00e9", "role": "admin"}]})
+
+    def test_config_that_is_not_utf8_is_refused(self):
+        f = Path(self._tmp) / ".agent-strace.yaml"
+        f.write_text("rbac:\n  - user: alice\n    role: admin\n", encoding="utf-16")
+        with self.assertRaisesRegex(ConfigError, "^it is not valid UTF-8$"):
+            load_config(f)
 
 
 class TestApplyWorkspaces(unittest.TestCase):
@@ -286,6 +396,34 @@ class TestCLIApply(unittest.TestCase):
                                    "server": "", "auth_key": "", "dir": self._tmp})
         self.assertEqual(rc, 0)
         self.assertIn("+ workspace: prod", out)
+
+    def test_apply_reads_a_list_level_with_its_key(self):
+        cfg_file = Path(self._tmp) / ".agent-strace.yaml"
+        cfg_file.write_text("workspaces:\n- name: prod\n"
+                            "rbac:\n- user: alice@example.com\n  role: admin\n")
+        rc, out = _run(cmd_apply, {"config": str(cfg_file), "dry_run": False,
+                                   "server": "", "auth_key": "", "dir": self._tmp})
+        self.assertEqual(rc, 0)
+        self.assertIn("+2 added", out)
+        self.assertIn("prod", list_workspaces(self._tmp))
+        self.assertEqual(RBACStore(self._tmp).get_role("alice@example.com"), "admin")
+
+    def test_refused_line_applies_nothing_and_exits_1(self):
+        cfg_file = Path(self._tmp) / "config.yaml"
+        store = Path(self._tmp) / "store"
+        store.mkdir()
+        args = {"config": str(cfg_file), "server": "", "auth_key": "",
+                "dry_run": False, "dir": str(store)}
+        for number, rbac in ((5, "rbac:\n  - user: alice\n   role: admin\n"),
+                             (3, "rbac: []\n")):
+            cfg_file.write_text("workspaces:\n  - name: prod\n" + rbac)
+            for cmd in (cmd_apply, cmd_config_diff):
+                with self.subTest(cmd.__name__, line=number):
+                    with mock.patch("sys.stderr", new_callable=StringIO) as err:
+                        rc, out = _run(cmd, args)
+                    self.assertEqual((rc, out), (1, ""))
+                    self.assertIn(f"Invalid config {cfg_file}: line {number}: ", err.getvalue())
+                    self.assertEqual(list(store.iterdir()), [])
 
     def test_apply_dry_run(self):
         cfg_file = Path(self._tmp) / ".agent-strace.yaml"

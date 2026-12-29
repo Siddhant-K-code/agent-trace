@@ -141,7 +141,7 @@ def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
         # Match the home dir prefix in paths, replace with ~
         escaped = re.escape(home)
         rules.append(AnonymizationRule(
-            pattern=re.compile(escaped + r"(/[^\s\"']*)?"),
+            pattern=re.compile(escaped + r"(?!\.?[\w\-])(/[^\s\"']*)?"),
             replacement=lambda m: "~" + (m.group(1) or ""),
             description="home directory paths",
         ))
@@ -162,7 +162,10 @@ def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
     hostname = _get_hostname()
     if hostname:
         rules.append(AnonymizationRule(
-            pattern=re.compile(_NOT_A_MARKER + re.escape(hostname)),
+            pattern=re.compile(
+                _NOT_A_MARKER + r"(?<![^\W_])" + re.escape(hostname) + r"(?![^\W_])",
+                re.IGNORECASE,
+            ),
             replacement="<hostname>",
             description="hostname",
         ))

@@ -20,6 +20,7 @@ from .event_data import require_object_event_data
 from .inert import inert
 from .models import EventType
 from .store import TraceStore
+from .sensitive_paths import normalize_path
 
 
 # ---------------------------------------------------------------------------
@@ -88,17 +89,17 @@ def _top_dir(path: str) -> str | None:
 
     A ``dir/**`` made from an anchored path would allow the whole root,
     drive or home directory, and one made from a path whose first part is
-    ``..`` would reach outside the project. A path that starts with ``./``
-    has no ``dir/**`` that ``audit`` matches against it. Such paths are kept
-    as written.
+    ``..`` would reach outside the project. Such paths are kept as written.
+    So is a path that starts with ``./``: older audit releases did not
+    resolve the ``./``, so they matched no ``dir/**`` against such a path.
     """
     parts = Path(path).parts
     # The first part skips a leading "./", so "./~/x" has the first part "~".
     first = _first_part(path)
     if not parts or first == ".." or _is_anchored(path) or _is_anchored(first):
         return None
-    # Path drops a leading "./", so "./src/a.py" has the first part "src",
-    # and audit does not match "src/**" against "./src/a.py".
+    # Path drops a leading "./", so "./src/a.py" has the first part "src".
+    # It stays a literal, which every audit release matches.
     if not path.startswith(parts[0]):
         return None
     return parts[0]
@@ -198,7 +199,14 @@ def observe_session(store: TraceStore, session_id: str) -> dict:
         if rule == "read":
             for value in values:
                 path = value.strip()
-                if path and not path.startswith("/proc") and not path.startswith("/sys"):
+                # audit checks a read with "." and ".." resolved, so skip
+                # /proc and /sys as audit reads the path.
+                resolved = normalize_path(path)
+                if (
+                    path
+                    and resolved not in ("/proc", "/sys")
+                    and not resolved.startswith(("/proc/", "/sys/"))
+                ):
                     files_read.append(path)
 
         elif rule == "write":

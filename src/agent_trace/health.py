@@ -44,6 +44,7 @@ from .external_evidence import (
     signal_lines,
 )
 from .hook_config import (
+    claude_retention_warning,
     ADDED,
     CHANGED,
     ENTRY_REMOVED,
@@ -445,6 +446,7 @@ class HealthReport:
     checkpoint_signatures: tuple[CheckpointSignature, ...] | None = None
     # Set when the session's hooks recorded the hook settings they ran from.
     hook_config: HookConfigReport | None = None
+    retention_warning: str | None = None
 
     @property
     def exit_code(self) -> int:
@@ -474,6 +476,8 @@ class HealthReport:
             payload["checkpoint_signatures"] = [
                 signature.to_dict() for signature in self.checkpoint_signatures
             ]
+        if self.retention_warning:
+            payload["retention_warning"] = self.retention_warning
         if self.hook_config is not None:
             payload["hook_config"] = self.hook_config.to_dict()
         return payload
@@ -530,6 +534,8 @@ def _hook_config_text(hook_config: HookConfigReport) -> str:
     earlier = hook_config.compared_with
     if hook_config.changes:
         return f"changed since session {earlier}" if earlier else "changed during this session"
+    if hook_config.omitted:
+        return "not compared: this copy omits the hook file paths, digests or directory"
     return f"unchanged since session {earlier}" if earlier else "no earlier session to compare with"
 
 
@@ -538,6 +544,8 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
     w = out.write
     w(f"Evidence health: {result.status.value}\n")
     w(f"Session:   {report.session_id}\n")
+    if report.retention_warning:
+        w(f"WARNING: {report.retention_warning}\n")
     provider = result.provider or "unknown"
     if report.provider.source:
         provider += f" (from {_SOURCE_LABELS[report.provider.source]})"
@@ -677,6 +685,14 @@ def cmd_health(args: argparse.Namespace) -> int:
         return 2
     if external is not None:
         report = replace(report, external=external)
+    if report.provider.provider == "claude":
+        from .retention import RetentionConfig
+
+        try:
+            warning = claude_retention_warning(RetentionConfig.load().min_age_days)
+        except (OSError, ValueError):
+            warning = "Could not read retention policy to compare transcript lifetime."
+        report = replace(report, retention_warning=warning)
     if report.provider.provider == ENTIRE_PROVIDER:
         signatures = check_signatures(
             entire_checkpoint_ids(events), getattr(args, "commits", None) or "",

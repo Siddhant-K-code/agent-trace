@@ -197,7 +197,13 @@ same-extension code in the corresponding package. Matching does not trace import
 
 When a session runs below the repository root, a recorded path such as
 `src/x.test.ts` counts as `packages/api/src/x.test.ts` if that is the only
-changed path with that suffix. Ambiguous suffixes keep their recorded paths.
+changed path with that suffix. If several packages have the same suffix,
+the session's working directory inside the checkout selects the changed file.
+For example, a run from `packages/api` counts the API test once and leaves
+the corresponding test in `packages/web` unknown. If the resolved path is
+absent from the change, the ambiguous record adds no file. With no known
+checkout or working directory, or a directory outside this checkout, the
+recorded path is kept.
 
 Run evidence comes from pytest result lines, a single explicit
 successful pytest file target, or Jest/Vitest file results. A broad command
@@ -350,6 +356,94 @@ Not detected:
 A request body that names no event can still be read as an approval when the call
 also writes one that it does not send, as in
 `gh api … --input - <<< '{"body": "x"}'; echo '{"event": "APPROVE"}' > next.json`.
+
+### Investigate a GitHub PR
+
+A release engineer has a URL. The author worked in one repository and a
+second agent ran `gh pr merge` from a tools checkout. Select the trace stores
+for both. The lookup works offline, including outside a git repository.
+
+```bash
+pr=https://github.com/acme/widget/pull/42
+agent-strace review --pr "$pr" \
+  --pr-store /evidence/author --pr-store /evidence/tools
+```
+
+1. Check that both stores were read. An empty result can mean the acting
+   agent recorded elsewhere, capture was off or the target was unavailable.
+2. Read `actions` for recorded calls naming this repository and PR. Look at
+   every attempt, including failures. A passing tool result can mean GitHub
+   accepted an auto-merge request. Verify the final merge separately.
+3. Check `leads`. An unresolved `-R "$R"` stays unresolved. A simple literal
+   assignment immediately before the command can narrow the search
+   (`same_script_assignment`). A numbered `#42 MERGED` line from a script is
+   an output lead only. It could also come from a later status check. A
+   compound shell command can leave the individual action's result unknown.
+4. If you have GitHub read access, use the same URL to add the PR head,
+   merge commit and merge time. Only `gh` contacts GitHub. For an offline
+   investigation a teammate can save this JSON and pass it as a file.
+
+```bash
+gh pr view "$pr" --json url,headRefOid,mergedAt,mergeCommit |
+  agent-strace review --pr "$pr" --pr-metadata - \
+    --pr-store /evidence/author --pr-store /evidence/tools --format json
+```
+
+Compare `timing` and `signals`. A call that `overlaps_merge` is worth
+inspecting first. A call that `started_after_merge` may report the right
+commit and time while merely reading status. Allow for clock skew.
+`merge_prefix` and `merge_time` compare a recorded status line with the
+merge commit and time. Neither establishes the actor. For a squash, the
+reviewer checked the PR head, which can differ from the merge commit.
+
+5. Open `head_mentions` to find child replies mentioning the head or a
+   prefix of at least seven hexadecimal characters. Read each relevant
+   response. It could be a test summary, objection, or discussion of another
+   PR. Only explicit [reviewer decisions](#recommendations-from-delegated-reviewers)
+   appear under `delegated_reviews`. Check the revision and whether the
+   decision came before the merge.
+6. Use the numbered store, session ID and exact event ID to inspect a
+   single record locally. For a merge compare the call with its
+   `result_event_id`. For a delegated review, use `reviewer_session_id` and
+   `response_event_id`. Keep raw event contents out of shared tickets.
+
+```bash
+agent-strace --trace-dir /evidence/tools inspect SESSION_ID --event EVENT_ID
+```
+
+Record what the trace supports, who had authority to merge, and which
+policy exceptions still need an owner. A reviewer agent's recommendation
+cannot establish independent human approval.
+
+### Recommendations from delegated reviewers
+
+Ask a reviewer agent to return this JSON object as its complete answer, using
+the GitHub repository, PR number and commit it actually checked.
+
+```json
+{"delegated_review":{"repository":"acme/widget","number":42,"revision":"abc1234","verdict":"request_changes"}}
+```
+
+Run `agent-strace review PARENT_SESSION --format json` and look for
+`delegated_reviews`. Each reply names its reviewer and parent sessions, the
+response event and decision time. A resumed reviewer can produce several rows.
+The delegation link uses the latest preceding `subagent_start` for that child
+(`by_time`). A matching `delegation_event_id` in the result makes it
+`explicit`. Ties without an ID or conflicting IDs leave the link ambiguous.
+
+Use `recommend_merge`, `request_changes`, `conditional` or `abstain` as the
+verdict. Adapters can set `assistant_response.data.delegated_review` directly
+or report `unavailable`. For a linked child with no reply, an explicit
+`subagent_start.data.delegated_review_request` with `repository` and `number`
+records `unavailable` without a decision time. Ordinary task completions and
+free text supply no verdict.
+
+A GitHub change record includes only rows for its repository and PR. A prefix
+stays a prefix. Only a recorded full commit ID can match a known head exactly.
+Default redaction can mask a full ID, leaving the revision ambiguous. A
+different head makes the earlier recommendation stale. Summaries omit the
+prompt and review body. Recommendations never change GitHub approval counts
+or gate results.
 
 ### Scripts the session wrote and ran
 
@@ -785,7 +879,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.155.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -995,7 +1089,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.155.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -1263,7 +1357,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.155.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -1329,7 +1423,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.155.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -1553,7 +1647,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.155.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1687,7 +1781,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.155.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1737,7 +1831,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.155.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1875,7 +1969,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.151.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.155.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -1967,7 +2061,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.151.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.155.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -2141,7 +2235,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.155.0
         with:
           review-attest: "true"
 ```

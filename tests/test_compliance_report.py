@@ -900,6 +900,20 @@ class TestToolCallClasses(unittest.TestCase):
                 )
                 self.assertEqual(report["authorization_timeline"][0]["authorization"]["decision"], decision)
 
+    def test_retrospective_policy_resolves_dots_in_paths(self):
+        policy = {"files": {"read": {"allow": ["src/**"]}, "write": {"deny": ["/etc/**"]}}}
+        # The timeline lists a read only when it reads a sensitive file.
+        for tool_name, arguments, decision in (
+            ("Read", {"file_path": "src/../../etc/x.pem"}, "would_deny"),
+            ("Read", {"file_path": "./src/../x.pem"}, "would_deny"),
+            ("Read", {"file_path": "src/./x.pem"}, "would_allow"),
+            ("Write", {"file_path": "/w/../etc/hosts", "content": "x"}, "would_deny"),
+            ("Write", {"file_path": "/w/etc/hosts", "content": "x"}, "would_allow"),
+        ):
+            with self.subTest(arguments=arguments):
+                report = _call_report([(tool_name, arguments)], policy=policy)
+                self.assertEqual(report["authorization_timeline"][0]["authorization"]["decision"], decision)
+
     _READ_AND_COMMAND_POLICY = {
         "files": {"read": {"allow": ["src/**"], "deny": [".env"]}},
         "commands": {"allow": ["pytest"], "deny": ["rm -rf"]},
@@ -1130,6 +1144,55 @@ class TestFormatsOutputAndCLI(unittest.TestCase):
             self.assertEqual(cmd_compliance_report(args), 0)
             self.assertEqual(json.loads(output.read_text())["schema"],
                              "agent-strace-compliance-report/v1")
+
+    def _run_with_policy(self, directory: str, policy):
+        output = Path(directory) / "report.json"
+        args = SimpleNamespace(
+            trace_dir=str(Path(directory) / "traces"),
+            framework="aicpa-tsc", since="1d", until=None,
+            format="json", output=str(output), policy=policy, rescan=None,
+        )
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            code = cmd_compliance_report(args)
+        return code, err.getvalue(), output.exists()
+
+    def test_cli_exits_2_for_a_policy_file_it_cannot_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = os.getcwd()
+            os.chdir(directory)
+            try:
+                Path("dir.json").mkdir()
+                Path("bad.json").write_text("{not json")
+                Path("list.json").write_text("[]")
+                Path("latin1.json").write_bytes(b'{"files": {"read": {"allow": ["\xe9"]}}}')
+                for value, line in (
+                    ("missing.json", "Error: policy file not found: missing.json\n"),
+                    ("dir.json", "Error: policy file must be a regular file: dir.json\n"),
+                    ("bad.json", "Error: policy file is not valid bounded JSON: bad.json\n"),
+                    ("latin1.json", "Error: policy file must be UTF-8 JSON: latin1.json\n"),
+                    ("list.json", "Error: policy file must contain an object: list.json\n"),
+                    ("", "Error: --policy names no file\n"),
+                ):
+                    with self.subTest(value=value):
+                        self.assertEqual(self._run_with_policy(directory, value), (2, line, False))
+            finally:
+                os.chdir(cwd)
+
+    def test_cli_keeps_exit_1_for_policy_rules_with_the_wrong_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            policy = Path(directory) / "shape.json"
+            for rules, line in (
+                ({"files": "nope"}, "Error: policy sections must be objects\n"),
+                ({"files": {"read": {"allow": "src/**"}}}, "Error: policy rule lists must contain strings\n"),
+            ):
+                with self.subTest(rules=rules):
+                    policy.write_text(json.dumps(rules))
+                    self.assertEqual(self._run_with_policy(directory, str(policy)), (1, line, False))
+
+    def test_cli_without_policy_uses_none(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self._run_with_policy(directory, None), (0, "", True))
 
 
 if __name__ == "__main__":

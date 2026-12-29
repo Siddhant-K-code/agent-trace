@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,7 @@ from .global_scope import (
     git_root,
     is_agent_strace_hook_command,
 )
+from .hooks import OMITTED
 from .models import EventType, SessionMeta, TraceEvent, usable_text, usable_time
 from .store import TraceStore
 
@@ -74,6 +76,55 @@ def claude_config_dir() -> Path:
     if value is None:
         return Path("~/.claude").expanduser()
     return Path(os.path.abspath(value))
+
+
+def claude_managed_settings_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/ClaudeCode")
+    if sys.platform == "win32":
+        return Path(r"C:\Program Files\ClaudeCode")
+    return Path("/etc/claude-code")
+
+
+def claude_retention_warning(floor: int) -> str | None:
+    """Compare the effective cleanup setting without inspecting transcripts."""
+    if floor <= 0:
+        return None
+    try:
+        directory = claude_config_dir()
+        managed = claude_managed_settings_dir()
+        drop_ins = managed / "managed-settings.d"
+        if directory.is_symlink() or managed.is_symlink() or drop_ins.is_symlink():
+            return None
+        paths = [directory / "settings.json", managed / "managed-settings.json"]
+        if drop_ins.is_dir():
+            paths.extend(sorted((p for p in drop_ins.iterdir()
+                                 if p.suffix == ".json" and not p.name.startswith(".")), key=lambda p: p.name))
+        days = 30
+        configured = directory.is_dir()
+        for path in paths:
+            if path.is_symlink():
+                return None
+            if not path.exists():
+                continue
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_BYTES:
+                return None
+            settings = _read_json(path)
+            if not isinstance(settings, dict):
+                return None
+            configured = True
+            days = settings.get("cleanupPeriodDays", days)
+        if not configured:
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if type(days) is int and 0 <= days < floor:
+        return (
+            f"Claude Code cleanupPeriodDays ({days} days) is below the "
+            f"retention floor ({floor} days). Transcripts may expire before import or backfill."
+        )
+    return None
 
 
 def gemini_config_dir() -> Path:
@@ -224,20 +275,40 @@ class HookConfigReport:
     """What changed in the hook settings up to a session's last start.
 
     ``compared_with`` is the earlier session, or None when no earlier session
-    of the agent in this directory recorded its hook settings.
+    of the agent in this directory recorded its hook settings. ``omitted`` is
+    set on a metadata-only copy that keeps a placeholder for the hook file
+    paths, digests or directory: the comparison is unavailable there.
     """
 
     compared_with: str | None
     changes: tuple[HookConfigChange, ...]
+    omitted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "compared_with": self.compared_with,
             "changes": [change.to_dict() for change in self.changes],
         }
+        if self.omitted:
+            data["omitted"] = True
+        return data
 
 
 _Files = dict[str, tuple[str, bool]]
+
+
+def _withheld(event: TraceEvent) -> bool:
+    """Whether a session start recorded hook settings that this copy omits."""
+    data = event.data if isinstance(event.data, dict) else {}
+    value = data.get(HOOK_CONFIG_KEY)
+    return (
+        event.event_type == EventType.SESSION_START
+        and isinstance(value, list)
+        and any(
+            isinstance(item, dict) and OMITTED in (item.get("path"), item.get("digest"))
+            for item in value
+        )
+    )
 
 
 def _recorded(event: TraceEvent) -> _Files | None:
@@ -253,6 +324,8 @@ def _recorded(event: TraceEvent) -> _Files | None:
             and isinstance(item.get("path"), str)
             and isinstance(item.get("digest"), str)
             and isinstance(item.get("agent_strace"), bool)
+            # A metadata-only copy keeps OMITTED for the path and digest: nothing to compare.
+            and OMITTED not in (item["path"], item["digest"])
         ):
             return None
         files[item["path"]] = (item["digest"], item["agent_strace"])
@@ -272,9 +345,15 @@ def _compare(before: _Files, after: _Files) -> Iterator[HookConfigChange]:
             yield HookConfigChange(path, ADDED if old is None else CHANGED)
 
 
-def _working_dir(meta: SessionMeta) -> str:
+def _raw_working_dir(meta: SessionMeta) -> str:
     attribution = meta.attribution if isinstance(meta.attribution, dict) else {}
     return usable_text(attribution.get("working_dir"))
+
+
+def _working_dir(meta: SessionMeta) -> str:
+    working_dir = _raw_working_dir(meta)
+    # A metadata-only copy keeps OMITTED for the directory: it matches no session.
+    return "" if working_dir == OMITTED else working_dir
 
 
 def _earlier_start(
@@ -312,11 +391,12 @@ def hook_config_report(
 ) -> HookConfigReport | None:
     """Compare each start of a session with the one before it.
 
-    None when the session recorded no hook settings.
+    None when the session recorded no hook settings. A copy that omits them
+    gets a report marked ``omitted``.
     """
     starts = [(event, files) for event in events if (files := _recorded(event)) is not None]
     if not starts:
-        return None
+        return HookConfigReport(None, (), omitted=True) if any(map(_withheld, events)) else None
     first = usable_time(starts[0][0].timestamp)
     earlier = None if first is None else _earlier_start(store, meta, first)
     states = [files for _, files in starts]
@@ -330,4 +410,5 @@ def hook_config_report(
     return HookConfigReport(
         compared_with=earlier[0] if earlier is not None else None,
         changes=tuple(dict.fromkeys(changes)),
+        omitted=_raw_working_dir(meta) == OMITTED,
     )

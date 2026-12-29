@@ -47,6 +47,7 @@ from .event_data import (
 )
 from .fileutil import split_lf_lines
 from .inert import inert
+from .retention import RetentionConfig, format_protections, retention_protections
 from .models import (
     SINCE_DAYS_FORM,
     EventType,
@@ -835,6 +836,7 @@ def build_audit_readiness(
         "retention_coverage": {
             "ok": retention_days_present >= retention_days if sessions else False,
             "required_days": retention_days,
+            **retention_protections(store, RetentionConfig.load(), retention_days),
             "available_days": round(retention_days_present, 2),
         },
         "timestamp_continuity": {
@@ -885,6 +887,8 @@ def format_audit_readiness(report: dict, out: TextIO = sys.stdout) -> None:
         f"Retention coverage: {checks['retention_coverage']['available_days']} / "
         f"{checks['retention_coverage']['required_days']} days\n"
     )
+    coverage = checks["retention_coverage"]
+    out.write(format_protections(coverage, coverage["required_days"]))
     out.write(
         f"{'OK' if checks['timestamp_continuity']['ok'] else 'WARN'} "
         f"Timestamp continuity: {len(checks['timestamp_continuity']['gaps_over_24h'])} gaps over 24h\n"
@@ -898,10 +902,14 @@ def format_audit_readiness(report: dict, out: TextIO = sys.stdout) -> None:
 
 def cmd_audit_readiness(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir)
-    report = build_audit_readiness(
-        store,
-        retention_days=float(getattr(args, "retention_days", 90.0)),
-    )
+    try:
+        report = build_audit_readiness(
+            store,
+            retention_days=float(getattr(args, "retention_days", 90.0)),
+        )
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"[audit-readiness] {inert(exc)}\n")
+        return 2
     if getattr(args, "format", "text") == "json":
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
     else:

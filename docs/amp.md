@@ -1,0 +1,87 @@
+# Amp
+
+A checkout test passes. Before the push lands, someone changes the free shipping threshold in another file. Git rebases the branch cleanly. Does the earlier test still describe the commit about to ship?
+
+The [Amp project plugin example](https://github.com/Siddhant-K-code/agent-trace/tree/main/examples/amp/agent-trace) records one Python test run and checks it against the current commit. It adds an editable reminder to [Ship](https://ampcode.com/docs/orbs/shipping#the-default-ship-flow) to compare again before each push attempt. You can also [read existing traces over MCP](#read-existing-traces-in-amp) independently.
+
+## Install the Ship example
+
+Use a trusted Git project where the workspace root is the Git root, the base is `origin/main`, and `python3 -m unittest discover` runs the suite in under 120 seconds. The test process runs project code with the executor's permissions. Review both files before enabling the plugin.
+
+In the environment Amp uses for the project, install the tested package version alongside the project's test dependencies. Use Python 3.10 or newer. For an orb, install it **inside the orb** or in the project's orb setup.
+
+```sh
+python3 -m pip install 'agent-strace==0.155.0'
+python3 -c 'from agent_trace import code_state, code_match'
+git rev-parse --verify refs/remotes/origin/main
+```
+
+The wheel provides the Python library. Get the two plugin files from the matching AgentTrace release. From your target project's root, run these commands and review `index.ts` and `probe.py` in the downloaded directory.
+
+```sh
+version=$(python3 -c 'import agent_trace; print(agent_trace.__version__)')
+checkout=$(mktemp -d)
+git clone --depth 1 --branch "v$version" https://github.com/Siddhant-K-code/agent-trace.git "$checkout"
+src="$checkout/examples/amp/agent-trace"
+```
+
+For a local trial, keep both files together and exclude the copy so it stays out of the push and leaves the worktree clean.
+
+```sh
+mkdir -p .amp/plugins
+mkdir .amp/plugins/agent-trace &&
+  cp "$src/index.ts" "$src/probe.py" .amp/plugins/agent-trace/ &&
+  printf '\n/.amp/plugins/agent-trace/\n' >> "$(git rev-parse --git-path info/exclude)"
+git status --short
+```
+
+For a shared installation, commit the two reviewed files instead of excluding them. A new orb needs its own copy. In Amp, run **Reload Configuration** in the command palette. Look for `agent_trace_check` in the loaded plugin's tools. In the CLI use `amp plugins list`. See [Amp plugin loading](https://ampcode.com/docs/customize/plugins#reloading-plugins).
+
+## Try it without pushing
+
+Start with a clean feature branch. Use this prompt in one Amp thread.
+
+> Use agent_trace_check in test mode, then in compare mode. Report the outcome, test_base, candidate, match and action. Do not edit files, fetch, rebase or push.
+
+You can also check the helper from a terminal. This uses a separate test thread key.
+
+```sh
+python3 .amp/plugins/agent-trace/probe.py test T-demo
+python3 .amp/plugins/agent-trace/probe.py compare T-demo
+```
+
+`test` runs discovery with a fresh Python bytecode cache path. It records the working tree before and after the run, the exit code and a restricted unittest summary. If the process exits zero without a confirmed passing test, the trace stores that value as `process_returncode` so review cannot infer a pass from the exit alone.
+
+`compare` reads the latest run for this thread without running tests. It checks the current worktree and uses the [review code comparison](review.md#check-which-code-the-tests-ran-on) for the local `origin/main..HEAD` range. The helper never fetches, rebases or pushes.
+
+| Observation | Advice |
+|---|---|
+| A passing run matches the clean candidate (`exact`) | `matches` applies to this check only. A new commit message can leave the tested tree unchanged. |
+| A branch file differs (`changed`) or other files differ (`surroundings_changed`) after a pass | `rerun` asks for a fresh test and comparison. Even when validation still says `present`, the new threshold can change the result. |
+| The suite fails, no tests pass, the checkout is dirty or cannot be captured, or evidence is missing or incomplete | `stop`. Inspect the cause before proceeding. Treat any tool error as unknown. |
+
+For a second check, rebase a disposable branch onto a base that changed the threshold and ask for `compare` again in the **same thread**. Expect `surroundings_changed` when the changed setting is outside the branch diff. If the next run fails on the new commit, the result can be both `exact` and `failed`.
+
+## Limits and storage
+
+- [`changes.prompt`](https://ampcode.com/docs/customize/plugins#changes-prompt) adds instructions to **Ship** only. Open the dialog to inspect them before sending. The agent can skip a step. Keep required CI checks on the final commit.
+- Only calls to this tool record tests. Ordinary shell runs, prompts and other Amp actions are outside the example. Run one check at a time per thread. Ignored files, installed dependencies and test coverage are outside the comparison.
+- The worktree's Git directory holds `amp-agent-trace/<SHA-256 of thread ID>/`. Each test creates a local AgentTrace session. It can contain file paths and Git object IDs. The tool returns a summary to the Amp thread and discards raw test output. Run the suite directly to debug a failure.
+- To remove the example, remove the two plugin files and reload configuration. Local evidence stays in the Git directory until you remove it or discard the checkout.
+
+## Read existing traces in Amp
+
+To query recorded sessions, put `agent-strace` on the executor's `PATH` and merge this entry into `.amp/settings.json`. Replace the path with a dedicated trace directory visible to that executor. Use only sessions you are willing to expose to the thread. The [MCP server](mcp.md) can return complete events.
+
+```json
+{
+  "amp.mcpServers": {
+    "agent-trace": {
+      "command": "agent-strace",
+      "args": ["--trace-dir", "/absolute/path/to/project-traces", "mcp"]
+    }
+  }
+}
+```
+
+Review and approve the workspace server in Amp, then ask it to call `list_sessions`. For the Ship example, point the server at one thread's hashed directory, the parent of its session directories. The default server reads existing evidence only. See [Amp's MCP configuration for orbs](https://ampcode.com/docs/customize/mcp#mcp-servers-in-orbs).

@@ -24,18 +24,21 @@ import os
 import re
 import secrets
 import string
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unicodedata
 import unittest
+import warnings
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 from agent_trace.cli import build_parser
-from agent_trace.models import SessionMeta, TraceEvent
+from agent_trace.models import SessionMeta, TraceEvent, finite_json_dumps
 from agent_trace.server import (
     CONTRACT_HEADER,
     CONTRACT_VERSION,
@@ -95,6 +98,23 @@ _ENVELOPE_KEYS = {"code", "message", "request_id", "retry_after"}
 _REFUSED_KEYS = {"line", "seq", "code"}
 _MAX_SEQ = 2**53 - 1
 _ABSENT = {"$absent": True}
+# A session read: GET /sessions or GET /sessions/<id>, with at most one
+# trailing slash. Its 200 answer must name each member once in every object.
+_SESSION_READ = re.compile(r"/sessions(?:/[^/?]+)?/?")
+
+
+class ContractWarning(UserWarning):
+    """A response that breaks a SHOULD of the contract, which a step does not fail on."""
+
+
+def contract_warnings_raise() -> bool:
+    """Whether the warning filters make a ContractWarning from this file an error."""
+    with warnings.catch_warnings(record=True):
+        try:
+            warnings.warn("is this an error?", ContractWarning)
+        except ContractWarning:
+            return True
+    return False
 
 
 def fixture_paths() -> list[str]:
@@ -388,7 +408,10 @@ class _FixtureRunner:
             state = FixtureState()
         request = step["request"]
         response, body, headers = self.send_request(name, number, request, port, state)
-        self.check_response(request, step["response"], response, body, headers, capabilities, state)
+        self.check_response(
+            request, step["response"], response, body, headers, capabilities, state,
+            where=f"{name} step {number}",
+        )
 
     def run_outcome_step(
         self, name: str, number: int, step: dict, port: int,
@@ -415,7 +438,8 @@ class _FixtureRunner:
         )
         outcome = step["outcomes"][taken[0]]
         self.check_response(
-            request, outcome["response"], response, body, headers, capabilities, state
+            request, outcome["response"], response, body, headers, capabilities, state,
+            where=f"{name} step {number}",
         )
         for then_number, then_step in enumerate(outcome["then"], start=1):
             self.run_step(
@@ -437,14 +461,40 @@ class _FixtureRunner:
     def check_response(
         self, request: dict, expected: dict, response: http.client.HTTPResponse,
         body: bytes, headers: list[tuple[str, str]], capabilities, state: FixtureState,
+        *, where: str,
     ) -> None:
-        """Check *response* to *request* against the fixture's *expected* response."""
+        """Check *response* to *request* against the fixture's *expected* response.
+
+        *where* names the fixture and step, such as "health step 1", for a
+        warning's text.
+        """
         label = f"{request['method']} {request['path']}"
         self.assertEqual(response.status, expected["status"], f"{label}: {body[:500]!r}")
         if expected.get("status_only"):
             # An HTTP stack may refuse the framing before the receiver sees
             # the request, so the status is all a client can rely on.
             return
+        if media_type(response) == "application/json":
+            # A session read must name each member once in every object.
+            # Every other JSON answer, error envelopes included, should
+            # (RFC 8259, section 4), so a repeat there is only a warning.
+            session_read = (
+                request["method"] == "GET"
+                and response.status == 200
+                and _SESSION_READ.fullmatch(request["path"]) is not None
+            )
+            problems = []
+            try:
+                repeats = repeated_names(body.decode("utf-8"))
+            except ValueError:
+                problems.append(f"an application/json answer that is not JSON: {body[:200]!r}")
+            else:
+                if repeats:
+                    problems.append(f"a JSON answer repeats a name: {repeats!r} in {body[:200]!r}")
+            for problem in problems:
+                if session_read:
+                    self.fail(f"{label}: {problem}")
+                warnings.warn(f"{where}: {label}: {problem}", ContractWarning, stacklevel=2)
 
         # Rules for every response: a request ID, the contract version and,
         # for a receiver that echoes request IDs, the client's usable one.
@@ -546,6 +596,38 @@ class _FixtureRunner:
 
 class CollectorContractTest(_FixtureRunner, unittest.TestCase):
     """One test per fixture against agent-strace server, added below."""
+
+    def run_server_fixture(self, fixture: dict) -> None:
+        """Run *fixture* against agent-strace server, which must give no ContractWarning.
+
+        agent-strace server names each member once in every JSON answer, so
+        the run records each ContractWarning, even where warnings are
+        ignored, and fails on any. Where the filters make one an error, the
+        step fails where it is raised instead.
+
+        start_server swaps sys.stderr for a buffer until the test's cleanups
+        run, so a warning shown during the run would be lost. The run records
+        every other warning too, and shows it once stderr is back.
+        """
+        with warnings.catch_warnings(record=True) as caught:
+            # Cleanups run last first, so this one runs after start_server's.
+            self.addCleanup(_show_other_warnings, caught)
+            if not contract_warnings_raise():
+                warnings.simplefilter("always", ContractWarning)
+            self.run_fixture(fixture)
+        found = [str(w.message) for w in caught if issubclass(w.category, ContractWarning)]
+        if found:
+            self.fail("agent-strace server gave a ContractWarning:\n" + "\n".join(found))
+
+
+def _show_other_warnings(caught: list) -> None:
+    """Show each recorded warning in *caught* that is not a ContractWarning."""
+    for warning in caught:
+        if not issubclass(warning.category, ContractWarning):
+            warnings.warn_explicit(
+                warning.message, warning.category, warning.filename, warning.lineno,
+                source=warning.source,
+            )
 
 
 class SignInContractTest(_FixtureRunner, unittest.TestCase):
@@ -824,7 +906,7 @@ def _add_fixture_tests() -> None:
         name = "test_" + fixture["name"].replace("-", "_")
 
         def test(self, fixture=fixture):
-            self.run_fixture(fixture)
+            self.run_server_fixture(fixture)
 
         test.__doc__ = fixture["summary"]
         setattr(CollectorContractTest, name, test)
@@ -1055,6 +1137,15 @@ def read_back(text: str, *, line: bool, base: dict | None = None) -> dict:
     return expected
 
 
+def _json_as_sent(value) -> str:
+    """Return JSON for a value parsed with _Members, each repeated name kept."""
+    if isinstance(value, _Members):
+        return "{" + ",".join(f"{json.dumps(name)}:{_json_as_sent(item)}" for name, item in value) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(_json_as_sent(item) for item in value) + "]"
+    return json.dumps(value)
+
+
 def _fold_case(document: dict) -> dict:
     """Return *document* with each case variant read as its contract field, the last kept."""
     return {
@@ -1081,6 +1172,8 @@ class _FakeStoreReceiver(ReceiverUnderTest):
         self.lock = threading.Lock()
         self.sessions: dict[str, dict] = {}
         self.events: dict[str, list[str]] = {}
+        # Each body stored for a session, as it was sent.
+        self.bodies: dict[str, list[str]] = {}
 
     @classmethod
     def start(
@@ -1101,10 +1194,21 @@ class _FakeStoreReceiver(ReceiverUnderTest):
         with self.lock:
             return session_id in self.sessions
 
-    def store_session(self, document: dict) -> None:
+    def store_session(self, document: dict, text: str) -> None:
         with self.lock:
             self.sessions.setdefault(document["session_id"], {}).update(document)
             self.events.setdefault(document["session_id"], [])
+            self.bodies.setdefault(document["session_id"], []).append(text)
+
+    def session_as_sent(self, session_id: str) -> str:
+        """Return every member of each body stored for *session_id*, in order, as one object."""
+        with self.lock:
+            texts = list(self.bodies.get(session_id, []))
+            meta = dict(self.sessions[session_id])
+        if not texts:
+            return json.dumps(meta)
+        members = [pair for text in texts for pair in json.loads(text, object_pairs_hook=_Members)]
+        return _json_as_sent(_Members(members))
 
     def store_line(self, session_id: str, text: str) -> None:
         """Keep *text* as the line GET /sessions/<id>/events answers."""
@@ -1155,6 +1259,17 @@ class _FakeStoreHandler(BaseHTTPRequestHandler):
         segments = self.start_request()
         if segments is None:
             return
+        receiver, quirk = self.receiver, self.receiver.quirk
+        if segments == ["sessions"]:
+            with receiver.lock:
+                ids = list(receiver.sessions)
+                metas = [dict(receiver.sessions[session_id]) for session_id in ids]
+            if quirk in ("stores-raw-bodies", "lists-raw-bodies"):
+                listed = ",".join(receiver.session_as_sent(session_id) for session_id in ids)
+                self.answer(200, f"[{listed}]".encode("utf-8"))
+            else:
+                self.answer_json(200, metas)
+            return
         found = segments[0] == "sessions" and (
             len(segments) == 2 or (len(segments) == 3 and segments[2] == "events")
         )
@@ -1163,6 +1278,8 @@ class _FakeStoreHandler(BaseHTTPRequestHandler):
             lines = list(self.receiver.events.get(segments[1], [])) if found else []
         if meta is None:
             self.fail(404, "not_found", "not found")
+        elif len(segments) == 2 and quirk in ("stores-raw-bodies", "reads-raw-bodies"):
+            self.answer(200, receiver.session_as_sent(segments[1]).encode("utf-8"))
         elif len(segments) == 2:
             self.answer_json(200, meta)
         else:
@@ -1198,14 +1315,14 @@ class _FakeStoreHandler(BaseHTTPRequestHandler):
             if quirk == "refused-body-stored" or (
                 quirk == "refused-update-applied" and receiver.has_session(document["session_id"])
             ):
-                receiver.store_session(document)
+                receiver.store_session(document, text)
             code = SESSION_UNREADABLE if quirk == "refused-body-wrong-code" else "invalid_request"
             self.fail(400, code, "this receiver refuses the body")
             return
         if quirk == "folds-case":
             document = _fold_case(document)
         if quirk != "stored-body-lost":
-            receiver.store_session(document)
+            receiver.store_session(document, text)
         self.answer_json(200, {"session_id": document["session_id"], "status": "ok"})
 
     def post_events(self, text: str) -> None:
@@ -1341,30 +1458,41 @@ class TestOptionalRefusals(unittest.TestCase):
         "post-events-missing-event-field": ["stored", "stored"],
     }
 
-    # A broken receiver: whether it refuses, the kinds of step that must
-    # catch it, and the fixtures whose steps must, or None for all of them.
+    # A broken receiver: whether it refuses, and the steps that must catch
+    # it. Each (kinds, fixtures) pair selects the steps of those kinds in
+    # those fixtures, or in every fixture for None.
     MISTAKES = {
         # A refused body that is stored anyway, or refused with another code.
-        "refused-body-stored": (True, {"create", "update"}, None),
-        "refused-body-wrong-code": (True, {"create", "update"}, None),
+        "refused-body-stored": (True, [({"create", "update"}, None)]),
+        "refused-body-wrong-code": (True, [({"create", "update"}, None)]),
         # A refused update that is applied anyway.
-        "refused-update-applied": (True, {"update"}, None),
+        "refused-update-applied": (True, [({"update"}, None)]),
         # A body answered as stored that is not.
-        "stored-body-lost": (False, {"create", "update"}, None),
-        "refused-line-stored": (True, {"line"}, None),
-        "refused-line-wrong-code": (True, {"line"}, None),
-        "stored-line-lost": (False, {"line"}, None),
+        "stored-body-lost": (False, [({"create", "update"}, None)]),
+        "refused-line-stored": (True, [({"line"}, None)]),
+        "refused-line-wrong-code": (True, [({"line"}, None)]),
+        "stored-line-lost": (False, [({"line"}, None)]),
         # A batch refused whole for one line, and a refusal that drops the
         # session's other lines.
-        "refuses-whole-batch": (True, {"line"}, None),
-        "refusal-clears-session": (True, {"line"}, None),
+        "refuses-whole-batch": (True, [({"line"}, None)]),
+        "refusal-clears-session": (True, [({"line"}, None)]),
         # A store that binds a case variant to its contract field.
-        "folds-case": (False, _STEP_KINDS, {"post-sessions-case-variant-name",
-                                            "post-events-case-variant-name"}),
+        "folds-case": (False, [(_STEP_KINDS, {"post-sessions-case-variant-name",
+                                              "post-events-case-variant-name"})]),
         # Lines read back with a name twice, or without event_id or
         # timestamp.
-        "stores-raw-lines": (False, {"line"}, {"post-events-repeated-name",
-                                               "post-events-missing-event-field"}),
+        "stores-raw-lines": (False, [({"line"}, {"post-events-repeated-name",
+                                                 "post-events-missing-event-field"})]),
+        # A session stored as its bodies were sent: it reads back and lists
+        # every member of every body, so a body's repeated name, and each
+        # name an update sends again, appear twice. Then the same mistake
+        # in only GET /sessions/<id>, and in only GET /sessions.
+        "stores-raw-bodies": (False, [({"create", "update"}, {"post-sessions-repeated-name"}),
+                                      ({"update"}, None)]),
+        "reads-raw-bodies": (False, [({"create", "update"}, {"post-sessions-repeated-name"}),
+                                     ({"update"}, None)]),
+        "lists-raw-bodies": (False, [({"create", "update"}, {"post-sessions-repeated-name"}),
+                                     ({"update"}, None)]),
     }
 
     def run_quietly(self, fixture: dict, start=None) -> list[str]:
@@ -1442,10 +1570,14 @@ class TestOptionalRefusals(unittest.TestCase):
                 session_id, path = _written(step["request"])
                 written.append(session_id)
                 for name in _OUTCOMES:
-                    for then_step in step["outcomes"][name]["then"]:
-                        with self.subTest(fixture=fixture["name"], step=number, outcome=name):
-                            self.assertEqual(then_step["request"]["method"], "GET")
-                            self.assertEqual(then_step["request"]["path"], path)
+                    then = step["outcomes"][name]["then"]
+                    # A stored body is also read in the GET /sessions list.
+                    listed = name == "stored" and step["request"]["path"] == "/sessions"
+                    with self.subTest(fixture=fixture["name"], step=number, outcome=name):
+                        self.assertEqual({then_step["request"]["method"] for then_step in then},
+                                         {"GET"})
+                        self.assertEqual([then_step["request"]["path"] for then_step in then],
+                                         [path, "/sessions"] if listed else [path])
             self.assertEqual(len(written), len(set(written)), fixture["name"])
 
     def test_each_then_step_reads_back_what_its_step_sent(self):
@@ -1474,8 +1606,15 @@ class TestOptionalRefusals(unittest.TestCase):
                         stored = {"status": 200,
                                   "json": read_back(sent[0], line=False, base=before)}
                         refused = not_found if before is None else {"status": 200, "json": before}
+                    # A stored body is also listed, by name only once: the
+                    # runner checks every JSON answer for repeated names.
+                    listed = [] if request["path"] == "/events" else [{
+                        "request": {"method": "GET", "path": "/sessions"},
+                        "response": {"status": 200, "json": {"$type": "array"}},
+                    }]
                     self.assertEqual(
-                        step["outcomes"]["stored"]["then"], [{"request": get, "response": stored}]
+                        step["outcomes"]["stored"]["then"],
+                        [{"request": get, "response": stored}, *listed],
                     )
                     self.assertEqual(
                         step["outcomes"]["refused"]["then"], [{"request": get, "response": refused}]
@@ -1575,16 +1714,19 @@ class TestOptionalRefusals(unittest.TestCase):
     def test_each_outcome_step_fails_on_each_mistake_it_must_catch(self):
         # Each step runs alone, so one step's failure cannot hide another's.
         caught = set()
-        for quirk, (refuses, kinds, names) in self.MISTAKES.items():
+        for quirk, (refuses, selection) in self.MISTAKES.items():
             def start(test, refuses=refuses, quirk=quirk):
                 return _FakeStoreReceiver.start(test, refuses, quirk)
 
             selected = [
                 (fixture, number)
                 for fixture in _optional_fixtures()
-                if names is None or fixture["name"] in names
                 for number, _ in _outcome_steps(fixture)
-                if _step_kind(fixture, number) in kinds
+                if any(
+                    _step_kind(fixture, number) in kinds
+                    and (names is None or fixture["name"] in names)
+                    for kinds, names in selection
+                )
             ]
             self.assertTrue(selected, quirk)
             for fixture, number in selected:
@@ -1602,7 +1744,7 @@ class TestOptionalRefusals(unittest.TestCase):
         def start(test):
             return _FakeStoreReceiver.start(test, False, "stores-raw-lines")
 
-        _, _, must_fail = self.MISTAKES["stores-raw-lines"]
+        _, [(_, must_fail)] = self.MISTAKES["stores-raw-lines"]
         for fixture in _optional_fixtures():
             if fixture["name"] in must_fail:
                 continue
@@ -1614,9 +1756,36 @@ class TestOptionalRefusals(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.run_quietly(self.fixture("post-events-no-event-type"), start=start)
 
-    def test_the_contract_fields_are_the_event_and_session_fields_and_seq(self):
+    def test_a_receiver_that_stores_bodies_as_sent_fails_only_where_they_repeat_a_name(self):
+        # Each step that MISTAKES does not select for the quirk stores, as on
+        # a receiver that keeps one value for each name.
+        for quirk in ("stores-raw-bodies", "reads-raw-bodies", "lists-raw-bodies"):
+            def start(test, quirk=quirk):
+                return _FakeStoreReceiver.start(test, False, quirk)
+
+            _, selection = self.MISTAKES[quirk]
+            for fixture in _optional_fixtures():
+                for number, _ in _outcome_steps(fixture):
+                    if any(
+                        _step_kind(fixture, number) in kinds
+                        and (names is None or fixture["name"] in names)
+                        for kinds, names in selection
+                    ):
+                        continue
+                    with self.subTest(quirk=quirk, fixture=fixture["name"], step=number):
+                        self.assertEqual(
+                            self.run_quietly(_only_step(fixture, number), start=start), ["stored"]
+                        )
+
+    # Fields that TraceEvent, SessionMeta, trace schema v1 or the Session
+    # fields table gained after contract_fields was fixed for v1. They are
+    # not contract fields, so their case variants stay unknown names.
+    FIELDS_AFTER_V1 = frozenset()
+
+    def test_contract_fields_are_fixed_for_v1(self):
         listed = MANIFEST["contract_fields"]
         self.assertEqual(listed, sorted(set(listed)))
+        self.assertEqual(len(listed), 36)
         for field in listed:
             self.assertRegex(field, r"^[a-z_]+$")
         text = CONTRACT_DOC.read_text(encoding="utf-8")
@@ -1626,17 +1795,24 @@ class TestOptionalRefusals(unittest.TestCase):
         models = {
             field.name for model in (TraceEvent, SessionMeta) for field in dataclasses.fields(model)
         }
-        self.assertEqual(set(listed), models | contract | {"seq"})
-        # The same names that trace schema v1 gives an event and a session.
         schemas = ROOT / "src" / "agent_trace" / "schemas" / "trace" / "v1"
         named = set()
         for name in ("meta.schema.json", "event.schema.json"):
             named |= set(json.loads((schemas / name).read_text(encoding="utf-8"))["properties"])
-        self.assertEqual(set(listed), named | contract | {"seq"})
-        # Not the counts that GET /sessions/<id> answers, nor any other
-        # response or sign-in name.
+        # Every listed name is still a field, in the dataclasses and in the
+        # schemas.
+        for fields in (models | contract | {"seq"}, named | contract | {"seq"}):
+            self.assertLessEqual(set(listed), fields)
+        # A field added since then, to either, goes in FIELDS_AFTER_V1, not
+        # in contract_fields, which stays as it is for v1.
+        self.assertEqual(
+            (models | named | contract | {"seq"}) - set(listed), set(self.FIELDS_AFTER_V1),
+            "a field added after v1 is not a contract field: add it to FIELDS_AFTER_V1",
+        )
+        # Not the counts that GET /sessions/<id> computes, nor a name of
+        # another request or of an answer.
         for name in ("event_count", "max_seq", "status", "code", "line", "accepted",
-                     "device_code"):
+                     "device_code", "user_code"):
             self.assertNotIn(name, listed)
 
     def test_a_case_variant_compares_ascii_letters_only(self):
@@ -1695,7 +1871,7 @@ class TestOptionalRefusals(unittest.TestCase):
             ("x" * 256, False), ("x" * 257, True), ("x" * 256 + " ", True),
             # Code points, not UTF-16 code units: U+1F600 is one.
             ("\U0001f600" * 256, False), ("\U0001f600" * 257, True),
-            ("", False), (" team ", False), ("téam", False),
+            ("", False), (" team ", False), ("t\xe9am", False),
             ("te\x1bam", True), ("te\nam", True), ("\x7f", True), ("\x9f", True),
             ("   ", True), ("\u3000", True), ("\x85", True), ("\u00a0\u00a0", True),
             ("\u2028", True),
@@ -1805,7 +1981,13 @@ class TestOptionalRefusals(unittest.TestCase):
             " depth inside it, names one member twice.",
             "- **Contract field:** a name in the manifest's `contract_fields`, the same list for"
             " a body and a line: the event and session metadata fields of [trace schema"
-            " v1](trace-schema.md), the [contract session fields](#session-fields), and `seq`.",
+            " v1](trace-schema.md), the [contract session fields](#session-fields), and `seq`."
+            " These are the fields a receiver stores from a body or line. The list leaves out"
+            " `event_count` and `max_seq`, which `GET /sessions/<id>` computes and a body cannot"
+            " set, and the names of other requests and of answers, such as `device_code` or"
+            " `accepted`, which are not fields of a session or event. The list is fixed for"
+            " version 1: a field that version 1 gains later is not on it, so a name that differs"
+            " from that field only in case stays a name the receiver does not know.",
             "- **Differs only in ASCII letter case:** the name is not a contract field, but is"
             " one once each ASCII letter `A` to `Z` in it is read as `a` to `z`. No other"
             " code point counts as another case of a letter.",
@@ -1818,8 +2000,11 @@ class TestOptionalRefusals(unittest.TestCase):
             " update leaves the session as it was. A refused line is not stored, and `refused`"
             " lists it with the code `invalid_event`; the other lines of its batch are stored"
             " or refused on their own.",
-            "A receiver may instead store any of these, but each line it stores reads back"
-            " with `event_type`, `event_id` and `timestamp` and with one value for each name",
+            "A receiver may instead store any of these, but what it stores reads back with one"
+            " value for each name, as [GET /sessions/<id>](#get-sessions_1) and [GET"
+            " /sessions/<id>/events](#get-sessionsevents) say, and each line it stores also with"
+            " `event_type`, `event_id` and `timestamp`. So it keeps one value of a repeated name,"
+            " and fills in a missing `event_id` or `timestamp`.",
             "A name that differs from a contract field only in case is kept apart from that"
             " field, or dropped.",
             "Every other field a receiver does not know is still accepted",
@@ -1848,6 +2033,13 @@ class TestOptionalRefusals(unittest.TestCase):
         self.assertIn(
             f"- Version 1 may also let a receiver refuse the bodies and lines in {link}, with an"
             " existing code: `invalid_request` for a body and `invalid_event` for a line.",
+            self.section("Version"),
+        )
+        self.assertIn(
+            "- Version 1 may also require a receiver that stores a body or line that repeats a"
+            " name to read it back with one of its values, as [GET /sessions/<id>](#get-sessions_1)"
+            " and [GET /sessions/<id>/events](#get-sessionsevents) say. RFC 8259 asks this of the"
+            " names in a JSON object, and I-JSON (RFC 7493) requires it of its messages.",
             self.section("Version"),
         )
         text = CONTRACT_DOC.read_text(encoding="utf-8")
@@ -1890,6 +2082,86 @@ class TestOptionalRefusals(unittest.TestCase):
             self.section("GET /sessions/<id>/events", "###"),
         )
 
+    def test_docs_say_a_session_read_names_each_member_once(self):
+        # MUST for a session read, SHOULD for every other JSON answer.
+        self.assertIn(
+            "- A session read names each member once in every object: the answers of `GET"
+            " /sessions` and `GET /sessions/<id>`, and every line of `GET /sessions/<id>/events`."
+            " Every other JSON answer, error envelopes included, should too ([RFC 8259, section"
+            " 4](https://www.rfc-editor.org/rfc/rfc8259#section-4)).",
+            self.section("Transport"),
+        )
+        self.assertIn(
+            "Like every JSON answer, the envelope should name each member once in every object"
+            " (see [Transport](#transport)).",
+            self.section("Errors"),
+        )
+
+    def test_docs_say_how_a_contract_warning_shows_up(self):
+        text = " ".join(CONTRACT_DOC.read_text(encoding="utf-8").split())
+        for words in (
+            "In this runner, a warning from step 3 above is a Python warning of class"
+            " `ContractWarning`, a `UserWarning` defined in that file. Its text names the fixture,"
+            " the step and the request, such as `get-session-not-found step 1: GET"
+            " /sessions/contract-missing: a JSON answer repeats a name: ...`. By default a warning"
+            " never fails a step, though the step's other checks still apply. The `agent-strace"
+            " server` run records them, even where warnings are ignored, and fails if it gets one,"
+            " since that server names each member once in every JSON answer. A run that does not"
+            " record them shows them as Python shows any warning: unittest prints each one on"
+            " stderr.",
+            "To make them errors, put both `tests` and `src` on `PYTHONPATH`. Python reads `-W`"
+            " before it adds site-packages to its path, so the class, and the `agent_trace` package"
+            " it imports, must come from there, even after `pip install -e .`. A step then fails"
+            " where its warning is raised, in the `agent-strace server` run too:",
+            "PYTHONPATH=tests:src python -W error::test_collector_contract.ContractWarning \\ -m"
+            " unittest discover -s tests -p 'test_collector_contract.py' -v",
+            "Without both on `PYTHONPATH`, Python prints `Invalid -W option ignored: invalid module"
+            " name: 'test_collector_contract'`, and the warnings stay warnings.",
+        ):
+            with self.subTest(words=words[:50]):
+                self.assertIn(words, text)
+        readme = " ".join((FIXTURE_DIR.parent / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn(
+            "A JSON answer other than a session read that repeats a name, or is not JSON, gives a"
+            " `ContractWarning` there, not a failure, though the step's other checks still apply;",
+            readme,
+        )
+        self.assertTrue(issubclass(ContractWarning, UserWarning))
+
+    def test_docs_say_a_stored_session_names_each_member_once(self):
+        self.assertIn(
+            "Each session names each member once in every object, as in [GET"
+            " /sessions/<id>](#get-sessions_1).",
+            self.section("GET /sessions", "###"),
+        )
+        self.assertIn(
+            "The answer names each member once in every object. A receiver that stores a body"
+            " that repeats a name keeps one of its values",
+            self.section("GET /sessions/<id>", "###"),
+        )
+
+    def test_the_manifest_and_readme_say_what_the_section_says(self):
+        readme = " ".join((FIXTURE_DIR.parent / "README.md").read_text(encoding="utf-8").split())
+        rows = dict(re.findall(r"\| `([a-z0-9-]+)` \| (.*?) \|", readme))
+        meanings = MANIFEST["optional_refusals"]
+        for name, words in (
+            ("repeated-name", "in any object"),
+            ("case-variant-name", "only in ASCII letter case"),
+            ("invalid-tenant-id", "more than 256 Unicode code points"),
+            ("invalid-tenant-id", "general category Cc"),
+            ("invalid-tenant-id", "only Unicode White_Space characters"),
+            ("missing-event-field", "without event_id or timestamp"),
+        ):
+            with self.subTest(refusal=name, words=words):
+                self.assertIn(words, meanings[name])
+                self.assertIn(words.replace("event_id", "`event_id`").replace(
+                    "timestamp", "`timestamp`"), rows[name])
+        self.assertIn(
+            "A `POST /events` step sends a valid line before the one with the shape, so a"
+            " receiver must refuse that line, not the batch.",
+            readme,
+        )
+
     def test_docs_still_accept_every_other_unknown_field(self):
         self.assertIn(
             "A field the receiver does not know is accepted; a receiver may keep or drop it."
@@ -1911,7 +2183,12 @@ class TestOptionalRefusals(unittest.TestCase):
                      " gets 400 `_unknown_fields is a reserved key`."),
             (server, "It measures a `tenant_id` after trimming white space from both ends, as"
                      " Python's `str.strip()` does, and stores the trimmed value."),
-            (server, "so `\"x\" * 256 + \" \"` is stored as 256 characters"),
+            (server, "It refuses one that is then empty, has more than 256 Unicode code points or"
+                     " holds a character of Unicode category Cc, so `\"x\" * 256 + \" \"` is"
+                     " stored as 256 Unicode code points and `\"\\tteam\\t\"` as `team`."),
+            (server, "has more than 256 Unicode code points or holds a character of Unicode"
+                     " category Cc | `invalid_event` |"),
+            (section, "and refuses U+3000 or U+0085 alone."),
         ):
             with self.subTest(words=words[:50]):
                 self.assertIn(words, doc)
@@ -1935,6 +2212,14 @@ class TestOptionalRefusals(unittest.TestCase):
             "such as `2.1`",
             "Each line must also have `event_type`, `event_id` and `timestamp`, and name no"
             " member twice in any object.",
+            "- A `200` answer to `GET /sessions` or `GET /sessions/<id>`, with or without one"
+            " trailing `/`, is JSON that names no member twice in any object, whether or not the"
+            " step gives `json`. Any other `application/json` answer that repeats a name, or is not"
+            " JSON, gets a warning, not a failure, though the step's other checks still apply. So"
+            " does a JSON answer to `GET /sessions/<id>/events`, which answers NDJSON whose lines"
+            " the check above covers.",
+            "| `contract_fields` | The [contract fields](#bodies-and-lines-a-receiver-may-refuse),"
+            " sorted and fixed for version 1:",
         ):
             with self.subTest(words=words[:50]):
                 self.assertIn(words, section)
@@ -1959,6 +2244,12 @@ class TestFixtureFiles(unittest.TestCase):
         )
         self.assertEqual(everything, sorted(["manifest.json", *fixture_paths()]))
         self.assertEqual(len(set(fixture_paths())), len(fixture_paths()))
+
+    def test_this_file_holds_only_ascii(self):
+        # So no invisible character, such as U+202E or U+2028, hides in a
+        # string: each non-ASCII character is written as an escape.
+        text = Path(__file__).read_text(encoding="utf-8")
+        self.assertEqual([char for char in text if ord(char) > 127], [])
 
     def test_a_runner_without_outcomes_can_run_every_fixture_in_fixtures(self):
         # A v1 runner written before outcomes reads only fixtures, so none of
@@ -2310,8 +2601,232 @@ class _NdjsonStub(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class _JsonStub(BaseHTTPRequestHandler):
+    """Answers each (method, path) in BODIES with its status and JSON body, and the contract headers."""
+
+    _ENVELOPE = '{"error":{"code":"not_found","message":"m",%s"request_id":"receiver-made-0001"}}'
+    BODIES = {
+        # Session reads.
+        ("GET", "/sessions/whole"): (200, '{"session_id":"s","attribution":{"user":"u"}}'),
+        ("GET", "/sessions/whole-list"): (200, '[{"session_id":"s"},{"session_id":"t"}]'),
+        ("GET", "/sessions/repeated"): (200, '{"session_id":"s","agent_name":"a","agent_name":"b"}'),
+        ("GET", "/sessions/nested"): (200, '{"session_id":"s","attribution":{"user":"u","user":"v"}}'),
+        ("GET", "/sessions"): (200, '[{"session_id":"s"},{"session_id":"t","session_id":"t"}]'),
+        ("GET", "/sessions/not-json"): (200, "{"),
+        # A receiver treats one trailing / as absent (see Transport).
+        ("GET", "/sessions/repeated/"): (200, '{"session_id":"s","agent_name":"a","agent_name":"b"}'),
+        # Answers that are not session reads: an error envelope, even from a
+        # session's path, another GET and a POST answer.
+        ("GET", "/sessions/whole-error"): (404, _ENVELOPE % ""),
+        ("GET", "/sessions/in-an-error"): (404, _ENVELOPE % '"message":"n",'),
+        ("GET", "/health"): (200, '{"status":"ok","status":"ok"}'),
+        ("GET", "/not-json"): (200, "{"),
+        # A session's events are NDJSON lines, which the NDJSON check covers,
+        # so a JSON answer there is not a session read.
+        ("GET", "/sessions/s/events"): (200, '{"session_id":"s","session_id":"s"}'),
+        # Nor is any status but 200.
+        ("GET", "/sessions/partial"): (206, '{"session_id":"s","session_id":"s"}'),
+        ("POST", "/sessions"): (200, '{"session_id":"s","status":"ok","status":"ok"}'),
+    }
+
+    def log_message(self, fmt, *args):  # noqa: ANN001
+        pass
+
+    def answer(self, method: str) -> None:
+        status, text = self.BODIES[(method, self.path)]
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header(REQUEST_ID_HEADER, "receiver-made-0001")
+        self.send_header(CONTRACT_HEADER, str(CONTRACT_VERSION))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.answer("GET")
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.answer("POST")
+
+
 class TestReadBackRule(unittest.TestCase):
-    """The runner checks that every NDJSON line reads back whole."""
+    """The runner checks that every NDJSON line reads back whole, and that a session read
+    names each member once. Any other JSON answer gets a warning, not a failure, though the
+    step's other checks still apply."""
+
+    def test_only_a_session_read_fails_on_a_repeated_name(self):
+        server = HTTPServer(("127.0.0.1", 0), _JsonStub)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        case = CollectorContractTest("test_health")
+        # What the runner does with each answer, and the words it must use.
+        # Listed here, not in the stub, so a dropped body fails.
+        def repeats(found):
+            return f"a JSON answer repeats a name: {found!r} in "
+
+        not_json = "an application/json answer that is not JSON: "
+        expected = {
+            ("GET", "/sessions/whole"): ("passes", None),
+            ("GET", "/sessions/whole-list"): ("passes", None),
+            ("GET", "/sessions/repeated"): ("fails", repeats([(("agent_name",), ["a", "b"])])),
+            ("GET", "/sessions/nested"): ("fails", repeats([(("attribution", "user"), ["u", "v"])])),
+            ("GET", "/sessions"): ("fails", repeats([((1, "session_id"), ["t", "t"])])),
+            ("GET", "/sessions/not-json"): ("fails", not_json),
+            ("GET", "/sessions/repeated/"): ("fails", repeats([(("agent_name",), ["a", "b"])])),
+            ("GET", "/sessions/whole-error"): ("passes", None),
+            # Every other JSON answer should name each member once, so a
+            # repeat there warns and the step passes.
+            ("GET", "/sessions/in-an-error"): ("warns", repeats([(("error", "message"), ["m", "n"])])),
+            ("GET", "/health"): ("warns", repeats([(("status",), ["ok", "ok"])])),
+            ("GET", "/not-json"): ("warns", not_json),
+            ("GET", "/sessions/s/events"): ("warns", repeats([(("session_id",), ["s", "s"])])),
+            ("GET", "/sessions/partial"): ("warns", repeats([(("session_id",), ["s", "s"])])),
+            ("POST", "/sessions"): ("warns", repeats([(("status",), ["ok", "ok"])])),
+        }
+        self.assertEqual(set(_JsonStub.BODIES), set(expected))
+        for (method, path), (outcome, words) in expected.items():
+            status, _ = _JsonStub.BODIES[(method, path)]
+            request = {"method": method, "path": path}
+            if method == "POST":
+                request["json"] = {"session_id": "s", "started_at": 1767225600}
+            # The step names no json matcher, so only the runner's own rules
+            # can fail it.
+            step = {"request": request, "response": {"status": status}}
+            with self.subTest(method=method, path=path):
+                run = lambda step=step: case.run_step(  # noqa: E731
+                    "f", 1, step, server.server_address[1], capabilities=frozenset()
+                )
+                if outcome == "fails":
+                    # Fails on that rule itself, not on any other.
+                    with self.assertRaisesRegex(AssertionError, re.escape(words)):
+                        run()
+                elif outcome == "warns":
+                    # Named by the fixture and step, then the request.
+                    with self.assertWarnsRegex(
+                        ContractWarning, "^" + re.escape(f"f step 1: {method} {path}: {words}")
+                    ):
+                        run()
+                else:
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        run()
+                    self.assertEqual(
+                        [w for w in caught if issubclass(w.category, ContractWarning)], []
+                    )
+
+    def test_each_warning_names_its_fixture_and_step(self):
+        server = HTTPServer(("127.0.0.1", 0), _JsonStub)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        # The stub names status twice in its answers to GET /health and
+        # POST /sessions, and answers GET /sessions/whole whole.
+        health = {"request": {"method": "GET", "path": "/health"}, "response": {"status": 200}}
+        fixture = {"name": "two-warnings", "steps": [
+            {"request": {"method": "GET", "path": "/sessions/whole"}, "response": {"status": 200}},
+            health,
+            {"request": {"method": "POST", "path": "/sessions",
+                         "json": {"session_id": "s", "started_at": 1767225600}},
+             "outcomes": {"stored": {"response": {"status": 200}, "then": [health]},
+                          "refused": {"response": {"status": 400}, "then": []}}},
+        ]}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            taken = CollectorContractTest("test_health").run_fixture(
+                fixture, capabilities=frozenset(),
+                start=lambda test: ReceiverUnderTest(server.server_address[1]),
+            )
+        self.assertEqual(taken, ["stored"])
+        self.assertEqual(
+            [str(w.message).split(": a JSON answer")[0] for w in caught
+             if issubclass(w.category, ContractWarning)],
+            ["two-warnings step 2: GET /health", "two-warnings step 3: POST /sessions",
+             "two-warnings step 3.1: GET /health"],
+        )
+
+    def test_the_server_run_fails_on_a_contract_warning(self):
+        # A 404 envelope that names message twice only warns in step 3, so
+        # get-session-not-found passes the runner. The agent-strace server
+        # run fails on the warning under every filter. Where the filters make
+        # it an error, the step fails where it is raised.
+        def repeat_message(data, *args, **kwargs):
+            text = finite_json_dumps(data, *args, **kwargs)
+            if isinstance(data, dict) and isinstance(data.get("error"), dict):
+                text = text.replace('"message": ', '"message": "first", "message": ', 1)
+            return text
+
+        warning = (
+            "get-session-not-found step 1: GET /sessions/contract-missing: a JSON answer repeats"
+            " a name: [(('error', 'message'), ['first',"
+        )
+        for action in ("default", "always", "once", "module", "ignore", "error"):
+            with self.subTest(action=action):
+                case = CollectorContractTest("test_get_session_not_found")
+                result = unittest.TestResult()
+                with mock.patch("agent_trace.server.finite_json_dumps", repeat_message), \
+                        warnings.catch_warnings():
+                    warnings.simplefilter(action)
+                    case.run(result)
+                if action == "error":
+                    self.assertEqual(result.failures, [])
+                    ((_, trace),) = result.errors
+                    self.assertIn(f"ContractWarning: {warning}", trace)
+                else:
+                    self.assertEqual(result.errors, [])
+                    ((_, trace),) = result.failures
+                    self.assertIn("agent-strace server gave a ContractWarning:", trace)
+                    self.assertIn(warning, trace)
+
+    def test_the_documented_w_error_command_makes_a_contract_warning_an_error(self):
+        # Start Python with the documented PYTHONPATH and -W, from the
+        # repository root and with nothing else on PYTHONPATH. Python reads
+        # -W before site-packages are on its path, so the option must work
+        # from PYTHONPATH alone.
+        found = re.search(
+            r"```bash\nPYTHONPATH=(\S+) python -W (\S+) \\\n"
+            r"  -m unittest discover -s tests -p 'test_collector_contract\.py' -v\n```\n",
+            CONTRACT_DOC.read_text(encoding="utf-8"),
+        )
+        self.assertIsNotNone(found, "the documented -W error command")
+        pythonpath, option = found.groups()
+        env = _no_telemetry.without_telemetry(
+            {**os.environ, "PYTHONPATH": pythonpath.replace(":", os.pathsep)}
+        )
+        code = (
+            "import warnings\n"
+            "import test_collector_contract as t\n"
+            "try:\n"
+            "    warnings.warn('x', t.ContractWarning)\n"
+            "except t.ContractWarning:\n"
+            "    print('an error')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-W", option, "-c", code], cwd=ROOT, env=env,
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual((result.stdout, result.stderr), ("an error\n", ""))
+
+    def test_the_server_run_shows_other_warnings_on_stderr(self):
+        # A real run: start_server swaps sys.stderr for a buffer until the
+        # test's cleanups, so a warning shown during the run would be lost.
+        real_send = send
+
+        def warn_then_send(*args, **kwargs):
+            warnings.warn("not a contract warning", RuntimeWarning)
+            return real_send(*args, **kwargs)
+
+        case = CollectorContractTest("test_health")
+        result = unittest.TestResult()
+        stderr = io.StringIO()
+        with mock.patch(f"{__name__}.send", warn_then_send), mock.patch("sys.stderr", stderr), \
+                warnings.catch_warnings():
+            warnings.simplefilter("default")
+            case.run(result)
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+        self.assertIn("RuntimeWarning: not a contract warning", stderr.getvalue())
 
     def test_only_a_whole_line_passes(self):
         server = HTTPServer(("127.0.0.1", 0), _NdjsonStub)

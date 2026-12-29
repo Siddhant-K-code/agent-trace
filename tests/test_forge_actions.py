@@ -7,7 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
-from agent_trace.forge_actions import ForgeAction, mcp_action, shell_actions
+from agent_trace.forge_actions import ForgeAction, literal_repository, mcp_action, shell_actions
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.reviewability import LinkedSession, Threshold, build_report, format_text, render_markdown
 from agent_trace.store import TraceStore
@@ -100,6 +100,36 @@ class ShellActionsTest(unittest.TestCase):
             ("xargs echo gh pr merge 5", []),
             ("'gh pr merge 5'", []),
         ))
+
+    def test_literal_repository_is_a_separate_lead(self):
+        for command, action in (
+            ("R=acme/widget; gh pr merge 17 -R $R --squash; gh pr view 17 -R $R --json state", merge("17")),
+            ('export GH_PAGER=cat; R="acme/widget"; gh pr merge 17 -R "$R" --admin', merge("17", admin=True)),
+            ("repo_2='acme/widget'\ngh pr review --repo ${repo_2} 17 -a", approve("17")),
+            ('R=acme/widget; gh pr merge 17 --repo="${R}"', merge("17")),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(shell_actions(command), [action])
+                self.assertEqual(literal_repository(command, action), "acme/widget")
+
+    def test_literal_repository_stays_unresolved_when_uncertain(self):
+        call = "gh pr merge 17 -R $R"
+        pair = "R=acme/widget; " + call
+        for command in (
+            call, "R=acme/widget " + call, "R=acme/widget | " + call, "R=acme/widget; echo x; " + call,
+            "R=$(get_repo); " + call, "R=acme/$name; " + call, "R=x/acme/widget; " + call,
+            "export R=foo/bar; " + pair, "export IFS=/; " + pair, "if true; then " + pair + "; fi",
+            "sh -c '" + pair + "'", pair + " | cat", pair + " && gh pr merge 18", pair + " -R $R",
+            pair + "; " + call, pair + "; gh pr review 17 -a", pair + " --repo other/repo",
+            pair.replace("$R", "'$R'"), pair.replace("$R", r"\$R"), pair.replace("$R", "$OTHER"),
+            pair.replace("$R", "${R:-other/repo}"), pair.replace("17", "18"), pair + " --admin",
+            "R=acme/widget; gh pr merge 17 -b '-R $R'", "R=acme/widget; gh pr merge 17; gh pr view 17 -R $R",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(literal_repository(command, merge("17")), "")
+        for action in (merge(), approve("17"), merge("17", "acme/widget"), merge("17", forge="gitlab")):
+            with self.subTest(action=action):
+                self.assertEqual(literal_repository(pair, action), "")
 
     def test_gh_repo(self):
         self.check((
@@ -325,6 +355,40 @@ class ShellActionsTest(unittest.TestCase):
 
 
 class McpActionTest(unittest.TestCase):
+    def test_github_target_spellings(self):
+        target = {"repository_full_name": "acme/widget", "pr_number": 17}
+        for arguments in (
+            target,
+            {"owner": "acme", "repo": "widget", "pr_number": "17"},
+            {"repository_full_name": "acme/widget", "pull_number": 17},
+            {**target, "owner": "Acme", "repo": "Widget", "pullNumber": "17", "pull_number": 17},
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(mcp_action("mcp__github__merge_pull_request", arguments), merge("17", "acme/widget"))
+                self.assertEqual(
+                    mcp_action("mcp__codex_apps__github__create_pull_request_review", {**arguments, "event": "APPROVE"}),
+                    approve("17", "acme/widget"),
+                )
+        for event in ("COMMENT", "REQUEST_CHANGES", "", True, None):
+            with self.subTest(event=event):
+                self.assertIsNone(mcp_action("create_pull_request_review", {**target, "event": event}))
+
+    def test_github_unknown_or_conflicting_targets(self):
+        target = {"repository_full_name": "acme/widget", "pr_number": 17}
+        for extra in (
+            {"owner": "other", "repo": "widget"}, {"repo": "other"}, {"owner": True},
+            {"repository_full_name": "acme/widget/private"}, {"repository_full_name": "acme/$REPO"},
+            {"repository_full_name": ["acme/widget"]},
+        ):
+            with self.subTest(extra=extra):
+                self.assertEqual(mcp_action("merge_pull_request", {**target, **extra}), merge("17"))
+        for extra in (
+            {"pull_number": "18"}, {"pullNumber": 18}, {"pull_number": True},
+            *({"pr_number": value} for value in (True, False, 0, -1, 1.5, None, "017", "17x", "12345678901")),
+        ):
+            with self.subTest(extra=extra):
+                self.assertEqual(mcp_action("merge_pull_request", {**target, **extra}), merge("", "acme/widget"))
+
     def test_tools(self):
         pull = {"owner": "o", "repo": "r", "pullNumber": 5}
         for tool, arguments, expected in (

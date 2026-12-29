@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, TextIO
 
 from .cost import estimate_cost
+from .fileutil import NotRegularFileError, open_regular_file
 from .models import usable_time
 from .store import TraceStore
 
@@ -281,7 +282,11 @@ def load_project_budget_config(
     for path in _candidate_paths(config_path):
         # A dangling symlink is read, and refused, rather than skipped.
         if path.exists() or path.is_symlink():
-            return ProjectBudgetConfig.from_keys(_read_budget_keys(path))
+            # A file found under a standard name must be a regular file. A
+            # given path is read as given.
+            return ProjectBudgetConfig.from_keys(
+                _read_budget_keys(path, regular_only=not config_path)
+            )
     return ProjectBudgetConfig()
 
 
@@ -397,10 +402,20 @@ def _config_error(path: Path, problem: str) -> ProjectBudgetConfigError:
     return ProjectBudgetConfigError(f"invalid project budget in {shown}: {problem}")
 
 
-def _read_budget_keys(path: Path) -> dict[str, float | None]:
-    """Return the checked budget keys of the config file at *path*."""
+def _read_budget_keys(path: Path, *, regular_only: bool = False) -> dict[str, float | None]:
+    """Return the checked budget keys of the config file at *path*.
+
+    With *regular_only*, as for a file found under a standard name, the open
+    does not wait for a writer and the file must be a regular file.
+    """
     try:
-        raw = path.read_bytes()
+        if regular_only:
+            with open(open_regular_file(path), "rb") as f:
+                raw = f.read()
+        else:
+            raw = path.read_bytes()
+    except NotRegularFileError:
+        raise _config_error(path, "it is not a regular file") from None
     except OSError as exc:
         problem = f"cannot read it ({exc.strerror})" if exc.strerror else "cannot read it"
         raise _config_error(path, problem) from None

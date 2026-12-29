@@ -14,6 +14,25 @@ the collector contract (docs/collector-contract.md):
 4. ``GET /sessions/<id>``. Only when its ``event_count`` and ``max_seq`` equal
    the local file's does the upload ledger mark the session ``uploaded``.
 
+A session with no event lines here starts with ``GET /sessions/<id>``, and so
+does one the upload ledger has confirmed no line of and found no streamed
+lines for. A line with a ``seq`` is stored once, so when a collector has
+more events than its ``max_seq``, at least the difference have no ``seq``, as
+hooks stream them. For a session with lines here, its bodies then leave
+``local_chain_ok`` out, and the ledger records the difference. For one with
+no lines here whose collector events all lack a ``seq``, hooks streamed them
+with the session's metadata, so push posts nothing and records the session
+as streamed. A body claims a passed ``local_chain_ok`` only in a run whose
+counts read first found no event of the session, or no such session.
+
+Counts read first with a ``max_seq`` of 0, of a session the collector stores
+as the metadata tier and no push posted, count the streamed lines exactly.
+When the collector then has the local file's ``max_seq`` and the local lines
+plus exactly that many events, the session is settled by exact count: its
+local lines are confirmed, and the ledger keeps the streamed count. Before
+push posts a session no push posted, the ledger gets a sending entry for it,
+so a run that stops or is killed after the post leaves that entry.
+
 The upload ledger, ``push-ledger.json`` in the trace store, records for each
 endpoint and session the confirmed ``seq`` and count, the tier and the
 version of the rules that prepared the lines. The next run resumes from it.
@@ -31,7 +50,10 @@ files are never changed.
 
 Without a key in push.json, push makes no network call. It sends the key
 only to the endpoint push.json saved it for. It never reads
-AGENT_STRACE_ENDPOINT, which switches the hooks to live streaming.
+AGENT_STRACE_ENDPOINT, which switches the hooks to live streaming. Under
+``hook --metadata-only`` the hooks stream with these rules: stream_session
+gives the session body they send and stream_line each event line, which goes
+without ``seq``.
 """
 
 from __future__ import annotations
@@ -55,7 +77,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
@@ -65,7 +87,6 @@ try:
 except ImportError:  # a Python built without OpenSSL
     ssl = None  # type: ignore[assignment]
 
-from .audit import ChainVerifier
 from .capture_settings import (
     _MAX_CONFIG_BYTES,
     _YAML_NULLS,
@@ -79,21 +100,6 @@ from .fileutil import file_lock, write_atomic
 from .hooks import IMPLICIT_SESSION_SOURCE, metadata_only_data
 from .http_post import no_redirect_opener
 from .inert import inert
-from .login import (
-    KEY_MIN_LENGTH,
-    PUSH_FILE_VERSION,
-    REDACTED,
-    LoginError,
-    _has_key,
-    _UnreadablePushFile,
-    _usable_endpoint,
-    project_fallback,
-    push_file,
-    read_push_file,
-    receiver_text,
-    redact,
-    session_project,
-)
 from .models import (
     EventType,
     SessionMeta,
@@ -105,6 +111,10 @@ from .models import (
 )
 from .server import CONTRACT_HEADER, CONTRACT_VERSION, REQUEST_ID_HEADER, request_id_from
 from .store import TraceStore, _read_event_record, default_trace_dir
+
+# audit and login are imported in the functions that use them: a hook run
+# with --metadata-only imports this module for each event it streams
+# (stream_line), and those two take most of the time that import takes.
 
 PUSH_ENDPOINT_ENV = "AGENT_STRACE_PUSH_ENDPOINT"
 # The endpoint push uses when nothing names one. There is none: push sends
@@ -158,11 +168,6 @@ PUBLIC_ERROR_CODES = frozenset({
     "rate_limited", "quota_exceeded", "internal_error", "not_implemented", "unavailable",
 })
 _PRINTABLE_KEY = re.compile(r"[!-~]{1,4096}")
-# The shortest key push sends, login's minimum. push.json from an older
-# login, or written by hand, can hold a shorter one, such as a collector's
-# own --auth-key; as a secret to redact it would also turn common text such
-# as "dev" into [redacted].
-MIN_KEY_LENGTH = KEY_MIN_LENGTH
 # The JSON white space other than LF: a line of only these is blank.
 _BLANK = " \t\r"
 
@@ -406,6 +411,21 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
     URL raises PushError with exit code 2. Any other reason the run cannot
     send is in ``problem``, so ``--dry-run`` can show it and go on.
     """
+    # MIN_KEY_LENGTH is the shortest key push sends, login's minimum.
+    # push.json from an older login, or written by hand, can hold a shorter
+    # one, such as a collector's own --auth-key; as a secret to redact it
+    # would also turn common text such as "dev" into [redacted].
+    from .login import KEY_MIN_LENGTH as MIN_KEY_LENGTH
+    from .login import (
+        PUSH_FILE_VERSION,
+        LoginError,
+        _has_key,
+        _UnreadablePushFile,
+        _usable_endpoint,
+        push_file,
+        read_push_file,
+    )
+
     settings = Settings()
     path = push_file()
     try:
@@ -586,7 +606,7 @@ def metadata_tier_meta(meta: SessionMeta, omitted: Counter, written: dict | None
     return body
 
 
-def metadata_tier_event(record: dict, seq: int, session_id: str, tenant_id: str,
+def metadata_tier_event(record: dict, seq: int | None, session_id: str, tenant_id: str,
                         omitted: Counter) -> str:
     """Return one local event line as the metadata tier sends it, with ``seq``.
 
@@ -597,6 +617,8 @@ def metadata_tier_event(record: dict, seq: int, session_id: str, tenant_id: str,
     ``read.sha256`` is dropped and each ``hook_config`` file keeps only its
     non-string values. ``prev_hash`` and fields this version does not know
     are left out. *omitted* counts what is left out or replaced, by field.
+    A *seq* of None leaves ``seq`` out: a line a hook streams has no line
+    number in a local file.
     """
     data = record.get("data")
     data = data if isinstance(data, dict) else {}
@@ -659,7 +681,8 @@ def metadata_tier_event(record: dict, seq: int, session_id: str, tenant_id: str,
         redacted=record.get("redacted") is True,
         tenant_id=tenant_id,
     )
-    setattr(event, "_unknown_fields", {"seq": seq})
+    if seq is not None:
+        setattr(event, "_unknown_fields", {"seq": seq})
     return event.to_json()
 
 
@@ -701,24 +724,46 @@ def _meta_digest(body: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _send_line(text: str, number: int, session_id: str, tenant_id: str, omitted: Counter) -> str:
-    """Return line *number* of events.ndjson as the metadata tier sends it, or raise _Unreadable."""
+def _send_line(text: str, number: int | None, session_id: str, tenant_id: str, omitted: Counter) -> str:
+    """Return line *number* of events.ndjson as the metadata tier sends it, or raise _Unreadable.
+
+    A *number* of None is a line a hook streams (stream_line): it goes
+    without ``seq``.
+    """
+    where = "the event" if number is None else f"line {number} of events.ndjson"
     record, problem = _read_event_record(text.rstrip("\r"))
     if problem:
-        raise _Unreadable(f"line {number} of events.ndjson {problem}")
+        raise _Unreadable(f"{where} {problem}")
     named = record.get("session_id")
     if named not in (None, "", session_id):
-        raise _Unreadable(f"line {number} of events.ndjson names another session")
+        raise _Unreadable(f"{where} names another session")
     if usable_time(record.get("timestamp")) is None:
-        raise _Unreadable(f"line {number} of events.ndjson has no usable timestamp")
+        raise _Unreadable(f"{where} has no usable timestamp")
     event_id = record.get("event_id")
     if not isinstance(event_id, str) or not event_id:
         # The contract: a client does not send a line without event_id.
-        raise _Unreadable(f"line {number} of events.ndjson has no event_id")
+        raise _Unreadable(f"{where} has no event_id")
     try:
         return metadata_tier_event(record, number, session_id, tenant_id, omitted)
     except (TypeError, ValueError) as exc:
-        raise _Unreadable(f"line {number} of events.ndjson cannot be sent: {inert(exc)}") from None
+        raise _Unreadable(f"{where} cannot be sent: {inert(exc)}") from None
+
+
+def _session_body(store: TraceStore, meta: SessionMeta, omitted: Counter) -> tuple[dict, str]:
+    """Return the session metadata the metadata tier sends, and the tenant each line names.
+
+    The metadata is without the contract fields. Raises _Unreadable when
+    the session cannot go: its ID or its tenant_id is not one the contract
+    accepts, or its meta.json cannot be read.
+    """
+    if not _CONTRACT_SESSION_ID.fullmatch(meta.session_id):
+        raise _Unreadable("its ID is not one the collector contract accepts")
+    body = metadata_tier_meta(meta, omitted, meta_as_written(store, meta.session_id))
+    if body.get("tenant_id") and refusable_tenant_id(body["tenant_id"]):
+        # The contract: a client does not send a tenant_id a receiver may refuse.
+        raise _Unreadable("its tenant_id is not one the collector contract accepts")
+    # Each line names the session's tenant as the body sends it, or none.
+    return body, body.get("tenant_id", "")
 
 
 def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionPlan:
@@ -733,16 +778,11 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
     session's tenant_id is one a receiver may refuse: the collector contract
     says a client does not send those, and the counts could never match.
     """
+    from .audit import ChainVerifier
+
     session_id = meta.session_id
-    if not _CONTRACT_SESSION_ID.fullmatch(session_id):
-        raise _Unreadable("its ID is not one the collector contract accepts")
     omitted: Counter = Counter()
-    body = metadata_tier_meta(meta, omitted, meta_as_written(store, session_id))
-    if body.get("tenant_id") and refusable_tenant_id(body["tenant_id"]):
-        # The contract: a client does not send a tenant_id a receiver may refuse.
-        raise _Unreadable("its tenant_id is not one the collector contract accepts")
-    # Each line names the session's tenant as the body sends it, or none.
-    tenant_id = body.get("tenant_id", "")
+    body, tenant_id = _session_body(store, meta, omitted)
     lines: list[Line] = []
     chain = ChainVerifier()
     size = 0
@@ -771,7 +811,11 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
         raise _Unreadable(f"events.ndjson cannot be read: {inert(exc)}") from None
     chain = chain.result()
     meta_sha256 = _meta_digest(body)
-    body = {**body, "upload_tier": TIER_METADATA, "local_chain_ok": chain.ok}
+    body = {**body, "upload_tier": TIER_METADATA}
+    if lines:
+        # With no event lines there is no copy to verify, such as a session a
+        # --metadata-only hook streamed, so no chain result is claimed.
+        body["local_chain_ok"] = chain.ok
     return SessionPlan(
         session_id=session_id,
         project=project,
@@ -812,11 +856,79 @@ def _body(lines: list[Line]) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# What hook --metadata-only streams to AGENT_STRACE_ENDPOINT
+# ---------------------------------------------------------------------------
+
+
+class NotSent(Exception):
+    """The metadata tier does not send this session or line. The text says why."""
+
+
+def stream_session(store: TraceStore, session_id: str) -> tuple[dict, str]:
+    """Return the POST /sessions body a ``--metadata-only`` hook streams, and the tenant its lines name.
+
+    The body is the one push sends for the session's meta.json in *store*,
+    with ``upload_tier: "metadata"`` and without ``local_chain_ok``: a hook
+    that streams writes no event lines, so there is no local copy to verify.
+    Raises NotSent when push would not send the session.
+    """
+    try:
+        meta = store.load_meta(session_id)
+    except FileNotFoundError:
+        raise NotSent("it has no meta.json") from None
+    except (OSError, TypeError, ValueError) as exc:
+        raise NotSent(f"meta.json cannot be read: {inert(exc)}") from None
+    try:
+        body, tenant_id = _session_body(store, meta, Counter())
+    except _Unreadable as exc:
+        raise NotSent(str(exc)) from None
+    return {**body, "upload_tier": TIER_METADATA}, tenant_id
+
+
+def stream_line(store: TraceStore, session_id: str, event: TraceEvent) -> str:
+    """Return a ``--metadata-only`` hook's event as push sends its line, without ``seq``.
+
+    *event* is the one the hook would append to events.ndjson. The result is
+    push's line for it, naming the tenant push names, and without ``seq``,
+    since the line has no number in a local file. Raises NotSent when push
+    would not send the session or the line, and for an event that names a
+    tenant other than the session's, which the store would not write.
+    """
+    _body, tenant_id = stream_session(store, session_id)
+    if event.tenant_id and tenant_id and event.tenant_id != tenant_id:
+        raise NotSent("the event names a tenant other than the session's")
+    try:
+        return _send_line(event.to_json(), None, session_id, tenant_id, Counter())
+    except _Unreadable as exc:
+        raise NotSent(str(exc)) from None
+
+
+# ---------------------------------------------------------------------------
 # The upload ledger
 # ---------------------------------------------------------------------------
 
 UPLOADED = "uploaded"
 SENDING = "sending"
+# An uploaded entry with this field is a session a --metadata-only hook
+# streamed: push had none of its lines to send and the collector took its
+# metadata, but had this many events without seq. The status stays
+# "uploaded", the one an earlier push reads as nothing left to send, so it
+# skips the session too while the local copy is unchanged.
+STREAMED_COUNT = "streamed_count"
+# The same count, counted exactly: push read it from counts with max_seq 0,
+# of a session the collector stores as the metadata tier, as a
+# --metadata-only hook sends it, before any push posted the session there.
+# It holds only on an uploaded entry whose streamed_count is the same. A push
+# that does not know it writes a failed run's entry as sending, and an
+# uploaded one anew without it, so what such a push leaves counts for nothing.
+STREAMED_EXACT = "streamed_exact"
+# How an uploaded entry with local lines and streamed ones was confirmed:
+# SETTLED_BY_EXACT_COUNT, when the collector had every local line, the
+# streamed_exact lines and no more. streamed_count stays on the entry, so a
+# push that does not know these fields still leaves local_chain_ok out and
+# checks for lost streamed lines.
+SETTLED = "settled"
+SETTLED_BY_EXACT_COUNT = "exact_count"
 
 
 def ledger_path(store: TraceStore) -> Path:
@@ -894,6 +1006,121 @@ def ledger_entry(ledger: dict, endpoint: str, session_id: str) -> dict | None:
     return entry
 
 
+def _found_streamed(entry: dict) -> bool:
+    """Tell whether an uploaded entry is a session push found streamed, with nothing to confirm.
+
+    One settled by exact count had its own lines confirmed: it is up to date.
+    """
+    return bool(_count(entry.get(STREAMED_COUNT))) and not _settled(entry)
+
+
+def _streamed_before(entry: dict | None) -> int:
+    """Return the streamed_count of *entry*, whatever its status, or 0."""
+    return (_count(entry.get(STREAMED_COUNT)) or 0) if entry else 0
+
+
+def _streamed_exact(entry: dict | None) -> int:
+    """Return the streamed lines an uploaded entry counted exactly, or 0."""
+    if not entry or entry.get("status") != UPLOADED:
+        return 0
+    exact = _count(entry.get(STREAMED_EXACT))
+    return exact if exact and exact == _count(entry.get(STREAMED_COUNT)) else 0
+
+
+def _settled(entry: dict) -> bool:
+    """Tell whether an uploaded entry is a session push settled by exact count."""
+    return entry.get(SETTLED) == SETTLED_BY_EXACT_COUNT and _streamed_exact(entry) > 0
+
+
+def _only_hooks_posted(entry: dict | None) -> bool:
+    """Tell whether no push posted the session at this collector, as far as the ledger shows.
+
+    So when it has no entry for the session, or one that a run wrote after
+    counts with max_seq 0 showed it streamed, with nothing posted, and that
+    no run has sent since. Only then is the collector's upload_tier the
+    hooks' own: a receiver that sets the fields an update sends keeps push's.
+    Before push posts such a session, the ledger gets the entry _posting
+    makes, so a run that stops or is killed after the post shows it too.
+    """
+    return entry is None or (_streamed_exact(entry) > 0 and not entry["confirmed_count"])
+
+
+def _posting(entry: dict | None, record: dict) -> dict:
+    """Return the entry the ledger holds while push posts a session no push posted, as far as it shows.
+
+    It is *record* as sending, and holds only the streamed_count *entry* had,
+    not one this run's counts read first found. So a run after a stop or a
+    kill reads the session as it would read *entry*: it reads the counts
+    first just the same, and claims a chain result just the same. Only
+    _only_hooks_posted tells it apart, as a push may have posted the session.
+    """
+    ahead = {**record, "status": SENDING, "updated_at": int(time.time())}
+    ahead.pop(STREAMED_COUNT, None)
+    if entry is not None and STREAMED_COUNT in entry:
+        ahead[STREAMED_COUNT] = entry[STREAMED_COUNT]
+    return ahead
+
+
+def _fresh_record() -> dict:
+    """Return the entry push starts from for a session the ledger has none for."""
+    return {"confirmed_seq": 0, "confirmed_count": 0, "confirmed_bytes": 0, "meta_sha256": "", "status": SENDING}
+
+
+_NO_ENTRY = object()
+
+
+def _place_ahead(ledger: dict, endpoint: str, candidates: list, number: int) -> tuple[str, object] | None:
+    """Give candidate *number* the entry _posting makes, when the ledger has none for it.
+
+    The run writes it with the ledger after the session before, so a first
+    push writes the ledger once a session, not twice. Return the session ID
+    and what the ledger held for it, for _restore, or None.
+    """
+    if number >= len(candidates) or candidates[number].entry is not None:
+        return None
+    session_id = candidates[number].meta.session_id
+    # The session before it set its own entry, so the endpoint's sessions exist.
+    sessions = ledger["endpoints"][endpoint]["sessions"]
+    held = sessions.get(session_id, _NO_ENTRY)
+    sessions[session_id] = _posting(None, {**_fresh_record(), "tier": TIER_METADATA,
+                                           "sanitizer_version": METADATA_RULES_VERSION})
+    return session_id, held
+
+
+def _restore(ledger: dict, endpoint: str, placed: tuple[str, object]) -> None:
+    """Put back what the ledger held for a session _place_ahead gave an entry, which went unsent."""
+    session_id, held = placed
+    sessions = ledger["endpoints"][endpoint]["sessions"]
+    if held is _NO_ENTRY:
+        sessions.pop(session_id, None)
+    else:
+        sessions[session_id] = held
+
+
+def _as_sent(plan: SessionPlan, claims: bool) -> SessionPlan:
+    """Return *plan* with the body push posts: with local_chain_ok only when it *claims* a chain result.
+
+    While the collector may hold lines a hook streamed, which this machine
+    never had, the body claims no chain result for the collector's copy.
+    """
+    if claims:
+        return plan
+    return replace(plan, body={name: value for name, value in plan.body.items() if name != "local_chain_ok"})
+
+
+def _reads_counts_first(plan: SessionPlan, entry: dict | None) -> bool:
+    """Tell whether push reads the collector's counts before it posts anything.
+
+    It does for a session with no event lines here, and for one the ledger
+    has confirmed no line of and found no streamed lines for: a new session,
+    or one whose runs all failed. The hooks may have streamed lines for it,
+    and a body posted first would claim a chain result for them.
+    """
+    if not plan.lines:
+        return True
+    return not _streamed_before(entry) and not (entry and entry["confirmed_count"])
+
+
 def earlier_rules(entry: dict | None) -> list[dict]:
     """Return the entry's ``earlier_rules``: each {sanitizer_version, up_to_seq} that is usable."""
     found = entry.get("earlier_rules") if entry is not None else None
@@ -961,10 +1188,14 @@ class _Answer:
 
     def request_label(self) -> str:
         """Return the request ID to show, with the key and anything in its shape redacted."""
+        from .login import redact
+
         return redact(self.request_id, self.secrets)
 
     def describe(self) -> str:
         """Return "HTTP 503 unavailable: message (request ID x)"."""
+        from .login import receiver_text, redact
+
         text = f"HTTP {self.status}"
         if self.code():
             text += f" {self.code()}"
@@ -1014,6 +1245,8 @@ _TLS_CUTS: tuple = (ssl.SSLEOFError, ssl.SSLZeroReturnError) if ssl is not None 
 
 def _classify(exc: BaseException, secrets_sent) -> _Network:
     """Return the _Network for an exception a request raised."""
+    from .login import receiver_text
+
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     detail = receiver_text(reason, secrets_sent) or type(reason).__name__
     if isinstance(reason, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError,
@@ -1123,6 +1356,8 @@ def _redact_output(text: str, secrets: frozenset) -> str:
     Only the secrets themselves: text that only looks like a key, such as a
     path with "ast_" in it, is a session's or the user's own and stays.
     """
+    from .login import REDACTED
+
     for secret in sorted((s for s in secrets if s), key=len, reverse=True):
         text = text.replace(secret, REDACTED)
     return text
@@ -1168,6 +1403,8 @@ class Uploader:
         self.counts_checked = False
         # Sessions a 403 failed in this run; each 403 ends its session.
         self.refused_for_key = 0
+        # The upload_tier of the session in the last counts read.
+        self.stored_tier: object = None
 
     # -- requests ------------------------------------------------------------
 
@@ -1244,8 +1481,11 @@ class Uploader:
             raise _SessionFailed(answer.public_code(),
                                  f"the collector refused its metadata: {answer.describe()}")
 
-    def counts(self, session_id: str) -> tuple[int, int]:
-        """Return the collector's event_count and max_seq for the session."""
+    def counts(self, session_id: str, *, missing_ok: bool = False) -> tuple[int, int] | None:
+        """Return the collector's event_count and max_seq for the session.
+
+        With *missing_ok*, a session the collector does not have is None.
+        """
         path = "/sessions/" + urllib.parse.quote(session_id, safe="")
         try:
             answer = self.call("GET", path)
@@ -1253,6 +1493,8 @@ class Uploader:
             raise PushError(f"could not reach the collector: {exc}") from None
         self._check_answer(answer, "GET /sessions/<id>")
         if answer.status == 404:
+            if missing_ok:
+                return None
             raise _SessionFailed("not_found", f"the collector has no such session: {answer.describe()}")
         if answer.status != 200:
             raise _SessionFailed(answer.public_code(),
@@ -1267,6 +1509,7 @@ class Uploader:
                 "the collector does not report event_count and max_seq, so push cannot "
                 "confirm uploads; nothing more was sent"
             )
+        self.stored_tier = answer.document.get("upload_tier")
         return count, max_seq
 
     def post_events(self, session_id: str, lines: list[Line], attempt: int = 1) -> None:
@@ -1327,6 +1570,8 @@ class Uploader:
         code, or a refusal the answer does not list, stops the session: the
         line is not stored, so the counts could not match.
         """
+        from .login import receiver_text
+
         refused = answer.document.get("refused")
         entries = []
         if isinstance(refused, list):
@@ -1361,6 +1606,21 @@ class Uploader:
         self.post_events(session_id, again, attempt + 1)
 
     # -- one session -----------------------------------------------------------
+
+    def streamed_counts(self, session_id: str) -> tuple[int, int, bool] | None:
+        """Read the counts before anything is sent; return them, or None for no such session.
+
+        A line with a seq is stored once, so when a collector has more events
+        than its max_seq, at least the difference have none, as hooks stream
+        them. The third value tells whether the collector stores the session
+        with ``upload_tier: "metadata"``.
+        """
+        found = self.counts(session_id, missing_ok=True)
+        if found is None:
+            return None
+        # It reports the counts, so this run's check before a batch is done.
+        self.counts_checked = True
+        return found[0], found[1], self.stored_tier == TIER_METADATA
 
     def upload(self, plan: SessionPlan, start_seq: int) -> tuple[int, int]:
         """Send the lines after *start_seq* and the metadata; return the collector's counts."""
@@ -1400,6 +1660,8 @@ class _Selection:
     unlisted: int = 0
     unclear: int = 0
     up_to_date: int = 0
+    # Unchanged sessions an earlier run found streamed: skipped like the up to date.
+    streamed: int = 0
     other_tier: list[str] = field(default_factory=list)
     # (session ID, version) of sessions sent with rules this version does not use.
     newer_rules: list[tuple[str, str]] = field(default_factory=list)
@@ -1431,6 +1693,8 @@ def select_sessions(store: TraceStore, settings: Settings, ledger: dict) -> _Sel
     unchanged is up to date and is not read again. No events.ndjson is read
     here: plans() reads one session at a time.
     """
+    from .login import project_fallback, session_project
+
     selection = _Selection()
     try:
         sessions = store.list_sessions()
@@ -1451,7 +1715,7 @@ def select_sessions(store: TraceStore, settings: Settings, ledger: dict) -> _Sel
             continue
         entry = ledger_entry(ledger, settings.endpoint, meta.session_id) if settings.endpoint else None
         if entry is not None and entry["status"] == UPLOADED and _unchanged(store, meta, entry):
-            selection.up_to_date += 1
+            _count_unchanged(selection, entry)
             continue
         if entry is not None and entry["tier"] != TIER_METADATA:
             selection.other_tier.append(meta.session_id)
@@ -1485,9 +1749,17 @@ def plans(store: TraceStore, selection: _Selection):
         if entry is not None and entry["status"] == UPLOADED and (
             entry["confirmed_seq"], entry["confirmed_count"], entry["meta_sha256"]
         ) == (plan.max_seq, plan.count, plan.meta_sha256):
-            selection.up_to_date += 1
+            _count_unchanged(selection, entry)
             continue
         yield plan
+
+
+def _count_unchanged(selection: _Selection, entry: dict) -> None:
+    """Count an uploaded session left as the ledger has it: up to date, or streamed."""
+    if _found_streamed(entry):
+        selection.streamed += 1
+    else:
+        selection.up_to_date += 1
 
 
 # A version of the metadata rules: a number as push writes it, without
@@ -1593,6 +1865,9 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
     rows = []
     for plan in plans(store, selection):
         entry = ledger_entry(ledger, settings.endpoint, plan.session_id) if settings.endpoint else None
+        # As a run whose counts read first find nothing of the session: one
+        # that reads none first claims no passed chain.
+        plan = _as_sent(plan, not _streamed_before(entry) and (_reads_counts_first(plan, entry) or not plan.chain_ok))
         start = entry["confirmed_seq"] if entry else 0
         pending = [line for line in plan.lines if line.seq > start]
         posts = 2 if pending else 1
@@ -1613,6 +1888,8 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
         out.write(text + "\n")
     if selection.up_to_date:
         out.write(f"Up to date: {_plural(selection.up_to_date, 'session')}.\n")
+    if selection.streamed:
+        out.write(f"Streamed, not confirmable: {_plural(selection.streamed, 'session')}.\n")
     if omitted:
         out.write("Values left out or replaced, by field (count of values):\n")
         width = max(len(name) for name in omitted)
@@ -1631,14 +1908,45 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
     return 0
 
 
-def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str) -> tuple[bool, str]:
-    """Upload one session and record the result in *ledger*. Return (uploaded, message)."""
-    entry = ledger_entry(ledger, endpoint, plan.session_id)
+def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict,
+              endpoint: str, save=None, placed: bool = False) -> tuple[bool | str | None, str]:
+    """Upload one session and record the result in *ledger*. Return (uploaded, message).
+
+    *save* writes the ledger. It is called before the first post of a
+    session that, as far as the ledger shows, no push posted (see _posting),
+    unless *placed*: the ledger had no entry for the session, and the one
+    _place_ahead gave it is written already.
+
+    *uploaded* is None for a session a ``--metadata-only`` hook streamed:
+    neither uploaded nor a failure. Its entry records that, with the
+    collector's count, so later runs skip it until the local copy changes.
+    A collector that has fewer events than that count, plus the lines this
+    run sent, lost lines the hooks streamed: a failure. While the entry has
+    the count, the session's body has no local_chain_ok, and a failure keeps
+    the count unless it shows those lines gone. A session the ledger has
+    confirmed no line of gets the count before its first body when the
+    counts read first show more events than max_seq: at least the difference.
+
+    *uploaded* is SETTLED_BY_EXACT_COUNT for a session with lines here whose
+    streamed lines push counted exactly (see STREAMED_EXACT), when the
+    collector has the local file's max_seq and as many events as the local
+    lines and those streamed lines: the local lines are confirmed by count,
+    as for any session.
+    """
+    entry = None if placed else ledger_entry(ledger, endpoint, plan.session_id)
     start = entry["confirmed_seq"] if entry else 0
-    record = dict(entry) if entry else {
-        "confirmed_seq": 0, "confirmed_count": 0, "confirmed_bytes": 0,
-        "meta_sha256": "", "status": SENDING,
-    }
+    streamed_before = _streamed_before(entry)
+    # The streamed lines counted exactly, 0 when they are not: from the
+    # entry, or from this run's counts read first.
+    exact = _streamed_exact(entry)
+    hooks_only = _only_hooks_posted(entry)
+    # A failure keeps streamed_count: the collector still has those lines,
+    # so the next run claims no chain result and checks for lost ones.
+    record = dict(entry) if entry else _fresh_record()
+    # This run posts, or counts again: what the entry counted exactly, or
+    # settled by it, holds only where this run writes it anew.
+    record.pop(STREAMED_EXACT, None)
+    record.pop(SETTLED, None)
     # Lines after the confirmed seq go with these rules; the entry says up to
     # which seq the earlier ones were used.
     earlier = earlier_rules(entry)
@@ -1649,13 +1957,149 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
         record["earlier_rules"] = earlier
     record.update(tier=TIER_METADATA, sanitizer_version=METADATA_RULES_VERSION)
     try:
-        count, max_seq = uploader.upload(plan, start)
+        first = _reads_counts_first(plan, entry)
+        found = uploader.streamed_counts(plan.session_id) if first else None
+        # Only a first read that found no event of the session, or no such
+        # session, shows that the collector holds no line this machine never
+        # had: streamed lines can hide in the counts next to lines with a seq,
+        # in seq gaps or behind lost lines, and a run that reads nothing first
+        # cannot see lines streamed since.
+        empty = first and (found is None or found[0] == 0)
+        # When no event there has a seq, each is a streamed line, so the
+        # count is exact. Those lines are the hooks' at the metadata tier
+        # when the collector stores the session so and no push posted it.
+        counted = found is not None and found[1] == 0 and found[2] and hooks_only
+        posted = False
+        if found is not None and found[0] <= found[1]:
+            found = None
+        if found is not None and not plan.lines and found[1] == 0:
+            # No event there has a seq: the hooks sent the session's metadata
+            # with its lines, with or without --metadata-only, so push posts
+            # none of its own over it.
+            count, max_seq = found[0], found[1]
+        else:
+            if found is not None and plan.lines:
+                # Lines the hooks streamed before the ledger confirmed any: at
+                # least the events beyond max_seq, as a line with a seq is
+                # stored once.
+                streamed_before = record[STREAMED_COUNT] = found[0] - found[1]
+                if counted:
+                    exact = streamed_before
+            # A failed chain claims nothing, so it goes whenever no streamed
+            # line is known; a passed one only after such a first read.
+            plan = _as_sent(plan, not streamed_before and (empty or not plan.chain_ok))
+            if hooks_only and not placed:
+                # Written before the post, so a run that stops or is killed
+                # after it leaves an entry: with none, a later run would take
+                # the upload_tier push posts for the hooks' own.
+                _set_entry(ledger, endpoint, plan.session_id, _posting(entry, record))
+                if save is not None:
+                    save()
+            posted = True
+            count, max_seq = uploader.upload(plan, start)
     except _SessionFailed as exc:
         record.update(status=SENDING, error=exc.code, updated_at=int(time.time()))
         _set_entry(ledger, endpoint, plan.session_id, record)
         return False, f"not uploaded: {exc}"
+    sent = sum(1 for line in plan.lines if line.seq > start)
+    if streamed_before and count < streamed_before + sent:
+        # A receiver stores each line it accepts, a line without seq each
+        # time it is sent, and deletes only a whole session. So the collector
+        # lost lines the hooks streamed, or the session was deleted, and this
+        # machine has no copy of them. This run fails, as for confirmed lines
+        # a collector lost; the next run goes by what the collector has then,
+        # and sends the whole session, all with these rules.
+        record = {
+            "confirmed_seq": 0,
+            "confirmed_count": 0,
+            "confirmed_bytes": 0,
+            "meta_sha256": "",
+            "status": SENDING,
+            "tier": TIER_METADATA,
+            "sanitizer_version": METADATA_RULES_VERSION,
+            "error": "streamed_lost",
+            "updated_at": int(time.time()),
+        }
+        if count > sent:
+            # The streamed lines the collector still has: while there are
+            # any, the next run claims no chain result and checks for more lost.
+            record[STREAMED_COUNT] = count - sent
+        _set_entry(ledger, endpoint, plan.session_id, record)
+        had = f"the {_plural(streamed_before, 'streamed event')} it had"
+        if sent:
+            had += f" plus the {_plural(sent, 'line')} sent in this run"
+        return False, (
+            f"not uploaded: the collector now has {_plural(count, 'event')}, fewer than {had}; "
+            "this machine has no copy of the streamed lines to send again"
+        )
+    if plan.count == 0 and max_seq == 0 and count > 0:
+        # Lines a --metadata-only hook streamed: they have no seq, and a hook
+        # that streams writes no event lines here. Nothing is left to send,
+        # and nothing here can confirm them. The entry says so, so the next
+        # run sends no request for the session while it is unchanged.
+        record = {
+            "confirmed_seq": 0,
+            "confirmed_count": 0,
+            "confirmed_bytes": plan.size,
+            "meta_sha256": plan.meta_sha256,
+            "status": UPLOADED,
+            "tier": TIER_METADATA,
+            "sanitizer_version": METADATA_RULES_VERSION,
+            STREAMED_COUNT: count,
+            "updated_at": int(time.time()),
+        }
+        if counted and not posted:
+            # Read before anything was posted, of a session only the hooks
+            # sent: lines here later can be confirmed next to this count.
+            record[STREAMED_EXACT] = count
+        if earlier:
+            record["earlier_rules"] = earlier
+        _set_entry(ledger, endpoint, plan.session_id, record)
+        return None, (
+            f"streamed, not confirmable: the collector has {_plural(count, 'event')} without seq, "
+            "and this machine has none"
+        )
+    if exact and (count, max_seq) == (plan.count + exact, plan.max_seq):
+        # Every line here, as far as counts tell, the streamed lines counted
+        # exactly, and nothing else: a line with a seq is stored once, so the
+        # counts confirm the lines here as they do for any session. A lost
+        # line could hide only behind a line streamed after that count. The
+        # streamed lines stay unconfirmable, so the entry keeps their count,
+        # and later runs leave local_chain_ok out and expect them.
+        record = {
+            "confirmed_seq": plan.max_seq,
+            "confirmed_count": plan.count,
+            "confirmed_bytes": plan.size,
+            "meta_sha256": plan.meta_sha256,
+            "status": UPLOADED,
+            "tier": TIER_METADATA,
+            "sanitizer_version": METADATA_RULES_VERSION,
+            STREAMED_COUNT: exact,
+            STREAMED_EXACT: exact,
+            SETTLED: SETTLED_BY_EXACT_COUNT,
+            "updated_at": int(time.time()),
+        }
+        if earlier:
+            record["earlier_rules"] = earlier
+        _set_entry(ledger, endpoint, plan.session_id, record)
+        return SETTLED_BY_EXACT_COUNT, (
+            f"settled by exact count: {_plural(plan.count, 'event')} confirmed ({sent} sent in this run), "
+            f"next to the {_plural(exact, 'event')} without seq the hooks streamed"
+        )
     if (count, max_seq) != (plan.count, plan.max_seq):
         record.update(status=SENDING, error="count_mismatch", updated_at=int(time.time()))
+        if max_seq == plan.max_seq and count >= streamed_before + plan.count:
+            # Every line of the file, as far as counts tell, and more: lines
+            # this machine never had, as the hooks stream them. This condition
+            # makes the events beyond the file's at least the count found
+            # earlier, so recording them raises it to every streamed line the
+            # counts show, as those hidden in seq gaps or streamed since. Later
+            # runs claim no chain result, and check for lost lines against it.
+            record[STREAMED_COUNT] = count - plan.count
+        else:
+            # Counts the streamed lines do not explain: what an earlier run
+            # found streamed no longer holds.
+            record.pop(STREAMED_COUNT, None)
         # Fewer than this machine has: the collector lost lines it confirmed
         # before, so what the ledger says it confirmed no longer holds.
         lost = count < plan.count or max_seq < plan.max_seq
@@ -1682,7 +2126,6 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict, endpoint: str
     if earlier:
         record["earlier_rules"] = earlier
     _set_entry(ledger, endpoint, plan.session_id, record)
-    sent = plan.count - sum(1 for line in plan.lines if line.seq <= start)
     return True, f"uploaded: {_plural(plan.count, 'event')} confirmed ({sent} sent in this run)"
 
 
@@ -1725,26 +2168,45 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
             out.write(f"Pushing to {inert(settings.endpoint)} (metadata tier).\n")
             clock = clock or Clock()
             uploader = Uploader(Client(settings.endpoint, settings.key, opener, clock), clock, err)
-            uploaded = failed = 0
+            uploaded = failed = streamed = settled = 0
+            order = {candidate.meta.session_id: number for number, candidate in enumerate(selection.candidates)}
+            # The next candidate's entry, written with this session's (see _place_ahead).
+            placed = None
             for plan in plans(store, selection):
-                ok, message = _push_one(uploader, plan, ledger, settings.endpoint)
+                if placed is not None and placed[0] != plan.session_id:
+                    # It was unreadable after all, so nothing of it was sent.
+                    _restore(ledger, settings.endpoint, placed)
+                ok, message = _push_one(uploader, plan, ledger, settings.endpoint,
+                                        lambda: write_ledger(path, ledger),
+                                        placed is not None and placed[0] == plan.session_id)
+                placed = _place_ahead(ledger, settings.endpoint, selection.candidates, order[plan.session_id] + 1)
                 write_ledger(path, ledger)
-                uploaded += ok
-                failed += not ok
+                uploaded += ok is True
+                failed += ok is False
+                streamed += ok is None
+                settled += ok == SETTLED_BY_EXACT_COUNT
                 done.append(f"  {inert(plan.session_id)}  {message}\n")
                 out.write(done[-1])
                 out.flush()
+            if placed is not None:
+                # No plan came after it: it was unreadable.
+                _restore(ledger, settings.endpoint, placed)
+                write_ledger(path, ledger)
             not_sent = (len(selection.unreadable) + len(selection.other_tier)
                         + len(selection.newer_rules) + len(selection.unknown_rules))
+            # Found streamed in this run, and skipped as found in an earlier one.
+            streamed += selection.streamed
             out.write(
                 f"Done: {uploaded} uploaded, {selection.up_to_date} up to date, "
-                f"{failed + not_sent} not uploaded.\n"
+                f"{failed + not_sent} not uploaded"
+                + (f", {streamed} streamed" if streamed else "")
+                + (f", {settled} settled by exact count" if settled else "") + ".\n"
             )
             _summary_tail(selection, out)
             # Sessions in projects not turned on in push.json.
             by_choice = selection.off + selection.unlisted + selection.unclear
             if (uploader.refused_for_key and uploader.refused_for_key == failed
-                    and not (uploaded or selection.up_to_date or not_sent or by_choice)):
+                    and not (uploaded or streamed or settled or selection.up_to_date or not_sent or by_choice)):
                 # Every session in the run got a 403, as with a key that may not send at all.
                 out.write(_REFUSED_EVERY_SESSION)
             return 0 if failed + not_sent == 0 else 1

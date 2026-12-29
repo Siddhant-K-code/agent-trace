@@ -97,7 +97,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.151.0
+      - uses: Siddhant-K-code/agent-trace@v0.155.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
 ```
@@ -107,6 +107,8 @@ With the defaults, the Action reviews on every run and comments on `pull_request
 On GitLab, Azure Pipelines, Bitbucket Pipelines or Jenkins, `agent-strace review --junit FILE` writes the findings as a JUnit test report, and the job's exit code gates the merge. `--change-record FILE` also writes a JSON record of the change for change-management evidence. On GitLab, the [`agent-review` CI/CD component](docs/review.md#gitlab-component) adds the job. See [gate merges on any forge](docs/review.md#gate-merges-on-any-forge).
 
 No CI? Paste `agent-strace review --format markdown` into the pull request body. That is the author's own claim, so the Action is the stronger path. See the [pull request evidence workflow](docs/ai-agent-pr-evidence.md) and the [Action reference](docs/review.md#github-action).
+
+Have a PR URL and no session ID? [Find recorded approvals, merge attempts and reviewer replies](docs/review.md#investigate-a-github-pr) across the trace stores your team selects.
 
 ## What review checks
 
@@ -136,6 +138,7 @@ The packet leaves out prompts, responses, commands, paths, and tool values unles
 | Copilot cloud agent | Partial and unverified, only through a [collector](docs/copilot-cloud-agent.md). |
 | Claude Code GitHub Action | No hooks. Partial and unverified: tool calls and results [imported](docs/ci-agents.md) from the run's execution file. No prompt. |
 | OpenCode | A [plugin](docs/setup.md#opencode): prompts, tool calls, final replies, subagents. Unverified. |
+| Amp | The [Ship example](docs/amp.md) records a Python test run on request and compares it with the commit about to ship. |
 | Gemini CLI, Cursor (now [Grok Build](https://docs.grok.com/build/)) | Hooks via [setup](docs/setup.md); not in the capture matrix yet. |
 
 Details: [capture matrix](docs/capture-matrix.md). Plugins install the hooks plus a skill that runs `review` before a pull request opens:

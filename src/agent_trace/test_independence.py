@@ -14,7 +14,7 @@ from .models import TraceEvent
 from .pr_comment import _is_apply_patch, _patch_targets, _unapplied_patches
 from .redact import redact_value
 from .runner_summary import _ANSI_RE, output_text
-from .session_paths import normalise_path, session_cwd, shell_writes
+from .session_paths import absolute_cwd, normalise_path, session_cwd, shell_writes
 
 _PYTEST = re.compile(r"(?:PASSED|FAILED) ([^\s:]+\.py)::\S+(?: - .*)?"
                      r"|([^\s:]+\.py)::\S+\s+(?:PASSED|FAILED)(?:\s+\[\s*\d+%\])?")
@@ -51,11 +51,20 @@ class Independence:
         if not path:
             return ""
         matches = self._ending_with(path)
-        # Do not guess when two packages share a suffix.
-        return matches[0] if len(matches) == 1 else path
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1 and self._root and absolute_cwd(cwd):
+            # Only the recorded package can disambiguate a shared suffix.
+            # A directory outside this checkout stays absolute.
+            package = normalise_path(cwd, self._root)
+            if not absolute_cwd(package):
+                candidate = posixpath.normpath(posixpath.join(package, path))
+                return candidate if candidate in matches else ""
+        return path
 
-    def __init__(self, ending_with: Callable[[str], list[str]]) -> None:
+    def __init__(self, ending_with: Callable[[str], list[str]], root: str = "") -> None:
         self._ending_with = ending_with
+        self._root = absolute_cwd(root)
         self.writers: dict[str, set[str]] = defaultdict(set)
         self.last_edit: dict[str, float] = {}
         self.ran: dict[str, dict[str, float]] = defaultdict(dict)

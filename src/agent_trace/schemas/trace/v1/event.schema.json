@@ -27,7 +27,8 @@
         "user_prompt",
         "assistant_response",
         "subagent_start",
-        "subagent_stop"
+        "subagent_stop",
+        "shell_completion"
       ]
     },
     "timestamp": {

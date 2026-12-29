@@ -52,6 +52,7 @@ from .live_verify import (
 )
 from .entry import HOOK_PROVIDERS, HOOK_SCOPES
 from .hook_config import claude_config_dir as _claude_config_dir
+from .hook_config import claude_managed_settings_dir as _claude_managed_settings_dir
 from .hook_config import codex_config_dir as _codex_config_dir
 from .hook_config import gemini_config_dir as _gemini_config_dir
 from .hooks import CODE_STATE_FLAG, METADATA_ONLY_FLAG, hook_main
@@ -461,7 +462,8 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     """Inspect a session: show full event data as JSON."""
-    store = TraceStore(args.trace_dir)
+    event_id = getattr(args, "event", None)
+    store = TraceStore(args.trace_dir, read_only=event_id is not None)
 
     session_id = args.session_id
     if not store.session_exists(session_id):
@@ -471,6 +473,15 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         else:
             sys.stderr.write(f"Session not found: {session_id}\n")
             return 1
+
+    if event_id is not None:
+        events = store.load_events(session_id, validate_tenant_ids=True, strict_event_tenants=True)
+        matches = [e for e in events if event_id and event_id_of(e) == event_id]
+        if len(matches) != 1:
+            sys.stderr.write("Expected exactly one matching event in the session.\n")
+            return 1
+        print(matches[0].to_json())
+        return 0
 
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
@@ -1479,14 +1490,6 @@ def _claude_settings_target() -> str:
     if os.environ.get("CLAUDE_CONFIG_DIR") is None:
         return "~/.claude/settings.json"
     return str(_claude_config_dir() / "settings.json")
-
-
-def _claude_managed_settings_dir() -> Path:
-    if sys.platform == "darwin":
-        return Path("/Library/Application Support/ClaudeCode")
-    if sys.platform == "win32":
-        return Path(r"C:\Program Files\ClaudeCode")
-    return Path("/etc/claude-code")
 
 
 def _verify_claude_setup(args: argparse.Namespace) -> int:
@@ -3170,6 +3173,7 @@ def build_parser() -> argparse.ArgumentParser:
     # inspect
     p_inspect = sub.add_parser("inspect", help="inspect a session as raw JSON")
     p_inspect.add_argument("session_id", help="session ID or prefix")
+    p_inspect.add_argument("--event", metavar="ID", help="show just this exact event as raw JSON (may contain sensitive text)")
 
     # export
     p_export = sub.add_parser("export", help="export a session")
@@ -3470,8 +3474,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
     p_audit.add_argument("--verify-chain", dest="verify_chain", action="store_true",
                          help="verify SHA-256 hash chain integrity before policy audit")
-    p_audit.add_argument("--policy", default=".agent-scope.json",
-                         help="path to policy file (default: .agent-scope.json)")
+    # None tells a given --policy, which must name a usable file, from the
+    # default .agent-scope.json, which may be missing.
+    p_audit.add_argument("--policy", default=None,
+                         help="path to policy file (default: .agent-scope.json); "
+                              "a given file that is missing or not a JSON object exits 2")
 
     # verify
     p_verify = sub.add_parser("verify", help="verify session or exported trace integrity")
@@ -3642,6 +3649,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--branch", default="", metavar="NAME",
         help="branch to link sessions by (default: from CI or git)",
     )
+    p_review.add_argument(
+        "--pr", metavar="URL", help="look up local actions by GitHub PR URL or OWNER/REPO#N (read only)",
+    )
+    p_review.add_argument(
+        "--pr-store", action="append", metavar="DIR",
+        help="store to search with --pr, repeat for multiple stores (replaces the default store)",
+    )
+    p_review.add_argument(
+        "--pr-metadata", metavar="FILE", help="optional gh pr view JSON for --pr, or - for stdin",
+    )
     add_review_threshold_arguments(p_review)
     add_review_disclosure_arguments(p_review)
     add_review_artifact_arguments(p_review)
@@ -3792,7 +3809,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="context fill ratio for compaction checkpoints (default: 0.80)",
     )
     p_watch.add_argument("--policy", metavar="POLICY_FILE",
-                         help="path to scope policy file (default: .agent-scope.json)")
+                         help="path to scope policy file (default: .agent-scope.json); "
+                              "a given file that is missing or not a JSON object exits 2")
     p_watch.add_argument("--rules", metavar="FILE_OR_BUILTINS",
                          help="JSON or YAML rules file for rule-based kill switch (nanny mode), "
                               "or comma-separated built-in rules (mcp-poisoning, loop[:N[/W]], "
@@ -4022,8 +4040,9 @@ def build_parser() -> argparse.ArgumentParser:
         "backtest", help="simulate a policy against historical sessions"
     )
     p_policy_backtest.add_argument(
-        "--policy", default=".agent-scope.json",
-        help="policy file (default: .agent-scope.json)",
+        "--policy", default=None,
+        help="policy file (default: .agent-scope.json); "
+             "a given file that is missing or not a JSON object exits 2",
     )
     p_policy_backtest.add_argument(
         "--days", type=int, default=30, help="history window in days (default: 30)"
@@ -4053,8 +4072,9 @@ def build_parser() -> argparse.ArgumentParser:
         "coverage", help="measure explicit-rule coverage over historical sessions"
     )
     p_policy_coverage.add_argument(
-        "--policy", default=".agent-scope.json",
-        help="policy file (default: .agent-scope.json)",
+        "--policy", default=None,
+        help="policy file (default: .agent-scope.json); "
+             "a given file that is missing or not a JSON object exits 2",
     )
     p_policy_coverage.add_argument(
         "--days", type=int, default=30, help="history window in days (default: 30)"
@@ -4369,7 +4389,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_compliance_report.add_argument(
         "--policy", metavar="FILE",
-        help="evaluate a local policy retrospectively (never historical authorization)",
+        help="evaluate a local policy retrospectively (never historical authorization); "
+             "a file that is missing or not a JSON object exits 2",
     )
     p_compliance_report.add_argument(
         "--rescan", nargs="?", const="installed", metavar="INSTALLED_OR_FILE",
@@ -4752,7 +4773,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret = sub.add_parser("retention", help="manage session data retention")
     ret_sub = p_ret.add_subparsers(dest="retention_command")
 
-    ret_sub.add_parser("status", help="show retention status and what would be deleted")
+    status = ret_sub.add_parser("status", help="show retention status and what would be deleted")
+    status.add_argument("--retention-days", type=float,
+                        help="compare the configured floor with N days")
+    hold = ret_sub.add_parser("hold", help="protect sessions from retention cleanup")
+    actions = hold.add_subparsers(dest="hold_command", required=True)
+    add = actions.add_parser("add", help="hold sessions by ID or inclusive UTC date range")
+    add.add_argument("sessions", nargs="*", metavar="SESSION")
+    add.add_argument("--since", metavar="YYYY-MM-DD")
+    add.add_argument("--until", metavar="YYYY-MM-DD")
+    add.add_argument("--reason", required=True)
+    actions.add_parser("list", help="list active holds")
+    release = actions.add_parser("release", help="release an active hold")
+    release.add_argument("hold_id", metavar="HOLD_ID")
+    release.add_argument("--reason", required=True)
 
     p_ret_clean = ret_sub.add_parser("clean", help="delete sessions that exceed retention limits")
     p_ret_clean.add_argument("--dry-run", action="store_true",
@@ -5118,6 +5152,27 @@ def main() -> None:
     if not args.command:
         parser.print_help()
         sys.exit(1)
+
+    if args.command == "inspect" and args.event is not None:
+        try:
+            sys.exit(cmd_inspect(args))
+        except (OSError, ValueError, TypeError, RecursionError):
+            sys.stderr.write("Cannot read the requested event. Check the session and store.\n")
+            sys.exit(1)
+
+    # Local PR investigations must never publish, invoke git, or send telemetry.
+    if args.command == "review" and any(
+        value is not None for value in (args.pr, args.pr_store, args.pr_metadata)
+    ):
+        from .pr_lookup import cmd_pr_lookup
+
+        allowed = {"pr", "pr_store", "pr_metadata", "format", "trace_dir"}
+        defaults = vars(parser.parse_args(["review"]))
+        if not args.pr or args.format == "markdown" or any(
+            key not in allowed and value != defaults.get(key) for key, value in vars(args).items()
+        ):
+            parser.error("PR lookup takes --pr, --pr-store, --pr-metadata and --format text|json only")
+        sys.exit(cmd_pr_lookup(args))
 
     # hook subcommand is handled separately (reads stdin)
     if args.command == "hook":

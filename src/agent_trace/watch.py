@@ -45,7 +45,7 @@ from collections import Counter, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 from .cost import TokenCounter, _usage_dollars
 from .compaction import CompactionCheckpointWatcher
@@ -64,6 +64,12 @@ from .event_data import (
     str_field,
     tool_arguments,
 )
+from .fileutil import (
+    NotRegularFileError,
+    open_regular_file,
+    open_regular_file_for_append,
+    write_atomic,
+)
 from .http_post import (
     no_redirect_opener as _stream_opener,
     otlp_traces_url as _otlp_traces_url,
@@ -81,7 +87,7 @@ from .otlp_proto import (
     resolve_protocol as _resolve_otlp_protocol,
     unsupported_media_hint as _unsupported_media_hint,
 )
-from .postmortem import clear_heartbeat, write_heartbeat
+from .postmortem import HEARTBEAT_FILE, clear_heartbeat, write_heartbeat
 from .process_identity import (
     PID_REUSED_REASON,
     ProcessListError,
@@ -100,8 +106,12 @@ from .project_budget import (
     project_budget_keys,
     project_budget_status,
 )
+from .sensitive_paths import path_readings
 from .session_paths import absolute_cwd, resolve_path
 from .store import TraceStore, validate_optional_tenant_id
+
+if TYPE_CHECKING:
+    from .audit import Policy
 
 
 # ---------------------------------------------------------------------------
@@ -245,23 +255,52 @@ def _alert_terminal(message: str, out: TextIO = sys.stderr, *, hint: str = "") -
     out.flush()
 
 
+# The paths watch could not write or remove in this run. Each is reported
+# once, so a path that stays unusable costs one line, not one per alert or
+# heartbeat. watch_session clears the set when it starts.
+_unwritable_paths: set[str] = set()
+
+
+def _report_unwritable(
+    what: str, path: str | os.PathLike[str], exc: BaseException, out: TextIO | None = None,
+) -> None:
+    """Say once per *path* that watch could not *what* there, and go on.
+
+    *what* is the action, such as "write alert log". The line goes to *out*,
+    or stderr when it is None.
+    """
+    try:
+        key = os.path.abspath(path)
+    except (TypeError, ValueError):
+        key = repr(path)
+    if key in _unwritable_paths:
+        return
+    _unwritable_paths.add(key)
+    stream = sys.stderr if out is None else out
+    stream.write(f"[watch] Could not {what}: {inert(str(exc))}\n")
+    stream.flush()
+
+
 def _alert_file(message: str, log_path: str = ".agent-traces/alerts.log") -> None:
     """Append *message* to the alert log as one line. Never raises.
 
     The message goes through inert(), so a line break in the agent's text
-    cannot forge a log entry. A failed write prints one line to stderr and
-    the alert goes on, so an unwritable log cannot stop a pause or kill.
+    cannot forge a log entry. The log is opened only when it is a regular
+    file with a single link, without waiting and without following a
+    symbolic link at *log_path*. A failed write prints one line to stderr,
+    the first time for that path, and the alert goes on, so an unwritable
+    log cannot stop a pause or kill.
     """
     try:
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8", newline="\n") as f:
+        descriptor = open_regular_file_for_append(log_path, follow_symlinks=False)
+        with open(descriptor, "a", encoding="utf-8", newline="\n") as f:
             ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             f.write(f"{ts}  {inert(message)}\n")
     except (OSError, ValueError) as exc:
         # ValueError covers a NUL in the path. inert() already wrote a lone
         # surrogate in the message as \ud800, so it no longer raises here.
-        sys.stderr.write(f"[watch] Could not write alert log: {exc}\n")
-        sys.stderr.flush()
+        _report_unwritable("write alert log", log_path, exc)
 
 
 # Seconds to wait for the --webhook answer.
@@ -827,14 +866,14 @@ class NannyRule:
         """Return True if this rule's condition is satisfied.
 
         A ``file_path matches`` rule tests each path the event names (see
-        _event_paths), reads and every file a patch names included, as given
-        and resolved against *cwd*, the session's working directory.
+        _event_paths), reads and every file a patch names included, as given,
+        with its ``.`` and ``..`` resolved (see path_readings), and resolved
+        against *cwd*, the session's working directory.
         """
         if self.reads_paths and event:
             for path in _event_paths(event):
-                if fnmatch.fnmatch(resolve_path(path, cwd), self._pattern) or fnmatch.fnmatch(
-                    path, self._pattern,
-                ):
+                forms = (resolve_path(path, cwd), *path_readings(path))
+                if any(fnmatch.fnmatch(form, self._pattern) for form in forms):
                     return True
             return False
 
@@ -1329,6 +1368,68 @@ class WatcherConfig:
     # Built-in rule names enabled via --rules mcp-poisoning,budget:$5,...
     built_in_rules: set[str] = field(default_factory=set)
     cognitive_debt_threshold: float | None = None
+    # True when --policy or the --config file's watchers.scope.policy names
+    # the scope policy file, so cmd_watch refuses a file it can't use.
+    scope_policy_set: bool = False
+    # The rules check_event enforces, read from scope_policy once, when
+    # watch starts (see read_scope_policy). None means no scope check.
+    scope_rules: Policy | None = field(default=None, repr=False)
+    # True once read_scope_policy has run, so watch_session does not read
+    # the file again for a config that cmd_watch read.
+    scope_rules_read: bool = field(default=False, repr=False)
+
+    def read_scope_policy(self, *, required: bool = False, out: TextIO | None = None) -> None:
+        """Read the scope policy file once and keep its rules in scope_rules.
+
+        Watch calls this when it starts. check_event enforces those rules for
+        the whole run and never opens the file, so a run enforces the rules
+        it started with. The file is opened without waiting for a writer and
+        must be a regular file.
+
+        required: the file was named, with --policy or the --config file's
+        watchers.scope.policy. A file that can't be used raises
+        PolicyFileError, and rules of the wrong shape raise PolicyShapeError,
+        as for audit --policy; both name the file. Otherwise, as for the
+        default .agent-scope.json, a missing file means no scope check, and
+        a file that can't be used means no scope check and a warning on
+        *out* (stderr by default). Such a file's rules are read as written,
+        as before.
+        """
+        from .audit import (
+            Policy,
+            PolicyFileError,
+            PolicyFileNotFoundError,
+            PolicyShapeError,
+            checked_policy,
+            read_policy_file,
+            shown_policy_path,
+        )
+        self.scope_rules = None
+        self.scope_rules_read = True
+        path = self.scope_policy
+        if required:
+            data = read_policy_file(path, regular_only=True)
+            try:
+                self.scope_rules = checked_policy(data)
+            except PolicyShapeError as exc:
+                raise PolicyShapeError(f"policy file {shown_policy_path(path)}: {exc}") from None
+            return
+        try:
+            data = read_policy_file(path, regular_only=True)
+        except PolicyFileNotFoundError:
+            return
+        except PolicyFileError as exc:
+            problem = str(exc)
+        else:
+            try:
+                self.scope_rules = Policy.from_dict(data)
+                return
+            except AttributeError:
+                problem = f"policy file {shown_policy_path(path)}: a section is not an object"
+        if out is None:
+            out = sys.stderr
+        out.write(f"[watch] {problem}; watch runs without the scope check\n")
+        out.flush()
 
     @classmethod
     def from_dict(cls, d: Any) -> "WatcherConfig":
@@ -1396,6 +1497,7 @@ class WatcherConfig:
         config = cls(**{key: value for key, value in values.items() if value is not None})
         config.cost_limit_set = max_dollars is not None
         config.duration_limit_set = max_minutes is not None
+        config.scope_policy_set = policy is not None
         try:
             budget_keys = project_budget_keys(d, show_values=False, mapping="JSON object")
         except ValueError as exc:
@@ -2159,7 +2261,10 @@ def _write_watchdog_postmortem(
 ) -> Path | None:
     """Write a structured JSON post-mortem to the session directory.
 
-    Returns the path written, or None on failure.
+    Returns the path written, or None on failure. The post-mortem goes to a
+    new file that then replaces the path, so what is at the path is never
+    opened. A write that fails prints one line to stderr, the first time
+    for that path.
     """
     try:
         events = store.load_events(session_id)
@@ -2198,12 +2303,15 @@ def _write_watchdog_postmortem(
         pm["max_cost_dollars"] = config.max_cost_dollars
         pm["budget_at_death"] = config.max_cost_dollars
 
-    pm_path = store._session_dir(session_id) / "watchdog-postmortem.json"
+    # The name to report when the store refuses the session folder.
+    pm_path = Path(store.base_dir) / session_id / "watchdog-postmortem.json"
     try:
-        pm_path.write_text(json.dumps(pm, indent=2), newline="\n")
-        return pm_path
-    except Exception:
+        pm_path = store._session_dir(session_id) / "watchdog-postmortem.json"
+        write_atomic(pm_path, json.dumps(pm, indent=2))
+    except Exception as exc:
+        _report_unwritable("write post-mortem", pm_path, exc)
         return None
+    return pm_path
 
 
 def _invoke_on_death(on_death_cmd: str, pm_path: Path | None) -> None:
@@ -2374,26 +2482,27 @@ def check_event(
             violations.append(f"LoopWatcher: {loop_msg}")
 
     # --- Scope check (file edits) ---
-    if edited:
-        scope_path = Path(config.scope_policy)
-        if scope_path.exists():
-            try:
-                from .audit import Policy, _glob_match
-                policy = Policy.load(scope_path)
-                if policy and policy.file_write_deny:
-                    for path in edited:
-                        resolved = resolve_path(path, state.session_cwd)
-                        if not (
-                            _glob_match(resolved, policy.file_write_deny)
-                            or _glob_match(path, policy.file_write_deny)
-                        ):
-                            continue
-                        key_id = f"scope:{resolved}"
-                        if key_id not in state.fired:
-                            state.fired.add(key_id)
-                            violations.append(f"ScopeWatcher: write to {resolved} denied by policy")
-            except Exception:
-                pass
+    # The rules were read once, when watch started (see
+    # WatcherConfig.read_scope_policy). The policy file is not read here.
+    policy = config.scope_rules
+    if edited and policy is not None and policy.file_write_deny:
+        from .audit import deny_rule_matches
+        try:
+            for path in edited:
+                resolved = resolve_path(path, state.session_cwd)
+                if not (
+                    deny_rule_matches(resolved, policy.file_write_deny)
+                    or deny_rule_matches(path, policy.file_write_deny)
+                ):
+                    continue
+                key_id = f"scope:{resolved}"
+                if key_id not in state.fired:
+                    state.fired.add(key_id)
+                    violations.append(f"ScopeWatcher: write to {resolved} denied by policy")
+        except Exception:
+            # The default file's rules are read as written, as before, so a
+            # rule there that is not a string can fail to match.
+            pass
 
     # --- Token budget ---
     if event.event_type == EventType.LLM_REQUEST:
@@ -2423,9 +2532,11 @@ def check_event(
             target = str(
                 args.get("file_path") or args.get("path") or args.get("pattern") or ""
             ).strip()
+        # A path also matches with its "." and ".." resolved; a command as given.
+        targets = [target] if tool_name == "bash" else path_readings(target)
 
         for rule in config.operation_rules:
-            if rule.matches(tool_name, target):
+            if any(rule.matches(tool_name, form) for form in targets):
                 reason_suffix = f": {rule.reason}" if rule.reason else ""
                 msg = (
                     f"OperationWatcher: {rule.action} {tool_name}"
@@ -2533,12 +2644,13 @@ def _startup_session_cwd(events_file: Path, end: int) -> str:
 
     Only lines that hold ``"session_start"`` are parsed, so a large file costs
     one read. A line that runs past *end* is not read; the tail starts there.
-    Returns "" when no SESSION_START names an absolute cwd.
+    Returns "" when no SESSION_START names an absolute cwd, and when the
+    path is not a regular file: the open does not wait for a writer.
     """
     cwd = ""
     read = 0
     try:
-        with open(events_file, "rb") as f:
+        with open(open_regular_file(events_file), "rb") as f:
             for line in f:
                 read += len(line)
                 if read > end:
@@ -2556,18 +2668,33 @@ def _startup_session_cwd(events_file: Path, end: int) -> str:
     return cwd
 
 
+# The most of the .pause-request marker that watch reads, in bytes. The
+# marker holds one session ID, so a longer one names no session.
+_PAUSE_MARKER_LIMIT = 4096
+
+
 def _editor_wants_pause(store: "TraceStore", session_id: str) -> bool | None:
     """Read the .pause-request marker written by the VS Code extension.
 
     Returns True when the marker asks to pause *session_id*, False when it is
-    absent or names another session, and None when it cannot be read.
-    An empty marker (for example from ``touch``) applies to any session.
+    absent or names another session, and None when it cannot be read, is
+    not a regular file, is not UTF-8 or is longer than _PAUSE_MARKER_LIMIT
+    bytes. None keeps the current pause state. An empty marker (for example
+    from ``touch``) applies to any session.
     """
     try:
-        content = (store.base_dir / ".pause-request").read_text(encoding="utf-8").strip()
+        descriptor = open_regular_file(store.base_dir / ".pause-request")
+        with open(descriptor, "rb") as f:
+            raw = f.read(_PAUSE_MARKER_LIMIT + 1)
     except FileNotFoundError:
         return False
     except OSError:
+        return None
+    if len(raw) > _PAUSE_MARKER_LIMIT:
+        return None
+    try:
+        content = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
         return None
     return not content or not session_id or content == session_id
 
@@ -2922,9 +3049,13 @@ class _EventsTail:
         return f.read(len(self.last_line)) == self.last_line
 
     def read(self) -> list[bytes]:
-        """Return the non-blank complete lines added since the last read."""
+        """Return the non-blank complete lines added since the last read.
+
+        Nothing is read while the path names something other than a regular
+        file, such as a pipe.
+        """
         try:
-            f = open(self.path, "rb")
+            f = open(open_regular_file(self.path), "rb")
         except OSError:
             # The path may be missing for a moment while it is replaced.
             return []
@@ -2962,8 +3093,16 @@ def _tail_events(events_file: Path, poll_interval: float = 0.5):
 
     The tail keeps reading when the file is replaced, as tag_session does;
     see _EventsTail.
+
+    The first open does not wait for a writer. When the path is not a
+    regular file it raises ValueError, as the store does when watch_session
+    looks the file up.
     """
-    with open(events_file, "rb") as f:
+    try:
+        descriptor = open_regular_file(events_file)
+    except NotRegularFileError:
+        raise ValueError("event stream is not a regular file") from None
+    with open(descriptor, "rb") as f:
         end = f.seek(0, 2)
         tail = _EventsTail(events_file, _file_identity(os.fstat(f.fileno())))
         cwd = _startup_session_cwd(events_file, end)
@@ -2981,6 +3120,34 @@ def _tail_events(events_file: Path, poll_interval: float = 0.5):
                 yield TraceEvent.from_json(line.decode("utf-8").strip())
             except Exception:
                 pass
+
+
+def _heartbeat_key(store: TraceStore, session_id: str) -> Path:
+    """Return the heartbeat path without the store's checks, to name it."""
+    return Path(store.base_dir) / session_id / HEARTBEAT_FILE
+
+
+def _checkpoint_key(store: TraceStore, session_id: str) -> Path:
+    """Return the checkpoint path without the store's checks, to name it."""
+    return Path(store.base_dir) / "checkpoints" / f"{session_id}.md"
+
+
+def _write_heartbeat(
+    store: TraceStore, session_id: str, agent_pid: int | None, out: TextIO,
+) -> None:
+    """Write the heartbeat. A failed write is reported once and watch goes on."""
+    try:
+        write_heartbeat(store, session_id, agent_pid=agent_pid)
+    except (OSError, ValueError) as exc:
+        _report_unwritable("write heartbeat", _heartbeat_key(store, session_id), exc, out)
+
+
+def _clear_heartbeat(store: TraceStore, session_id: str, out: TextIO) -> None:
+    """Remove the heartbeat. A failed removal is reported once."""
+    try:
+        clear_heartbeat(store, session_id)
+    except (OSError, ValueError) as exc:
+        _report_unwritable("remove heartbeat", _heartbeat_key(store, session_id), exc, out)
 
 
 # ---------------------------------------------------------------------------
@@ -3019,6 +3186,11 @@ def watch_session(
     SIGTERM was sent, or nothing it signalled is left; see
     _wait_for_sigkill.
 
+    Watch writes its alert log, heartbeat, post-mortem and compaction
+    checkpoint only to regular files, and opens what it reads without
+    waiting for a writer. A path it cannot write is reported once, on *out*
+    or stderr, and watch goes on: the alert's pause or kill still happens.
+
     stream_config: when set, events are pushed in real-time to the configured
     URL as they arrive (push-based streaming). The startup line names only
     the URL's scheme://host[:port]. When watching ends, EventStreamer.stop()
@@ -3036,6 +3208,14 @@ def watch_session(
     if not events_file.exists():
         out.write(f"[watch] events file not found: {inert(events_file)}\n")
         return
+
+    # cmd_watch reads the scope policy before it calls this. For any other
+    # caller it is read here, once, before the first event.
+    if not config.scope_rules_read:
+        config.read_scope_policy(out=out)
+
+    # Each run reports a path it cannot write once (see _report_unwritable).
+    _unwritable_paths.clear()
 
     # Temporal's OTel interceptor can pass the activity's W3C traceparent to
     # the agent process.  Persist it before tailing so later/offline exports
@@ -3073,8 +3253,11 @@ def watch_session(
             checkpoint_path = checkpoint_watcher.checkpoint_current()
             if checkpoint_path:
                 out.write(f"[watch] Compaction checkpoint written to {inert(checkpoint_path)}\n")
-        except OSError as exc:
-            out.write(f"[watch] Could not write compaction checkpoint: {exc}\n")
+        except (NonObjectEventDataError, UnusableTimestampError):
+            raise
+        except (OSError, ValueError) as exc:
+            # ValueError: the store refuses the checkpoint path.
+            _report_unwritable("write compaction checkpoint", _checkpoint_key(store, session_id), exc, out)
     out.flush()
 
     project_budget_base_spend = 0.0
@@ -3107,7 +3290,7 @@ def watch_session(
 
             now = time.time()
             if now - last_heartbeat_time >= 5.0:
-                write_heartbeat(store, session_id, agent_pid=state.agent_pid)
+                _write_heartbeat(store, session_id, state.agent_pid, out)
                 last_heartbeat_time = now
 
             # A duration limit that kills, such as --timeout, is wall-clock
@@ -3171,9 +3354,13 @@ def watch_session(
                         left_out_timestamp_warning("watch", event, "compaction checkpoint")
                     )
                     out.flush()
-                except OSError as exc:
-                    out.write(f"[watch] Could not write compaction checkpoint: {exc}\n")
-                    out.flush()
+                except NonObjectEventDataError:
+                    raise
+                except (OSError, ValueError) as exc:
+                    # ValueError: the store refuses the checkpoint path.
+                    _report_unwritable(
+                        "write compaction checkpoint", _checkpoint_key(store, session_id), exc, out,
+                    )
 
             # Push event to stream if configured
             if streamer:
@@ -3216,7 +3403,7 @@ def watch_session(
 
             if event.event_type == EventType.SESSION_END:
                 clean_session_end = True
-                clear_heartbeat(store, session_id)
+                _clear_heartbeat(store, session_id, out)
                 out.write(f"[watch] Session ended ({event_count} events, ${state.estimated_cost:.4f})\n")
                 break
 
@@ -3228,7 +3415,7 @@ def watch_session(
             streamer.stop()
         _wait_for_sigkill(out)
         if clean_session_end:
-            clear_heartbeat(store, session_id)
+            _clear_heartbeat(store, session_id, out)
 
 
 # ---------------------------------------------------------------------------
@@ -3342,13 +3529,30 @@ def cmd_watch(args: argparse.Namespace) -> int:
     if getattr(args, "on_death", None) is not None:
         config.on_death_cmd = args.on_death
     if getattr(args, "policy", None) is not None:
+        # An empty value keeps the default file, which may be missing.
         config.scope_policy = args.policy or ".agent-scope.json"
+        config.scope_policy_set = bool(args.policy)
     if max_context_pct is not None:
         config.max_context_pct = int(max_context_pct)
     if getattr(args, "loop_threshold", None) is not None:
         config.loop_threshold = int(getattr(args, "loop_threshold"))
     if getattr(args, "loop_window", None) is not None:
         config.loop_window = int(getattr(args, "loop_window"))
+
+    # Watch reads the scope policy once, here, and enforces those rules for
+    # the whole run. A file named with --policy or by the --config file must
+    # be usable, so a mistyped path never turns the scope check off: exit 2
+    # for a file that can't be used and 1 for rules of the wrong shape, as
+    # policy backtest does.
+    from .audit import PolicyFileError, PolicyShapeError
+    try:
+        config.read_scope_policy(required=config.scope_policy_set)
+    except PolicyFileError as exc:
+        sys.stderr.write(f"[watch] {exc}\n")
+        return 2
+    except PolicyShapeError as exc:
+        sys.stderr.write(f"[watch] {exc}\n")
+        return 1
 
     # Check the URL alerts will be POSTed to before the agent pid is checked,
     # the session is looked up or anything is written. Without this check a

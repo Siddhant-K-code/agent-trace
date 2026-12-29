@@ -594,6 +594,22 @@ class TestAgentWrittenLines(unittest.TestCase):
         self.assertEqual(_coverage([codex]), expected)
         self.assertEqual(_coverage([raw]), expected)
 
+    def test_recorded_patch_retains_embedded_line_separators(self):
+        for separator in "\v\f\x1c\x1d\x1e\x85\u2028\u2029\r":
+            for newline in ("\n", "\r\n"):
+                with self.subTest(separator=repr(separator), newline=repr(newline)):
+                    patch_text = newline.join((
+                        "*** Begin Patch", "*** Update File: app.py", "@@",
+                        f"+text{separator}*** Update File: example.py",
+                        "*** End Patch",
+                    ))
+                    self.assertEqual(
+                        cognitive_debt._patch_sections(patch_text),
+                        [("app.py", 1, False)],
+                    )
+                    diff = newline.join(("--- a/app.py", "+++ b/app.py", "@@", f"+a{separator}+b"))
+                    self.assertEqual(cognitive_debt._diff_added_lines(diff), 1)
+
     def test_opencode_patch_and_a_list_command_count_each_file(self):
         patch_text = (
             "*** Begin Patch\n*** Add File: new.py\n+one\n+two\n"
