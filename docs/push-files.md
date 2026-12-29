@@ -18,7 +18,8 @@ know.
 
 ## push.json
 
-`~/.agent-strace/push.json`. `login` writes it and `logout` changes it.
+`~/.agent-strace/push.json`. `login` writes it. Project controls, discovery
+and `logout` can change it.
 
 ```json
 {
@@ -43,7 +44,19 @@ know.
 | `key_id` | string, optional | The key's ID in the collector's list of keys. Only for a key from [sign-in](collector-contract.md#sign-in) |
 | `machine_name` | string | The machine's name: 1 to 64 characters from `A-Z a-z 0-9 . _ -` |
 | `saved_at` | integer | When `login` saved the file, in Unix seconds |
-| `projects` | object | Each project directory `login` has listed, with `{"upload": true}` or `{"upload": false}` |
+| `projects` | object | Each project directory with a saved choice of `{"upload": true}` or `{"upload": false}` |
+
+Two optional fields apply to the current login. A new login requires a
+fresh review of stores and fresh consent for automatic uploads.
+
+- `project_stores` maps each absolute path to a reviewed `.agent-traces`
+  directory to a list of exact project paths reviewed in that store.
+  `push --all` checks both the store and project against this map. A project
+  listed under one store grants no access to its sessions in another store.
+- `auto_push` records consent for automatic uploads of new hook sessions.
+  Its `id` is a random identifier of 32 lowercase hexadecimal characters and
+  `since` is the opt-in time in Unix seconds. Missing or malformed consent
+  leaves automatic uploads off. `push off --all` removes this field.
 
 After `logout` the file holds only `version` and `projects`, or is gone.
 
@@ -54,13 +67,25 @@ How a client reads it:
 - A session's project is the `attribution.working_dir` in its `meta.json`,
   when that is an absolute path, normalized. Otherwise it is the directory
   that holds the trace store.
-- A session is uploaded when its project has `"upload": true`. A project with
-  `"upload": false`, or one that is not in `projects`, uploads nothing: its
-  user has turned it off, or has not been asked.
+- A manual upload requires `"upload": true`. Automatic uploads also include
+  new hook sessions from directories with no saved choice, once the user has
+  opted in. An explicit `"upload": false` excludes the directory from both.
 
 The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`.
 A writer holds an exclusive lock on `push.json.lock` next to it, writes a
 temporary file in the same directory and renames it over `push.json`.
+
+The CLI also keeps a local work queue for automatic uploads in
+`~/.agent-strace/push-pending.json`. It contains paths and IDs and no
+collector key. See [push](commands.md#push) for how hooks retry pending
+sessions. The queue holds up to 4,096 sessions. If it fills, a later
+trigger can still drain it. Use manual review for anything left out.
+Private files in `~/.agent-strace/push-receipts/` bind session IDs to
+their original store, project and start time through digests. They retain
+the last approved event digest and any out-of-order links. This allows
+the worker to skip recordings with gaps in consent. A new opt-in starts
+a separate generation. Each store keeps its own ledger for both upload
+modes.
 
 ## The upload ledger
 

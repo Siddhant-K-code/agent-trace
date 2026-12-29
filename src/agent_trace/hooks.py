@@ -533,6 +533,29 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
         send_event_to_endpoint(event, endpoint)
     else:
         store.append_event(session_id, event)
+        _queue_local_upload(store, session_id, event)
+
+
+def _queue_local_upload(store: TraceStore, session_id: str, event: TraceEvent) -> None:
+    """Keep the HTTP client off the normal, local-only hook path."""
+    try:
+        if store.workspace_id or os.environ.get(TRACE_DIR_ENV) or os.environ.get("AGENT_STRACE_PUSH") == "0":
+            return
+        from .push_settings import push_file, read_push_file
+
+        path = push_file()
+        if path.parent.is_symlink() or not path.is_file():
+            return
+        from .push_controls import auto_config
+
+        if auto_config(read_push_file(path)):
+            from . import auto_push
+
+            final = event.event_type in (EventType.SESSION_END, EventType.ASSISTANT_RESPONSE)
+            auto_push.note(store, session_id, event, final=final)
+    except Exception:
+        # A queue or worker failure must never turn local recording into a failed hook.
+        pass
 
 
 def _stream_metadata_line(store: TraceStore, session_id: str, event: TraceEvent, endpoint: str) -> None:

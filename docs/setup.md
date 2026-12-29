@@ -89,6 +89,43 @@ agent-strace replay   # replay the latest
 agent-strace explain  # plain-English summary
 ```
 
+### Upload sessions across repositories
+
+Hooks save recordings locally. Each repository can have its own
+`.agent-traces/` directory. Signing in from your home directory can show
+an empty list even when those repositories contain sessions.
+
+If you already signed in, check the saved collector with
+`agent-strace login --status`. Otherwise replace the example URL with your
+collector and run `agent-strace login --endpoint https://collector.example.com`.
+Signing in does not upload your recordings.
+
+**New sessions.** With [hooks installed](#global-setup), opt in at login or
+run `agent-strace push on --all` and confirm. Metadata uploads can start
+on the first hook in a new session, including in future projects. To keep a
+directory local, run `agent-strace push off` in that exact directory before
+starting a session. Use `agent-strace push on` there to allow it again.
+To stop automatic uploads everywhere, run `agent-strace push off --all`.
+Leave `AGENT_TRACE_DIR` and `AGENT_STRACE_WORKSPACE` unset for this
+workflow. Custom stores need a manual push.
+
+**Existing recordings.** Choose the directories that contain your
+repositories. Discovery only reviews local files. For example, from home,
+if your repositories are under `~/src`, run
+
+```bash
+agent-strace push --discover ~/src --dry-run
+agent-strace push --discover ~/src
+agent-strace push --all --dry-run --show
+```
+
+Enter project numbers to toggle them or press Enter to accept the list.
+New projects start on, and previous exclusions stay off unless you change
+them. The last command previews the metadata on your terminal. When ready,
+run `agent-strace push --all` to upload reviewed sessions of any age.
+See [push](commands.md#push) for multiple roots, project controls, retries
+and the exact fields sent.
+
 ### Global setup
 
 `agent-strace setup --global` writes user-level hooks for every agent at once, so each repository you work in is recorded without its own setup. The hooks record only inside git repositories, into that repository's `.agent-traces/`.

@@ -266,6 +266,8 @@ class Settings:
     # Why the run cannot send, or "" when it can.
     problem: str = ""
     projects: dict = field(default_factory=dict)
+    project_stores: dict | None = None
+    auto_push: dict | None = None
 
 
 def _canonical(endpoint: str) -> tuple:
@@ -387,6 +389,42 @@ def _yaml_value(text: str) -> str:
     return "" if text.startswith("#") else _without_comment(text).strip(" \t")
 
 
+def project_allows_upload(root: Path, endpoint: str) -> bool:
+    """Check the actual project, even when push was run from somewhere else."""
+    if any((root / name).is_symlink() for name in CONFIG_FILES):
+        raise PushError("refusing a symlinked project configuration")
+    configured = config_endpoint(root) if endpoint else None
+    if configured:
+        try:
+            value = validate_collector_endpoint(configured[1], allow_insecure_http=True)
+        except ValueError:
+            raise PushError("invalid collector in project configuration", EXIT_USAGE) from None
+        if _canonical(value) != _canonical(endpoint):
+            raise PushError("the project is configured for another collector", EXIT_USAGE)
+    config = _config_file(root)
+    if config is None:
+        return True
+    name, text, is_json = config
+    if is_json:
+        try:
+            section = json.loads(text).get("push") or {}
+            enabled = section.get("enabled", True)
+        except (AttributeError, ValueError, RecursionError):
+            raise _config_problem(name, "has an invalid push configuration") from None
+        if isinstance(enabled, bool):
+            return enabled
+        raise _config_problem(name, "needs true or false for push.enabled")
+    for _, body in yaml_section_lines(text, "push"):
+        pair = yaml_pair(body)
+        if pair and pair[0] == "enabled":
+            enabled = _yaml_value(pair[1]).lower()
+            if enabled == "false":
+                return False
+            if enabled != "true":
+                raise _config_problem(name, "needs true or false for push.enabled")
+    return True
+
+
 def _named_endpoint(args: argparse.Namespace, root: Path) -> tuple[str, str] | None:
     """Return the endpoint the order names before push.json, and its source."""
     flag = getattr(args, "endpoint", None)
@@ -447,6 +485,10 @@ def load_settings(args: argparse.Namespace, root: Path) -> Settings:
         raise PushError(f"{inert(path)} has version {inert(version)}, which this agent-strace does not read")
     projects = data.get("projects")
     settings.projects = projects if isinstance(projects, dict) else {}
+    settings.project_stores = data.get("project_stores")
+    if isinstance(projects, dict):
+        from .push_controls import auto_config
+        settings.auto_push = auto_config(data)
 
     saved = data.get("endpoint") if isinstance(data.get("endpoint"), str) else ""
     if saved:
@@ -717,6 +759,7 @@ class SessionPlan:
     size: int
     chain_ok: bool
     omitted: Counter
+    root_hash: str = ""
 
 
 def _meta_digest(body: dict) -> str:
@@ -827,6 +870,7 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
         size=size,
         chain_ok=chain.ok,
         omitted=omitted,
+        root_hash=chain.root_hash,
     )
 
 
@@ -1678,13 +1722,18 @@ def _choice(projects: dict, project: str) -> object:
     login writes {"upload": true} or {"upload": false}; any other shape is
     no choice push can act on.
     """
+    from .push_controls import excluded
+
     if project not in projects:
         return _UNLISTED
     choice = projects[project]
+    if isinstance(choice, dict) and choice.get("upload") is True and excluded(projects, project):
+        return False
     return choice.get("upload", _UNCLEAR) if isinstance(choice, dict) else _UNCLEAR
 
 
-def select_sessions(store: TraceStore, settings: Settings, ledger: dict) -> _Selection:
+def select_sessions(store: TraceStore, settings: Settings, ledger: dict, *,
+                    allowed: dict[str, str] | None = None, started: float | None = None) -> _Selection:
     """Pick the sessions this run may send, oldest first, from their metadata alone.
 
     A session goes when its project has ``"upload": true`` in push.json. A
@@ -1697,13 +1746,23 @@ def select_sessions(store: TraceStore, settings: Settings, ledger: dict) -> _Sel
 
     selection = _Selection()
     try:
-        sessions = store.list_sessions()
+        if started is not None and allowed is not None:
+            sessions = [store.load_meta(sid) for sid in allowed]
+        else:
+            sessions = store.list_sessions()
     except (OSError, ValueError) as exc:
         raise PushError(f"could not read the trace store {inert(store.base_dir)}: {inert(exc)}") from None
     fallback = project_fallback(store)
+    choices = {}
     for meta in reversed(sessions):
         project = session_project(meta, fallback)
-        choice = _choice(settings.projects, project)
+        if allowed is not None and allowed.get(meta.session_id) != project:
+            continue
+        if started is not None and meta.started_at != started:
+            continue
+        if project not in choices:
+            choices[project] = _choice(settings.projects, project)
+        choice = choices[project]
         if choice is False:
             selection.off += 1
             continue
@@ -2129,6 +2188,83 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict,
     return True, f"uploaded: {_plural(plan.count, 'event')} confirmed ({sent} sent in this run)"
 
 
+def push_store(store: TraceStore, settings: Settings, out, err, done: list[str], *,
+               dry_run=False, show=False, clock=None, opener=None,
+               allowed: dict[str, str] | None = None, started: float | None = None,
+               authorized_tip: str = "") -> int:
+    """Send one store through the same locked ledger for hooks and manual uploads."""
+    path = ledger_path(store)
+    if dry_run:
+        ledger = read_ledger(path, err, dry_run=True)
+        selection = select_sessions(store, settings, ledger, allowed=allowed, started=started)
+        return run_dry(settings, store, selection, ledger, show, out)
+    if not store.base_dir.is_dir():
+        out.write(f"No sessions in {inert(store.base_dir)}; nothing to push. Review other projects with agent-strace push --discover DIR.\n")
+        return 0
+    try:
+        lock = file_lock(path, timeout=LEDGER_LOCK_TIMEOUT)
+        stack = contextlib.ExitStack()
+        stack.enter_context(lock)
+    except TimeoutError:
+        raise PushError(f"another agent-strace push is using {inert(path)}; try again when it ends") from None
+    except OSError as exc:
+        raise PushError(f"could not lock {inert(path)}: {inert(exc)}") from None
+    with stack:
+        ledger = read_ledger(path, err)
+        selection = select_sessions(store, settings, ledger, allowed=allowed, started=started)
+        out.write(f"Pushing to {inert(settings.endpoint)} (metadata tier).\n")
+        clock = clock or Clock()
+        uploader = Uploader(Client(settings.endpoint, settings.key, opener, clock), clock, err)
+        uploaded = failed = streamed = settled = 0
+        order = {candidate.meta.session_id: number for number, candidate in enumerate(selection.candidates)}
+        # The next candidate's entry, written with this session's (see _place_ahead).
+        placed = None
+        for plan in plans(store, selection):
+            if started is not None:
+                # Automatic consent covers a contiguous chain of approved
+                # local hook writes. A later append, disabled hook or reused
+                # ID must never expand the snapshot just before transmission.
+                if not plan.chain_ok or not authorized_tip or plan.root_hash != authorized_tip:
+                    continue
+            if placed is not None and placed[0] != plan.session_id:
+                # It was unreadable after all, so nothing of it was sent.
+                _restore(ledger, settings.endpoint, placed)
+            ok, message = _push_one(uploader, plan, ledger, settings.endpoint,
+                                    lambda: write_ledger(path, ledger),
+                                    placed is not None and placed[0] == plan.session_id)
+            placed = _place_ahead(ledger, settings.endpoint, selection.candidates, order[plan.session_id] + 1)
+            write_ledger(path, ledger)
+            uploaded += ok is True
+            failed += ok is False
+            streamed += ok is None
+            settled += ok == SETTLED_BY_EXACT_COUNT
+            done.append(f"  {inert(plan.session_id)}  {message}\n")
+            out.write(done[-1])
+            out.flush()
+        if placed is not None:
+            # No plan came after it: it was unreadable.
+            _restore(ledger, settings.endpoint, placed)
+            write_ledger(path, ledger)
+        not_sent = (len(selection.unreadable) + len(selection.other_tier)
+                    + len(selection.newer_rules) + len(selection.unknown_rules))
+        # Found streamed in this run, and skipped as found in an earlier one.
+        streamed += selection.streamed
+        out.write(
+            f"Done: {uploaded} uploaded, {selection.up_to_date} up to date, "
+            f"{failed + not_sent} not uploaded"
+            + (f", {streamed} streamed" if streamed else "")
+            + (f", {settled} settled by exact count" if settled else "") + ".\n"
+        )
+        _summary_tail(selection, out)
+        # Sessions in projects not turned on in push.json.
+        by_choice = selection.off + selection.unlisted + selection.unclear
+        if (uploader.refused_for_key and uploader.refused_for_key == failed
+                and not (uploaded or streamed or settled or selection.up_to_date or not_sent or by_choice)):
+            # Every session in the run got a 403, as with a key that may not send at all.
+            out.write(_REFUSED_EVERY_SESSION)
+        return 0 if failed + not_sent == 0 else 1
+
+
 def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=None) -> int:
     """Run ``agent-strace push``. Tests pass their own *clock* and *opener*."""
     out, err = _Redacting(sys.stdout), _Redacting(sys.stderr)
@@ -2136,80 +2272,42 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
     show = bool(getattr(args, "show", False))
     done: list[str] = []
     try:
+        if getattr(args, "push_action", None):
+            from .push_controls import change
+            return change(args, out, err)
+        if show and getattr(args, "discover", None):
+            raise PushError("use --show with --all --dry-run after discovery", EXIT_USAGE)
         if show and not dry_run:
             raise PushError("--show needs --dry-run", EXIT_USAGE)
         settings = load_settings(args, Path.cwd())
         out.secrets = err.secrets = settings.secrets
         if settings.problem and not dry_run:
             raise PushError(settings.problem)
+        if getattr(args, "discover", None):
+            from .push_discovery import discover
+            return discover(args, settings, out, err)
+        if os.environ.get("AGENT_STRACE_PUSH") == "0" and not dry_run:
+            raise PushError("uploads disabled by AGENT_STRACE_PUSH")
+        if getattr(args, "all_stores", False):
+            from .push_discovery import reviewed_stores
+            stores = reviewed_stores(settings, out)
+            if not stores:
+                out.write("No sessions in reviewed projects to push.\n")
+            for store, allowed in stores:
+                code = push_store(store, settings, out, err, done, dry_run=dry_run, show=show,
+                                  clock=clock, opener=opener, allowed=allowed)
+                if code:
+                    return code
+            return 0
         trace_dir = str(getattr(args, "trace_dir", None) or default_trace_dir())
         try:
             store = TraceStore(trace_dir, read_only=True)
         except (OSError, ValueError) as exc:
             raise PushError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
-        path = ledger_path(store)
-        if dry_run:
-            ledger = read_ledger(path, err, dry_run=True)
-            return run_dry(settings, store, select_sessions(store, settings, ledger), ledger, show, out)
-        if not store.base_dir.is_dir():
-            out.write(f"No sessions in {inert(trace_dir)}; nothing to push.\n")
-            return 0
-        try:
-            lock = file_lock(path, timeout=LEDGER_LOCK_TIMEOUT)
-            stack = contextlib.ExitStack()
-            stack.enter_context(lock)
-        except TimeoutError:
-            raise PushError(f"another agent-strace push is using {inert(path)}; try again when it ends") from None
-        except OSError as exc:
-            raise PushError(f"could not lock {inert(path)}: {inert(exc)}") from None
-        with stack:
-            ledger = read_ledger(path, err)
-            selection = select_sessions(store, settings, ledger)
-            out.write(f"Pushing to {inert(settings.endpoint)} (metadata tier).\n")
-            clock = clock or Clock()
-            uploader = Uploader(Client(settings.endpoint, settings.key, opener, clock), clock, err)
-            uploaded = failed = streamed = settled = 0
-            order = {candidate.meta.session_id: number for number, candidate in enumerate(selection.candidates)}
-            # The next candidate's entry, written with this session's (see _place_ahead).
-            placed = None
-            for plan in plans(store, selection):
-                if placed is not None and placed[0] != plan.session_id:
-                    # It was unreadable after all, so nothing of it was sent.
-                    _restore(ledger, settings.endpoint, placed)
-                ok, message = _push_one(uploader, plan, ledger, settings.endpoint,
-                                        lambda: write_ledger(path, ledger),
-                                        placed is not None and placed[0] == plan.session_id)
-                placed = _place_ahead(ledger, settings.endpoint, selection.candidates, order[plan.session_id] + 1)
-                write_ledger(path, ledger)
-                uploaded += ok is True
-                failed += ok is False
-                streamed += ok is None
-                settled += ok == SETTLED_BY_EXACT_COUNT
-                done.append(f"  {inert(plan.session_id)}  {message}\n")
-                out.write(done[-1])
-                out.flush()
-            if placed is not None:
-                # No plan came after it: it was unreadable.
-                _restore(ledger, settings.endpoint, placed)
-                write_ledger(path, ledger)
-            not_sent = (len(selection.unreadable) + len(selection.other_tier)
-                        + len(selection.newer_rules) + len(selection.unknown_rules))
-            # Found streamed in this run, and skipped as found in an earlier one.
-            streamed += selection.streamed
-            out.write(
-                f"Done: {uploaded} uploaded, {selection.up_to_date} up to date, "
-                f"{failed + not_sent} not uploaded"
-                + (f", {streamed} streamed" if streamed else "")
-                + (f", {settled} settled by exact count" if settled else "") + ".\n"
-            )
-            _summary_tail(selection, out)
-            # Sessions in projects not turned on in push.json.
-            by_choice = selection.off + selection.unlisted + selection.unclear
-            if (uploader.refused_for_key and uploader.refused_for_key == failed
-                    and not (uploaded or streamed or settled or selection.up_to_date or not_sent or by_choice)):
-                # Every session in the run got a 403, as with a key that may not send at all.
-                out.write(_REFUSED_EVERY_SESSION)
-            return 0 if failed + not_sent == 0 else 1
+        if not dry_run and not project_allows_upload(Path.cwd(), ""):
+            raise PushError("uploads are disabled by project configuration")
+        return push_store(store, settings, out, err, done, dry_run=dry_run, show=show,
+                          clock=clock, opener=opener)
     except KeyboardInterrupt:
         out.write("\n")
         err.write("Stopped. Sessions confirmed before the stop are in the upload ledger.\n")
