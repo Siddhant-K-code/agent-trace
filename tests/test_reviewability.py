@@ -209,7 +209,8 @@ class TestClassifyValidation(unittest.TestCase):
 
     def test_non_validation_commands(self):
         for command in ("echo pytest", "ls -la", "git status", "cat pytest.ini", "xcodebuild -version",
-                        "xcodebuild -list -scheme test", ""):
+                        "xcodebuild -list -scheme test", "xcodebuild archive -archivePath build",
+                        "xcodebuild -exportArchive -exportPath build", ""):
             with self.subTest(command=command):
                 self.assertEqual(classify_validation(command), [])
 

@@ -83,9 +83,9 @@ _VALIDATION_PREFIXES: tuple[tuple[tuple[str, ...], str, str], ...] = (
 )
 # xcodebuild options whose value could read as an action: "-scheme test".
 _XCODE_VALUE_OPTIONS = frozenset({
-    "-arch", "-clonedsourcepackagesdirpath", "-configuration", "-deriveddatapath",
-    "-destination", "-project", "-resultbundlepath", "-scheme", "-sdk", "-target",
-    "-testplan", "-toolchain", "-workspace", "-xcconfig",
+    "-arch", "-archivepath", "-clonedsourcepackagesdirpath", "-configuration", "-deriveddatapath",
+    "-destination", "-exportpath", "-project", "-resultbundlepath", "-scheme", "-sdk", "-target",
+    "-testplan", "-testproductspath", "-toolchain", "-workspace", "-xcconfig",
 })
 _WRAPPERS: tuple[tuple[str, ...], ...] = (
     ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("hatch", "run"),
