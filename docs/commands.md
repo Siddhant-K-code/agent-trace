@@ -3366,6 +3366,22 @@ model event that names a model or records a limit, and the finding shows the
 tokens with `~`. Earlier versions always used the estimate, against 200,000
 tokens.
 
+`no-output` warns when a finished session has no `file_write` event and no
+call of a tool that writes files, such as `Write`, `Edit`, `MultiEdit`,
+`NotebookEdit`, `write_file`, `edit_file`, `create_file`, `create`, `replace`,
+`delete_file`, `apply_patch`, `patch`, or a text editor command other than
+`view`. Names match in any letter case. They also count after an MCP prefix
+such as `mcp__filesystem__`, except `Write`, `Edit`, `create`, `replace` and
+`patch`. A patch whose result says it failed or was declined wrote nothing.
+Nor did a call whose `dryRun` argument is true, such as a preview with the
+MCP filesystem server's `edit_file`. Compaction's modified files and the
+[`team-report`](#team-report) files count the same calls. Earlier versions
+counted only `Write`, `Edit`, `MultiEdit`, `create`, `str_replace`,
+`str_replace_based_edit_tool` and `notebook_edit` (which no longer counts), so
+they warned about sessions that wrote files with `apply_patch`, `write_file`,
+`NotebookEdit`, `str_replace_editor`, Amp's `edit_file` and `create_file`, or
+an MCP tool.
+
 `lint` refuses a session in which an event the enabled rules read has data
 that is not a JSON object, with the same `Error: session event data must be
 an object: ...` message on stderr and exit code 1 as `cost`, `stats` and the
@@ -5206,6 +5222,8 @@ Weekly spend digest: total cost, top sessions, cost by tool, watchdog savings.
 agent-strace team-report [--since DATE] [--until DATE] [--by author|branch|pr] [--export text|csv|json] [--outlier-threshold N]
 ```
 Team cost attribution across recorded sessions. By default it groups spend by git author, using the last author of modified files when git is available. If git is unavailable or a file has no history, it falls back to session attribution and the local user.
+
+A session's modified files are those its write calls and `file_write` events name, as [`lint`'s `no-output`](#lint) counts writes, plus the files of any other call whose name contains `write` or `edit`, unless it is a text editor `view` or a dry run. Earlier versions read only a call's `file_path` or `path` argument, so they missed the `notebook_path` of `NotebookEdit`, and missed `apply_patch`, `patch`, `create`, `insert`, `str_replace`, `search_replace` and `delete_file` calls.
 
 | Flag | Description |
 |---|---|

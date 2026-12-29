@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from agent_trace.cli import build_parser
 from agent_trace.cost import estimate_cost
+from agent_trace.event_data import NonObjectEventDataError
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
 from agent_trace.team_report import (
@@ -35,8 +36,10 @@ except ImportError:
 
 try:
     from test_cost import _codex_events
+    from _write_calls import listed_write_calls, patch_text
 except ImportError:  # pragma: no cover - package-style test discovery
     from tests.test_cost import _codex_events
+    from tests._write_calls import listed_write_calls, patch_text
 
 
 def _make_store() -> tuple[TraceStore, str]:
@@ -52,6 +55,7 @@ def _add_session(
     prompt_size: int = 2000,
     fallback_user: str = "local-user",
     calls: list[tuple[str, dict]] | None = None,
+    extra: list[TraceEvent] | None = None,
 ) -> str:
     meta = SessionMeta(agent_name="agent", command="agent")
     meta.started_at = started_at
@@ -86,6 +90,10 @@ def _add_session(
             session_id=sid,
             data={"tool_name": tool_name, "arguments": arguments},
         ))
+    for i, event in enumerate(extra or [], start=len(steps)):
+        event.session_id = sid
+        event.timestamp = started_at + 2 + i
+        events.append(event)
     events.append(TraceEvent(
         event_type=EventType.ASSISTANT_RESPONSE,
         timestamp=started_at + 20,
@@ -202,6 +210,82 @@ class TestBuildTeamReport(unittest.TestCase):
         with patch("agent_trace.team_report._git", _fake_git({"renamed.py": "editor@example.com"})):
             report = build_team_report(store, now - 86400, now)
         self.assertEqual(report.sessions[0].files, ["renamed.py"])
+
+    def test_every_write_tool_names_a_modified_file(self):
+        now = time.time()
+        for name, arguments in listed_write_calls("src/a.py"):
+            with self.subTest(name=name):
+                store, _ = _make_store()
+                _add_session(store, now - 3600, calls=[("Read", {"file_path": "src/read.py"}), (name, arguments)])
+                with patch("agent_trace.team_report._git", _fake_git({
+                    "src/a.py": "writer@example.com",
+                    "src/read.py": "reader@example.com",
+                })):
+                    report = build_team_report(store, now - 86400, now)
+                self.assertEqual(report.sessions[0].files, ["src/a.py"])
+                self.assertEqual(list(report.rows), ["writer@example.com"])
+
+    @staticmethod
+    def _patch_call(event_id: str, *sections: tuple[str, str]) -> TraceEvent:
+        return TraceEvent(event_type=EventType.TOOL_CALL, event_id=event_id,
+                          data={"tool_name": "apply_patch", "arguments": {"command": patch_text(*sections)}})
+
+    @staticmethod
+    def _result(parent_id: str, event_type=EventType.TOOL_RESULT, data=None) -> TraceEvent:
+        return TraceEvent(event_type=event_type, parent_id=parent_id, data=data if data is not None else {})
+
+    def test_a_patch_names_each_file_it_changed_unless_it_failed(self):
+        store, _ = _make_store()
+        now = time.time()
+        _add_session(store, now - 3600, extra=[
+            self._patch_call("ok", ("Add", "new.py"), ("Update", "old.py")),
+            self._result("ok", data={"exit_code": 0}),
+            self._patch_call("error", ("Update", "errored.py")),
+            self._result("error", EventType.ERROR, {"error": "no match"}),
+            self._patch_call("declined", ("Update", "declined.py")),
+            self._result("declined", data={"is_error": True}),
+        ])
+        with patch("agent_trace.team_report._git", _fake_git({}, fallback_email="")):
+            report = build_team_report(store, now - 86400, now)
+        self.assertEqual(report.sessions[0].files, ["new.py", "old.py"])
+
+    def test_a_result_that_is_not_an_object_refuses_only_a_session_with_a_patch(self):
+        now = time.time()
+        store, _ = _make_store()
+        _add_session(store, now - 3600, files=["a.py"], extra=[self._result("x", data=["ok"])])
+        with patch("agent_trace.team_report._git", _fake_git({}, fallback_email="")):
+            report = build_team_report(store, now - 86400, now)
+        self.assertEqual(report.sessions[0].files, ["a.py"])
+
+        for event_type in (EventType.TOOL_RESULT, EventType.ERROR):
+            with self.subTest(event_type=event_type.value):
+                store, _ = _make_store()
+                _add_session(store, now - 3600, extra=[
+                    self._patch_call("p", ("Update", "a.py")),
+                    self._result("p", event_type, data=["ok"]),
+                ])
+                with patch("agent_trace.team_report._git", _fake_git({}, fallback_email="")):
+                    with self.assertRaises(NonObjectEventDataError):
+                        build_team_report(store, now - 86400, now)
+
+    def test_a_call_named_for_writing_still_names_its_files(self):
+        # A call the shared rule does not count keeps the report's old rule:
+        # a name with write or edit in it writes the files it names, unless
+        # it is a text editor view.
+        store, _ = _make_store()
+        now = time.time()
+        _add_session(store, now - 3600, calls=[
+            ("notebook_edit", {"file_path": "notebook.ipynb"}),
+            ("mcp__srv__edit_block", {"file_path": "block.py", "filePath": "other_block.py"}),
+            ("rewrite_notes", {"uri": "notes.md"}),
+            ("mcp__srv__edit", {"path": "srv.py"}),
+            ("TodoWrite", {"todos": [{"content": "plan"}]}),
+            ("Read", {"file_path": "read.py"}),
+        ])
+        with patch("agent_trace.team_report._git", _fake_git({}, fallback_email="")):
+            report = build_team_report(store, now - 86400, now)
+        self.assertEqual(report.sessions[0].files,
+                         ["notebook.ipynb", "block.py", "other_block.py", "notes.md", "srv.py"])
 
     def test_falls_back_when_git_has_no_author(self):
         store, _ = _make_store()

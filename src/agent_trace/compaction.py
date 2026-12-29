@@ -25,10 +25,10 @@ from .cost import get_model_pricing
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
-    editor_access,
     require_object_event_data,
     require_usable_timestamps,
 )
+from .file_writes import session_writes
 from .fileutil import write_atomic
 from .models import EventType, TraceEvent, usable_time
 from .store import TraceStore
@@ -63,15 +63,6 @@ _CONTEXT_LIMIT_KEYS = (
     "max_context_tokens",
 )
 _READ_TOOLS = {"read", "read_file", "file_read"}
-_WRITE_TOOLS = {
-    "write",
-    "edit",
-    "create",
-    "str_replace",
-    "str_replace_based_edit_tool",
-    "multiedit",
-    "notebook_edit",
-}
 _CONSTRAINT_RE = re.compile(
     r"\b(?:must|shall|required?|requirement|should|need(?:s)? to|"
     r"do not|don't|never|only|ensure|cannot|can't|without)\b",
@@ -487,22 +478,10 @@ def _read_path(event: TraceEvent) -> str:
     return str(arguments.get("file_path") or arguments.get("path") or "").strip()
 
 
-def _write_path(event: TraceEvent) -> str:
-    if event.event_type == EventType.FILE_WRITE:
-        return str(
-            event.data.get("path") or event.data.get("file_path")
-            or event.data.get("uri") or ""
-        ).strip()
-    if event.event_type != EventType.TOOL_CALL:
-        return ""
-    tool = str(event.data.get("tool_name", "")).lower()
-    # A text editor view reads the file (see editor_access).
-    if tool not in _WRITE_TOOLS or editor_access(event) == "read":
-        return ""
-    arguments = event.data.get("arguments", {})
-    if not isinstance(arguments, Mapping):
-        return ""
-    return str(arguments.get("file_path") or arguments.get("path") or "").strip()
+def _modified_paths(writes: Mapping[int, list[str]], index: int) -> list[str]:
+    """The files the event at *index* wrote, stripped, from
+    :func:`~agent_trace.file_writes.session_writes` of its session."""
+    return [path.strip() for path in writes.get(index, ()) if path.strip()]
 
 
 def _normalise(value: str) -> str:
@@ -517,6 +496,7 @@ def _context_items(
     items: list[ContextItem] = []
     task_added = False
     seen: set[tuple[str, str]] = set()
+    writes = session_writes(events)
 
     def add(kind: str, text: str, event_index: int, high_risk: bool = False) -> None:
         text = _SPACE_RE.sub(" ", text).strip()[:400]
@@ -532,8 +512,7 @@ def _context_items(
         path = _read_path(event)
         if path:
             add("File read", path, event_index)
-        path = _write_path(event)
-        if path:
+        for path in _modified_paths(writes, event_index):
             add("File modified", path, event_index)
 
         text = _event_text(event)
@@ -954,15 +933,16 @@ def build_checkpoint_markdown(
     seen_reads: set[str] = set()
     modified: list[str] = []
     seen_modified: set[str] = set()
-    for event in events:
+    writes = session_writes(events)
+    for index, event in enumerate(events):
         path = _read_path(event)
         if path and path not in seen_reads:
             seen_reads.add(path)
             read_entries.append((path, max(0.0, event.timestamp - base_timestamp)))
-        path = _write_path(event)
-        if path and path not in seen_modified:
-            seen_modified.add(path)
-            modified.append(path)
+        for path in _modified_paths(writes, index):
+            if path not in seen_modified:
+                seen_modified.add(path)
+                modified.append(path)
 
     last_response = next(
         (
