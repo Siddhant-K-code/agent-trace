@@ -581,11 +581,27 @@ def _writes(session: _Session, data: _SessionData, context: _LinkContext, path: 
         if event.event_type == EventType.TOOL_CALL and is_edit(event)
     } - {""}
 
+    # A path that no working tree holds is matched by its end in the session's
+    # own directory. With no directory, or one that is gone, that is this
+    # checkout as far as anyone knows. A directory that is still there and is
+    # not a working tree is another checkout: another file for an unverified
+    # session, and its own tree for one known to be from this repository.
+    place = data.place.cwd
+    own = context.trees.own_tree(data.place)
+    listed = context.trees.is_listed(place)
+    other = bool(place) and Path(place).is_dir() and not listed
+
     def tree_of(written: str, when: float | None) -> str | None:
         """The working tree in which *written* is the file, or None when it is another file."""
         files, tree = context.files_at(written, when, data)
         # A path that could be one of two files with the same name is neither.
-        return tree if path in files and (len(files) == 1 or written == path) else None
+        if not (path in files and (len(files) == 1 or written == path)):
+            return None
+        if tree != own or listed:
+            return tree
+        if not other:
+            return context.trees.root
+        return None if session.link == _WEAK_LINK else tree
 
     writes = []
     last = data.span[0] if data.span else float("-inf")
@@ -763,9 +779,6 @@ def _linked(
 
     Without a trailer these are review's ``file_overlap`` links, for one
     commit. No branch is given: a commit does not say which one it was made on.
-    A session not known to be from this repository is left out when its
-    directory is still there and is not a working tree of this repository: it
-    is another checkout. One whose directory is gone can have been here.
     """
     window = None if line.trailers else line.window
     context = _LinkContext(PRFiles(line.namesakes, window), branch="", cwd=cwd)
@@ -777,9 +790,6 @@ def _linked(
     sessions, writes = [], []
     for data, events in read:
         link = TRAILER_LINK if line.trailers else "file_overlap" if data.match else _WEAK_LINK
-        place = data.place.cwd
-        if link == _WEAK_LINK and place and Path(place).is_dir() and not context.trees.is_listed(place):
-            continue
         session = _Session(data.meta.session_id, link, data.meta, events)
         found = _writes(session, data, context, line.path) if data.match is not False else []
         if found or line.trailers:
@@ -807,6 +817,32 @@ def _follow(
     return [copy for copy in (copies.best() for copies in trees.values()) if copy is not None]
 
 
+def _rival(line: BlamedLine) -> int:
+    """The most lines that another line of the file with this text shares with this one.
+
+    Counted as ``agreeing`` is: the adjoining equal lines, the line included.
+    """
+    context, at = _plain(line.context), line.number - 1
+    text = (line.text.removeprefix("\ufeff") if line.number == 1 else line.text).rstrip()
+    if not 0 <= at < len(context) or context[at] != text:
+        return 1
+    best = 1
+    for other, row in enumerate(context):
+        if other == at or row != text:
+            continue
+        same = 1
+        for step in (-1, 1):
+            for distance in range(1, _CONTEXT_LINES + 1):
+                mine, theirs = at + step * distance, other + step * distance
+                if not (0 <= mine < len(context) and 0 <= theirs < len(context)) or (
+                    context[mine] != context[theirs]
+                ):
+                    break
+                same += 1
+        best = max(best, same)
+    return best
+
+
 def _choose(line: BlamedLine, copies: Sequence[_Copy]) -> tuple[_Copy | None, str]:
     """Return the copy most like the line, or None and why none can be named."""
     agreeing = max((copy.agreeing for copy in copies), default=0)
@@ -816,8 +852,12 @@ def _choose(line: BlamedLine, copies: Sequence[_Copy]) -> tuple[_Copy | None, st
     if agreeing < 2 and equal > 1:
         return None, (f"the file has the line's text on {equal} lines, and no recorded write "
                       "of it has a line next to it that matches")
+    if equal > 1 and agreeing <= _rival(line):
+        return None, (f"the file has the line's text on {equal} lines, and the lines next to a "
+                      "recorded write of it match another of them as well")
     best = [copy for copy in copies if copy.agreeing == agreeing]
-    if len(best) > 1:
+    # One event that wrote the line in two trees is still one answer.
+    if len({(copy.write.session.session_id, copy.write.index) for copy in best}) > 1:
         return None, "more than one recorded write matches the line equally well"
     return best[0], ""
 

@@ -316,6 +316,16 @@ class TestBlame(BlameCase):
         self.assertIn("on 2 lines", result.reason)
         self.assert_event(6, "s1", 3)
 
+    def test_neighbours_that_repeat_do_not_make_a_copy_exact(self):
+        block = "try:\n    {}()\nexcept Exception:\n    pass\n"
+        self.commit(block.format("a") + block.format("b"))
+        self.session("s1", "p", ("Write", {"file_path": "calc.py", "content": block.format("a")}))
+        # A person typed the second block.
+        result = self.blame(8)
+        self.assertEqual((result.confidence, result.session_id), ("commit_linked", "s1"))
+        self.assertIn("match another of them as well", result.reason)
+        self.assert_event(4, "s1", 3)
+
     def test_a_session_in_another_directory_is_not_linked(self):
         self.commit(SOURCE)
         elsewhere = self.root / "elsewhere"
@@ -325,6 +335,37 @@ class TestBlame(BlameCase):
                 self.raw_session("other", elsewhere, {"file_path": path, "content": SOURCE})
                 self.assertEqual(self.blame(2).confidence, "unknown")
                 shutil.rmtree(self.root / "traces" / "other")
+
+    def test_an_unverified_session_in_a_parent_directory_wrote_here(self):
+        self.commit(SOURCE)
+        self.raw_session("parent", self.root,
+                         {"file_path": str(self.repo / "calc.py"), "content": SOURCE})
+        self.assert_event(2, "parent", 2)
+
+    def test_a_rewrite_by_a_session_with_no_directory_does_not_take_the_line(self):
+        final = "a = 1\nadded = 1\nb = 2\n"
+        self.commit(final)
+        self.session("author", "add it", ("Edit", {
+            "file_path": "calc.py", "old_string": "a = 1\n", "new_string": "a = 1\nadded = 1\n"}))
+        # Known to be this repository by its remote, with no directory recorded.
+        self.store.create_session(SessionMeta(
+            session_id="later", started_at=COMMIT_TIME - 300, attribution={"git_repo": REMOTE}))
+        self.store.append_event("later", TraceEvent(
+            event_type=EventType.TOOL_CALL, timestamp=COMMIT_TIME - 299, session_id="later",
+            event_id="later-0", data={"tool_name": "Write", "arguments": {
+                "file_path": "calc.py", "content": final}}))
+        self.assert_event(2, "author", 3)
+
+    def test_an_earlier_write_in_another_clone_is_not_the_line(self):
+        self.commit(SOURCE)
+        clone = self.root / "clone"
+        clone.mkdir()
+        write = {"file_path": "calc.py", "content": SOURCE}
+        self.raw_session("clone", clone, write, start=COMMIT_TIME - 3000, repo=REMOTE)
+        self.raw_session("here", self.repo, write, repo=REMOTE)
+        result = self.blame(2)
+        self.assertEqual((result.confidence, result.session_id, result.also),
+                         ("commit_linked", "here", ("clone",)))
 
     def test_a_session_whose_directory_is_gone_is_a_weak_link(self):
         self.commit(SOURCE)
@@ -376,6 +417,16 @@ class TestBlame(BlameCase):
         self.session("s1", "start", ("apply_patch", {"command": (
             f"*** Begin Patch\n*** Update File: {self.repo}/calc.py\n@@\n a = 1\n+b = 2\n"
             f"*** Update File: {other}/calc.py\n@@\n a = 1\n-b = 2\n+c = 3\n*** End Patch")}))
+        self.assert_event(2, "s1", 3)
+
+    def test_one_patch_that_writes_the_same_lines_in_two_worktrees(self):
+        self.commit("a = 1\n", when=COMMIT_TIME - 200_000)
+        other = self.root / "wt-b"
+        self.git("worktree", "add", "-q", "-b", "feature-b", str(other))
+        self.commit("a = 1\nb = 2\n")
+        self.session("s1", "start", ("apply_patch", {"command": (
+            f"*** Begin Patch\n*** Update File: {self.repo}/calc.py\n@@\n a = 1\n+b = 2\n"
+            f"*** Update File: {other}/calc.py\n@@\n a = 1\n+b = 2\n*** End Patch")}))
         self.assert_event(2, "s1", 3)
 
     def test_a_rewrite_takes_a_line_typed_before_it(self):

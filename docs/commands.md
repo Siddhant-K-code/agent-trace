@@ -2043,10 +2043,10 @@ What led to it: agent-strace why a84664242afa4516 14
 | `commit_linked` | A session is linked to the commit, but no such write is recorded. The event and the prompt are left out. |
 | `unknown` | No session is linked, or only one that is not known to be from this repository and holds no matching text. `Reason` says which. |
 
-- When the file holds the same text on several lines, the lines next to each one tell them apart, up to 10 on each side. When no line next to a recorded copy matches, the line is not `exact`. The lines next to them can repeat too, and then the answer can be the event of another of them, so `Equal lines` gives their number.
-- Each working tree is followed by itself, so an attempt in another worktree does not take a line from the session that wrote it here. When writes in two working trees match the line equally well, it is not `exact`.
+- When the file holds the same text on several lines, the lines next to each one tell them apart, up to 10 on each side. The line is `exact` only when more of the lines next to a recorded copy match than another of these lines in the file has in common with it. The answer can still be the event of another of them, so `Equal lines` gives their number.
+- Each working tree is followed by itself, so an attempt in another worktree does not take a line from the session that wrote it here. When different events in two working trees match the line equally well, it is not `exact`.
 - The other sessions linked to the commit are listed as `Also linked`.
-- A session known only by a relative path that two files end with is not linked. Neither is a session with no recorded remote that ran in a directory that still exists and is not a working tree of this repository.
+- A session known only by a relative path that two files end with is not linked. For a session with no recorded remote that ran in a directory that still exists and is not a working tree of this repository, only writes with a full path in a working tree count.
 - Spaces at the end of a line do not count. A line with no letter or digit, such as `}` or a blank line, is matched only together with a line next to it.
 - Text is matched only by whole lines. A line that a formatter, a shell command, a person or an edit of a part of the line wrote is `commit_linked` at most, and so is a line in which redaction hid a value, and every line of a session recorded with `--metadata-only`.
 - A write of the whole file counts as adding each line in it that no earlier recorded write added. So a line that a person typed before an agent rewrote the file is `exact` for that write.
