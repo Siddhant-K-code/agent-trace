@@ -110,6 +110,7 @@ _GEMINI_SESSION_ID_ENV = "AGENT_TRACE_GEMINI_SESSION_ID"
 _CURSOR_SESSION_ID_ENV = "AGENT_TRACE_CURSOR_SESSION_ID"
 _COPILOT_SESSION_ID_ENV = "AGENT_TRACE_COPILOT_SESSION_ID"
 _OPENCODE_SESSION_ID_ENV = "AGENT_TRACE_OPENCODE_SESSION_ID"
+_AMP_SESSION_ID_ENV = "AGENT_TRACE_AMP_SESSION_ID"
 _HOOK_STORE_DIR: ContextVar[str | None] = ContextVar(
     "agent_trace_hook_store_dir",
     default=None,
@@ -238,6 +239,7 @@ _PROVIDER_ENV = {
     "cursor": _CURSOR_SESSION_ID_ENV,
     "copilot": _COPILOT_SESSION_ID_ENV,
     "opencode": _OPENCODE_SESSION_ID_ENV,
+    "amp": _AMP_SESSION_ID_ENV,
 }
 
 _PROVIDER_AGENT = {
@@ -247,6 +249,7 @@ _PROVIDER_AGENT = {
     "cursor": "cursor-agent",
     "copilot": "github-copilot",
     "opencode": "opencode",
+    "amp": "amp",
 }
 
 
@@ -2210,6 +2213,10 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
             event_data.update(provider=provider, background_shell=True)
             if ref := shell_ref(input_data):
                 event_data["opencode_shell_ref"] = ref
+    # The Amp plugin sends a command's exit code beside its output, so it
+    # survives the output cut and metadata-only capture.
+    if provider == "amp" and isinstance(input_data.get("exit_code"), int):
+        event_data["exit_code"] = input_data["exit_code"]
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
@@ -2408,7 +2415,7 @@ def hook_main(args: list[str]) -> None:
         sys.exit(1)
 
     if not rest:
-        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] [--code-state] [--scope user] <event>\n")
+        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode|amp] [--metadata-only] [--code-state] [--scope user] <event>\n")
         sys.exit(1)
 
     aliases = {

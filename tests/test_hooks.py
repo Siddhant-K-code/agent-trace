@@ -60,6 +60,7 @@ from agent_trace.otlp import session_to_otlp, session_to_otlp_genai
 from agent_trace.redact import redact_data, redaction_marker
 from agent_trace.reviewability import _result_status
 from agent_trace.runner_summary import output_text, summary_outcome
+from agent_trace.session_outcome import tool_result_status
 from agent_trace.store import TraceStore
 from agent_trace.telemetry import SESSION_COMPLETED
 
@@ -2868,6 +2869,15 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
                 stdin = f'{{"session_id": "{self.SESSION}", "model": {{"id": "m"}}, "cost": {cost}}}'.encode()
                 self.assertEqual(self.hook(["--provider", "opencode", "post-model-request"], stdin), "")
                 self.assertEqual(self.last().data, {"hook_event": "post_model_request", "provider": "opencode", "model": "m"})
+
+    def test_amp_exit_code_survives_the_cut_and_metadata_only(self):
+        for flags in ((), ("--metadata-only",)):
+            for event, code, outcome in (("post-tool", 0, "passed"), ("post-tool-failure", 2, "failed")):
+                with self.subTest(flags=flags, code=code):
+                    payload = {"session_id": self.SESSION, "tool_name": "shell_command", "exit_code": code,
+                               "tool_input": {"command": "make test"}, "tool_response": "line\n" * 5000}
+                    self.hook(["--provider", "amp", *flags, event], json.dumps(payload).encode())
+                    self.assertEqual(tool_result_status(self.last()), (outcome, code, ""))
 
     def test_payload_too_deep_to_parse(self):
         # Python 3.10 raises RecursionError on JSON past about 1000 levels,
