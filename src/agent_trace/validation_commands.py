@@ -92,6 +92,10 @@ _XCODE_VALUE_OPTIONS = frozenset({
     "-test-enumeration-output-path", "-testplan", "-testproductspath", "-toolchain", "-workspace",
     "-xcconfig", "-xctestrun",
 })
+# xcodebuild flags that print something and exit, whatever action is named.
+_XCODE_PRINT_ONLY = frozenset({
+    "-enumerate-tests", "-showbuildsettings", "-showdestinations", "-showtestplans",
+})
 _WRAPPERS: tuple[tuple[str, ...], ...] = (
     ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("hatch", "run"),
     ("bundle", "exec"), ("npx",), ("bunx",), ("pnpm", "exec"), ("yarn", "exec"),
@@ -177,6 +181,8 @@ def segment_label(segment: Sequence[str]) -> tuple[str, str] | None:
         tokens[0] = tokens[0].rsplit("/", 1)[-1]
     starts = [tokens]
     if tokens[0] == "xcodebuild":
+        if not _XCODE_PRINT_ONLY.isdisjoint(tokens):
+            return None
         # It takes one or more actions before, between or after its options.
         starts = [
             ["xcodebuild", token] for before, token in zip(tokens, tokens[1:])
