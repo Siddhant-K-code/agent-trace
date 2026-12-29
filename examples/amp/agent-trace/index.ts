@@ -31,10 +31,12 @@ export default function (amp: PluginAPI) {
         cwd, timeout: 15_000, stdio: ['pipe', 'ignore', 'pipe'],
       })
       let stderr = ''
-      child.stderr.on('data', chunk => { stderr += chunk })
+      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2_000) })
       child.on('error', reject)
       // The hook exits 0 even when it could not save the event, and says so on stderr.
-      child.on('close', code => code === 0 && !stderr.includes('hook error') ? resolve() : reject(`exit code ${code} ${stderr.trim()}`))
+      child.on('close', (code, signal) => code === 0 && !stderr.includes('hook error')
+        ? resolve()
+        : reject(`${signal ? `stopped by ${signal}` : `exit code ${code}`} ${stderr.trim()}`))
       child.stdin.on('error', () => {})
       child.stdin.end(JSON.stringify({ ...data, session_id: thread, cwd }))
     }).catch(error => amp.logger.log(`agent-trace could not record ${event}: ${error}`))
@@ -43,13 +45,15 @@ export default function (amp: PluginAPI) {
 
   // A thread has no end, so each turn is one start and end. A later turn resumes the same session.
   amp.on('agent.start', async ({ thread, id, message }, ctx) => {
-    const [first] = await ctx.thread.messages({ full: true, from: 'start', limit: 1 }).catch(() => [])
-    await record('session-start', thread.id, { source: !first || first.id === id ? 'startup' : 'resume' })
+    // Only a new thread is a startup, which writes its metadata anew. When unsure, resume: it creates a missing session.
+    const isNew = await ctx.thread.messages({ full: true, from: 'start', limit: 1 })
+      .then(([first]) => !first || first.id === id, () => false)
+    await record('session-start', thread.id, { source: isNew ? 'startup' : 'resume' })
     await record('user-prompt', thread.id, { prompt: message })
   })
   amp.on('agent.end', async ({ thread, status, messages }) => {
     const reply = messages.findLast(message => message.role === 'assistant')
-    const text = reply?.content.map(part => part.type === 'text' ? part.text : '').join('')
+    const text = reply?.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n')
     if (text) await record('stop', thread.id, { last_assistant_message: text })
     await record('session-end', thread.id, { reason: status })
   })

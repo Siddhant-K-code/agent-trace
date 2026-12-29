@@ -78,30 +78,37 @@ test('a turn reaches agent-strace hook in order', async () => {
   await run('tool.result', { ...shell, status: 'done', output: { output: 'ok', exitCode: 0 } })
   await run('tool.call', mac)
   await run('tool.result', { ...mac, status: 'done', output: 'Exit code 0' })
-  await run('agent.end', { status: 'done', messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Fixed.' }] }] })
+  await run('agent.end', { status: 'done', messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Fixed.' }, { type: 'text', text: 'Tests pass.' }] }] })
   await run('agent.start', { id: 9, message: 'again' })
+  thread.messages = async () => { throw new Error('offline') }
+  await run('agent.start', { id: 10, message: 'more' })
 
   const lines = readFileSync(log, 'utf8').trim().split('\n')
   const sent = lines.filter((_, i) => i % 2).map(line => JSON.parse(line))
   assert.deepEqual(lines.filter((_, i) => i % 2 === 0).map(line => line.replace('hook --provider amp ', '')), [
     'session-start', 'user-prompt', '--code-state pre-tool', '--code-state post-tool-failure',
     '--code-state post-tool', 'pre-tool', 'post-tool', 'stop', 'session-end', 'session-start', 'user-prompt',
+    'session-start', 'user-prompt',
   ])
   assert.ok(sent.every(data => data.session_id === 'T-example' && data.cwd === root))
   assert.deepEqual(sent.slice(3, 5).map(data => [data.exit_code, data.tool_response]), [[2, 'no'], [0, 'ok']])
-  assert.equal(sent[7].last_assistant_message, 'Fixed.')
-  assert.deepEqual([sent[0].source, sent[9].source], ['startup', 'resume'])
+  assert.equal(sent[7].last_assistant_message, 'Fixed.\nTests pass.')
+  assert.deepEqual([sent[0].source, sent[9].source, sent[11].source], ['startup', 'resume', 'resume'])
   assert.deepEqual(logs, [])
 })
 
 test('a failure to record is logged and never stops a tool call', async () => {
-  const bin = join(mkdtempSync(join(tmpdir(), 'amp-check-')), 'agent-strace')
-  writeFileSync(bin, '#!/bin/sh\necho "agent-strace hook error: disk full" >&2\n', { mode: 0o755 })
+  const dir = mkdtempSync(join(tmpdir(), 'amp-check-'))
+  const [bin, hung] = [join(dir, 'agent-strace'), join(dir, 'hung')]
+  writeFileSync(bin, '#!/bin/sh\nhead -c 100000 /dev/zero | tr "\\0" x >&2\necho "agent-strace hook error: disk full" >&2\n', { mode: 0o755 })
+  writeFileSync(hung, '#!/bin/sh\nkill -TERM $$\n', { mode: 0o755 }) // as the time limit does
   const { handlers, logs } = host(0, pathToFileURL(tmpdir()).href)
   const event = { thread: ctx.thread, toolUseID: 'TU-1', tool: 'shell_command', input: { command: 'ls' } }
-  for (process.env.AGENT_STRACE_BIN of ['/nonexistent/agent-strace', bin]) {
+  for (process.env.AGENT_STRACE_BIN of ['/nonexistent/agent-strace', bin, hung]) {
     assert.deepEqual(await handlers['tool.call'](event, ctx), { action: 'allow' })
   }
-  assert.equal(logs.length, 2)
+  assert.equal(logs.length, 3)
   assert.match(logs[1], /disk full/)
+  assert.ok(logs[1].length < 3_000)
+  assert.match(logs[2], /stopped by SIGTERM/)
 })
