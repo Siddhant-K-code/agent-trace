@@ -7,9 +7,8 @@ The export is one JSON object with every message of the thread. What is kept:
   stored, as is text Amp injects.
 - Assistant text and token usage become ``assistant_response`` events.
 - Each ``tool_use`` and the ``tool_result`` that answers it become a call and
-  its outcome. ``shell_command`` and ``mac_shell`` are stored as ``Bash``,
-  ``create_file`` as ``Write`` and ``edit_file`` as ``Edit``, with Amp's name
-  in ``source_tool``, so review reads them as it does Claude Code's.
+  its outcome, under Amp's own tool name and argument keys, as the Amp hooks
+  record them.
 - A command's exit code is the recorded one. ``mac_shell`` puts it on the first
   lines of its output. A command that went on in the background, or timed out
   on the Mac, has none, and its outcome stays unknown. So does that of a call
@@ -17,8 +16,8 @@ The export is one JSON object with every message of the thread. What is kept:
 
 The export is Amp's own record, read after the run. It does not say which
 tools ran on Amp's servers. It holds a ``Task`` subagent's final message and
-token usage but none of its steps, and names the calls made inside ``code_exec`` without their
-results. Reasoning is never stored.
+token usage but none of its steps, and names the calls made inside
+``code_exec`` without their results. Reasoning is never stored.
 """
 
 from __future__ import annotations
@@ -48,13 +47,6 @@ IMPORT_MODE = "amp-thread-import"
 PROVIDER = "amp-export"
 AGENT = "amp"
 
-_TOOLS = {
-    "shell_command": "Bash", "mac_shell": "Bash", "create_file": "Write",
-    "edit_file": "Edit", "Read": "Read",
-}
-_ARGUMENTS = {
-    "path": "file_path", "old_str": "old_string", "new_str": "new_string", "workdir": "cwd",
-}
 # The line above it, if any, says how many files were copied to the Mac.
 _MAC_EXIT = re.compile(r"\A(?:Mirrored [^\n]*\n)?Exit code (-?\d{1,10})$", re.MULTILINE)
 _FAILED_STATUSES = frozenset({"error", "cancelled", "rejected-by-user"})
@@ -70,16 +62,20 @@ def sniff_amp_export(path: str | Path) -> dict[str, Any] | None:
 
     Only a file whose first line opens an object without closing it, or is a
     whole thread, is parsed, so a JSON Lines log costs one line. More lines
-    after a whole thread raise :class:`TranscriptImportError`.
+    after a whole thread, and an export that is cut short, raise
+    :class:`TranscriptImportError`.
     """
     path = _resolve(path)
     lines = (line.strip() for line in _log_lines(path) if line.strip())
     first = next(lines, "").lstrip("\ufeff")
     if first != "{" and not ('"messages"' in first and first.startswith("{")):
         return None
+    text = first if first != "{" else path.read_text(encoding="utf-8-sig", errors="replace")
     try:
-        thread = json.loads(first if first != "{" else path.read_text(encoding="utf-8-sig"))
-    except (ValueError, RecursionError):
+        thread = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        if re.search(r'"id":\s*"T-', text) and '"messages"' in text:
+            raise TranscriptImportError(f"not one whole Amp thread export: {exc}") from None
         return None
     if (
         not isinstance(thread, dict) or not _text(thread.get("id")).startswith("T-")
@@ -99,8 +95,11 @@ def _local_path(uri: str) -> str:
         return ""
     if parts.scheme != "file" or parts.netloc not in ("", "localhost"):
         return ""
-    path = unquote(parts.path)
-    return path[1:] if re.match(r"/[A-Za-z]:", path) else path
+    try:
+        path = unquote(parts.path, errors="strict")
+    except UnicodeDecodeError:
+        return ""
+    return path[1:] if re.match(r"/[A-Za-z]:(?:/|$)", path) else path
 
 
 def _output(run: Mapping[str, Any]) -> object:
@@ -122,7 +121,7 @@ def _tool_result(builder: _Builder, part: Mapping[str, Any], when: object, scope
     run = _mapping(part.get("run"))
     output = _output(run)
     call = builder.calls.get(call_id)
-    tool = _text(call.data.get("source_tool")) if call else ""
+    tool = _text(call.data.get("tool_name")) if call else ""
     code = _mapping(run.get("result")).get("exitCode")
     if tool == "mac_shell" and isinstance(output, str) and (header := _MAC_EXIT.search(output)):
         code = int(header[1])
@@ -135,8 +134,10 @@ def _tool_result(builder: _Builder, part: Mapping[str, Any], when: object, scope
         failed = True
     elif status != "done":
         failed = code = None  # still running, waiting for approval, or no run
+    elif code is not None:
+        failed = code != 0
     elif shell:
-        failed = None if code is None else code != 0
+        failed = None
     event = builder.tool_outcome(
         call_id, failed, output, when, "tool_result", scope,
         error_type=status if status not in ("", "done") else "", exit_code=code,
@@ -179,25 +180,26 @@ def _map(builder: _Builder, messages: list[Any]) -> None:
         role, when = message.get("role"), message.get("createdAt")
         meta = _mapping(message.get("meta"))
         sender = next((name for key, name in _NOT_HUMAN.items() if meta.get(key)), "")
+        said = [
+            part for part in message["content"]
+            if isinstance(part, Mapping) and part.get("type") in ("text", "image") and not part.get("hidden")
+        ]
+        if role == "user" and said and sender:
+            builder.skipped[sender] += 1
+        elif role == "user" and (prompt := _parts_text(said, ("text",))):
+            builder.text(EventType.USER_PROMPT, "prompt", prompt, when, "text", scope)
         for part in message["content"]:
             part = _mapping(part)
             kind = _text(part.get("type")) or "(untyped)"
             if kind == "text" and part.get("hidden"):
                 builder.skipped["text (injected)"] += 1
-            elif kind == "text" and role == "user" and sender:
-                builder.skipped[sender] += 1
-            elif kind == "text" and role == "user":
-                builder.text(EventType.USER_PROMPT, "prompt", part.get("text"), when, kind, scope)
+            elif role == "user" and kind in ("text", "image"):
+                pass  # one prompt, above
             elif kind == "text" and role == "assistant":
                 builder.text(EventType.ASSISTANT_RESPONSE, "text", part.get("text"), when, kind, scope)
             elif kind == "tool_use":
-                name, arguments = _text(part.get("name")), part.get("input")
-                if name in _TOOLS and isinstance(arguments, Mapping):
-                    arguments = {_ARGUMENTS.get(key, key): value for key, value in arguments.items()}
-                builder.tool_call(
-                    _text(part.get("id")), _TOOLS.get(name, name), arguments, when, kind, scope,
-                    {"source_tool": name},
-                )
+                name = _text(part.get("name"))
+                builder.tool_call(_text(part.get("id")), name, part.get("input"), when, kind, scope)
                 nested = part.get("nestedToolCalls")
                 if isinstance(nested, list):
                     builder.skipped["call inside code_exec (no result in the export)"] += len(nested)
@@ -252,7 +254,7 @@ def import_amp_thread(
     for key, value in (
         ("cwd", _local_path(_text(initial.get("workingDirectory")))),
         ("cli_version", _text(_mapping(initial.get("platform")).get("clientVersion"))),
-        ("model", model.rpartition("/")[2]),
+        ("model", model.rpartition("/")[2] or next((e.data["model"] for e in builder.events if "model" in e.data), "")),
     ):
         if value:
             start_data[key] = value

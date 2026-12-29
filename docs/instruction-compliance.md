@@ -100,7 +100,7 @@ An event reads a file when it is one of these:
 An event writes a file when it is one of these:
 
 - A `file_write` event. It names its file in `path`, `file_path` or `uri`.
-- A call to `apply_patch`, `create`, `delete_file`, `edit`, `edit_file`,
+- A call to `apply_patch`, `create`, `create_file`, `delete_file`, `edit`, `edit_file`,
   `file_edit`, `insert`, `multiedit`, `notebookedit`, `patch`, `replace`,
   `search_replace`, `str_replace`, `str_replace_based_edit_tool`,
   `str_replace_editor`, `write`, `write_file` or `write_to_file`, in any

@@ -916,8 +916,8 @@ Unreadable or invalid input exits 1. Conflicting import modes exit 2.
 
 A file whose first character is `[` and that parses as a Claude Code Action
 execution file is read as one, whatever it is called; see
-[Claude Code GitHub Action runs](#claude-code-github-action-runs). For any
-other file, the first JSON-object line that is not skipped (see below) decides the
+[Claude Code GitHub Action runs](#claude-code-github-action-runs), and so is a
+whole [Amp thread export](#amp-threads). For any other file, the first JSON-object line that is not skipped (see below) decides the
 format. A gh-aw `aw_session.jsonl` file starts with a `session.format` record;
 it is read as described in [Import GitHub Agentic Workflows runs](gh-aw.md),
 never as a Claude Code transcript, and a first line shaped like one of its
@@ -1129,11 +1129,11 @@ amp threads export T-... > thread.json
 agent-strace import thread.json
 ```
 
-Builds a session from a whole [Amp](amp.md) thread, whether or not the
-plugin was installed. Prompts a person sent, assistant text, token usage, tool
+Builds a session from a whole [Amp](amp.md) thread, for one that ran without the
+plugin. A thread that the plugin recorded is already in the store, and nothing is
+written. Prompts a person sent, assistant text, token usage, tool
 calls and their results are kept under the full thread ID, with the exit codes Amp recorded for
-`shell_command` and `mac_shell`. Those two are stored as `Bash`, `create_file`
-as `Write` and `edit_file` as `Edit`, with Amp's name in `source_tool`.
+`shell_command` and `mac_shell`. Tool names and arguments are Amp's own.
 
 Reasoning and the text Amp injects are never stored. Messages another thread, a
 schedule or an event sent are counted and not stored, so `review` does not take
@@ -4502,7 +4502,7 @@ names:
 - A `file_write` or `file_read` event names its `path`, `file_path` or `uri`.
 
 An edit is a `file_write` event or a call to `apply_patch`, `create`,
-`delete_file`, `edit`, `edit_file`, `file_edit`, `insert`, `multiedit`,
+`create_file`, `delete_file`, `edit`, `edit_file`, `file_edit`, `insert`, `multiedit`,
 `notebookedit`, `patch`, `replace`, `search_replace`, `str_replace`,
 `str_replace_based_edit_tool`, `str_replace_editor`, `write`, `write_file`
 or `write_to_file`, in any case. A `str_replace_editor` or

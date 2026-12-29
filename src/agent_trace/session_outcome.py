@@ -174,7 +174,9 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
     """
     data = event.data
     if data.get("background_shell") is True:
-        return "unknown", None, "background shell launch acknowledged"
+        if data.get("provider") == "opencode":
+            return "unknown", None, "background shell launch acknowledged"
+        return "unknown", None, "no exit code recorded"
     sources = [data]
     code = recorded_exit_code(data.get("exit_code"))
     codes = set() if code is None else {code}

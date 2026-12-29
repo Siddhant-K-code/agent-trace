@@ -90,4 +90,6 @@ Review and approve the workspace server in Amp, then ask it to call `list_sessio
 
 [`agent-strace import`](commands.md#amp-threads) builds a session from the JSON that `amp threads export` prints, for threads that ran without the plugin. Its session ID is the full thread ID.
 
-An imported session names tools as Claude Code does (`Bash`, `Edit`, `Write`), with Amp's name in `source_tool`. The plugin records Amp's own names (`shell_command`, `edit_file`, `create_file`). `review` and `blame` read both, but `stats`, `explain` and the exported `gen_ai.tool.name` show the name as stored.
+An imported session names tools and their arguments as Amp does (`shell_command`, `edit_file`, `create_file`), the same as `agent-strace hook --provider amp` records them. A thread that you import and then continue with the plugin stays one session. [`health`](commands.md#health) still grades it `partial` at best.
+
+`review`, `blame` and `audit` read these names. `explain`, `postmortem`, `standup` and `lint` look for Claude Code's (`Bash`, `Edit`, `Write`), so for an Amp session they can miss commands and edited files. `postmortem` can also name a Mac command that passed as a tool failure.

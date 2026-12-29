@@ -98,6 +98,7 @@ MAX_ARGUMENT_CHARS = 200_000
 EDIT_TOOLS = frozenset({
     "apply_patch",
     "create",
+    "create_file",
     "delete_file",
     "edit",
     "edit_file",

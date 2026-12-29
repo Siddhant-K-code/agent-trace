@@ -61,9 +61,10 @@ _MAX_API_PAGES = 1000
 
 _READ_TOOLS = {"read", "read_file", "file_read", "view"}
 _WRITE_TOOLS = {
-    "write", "write_file", "edit", "edit_file", "create", "multiedit",
+    "write", "write_file", "edit", "edit_file", "create", "create_file", "multiedit",
     "replace", "str_replace", "str_replace_based_edit_tool", "notebook_edit",
 }
+_SHELL_TOOLS = {"bash", "shell", "run", "exec", "exec_command", "shell_command", "mac_shell"}
 _TEST_COMMAND_RE = re.compile(
     r"(?:^|(?:&&|;|\|\|)\s*)"
     r"(?:python\s+-m\s+(?:pytest|unittest)|pytest|tox|nox|go\s+test|"
@@ -310,7 +311,7 @@ def _test_runs(events: list[TraceEvent]) -> int:
         if event.event_type != EventType.TOOL_CALL:
             continue
         tool = str(event.data.get("tool_name", "")).lower()
-        if tool not in {"bash", "shell", "run", "exec", "exec_command"}:
+        if tool not in _SHELL_TOOLS:
             continue
         args = event.data.get("arguments", {})
         if not isinstance(args, dict):
@@ -342,7 +343,7 @@ def _categorical_phases(phases: list[Any]) -> list[str]:
         has_shell = any(
             event.event_type == EventType.TOOL_CALL
             and str(event.data.get("tool_name", "")).lower()
-            in {"bash", "shell", "run", "exec", "exec_command"}
+            in _SHELL_TOOLS
             for event in events
         )
         has_llm = any(

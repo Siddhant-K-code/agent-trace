@@ -22,11 +22,15 @@ except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
 from agent_trace.agent_transcript_import import TranscriptImportError
+from agent_trace.event_data import edited_paths, is_edit
 from agent_trace.health import assess_session, format_health_text, load_capture_matrix
 from agent_trace.jsonl_import import NotClaudeTranscript, cmd_import, import_jsonl
 from agent_trace.models import EventType, TraceEvent
+from agent_trace.pr_comment import _test_runs, session_file_activity
 from agent_trace.reviewability import LinkedSession, Threshold, build_report
+from agent_trace.session_outcome import tool_result_status
 from agent_trace.store import TraceStore
+from agent_trace.team_report import _modified_files
 from agent_trace.validation import validate_trace_directory
 
 FIXTURE = Path(__file__).parent / "fixtures" / "amp_export" / "thread.json"
@@ -55,11 +59,12 @@ class _Case(unittest.TestCase):
         self.say("assistant", {"type": "tool_use", "id": call_id, "name": name, "input": arguments, **extra})
         self.say("user", {"type": "tool_result", "toolUseID": call_id, "run": run})
 
-    def write(self, indent=2, thread=THREAD, cwd="file:///home/user/repo", encoding="utf-8"):
+    def write(self, indent=2, thread=THREAD, cwd="file:///home/user/repo", encoding="utf-8",
+              model="anthropic/claude-x"):
         path = self.root / "thread.json"
         path.write_text(json.dumps({
             "v": 1, "id": thread, "created": 1797760800000, "messages": self.messages,
-            "meta": {"threadModel": {"model": "anthropic/claude-x"}},
+            "meta": {"threadModel": {"model": model}},
             "env": {"initial": {"workingDirectory": cwd, "platform": {"clientVersion": "0.0.1"}}},
         }, indent=indent), encoding=encoding)
         return path
@@ -82,10 +87,12 @@ class TestImport(_Case):
         session = import_jsonl(FIXTURE, self.store)
         events = self.store.load_events(session)
         calls = {e.event_id: e.data for e in events if e.event_type == EventType.TOOL_CALL}
-        self.assertEqual({c["source_tool"]: c["tool_name"] for c in calls.values()}, {
-            "shell_command": "Bash", "mac_shell": "Bash", "edit_file": "Edit", "create_file": "Write",
-            "web_search": "web_search", "Task": "Task", "mac_sidecar": "mac_sidecar"})
-        outcomes = [(calls[e.parent_id]["source_tool"], e.data.get("exit_code"), e.event_type == EventType.ERROR)
+        (edit,) = [e for e in events if e.event_type == EventType.TOOL_RESULT and e.data["tool_name"] == "edit_file"]
+        self.assertTrue(edit.data["result"].startswith("```diff"), edit.data["result"][:20])
+        messages = json.loads(FIXTURE.read_text(encoding="utf-8"))["messages"]
+        self.assertEqual([(c["tool_name"], c["arguments"]) for c in calls.values()],
+                         [(p["name"], p["input"]) for m in messages for p in m["content"] if p["type"] == "tool_use"])
+        outcomes = [(calls[e.parent_id]["tool_name"], e.data.get("exit_code"), e.event_type == EventType.ERROR)
                     for e in events if e.event_type in (EventType.TOOL_RESULT, EventType.ERROR)]
         self.assertEqual(outcomes, [
             ("shell_command", 1, True),  # the test fails
@@ -104,7 +111,6 @@ class TestImport(_Case):
         self.assertEqual([(e.data["message_id"], e.data["usage"]["output_tokens"]) for e in events
                           if "usage" in e.data and e.data.get("is_sidechain")],
                          [("M-035Mk92LLHKaGRk6icrym2", 174), ("M-035Mk98dGL87B0rixmp35H", 74)])
-        messages = json.loads(FIXTURE.read_text(encoding="utf-8"))["messages"]
         main = sum(m["usage"]["totalInputTokens"] + m["usage"]["outputTokens"] for m in messages if m.get("usage"))
         self.assertEqual(self.store.load_meta(session).total_tokens, main + 51_864)
         self.assertEqual(validate_trace_directory(self.store.base_dir / session).findings, ())
@@ -124,8 +130,9 @@ class TestImport(_Case):
                 self.assertEqual(events[0].data["cwd"], "/home/user/repo")
                 calls = [e.data for e in events if e.event_type == EventType.TOOL_CALL]
                 self.assertEqual(
-                    [(c["tool_name"], c["source_tool"], c["arguments"]["file_path"]) for c in calls],
-                    [("Edit", "edit_file", "/home/user/repo/a.py"), ("Write", "create_file", "/home/user/repo/b.py")])
+                    [(c["tool_name"], c["arguments"]) for c in calls],
+                    [("edit_file", {"path": "/home/user/repo/a.py", "old_str": "a", "new_str": "b"}),
+                     ("create_file", {"path": "/home/user/repo/b.py", "content": "x"})])
                 replies = [e.data for e in events if e.event_type == EventType.ASSISTANT_RESPONSE]
                 self.assertEqual(replies[0]["text"], "On it.")
                 self.assertEqual(replies[1]["usage"], {
@@ -150,8 +157,16 @@ class TestImport(_Case):
         for tool, result, _, _ in cases:
             self.call(tool, {"command": "make test"}, _done(result))
         self.call("mac_shell", {"command": "make test"}, _done("Exit code " + "9" * 5000))
-        *outcomes, endless = self.outcomes()
+        self.call("shell_command_status", {"pid": 7}, _done({"output": "no", "exitCode": 1}))
+        self.call("shell_command_status", {"pid": 7}, _done({"output": "", "running": True}))
+        self.call("Read", {"path": "a"}, _done("Exit code 5"))
+        self.call("Read", {"path": "a"}, _done({"content": "x", "exitCode": True}))
+        *outcomes, endless, status, waiting, read, other = self.outcomes()
         self.assertNotIn("exit_code", endless.data)
+        self.assertEqual((status.event_type, status.data["exit_code"]), (EventType.ERROR, 1))
+        self.assertNotIn("background_shell", waiting.data)
+        self.assertEqual([(e.data["success"], e.data.get("exit_code")) for e in (read, other)], [(True, None)] * 2)
+        self.assertIn("content", other.data["result"])
         self.assertEqual([(e.data.get("exit_code"), e.data.get("success")) for e in outcomes],
                          [(code, success) for *_, code, success in cases])
         self.assertEqual([e.event_type == EventType.ERROR for e in outcomes], [False, True, False, True, False, False])
@@ -171,8 +186,10 @@ class TestImport(_Case):
         self.assertFalse(any("exit_code" in e.data for e in pending))
         self.assertEqual((rejected.event_type, rejected.data["error_type"]), (EventType.ERROR, "rejected-by-user"))
         self.assertEqual(self.store.load_meta(THREAD).errors, 1)
-        self.assertEqual([run["outcome"] for run in self.review()["validation"].facts["runs"]],
-                         ["unknown"] * 4 + ["failed"])
+        validation = self.review()["validation"]
+        self.assertEqual([run["outcome"] for run in validation.facts["runs"]], ["unknown"] * 4 + ["failed"])
+        self.assertEqual({tool_result_status(e)[2] for e in pending[:4]}, {"no exit code recorded"})
+        self.assertNotIn("background_shell", pending[4].data)
 
     def test_tools_that_ran_on_amps_servers(self):
         self.call("code_exec", {"code": "await f()"}, _done([{"type": "text", "text": "42"}, {"type": "image", "url": "x"}]),
@@ -180,7 +197,9 @@ class TestImport(_Case):
         self.call("Task", {"prompt": "look"}, _done({"id": "TU-x", "status": "completed", "message": "found"}))
         self.call("web_search", {"objective": "x"}, {"status": "error", "error": {"message": "no credits"}})
         self.call("ask_user_choice", {"question": "?"}, {"status": "cancelled", "reason": "dismissed"})
-        code, task, search, ask = self.outcomes()
+        self.call("mcp__x", {}, _done([{"type": "data", "value": 7}]))
+        code, task, search, ask, structured = self.outcomes()
+        self.assertIn("7", structured.data["result"])
         self.assertEqual(code.data["result"], "42\n[image]")
         self.assertIn("found", task.data["result"])
         self.assertEqual((search.event_type, search.data["error"]), (EventType.ERROR, "no credits"))
@@ -196,10 +215,14 @@ class TestImport(_Case):
         self.say("user", text, meta={"fromExecutorThreadID": "T-2", "fromUserID": "user_1"})
         self.say("user", text, meta={"fromAutomation": True})
         self.say("user", text, meta={"spaceProjectEvent": {"type": "x"}})
+        self.say("user", text, text, meta={"fromAutomation": True})
+        self.say("user", {"type": "image"}, {"type": "text", "text": "this"})
+        self.say("user", {"type": "text", "text": ""}, {"type": "text"})
         events = self.events()
-        self.assertEqual(sum(e.event_type == EventType.USER_PROMPT for e in events), 2)
+        self.assertEqual([e.data["prompt"] for e in events if e.event_type == EventType.USER_PROMPT],
+                         ["go", "go", "[image]\nthis"])
         self.assertEqual(events[-1].data["skipped_records"], {
-            "message (another thread)": 1, "message (automation)": 1, "message (space event)": 1,
+            "message (another thread)": 1, "message (automation)": 2, "message (space event)": 1,
             "text (injected)": 1})
 
     def test_secrets_are_redacted(self):
@@ -232,6 +255,28 @@ class TestImport(_Case):
         path.write_text(f"{line}\n\n", encoding="utf-8")
         self.assertEqual(import_jsonl(path, self.store), THREAD)
 
+    def test_a_damaged_export_is_named_as_one(self):
+        self.say("user", {"type": "text", "text": "hi"})
+        path = self.write()
+        whole = path.read_text(encoding="utf-8")
+        for text in (whole[:-10], whole + whole):
+            with self.subTest(size=len(text)):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(TranscriptImportError, "not one whole Amp thread export"):
+                    import_jsonl(path, self.store)
+        path.write_bytes(whole.encode().replace(b"hi", b"h\xff"))
+        self.assertEqual(import_jsonl(path, self.store), THREAD)
+
+    def test_metadata(self):
+        self.messages.append("not a message")
+        self.say("assistant", usage={"model": "claude-y", "inputTokens": 1, "outputTokens": 1})
+        start, *_, end = self.events()
+        self.assertEqual((start.data["model"], start.data["cli_version"], start.timestamp), ("claude-x", "0.0.1", 1797760800))
+        self.assertEqual(end.data["skipped_records"], {"(unexpected message)": 1})
+        self.assertEqual(self.store.load_meta(THREAD).agent_name, "amp")
+        self.store = TraceStore(self.root / "traces-2")
+        self.assertEqual(self.events(model="")[0].data["model"], "claude-y")
+
     def test_only_claude_code_sessions_when_asked(self):
         with self.assertRaises(NotClaudeTranscript):
             import_jsonl(self.write(), self.store, agent_transcripts=False)
@@ -241,6 +286,9 @@ class TestImport(_Case):
             "file:///Users/me/My%20Project": "/Users/me/My Project",
             "file://localhost/home/user/r%C3%A9po": "/home/user/r\u00e9po",
             "file:///c%3A/work/repo": "c:/work/repo",
+            "file:///c:": "c:",
+            "file:///a:b/x": "/a:b/x",
+            "file:///x/%FF": None,
             "file://host/share/repo": None,
             "ssh://host/home/user/repo": None,
             "untitled:/home/user/repo": None,
@@ -283,7 +331,7 @@ class TestImport(_Case):
             "  0 tool calls, 0 tokens\n  3 events\n  0 model calls with recorded token usage\n"
             "  1 event was recorded out of time order and kept in file order (source_timestamp)\n"
             "  Skipped 2 records not imported: \\x1b[2Jimage 1, message (automation) 1\n",
-            "already imported",
+            "already imported; nothing written.\n  The Amp plugin may have captured it.\n",
         ):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
@@ -303,7 +351,18 @@ class TestHealthAndReview(_Case):
         self.assertEqual(report.redaction.mode, "on")
         findings = self.review()
         self.assertEqual(findings["validation"].status, "present")
+        self.assertEqual(_test_runs(events), 1)
         self.assertEqual(findings["stewardship"].facts["human_turns"], 1)
+
+    def test_a_file_created_after_the_last_test_run_counts_as_a_write(self):
+        session = import_jsonl(FIXTURE, self.store)
+        report = build_report(self.store, [LinkedSession(session, "explicit")], Threshold())
+        validation = next(f for f in report.findings if f.name == "validation")
+        self.assertEqual((validation.status, validation.facts["writes_after_last_run"]), ("partial", 1))
+        events = self.store.load_events(session)
+        self.assertEqual(session_file_activity(events).written, ["notes.txt", "settings.py"])
+        self.assertEqual([p for e in events if is_edit(e) for p in edited_paths(e)], _modified_files(events))
+        self.assertEqual(_modified_files(events), [f"/home/user/workspace/{n}" for n in ("settings.py", "notes.txt")])
 
     def test_hooks_that_continue_an_imported_thread_keep_it_partial(self):
         self.say("user", {"type": "text", "text": "hi"})
