@@ -484,8 +484,8 @@ class StewardshipTest(unittest.TestCase):
         )
         calls = [event for event in self.store.load_events("s") if event.event_type == EventType.TOOL_CALL]
         self.assertEqual(
-            [(item["event_id"], item["timestamp"]) for item in actions],
-            [(event.event_id, event.timestamp) for event in calls],
+            [(item["event_id"], item["timestamp"], item["result_timestamp"]) for item in actions],
+            [(event.event_id, event.timestamp, event.timestamp + 1) for event in calls],
         )
         self.assertTrue(stewardship.source.endswith(", shell and MCP tool calls"))
         self.assertNotIn("Reviewed by me", json.dumps(report.to_dict()))
@@ -534,6 +534,8 @@ class StewardshipTest(unittest.TestCase):
         self.assertEqual(
             [(item["number"], item["turn"]) for item in stewardship.facts["forge_actions"]], [("3", 1), ("6", 1)],
         )
+        # The second call has no result.
+        self.assertIsNone(stewardship.facts["forge_actions"][1]["result_timestamp"])
 
     def test_a_long_list_is_cut(self):
         self.session("s", "Ship it", *(self.shell(f"gh pr merge {number}") for number in range(1, 8)))

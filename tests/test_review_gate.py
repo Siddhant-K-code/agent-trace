@@ -14,6 +14,8 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent_trace.ci_crosscheck import CIResult
@@ -1083,6 +1085,7 @@ GITHUB_CHANGE = {
 GITHUB_JOIN_ON = {"forge": "github", "repository": "octo/app", "change_id": "12", "head_sha": SHA}
 PULL_URL = "https://api.github.com/repos/octo/app/pulls/12"
 TOKEN = "ghs_not_a_real_token"
+CALL_TIME = 1_790_000_000.0
 # Nothing listens on the discard port, so a request that is sent fails at once.
 UNREACHABLE_API = "http://127.0.0.1:9"
 NOT_READ = "Approval is not recorded here. The forge holds it: join on approval.join_on."
@@ -1092,8 +1095,13 @@ def _user(login, kind="User"):
     return {"login": login, "type": kind}
 
 
-def _review(login, state="APPROVED", commit=SHA, kind="User"):
-    return {"user": _user(login, kind), "state": state, "commit_id": commit}
+def _review(login, state="APPROVED", commit=SHA, kind="User", at=None):
+    """Return a review, submitted *at* seconds after the calls of ``TestSessionApprovals``."""
+    review = {"user": _user(login, kind), "state": state, "commit_id": commit}
+    if at is not None:
+        moment = datetime.fromtimestamp(CALL_TIME + at, tz=timezone.utc)
+        review["submitted_at"] = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return review
 
 
 def _commit(author="author1", committer="web-flow"):
@@ -1149,17 +1157,12 @@ class _FakeGitHub:
         return [request.full_url for request in self.requests]
 
 
-class TestApprovals(_Case):
+class _ApprovalsCase(_Case):
     def setUp(self):
         super().setUp()
         env = _ci_env(GITHUB_TOKEN=TOKEN)
         env.start()
         self.addCleanup(env.stop)
-
-    def session(self, session_id, driven_by):
-        builder = _Builder(self.store, session_id, attribution={"actor_id": driven_by})
-        builder.prompt()
-        return builder.save()
 
     def record(self, github, *session_ids, change=None):
         change = dict(change or GITHUB_CHANGE)
@@ -1167,6 +1170,13 @@ class TestApprovals(_Case):
         sessions = session_entries(report, self.store)
         read = read_github_approvals(change, opener=github)
         return build_change_record(report, sessions, change=change, approvals=read)
+
+
+class TestApprovals(_ApprovalsCase):
+    def session(self, session_id, driven_by):
+        builder = _Builder(self.store, session_id, attribution={"actor_id": driven_by})
+        builder.prompt()
+        return builder.save()
 
     def test_an_outside_approval_of_the_head_is_independent(self):
         github = _FakeGitHub([_review("reviewer1")], [_commit("author1", "web-flow")])
@@ -1627,6 +1637,209 @@ class TestApprovals(_Case):
                                      change=dict(GITHUB_CHANGE))
         self.assertNotEqual(first["integrity"]["record_sha256"],
                             unread["integrity"]["record_sha256"])
+
+
+class TestSessionApprovals(_ApprovalsCase):
+    """An approval that a tool call of a linked session submitted."""
+
+    def calls(self, *calls, session_id="agent0001aaaa"):
+        """Save a session. A call is a command or MCP arguments, when it ran, how long, and if it failed."""
+        builder = _Builder(self.store, session_id, start=CALL_TIME - 100)
+        builder.prompt()
+        for call, at, seconds, failed in calls:
+            tool, arguments = ("Bash", {"command": call}) if isinstance(call, str) else call
+            builder.ts = CALL_TIME + at - 1
+            event = builder.add(EventType.TOOL_CALL, tool_name=tool, arguments=arguments)
+            if seconds is not None:
+                builder.ts = CALL_TIME + at + seconds - 1
+                builder.add(
+                    EventType.TOOL_RESULT, parent=event.event_id, tool_name=tool, exit_code=int(failed),
+                )
+        return builder.save()
+
+    def marked(self, approval):
+        return [item["reviewer"] for item in approval["approvals"] if item["submitted_by_session"]]
+
+    def unsure(self, record):
+        """Return the lines of the record's limits about calls with more than one review."""
+        return [line for line in record["limits"] if "more than one review" in line]
+
+    def test_it_is_marked_and_not_independent(self):
+        sid = self.calls(("gh pr review 12 -R octo/app --approve -b 'Looks good to me'", 0, 2, False))
+        record = self.record(_FakeGitHub([_review("Lead", at=1)]), sid)
+        approval = record["approval"]
+        self.assertEqual((self.marked(approval), approval["independent"]), (["Lead"], "no"))
+        self.assertIn(
+            "1 approval(s) were submitted by a tool call of a linked session, going by the time of the "
+            "call. They are listed but do not count as independent.", record["limits"],
+        )
+        self.assertNotIn("Looks good to me", json.dumps(record))
+        self.assertEqual(self.unsure(record), [])
+        # Without the session, nothing is known about it.
+        record = self.record(_FakeGitHub([_review("lead", at=1)]))
+        self.assertNotIn("submitted_by_session", record["approval"]["approvals"][0])
+        self.assertEqual(record["approval"]["independent"], "yes")
+        self.assertFalse(any("tool call" in line for line in record["limits"]))
+
+    def test_which_calls_match(self):
+        mcp = {"owner": "octo", "repo": "app", "pullNumber": 12, "event": "APPROVE", "method": "create"}
+        cases = (
+            # The call, whether it failed, and whether the approval is the session's.
+            ("gh pr review --approve", False, True),
+            ("gh pr review 12 --approve", False, True),
+            ("gh pr review 12 --approve -R Octo/App", False, True),
+            ("gh api repos/octo/app/pulls/12/reviews -f event=APPROVE", False, True),
+            # Whether this one passed is not known.
+            ("gh pr review 12 --approve; date", True, True),
+            (("mcp__github__pull_request_review_write", mcp), False, True),
+            ("gh pr review 12 --approve", True, False),
+            ("gh pr review 13 --approve", False, False),
+            ("gh pr review 12 --approve -R octo/other", False, False),
+            ("gh pr review 12 --comment -b hi", False, False),
+            ("gh pr merge 12", False, False),
+            ("glab mr approve 12", False, False),
+        )
+        for index, (call, failed, expected) in enumerate(cases):
+            with self.subTest(call=call, failed=failed):
+                sid = self.calls((call, 0, 2, failed), session_id=f"agent{index:04d}bbbb")
+                approval = self.record(_FakeGitHub([_review("lead", at=1)]), sid)["approval"]
+                self.assertEqual(self.marked(approval), ["lead"] if expected else [])
+                self.assertEqual(approval["independent"], "no" if expected else "yes")
+
+    def test_the_case_of_a_repository_does_not_matter(self):
+        sid = self.calls(("gh pr review 12 -R octo/app --approve", 0, 2, False))
+        change = {**GITHUB_CHANGE, "repository": "Octo/App"}
+        approval = self.record(_FakeGitHub([_review("lead", at=1)]), sid, change=change)["approval"]
+        self.assertEqual(self.marked(approval), ["lead"])
+
+    def test_the_time_of_the_approval(self):
+        # The seconds from the call to the approval, how long the call took, and the answer.
+        cases = (
+            (-31, 2, False), (-30, 2, True), (0, 2, True), (32, 2, True), (33, 2, False),
+            # The call waited for a person to allow it.
+            (400, 400, True), (200, 400, True), (431, 400, False),
+            # No result was recorded.
+            (30, None, True), (31, None, False),
+        )
+        for index, (at, seconds, expected) in enumerate(cases):
+            with self.subTest(at=at, seconds=seconds):
+                sid = self.calls(
+                    ("gh pr review 12 --approve", 0, seconds, False), session_id=f"agent{index:04d}cccc",
+                )
+                approval = self.record(_FakeGitHub([_review("lead", at=at)]), sid)["approval"]
+                self.assertEqual(self.marked(approval), ["lead"] if expected else [])
+
+    def test_a_background_shell_returns_when_its_job_ends(self):
+        # The plugin was resumed, and recorded the notice ten minutes after the job.
+        ref = "1" * 24
+        builder = _Builder(self.store, "agent0001dddd", start=CALL_TIME - 100)
+        builder.prompt()
+        builder.ts = CALL_TIME - 1
+        call = builder.add(
+            EventType.TOOL_CALL, tool_name="shell", arguments={"command": "gh pr review 12 --approve"},
+        )
+        builder.add(
+            EventType.TOOL_RESULT, parent=call.event_id, tool_name="shell", provider="opencode",
+            background_shell=True, opencode_shell_ref=ref,
+        )
+        builder.ts = CALL_TIME + 599
+        builder.add(
+            EventType.SHELL_COMPLETION, parent=call.event_id, provider="opencode", status="completed",
+            opencode_shell_ref=ref, completed_at=CALL_TIME + 2, exit_code=0,
+        )
+        sid = builder.save()
+        for at, expected in ((1, True), (590, False)):
+            with self.subTest(at=at):
+                record = self.record(_FakeGitHub([_review("lead", at=at)]), sid)
+                self.assertEqual(self.marked(record["approval"]), ["lead"] if expected else [])
+
+    def test_a_call_submits_one_approval(self):
+        sid = self.calls(("gh pr review 12 --approve", 0, 20, False))
+        cases = {
+            "another person, after it": ([_review("lead", at=19), _review("person", at=25)], ["lead"], "yes"),
+            "another person, while it ran": ([_review("person", at=3), _review("lead", at=19)], ["lead"], "yes"),
+            # Only the latest review of an account is in the record.
+            "the same account, by hand after it": ([_review("lead", at=19), _review("lead", at=24)], [], "yes"),
+            "the same account, by hand before it": (
+                [_review("lead", at=-500), _review("lead", at=19)], ["lead"], "no"),
+            "dismissed since": (
+                [_review("lead", "DISMISSED", at=19), _review("person", at=25)], [], "yes"),
+            "changes requested in between": (
+                [_review("person", "CHANGES_REQUESTED", at=20), _review("lead", at=19)], ["lead"], "no"),
+        }
+        for name, (reviews, marked, independent) in cases.items():
+            with self.subTest(name):
+                approval = self.record(_FakeGitHub(reviews), sid)["approval"]
+                self.assertEqual((self.marked(approval), approval["independent"]), (marked, independent))
+
+    def test_a_call_with_more_than_one_review_in_its_time_is_reported(self):
+        sid = self.calls(("gh pr review 12 --approve", 0, 2, False))
+        bot = {"kind": "Bot", "at": 2}
+        cases = {
+            # The agent approved as lead, and the bot's approval is closer to the result.
+            "a bot": ([_review("lead", at=1), _review("autoapprove[bot]", **bot)], ["autoapprove[bot]"], "yes"),
+            "GitHub's clock is ahead": ([_review("lead", at=11), _review("alice", at=3)], ["alice"], "yes"),
+            "a dismissed review": ([_review("lead", at=1), _review("alice", "DISMISSED", at=2)], [], "yes"),
+            "the same account": ([_review("lead", at=-20), _review("lead", at=1)], ["lead"], "no"),
+        }
+        for name, (reviews, marked, independent) in cases.items():
+            with self.subTest(name):
+                record = self.record(_FakeGitHub(reviews), sid)
+                approval = record["approval"]
+                self.assertEqual((self.marked(approval), approval["independent"]), (marked, independent))
+                self.assertEqual(self.unsure(record), [
+                    "1 tool call(s) that approved had more than one review in their time, so the "
+                    "approval marked for them may be another one.",
+                ])
+        # A review that no approve call can have sent, or one outside the time, is no other choice.
+        for other in (_review("alice", "CHANGES_REQUESTED", at=2), _review("alice", at=33)):
+            with self.subTest(other=other):
+                record = self.record(_FakeGitHub([_review("lead", at=1), other]), sid)
+                self.assertEqual((self.marked(record["approval"]), self.unsure(record)), (["lead"], []))
+
+    def test_each_call_with_more_than_one_review_counts(self):
+        sid = self.calls(
+            ("gh pr review 12 --approve", 0, 2, False), ("gh pr review 12 --approve", 500, 2, False),
+            ("gh pr review 12 --approve", 1000, 2, False),
+        )
+        reviews = [_review(login, at=at) for login, at in (
+            ("lead", 1), ("alice", 2), ("bob", 501), ("carol", 502), ("dave", 1001))]
+        record = self.record(_FakeGitHub(reviews), sid)
+        self.assertEqual(self.marked(record["approval"]), ["alice", "carol", "dave"])
+        self.assertTrue(self.unsure(record)[0].startswith("2 tool call(s) "))
+
+    def test_a_time_that_is_not_valid_matches_nothing(self):
+        sid = self.calls(("gh pr review 12 --approve", 0, 2, False))
+        for value in (None, 7, "", "yesterday", "2026-09-21T14:13:21", "0001-01-01T00:00:00+14:00", ["x"]):
+            with self.subTest(value=value):
+                review = {**_review("lead"), "submitted_at": value}
+                approval = self.record(_FakeGitHub([review]), sid)["approval"]
+                self.assertEqual((self.marked(approval), approval["independent"]), ([], "yes"))
+
+    def test_an_undated_checkpoint_matches_nothing(self):
+        sid = self.calls(("gh pr review 12 --approve", 0, 2, False))
+        report = self.report(sid, link="entire_checkpoint")
+        for undated in (False, True):
+            with self.subTest(undated=undated):
+                imported = SimpleNamespace(undated=undated, checkpoint_ids=("a1b2c3d4e5f6",))
+                sessions = session_entries(report, self.store, {sid: imported})
+                read = read_github_approvals(GITHUB_CHANGE, opener=_FakeGitHub([_review("lead", at=1)]))
+                record = build_change_record(report, sessions, change=GITHUB_CHANGE, approvals=read)
+                self.assertEqual(self.marked(record["approval"]), [] if undated else ["lead"])
+
+    def test_a_review_note_does_not_list_the_calls(self):
+        note = {"sessions": [{"session_id": "agent0001aaaa"}]}
+        evidence = NoteEvidence("used", note=note, match="head", commit=SHA)
+        report = replace(self.report(note=evidence), sessions=(LinkedSession("agent0001aaaa", "note"),))
+        read = read_github_approvals(GITHUB_CHANGE, opener=_FakeGitHub([_review("lead", at=1)]))
+        record = build_change_record(
+            report, session_entries(report, self.store), change=GITHUB_CHANGE, approvals=read,
+        )
+        self.assertEqual(self.marked(record["approval"]), [])
+        self.assertIn(
+            "1 session(s) come from a review note, which does not list their tool calls, so an "
+            "approval that one of them submitted is not marked.", record["limits"],
+        )
 
 
 class TestReviewApprovalsFlag(_Case):
