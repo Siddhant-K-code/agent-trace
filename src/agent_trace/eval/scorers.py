@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..cost import estimate_cost
-from ..event_data import edited_paths, event_paths, str_field
+from ..event_data import edited_paths, editor_access, event_arguments, event_paths, str_field
 from ..failures import count_session_errors
 from ..http_post import no_redirect_opener, post_error_detail
 from ..models import EventType, TraceEvent, usable_object, usable_time
@@ -109,21 +109,26 @@ def measure_session_status(events: list[TraceEvent], meta: object | None = None)
 
 def _read_path(event: TraceEvent) -> str:
     if event.event_type == EventType.FILE_READ:
-        return str(
-            event.data.get("path")
-            or event.data.get("file_path")
-            or event.data.get("uri")
-            or ""
+        return (
+            str_field(event.data, "path").strip()
+            or str_field(event.data, "file_path").strip()
+            or str_field(event.data, "uri").strip()
         )
     if event.event_type != EventType.TOOL_CALL:
         return ""
-    tool_name = str(event.data.get("tool_name", "")).strip().lower().replace("-", "_")
-    if tool_name not in _READ_TOOLS and not tool_name.endswith(("read_file", "file_read")):
+    tool_name = str_field(event.data, "tool_name").strip().lower().replace("-", "_")
+    if (
+        tool_name not in _READ_TOOLS
+        and not tool_name.endswith(("read_file", "file_read"))
+        and editor_access(event) != "read"
+    ):
         return ""
-    arguments = event.data.get("arguments", {}) or {}
-    if not isinstance(arguments, dict):
-        return ""
-    return str(arguments.get("file_path") or arguments.get("path") or arguments.get("uri") or "")
+    arguments = event_arguments(event)
+    return (
+        str_field(arguments, "file_path").strip()
+        or str_field(arguments, "path").strip()
+        or str_field(arguments, "uri").strip()
+    )
 
 
 def measure_redundant_read_ratio(events: list[TraceEvent]) -> float:
@@ -477,7 +482,7 @@ def score_files_scoped(
         if event.event_type != EventType.TOOL_CALL:
             continue
         name = str_field(event.data, "tool_name", "").lower()
-        if name in FILE_READ_TOOLS:
+        if name in FILE_READ_TOOLS or editor_access(event):
             paths = event_paths(event)
         else:
             paths = edited_paths(event)
