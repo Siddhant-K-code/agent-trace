@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from agent_trace import cognitive_debt, outcomes
+from agent_trace import outcomes
 from agent_trace.cli import build_parser
 from agent_trace.cognitive_debt import (
     CognitiveDebtInputError,
@@ -138,7 +138,7 @@ class TestOutcomeKinds(OutcomesCase):
         self.assertEqual(found.changes, [])
         self.assertEqual(found.branch, "main")
         self.assertEqual(found.merges, [{
-            "commit": landed, "pull_request": 7, "merged_at": START + 60, "lines": 5,
+            "commit": landed, "pull_request": 7, "merged_at": START + 60, "lines": 5, "link": "run",
         }])
 
     def test_fix_wording_makes_a_change_a_fix(self):
@@ -153,7 +153,7 @@ class TestOutcomeKinds(OutcomesCase):
         self.assertOutcome(found, "fixed", 5, 1, 1)
         self.assertEqual(found.changes, [{
             "kind": "fixed", "commit": fix, "pull_request": 9, "changed_commit": landed,
-            "days_after_merge": 2.0, "lines": 1,
+            "days_after_merge": 2.0, "lines": 1, "by_session": False,
         }])
 
     def test_naming_the_pull_request_makes_a_change_a_fix(self):
@@ -187,6 +187,24 @@ class TestOutcomeKinds(OutcomesCase):
             "app.py": self.changed(1, "    amount = Decimal(0)"),
         })
         self.assertOutcome(self.outcome(), "rewritten", 5, 1)
+
+    def test_each_fix_word_counts(self):
+        for number, (subject, expected) in enumerate((
+            ("bug: wrong start", "fixed"),
+            ("Correct two bugs in total", "fixed"),
+            ("Repair a regression in total", "fixed"),
+            ("hotfix for total", "fixed"),
+            ("bugfix for total", "fixed"),
+            ("feat: add a bug report template", "rewritten"),
+            ("test: add regression test for totals", "rewritten"),
+            ("test: more regression-tests", "rewritten"),
+        )):
+            with self.subTest(subject=subject):
+                path = f"app{number}.py"
+                session_id = self.write(path=path, start=START + number * 100)
+                self.commit("feat: total", START + number * 100 + 60, {path: _text(LINES)})
+                self.commit(subject, START + DAY + number, {path: self.changed(1, "    amount = 1")})
+                self.assertEqual(self.outcome(session_id).outcome, expected)
 
     def test_a_fix_that_only_adds_lines_is_not_a_fix_of_these(self):
         self.write()
@@ -224,6 +242,12 @@ class TestOutcomeKinds(OutcomesCase):
         self.commit("fix: zero", START + 20 * DAY, {"app.py": self.changed(1, "    amount = 1")})
         self.assertOutcome(self.outcome(), "untouched", 5)
         self.assertOutcome(self.outcome(days=30), "fixed", 5, 1, 1)
+
+    def test_the_last_moment_of_the_days_counts(self):
+        self.write()
+        self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: zero", START + 60 + 14 * DAY, {"app.py": self.changed(1, "    amount = 1")})
+        self.assertOutcome(self.outcome(), "fixed", 5, 1, 1)
 
     def test_too_recent_is_never_untouched(self):
         start = NOW - 3 * DAY
@@ -269,7 +293,56 @@ class TestWhoseChange(OutcomesCase):
         )
         self.commit("feat: total", START + 60, {"app.py": _text([*LINES, "print(1)", "print(2)"])})
         self.commit("fix: drop prints", START + DAY + 60, {"app.py": _text(LINES)})
-        self.assertOutcome(self.outcome(), "untouched", 5)
+        found = self.outcome()
+        self.assertOutcome(found, "untouched", 5)
+        self.assertEqual(
+            [(change["kind"], change["lines"], change["by_session"]) for change in found.changes],
+            [("fixed", 2, True)],
+        )
+
+    def test_a_session_that_fixes_its_own_merged_line(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 1"}, DAY),
+        )
+        landed = self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        fix = self.commit("fix: start at one (#9)", START + DAY + 60, {
+            "app.py": self.changed(1, "    amount = 1"),
+        })
+        found = self.outcome()
+        self.assertOutcome(found, "untouched", 5)
+        self.assertEqual(found.changes, [{
+            "kind": "fixed", "commit": fix, "pull_request": 9, "changed_commit": landed,
+            "days_after_merge": 1.0, "lines": 1, "by_session": True,
+        }])
+
+    def test_the_session_and_someone_else_change_lines_in_one_commit(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 1"}, DAY),
+        )
+        self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: total", START + DAY + 60, {
+            "app.py": _text([LINES[0], "    amount = 1", *LINES[2:4], "    return round(amount)"]),
+        })
+        found = self.outcome()
+        self.assertOutcome(found, "fixed", 5, 1, 1)
+        self.assertEqual(
+            [(change["lines"], change["by_session"]) for change in found.changes], [(1, False), (1, True)],
+        )
+
+    def test_a_session_that_reverts_its_own_work(self):
+        self.session(
+            ("app.py", {"content": _text([*LINES, "print(1)"])}, 1),
+            ("app.py", {"old_string": "print(1)\n", "new_string": ""}, DAY),
+        )
+        landed = self.commit("feat: total", START + 60, {"app.py": _text([*LINES, "print(1)"])})
+        self.commit(f"Take the print out\n\nThis reverts commit {landed}.", START + DAY + 60, {
+            "app.py": _text(LINES),
+        })
+        found = self.outcome()
+        self.assertOutcome(found, "reverted", 5)
+        self.assertEqual([(change["lines"], change["by_session"]) for change in found.changes], [(1, True)])
 
 
 class TestReverts(OutcomesCase):
@@ -281,6 +354,12 @@ class TestReverts(OutcomesCase):
 
     def test_git_revert(self):
         self.assertReverted('Revert "feat: total"\n\nThis reverts commit {sha}.', landed="feat: total")
+
+    def test_an_abbreviated_hash(self):
+        self.write()
+        landed = self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
+        self.commit(f"Take totals out\n\nThis reverts commit {landed[:7]}.", START + DAY, {"app.py": None})
+        self.assertEqual(self.outcome().outcome, "reverted")
 
     def test_squashed_revert_of_a_pull_request(self):
         self.assertReverted('Revert "feat: total (#7)" (#8)')
@@ -393,6 +472,73 @@ class TestLinking(OutcomesCase):
                 self.git("merge", "-q", "--no-ff", "work", "-m", "Merge branch 'work'", when=START + DAY)
                 self.assertEqual(self.outcome().outcome, expected)
 
+    def merge(self, message):
+        self.write()
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.git("checkout", "-q", "-b", "x")
+        self.commit("Improve total", START + DAY, {"app.py": self.changed(1, "    amount = 1")})
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "x", "-m", message, when=START + DAY + 60)
+        return self.outcome().outcome
+
+    def test_a_branch_name_is_not_fix_wording(self):
+        self.assertEqual(self.merge("Merge pull request #9 from o/bugfix-total\n\nImprove total"), "rewritten")
+
+    def test_the_title_below_a_merge_subject_is_wording(self):
+        self.assertEqual(self.merge("Merge pull request #9 from o/x\n\nFix the total"), "fixed")
+
+    def test_a_merge_subject_someone_wrote_is_wording(self):
+        self.assertEqual(self.merge("fix: start at one"), "fixed")
+
+    def test_a_rebase_merge_in_two_commits(self):
+        self.write()
+        self.commit("total part 1", START + 60, {"app.py": _text(LINES[:3])})
+        self.commit("total part 2", START + 61, {"app.py": _text(LINES)})
+        self.commit("fix: return the amount", START + DAY, {"app.py": self.changed(4, "    return amount or 0")})
+        self.assertOutcome(self.outcome(), "fixed", 5, 1, 1)
+
+    def test_a_bom_on_one_side(self):
+        for written, committed in ((chr(0xFEFF), ""), ("", chr(0xFEFF))):
+            with self.subTest(written=bool(written)):
+                self.setUp()
+                self.session(("app.py", {"content": written + _text(LINES)}))
+                self.commit("feat: total (#7)", START + 60, {"app.py": committed + _text(LINES)})
+                self.assertOutcome(self.outcome(), "untouched", 5)
+
+    def test_a_bom_that_was_there_before(self):
+        self.commit("feat: total", START - 60, {"app.py": chr(0xFEFF) + _text(LINES)})
+        text = self.changed(1, "    amount = 1")
+        self.session(("app.py", {"content": text}))
+        self.commit("start at one", START + 60, {"app.py": text})
+        self.assertOutcome(self.outcome(), "untouched", 1)
+
+    def test_the_half_and_three_in_a_row_rules_at_their_edges(self):
+        written = [f"value_{n} = compute({n})" for n in range(8)]
+        other = [f"other_{n} = 0" for n in range(8)]
+
+        def apart(rows):
+            return [row for pair in zip(rows, other) for row in pair]
+
+        for rows, linked, link in (
+            (written[:3] + other, 3, "run"),  # three in a row, under half
+            (written[:2] + other, 0, ""),  # two in a row, under half
+            (apart(written[0:8:2]), 4, "half"),  # half, none next to another
+            (apart(written[0:6:2]), 0, ""),  # under half, none next to another
+        ):
+            with self.subTest(rows=rows[:3]):
+                self.setUp()
+                self.session(("app.py", {"content": _text(written)}))
+                self.commit("feat: some", START + 60, {"app.py": _text(rows)})
+                found = self.outcome()
+                self.assertEqual(found.merged_lines, linked)
+                self.assertEqual([merge["link"] for merge in found.merges], [link] if link else [])
+
+    def test_a_brace_does_not_lengthen_a_run(self):
+        written = [f"value_{n} = compute({n})" for n in range(8)]
+        self.session(("app.py", {"content": _text([*written[:2], "}", *written[2:]])}))
+        self.commit("feat: some", START + 60, {"app.py": _text([*written[:2], "}", "other = 0"])})
+        self.assertEqual(self.outcome().merged_lines, 0)
+
     def test_one_equal_line_does_not_link_another_change(self):
         self.write()
         self.commit("feat: other", START + 60, {"app.py": "import os\n    return amount\n"})
@@ -446,6 +592,17 @@ class TestLinking(OutcomesCase):
         ))
         self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
         self.assertEqual(self.report().outcomes.sessions, [])
+
+    def test_a_failed_write_beside_a_good_one_is_left_out(self):
+        other = _text(["alpha = 1", "beta = 2", "gamma = 3"])
+        session_id = self.session(("app.py", {"content": _text(LINES)}), ("other.py", {"content": other}))
+        call = self.store.load_events(session_id)[1]
+        self.store.append_event(session_id, TraceEvent(
+            event_type=EventType.TOOL_RESULT, timestamp=START + 3, parent_id=call.event_id,
+            data={"tool_name": "Write", "is_error": True},
+        ))
+        self.commit("feat: total", START + 60, {"app.py": _text(LINES), "other.py": other})
+        self.assertEqual(self.outcome().merged_lines, len(LINES))
 
     def test_crlf_files_match(self):
         self.write()
@@ -548,15 +705,42 @@ class TestBranch(OutcomesCase):
             outcomes._default_branch(str(clone)), ("refs/remotes/origin/develop", "origin/develop"),
         )
 
-    def test_the_cut_off_commit_of_a_shallow_clone_adds_nothing(self):
+    def test_no_default_branch_is_not_a_guess(self):
+        self.git("branch", "-m", "trunk")
         self.write()
+        self.git("checkout", "-q", "-b", "feature")
         self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
-        self.commit("feat: more", START + DAY, {"b.py": "x = 1\n"})
+        for checkout in (("feature",), ("--detach",)):
+            with self.subTest(checkout=checkout):
+                self.git("checkout", "-q", *checkout)
+                found = self.outcome()
+                self.assertOutcome(found, "unknown", 0)
+                self.assertIn("no default branch", found.reason)
+
+    def shallow(self, depth):
         clone = self.root / "clone"
-        self.git("clone", "-q", "--depth", "1", self.repo.as_uri(), str(clone))
+        self.git("clone", "-q", "--depth", str(depth), self.repo.as_uri(), str(clone))
         self.repo.rename(self.root / "old")
         clone.rename(self.repo)
-        self.assertOutcome(self.outcome(), "not_merged", 0)
+
+    def test_a_shallow_clone_does_not_say_not_merged(self):
+        before = self.write()
+        after = self.write(path="other.py", start=START + 2 * DAY)
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.commit("feat: more", START + DAY, {"b.py": "x = 1\n"})
+        self.shallow(1)
+        found = self.outcome(before)
+        self.assertOutcome(found, "unknown", 0)
+        self.assertIn("shallow", found.reason)
+        # The clone has every commit since this one was written.
+        self.assertOutcome(self.outcome(after), "not_merged", 0)
+
+    def test_a_shallow_clone_that_holds_the_merge(self):
+        self.write()
+        self.commit("docs: more", START + 30, {"README.md": "more\n"})
+        self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
+        self.shallow(2)
+        self.assertOutcome(self.outcome(), "untouched", 5)
 
     def test_no_repository_is_unknown(self):
         plain = self.root / "plain"
@@ -578,6 +762,7 @@ class TestBranch(OutcomesCase):
         with patch("agent_trace.outcomes._run_git", return_value=None):
             report = self.report()
         self.assertOutcome(report.outcomes.sessions[0], "unknown", 0)
+        self.assertEqual(report.outcomes.sessions[0].reason, "git history could not be read")
         self.assertEqual(report.total_agent_written_lines, 5)
 
 
@@ -700,11 +885,12 @@ class TestOutput(OutcomesCase):
                 self.assertEqual(cmd_cognitive_debt(args), 0)
             return json.loads(out.getvalue())
 
-        self.assertEqual(run()["outcomes"]["days"], 14)
-        self.assertEqual(run("--outcome-days", "30")["outcomes"]["days"], 30)
-        without = run("--outcome-days", "0")
+        without = run()
         self.assertIsNone(without["outcomes"])
-        self.assertEqual({**run(), "outcomes": None}["coverage"], without["coverage"])
+        self.assertIsNone(run("--outcome-days", "0")["outcomes"])
+        found = run("--outcome-days", "14")
+        self.assertEqual(found["outcomes"]["days"], 14)
+        self.assertEqual(found["coverage"], without["coverage"])
         with self.assertRaisesRegex(CognitiveDebtInputError, "outcome days must be between 0 and 3650"):
             run("--outcome-days", "-1")
         with self.assertRaises(CognitiveDebtInputError):
@@ -713,7 +899,7 @@ class TestOutput(OutcomesCase):
     def test_a_badge_does_not_follow_the_lines(self):
         for flags, read in (([], False), (["--json-output", str(self.root / "debt.json")], True)):
             with self.subTest(flags=flags):
-                args = build_parser().parse_args(["cognitive-debt", "--format", "badge", *flags])
+                args = build_parser().parse_args(["cognitive-debt", "--outcome-days", "14", "--format", "badge", *flags])
                 args.trace_dir = str(self.store.base_dir)
                 with patch("sys.stdout", io.StringIO()), patch(
                     "agent_trace.outcomes.OutcomeCollector", wraps=outcomes.OutcomeCollector,

@@ -28,7 +28,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
-from .blame import _Change, _event_changes
+from .blame import _Change, _event_changes, _plain
 from .cognitive_debt import (
     _Checkout,
     _failed_call_indexes,
@@ -49,7 +49,6 @@ from .models import EventType, TraceEvent, usable_time
 from .pr_comment import _patch_refused
 from .review_note import _run_git
 
-DEFAULT_DAYS = 14
 _DAY = 86400
 # Commits this much older than the first write are read too, for clocks that differ.
 _CLOCK_SLACK = _DAY
@@ -63,9 +62,14 @@ OUTCOMES = (*JUDGED, TOO_RECENT, NOT_MERGED, UNKNOWN)
 _WORD = re.compile(r"\w")
 # This many added lines in a row that are the session's link a commit to it.
 _LINK_RUN = 3
+# A rebase merge puts its commits on the branch within this many seconds.
+_SAME_MERGE = 60.0
 _HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FIX_WORDS = re.compile(
-    r"\b(?:(?:bug|hot)?-?fix(?:es|ed|ing)?|bugs?|regressions?)\b", re.IGNORECASE
+    r"\b(?:(?:bug|hot)?-?fix(?:es|ed|ing)?\b"
+    # A bug report template or a regression test is not a fix.
+    r"|(?:bug|regression)s?\b(?![ -](?:reports?|templates?|trackers?|tests?|testing|suites?)\b))",
+    re.IGNORECASE,
 )
 # The title a revert quotes is not its own wording.
 _QUOTED_TITLE = re.compile(r'\b(?:Revert|Reapply) ".*"')
@@ -129,6 +133,9 @@ class _File:
     # What the session had here when a step last added its lines. The lines
     # that did not make it into that step are not looked for again.
     settled: Counter[str] = field(default_factory=Counter)
+    # The lines that steps added, and when the last one did.
+    linked: Counter[str] = field(default_factory=Counter)
+    linked_at: float = float("-inf")
     replayed: int = 0
 
     def replay(self, until: float) -> None:
@@ -136,12 +143,20 @@ class _File:
         while self.replayed < len(self.writes) and self.writes[self.replayed][0] <= until:
             change = self.writes[self.replayed][1]
             self.replayed += 1
-            new = Counter(row.rstrip() for row in change.new if row is not None)
+            new = Counter(row for row in _plain(change.new) if row is not None)
             if change.whole:
                 self.lines = new
                 continue
-            old = Counter(row.rstrip() for row in change.old if row is not None)
+            old = Counter(row for row in _plain(change.old) if row is not None)
             self.lines = (self.lines - (old - new)) + (new - old)
+
+    def done(self, when: float) -> Counter[str]:
+        """Return the lines that a step made at *when* is not searched for.
+
+        The next commits of a rebase merge can hold the lines that the first
+        one left out.
+        """
+        return self.linked if abs(when - self.linked_at) <= _SAME_MERGE else self.settled
 
 
 @dataclass
@@ -241,9 +256,13 @@ class _Step:
 
     @property
     def headline(self) -> str:
-        """The subject, and for a merge the title that GitHub and GitLab put below it."""
+        """The subject, or for a merge the title that GitHub and GitLab put below it.
+
+        The subject git gives a merge names the branch, which is no wording.
+        """
         rows = [row for row in self.message.split("\n") if row.strip()]
-        return "\n".join((*rows[:2 if self.merged else 1], self.title))
+        named = self.merged and self.message.startswith("Merge ")
+        return "\n".join((*(rows[1:2] if named else rows[:1]), self.title))
 
     @property
     def text(self) -> str:
@@ -296,7 +315,10 @@ def _parse_hunks(diff: str) -> list[_Hunk]:
             if rows[at].startswith("-"):
                 removed += 1
             elif rows[at].startswith("+"):
-                added.append(rows[at][1:].rstrip())
+                text = rows[at][1:].rstrip()
+                if not added and int(match[3]) == 1:
+                    text = text.removeprefix("\ufeff")
+                added.append(text)
             elif not rows[at].startswith("\\"):
                 break
             at += 1
@@ -314,6 +336,8 @@ class _History:
         self.github = "/".join(github) if github else ""
         self.remotes = _remote_identities(cwd)
         ref, self.branch = _default_branch(cwd)
+        # When the oldest commit of a shallow clone was made, if it is read.
+        self.cut: float | None = None
         self.steps = self._read(ref, since)
         self._hunks: dict[tuple[str, str, bool], list[_Hunk]] = {}
         self._subjects: dict[tuple[str, str], str] = {}
@@ -343,6 +367,7 @@ class _History:
                     merged[other] = commits[other][2]
                     queue.extend(commits[other][0])
             if not parents and shallow:
+                self.cut = when
                 continue
             step = _Step(commit, parent, when, message, merged)
             numbers = (pattern.search(message) for pattern in _OWN_NUMBER)
@@ -435,7 +460,7 @@ class _History:
             data = _git_bytes(self.cwd, "cat-file", "blob", f"{step.parent}:{step.files[path]}")
         except _HistoryError:
             return Counter()
-        return Counter(row.rstrip() for row in split_lf_lines(data.decode("utf-8", "replace")))
+        return Counter(_plain(split_lf_lines(data.decode("utf-8", "replace"))))
 
     def subjects(self, step: _Step, path: str) -> str:
         """Return the subjects of the commits *step* merged that changed the file."""
@@ -481,8 +506,8 @@ def _default_branch(cwd: str) -> tuple[str, str]:
     """Return the ref that work is merged to, and its short name.
 
     That is the branch ``origin`` names as its default, else ``main`` or
-    ``master``, else the current branch. The local branch is used when it has
-    everything the remote one has.
+    ``master``. The checked-out branch is no guess: its work may not be merged.
+    The local branch is used when it has everything the remote one has.
     """
     remote = _git_line(cwd, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
     names = [remote.removeprefix("refs/remotes/origin/")] if remote else []
@@ -497,8 +522,8 @@ def _default_branch(cwd: str) -> tuple[str, str]:
             return found[1 if ahead else 0], name if ahead else f"origin/{name}"
         if found:
             return found[0], found[0].removeprefix("refs/heads/").removeprefix("refs/remotes/")
-    current = _git_line(cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
-    return "HEAD", current or "HEAD"
+    _git_bytes(cwd, "rev-parse", "--git-dir")
+    raise _HistoryError("no default branch: origin names none and there is no main or master")
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +541,8 @@ class _Merge:
 
     step: _Step
     lines: int = 0
+    # Whether a file has enough lines in a row, or only half of the lines.
+    in_a_row: bool = False
     live: dict[str, tuple[_File, list[tuple[int, str]]]] = field(default_factory=dict)
     changes: list[_LineChange] = field(default_factory=list)
 
@@ -527,22 +554,24 @@ class _LineChange:
     days: float
     lines: int
     in_time: bool
+    by_session: bool = False
 
 
 def _match(
-    file: _File, before: Counter[str], hunks: Sequence[_Hunk], taken: Mapping[int, str],
-) -> dict[int, str]:
-    """Return the added lines that are the session's, by number, or {}.
+    file: _File, when: float, before: Counter[str], hunks: Sequence[_Hunk], taken: Mapping[int, str],
+) -> tuple[dict[int, str], bool]:
+    """Return the lines added at *when* that are the session's, by number, or {}.
 
-    *taken* holds the ones that another session wrote first.
+    The second value is True if enough of them are in a row. *taken* holds the
+    ones that another session wrote first.
 
     One equal line proves little, so the step must add at least half of the
     lines the session had for this file and that were not there yet, or three
     of them in a row. Lines without a word, such as a brace, do not count.
     """
-    wanted = file.lines - (before | file.settled) - Counter(taken.values())
+    wanted = file.lines - (before | file.done(when)) - Counter(taken.values())
     if not _words(wanted):
-        return {}
+        return {}, False
     left = Counter(wanted)
     found: dict[int, str] = {}
     run = longest = 0
@@ -559,9 +588,11 @@ def _match(
             longest = max(longest, run)
     words = _words(found.values())
     if longest < _LINK_RUN and (not words or words * 2 < _words(wanted.elements())):
-        return {}
+        return {}, False
     file.settled |= file.lines
-    return found
+    file.linked += Counter(found.values())
+    file.linked_at = when
+    return found, longest >= _LINK_RUN
 
 
 def _move(
@@ -603,12 +634,12 @@ def _add_merged(step: _Step, sessions: Sequence[_Session], history: _History) ->
             if file is None or file.writes[0][0] >= step.time + 1:
                 continue
             file.replay(step.time + 1)
-            if not _words(file.lines - file.settled):
+            if not _words(file.lines - file.done(step.time)):
                 continue
             hunks = history.hunks(step, new, spaces=True)
             if not any(_WORD.search(text) and text in file.lines for hunk in hunks for text in hunk.added):
                 continue
-            lines = _match(file, history.before(step, new), hunks, taken)
+            lines, in_a_row = _match(file, step.time, history.before(step, new), hunks, taken)
             if not lines:
                 continue
             taken.update(lines)
@@ -618,6 +649,7 @@ def _add_merged(step: _Step, sessions: Sequence[_Session], history: _History) ->
             merge = session.merges[-1]
             merge.live[new] = file, list(lines.items())
             merge.lines += len(lines)
+            merge.in_a_row = merge.in_a_row or in_a_row
 
 
 def _is_fix(first: _Step, step: _Step, paths: Iterable[str], history: _History) -> bool:
@@ -646,7 +678,7 @@ def _follow(step: _Step, session: _Session, history: _History, days: float) -> N
         if merge.step is step:
             continue
         touched: list[str] = []
-        changed = 0
+        changed = own = 0
         live: dict[str, tuple[_File, list[tuple[int, str]]]] = {}
         for path, (file, lines) in merge.live.items():
             new = moved.get(path)
@@ -655,16 +687,17 @@ def _follow(step: _Step, session: _Session, history: _History, days: float) -> N
                 lines, gone = _move(lines, history.hunks(step, new, spaces=False))
                 file.replay(step.time + 1)
                 # The session took these out itself.
-                own = sum(1 for text in gone if not file.lines[text])
-                merge.lines -= own
-                changed += len(gone) - own
+                taken_out = sum(1 for text in gone if not file.lines[text])
+                merge.lines -= taken_out
+                own += taken_out
+                changed += len(gone) - taken_out
             # A file can take the name of one that was deleted and has no lines left.
             if lines or (new or path) not in live:
                 live[new or path] = file, lines
         merge.live = live
         if not touched:
             continue
-        if changed:
+        if changed or own:
             history.ask_github(step)
             if merge.step.number is not None and step.number == merge.step.number:
                 # The same pull request, merged as more than one commit.
@@ -674,11 +707,15 @@ def _follow(step: _Step, session: _Session, history: _History, days: float) -> N
         in_time = age <= days * _DAY
         if step.reverts(merge.step, history.github.lower(), inner=changed > 0):
             kind = REVERTED
-        elif changed and in_time:
+        elif (changed or own) and in_time:
             kind = FIXED if _is_fix(merge.step, step, touched, history) else REWRITTEN
         else:
             continue
-        merge.changes.append(_LineChange(kind, step, max(0.0, age / _DAY), changed, in_time))
+        after = max(0.0, age / _DAY)
+        if changed or not own:
+            merge.changes.append(_LineChange(kind, step, after, changed, in_time))
+        if own:
+            merge.changes.append(_LineChange(kind, step, after, own, in_time, by_session=True))
 
 
 # ---------------------------------------------------------------------------
@@ -762,12 +799,13 @@ def _outcome(session: _Session, branch: str, now: float, days: float) -> Session
             session.session_id, NOT_MERGED, "no commit on the branch adds the recorded lines", branch
         )
     changes = [(merge, change) for merge in merges for change in merge.changes]
-    kinds = {change.kind for _, change in changes}
+    # Later work of the session is no verdict on its lines, unless it reverts them.
+    kinds = {change.kind for _, change in changes if not change.by_session or change.kind == REVERTED}
     if now < max(merge.step.time for merge in merges) + days * _DAY:
         outcome = TOO_RECENT
     else:
         outcome = next((kind for kind in JUDGED if kind in kinds), UNTOUCHED)
-    in_time = [change for _, change in changes if change.in_time]
+    in_time = [change for _, change in changes if change.in_time and not change.by_session]
     return SessionOutcome(
         session.session_id,
         outcome,
@@ -781,6 +819,7 @@ def _outcome(session: _Session, branch: str, now: float, days: float) -> Session
                 "pull_request": merge.step.number,
                 "merged_at": merge.step.time,
                 "lines": merge.lines,
+                "link": "run" if merge.in_a_row else "half",
             }
             for merge in merges
         ],
@@ -792,6 +831,7 @@ def _outcome(session: _Session, branch: str, now: float, days: float) -> Session
                 "changed_commit": merge.step.commit,
                 "days_after_merge": round(change.days, 2),
                 "lines": change.lines,
+                "by_session": change.by_session,
             }
             for merge, change in sorted(changes, key=lambda item: item[1].step.time)
         ],
@@ -801,7 +841,7 @@ def _outcome(session: _Session, branch: str, now: float, days: float) -> Session
 class OutcomeCollector:
     """Takes the sessions of a report as they are read, then follows their lines."""
 
-    def __init__(self, days: int = DEFAULT_DAYS) -> None:
+    def __init__(self, days: int) -> None:
         self.days = days
         # Each repository's working tree, with its sessions.
         self._repositories: dict[str, tuple[str, list[_Session]]] = {}
@@ -852,12 +892,26 @@ class OutcomeCollector:
                 _add_merged(step, sessions, history)
                 for session in sessions:
                     _follow(step, session, history, self.days)
-        except _HistoryError:
-            return [
-                SessionOutcome(session.session_id, UNKNOWN, "git history could not be read")
-                for session in sessions
-            ]
-        return [_outcome(session, history.branch, now, self.days) for session in sessions]
+        except _HistoryError as exc:
+            reason = str(exc) or "git history could not be read"
+            return [SessionOutcome(session.session_id, UNKNOWN, reason) for session in sessions]
+
+        def cut_off(session: _Session) -> bool:
+            """Work merged before the cut is in the clone's oldest commit, which adds nothing."""
+            return (
+                history.cut is not None
+                and first_write(session) < history.cut + 1
+                and not any(merge.lines > 0 for merge in session.merges)
+            )
+
+        return [
+            SessionOutcome(
+                session.session_id, UNKNOWN,
+                "the clone is shallow, so the commit that merged the lines may be missing",
+                history.branch,
+            ) if cut_off(session) else _outcome(session, history.branch, now, self.days)
+            for session in sessions
+        ]
 
 
 def _failed_requests(responses: Mapping[str, Any]) -> int:
