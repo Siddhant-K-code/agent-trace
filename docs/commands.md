@@ -3639,9 +3639,11 @@ missing or empty one from the same environment variables as [`optimize`](#optimi
 
 The legacy `files_scoped` scorer measures the fraction of file operations inside
 `allowed_paths`. It counts direct file-read calls (`Read`, `View`, `read_file`,
-`file_read`, and `open_file`) and files named by edit tools
-such as `Write`, `Edit`, `MultiEdit` and `NotebookEdit`. Each file in an
-`apply_patch` call counts once. Only tool calls count. Searches such as
+`file_read` and `open_file`) and files named by edit tools such as `Write`,
+`Edit`, `MultiEdit` and `NotebookEdit`. A read can name its file in any path
+argument, such as `file_path`, `path`, `filePath`, `absolute_path` or
+`target_file`. Each file in an `apply_patch` call counts once. Only tool calls
+count. Searches such as
 `Grep`, shell commands and `FILE_WRITE` events are excluded. An empty list
 or no file operations gives a score of 1.0.
 

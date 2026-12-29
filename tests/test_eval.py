@@ -479,6 +479,26 @@ class TestScoreFilesScoped(unittest.TestCase):
                 self.assertAlmostEqual(result.score, 0.5)
                 self.assertFalse(result.passed)
 
+    def test_each_agents_read_shape_counts(self):
+        # (label, tool name, arguments): a read outside src, as each agent records it.
+        shapes = [
+            ("Claude Code Read", "Read", {"file_path": "docs/guide.md"}),
+            ("OpenCode read", "read", {"filePath": "docs/guide.md"}),
+            ("Gemini read_file", "read_file", {"absolute_path": "docs/guide.md"}),
+            ("Cursor read_file", "read_file", {"target_file": "docs/guide.md"}),
+            ("arguments stored as JSON text", "read_file", '{"path": "docs/guide.md"}'),
+        ]
+        for label, tool, arguments in shapes:
+            with self.subTest(label):
+                events = [
+                    _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                                tool_name="Write", arguments={"file_path": "src/a.py"}),
+                    _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                                tool_name=tool, arguments=arguments),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src"])
+                self.assertAlmostEqual(result.score, 0.5)
+
     def test_non_direct_reads_searches_and_file_read_events_stay_excluded(self):
         events = [
             _make_event(EventType.TOOL_CALL, 0.0, "s1",

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..cost import estimate_cost
-from ..event_data import edited_paths, object_field, str_field
+from ..event_data import edited_paths, event_paths, str_field
 from ..failures import count_session_errors
 from ..http_post import no_redirect_opener, post_error_detail
 from ..models import EventType, TraceEvent, usable_object, usable_time
@@ -478,9 +478,7 @@ def score_files_scoped(
             continue
         name = str_field(event.data, "tool_name", "").lower()
         if name in FILE_READ_TOOLS:
-            args = object_field(event.data, "arguments", {}) or {}
-            path = str_field(args, "file_path", "") or str_field(args, "path", "")
-            paths = [path] if path else []
+            paths = event_paths(event)
         else:
             paths = edited_paths(event)
         for path in paths:
