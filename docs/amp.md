@@ -85,3 +85,9 @@ To query recorded sessions, put `agent-strace` on the executor's `PATH` and merg
 ```
 
 Review and approve the workspace server in Amp, then ask it to call `list_sessions`. For the Ship example, point the server at one thread's hashed directory, the parent of its session directories. The default server reads existing evidence only. See [Amp's MCP configuration for orbs](https://ampcode.com/docs/customize/mcp#mcp-servers-in-orbs).
+
+## Import past threads
+
+[`agent-strace import`](commands.md#amp-threads) builds a session from the JSON that `amp threads export` prints, for threads that ran without the plugin. Its session ID is the full thread ID.
+
+An imported session names tools as Claude Code does (`Bash`, `Edit`, `Write`), with Amp's name in `source_tool`. The plugin records Amp's own names (`shell_command`, `edit_file`, `create_file`). `review` and `blame` read both, but `stats`, `explain` and the exported `gen_ai.tool.name` show the name as stored.

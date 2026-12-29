@@ -293,7 +293,7 @@ When the newest release fails, compare the kept repository's checkpoint with the
 - Captured (`captured_signals`):
   - Thread ID, working directory, model and Amp version
   - Prompts a person sent
-  - Assistant text and token usage
+  - Assistant text, and token usage with that of Task subagents
   - Tool calls with tool name and arguments
   - Tool results, exit codes, and why a call failed or was cancelled
 - Not captured (`not_captured_signals`):

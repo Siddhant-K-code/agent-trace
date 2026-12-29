@@ -16,8 +16,8 @@ The export is one JSON object with every message of the thread. What is kept:
   still running, or waiting for approval, when the thread was exported.
 
 The export is Amp's own record, read after the run. It does not say which
-tools ran on Amp's servers. It holds a ``Task`` subagent's final message but
-none of its steps, and names the calls made inside ``code_exec`` without their
+tools ran on Amp's servers. It holds a ``Task`` subagent's final message and
+token usage but none of its steps, and names the calls made inside ``code_exec`` without their
 results. Reasoning is never stored.
 """
 
@@ -146,6 +146,27 @@ def _tool_result(builder: _Builder, part: Mapping[str, Any], when: object, scope
         event.data["background_shell"] = True
 
 
+def _usage(
+    builder: _Builder, value: object, message_id: object, when: object, scope: Mapping[str, Any],
+) -> None:
+    usage = _mapping(value)
+    # Amp reports uncached input apart from cache reads and writes, as Anthropic does.
+    shaped = normalize_usage({
+        "input_tokens": usage.get("inputTokens"),
+        "output_tokens": usage.get("outputTokens"),
+        "cache_read_input_tokens": usage.get("cacheReadInputTokens"),
+        "cache_creation_input_tokens": usage.get("cacheCreationInputTokens"),
+    }, "anthropic")
+    if shaped is None:
+        return
+    counts, known_input = shaped
+    builder.usage(
+        _text(message_id), _text(usage.get("model")), "", counts,
+        known_input + counts.get("output_tokens", 0), _native_usage(usage),
+        usage.get("timestamp") or when, "usage", scope,
+    )
+
+
 def _map(builder: _Builder, messages: list[Any]) -> None:
     scope = {"context_stream": "main"}
     for message in messages:
@@ -186,21 +207,18 @@ def _map(builder: _Builder, messages: list[Any]) -> None:
                 _tool_result(builder, part, when, scope)
             else:
                 builder.skipped[kind] += 1
-        usage = _mapping(message.get("usage"))
-        # Amp reports uncached input apart from cache reads and writes, as Anthropic does.
-        shaped = normalize_usage({
-            "input_tokens": usage.get("inputTokens"),
-            "output_tokens": usage.get("outputTokens"),
-            "cache_read_input_tokens": usage.get("cacheReadInputTokens"),
-            "cache_creation_input_tokens": usage.get("cacheCreationInputTokens"),
-        }, "anthropic")
-        if shaped is not None:
-            counts, known_input = shaped
-            builder.usage(
-                _text(message.get("protocolMessageID")), _text(usage.get("model")), "", counts,
-                known_input + counts.get("output_tokens", 0), _native_usage(usage),
-                usage.get("timestamp") or when, "usage", scope,
-            )
+        _usage(builder, message.get("usage"), message.get("protocolMessageID"), when, scope)
+        runs = message.get("subagentRuns")
+        for run in runs if isinstance(runs, list) else []:
+            run = _mapping(run)
+            agent_id = _text(run.get("toolUseID"))
+            responses = run.get("responses")
+            for response in responses if isinstance(responses, list) else []:
+                response = _mapping(response)
+                _usage(builder, response.get("usage"), response.get("messageID"), when, {
+                    "agent_id": agent_id, "source_agent_id": agent_id, "is_sidechain": True,
+                    "context_stream": f"sidechain:{agent_id}",
+                })
 
 
 def import_amp_thread(

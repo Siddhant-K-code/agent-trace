@@ -1130,7 +1130,7 @@ agent-strace import thread.json
 
 Builds a session from a whole [Amp](amp.md) thread, whether or not the
 plugin was installed. Prompts a person sent, assistant text, token usage, tool
-calls and their results are kept, with the exit codes Amp recorded for
+calls and their results are kept under the full thread ID, with the exit codes Amp recorded for
 `shell_command` and `mac_shell`. Those two are stored as `Bash`, `create_file`
 as `Write` and `edit_file` as `Edit`, with Amp's name in `source_tool`.
 
@@ -1138,7 +1138,9 @@ Reasoning and the text Amp injects are never stored. Messages another thread, a
 schedule or an event sent are counted and not stored, so `review` does not take
 them for human turns. The export has no steps for a `Task` subagent and no
 results for calls made inside `code_exec`; the summary counts both. A command
-that went on in the background, or timed out on a Mac, has no exit code.
+that went on in the background, or timed out on a Mac, has no exit code, and
+`review` reports its outcome as unknown. So it does for one still running, or
+waiting for approval, when the thread was exported. A file holds one thread.
 [`health`](#health) grades the session `partial` at best: see
 [Amp thread export](capture-matrix.md#amp-thread-export).
 

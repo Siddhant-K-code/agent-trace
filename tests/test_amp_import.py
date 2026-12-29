@@ -82,6 +82,9 @@ class TestImport(_Case):
         session = import_jsonl(FIXTURE, self.store)
         events = self.store.load_events(session)
         calls = {e.event_id: e.data for e in events if e.event_type == EventType.TOOL_CALL}
+        self.assertEqual({c["source_tool"]: c["tool_name"] for c in calls.values()}, {
+            "shell_command": "Bash", "mac_shell": "Bash", "edit_file": "Edit", "create_file": "Write",
+            "web_search": "web_search", "Task": "Task", "mac_sidecar": "mac_sidecar"})
         outcomes = [(calls[e.parent_id]["source_tool"], e.data.get("exit_code"), e.event_type == EventType.ERROR)
                     for e in events if e.event_type in (EventType.TOOL_RESULT, EventType.ERROR)]
         self.assertEqual(outcomes, [
@@ -97,6 +100,13 @@ class TestImport(_Case):
             ("mac_shell", 4, True),
             ("mac_sidecar", None, False),
         ])
+        # Two model calls of the Task subagent, in a context of their own.
+        self.assertEqual([(e.data["message_id"], e.data["usage"]["output_tokens"]) for e in events
+                          if "usage" in e.data and e.data.get("is_sidechain")],
+                         [("M-035Mk92LLHKaGRk6icrym2", 174), ("M-035Mk98dGL87B0rixmp35H", 74)])
+        messages = json.loads(FIXTURE.read_text(encoding="utf-8"))["messages"]
+        main = sum(m["usage"]["totalInputTokens"] + m["usage"]["outputTokens"] for m in messages if m.get("usage"))
+        self.assertEqual(self.store.load_meta(session).total_tokens, main + 51_864)
         self.assertEqual(validate_trace_directory(self.store.base_dir / session).findings, ())
 
     def test_a_thread_becomes_a_valid_session(self):
@@ -116,6 +126,11 @@ class TestImport(_Case):
                 self.assertEqual(
                     [(c["tool_name"], c["source_tool"], c["arguments"]["file_path"]) for c in calls],
                     [("Edit", "edit_file", "/home/user/repo/a.py"), ("Write", "create_file", "/home/user/repo/b.py")])
+                replies = [e.data for e in events if e.event_type == EventType.ASSISTANT_RESPONSE]
+                self.assertEqual(replies[0]["text"], "On it.")
+                self.assertEqual(replies[1]["usage"], {
+                    "input_tokens": 2, "output_tokens": 30, "cache_read_input_tokens": 400,
+                    "cache_creation_input_tokens": 50})
                 self.assertNotIn("secret plan", " ".join(e.to_json() for e in events))
                 meta = self.store.load_meta(THREAD)
                 self.assertEqual((meta.conversation_id, meta.tool_calls, meta.total_tokens), (THREAD, 2, 482))
@@ -153,6 +168,7 @@ class TestImport(_Case):
         self.call("shell_command", {"command": "make test"}, {"status": "rejected-by-user"})
         *pending, rejected = self.outcomes()
         self.assertEqual([(e.event_type, e.data.get("success")) for e in pending], [(EventType.TOOL_RESULT, None)] * 5)
+        self.assertFalse(any("exit_code" in e.data for e in pending))
         self.assertEqual((rejected.event_type, rejected.data["error_type"]), (EventType.ERROR, "rejected-by-user"))
         self.assertEqual(self.store.load_meta(THREAD).errors, 1)
         self.assertEqual([run["outcome"] for run in self.review()["validation"].facts["runs"]],
@@ -179,10 +195,12 @@ class TestImport(_Case):
         self.say("user", text, {**text, "hidden": True})
         self.say("user", text, meta={"fromExecutorThreadID": "T-2", "fromUserID": "user_1"})
         self.say("user", text, meta={"fromAutomation": True})
+        self.say("user", text, meta={"spaceProjectEvent": {"type": "x"}})
         events = self.events()
         self.assertEqual(sum(e.event_type == EventType.USER_PROMPT for e in events), 2)
         self.assertEqual(events[-1].data["skipped_records"], {
-            "message (another thread)": 1, "message (automation)": 1, "text (injected)": 1})
+            "message (another thread)": 1, "message (automation)": 1, "message (space event)": 1,
+            "text (injected)": 1})
 
     def test_secrets_are_redacted(self):
         self.store = TraceStore(self.root / "traces", redact=True)
@@ -225,6 +243,7 @@ class TestImport(_Case):
             "file:///c%3A/work/repo": "c:/work/repo",
             "file://host/share/repo": None,
             "ssh://host/home/user/repo": None,
+            "untitled:/home/user/repo": None,
             "file://[": None,
         }
         for number, (uri, cwd) in enumerate(cases.items()):
@@ -275,11 +294,13 @@ class TestImport(_Case):
 
 class TestHealthAndReview(_Case):
     def test_health_is_partial_and_review_reads_the_checks(self):
+        self.store = TraceStore(self.root / "traces", redact=True)
         self.say("user", {"type": "text", "text": "Test it."})
         self.call("shell_command", {"command": "go test ./..."}, _done({"output": "ok", "exitCode": 0}))
         events = self.events()
         report = assess_session(self.store, THREAD, self.store.load_meta(THREAD), events, load_capture_matrix())
         self.assertEqual((report.provider.provider, report.to_dict()["status"]), ("amp-export", "partial"))
+        self.assertEqual(report.redaction.mode, "on")
         findings = self.review()
         self.assertEqual(findings["validation"].status, "present")
         self.assertEqual(findings["stewardship"].facts["human_turns"], 1)
