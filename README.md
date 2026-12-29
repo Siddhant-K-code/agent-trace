@@ -52,6 +52,8 @@ agent-strace health   # what the capture recorded and what it missed
 agent-strace review   # findings for this branch
 ```
 
+Later, `agent-strace blame FILE:LINE` names the session, the event and the prompt behind a line ([blame](docs/commands.md#blame)).
+
 For Claude Code, `setup` prints the hooks to merge into `~/.claude/settings.json`. A [plugin](#agents) installs the hooks instead: use one or the other, not both.
 
 `agent-strace setup --global` sets up every agent at once for every git repository on the machine, with a per-repository opt-out ([Global setup](docs/setup.md#global-setup)).

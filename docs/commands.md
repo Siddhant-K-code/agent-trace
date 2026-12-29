@@ -75,7 +75,7 @@ A session whose directory or `meta.json` is a symlink is not read, and the link 
 ## Recorded text in output
 
 Traces keep the raw text, which can hold escape codes and line breaks.
-`replay`, `record -v`, `record-http -v`, `explain`, `tree`, `approval list`,
+`replay`, `record -v`, `record-http -v`, `explain`, `blame`, `tree`, `approval list`,
 `dashboard`, `review`, `pr-comment`, `standup`, `oncall`, `cognitive-debt`,
 `cost`, `fingerprint`, `drift`, `skills`, `token-budget`, `budget-report`,
 `team-report`, `regression`, `annotate --list`, `optimize`, `audit`,
@@ -2177,6 +2177,52 @@ agent-strace explain [session-id]
 Plain-English phase breakdown: what the agent did, files touched, retries, wasted time. Each phase lists the Codex subagents that ran in it with their tool counts. When a recorded MCP call carries `arguments.telemetry.intent`, the phase shows it as `Intent (agent-stated): <tool>: <intent>`, up to 8 per phase, when the intent is [short plain text](review.md#the-agents-stated-goal). The agent wrote it, so it is what the agent said it meant to do, not something the trace proves. No LLM required. On a terminal, it ends with the same `agent-strace review <id>` line as [`replay`](#replay).
 
 When the agent gave a `bash` call a `description`, as Claude Code and Copilot CLI do, a `Purpose (agent-stated): <description>` line follows its `Ran:` line. When the session states a goal with Entire's `echo "Entire-Session-Intent: <goal>"`, or was read from an Entire checkpoint that holds one, a `Goal (agent-stated, unverified): <goal>` line follows the `Session:` line, and the echo is not listed as a command. Both are the agent's own words and are shown only when they are [short plain text](review.md#the-agents-stated-goal).
+
+### `blame`
+```
+agent-strace blame FILE:LINE [--json]
+```
+Find the session and the event that wrote a line of a file in a git checkout. Run it where the trace store is, or pass the global `--trace-dir`. It reads only git and the trace store, and writes nothing.
+
+```
+$ agent-strace blame src/auth.py:42
+
+src/auth.py:42
+
+  Commit:      3f9c1d20ab54 (src/auth.py:40)
+  Confidence:  exact
+  Session:     a84664242afa4516 (session wrote the file)
+  Event:       #14 Edit, 2026-12-20 09:31:07 UTC
+  Prompt:      Reject expired tokens in the login handler
+
+What led to it: agent-strace why a84664242afa4516 14
+```
+
+1. `git blame` names the commit, with the file and line there. Your git settings apply, such as `blame.ignoreRevsFile`.
+2. The commit is linked to sessions. When it has `Agent-Strace-Session: <session-id>` trailers, only the first 50 sessions they name and their subagents are read. Otherwise the sessions that wrote the file while the commit was made are, as in review's [`file_overlap` link](review.md#how-sessions-are-linked): from 24 hours before the commit to an hour after it. Of the sessions that started before that time ends, the newest 200 are read.
+3. The line's text is followed through the write and edit events of those sessions, in time order and up to the commit. An event that moves the line, quotes it, or writes the whole file again did not add it.
+
+| Confidence | Meaning |
+|---|---|
+| `exact` | A recorded write added a line with this text to the file, and no later one took it out. |
+| `commit_linked` | A session is linked to the commit, but no such write is recorded. The event and the prompt are left out. |
+| `unknown` | No session is linked, or only one that is not known to be from this repository and holds no matching text. `Reason` says which. |
+
+- When the file holds the same text on several lines, the lines next to each one tell them apart, up to 10 on each side. The line is `exact` only when more of the lines next to a recorded copy match than another of these lines in the file has in common with it. The answer can still be the event of another of them, so `Equal lines` gives their number.
+- Each working tree is followed by itself, so an attempt in another worktree does not take a line from the session that wrote it here. When different events in two working trees match the line equally well, it is not `exact`.
+- The other sessions linked to the commit are listed as `Also linked`.
+- A session known only by a relative path that two files end with is not linked. For a session with no recorded remote that ran in a directory that still exists and is not a working tree of this repository, only writes with a full path in a working tree count.
+- Spaces at the end of a line do not count. A line with no letter or digit, such as `}` or a blank line, is matched only together with a line next to it.
+- Text is matched only by whole lines. A line that a formatter, a shell command, a person or an edit of a part of the line wrote is `commit_linked` at most, and so is a line in which redaction hid a value, and every line of a session recorded with `--metadata-only`.
+- A write of the whole file counts as adding each line in it that no earlier recorded write added. So a line that a person typed before an agent rewrote the file is `exact` for that write.
+- A squash merge made more than 24 hours after the session wrote the file is `unknown`, unless it has a trailer. So is a line older than a shallow clone's history.
+- A line that is not committed yet is looked up in the sessions of the last 24 hours, and is `exact` or `unknown`. Every line of a file git does not track yet is such a line.
+- The prompt is the last one a person wrote before the event, redacted and cut to 120 characters. For a subagent's session it is the one its parent session was given.
+- The line's own text is never printed.
+
+`--json` prints `schema_version`, `file`, `line`, `confidence`, `reason`, `commit` (`id`, `file`, `line`, or null when the line is not committed), `session_id`, `link` (`commit_trailer`, `file_overlap` or `file_overlap_unverified`), `event` (`number`, `event_id`, `type`, `tool`, `timestamp`), `prompt`, `equal_lines` (how many lines of the file have this text) and `other_sessions`.
+
+The exit code is `0` for every confidence, and `1` when the file, the line or its git history cannot be read. A session that cannot be read is skipped.
 
 ---
 

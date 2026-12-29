@@ -67,6 +67,7 @@ from .sso import cmd_auth
 from .login import cmd_login, cmd_logout
 from .push import cmd_push
 from .baseline import _mean, cmd_baseline
+from .blame import cmd_blame
 from .compliance import (
     _parse_time_bound,
     cmd_audit_readiness,
@@ -2838,7 +2839,7 @@ JOB_SENTENCE = (
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Review an agent pull request", ("review", "share", "cognitive-debt")),
     ("Capture sessions", ("setup", "health", "import", "login", "logout", "push")),
-    ("Look at a session", ("list", "replay", "explain")),
+    ("Look at a session", ("list", "replay", "explain", "blame")),
     ("Other", ("mcp", "telemetry", "labs")),
 )
 
@@ -3426,6 +3427,12 @@ def build_parser() -> argparse.ArgumentParser:
     # explain
     p_explain = sub.add_parser("explain", help="explain a session in plain English")
     p_explain.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
+
+    # blame
+    p_blame = sub.add_parser("blame", help="find the session and event that wrote a line")
+    p_blame.add_argument("target", metavar="FILE:LINE",
+                         help="a file in a git checkout and a line number, such as src/app.py:42")
+    p_blame.add_argument("--json", action="store_true", help="print the result as JSON")
 
     # timeline
     p_timeline = sub.add_parser("timeline",
@@ -5215,6 +5222,7 @@ def main() -> None:
         "stats": cmd_stats,
         "import": cmd_import,
         "explain": cmd_explain,
+        "blame": cmd_blame,
         "timeline": cmd_timeline,
         "cost": cmd_cost,
         "cognitive-debt": cmd_cognitive_debt,

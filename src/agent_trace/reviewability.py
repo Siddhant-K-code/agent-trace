@@ -2693,6 +2693,18 @@ class _LinkContext:
         first = bisect.bisect_left(data.times, self.window[0])
         return first < len(data.times) and data.times[first] <= self.window[1]
 
+    def files_at(
+        self, path: str, when: float | None, data: _SessionData,
+    ) -> tuple[Sequence[str], str]:
+        """The changed files a path the session wrote at *when* names, and the
+        key of the working tree it is in. No files means it names none."""
+        located = self.trees.locate(path, when, data.place)
+        if located is None:
+            return [], ""
+        if located.suffix:
+            return self.index.ending_with(located.path), located.tree
+        return [located.path] if located.path in self.changed else [], located.tree
+
     def pr_writes(self, data: _SessionData) -> _PRWrites:
         on_branch: set[str] = set()
         other: set[str] = set()
@@ -2701,16 +2713,10 @@ class _LinkContext:
             for when, path in data.writes:
                 if not self.in_window(when, data):
                     continue
-                located = self.trees.locate(path, when, data.place)
-                if located is None:
-                    continue
-                if located.suffix:
-                    files = self.index.ending_with(located.path)
-                else:
-                    files = [located.path] if located.path in self.changed else []
+                files, tree = self.files_at(path, when, data)
                 if not files:
                     continue
-                written, recorded = self.trees.branch_at(located.tree, when, data.place)
+                written, recorded = self.trees.branch_at(tree, when, data.place)
                 if not self.known_branch or not written:
                     unknown.update(files)
                 elif written == self.known_branch:
