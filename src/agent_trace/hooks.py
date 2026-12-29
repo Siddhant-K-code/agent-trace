@@ -643,11 +643,20 @@ IMPLICIT_SESSION_SOURCE = "no session-start"
 _MAX_CONVERSATION_ID_LEN = 256
 
 
+def _local_session_id(raw: str, provider: str) -> str:
+    """Return the session ID for the agent's own ID: its first 16 characters.
+
+    Amp's is kept whole. Its first 16 characters are only the time the thread
+    was created, which two threads can share.
+    """
+    return raw if provider == "amp" else raw[:16]
+
+
 def _native_conversation_id(input_data: dict | None, session_id: str) -> str:
     """Return the agent's own session ID from a hook payload, or "".
 
     The value is only trusted when it is the ID the local session ID was
-    derived from (its first 16 characters), so a payload can never attach
+    derived from (see :func:`_local_session_id`), so a payload can never attach
     another session's ID. agent-trace never invents a fallback: the GenAI
     semantic conventions say ``gen_ai.conversation.id`` SHOULD NOT be a
     generated UUID or similar.
@@ -659,7 +668,7 @@ def _native_conversation_id(input_data: dict | None, session_id: str) -> str:
         return ""
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
         return ""
-    if raw[:16] != session_id:
+    if session_id not in (raw, raw[:16]):
         return ""
     return raw
 
@@ -743,7 +752,7 @@ def _state_suffix(provider: str = "claude") -> str:
     if not sid:
         return ""
     provider_key = provider if provider in _PROVIDER_ENV else "claude"
-    local_session_hex = sid[:16].encode("utf-8").hex()
+    local_session_hex = _local_session_id(sid, provider).encode("utf-8").hex()
     digest = hashlib.sha256(f"{provider_key}\0{sid}".encode()).hexdigest()
     return f".v2.{provider_key}.{local_session_hex}.{digest}"
 
@@ -831,10 +840,10 @@ def _resolve_session_id(input_data: dict, provider: str = "claude") -> str | Non
         # state suffix from every payload rather than relying on SessionStart's
         # process-local environment mutation.
         os.environ[_provider_env(provider)] = raw
-        return raw[:16]
-    if provider == "opencode":
-        # The OpenCode plugin sends session_id with every hook, and several
-        # OpenCode sessions can run at once, so a payload without one (for
+        return _local_session_id(raw, provider)
+    if provider in ("opencode", "amp"):
+        # These plugins send session_id with every hook, and several of their
+        # sessions can run at once, so a payload without one (for
         # example, unreadable JSON) must not land in whichever session is active.
         return None
     return _read_active_session(provider)
@@ -873,7 +882,7 @@ def _clear_active_session(provider: str = "claude") -> None:
 
     if not session_id:
         raw = os.environ.get(_provider_env(provider), "")
-        session_id = raw[:16]
+        session_id = _local_session_id(raw, provider)
     if canonical.exists() and _read_marker(canonical) == session_id:
         canonical.unlink(missing_ok=True)
 
@@ -1157,7 +1166,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     )
     # Use Claude Code's session ID as part of our session ID for correlation
     if session_id:
-        meta.session_id = session_id[:16]
+        meta.session_id = _local_session_id(session_id, provider)
     conversation_id = _native_conversation_id(input_data, meta.session_id)
     meta.conversation_id = conversation_id
 
@@ -2215,7 +2224,7 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
                 event_data["opencode_shell_ref"] = ref
     # The Amp plugin sends a command's exit code beside its output, so it
     # survives the output cut and metadata-only capture.
-    if provider == "amp" and isinstance(input_data.get("exit_code"), int):
+    if provider == "amp" and type(input_data.get("exit_code")) is int:
         event_data["exit_code"] = input_data["exit_code"]
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):

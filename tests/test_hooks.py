@@ -2879,6 +2879,37 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
                     self.hook(["--provider", "amp", *flags, event], json.dumps(payload).encode())
                     self.assertEqual(tool_result_status(self.last()), (outcome, code, ""))
 
+    def test_only_a_whole_amp_exit_code_is_stored(self):
+        payload = {"session_id": self.SESSION, "tool_name": "shell_command",
+                   "tool_input": {"command": "make test"}, "tool_response": "ok"}
+        for provider, code in (("amp", True), ("amp", "2"), ("amp", None), ("claude", 2)):
+            with self.subTest(provider=provider, code=code):
+                self.hook(["--provider", provider, "post-tool"], json.dumps({**payload, "exit_code": code}).encode())
+                self.assertNotIn("exit_code", self.last().data)
+
+    def test_amp_threads_keep_their_whole_id(self):
+        # The first 16 characters are the creation time, the same for both.
+        one, two = "T-019b5f3a-2c41-7d2e-9a10-5b6c7d8e9f01", "T-019b5f3a-2c41-7f00-8c11-0a1b2c3d4e02"
+        def send(event, **payload):
+            self.hook(["--provider", "amp", event], json.dumps(payload).encode())
+        store = TraceStore(self.traces)
+        for thread in (one, two):
+            send("session-start", session_id=thread, source="startup")
+            send("user-prompt", session_id=thread, prompt=thread)
+        send("session-end", session_id=one, reason="done")
+        send("session-start", session_id=one, source="resume")
+        for thread in (one, two):
+            meta = store.load_meta(thread)
+            self.assertEqual((meta.conversation_id, meta.ended_at), (thread, None))
+            self.assertEqual([e.data["prompt"] for e in store.load_events(thread)
+                              if e.event_type == EventType.USER_PROMPT], [thread])
+        # A payload cut short names no thread, so it must not end the last one started.
+        for event, stdin in (("user-prompt", b"not json"), ("session-end", b'{"session_id": "T-019b')):
+            self.hook(["--provider", "amp", event], stdin)
+        for thread, events in ((one, 4), (two, 2)):
+            self.assertIsNone(store.load_meta(thread).ended_at)
+            self.assertEqual(len(store.load_events(thread)), events)
+
     def test_payload_too_deep_to_parse(self):
         # Python 3.10 raises RecursionError on JSON past about 1000 levels,
         # which was a traceback and exit 1; 3.14 reads about 100000. Either
