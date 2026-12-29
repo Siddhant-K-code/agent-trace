@@ -6,7 +6,8 @@ time. Anonymization strips identity: paths, hostnames, usernames, emails.
 
 Rules applied:
   - Home directory paths → ~/relative/path
-  - Hostnames (from socket.gethostname()) → <hostname>
+  - Hostnames (from socket.gethostname(), and the short form of a full
+    name) → <hostname>
   - Email addresses → <email>
   - OS username (from os.getlogin / env) → <user>
   - The identity recorded in the session's attribution → the same markers
@@ -26,7 +27,7 @@ import socket
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 
 from .attribution import ATTRIBUTION_IDENTITY_FIELDS
 from .event_data import without_code_state
@@ -69,7 +70,7 @@ def _get_username() -> str:
 class AnonymizationRule:
     """A single find-and-replace rule."""
     pattern: re.Pattern
-    replacement: str
+    replacement: str | Callable[[re.Match], str]
     description: str = ""
 
 
@@ -94,12 +95,123 @@ _IDENTITY_MARKERS = {
 _USER_MARKER = ("<user>", "username")
 # A recorded or local value such as "user" must not match inside a marker.
 _NOT_A_MARKER = r"(?!(?<=<)(?:user|hostname|email)>)"
+# Shorter user and host names are not replaced in text, where they would match
+# common words.
+_MIN_TEXT_LENGTH = 3
+
+# Text that ends right before a name and leaves it a word of its own: a
+# terminal escape sequence, an escape written out as text, the way JSON, C,
+# Python, Rust, terminfo and shells write one, or a URL-encoded byte. A rule
+# puts it back in front of the marker. Any number of backslashes starts an
+# escape, as in text escaped more than once, such as JSON inside JSON, and a
+# URL-encoded backslash counts as one. The look-behinds change no match: they
+# start a run of backslashes at its first one, so a long run is read once.
+#
+# What follows the ESC: a CSI such as "[32m", also URL-encoded as
+# "%5B1%3B32m", an SS3 such as "OA", or one character after any intermediate
+# bytes, as in "(B" or "7".
+_ESCAPE_TAIL = (
+    r"(?:\[[0-?]*[ -/]*[@-~]|O[ -~]|[ -/]*[0-~]"
+    + r"|%5[Bb](?:[0-?]|%3[0-9A-Fa-f])*(?:[ -$&-/]|%2[0-9A-Fa-f])*[@-~])"
+)
+# ESC itself: raw, in caret notation, URL-encoded or as an HTML character
+# reference.
+_ESC = r"(?:\x1b|\^\[|%1[Bb]|&#(?:0*27|[xX]0*1[bB]);)"
+# ESC written as text after a backslash.
+_ESC_AS_TEXT = r"(?:u001[bB]|u\{0*1[bB]\}|U0000001[bB]|x1[bB]|0?33|[eE])"
+_BEFORE_A_NAME = (
+    r"(?P<pre>" + _ESC + _ESCAPE_TAIL
+    # Another control character in caret notation, as "cat -v" shows a "\r"
+    # as "^M".
+    + r"|\^[A-Z]"
+    + r"|(?<!\\)(?<!%5[Cc])(?:\\|%5[Cc])+(?:" + _ESC_AS_TEXT + _ESCAPE_TAIL
+    + r"|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{2}|[0-7]{1,3}|[abefnrtvE])"
+    + r"|%[0-9A-Fa-f]{2})"
+)
+# A character that makes a name part of the word next to it. "_" splits host
+# names, as in "mybox_backup", and joins a user name to the next word.
+_JOINS_A_HOST = r"[^\W_]"
+_JOINS_A_USER = r"\w"
+
+# Home paths match with "/" or "\" between their folder names, as JSON writes
+# them ("\/", "\\") and URL-encoded. A Windows home matches on any drive, as
+# "C:", "c%3A" or "/c". Another drive letter starts a word, so the "n:" of
+# "bin:/Users/al" in a PATH is no drive. The whole run of backslashes in front
+# of a separator, also URL-encoded, is part of the match, as text escaped more
+# than once writes it, so the "~" never follows half of an escape. As above,
+# the look-behinds only start the run at its first backslash, so a long run is
+# read once.
+_BACKSLASHES = r"(?<!\\)(?<!%5[Cc])(?:\\|%5[Cc])*"
+_FIRST_SEPARATOR = r"(?:" + _BACKSLASHES + r"(?:[\\/]|%2[Ff]|%5[Cc]))"
+_SEPARATOR = r"(?:[\\/]|%2[Ff]|%5[Cc])+"
+_DRIVES = r"(?<!\w)[A-Za-z](?::|%3[Aa])|" + _BACKSLASHES + r"/[A-Za-z]"
+_DRIVE = r"(?:" + _DRIVES + r")?"
+# A home written as "~alice", or "%7Ealice" in a URL.
+_TILDE = r"(?:~|%7[Ee])"
+# The home ends where its last folder name does, and before a sentence end.
+_HOME_END = r"(?!\.?[\w\-])"
 
 
-def _build_recorded_rules(attribution: Any) -> list[AnonymizationRule]:
-    """Build rules from the identity a session recorded about itself."""
+def _word_pattern(names: list[str], joins: str, flags: int = 0) -> re.Pattern:
+    """Match any of *names* (longest first) as a word of its own."""
+    # The look-ahead holds every character a match can start with. It changes
+    # no match; the search only skips other text faster.
+    first = "".join(sorted({re.escape(name[0]) for name in names}))
+    return re.compile(
+        r"(?=[\x1b\\%^&" + first + r"])"
+        + r"(?:" + _BEFORE_A_NAME + r"|(?<!" + joins + r"))" + _NOT_A_MARKER
+        + r"(?:" + "|".join(map(re.escape, names)) + r")(?!" + joins + r")",
+        flags,
+    )
+
+
+def _path_pattern(path: str) -> str:
+    """Match *path* with any separators between its folder names."""
+    first, *names = re.split(r"[\\/]+", path)
+    if first:
+        return _SEPARATOR.join(map(re.escape, [first, *names]))
+    return _FIRST_SEPARATOR + _SEPARATOR.join(map(re.escape, names))
+
+
+def _keep_escape(marker: str) -> Callable[[re.Match], str]:
+    """Replace a match with *marker*, after the escape it starts with."""
+    return lambda match: (match.group("pre") or "") + marker
+
+
+def _short_host_name(hostname: str) -> str:
+    """The first label of a full host name, as a shell prompt shows it, or "".
+
+    A label of digits (an IP address) or "localhost" names no one.
+    """
+    label, dot, _ = hostname.partition(".")
+    if (
+        not dot or len(label) < _MIN_TEXT_LENGTH
+        or label.isdigit() or label.lower() == "localhost"
+    ):
+        return ""
+    return label
+
+
+def _splits(label: str, name: str) -> bool:
+    """Whether the rule for the short host name *label* matches inside *name*."""
+    return len(name) > len(label) and bool(
+        _word_pattern([label], _JOINS_A_HOST, re.IGNORECASE).search(name)
+    )
+
+
+def _build_recorded_rules(
+    attribution: Any, local_hosts: list[str] | None = None, local_user: str = "",
+) -> tuple[list[AnonymizationRule], list[AnonymizationRule]]:
+    """Build rules from the identity a session recorded about itself.
+
+    *local_hosts* and *local_user* name the machine that runs the export.
+    Returns the rules, and the rules for a short host name that would match
+    inside the longer *local_user*, such as "john" in "john.smith", which go
+    after the rule for that user name.
+    """
+    local_hosts = local_hosts or []
     if not isinstance(attribution, dict):
-        return []
+        return [], []
     recorded = [
         (key, value) for key in ATTRIBUTION_IDENTITY_FIELDS
         if isinstance(value := attribution.get(key), str) and value.strip()
@@ -107,27 +219,47 @@ def _build_recorded_rules(attribution: Any) -> list[AnonymizationRule]:
     rules: list[AnonymizationRule] = []
     for key, value in recorded:
         if key == "os_user":
+            # Anywhere in a path, like the home of the machine that runs the
+            # export: "/var/home/al" and a backup's "/Volumes/x/Users/al" too.
             rules.append(AnonymizationRule(
                 pattern=re.compile(
-                    r"(?<!\w)/(?:Users|home)/" + re.escape(value) + r"(?![\w.\-])"
+                    r"(?:" + _DRIVE + _FIRST_SEPARATOR + r"(?:Users|home)" + _SEPARATOR
+                    + r"|" + _TILDE + r")" + re.escape(value) + _HOME_END,
+                    re.IGNORECASE,
                 ),
                 replacement="~",
                 description="home directory paths",
             ))
+    labels = [
+        label for key, value in recorded
+        if key == "hostname" and (label := _short_host_name(value))
+    ]
+    # The short host name comes last, so a user name of the same length wins.
+    words = [(key, value, False) for key, value in recorded]
+    words += [("hostname", label, True) for label in labels]
+    # A short host name that would match inside a longer local host name, as
+    # "mybox" in "mybox.corp.example", comes after it: the local host names
+    # are replaced here too, in order of length.
+    if any(_splits(label, host) for label in labels for host in local_hosts):
+        words += [("hostname", host, False) for host in local_hosts]
+    later: list[AnonymizationRule] = []
     # Longest first: "alice-mbp" is replaced before "alice".
-    for key, value in sorted(recorded, key=lambda item: -len(item[1])):
-        if len(value) < 3:
+    for key, value, short in sorted(words, key=lambda item: -len(item[1])):
+        if len(value) < _MIN_TEXT_LENGTH:
             continue
         marker, description = _IDENTITY_MARKERS.get(key, _USER_MARKER)
-        rules.append(AnonymizationRule(
-            pattern=re.compile(
-                _NOT_A_MARKER + r"(?<!\w)" + re.escape(value) + r"(?!\w)",
-                re.IGNORECASE if key == "hostname" else 0,
+        host = key == "hostname"
+        rule = AnonymizationRule(
+            pattern=_word_pattern(
+                [value],
+                _JOINS_A_HOST if host else _JOINS_A_USER,
+                re.IGNORECASE if host else 0,
             ),
-            replacement=marker,
+            replacement=_keep_escape(marker),
             description=description,
-        ))
-    return rules
+        )
+        (later if short and _splits(value, local_user) else rules).append(rule)
+    return rules, later
 
 
 def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
@@ -135,14 +267,22 @@ def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
     the identity recorded in the session."""
     rules: list[AnonymizationRule] = []
 
-    # Home directory paths
+    # Home directory paths, in any case: macOS and Windows ignore it.
     home = _get_home_dir()
-    if home and home != "/":
-        # Match the home dir prefix in paths, replace with ~
-        escaped = re.escape(home)
+    username = _get_username()
+    drive = re.match(r"[A-Za-z]:", home)
+    path = (home[drive.end():] if drive else home).rstrip("\\/")
+    if path:
+        # The home's own drive letter also matches inside a word, as in the
+        # JSON text "\nC:\Users\al".
+        drives = r"(?:" + re.escape(drive.group()) + r"|" + _DRIVES + r")?" if drive else ""
+        tilde = r"|" + _TILDE + re.escape(username) if username else ""
         rules.append(AnonymizationRule(
-            pattern=re.compile(escaped + r"(?!\.?[\w\-])(/[^\s\"']*)?"),
-            replacement=lambda m: "~" + (m.group(1) or ""),
+            pattern=re.compile(
+                r"(?:" + drives + _path_pattern(path) + tilde + r")" + _HOME_END,
+                re.IGNORECASE,
+            ),
+            replacement="~",
             description="home directory paths",
         ))
 
@@ -154,33 +294,42 @@ def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
         description="email addresses",
     ))
 
+    # Hostname, and its first label when it is a full name such as
+    # "alices-mbp.local". A label that would match inside the longer user
+    # name, such as "john" in "john.smith", is replaced after the user name.
+    hostname = _get_hostname()
+    label = _short_host_name(hostname)
+    later: list[AnonymizationRule] = []
+    if label and _splits(label, username):
+        later.append(AnonymizationRule(
+            pattern=_word_pattern([label], _JOINS_A_HOST, re.IGNORECASE),
+            replacement=_keep_escape("<hostname>"),
+            description="hostname",
+        ))
+        label = ""
+    hosts = [name for name in (hostname, label) if name]
+
     # Before the hostname and username rules, which can match a part of a
     # recorded value.
-    rules += _build_recorded_rules(attribution)
+    recorded, recorded_later = _build_recorded_rules(attribution, hosts, username)
+    rules += recorded
 
-    # Hostname
-    hostname = _get_hostname()
-    if hostname:
+    if hosts:
         rules.append(AnonymizationRule(
-            pattern=re.compile(
-                _NOT_A_MARKER + r"(?<![^\W_])" + re.escape(hostname) + r"(?![^\W_])",
-                re.IGNORECASE,
-            ),
-            replacement="<hostname>",
+            pattern=_word_pattern(hosts, _JOINS_A_HOST, re.IGNORECASE),
+            replacement=_keep_escape("<hostname>"),
             description="hostname",
         ))
 
-    # Username
-    username = _get_username()
-    if username and len(username) >= 3:
-        # Only replace when it looks like a standalone word to avoid false positives
+    # Username, as a standalone word to avoid false positives
+    if username and len(username) >= _MIN_TEXT_LENGTH:
         rules.append(AnonymizationRule(
-            pattern=re.compile(_NOT_A_MARKER + r"\b" + re.escape(username) + r"\b"),
-            replacement="<user>",
+            pattern=_word_pattern([username], _JOINS_A_USER),
+            replacement=_keep_escape("<user>"),
             description="username",
         ))
 
-    return rules
+    return rules + recorded_later + later
 
 
 def _load_custom_rules(config_path: str | Path | None = None) -> list[AnonymizationRule]:
