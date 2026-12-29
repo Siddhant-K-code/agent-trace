@@ -25,6 +25,7 @@ from .cost import get_model_pricing
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
+    editor_access,
     require_object_event_data,
     require_usable_timestamps,
 )
@@ -495,7 +496,8 @@ def _write_path(event: TraceEvent) -> str:
     if event.event_type != EventType.TOOL_CALL:
         return ""
     tool = str(event.data.get("tool_name", "")).lower()
-    if tool not in _WRITE_TOOLS:
+    # A text editor view reads the file (see editor_access).
+    if tool not in _WRITE_TOOLS or editor_access(event) == "read":
         return ""
     arguments = event.data.get("arguments", {})
     if not isinstance(arguments, Mapping):

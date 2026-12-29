@@ -512,6 +512,18 @@ class TestBlame(BlameCase):
         self.session("s1", "start", (*edit, {"is_error": True, "error": "no match"}), edit)
         self.assert_event(2, "s1", 5)
 
+    def test_a_text_editor_view_did_not_write_the_file(self):
+        self.commit(SOURCE)
+        for number, name in enumerate(("str_replace_editor", "Str_Replace_Based_Edit_Tool",
+                                       "mcp__editor__str_replace_editor")):
+            self.session(f"viewer{number}", "look", (name, {"command": "view", "path": "calc.py"}),
+                         start=COMMIT_TIME - 300 + number)
+        result = self.blame(2)
+        self.assertEqual((result.confidence, result.session_id, result.also), ("unknown", "", ()))
+        self.session("author", "add", ("str_replace_editor", {
+            "command": "create", "path": "calc.py", "file_text": SOURCE}))
+        self.assertEqual(self.assert_event(2, "author", 3).also, ())
+
     def test_shell_and_partial_writes_are_commit_linked(self):
         self.commit("value = 2\n")
         for session_id, step in (

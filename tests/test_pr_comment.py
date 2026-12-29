@@ -20,6 +20,7 @@ from agent_trace.pr_comment import (
     PRCommentError,
     ReviewTarget,
     SessionSummary,
+    _file_activity,
     _platform_token,
     _repo_from_remote,
     _request_json,
@@ -35,6 +36,7 @@ from agent_trace.pr_comment import (
     resolve_merge_queue_branch,
     resolve_target,
     select_sessions,
+    session_file_activity,
     summarize_session,
 )
 from agent_trace.store import TraceStore
@@ -207,6 +209,86 @@ class TestSessionSummary(unittest.TestCase):
         with patch.dict("agent_trace.lint._RULES", {"no-output": broken}):
             summary = summarize_session(self.store, "abc123")
         self.assertEqual(summary.lint_rules_not_run, ["no-output"])
+
+
+def _editor(name: str, timestamp: float = 1.0, session_id: str = "editor", **arguments) -> TraceEvent:
+    return _event(session_id, EventType.TOOL_CALL, timestamp, tool_name=name, arguments=arguments)
+
+
+class TestEditorFileActivity(unittest.TestCase):
+    """A text editor view is a read. Its other commands write, as before."""
+
+    NAMES = ("str_replace_editor", "Str_Replace_Editor", "str_replace_based_edit_tool",
+             "STR_REPLACE_BASED_EDIT_TOOL", "mcp__editor__Str_Replace_Editor")
+
+    def test_each_command_of_each_editor_name(self):
+        cases = (
+            ({"command": "view"}, (["a.py"], [])),
+            ({"command": "create", "file_text": "x"}, ([], ["a.py"])),
+            ({"command": "str_replace", "old_str": "a", "new_str": "b"}, ([], ["a.py"])),
+            ({"command": "insert", "insert_line": 1, "new_str": "b"}, ([], ["a.py"])),
+            ({"command": "undo_edit"}, ([], ["a.py"])),
+            # An unknown or missing command keeps the old rule: a write.
+            ({"command": "rename"}, ([], ["a.py"])),
+            ({}, ([], ["a.py"])),
+        )
+        for name in self.NAMES:
+            for arguments, (reads, writes) in cases:
+                with self.subTest(name=name, arguments=arguments):
+                    event = _editor(name, path="a.py", **arguments)
+                    self.assertEqual(_file_activity([event]), (reads, writes, {}))
+
+    def test_a_call_that_neither_reads_nor_writes_counts_for_neither(self):
+        # Other tools that name a path, and an editor call with no path.
+        events = [
+            _editor("Grep", pattern="x", path="src"),
+            _editor("Glob", pattern="*.py", path="src"),
+            _editor("LS", path="src"),
+            _editor("Task", path="src/a.py", prompt="look"),
+            _editor("mcp__github__get_issue", path="src/a.py"),
+            _editor("str_replace_editor", command="view"),
+            _editor("str_replace_editor", command="create"),
+        ]
+        self.assertEqual(_file_activity(events), ([], [], {}))
+
+    def test_a_view_then_a_write_of_the_same_file(self):
+        events = [
+            _event("editor", EventType.SESSION_START, 0.0, cwd="/work/repo"),
+            _editor("str_replace_editor", 1.0, command="view", path="/work/repo/src/a.py"),
+            _editor("str_replace_editor", 2.0, command="view", path="src/a.py"),
+            _editor("str_replace_editor", 3.0, command="str_replace", path="/work/repo/src/a.py",
+                    old_str="a", new_str="b"),
+        ]
+        activity = session_file_activity(events)
+        self.assertEqual(activity.read, ["src/a.py"])
+        self.assertEqual(activity.written, ["src/a.py"])
+        self.assertEqual(activity.explicit_written, frozenset({"src/a.py"}))
+        self.assertEqual(activity.redundant, {"src/a.py": 2})
+
+    def test_a_view_of_a_directory_is_a_read(self):
+        events = [
+            _event("editor", EventType.SESSION_START, 0.0, cwd="/work/repo"),
+            _editor("str_replace_based_edit_tool", 1.0, command="view", path="/work/repo/src"),
+            _editor("str_replace_based_edit_tool", 2.0, command="view", path="/work/repo"),
+        ]
+        activity = session_file_activity(events)
+        self.assertEqual((activity.read, activity.written), ([".", "src"], []))
+
+    def test_the_summary_counts_a_view_as_a_read(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = TraceStore(temp.name, redact=False)
+        store.create_session(SessionMeta(session_id="viewer", started_at=1.0, ended_at=9.0))
+        for event in (
+            _event("viewer", EventType.SESSION_START, 1.0, cwd="/work/repo"),
+            _editor("str_replace_editor", 2.0, "viewer", command="view", path="/work/repo/src/auth.py"),
+            _editor("Edit", 3.0, "viewer", file_path="/work/repo/src/api.py"),
+            _event("viewer", EventType.SESSION_END, 9.0, exit_code=0),
+        ):
+            store.append_event("viewer", event)
+        summary = summarize_session(store, "viewer")
+        self.assertEqual((summary.files_read, summary.files_modified),
+                         (["src/auth.py"], ["src/api.py"]))
 
 
 # Shape of the public demo session recorded by GitHub Copilot CLI 1.0.103

@@ -30,6 +30,7 @@ from .event_data import (
     PATCH_TOOLS,
     NonObjectEventDataError,
     UnusableTimestampError,
+    editor_access,
     patch_targets as _patch_targets,
     require_object_event_data,
     require_usable_timestamps,
@@ -178,7 +179,9 @@ def _file_activity(
     With ``cwd``, paths are made relative to it first, so ``/tmp/x/a.py``,
     ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. A patch call,
     such as ``apply_patch`` or OpenCode's ``patch``, writes every file it
-    names, unless its result says it failed or was declined.
+    names, unless its result says it failed or was declined. A text editor
+    call reads or writes as :func:`~agent_trace.event_data.editor_access`
+    says, so a ``view`` is a read.
     """
     read_counts: Counter[str] = Counter()
     modified: set[str] = set()
@@ -202,9 +205,14 @@ def _file_activity(
             modified.add(path)
         elif event.event_type == EventType.TOOL_CALL:
             tool = str(event.data.get("tool_name", "")).lower()
-            if tool in _READ_TOOLS:
+            access = editor_access(event) or (
+                "read" if tool in _READ_TOOLS
+                else "write" if tool in _WRITE_TOOLS or "write" in tool or "edit" in tool
+                else ""
+            )
+            if access == "read":
                 read_counts[path] += 1
-            elif tool in _WRITE_TOOLS or "write" in tool or "edit" in tool:
+            elif access == "write":
                 modified.add(path)
 
     redundant = {
