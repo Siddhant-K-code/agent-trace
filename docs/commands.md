@@ -559,7 +559,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.156.0
+  - uses: Siddhant-K-code/agent-trace@v0.157.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -2474,9 +2474,10 @@ then as an estimate (see [`cost`](#cost)). Otherwise the comment says `not
 captured`; GitHub Copilot CLI hooks, for example, carry neither. The model row
 says `not captured` when no event names a model. Files read and modified use
 the same evidence as the reviewability Scope finding: file and edit tool events
-plus the files shell commands read or wrote. Paths are shown relative to the
-session's working directory (`/tmp` and `/private/tmp` are the same directory
-on macOS); paths outside it keep only their last three components.
+plus the files shell commands read or wrote. A text editor `view` counts as a
+read, not a modified file. Paths are shown relative to the session's working
+directory (`/tmp` and `/private/tmp` are the same directory on macOS); paths
+outside it keep only their last three components.
 
 | Flag | Description |
 |---|---|
@@ -3758,9 +3759,12 @@ takes `base_url`, `api_key` and `model` from its entry under `scorers`, and a
 missing or empty one from the same environment variables as [`optimize`](#optimize).
 
 The legacy `files_scoped` scorer measures the fraction of file operations inside
-`allowed_paths`. It counts `Read` and `View` calls and files named by edit tools
-such as `Write`, `Edit`, `MultiEdit` and `NotebookEdit`. Each file in an
-`apply_patch` call counts once. Only tool calls count. Searches such as
+`allowed_paths`. It counts direct file-read calls (`Read`, `View`, `read_file`,
+`file_read` and `open_file`) and files named by edit tools such as `Write`,
+`Edit`, `MultiEdit` and `NotebookEdit`. A read can name its file in any path
+argument, such as `file_path`, `path`, `filePath`, `absolute_path` or
+`target_file`. Each file in an `apply_patch` call counts once. Only tool calls
+count. Searches such as
 `Grep`, shell commands and `FILE_WRITE` events are excluded. An empty list
 or no file operations gives a score of 1.0.
 

@@ -127,6 +127,9 @@ PATCH_TEXT_KEYS = ("command", "input", "patch", "patchText")
 FILE_EVENT_PATH_KEYS = ("path", "file_path", "uri")
 # Editor tools that only read the file when their command is "view".
 VIEW_COMMAND_TOOLS = frozenset({"str_replace_editor", "str_replace_based_edit_tool"})
+# Commands of a VIEW_COMMAND_TOOLS call that change the file it names.
+# undo_edit counts: it puts back the file's earlier text.
+EDITOR_WRITE_COMMANDS = frozenset({"create", "insert", "str_replace", "undo_edit"})
 
 # Set by hooks on a check's call and result: the state of the code it ran on.
 # See code_state.py.
@@ -365,6 +368,36 @@ def is_editor_view(event: TraceEvent, tool_name: str | None = None) -> bool:
         and _call_name(event, tool_name) in VIEW_COMMAND_TOOLS
         and tool_arguments(event)[0].get("command") == "view"
     )
+
+
+def editor_access(event: TraceEvent, tool_name: str | None = None) -> str:
+    """Return "read" or "write" for a text editor call, otherwise "".
+
+    The text editor is a VIEW_COMMAND_TOOLS tool, named in any case, alone
+    or as the last part of an MCP tool name such as
+    ``mcp__editor__str_replace_editor``. Its ``view`` command reads the path
+    it names, a file or a directory, and an EDITOR_WRITE_COMMANDS command
+    writes it. A call with another command or none, and any other event,
+    return "", so the caller keeps its own rule for them.
+
+    The name is the event's ``tool_name`` field, or *tool_name* when given.
+    Either one is stripped and lower-cased, and an ``mcp__<server>__`` prefix
+    is resolved to the last part, before it is matched. Once the name is
+    matched, a view is what :func:`is_editor_view` says it is.
+    """
+    if event.event_type != EventType.TOOL_CALL or not isinstance(event.data, Mapping):
+        return ""
+    name = _call_name(event, tool_name).strip().lower()
+    if name.startswith("mcp__") and "__" in name[5:]:
+        name = name.split("__")[-1]
+    if name not in VIEW_COMMAND_TOOLS:
+        return ""
+    if is_editor_view(event, name):
+        return "read"
+    command = tool_arguments(event)[0].get("command")
+    if isinstance(command, str) and command in EDITOR_WRITE_COMMANDS:
+        return "write"
+    return ""
 
 
 def app_generated_prompt(event: TraceEvent) -> bool:

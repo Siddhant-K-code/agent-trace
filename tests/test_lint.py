@@ -727,6 +727,15 @@ class TestRuleNoOutput(unittest.TestCase):
         results = _rule_no_output(events, self._cfg())
         self.assertEqual(results, [])
 
+    def test_a_text_editor_view_is_no_output(self):
+        for name in ("str_replace_based_edit_tool", "Str_Replace_Based_Edit_Tool"):
+            with self.subTest(name=name):
+                view = _tool_call(name, command="view", path="a.py")
+                self.assertEqual(len(_rule_no_output([view, _session_end()], self._cfg())), 1)
+                for command in ("create", "str_replace", "insert", "undo_edit", "rename"):
+                    write = _tool_call(name, command=command, path="a.py")
+                    self.assertEqual(_rule_no_output([view, write, _session_end()], self._cfg()), [])
+
     def test_no_trigger_without_session_end(self):
         # Session still in progress — don't flag
         events = [_tool_call("Read", file_path="a.py")]

@@ -51,6 +51,7 @@ def _add_session(
     files: list[str] | None = None,
     prompt_size: int = 2000,
     fallback_user: str = "local-user",
+    calls: list[tuple[str, dict]] | None = None,
 ) -> str:
     meta = SessionMeta(agent_name="agent", command="agent")
     meta.started_at = started_at
@@ -77,12 +78,13 @@ def _add_session(
             data={"prompt": "x" * prompt_size},
         ),
     ]
-    for i, path in enumerate(files or []):
+    steps = [("Write", {"file_path": path}) for path in files or []] + list(calls or [])
+    for i, (tool_name, arguments) in enumerate(steps):
         events.append(TraceEvent(
             event_type=EventType.TOOL_CALL,
             timestamp=started_at + 2 + i,
             session_id=sid,
-            data={"tool_name": "Write", "arguments": {"file_path": path}},
+            data={"tool_name": tool_name, "arguments": arguments},
         ))
     events.append(TraceEvent(
         event_type=EventType.ASSISTANT_RESPONSE,
@@ -164,6 +166,42 @@ class TestBuildTeamReport(unittest.TestCase):
 
         self.assertIn("new@example.com", report.rows)
         self.assertNotIn("old@example.com", report.rows)
+
+    def test_a_text_editor_view_is_not_a_modified_file(self):
+        store, _ = _make_store()
+        now = time.time()
+        _add_session(store, now - 3600, calls=[
+            ("str_replace_editor", {"command": "view", "path": "viewed.py"}),
+            ("Str_Replace_Based_Edit_Tool", {"command": "view", "path": "src"}),
+            ("mcp__editor__str_replace_editor", {"command": "view", "path": "viewed.py"}),
+            ("str_replace_editor", {"command": "str_replace", "path": "edited.py"}),
+            ("str_replace_based_edit_tool", {"command": "undo_edit", "path": "undone.py"}),
+            ("str_replace_editor", {"path": "no_command.py"}),
+        ])
+
+        with patch("agent_trace.team_report._git", _fake_git({
+            "viewed.py": "viewer@example.com",
+            "src": "viewer@example.com",
+            "edited.py": "editor@example.com",
+            "undone.py": "editor@example.com",
+            "no_command.py": "editor@example.com",
+        })):
+            report = build_team_report(store, now - 86400, now)
+
+        self.assertEqual(list(report.rows), ["editor@example.com"])
+        self.assertEqual(report.sessions[0].files, ["edited.py", "undone.py", "no_command.py"])
+
+    def test_a_call_that_writes_nothing_is_not_a_modified_file(self):
+        store, _ = _make_store()
+        now = time.time()
+        _add_session(store, now - 3600, calls=[
+            ("Read", {"file_path": "read.py"}),
+            ("Grep", {"pattern": "x", "path": "searched.py"}),
+            ("str_replace_editor", {"command": "rename", "path": "renamed.py"}),
+        ])
+        with patch("agent_trace.team_report._git", _fake_git({"renamed.py": "editor@example.com"})):
+            report = build_team_report(store, now - 86400, now)
+        self.assertEqual(report.sessions[0].files, ["renamed.py"])
 
     def test_falls_back_when_git_has_no_author(self):
         store, _ = _make_store()

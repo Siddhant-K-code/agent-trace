@@ -1206,6 +1206,30 @@ class TestValidationOutcomes(_StoreCase):
         second = self.finding(self.report("bbbb00000001", "aaaa00000001"), "validation")
         self.assertEqual(first.to_dict(), second.to_dict())
 
+    def test_a_text_editor_view_after_the_last_run_changes_no_file(self):
+        names = ("str_replace_editor", "Str_Replace_Based_Edit_Tool", "mcp__ed__str_replace_editor")
+        for index, name in enumerate(names):
+            with self.subTest(name=name):
+                sid = f"view{index:08d}"
+                b = _Builder(self.store, sid, start=1000)
+                b.prompt()
+                b.tool("Edit", file_path=f"{CWD}/src/auth.py")
+                b.tool("Bash", result="exit_code: 0", command="pytest")
+                b.tool(name, command="view", path=f"{CWD}/src/auth.py")
+                b.tool(name, command="view", path="src")
+                validation = self.finding(self.report(b.save()), "validation")
+                self.assertEqual((validation.status, validation.confidence), ("present", "high"))
+                self.assertEqual(validation.facts["writes_after_last_run"], 0)
+                # A later edit with the same tool still makes the run stale.
+                b = _Builder(self.store, sid + "w", start=3000)
+                b.prompt()
+                b.tool("Bash", result="exit_code: 0", command="pytest")
+                b.tool(name, command="view", path=f"{CWD}/src/auth.py")
+                b.tool(name, command="str_replace", path=f"{CWD}/src/auth.py", old_str="a", new_str="b")
+                validation = self.finding(self.report(b.save()), "validation")
+                self.assertEqual(validation.status, "partial")
+                self.assertEqual(validation.facts["writes_after_last_run"], 1)
+
     def test_validation_in_later_session_clears_staleness(self):
         a = _Builder(self.store, "cccc00000001", start=1000)
         a.prompt()
@@ -2786,7 +2810,8 @@ class TestFileOverlapLinking(_StoreCase):
                working_dir: str = "") -> str:
         """Record a session that runs *steps*: ("bash", command), ("bash",
         command, workdir), ("exit", command, code), ("error", command),
-        ("wait", seconds) or ("edit", path)."""
+        ("wait", seconds), ("edit", path) or ("view", path), a text editor
+        view."""
         attribution = {key: value for key, value in
                        (("git_repo", repo), ("working_dir", working_dir)) if value}
         b = _Builder(self.store, session_id, branch=branch, start=start,
@@ -2806,6 +2831,8 @@ class TestFileOverlapLinking(_StoreCase):
                 b.tool("Bash", failed=True, command=value)
             elif kind == "wait":
                 b.ts += value
+            elif kind == "view":
+                b.tool("str_replace_editor", command="view", path=value)
             else:
                 b.tool("Edit", file_path=value)
         return b.save()
@@ -2875,6 +2902,27 @@ class TestFileOverlapLinking(_StoreCase):
         self.assertEqual(link_by_changed_files(
             self.store, [LinkedSession("inside000001", "commit_time")], changed, branch=BRANCH,
         )[0].link, "file_overlap")
+
+    def test_a_session_that_only_viewed_the_files_did_not_write_them(self):
+        # The text editor's view command reads a file; it is not a write.
+        self.worker("viewer000001", ("view", "src/auth.py"), ("view", f"{CWD}/src/api.py"),
+                    start=HEAD_TIME - 600)
+        self.assertEqual(_written_paths(self.store.load_events("viewer000001")), [])
+        changed = pr_changed_files(self.range)
+        # Linked by time only, still weak, as a session that wrote no file.
+        self.assertEqual(self.link(changed=changed), [LinkedSession("viewer000001", "commit_time")])
+        # Next to a session that edited one of them, that one is linked, and
+        # the file only viewed is still not written.
+        self.worker("writer000001", ("view", "src/api.py"), ("edit", "src/api.py"),
+                    start=HEAD_TIME - 3000)
+        self.assertEqual(_written_paths(self.store.load_events("writer000001")), ["src/api.py"])
+        linked = self.link(changed=changed)
+        self.assertEqual(linked, [LinkedSession("writer000001", "file_overlap")])
+        self.assertEqual(self.scope(linked, changed)[1], ["src/auth.py"])
+        self.assertEqual(
+            self.scope([LinkedSession("viewer000001", "explicit")], changed)[1],
+            ["src/api.py", "src/auth.py"],
+        )
 
     def test_an_old_session_with_the_same_file_names_is_not_linked(self):
         self.worker("old000000001", ("edit", "src/auth.py"), ("edit", "src/api.py"),

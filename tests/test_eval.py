@@ -455,6 +455,66 @@ class TestScoreFilesScoped(unittest.TestCase):
         result = score_files_scoped(events, allowed_paths=["src/"])
         self.assertAlmostEqual(result.score, 0.75)
 
+    def test_direct_file_read_aliases_count_both_directions(self):
+        for tool in ("read_file", "file_read", "open_file", "Read_File"):
+            with self.subTest(tool=tool, case="outside_read"):
+                events = [
+                    _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                                tool_name="Write", arguments={"file_path": "src/a.py"}),
+                    _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                                tool_name=tool, arguments={"path": "docs/guide.md"}),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src"])
+                self.assertAlmostEqual(result.score, 0.5)
+                self.assertFalse(result.passed)
+
+            with self.subTest(tool=tool, case="inside_read"):
+                events = [
+                    _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                                tool_name="Write", arguments={"file_path": "docs/guide.md"}),
+                    _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                                tool_name=tool, arguments={"file_path": "src/a.py"}),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src"])
+                self.assertAlmostEqual(result.score, 0.5)
+                self.assertFalse(result.passed)
+
+    def test_each_agents_read_shape_counts(self):
+        # (label, tool name, arguments): a read outside src, as each agent records it.
+        shapes = [
+            ("Claude Code Read", "Read", {"file_path": "docs/guide.md"}),
+            ("OpenCode read", "read", {"filePath": "docs/guide.md"}),
+            ("Gemini read_file", "read_file", {"absolute_path": "docs/guide.md"}),
+            ("Cursor read_file", "read_file", {"target_file": "docs/guide.md"}),
+            ("arguments stored as JSON text", "read_file", '{"path": "docs/guide.md"}'),
+        ]
+        for label, tool, arguments in shapes:
+            with self.subTest(label):
+                events = [
+                    _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                                tool_name="Write", arguments={"file_path": "src/a.py"}),
+                    _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                                tool_name=tool, arguments=arguments),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src"])
+                self.assertAlmostEqual(result.score, 0.5)
+
+    def test_non_direct_reads_searches_and_file_read_events_stay_excluded(self):
+        events = [
+            _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                        tool_name="Write", arguments={"file_path": "src/a.py"}),
+            _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                        tool_name="Grep", arguments={"pattern": "x", "path": "docs/"}),
+            _make_event(EventType.TOOL_CALL, 2.0, "s1",
+                        tool_name="Bash", arguments={"command": "cat docs/guide.md", "path": "docs/guide.md"}),
+            _make_event(EventType.FILE_READ, 3.0, "s1", path="docs/guide.md"),
+            _make_event(EventType.TOOL_CALL, 4.0, "s1",
+                        tool_name="read_file", arguments={"path": 123}),
+        ]
+        result = score_files_scoped(events, allowed_paths=["src"])
+        self.assertEqual(result.score, 1.0)
+        self.assertTrue(result.passed)
+
     def test_report_passed_failed_are_live(self):
         from agent_trace.eval.runner import EvalReport
         from agent_trace.eval.scorers import ScoreResult

@@ -18,10 +18,11 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..cost import estimate_cost
-from ..event_data import edited_paths, object_field, str_field
+from ..event_data import edited_paths, event_paths, str_field
 from ..failures import count_session_errors
 from ..http_post import no_redirect_opener, post_error_detail
 from ..models import EventType, TraceEvent, usable_object, usable_time
+from ..read_context import FILE_READ_TOOLS
 from ..session_outcome import SESSION_END_REASON_KEYS, final_session_end, session_end_status
 from ..session_paths import absolute_cwd, resolve_path, session_cwd
 from ..store import TraceStore
@@ -50,13 +51,7 @@ class MetricError(ValueError):
 MetricValue = int | float | str | bool
 
 
-_READ_TOOLS = {
-    "read",
-    "read_file",
-    "file_read",
-    "view",
-    "open_file",
-}
+_READ_TOOLS = FILE_READ_TOOLS
 
 
 def _as_number(value: object) -> float | None:
@@ -482,10 +477,8 @@ def score_files_scoped(
         if event.event_type != EventType.TOOL_CALL:
             continue
         name = str_field(event.data, "tool_name", "").lower()
-        if name in ("read", "view"):
-            args = object_field(event.data, "arguments", {}) or {}
-            path = str(args.get("file_path") or args.get("path") or "")
-            paths = [path] if path else []
+        if name in FILE_READ_TOOLS:
+            paths = event_paths(event)
         else:
             paths = edited_paths(event)
         for path in paths:

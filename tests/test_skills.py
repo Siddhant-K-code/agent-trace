@@ -522,6 +522,38 @@ class TestLoads(SkillsTestBase):
         load = self.loaded(self.analyze(ev.events), "deploy-check")["loads"][0]
         self.assertIsNone(load["loaded_before_first_edit"])
 
+    def test_a_text_editor_view_is_not_the_first_edit(self):
+        for name in ("str_replace_editor", "Str_Replace_Based_Edit_Tool"):
+            with self.subTest(name=name):
+                ev = _Events(str(self.repo))
+                ev.tool(name, {"command": "view", "path": "src/app.py"})
+                ev.tool("skill", {"skill": "deploy-check"})
+                load = self.loaded(self.analyze(ev.events), "deploy-check")["loads"][0]
+                self.assertIsNone(load["loaded_before_first_edit"])
+
+                ev.tool(name, {"command": "str_replace", "path": "src/app.py",
+                               "old_str": "a", "new_str": "b"})
+                load = self.loaded(self.analyze(ev.events), "deploy-check")["loads"][0]
+                self.assertTrue(load["loaded_before_first_edit"])
+
+        # A call that names its tool under "tool" instead of "tool_name".
+        ev = _Events(str(self.repo))
+        ev.add(EventType.TOOL_CALL, tool="str_replace_editor",
+               arguments={"command": "view", "path": "src/app.py"})
+        ev.tool("skill", {"skill": "deploy-check"})
+        load = self.loaded(self.analyze(ev.events), "deploy-check")["loads"][0]
+        self.assertIsNone(load["loaded_before_first_edit"])
+
+    def test_a_text_editor_call_with_another_command_is_still_an_edit(self):
+        # Only a view changes: an unknown or missing command keeps the old rule.
+        for arguments in ({"command": "rename", "path": "src/app.py"}, {"path": "src/app.py"}):
+            with self.subTest(arguments=arguments):
+                ev = _Events(str(self.repo))
+                ev.tool("str_replace_based_edit_tool", arguments)
+                ev.tool("skill", {"skill": "deploy-check"})
+                load = self.loaded(self.analyze(ev.events), "deploy-check")["loads"][0]
+                self.assertIs(load["loaded_before_first_edit"], False)
+
     def test_resume_resets_load_timing(self):
         ev = _Events(str(self.repo))
         ev.t += 100
