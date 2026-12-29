@@ -12,7 +12,8 @@ The export is one JSON object with every message of the thread. What is kept:
   in ``source_tool``, so review reads them as it does Claude Code's.
 - A command's exit code is the recorded one. ``mac_shell`` puts it on the first
   lines of its output. A command that went on in the background, or timed out
-  on the Mac, has none, and its outcome stays unknown.
+  on the Mac, has none, and its outcome stays unknown. So does that of a call
+  still running, or waiting for approval, when the thread was exported.
 
 The export is Amp's own record, read after the run. It does not say which
 tools ran on Amp's servers. It holds a ``Task`` subagent's final message but
@@ -53,7 +54,8 @@ _ARGUMENTS = {
     "path": "file_path", "old_str": "old_string", "new_str": "new_string", "workdir": "cwd",
 }
 # The line above it, if any, says how many files were copied to the Mac.
-_MAC_EXIT = re.compile(r"\A(?:Mirrored [^\n]*\n)?Exit code (-?\d+)$", re.MULTILINE)
+_MAC_EXIT = re.compile(r"\A(?:Mirrored [^\n]*\n)?Exit code (-?\d{1,10})$", re.MULTILINE)
+_FAILED_STATUSES = frozenset({"error", "cancelled", "rejected-by-user"})
 _NOT_HUMAN = {
     "fromAutomation": "message (automation)",
     "fromExecutorThreadID": "message (another thread)",
@@ -109,13 +111,21 @@ def _tool_result(builder: _Builder, part: Mapping[str, Any], when: object, scope
     if isinstance(code, bool) or not isinstance(code, int):
         code = None
     status = _text(run.get("status"))
-    failed: bool | None = status != "done"
-    if not failed and tool in ("shell_command", "mac_shell"):
+    shell = tool in ("shell_command", "mac_shell")
+    failed: bool | None = False
+    if status in _FAILED_STATUSES:
+        failed = True
+    elif status != "done":
+        failed = code = None  # still running, waiting for approval, or no run
+    elif shell:
         failed = None if code is None else code != 0
-    builder.tool_outcome(
+    event = builder.tool_outcome(
         call_id, failed, output, when, "tool_result", scope,
         error_type=status if status not in ("", "done") else "", exit_code=code,
     )
+    if shell and failed is None and event is not None:
+        # Without this, review would take an exit code from what the command printed.
+        event.data["background_shell"] = True
 
 
 def _map(builder: _Builder, messages: list[Any]) -> None:

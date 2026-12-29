@@ -68,6 +68,10 @@ class _Case(unittest.TestCase):
         self.assertEqual(import_jsonl(self.write(indent), self.store), SID)
         return self.store.load_events(SID)
 
+    def review(self):
+        report = build_report(self.store, [LinkedSession(SID, "explicit")], Threshold())
+        return {finding.name: finding for finding in report.findings}
+
     def outcomes(self):
         kinds = (EventType.TOOL_RESULT, EventType.ERROR)
         return [event for event in self.events() if event.event_type in kinds]
@@ -130,10 +134,29 @@ class TestImport(_Case):
         ]
         for tool, result, _, _ in cases:
             self.call(tool, {"command": "make test"}, _done(result))
-        outcomes = self.outcomes()
+        self.call("mac_shell", {"command": "make test"}, _done("Exit code " + "9" * 5000))
+        *outcomes, endless = self.outcomes()
+        self.assertNotIn("exit_code", endless.data)
         self.assertEqual([(e.data.get("exit_code"), e.data.get("success")) for e in outcomes],
                          [(code, success) for *_, code, success in cases])
         self.assertEqual([e.event_type == EventType.ERROR for e in outcomes], [False, True, False, True, False, False])
+        # The fifth is recorded as 0 and prints 1, and review settles no conflict.
+        self.assertEqual([run["outcome"] for run in self.review()["validation"].facts["runs"]],
+                         ["passed", "failed", "unknown", "failed", "unknown", "unknown", "unknown"])
+
+    def test_a_call_without_a_final_status_is_not_a_failure(self):
+        runs = ({"status": "in-progress"}, {"status": "blocked-on-user"}, None,
+                {"status": "in-progress", "result": {"output": "Exit code 0", "exitCode": 0}})
+        for run in runs:
+            self.call("shell_command", {"command": "make test"}, run)
+        self.call("edit_file", {"path": "a.py"}, {"status": "in-progress"})
+        self.call("shell_command", {"command": "make test"}, {"status": "rejected-by-user"})
+        *pending, rejected = self.outcomes()
+        self.assertEqual([(e.event_type, e.data.get("success")) for e in pending], [(EventType.TOOL_RESULT, None)] * 5)
+        self.assertEqual((rejected.event_type, rejected.data["error_type"]), (EventType.ERROR, "rejected-by-user"))
+        self.assertEqual(self.store.load_meta(SID).errors, 1)
+        self.assertEqual([run["outcome"] for run in self.review()["validation"].facts["runs"]],
+                         ["unknown"] * 4 + ["failed"])
 
     def test_tools_that_ran_on_amps_servers(self):
         self.call("code_exec", {"code": "await f()"}, _done([{"type": "text", "text": "42"}, {"type": "image", "url": "x"}]),
@@ -193,8 +216,7 @@ class TestHealthAndReview(_Case):
         events = self.events()
         report = assess_session(self.store, SID, self.store.load_meta(SID), events, load_capture_matrix())
         self.assertEqual((report.provider.provider, report.to_dict()["status"]), ("amp-export", "partial"))
-        review = build_report(self.store, [LinkedSession(SID, "explicit")], Threshold())
-        findings = {finding.name: finding for finding in review.findings}
+        findings = self.review()
         self.assertEqual(findings["validation"].status, "present")
         self.assertEqual(findings["stewardship"].facts["human_turns"], 1)
 
