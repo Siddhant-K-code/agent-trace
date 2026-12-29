@@ -124,16 +124,21 @@ done
   `master`, else the current one. The local branch is read when it has
   everything `origin`'s has, so fetch first.
 - One step is one commit on that branch: a squash, a direct commit, or a
-  merge with everything it brings. What happens inside a pull request is
-  before the merge and does not count.
+  merge with everything it brings. For a merge, the subjects of the commits in
+  it that changed the file are read too. In a merge that `git pull` made, the
+  shared branch is followed, not the local commits.
+- What happens inside a pull request is before the merge and does not count.
+  A rebase merge puts each commit on the branch, and only `--github-token`
+  shows that they are one pull request.
 - Lines are matched by text, so squash and rebase merges work. A commit holds
   a session's work when it adds at least half of the lines the session had
   written to that file and that were not in it yet, or three of them in a row.
-  Lines without a word, such as a lone brace, do not link a commit.
+  Lines without a word, such as a lone brace, do not link a commit. Lines that
+  were written before such a commit but are not in it are not looked for again.
 - Renamed files are followed. A change of spaces only leaves a line as
   written. A line moved to another place is rewritten.
 - A line that two sessions wrote belongs to the first. A line the session
-  itself replaced in a later commit is not counted.
+  itself took out again in a later commit is not counted.
 - With `--github-token`, the title and description of the pull requests that
   added or changed the lines are read, one request each.
 
@@ -147,6 +152,10 @@ done
 - `merged_lines` can be lower than `agent_written_lines`, which counts every
   write.
 - A fix in another file or that only adds lines is not found.
+- A write of a whole file counts every line that is new on the branch, also
+  the ones from an unmerged branch the session started from.
+- Work in a linked worktree inside the repository is found while git still
+  lists the worktree. After its removal such a session reads `not_merged`.
 - In a shallow clone, commits before the cut are missing, so sessions read
   `not_merged`.
 

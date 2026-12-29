@@ -1529,8 +1529,8 @@ def build_cognitive_debt_report(
         group_by = "repository"
     if group_by not in {"repository", "branch"}:
         raise CognitiveDebtInputError("grouping must be repository or branch")
-    if outcome_days < 0:
-        raise CognitiveDebtInputError("outcome days must be 0 or more")
+    if not 0 <= outcome_days <= 3650:
+        raise CognitiveDebtInputError("outcome days must be between 0 and 3650")
 
     try:
         metas = []
@@ -1984,6 +1984,7 @@ def cmd_cognitive_debt(args: argparse.Namespace) -> int:
         raise CognitiveDebtInputError("reporting window is invalid") from exc
     threshold = float(getattr(args, "threshold", 0.7))
     group_by = getattr(args, "by", "repository")
+    badge_only = getattr(args, "format", "text") == "badge" and not getattr(args, "json_output", "")
     try:
         report = build_cognitive_debt_report(
             store,
@@ -1996,7 +1997,8 @@ def cmd_cognitive_debt(args: argparse.Namespace) -> int:
                           or os.environ.get("AGENT_STRACE_GITHUB_TOKEN", "")),
             commits=getattr(args, "commits", "") or "",
             agent_trace_records=getattr(args, "agent_trace_records", "") or "",
-            outcome_days=getattr(args, "outcome_days", 0),
+            # The badge does not show outcomes.
+            outcome_days=0 if badge_only else getattr(args, "outcome_days", 0),
         )
     except CognitiveDebtSessionNotFoundError as exc:
         sys.stderr.write(f"{exc}\n")

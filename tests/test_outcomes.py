@@ -1,3 +1,4 @@
+import http.client
 import io
 import json
 import os
@@ -160,6 +161,8 @@ class TestOutcomeKinds(OutcomesCase):
             "Count the quantity\n\nFollow-up to #7.",
             "Count the quantity\n\nSee https://github.com/o/r/pull/7",
         )):
+            if not number:
+                self.git("remote", "add", "origin", "https://github.com/o/r.git")
             with self.subTest(message=message):
                 path = f"app{number}.py"
                 session_id = self.write(path=path, start=START + number * 100)
@@ -172,7 +175,7 @@ class TestOutcomeKinds(OutcomesCase):
         self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
         # "prefix", "#77" and another repository's "#7" are not fixes of #7.
         self.commit(
-            "refactor: rename the prefix (#8)\n\nLike #77 and other/repo#7.",
+            "refactor: rename the prefix (#8)\n\nLike #77, other/repo#7 and https://github.com/other/repo/pull/7.",
             START + DAY, {"app.py": self.changed(1, "    amount = Decimal(0)")},
         )
         self.assertOutcome(self.outcome(), "rewritten", 5, 1)
@@ -235,6 +238,40 @@ class TestOutcomeKinds(OutcomesCase):
         self.assertEqual(report.lines["merged_lines"], 0)
 
 
+class TestWhoseChange(OutcomesCase):
+    """Changes of a session's lines are its own only when it recorded them."""
+
+    def test_a_fix_that_adds_a_leftover_line_is_still_a_fix(self):
+        self.write()
+        # One line did not make it into the pull request.
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES[:4])})
+        self.commit("fix: wrong total (#9)", START + DAY, {
+            "app.py": _text([LINES[0], "    amount = 1", LINES[2], "        amount += 2", LINES[4]]),
+        })
+        self.assertOutcome(self.outcome(), "fixed", 4, 2, 2)
+
+    def test_a_fix_in_the_same_commit_as_new_work_of_the_session(self):
+        more = ["", "def count(items):", "    return len(items)", "", "print(count([]))"]
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            ("app.py", {"old_string": LINES[4], "new_string": "\n".join([LINES[4], *more])}, DAY),
+        )
+        self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: start at one, add count", START + DAY + 60, {
+            "app.py": self.changed(1, "    amount = 1") + _text(more),
+        })
+        self.assertOutcome(self.outcome(), "fixed", 10, 1, 1)
+
+    def test_lines_the_session_deleted_itself_do_not_count(self):
+        self.session(
+            ("app.py", {"content": _text([*LINES, "print(1)", "print(2)"])}, 1),
+            ("app.py", {"old_string": "print(1)\nprint(2)\n", "new_string": ""}, DAY),
+        )
+        self.commit("feat: total", START + 60, {"app.py": _text([*LINES, "print(1)", "print(2)"])})
+        self.commit("fix: drop prints", START + DAY + 60, {"app.py": _text(LINES)})
+        self.assertOutcome(self.outcome(), "untouched", 5)
+
+
 class TestReverts(OutcomesCase):
     def assertReverted(self, message, *, landed="feat: total (#7)", expected="reverted", when=DAY):
         self.write()
@@ -269,6 +306,27 @@ class TestReverts(OutcomesCase):
             'Revert "fix: other (#6)" (#8)\n\nThis reverts commit ' + "a" * 40 + ".",
             expected="rewritten",
         )
+
+    def test_a_revert_of_another_commit_in_the_same_merge(self):
+        self.write()
+        self.git("checkout", "-q", "-b", "work")
+        self.commit("total", START + 60, {"app.py": _text(LINES)})
+        other = self.commit("print", START + 120, {"app.py": _text([*LINES, "print(1)"])})
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "work", "-m", "Merge branch 'work'", when=START + 180)
+        self.commit(f"Take the print out\n\nThis reverts commit {other}.", START + DAY, {
+            "app.py": _text(LINES),
+        })
+        self.assertOutcome(self.outcome(), "untouched", 5)
+
+    def test_bringing_the_work_back_is_no_second_revert(self):
+        self.write()
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.commit('Revert "feat: total (#7)" (#8)', START + DAY, {"app.py": None})
+        self.commit('Revert "Revert "feat: total (#7)" (#8)" (#9)', START + 2 * DAY, {"app.py": _text(LINES)})
+        found = self.outcome()
+        self.assertOutcome(found, "reverted", 5, 5)
+        self.assertEqual([change["pull_request"] for change in found.changes], [8])
 
     def test_revert_branch_and_commit_inside_a_merge(self):
         for number, (branch, message) in enumerate((
@@ -402,7 +460,69 @@ class TestLinking(OutcomesCase):
         self.assertOutcome(self.outcome(), "fixed", 5, 1, 1)
 
 
+    def test_a_very_long_number_in_a_message_is_not_read(self):
+        long = "7" * 5000
+        self.write()
+        self.commit(f"feat: total (#{long})", START + 60, {"app.py": _text(LINES)})
+        self.commit(f"more (#8)\n\nSee #{long}", START + DAY, {"app.py": self.changed(1, "    amount = 1")})
+        found = self.outcome()
+        self.assertOutcome(found, "rewritten", 5, 1)
+        self.assertIsNone(found.merges[0]["pull_request"])
+
+    def test_a_renamed_file_takes_the_name_of_a_deleted_one(self):
+        self.session(
+            ("a.py", {"content": _text(LINES)}), ("b.py", {"content": "x = 1\ny = 2\nz = 3\n"}),
+        )
+        self.commit("feat: both", START + 60, {"a.py": _text(LINES), "b.py": "x = 1\ny = 2\nz = 3\n"})
+        self.commit("drop b", START + DAY, {"b.py": None})
+        self.commit("move a", START + 2 * DAY, {"a.py": None, "b.py": _text(LINES)})
+        self.commit("fix: one", START + 3 * DAY, {"b.py": self.changed(1, "    amount = 1")})
+        self.assertOutcome(self.outcome(), "fixed", 8, 4, 1)
+
+    def test_work_merged_after_the_branch_renamed_the_file(self):
+        self.commit("feat: total", START - 60, {"app.py": _text(LINES)})
+        self.git("checkout", "-q", "-b", "work")
+        added = ["", "print('one')", "print('two')", "print('three')"]
+        self.session(("app.py", {"old_string": LINES[4], "new_string": "\n".join([LINES[4], *added])}))
+        self.commit("prints", START + 60, {"app.py": _text([*LINES, *added])})
+        self.git("checkout", "-q", "main")
+        self.commit("move", START + 100, {"app.py": None, "lib/app.py": _text(LINES)})
+        self.git("merge", "-q", "--no-ff", "work", "-m", "Merge branch 'work'", when=START + DAY)
+        self.assertOutcome(self.outcome(), "untouched", 4)
+
+    def test_a_file_that_becomes_binary_is_rewritten(self):
+        self.write()
+        self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
+        self.commit("pack", START + DAY, {"app.py": "\0\1\2\n"})
+        self.assertOutcome(self.outcome(), "rewritten", 5, 5)
+
+
 class TestBranch(OutcomesCase):
+    def test_a_commit_with_an_old_clock_does_not_hide_the_history(self):
+        self.write()
+        self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: one", START + DAY, {"app.py": self.changed(1, "    amount = 1")})
+        self.commit("docs: old clock", START - 3000 * DAY, {"README.md": "old\n"})
+        self.commit("docs: more", START + 2 * DAY, {"README.md": "more\n"})
+        self.assertOutcome(self.outcome(), "fixed", 5, 1, 1)
+
+    def test_a_pull_merge_follows_the_shared_branch(self):
+        self.write()
+        base = self.git("rev-parse", "HEAD")
+        self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
+        shared = self.commit("fix: one", START + DAY, {"app.py": self.changed(1, "    amount = 1")})
+        self.git("reset", "-q", "--hard", base)
+        self.commit("docs: local", START + 2 * DAY, {"README.md": "local\n"})
+        self.git("merge", "-q", shared, "-m", "Merge branch 'main' of github.com:o/r", when=START + 3 * DAY)
+        self.assertOutcome(self.outcome(), "fixed", 5, 1, 1)
+
+    def test_a_linked_worktree_inside_the_repository(self):
+        tree = self.repo / ".claude" / "worktrees" / "one"
+        self.git("worktree", "add", "-q", "-b", "one", str(tree))
+        self.write(path=".claude/worktrees/one/app.py")
+        self.commit("feat: total", START + 60, {"app.py": _text(LINES)})
+        self.assertOutcome(self.outcome(), "untouched", 5)
+
     def test_a_removed_worktree_is_read_from_the_clone_with_the_same_remote(self):
         self.git("remote", "add", "origin", "https://github.com/o/r.git")
         self.write(cwd="/gone/checkout-1234")
@@ -508,6 +628,14 @@ class TestGitHub(OutcomesCase):
         }):
             self.assertOutcome(self.outcome(github_token="t"), "rewritten", 5, 5)
 
+    def test_commits_of_one_rebased_pull_request_are_before_the_merge(self):
+        later = self.commit("fix: review comments", START + 60, {"app.py": self.changed(1, "    amount = 1")})
+        self.assertOutcome(self.outcome(), "fixed", 5, 1, 1)
+        with self.answer({
+            self.landed: [self.pull(7, "Add totals")], later: [self.pull(7, "Add totals")],
+        }):
+            self.assertOutcome(self.outcome(github_token="t"), "untouched", 4)
+
     def test_only_commits_that_matter_are_asked_for(self):
         self.commit("feat: other", START + DAY, {"b.py": "x = 1\n"})
         with self.answer({}):
@@ -519,7 +647,7 @@ class TestGitHub(OutcomesCase):
 
     def test_a_failed_request_falls_back_to_git_with_one_warning(self):
         self.commit("fix: one", START + DAY, {"app.py": self.changed(1, "    amount = 1")})
-        with self.answer({self.landed: OSError("limit")}), patch("sys.stderr", io.StringIO()) as err:
+        with self.answer({self.landed: http.client.IncompleteRead(b"")}), patch("sys.stderr", io.StringIO()) as err:
             found = self.outcome(github_token="t")
         self.assertOutcome(found, "fixed", 5, 1, 1)
         self.assertEqual(err.getvalue().count("1 GitHub request(s) for pull request titles failed"), 1)
@@ -577,8 +705,21 @@ class TestOutput(OutcomesCase):
         without = run("--outcome-days", "0")
         self.assertIsNone(without["outcomes"])
         self.assertEqual({**run(), "outcomes": None}["coverage"], without["coverage"])
-        with self.assertRaisesRegex(CognitiveDebtInputError, "outcome days must be 0 or more"):
+        with self.assertRaisesRegex(CognitiveDebtInputError, "outcome days must be between 0 and 3650"):
             run("--outcome-days", "-1")
+        with self.assertRaises(CognitiveDebtInputError):
+            run("--outcome-days", "9" * 400)
+
+    def test_a_badge_does_not_follow_the_lines(self):
+        for flags, read in (([], False), (["--json-output", str(self.root / "debt.json")], True)):
+            with self.subTest(flags=flags):
+                args = build_parser().parse_args(["cognitive-debt", "--format", "badge", *flags])
+                args.trace_dir = str(self.store.base_dir)
+                with patch("sys.stdout", io.StringIO()), patch(
+                    "agent_trace.outcomes.OutcomeCollector", wraps=outcomes.OutcomeCollector,
+                ) as collector:
+                    self.assertEqual(cmd_cognitive_debt(args), 0)
+                self.assertEqual(collector.called, read)
 
 
 class TestHunks(unittest.TestCase):
@@ -592,8 +733,11 @@ class TestHunks(unittest.TestCase):
 
     def test_move(self):
         hunks = [_Hunk(0, 0, 1, ("new",)), _Hunk(3, 2, 4, ("x",)), _Hunk(6, 0, 7, ("y", "z"))]
-        self.assertEqual(_move([1, 2, 3, 4, 5, 6, 7], hunks), ([2, 3, 5, 6, 9], 2))
-        self.assertEqual(_move([], hunks), ([], 0))
+        lines = list(enumerate("abcdefg", 1))
+        self.assertEqual(
+            _move(lines, hunks), ([(2, "a"), (3, "b"), (5, "e"), (6, "f"), (9, "g")], ["c", "d"]),
+        )
+        self.assertEqual(_move([], hunks), ([], []))
 
 
 if __name__ == "__main__":

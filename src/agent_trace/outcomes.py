@@ -18,6 +18,7 @@ are read too. Commit messages and traces are untrusted input.
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import time
@@ -38,6 +39,7 @@ from .cognitive_debt import (
     _local_file_path,
     _path_from_event,
     _recorded_relative_path,
+    _remote_identities,
 )
 from .correlation import correlate_tool_events
 from .event_data import event_id_of, parent_id_of
@@ -66,22 +68,29 @@ _FIX_WORDS = re.compile(
     r"\b(?:(?:bug|hot)?-?fix(?:es|ed|ing)?|bugs?|regressions?)\b", re.IGNORECASE
 )
 # The title a revert quotes is not its own wording.
-_QUOTED_TITLE = re.compile(r'\bRevert ".*"')
-# The pull request a commit on the branch came from.
+_QUOTED_TITLE = re.compile(r'\b(?:Revert|Reapply) ".*"')
+# The pull request a commit on the branch came from. Messages are untrusted, so
+# a number has at most 10 digits: int() refuses a very long one.
 _OWN_NUMBER = (
-    re.compile(r"\AMerge pull request #(\d+) from "),
-    re.compile(r"\A[^\n]*\(#(\d+)\)[ \t]*(?:\n|\Z)"),
-    re.compile(r"^See merge request \S*!(\d+)[ \t]*$", re.MULTILINE),
+    re.compile(r"\AMerge pull request #(\d{1,10}) from "),
+    re.compile(r"\A[^\n]*\(#(\d{1,10})\)[ \t]*(?:\n|\Z)"),
+    re.compile(r"^See merge request \S*!(\d{1,10})[ \t]*$", re.MULTILINE),
 )
-_NAMED_NUMBER = re.compile(r"(?:(?<![\w/#!-])[#!]|/pull/|/merge_requests/)(\d+)\b")
+_NAMED_NUMBER = re.compile(r"(?<![\w/#!-])[#!](\d{1,10})\b")
+_NAMED_URL = re.compile(
+    r"https?://([\w.:-]+/[\w./-]+?)(?:/-)?/(?:pull|merge_requests)/(\d{1,10})\b", re.IGNORECASE
+)
 _REVERTED_COMMIT = re.compile(r"\bThis reverts commit ([0-9a-f]{7,64})\b", re.IGNORECASE)
 _REVERTED_NUMBER = (
     # GitHub's branch name for a revert, in the merge commit.
-    re.compile(r"\AMerge pull request #\d+ from [^\s/]+/revert-(\d+)-"),
-    re.compile(r"^Revert \".*\(#(\d+)\)\"", re.MULTILINE),
-    re.compile(r"^This reverts merge request \S*!(\d+)", re.MULTILINE),
+    re.compile(r"\AMerge pull request #\d+ from [^\s/]+/revert-(\d{1,10})-"),
+    # A revert of a revert brings the work back.
+    re.compile(r"^Revert \"(?!Revert \").*\(#(\d{1,10})\)\"", re.MULTILINE),
+    re.compile(r"^This reverts merge request \S*!(\d{1,10})\b", re.MULTILINE),
 )
-_REVERTS_LINK = re.compile(r"^Reverts (?:([\w.-]+/[\w.-]+))?#(\d+)", re.MULTILINE)
+# A pull that merged the shared branch into a local copy of it.
+_PULL_MERGE = re.compile(r"Merge (?:branch '([^']+)' of |remote-tracking branch 'origin/([^']+)')")
+_REVERTS_LINK = re.compile(r"^Reverts (?:([\w.-]+/[\w.-]+))?#(\d{1,10})\b", re.MULTILINE)
 
 
 class _HistoryError(Exception):
@@ -117,8 +126,8 @@ class _File:
 
     writes: list[tuple[float, _Change]] = field(default_factory=list)
     lines: Counter[str] = field(default_factory=Counter)
-    # Lines that are not looked for again: a step added them, or they were in
-    # the file before the session's first merge.
+    # What the session had here when a step last added its lines. The lines
+    # that did not make it into that step are not looked for again.
     settled: Counter[str] = field(default_factory=Counter)
     replayed: int = 0
 
@@ -142,10 +151,11 @@ class _Session:
     merges: list[_Merge] = field(default_factory=list)
 
 
-def _repository_path(checkout: _Checkout, toplevel: str, path: str) -> str:
-    """Return a recorded *path* relative to the repository, or "" when it is outside.
+def _repository_path(checkout: _Checkout, trees: Sequence[str], path: str) -> str:
+    """Return a recorded *path* relative to its working tree, or "" when it is in none.
 
-    The file may be gone by now, so nothing is looked up in the checkout.
+    *trees* are the repository's working trees. One can be inside another, so
+    the deepest one that holds the file counts. The file may be gone by now, so nothing is looked up in the checkout.
     """
     if checkout.fallback:
         return _recorded_relative_path(path, checkout.recorded_dir) or ""
@@ -153,19 +163,26 @@ def _repository_path(checkout: _Checkout, toplevel: str, path: str) -> str:
     if not local:
         return ""
     folder, name = os.path.split(os.path.join(os.path.abspath(checkout.cwd), local))
-    try:
-        relative = os.path.relpath(
-            os.path.join(os.path.realpath(folder), name), os.path.realpath(toplevel)
-        )
-    except ValueError:  # another Windows drive
-        return ""
-    if relative.split(os.sep)[0] == os.pardir or os.path.isabs(relative):
-        return ""
-    return relative.replace(os.sep, "/")
+    full = os.path.join(os.path.realpath(folder), name)
+    for tree in sorted(trees, key=len, reverse=True):
+        try:
+            relative = os.path.relpath(full, tree)
+        except ValueError:  # another Windows drive
+            continue
+        if relative.split(os.sep)[0] != os.pardir and not os.path.isabs(relative):
+            return relative.replace(os.sep, "/")
+    return ""
+
+
+def _working_trees(toplevel: str) -> list[str]:
+    """Return the working trees of the repository, this one included."""
+    listed = _git_line(toplevel, "worktree", "list", "--porcelain").split("\n")
+    trees = {toplevel, *(row.removeprefix("worktree ") for row in listed if row.startswith("worktree "))}
+    return [os.path.realpath(tree) for tree in trees]
 
 
 def _session_files(
-    checkout: _Checkout, toplevel: str, events: Sequence[TraceEvent],
+    checkout: _Checkout, trees: Sequence[str], events: Sequence[TraceEvent],
 ) -> dict[str, _File]:
     """Return the recorded writes of a session by repository path."""
     events = list(events)
@@ -191,7 +208,7 @@ def _session_files(
         for named, change in _event_changes(event):
             path = named or _path_from_event(event)
             if path not in paths:
-                paths[path] = _repository_path(checkout, toplevel, path) if path else ""
+                paths[path] = _repository_path(checkout, trees, path) if path else ""
             if paths[path]:
                 files.setdefault(paths[path], _File()).writes.append((when, change))
     for file in files.values():
@@ -232,9 +249,9 @@ class _Step:
     def text(self) -> str:
         return "\n".join((self.message, *self.merged.values(), self.title, self.description))
 
-    def reverts(self, other: _Step, repository: str) -> bool:
-        """Return True if this step says it reverts *other* or a commit it merged."""
-        commits = (other.commit, *other.merged)
+    def reverts(self, other: _Step, repository: str, *, inner: bool) -> bool:
+        """Return True if this step says it reverts *other*, or with *inner* a commit it merged."""
+        commits = (other.commit, *(other.merged if inner else ()))
         texts = (self.message, *self.merged.values(), self.title, self.description)
         for text in texts:
             for match in _REVERTED_COMMIT.finditer(text):
@@ -295,6 +312,7 @@ class _History:
         self.token = token
         github = _github_repo(cwd)
         self.github = "/".join(github) if github else ""
+        self.remotes = _remote_identities(cwd)
         ref, self.branch = _default_branch(cwd)
         self.steps = self._read(ref, since)
         self._hunks: dict[tuple[str, str, bool], list[_Hunk]] = {}
@@ -302,32 +320,22 @@ class _History:
         self._asked: set[str] = set()
 
     def _read(self, ref: str, since: float) -> list[_Step]:
-        raw = _git_bytes(
-            self.cwd, "-c", "log.showSignature=false", "log", "-z", "--no-color",
-            f"--since=@{max(0, int(since - _CLOCK_SLACK))}",
-            "--format=%H%x00%P%x00%ct%x00%B", ref, "--",
-        ).decode("utf-8", "replace")
-        fields = raw.split("\0")
-        commits: dict[str, tuple[list[str], float, str]] = {}
-        for commit, parents, when, message in zip(*(fields[at::4] for at in range(4))):
-            try:
-                commits[commit] = (parents.split(), float(when), message)
-            except ValueError:
-                raise _HistoryError from None
         tip = _git_line(self.cwd, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
-        chain: list[str] = []
-        while tip in commits:
-            chain.append(tip)
-            tip = commits[tip][0][0] if commits[tip][0] else ""
+        chain, base = self._chain(tip, since - _CLOCK_SLACK)
+        if not chain:
+            return []
+        commits = self._log("%B", tip, *([f"^{base}"] if base else []))
         # The oldest commit of a shallow clone is given every line older than it.
         shallow = _git_line(self.cwd, "rev-parse", "--is-shallow-repository") == "true"
         steps: list[_Step] = []
         seen: set[str] = set()
-        for commit in reversed(chain):
+        for commit, parent in reversed(chain):
+            if commit not in commits:
+                raise _HistoryError
             parents, when, message = commits[commit]
             seen.add(commit)
             merged: dict[str, str] = {}
-            queue = parents[1:]
+            queue = [other for other in parents if other != parent]
             while queue:
                 other = queue.pop()
                 if other in commits and other not in seen:
@@ -336,12 +344,52 @@ class _History:
                     queue.extend(commits[other][0])
             if not parents and shallow:
                 continue
-            step = _Step(commit, parents[0] if parents else "", when, message, merged)
+            step = _Step(commit, parent, when, message, merged)
             numbers = (pattern.search(message) for pattern in _OWN_NUMBER)
             step.number = next((int(match[1]) for match in numbers if match), None)
             steps.append(step)
         self._read_files(steps)
         return steps
+
+    def _log(self, message: str, *revisions: str) -> dict[str, tuple[list[str], float, str]]:
+        """Return the parents, time and *message* format of each commit in *revisions*."""
+        raw = _git_bytes(
+            self.cwd, "-c", "log.showSignature=false", "log", "-z", "--no-color",
+            f"--format=%H%x00%P%x00%ct%x00{message}", *revisions, "--",
+        ).decode("utf-8", "replace")
+        fields = raw.split("\0")
+        try:
+            return {
+                commit: (parents.split(), float(when), text)
+                for commit, parents, when, text in zip(*(fields[at::4] for at in range(4)))
+            }
+        except ValueError:
+            raise _HistoryError from None
+
+    def _chain(self, tip: str, since: float) -> tuple[list[tuple[str, str]], str]:
+        """Return the branch's own commits with their parent on it, newest first, and its base.
+
+        That is the first parent, except in a merge that a ``git pull`` made:
+        its first parent is the local commit, and the second the shared
+        branch. The chain ends with the oldest commit made since *since*. One
+        with a wrong clock does not cut it.
+        """
+        name = self.branch.removeprefix("origin/")
+        commits = self._log("%s", tip)
+        chain: list[tuple[str, str]] = []
+        end = 0
+        while tip in commits:
+            parents, when, subject = commits[tip]
+            parent = parents[0] if parents else ""
+            pulled = _PULL_MERGE.match(subject)
+            if len(parents) == 2 and pulled and (pulled[1] or pulled[2]) == name:
+                parent = parents[1]
+            chain.append((tip, parent))
+            if when >= since:
+                end = len(chain)
+            tip = parent
+        chain = chain[:end]
+        return chain, chain[-1][1] if chain else ""
 
     def _read_files(self, steps: Sequence[_Step]) -> None:
         """Read the files each step changed, in one git call."""
@@ -374,7 +422,7 @@ class _History:
             names = dict.fromkeys((step.files[path], path))
             self._hunks[key] = _parse_hunks(_git_bytes(
                 self.cwd, "--literal-pathspecs", "diff-tree", "-r", "-p", "-U0", "-M",
-                "--no-color", "--no-ext-diff", "--no-textconv", *(() if spaces else ("-w",)),
+                "--no-color", "--text", "--no-ext-diff", "--no-textconv", *(() if spaces else ("-w",)),
                 *sides, "--", *names,
             ).decode("utf-8", "replace"))
         return self._hunks[key]
@@ -412,7 +460,7 @@ class _History:
         self._asked.add(step.commit)
         try:
             found = _github_get(f"/repos/{self.github}/commits/{step.commit}/pulls", self.token)
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             return
         pulls = [
             pull for pull in (found if isinstance(found, list) else ())
@@ -461,14 +509,14 @@ def _default_branch(cwd: str) -> tuple[str, str]:
 class _Merge:
     """The lines of a session that one step added, and what became of them.
 
-    ``live`` maps the current path of each file to the line numbers that are
-    still as written, in order. A file stays when it has none left, because a
+    ``live`` maps the current path of each file to the lines that are still as
+    written, their numbers and texts in order, with the writes they come from. A file stays when it has none left, because a
     later commit can still say that it reverts the work.
     """
 
     step: _Step
     lines: int = 0
-    live: dict[str, list[int]] = field(default_factory=dict)
+    live: dict[str, tuple[_File, list[tuple[int, str]]]] = field(default_factory=dict)
     changes: list[_LineChange] = field(default_factory=list)
 
 
@@ -512,23 +560,27 @@ def _match(
     words = _words(found.values())
     if longest < _LINK_RUN and (not words or words * 2 < _words(wanted.elements())):
         return {}
-    file.settled = (file.settled | (before & file.lines)) + Counter(found.values())
+    file.settled |= file.lines
     return found
 
 
-def _move(numbers: Sequence[int], hunks: Sequence[_Hunk]) -> tuple[list[int], int]:
-    """Return the new numbers of the lines that *hunks* leave, and how many they change."""
-    kept: list[int] = []
+def _move(
+    lines: Sequence[tuple[int, str]], hunks: Sequence[_Hunk],
+) -> tuple[list[tuple[int, str]], list[str]]:
+    """Return the lines that *hunks* leave, with their new numbers, and the texts they change."""
+    kept: list[tuple[int, str]] = []
+    changed: list[str] = []
     at = shift = 0
     for hunk in hunks:
         # A hunk that removes nothing adds its lines after old_start.
         start = hunk.old_start if hunk.old_count else hunk.old_start + 1
-        end = bisect_left(numbers, start, at)
-        kept.extend(number + shift for number in numbers[at:end])
-        at = bisect_left(numbers, start + hunk.old_count, end)
+        end = bisect_left(lines, (start,), at)
+        kept.extend((number + shift, text) for number, text in lines[at:end])
+        at = bisect_left(lines, (start + hunk.old_count,), end)
+        changed.extend(text for _, text in lines[end:at])
         shift += len(hunk.added) - hunk.old_count
-    kept.extend(number + shift for number in numbers[at:])
-    return kept, len(numbers) - len(kept)
+    kept.extend((number + shift, text) for number, text in lines[at:])
+    return kept, changed
 
 
 def _new_paths(step: _Step) -> dict[str, str]:
@@ -541,9 +593,8 @@ def _new_paths(step: _Step) -> dict[str, str]:
     return paths
 
 
-def _add_merged(step: _Step, sessions: Sequence[_Session], history: _History) -> dict[int, set[str]]:
-    """Find the sessions whose lines *step* adds, and the files it adds them to."""
-    found: dict[int, set[str]] = {}
+def _add_merged(step: _Step, sessions: Sequence[_Session], history: _History) -> None:
+    """Give each session the lines of its own that *step* adds."""
     for new, old in step.files.items():
         taken: dict[int, str] = {}
         for session in sessions:
@@ -561,14 +612,12 @@ def _add_merged(step: _Step, sessions: Sequence[_Session], history: _History) ->
             if not lines:
                 continue
             taken.update(lines)
-            if id(session) not in found:
+            if not session.merges or session.merges[-1].step is not step:
                 session.merges.append(_Merge(step))
                 history.ask_github(step)
-            found.setdefault(id(session), set()).add(new)
             merge = session.merges[-1]
-            merge.live[new] = list(lines)
+            merge.live[new] = file, list(lines.items())
             merge.lines += len(lines)
-    return found
 
 
 def _is_fix(first: _Step, step: _Step, paths: Iterable[str], history: _History) -> bool:
@@ -576,42 +625,54 @@ def _is_fix(first: _Step, step: _Step, paths: Iterable[str], history: _History) 
     titles = "\n".join((step.headline, *(history.subjects(step, path) for path in paths)))
     if _FIX_WORDS.search(_QUOTED_TITLE.sub("", titles)):
         return True
-    return first.number not in (None, step.number) and any(
+    if first.number is None:
+        return False
+    return any(
         int(match[1]) == first.number for match in _NAMED_NUMBER.finditer(step.text)
+    ) or any(
+        int(match[2]) == first.number and match[1].lower() in history.remotes
+        for match in _NAMED_URL.finditer(step.text)
     )
 
 
-def _follow(
-    step: _Step, session: _Session, own: set[str], history: _History, days: float,
-) -> None:
+def _follow(step: _Step, session: _Session, history: _History, days: float) -> None:
     """Move the session's lines past *step*, and record the ones it changes."""
     moved = _new_paths(step)
+    for old, new in moved.items():
+        # The session may still merge work it did under the old name.
+        if old in session.files:
+            session.files.setdefault(new, session.files[old])
     for merge in session.merges:
         if merge.step is step:
             continue
         touched: list[str] = []
         changed = 0
-        live: dict[str, list[int]] = {}
-        for path, numbers in merge.live.items():
+        live: dict[str, tuple[_File, list[tuple[int, str]]]] = {}
+        for path, (file, lines) in merge.live.items():
             new = moved.get(path)
-            if new is None:
-                live[path] = numbers
-                continue
-            live[new], gone = _move(numbers, history.hunks(step, new, spaces=False))
-            if new in own:
-                # The session replaced these itself.
-                merge.lines -= gone
-                continue
-            touched.append(new)
-            changed += gone
+            if new is not None:
+                touched.append(new)
+                lines, gone = _move(lines, history.hunks(step, new, spaces=False))
+                file.replay(step.time + 1)
+                # The session took these out itself.
+                own = sum(1 for text in gone if not file.lines[text])
+                merge.lines -= own
+                changed += len(gone) - own
+            # A file can take the name of one that was deleted and has no lines left.
+            if lines or (new or path) not in live:
+                live[new or path] = file, lines
         merge.live = live
         if not touched:
             continue
         if changed:
             history.ask_github(step)
+            if merge.step.number is not None and step.number == merge.step.number:
+                # The same pull request, merged as more than one commit.
+                merge.lines -= changed
+                continue
         age = step.time - merge.step.time
         in_time = age <= days * _DAY
-        if step.reverts(merge.step, history.github.lower()):
+        if step.reverts(merge.step, history.github.lower(), inner=changed > 0):
             kind = REVERTED
         elif changed and in_time:
             kind = FIXED if _is_fix(merge.step, step, touched, history) else REWRITTEN
@@ -757,7 +818,7 @@ class OutcomeCollector:
                 session_id, UNKNOWN, "the session's repository is not available"
             )
             return
-        files = _session_files(checkout, toplevel, events)
+        files = _session_files(checkout, _working_trees(toplevel), events)
         if not files:
             self._results[session_id] = SessionOutcome(
                 session_id, UNKNOWN, "no recorded write holds the text of a file in the repository"
@@ -788,9 +849,9 @@ class OutcomeCollector:
         try:
             history = _History(toplevel, first_write(sessions[0]), token)
             for step in history.steps:
-                own = _add_merged(step, sessions, history)
+                _add_merged(step, sessions, history)
                 for session in sessions:
-                    _follow(step, session, own.get(id(session), set()), history, self.days)
+                    _follow(step, session, history, self.days)
         except _HistoryError:
             return [
                 SessionOutcome(session.session_id, UNKNOWN, "git history could not be read")
@@ -800,7 +861,7 @@ class OutcomeCollector:
 
 
 def _failed_requests(responses: Mapping[str, Any]) -> int:
-    return sum(isinstance(value, (OSError, ValueError)) for value in responses.values())
+    return sum(isinstance(value, Exception) for value in responses.values())
 
 
 # ---------------------------------------------------------------------------
