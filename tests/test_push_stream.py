@@ -964,29 +964,46 @@ class TestCollectorRoundTrip(StreamCase):
         self.assertEqual((entry["streamed_count"], entry["confirmed_bytes"]), (4, 1))
         out, requests = run()
         self.assertEqual(requests, [])
-        # A local line: the session is looked at again, and is a failure now.
-        # The collector holds 4 lines this machine never had, so no body of
-        # this run or the next claims a chain result, and the dry run shows none.
+        # Each of those reads had no seq in it, of a session the collector
+        # stores as the metadata tier, with nothing posted: the count is exact.
+        self.assertEqual(self.ledger_entry(session_id)["streamed_exact"], 4)
+        # A local line: the session is looked at again. The collector holds 4
+        # lines this machine never had, so no body claims a chain result, and
+        # the dry run shows none.
         self.record_locally(session_id, events=("user-prompt",))
         code, out = self.push("--dry-run", "--show")
         self.assertEqual(code, 0, out)
         self.assertIn("POST /sessions", out)
         self.assertNotIn("local_chain_ok", out)
-        for _run in range(2):
-            before, posted = len(self.collector.requests), len(self.collector.received)
-            code, out = self.push()
-            self.assertEqual(code, 1, out)
-            self.assertGreater(len(self.collector.requests), before)
-            bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:]
-                      if path == "/sessions"]
-            self.assertEqual(len(bodies), 2)
-            self.assertEqual([body for body in bodies if "local_chain_ok" in body], [])
-            # The blank line keeps its number, so the local line has seq 2.
-            self.assertIn(f"  {session_id}  not uploaded: the collector has 5 events up to seq 2", out)
-            entry = self.ledger_entry(session_id)
-            # The streamed lines explain the counts, so the entry keeps them.
-            self.assertEqual((entry["status"], entry["error"], entry["streamed_count"]),
-                             ("sending", "count_mismatch", 4))
+        before, posted = len(self.collector.requests), len(self.collector.received)
+        code, out = self.push()
+        # The collector has the local line and those 4, and no more: the run
+        # settles the session by exact count, with the requests any run that
+        # sends a line makes.
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.collector.requests[before:], [
+            ("POST", "/sessions"), ("GET", f"/sessions/{session_id}"), ("POST", "/events"),
+            ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:]
+                  if path == "/sessions"]
+        self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (2, []))
+        self.assertIn(f"  {session_id}  settled by exact count: 1 event confirmed (1 sent in this run), "
+                      "next to the 4 events without seq the hooks streamed\n", out)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 settled by exact count.\n", out)
+        entry = self.ledger_entry(session_id)
+        # The blank line keeps its number, so the local line has seq 2.
+        self.assertEqual({name: entry.get(name) for name in (
+            "status", "confirmed_seq", "confirmed_count", "streamed_count", "streamed_exact", "settled", "error")},
+            {"status": "uploaded", "confirmed_seq": 2, "confirmed_count": 1, "streamed_count": 4,
+             "streamed_exact": 4, "settled": "exact_count", "error": None})
+        # Then it is up to date: no request, in a run or a dry run.
+        out, requests = run()
+        self.assertEqual(requests, [])
+        self.assertIn("Done: 0 uploaded, 1 up to date, 0 not uploaded.\n", out)
+        out, requests = run("--dry-run")
+        self.assertEqual(requests, [])
+        self.assertIn("Up to date: 1 session.\n", out)
+        self.assertNotIn("Streamed, not confirmable", out)
 
     def test_a_failed_run_keeps_what_an_earlier_one_found_streamed(self):
         session_id = "streamthenfail01"
@@ -1130,36 +1147,246 @@ class TestCollectorRoundTrip(StreamCase):
         bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
         self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (6, []))
 
-    def test_a_session_streamed_then_recorded_claims_no_chain_result_from_its_first_push(self):
+    def settled_fields(self, session_id: str) -> dict:
+        entry = self.ledger_entry(session_id)
+        return {name: entry.get(name) for name in (
+            "status", "error", "confirmed_seq", "confirmed_count", "streamed_count", "streamed_exact", "settled")}
+
+    def stream_then_record_and_settle(self, session_id: str) -> int:
+        """Stream two lines, record one here with no push in between, and push: the run settles.
+
+        Returns the index in collector.received before that push.
+        """
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.record_locally(session_id, events=("user-prompt",))
+        self.login_for(session_id)
+        posted = len(self.collector.received)
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.settled_fields(session_id), {
+            "status": "uploaded", "error": None, "confirmed_seq": 1, "confirmed_count": 1,
+            "streamed_count": 2, "streamed_exact": 2, "settled": "exact_count"})
+        return posted
+
+    def test_a_session_streamed_then_recorded_settles_by_exact_count_and_claims_no_chain_result(self):
         # The hooks streamed, then one ran without AGENT_STRACE_ENDPOINT, with
         # no push in between, so the ledger has no entry. push reads the counts
         # first, finds the streamed lines, and leaves local_chain_ok out of
-        # every body, the first one too.
+        # every body, the first one too. No event there has a seq, the
+        # collector stores the session as the metadata tier, and no push posted
+        # it, so the count is exact: with the local line and those lines, and
+        # no more, the session is settled.
         session_id = "mixedfirstpush01"
         self.stream(session_id, ("session-start", "user-prompt"))
         self.record_locally(session_id, events=("user-prompt",))
         self.login_for(session_id)
         before, posted = len(self.collector.requests), len(self.collector.received)
         code, out = self.push()
-        self.assertEqual(code, 1, out)
+        self.assertEqual(code, 0, out)
         # The counts read first also show the collector reports them, so no
         # other GET comes before the batch.
         self.assertEqual(self.collector.requests[before:], [
             ("GET", f"/sessions/{session_id}"), ("POST", "/sessions"), ("POST", "/events"),
             ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
-        self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 1, "
-                      "and this machine has 1 up to seq 1\n", out)
-        entry = self.ledger_entry(session_id)
-        self.assertEqual((entry["error"], entry["streamed_count"]), ("count_mismatch", 2))
-        # A line streamed since: counts the streamed lines explain raise the
-        # count recorded to the events beyond the file's.
+        self.assertIn(f"  {session_id}  settled by exact count: 1 event confirmed (1 sent in this run), "
+                      "next to the 2 events without seq the hooks streamed\n", out)
+        self.assertIn("Done: 0 uploaded, 0 up to date, 0 not uploaded, 1 settled by exact count.\n", out)
+        self.assertEqual(self.settled_fields(session_id), {
+            "status": "uploaded", "error": None, "confirmed_seq": 1, "confirmed_count": 1,
+            "streamed_count": 2, "streamed_exact": 2, "settled": "exact_count"})
+        self.assertEqual(self.stored(session_id), (3, 1))
+        # Unchanged, it sends nothing more.
+        before = len(self.collector.requests)
+        code, out = self.push()
+        self.assertEqual((code, self.collector.requests[before:]), (0, []), out)
+        self.assertIn("Done: 0 uploaded, 1 up to date, 0 not uploaded.\n", out)
+        # A line streamed since, and one recorded here: the count is no longer
+        # exact. Counts the streamed lines explain raise the count recorded to
+        # the events beyond the file's, and each run fails, as for any session
+        # with lines here and streamed lines it cannot count exactly.
         self.stream(session_id, ("stop",), 2)
+        self.record_locally(session_id, events=("stop",))
+        for _run in range(2):
+            code, out = self.push()
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"  {session_id}  not uploaded: the collector has 5 events up to seq 2, "
+                          "and this machine has 2 up to seq 2\n", out)
+            self.assertEqual(self.settled_fields(session_id), {
+                "status": "sending", "error": "count_mismatch", "confirmed_seq": 1, "confirmed_count": 1,
+                "streamed_count": 3, "streamed_exact": None, "settled": None})
+        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
+        self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (6, []))
+
+    def test_a_settled_session_with_new_lines_here_settles_again(self):
+        session_id = "settledgrows0001"
+        posted = self.stream_then_record_and_settle(session_id)
+        self.record_locally(session_id, events=("stop",))
+        before = len(self.collector.requests)
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        # No counts read first: the entry has the streamed count. These are
+        # the requests of any run that sends a confirmed session's new line.
+        self.assertEqual(self.collector.requests[before:], [
+            ("POST", "/sessions"), ("GET", f"/sessions/{session_id}"), ("POST", "/events"),
+            ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+        self.assertIn(f"  {session_id}  settled by exact count: 2 events confirmed (1 sent in this run), "
+                      "next to the 2 events without seq the hooks streamed\n", out)
+        self.assertEqual(self.settled_fields(session_id), {
+            "status": "uploaded", "error": None, "confirmed_seq": 2, "confirmed_count": 2,
+            "streamed_count": 2, "streamed_exact": 2, "settled": "exact_count"})
+        # New metadata alone: a body and the counts, as for an uploaded session.
+        self.edit_meta(session_id, ended_at=NOW + 60)
+        before = len(self.collector.requests)
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.collector.requests[before:], [
+            ("POST", "/sessions"), ("GET", f"/sessions/{session_id}")])
+        self.assertIn(f"  {session_id}  settled by exact count: 2 events confirmed (0 sent in this run)", out)
+        self.assertEqual(self.chain_claims(posted), (5, []))
+
+    def test_lines_streamed_in_the_run_that_would_settle_keep_it_failing(self):
+        # The count read first is exact, but a hook streams a line while the
+        # run sends the local one: the collector has one event more than
+        # those, so nothing settles, as before.
+        session_id = "streamduring0001"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.record_locally(session_id, events=("user-prompt",))
+        self.login_for(session_id)
+        real = push.Uploader.post_events
+
+        def post_events(uploader, sid, lines, attempt=1):
+            real(uploader, sid, lines, attempt)
+            self.stream(session_id, ("stop",), 2)
+
+        with mock.patch.object(push.Uploader, "post_events", post_events):
+            code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 4 events up to seq 1, "
+                      "and this machine has 1 up to seq 1\n", out)
+        self.assertEqual(self.settled_fields(session_id), {
+            "status": "sending", "error": "count_mismatch", "confirmed_seq": 0, "confirmed_count": 0,
+            "streamed_count": 3, "streamed_exact": None, "settled": None})
+        # Later runs read no counts first, so no count is exact again.
         code, out = self.push()
         self.assertEqual(code, 1, out)
         self.assertIn(f"  {session_id}  not uploaded: the collector has 4 events up to seq 1", out)
-        self.assertEqual(self.ledger_entry(session_id)["streamed_count"], 3)
-        bodies = [json.loads(body) for _method, path, body in self.collector.received[posted:] if path == "/sessions"]
-        self.assertEqual((len(bodies), [body for body in bodies if "local_chain_ok" in body]), (4, []))
+
+    def test_streamed_lines_of_a_session_not_stored_as_the_metadata_tier_settle_nothing(self):
+        # Hooks without --metadata-only send the session as recorded, with no
+        # upload_tier: those lines may hold content, so no count of them
+        # confirms the lines here.
+        session_id = "rawthenlocal0001"
+        for step, event in enumerate(("session-start", "user-prompt")):
+            self.hook([event], payload("claude", event, session_id, self.cwd, step))
+        self.assertNotIn("upload_tier", json.loads(self.collector.get(f"/sessions/{session_id}")))
+        self.record_locally(session_id, events=("stop",))
+        self.login_for(session_id)
+        for _run in range(2):
+            code, out = self.push()
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 1", out)
+            self.assertEqual(self.settled_fields(session_id)["settled"], None)
+            self.assertNotIn("streamed_exact", self.ledger_entry(session_id))
+
+    def test_a_session_streamed_without_metadata_only_gets_no_exact_count(self):
+        # With no line here, it is streamed, as before, but its count is not
+        # exact: a line recorded here later settles nothing.
+        session_id = "rawstreamonly001"
+        for step, event in enumerate(("session-start", "user-prompt")):
+            self.hook([event], payload("claude", event, session_id, self.cwd, step))
+        self.login_for(session_id)
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"  {session_id}  streamed, not confirmable", out)
+        self.assertEqual(self.settled_fields(session_id)["streamed_count"], 2)
+        self.assertNotIn("streamed_exact", self.ledger_entry(session_id))
+        self.record_locally(session_id, events=("stop",))
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 1", out)
+
+    def test_a_session_a_failed_run_posted_settles_nothing(self):
+        # The run that read the counts first failed after it posted the
+        # session: a receiver that sets the fields an update sends now has
+        # push's upload_tier, so the next runs count nothing exactly.
+        session_id = "failedposted0001"
+        self.stream(session_id, ("session-start", "user-prompt"))
+        self.record_locally(session_id, events=("user-prompt",))
+        self.login_for(session_id)
+        failed = push._SessionFailed("http_500", "the collector answered HTTP 500")
+        with mock.patch.object(push.Uploader, "post_events", side_effect=failed):
+            self.assertEqual(self.push()[0], 1)
+        self.assertEqual(self.settled_fields(session_id)["streamed_count"], 2)
+        for _run in range(2):
+            code, out = self.push()
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 1", out)
+            self.assertNotIn("streamed_exact", self.ledger_entry(session_id))
+
+    def test_entries_a_push_without_the_exact_count_wrote_settle_nothing(self):
+        # A push that does not know streamed_exact writes a failed run's
+        # entry from the one it read, as sending, and an uploaded streamed
+        # one anew, without it. Neither counts the streamed lines exactly.
+        for session_id, rewrite in (
+            ("oldsending000001", lambda entry: entry.update(status="sending", error="count_mismatch")),
+            ("olduploaded00001", lambda entry: entry.pop("streamed_exact")),
+            ("oldnomatch000001", lambda entry: entry.update(streamed_count=entry["streamed_count"] - 1)),
+        ):
+            with self.subTest(session_id=session_id):
+                # A store of its own, so each run sends this session alone.
+                self.traces = self.root / f"traces-{session_id}"
+                os.environ["AGENT_TRACE_DIR"] = str(self.traces)
+                self.stream(session_id, ("session-start", "user-prompt"))
+                self.login_for(session_id)
+                self.assertEqual(self.push()[0], 0)
+                path = self.traces / push.LEDGER_FILE
+                ledger = json.loads(path.read_text(encoding="utf-8"))
+                entry = ledger["endpoints"][self.collector.url]["sessions"][session_id]
+                self.assertEqual(entry["streamed_exact"], 2)
+                rewrite(entry)
+                path.write_text(json.dumps(ledger), encoding="utf-8")
+                self.record_locally(session_id, events=("user-prompt",))
+                posted = len(self.collector.received)
+                code, out = self.push()
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 1", out)
+                self.assertNotIn("streamed_exact", self.ledger_entry(session_id))
+                self.assertEqual(self.chain_claims(posted), (2, []))
+
+    def test_a_settled_entry_a_push_without_the_exact_count_wrote_settles_nothing(self):
+        # Such a push fails a settled session that gains a line, and keeps
+        # the entry's fields on a sending entry: this push then counts
+        # nothing exactly, and leaves local_chain_ok out.
+        session_id = "settledoldfail01"
+        posted = self.stream_then_record_and_settle(session_id)
+        path = self.traces / push.LEDGER_FILE
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        ledger["endpoints"][self.collector.url]["sessions"][session_id].update(
+            status="sending", error="count_mismatch")
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+        self.record_locally(session_id, events=("stop",))
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 4 events up to seq 2, "
+                      "and this machine has 2 up to seq 2\n", out)
+        self.assertEqual(self.settled_fields(session_id), {
+            "status": "sending", "error": "count_mismatch", "confirmed_seq": 1, "confirmed_count": 1,
+            "streamed_count": 2, "streamed_exact": None, "settled": None})
+        self.assertEqual(self.chain_claims(posted), (4, []))
+
+    def test_a_settled_session_that_lost_a_streamed_line_is_not_settled_again(self):
+        session_id = "settledlost00001"
+        self.stream_then_record_and_settle(session_id)
+        events = self.collector.storage / session_id / "events.ndjson"
+        lines = events.read_bytes().splitlines(keepends=True)
+        streamed = [n for n, line in enumerate(lines) if "seq" not in json.loads(line)]
+        events.write_bytes(b"".join(line for n, line in enumerate(lines) if n != streamed[0]))
+        self.record_locally(session_id, events=("stop",))
+        code, out = self.push()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"  {session_id}  not uploaded: the collector has 3 events up to seq 2, "
+                      "and this machine has 2 up to seq 2\n", out)
+        self.assertEqual(self.settled_fields(session_id)["settled"], None)
 
     def test_a_failure_after_the_counts_read_first_keeps_what_they_showed(self):
         session_id = "mixedfirstfail01"
