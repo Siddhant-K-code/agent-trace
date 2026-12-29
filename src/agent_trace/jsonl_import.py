@@ -307,7 +307,7 @@ def cmd_import(args: argparse.Namespace) -> int:
 
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
-    extra = transcript_summary(events)
+    extra = transcript_summary(events) or amp_summary(events)
     if extra:
         counts = f"  {meta.tool_calls} tool calls, {meta.total_tokens} tokens\n"
     else:
@@ -321,7 +321,7 @@ def cmd_import(args: argparse.Namespace) -> int:
         f"Imported session {session_id}\n"
         f"{counts}"
         f"  {len(events)} events\n"
-        f"{extra or import_summary(events) or claude_action_summary(events) or amp_summary(events)}"
+        f"{extra or import_summary(events) or claude_action_summary(events)}"
         f"  Replay with: agent-strace replay {session_id}\n"
     )
     return 0

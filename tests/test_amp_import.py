@@ -21,6 +21,7 @@ try:
 except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
+from agent_trace.agent_transcript_import import TranscriptImportError
 from agent_trace.health import assess_session, load_capture_matrix
 from agent_trace.jsonl_import import NotClaudeTranscript, cmd_import, import_jsonl
 from agent_trace.models import EventType
@@ -30,7 +31,6 @@ from agent_trace.validation import validate_trace_directory
 
 FIXTURE = Path(__file__).parent / "fixtures" / "amp_export" / "thread.json"
 THREAD = "T-01a2ffff-0000-7000-8000-000000000001"
-SID = THREAD[:16]
 _TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 
@@ -55,21 +55,21 @@ class _Case(unittest.TestCase):
         self.say("assistant", {"type": "tool_use", "id": call_id, "name": name, "input": arguments, **extra})
         self.say("user", {"type": "tool_result", "toolUseID": call_id, "run": run})
 
-    def write(self, indent=2):
+    def write(self, indent=2, thread=THREAD, cwd="file:///home/user/repo", encoding="utf-8"):
         path = self.root / "thread.json"
         path.write_text(json.dumps({
-            "v": 1, "id": THREAD, "created": 1797760800000, "messages": self.messages,
+            "v": 1, "id": thread, "created": 1797760800000, "messages": self.messages,
             "meta": {"threadModel": {"model": "anthropic/claude-x"}},
-            "env": {"initial": {"workingDirectory": "file:///home/user/repo", "platform": {"clientVersion": "0.0.1"}}},
-        }, indent=indent), encoding="utf-8")
+            "env": {"initial": {"workingDirectory": cwd, "platform": {"clientVersion": "0.0.1"}}},
+        }, indent=indent), encoding=encoding)
         return path
 
-    def events(self, indent=2):
-        self.assertEqual(import_jsonl(self.write(indent), self.store), SID)
-        return self.store.load_events(SID)
+    def events(self, indent=2, **fields):
+        self.assertEqual(import_jsonl(self.write(indent, **fields), self.store), THREAD)
+        return self.store.load_events(THREAD)
 
     def review(self):
-        report = build_report(self.store, [LinkedSession(SID, "explicit")], Threshold())
+        report = build_report(self.store, [LinkedSession(THREAD, "explicit")], Threshold())
         return {finding.name: finding for finding in report.findings}
 
     def outcomes(self):
@@ -117,9 +117,9 @@ class TestImport(_Case):
                     [(c["tool_name"], c["source_tool"], c["arguments"]["file_path"]) for c in calls],
                     [("Edit", "edit_file", "/home/user/repo/a.py"), ("Write", "create_file", "/home/user/repo/b.py")])
                 self.assertNotIn("secret plan", " ".join(e.to_json() for e in events))
-                meta = self.store.load_meta(SID)
+                meta = self.store.load_meta(THREAD)
                 self.assertEqual((meta.conversation_id, meta.tool_calls, meta.total_tokens), (THREAD, 2, 482))
-                self.assertEqual(validate_trace_directory(self.store.base_dir / SID).findings, ())
+                self.assertEqual(validate_trace_directory(self.store.base_dir / THREAD).findings, ())
 
     def test_exit_codes(self):
         mac = "Mirrored 1 changed and 0 removed files (9 total) to /Users/runner/workspace/repo.\n"
@@ -154,7 +154,7 @@ class TestImport(_Case):
         *pending, rejected = self.outcomes()
         self.assertEqual([(e.event_type, e.data.get("success")) for e in pending], [(EventType.TOOL_RESULT, None)] * 5)
         self.assertEqual((rejected.event_type, rejected.data["error_type"]), (EventType.ERROR, "rejected-by-user"))
-        self.assertEqual(self.store.load_meta(SID).errors, 1)
+        self.assertEqual(self.store.load_meta(THREAD).errors, 1)
         self.assertEqual([run["outcome"] for run in self.review()["validation"].facts["runs"]],
                          ["unknown"] * 4 + ["failed"])
 
@@ -169,7 +169,7 @@ class TestImport(_Case):
         self.assertIn("found", task.data["result"])
         self.assertEqual((search.event_type, search.data["error"]), (EventType.ERROR, "no credits"))
         self.assertEqual((ask.data["error"], ask.data["error_type"]), ("dismissed", "cancelled"))
-        self.assertEqual(self.store.load_events(SID)[-1].data["skipped_records"], {
+        self.assertEqual(self.store.load_events(THREAD)[-1].data["skipped_records"], {
             "call inside code_exec (no result in the export)": 2,
             "subagent (its steps are not in the export)": 1})
 
@@ -198,10 +198,74 @@ class TestImport(_Case):
                     import_jsonl(path, self.store)
         self.assertEqual(self.store.list_sessions(), [])
 
+    def test_a_byte_order_mark_is_skipped(self):
+        for indent in (2, None):
+            with self.subTest(indent=indent):
+                self.store = TraceStore(self.root / f"traces-{indent}")
+                self.events(indent, encoding="utf-8-sig")
+
+    def test_only_one_thread_per_file(self):
+        self.say("user", {"type": "text", "text": "hi"})
+        path = self.write(indent=None)
+        line = path.read_text(encoding="utf-8")
+        path.write_text(f"{line}\n{line}\n", encoding="utf-8")
+        with self.assertRaisesRegex(TranscriptImportError, "more than one Amp thread"):
+            import_jsonl(path, self.store)
+        path.write_text(f"{line}\n\n", encoding="utf-8")
+        self.assertEqual(import_jsonl(path, self.store), THREAD)
+
+    def test_only_claude_code_sessions_when_asked(self):
+        with self.assertRaises(NotClaudeTranscript):
+            import_jsonl(self.write(), self.store, agent_transcripts=False)
+
+    def test_the_working_directory_is_a_decoded_local_path(self):
+        cases = {
+            "file:///Users/me/My%20Project": "/Users/me/My Project",
+            "file://localhost/home/user/r%C3%A9po": "/home/user/r\u00e9po",
+            "file:///c%3A/work/repo": "c:/work/repo",
+            "file://host/share/repo": None,
+            "ssh://host/home/user/repo": None,
+            "file://[": None,
+        }
+        for number, (uri, cwd) in enumerate(cases.items()):
+            with self.subTest(uri=uri):
+                self.store = TraceStore(self.root / f"traces-{number}")
+                self.assertEqual(self.events(cwd=uri)[0].data.get("cwd"), cwd)
+
+    def test_threads_created_in_the_same_millisecond_stay_apart(self):
+        other = THREAD[:-1] + "2"
+        self.assertEqual([import_jsonl(self.write(thread=t), self.store) for t in (THREAD, other)], [THREAD, other])
+        self.assertEqual(len(self.store.list_sessions()), 2)
+
+    def test_an_unsafe_thread_id_is_refused(self):
+        for tail in ("\x1b[31m", "x" * 300):
+            with self.subTest(tail=tail[:5]), self.assertRaisesRegex(TranscriptImportError, "no usable thread ID"):
+                import_jsonl(self.write(thread=THREAD + tail), self.store)
+        self.assertEqual(self.store.list_sessions(), [])
+
+    def test_a_message_that_nests_too_deeply_is_skipped(self):
+        deep = {}
+        for _ in range(70):
+            deep = {"a": deep}
+        self.say("user", {"type": "text", "text": "hi"})
+        self.say("assistant", {"type": "tool_use", "id": "TU-deep", "name": "f", "input": deep})
+        events = self.events()
+        self.assertEqual([e.event_type for e in events[1:-1]], [EventType.USER_PROMPT])
+        self.assertEqual(events[-1].data["skipped_records"], {"message (nests too deeply)": 1})
+
     def test_cli_says_what_it_skipped_and_writes_once(self):
         self.say("user", {"type": "text", "text": "hi"}, meta={"fromAutomation": True})
+        self.say("user", {"type": "\x1b[2Jimage"})
+        self.messages[1]["createdAt"] = "2026-12-20T09:00:00.000Z"
+        self.say("assistant", {"type": "text", "text": "ok"})
+        self.messages[2]["createdAt"] = "2026-12-20T09:00:00.000Z"
         path = str(self.write())
-        for expected in ("Skipped 1 records not imported: message (automation) 1", "already imported"):
+        for expected in (
+            "  0 tool calls, 0 tokens\n  3 events\n  0 model calls with recorded token usage\n"
+            "  1 event was recorded out of time order and kept in file order (source_timestamp)\n"
+            "  Skipped 2 records not imported: \\x1b[2Jimage 1, message (automation) 1\n",
+            "already imported",
+        ):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 self.assertEqual(cmd_import(argparse.Namespace(
@@ -214,7 +278,7 @@ class TestHealthAndReview(_Case):
         self.say("user", {"type": "text", "text": "Test it."})
         self.call("shell_command", {"command": "go test ./..."}, _done({"output": "ok", "exitCode": 0}))
         events = self.events()
-        report = assess_session(self.store, SID, self.store.load_meta(SID), events, load_capture_matrix())
+        report = assess_session(self.store, THREAD, self.store.load_meta(THREAD), events, load_capture_matrix())
         self.assertEqual((report.provider.provider, report.to_dict()["status"]), ("amp-export", "partial"))
         findings = self.review()
         self.assertEqual(findings["validation"].status, "present")

@@ -1112,16 +1112,16 @@ def discover_transcripts(copilot_dir: str | None, codex_dir: str | None) -> list
     return found
 
 
-def import_summary(events: list[TraceEvent]) -> str:
-    """Return the extra lines ``agent-strace import`` prints for a transcript import.
+def import_summary(
+    events: list[TraceEvent], modes: tuple[str, ...] = (COPILOT_IMPORT_MODE, CODEX_IMPORT_MODE),
+) -> str:
+    """Return the extra lines ``agent-strace import`` prints for a session imported in ``modes``.
 
     Empty for any other session.
     """
     if not events or events[0].event_type != EventType.SESSION_START:
         return ""
-    if not isinstance(events[0].data, dict) or events[0].data.get("mode") not in (
-        COPILOT_IMPORT_MODE, CODEX_IMPORT_MODE,
-    ):
+    if not isinstance(events[0].data, dict) or events[0].data.get("mode") not in modes:
         return ""
     end = next(
         (event for event in reversed(events) if event.event_type == EventType.SESSION_END),

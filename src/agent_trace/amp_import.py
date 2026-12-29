@@ -28,6 +28,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from .agent_transcript_import import (
     TranscriptImportError,
@@ -36,7 +37,8 @@ from .agent_transcript_import import (
     _first_time,
     _parts_text,
 )
-from .aw_session_import import _native_usage, import_summary_for, normalize_usage
+from .agent_transcript_import import import_summary as transcript_summary
+from .aw_session_import import _native_usage, normalize_usage
 from .jsonl_import import _log_lines, _resolve, _too_deep, _usable_session_id
 from .models import EventType, TraceEvent
 from .store import TraceStore
@@ -67,10 +69,12 @@ def sniff_amp_export(path: str | Path) -> dict[str, Any] | None:
     """Return the thread in ``path`` if it is an Amp export, else ``None``.
 
     Only a file whose first line opens an object without closing it, or is a
-    whole thread, is parsed, so a JSON Lines log costs one line.
+    whole thread, is parsed, so a JSON Lines log costs one line. More lines
+    after a whole thread raise :class:`TranscriptImportError`.
     """
     path = _resolve(path)
-    first = next((line.strip() for line in _log_lines(path) if line.strip()), "").lstrip("\ufeff")
+    lines = (line.strip() for line in _log_lines(path) if line.strip())
+    first = next(lines, "").lstrip("\ufeff")
     if first != "{" and not ('"messages"' in first and first.startswith("{")):
         return None
     try:
@@ -82,7 +86,21 @@ def sniff_amp_export(path: str | Path) -> dict[str, Any] | None:
         or not isinstance(thread.get("messages"), list)
     ):
         return None
+    if first != "{" and next(lines, None) is not None:
+        raise TranscriptImportError("the file holds more than one Amp thread; export each to its own file")
     return thread
+
+
+def _local_path(uri: str) -> str:
+    """Return the path a ``file:`` URI names on this machine, or "" for any other URI."""
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return ""
+    if parts.scheme != "file" or parts.netloc not in ("", "localhost"):
+        return ""
+    path = unquote(parts.path)
+    return path[1:] if re.match(r"/[A-Za-z]:", path) else path
 
 
 def _output(run: Mapping[str, Any]) -> object:
@@ -133,6 +151,9 @@ def _map(builder: _Builder, messages: list[Any]) -> None:
     for message in messages:
         if not isinstance(message, Mapping) or not isinstance(message.get("content"), list):
             builder.skipped["(unexpected message)"] += 1
+            continue
+        if _too_deep(message):
+            builder.skipped["message (nests too deeply)"] += 1
             continue
         role, when = message.get("role"), message.get("createdAt")
         meta = _mapping(message.get("meta"))
@@ -194,10 +215,9 @@ def import_amp_thread(
     thread = thread or sniff_amp_export(path)
     if thread is None:
         raise TranscriptImportError("not an Amp thread export")
-    if _too_deep(thread):
-        raise TranscriptImportError("the Amp thread nests too deeply")
     thread_id = _text(thread["id"])
-    session_id = _usable_session_id(thread_id[:16])
+    # Not cut to 16 characters: those hold only the time the thread was created.
+    session_id = _usable_session_id(thread_id)
     if not session_id:
         raise TranscriptImportError("no usable thread ID in the export")
     messages = thread["messages"]
@@ -212,7 +232,7 @@ def import_amp_thread(
     model = _text(_mapping(_mapping(thread.get("meta")).get("threadModel")).get("model"))
     start_data: dict[str, Any] = {"mode": IMPORT_MODE, "transcript_path": str(path)}
     for key, value in (
-        ("cwd", _text(initial.get("workingDirectory")).removeprefix("file://")),
+        ("cwd", _local_path(_text(initial.get("workingDirectory")))),
         ("cli_version", _text(_mapping(initial.get("platform")).get("clientVersion"))),
         ("model", model.rpartition("/")[2]),
     ):
@@ -220,7 +240,7 @@ def import_amp_thread(
             start_data[key] = value
     return _finish(
         store, builder, path, records,
-        session_id=session_id, conversation_id=thread_id, agent_name=AGENT,
+        session_id=session_id, conversation_id=session_id, agent_name=AGENT,
         command=f"imported from {path.name} (Amp thread)",
         start=start, start_data=start_data, merge=merge,
     )
@@ -228,7 +248,7 @@ def import_amp_thread(
 
 def import_summary(events: list[TraceEvent]) -> str:
     """Return the extra lines ``agent-strace import`` prints for an Amp thread."""
-    return import_summary_for(events, IMPORT_MODE)
+    return transcript_summary(events, (IMPORT_MODE,))
 
 
 __all__ = ["IMPORT_MODE", "PROVIDER", "import_amp_thread", "import_summary", "sniff_amp_export"]
