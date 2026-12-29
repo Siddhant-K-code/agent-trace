@@ -94,10 +94,14 @@ test('a turn reaches agent-strace hook in order', async () => {
   assert.deepEqual(logs, [])
 })
 
-test('a failure to record never blocks a tool call', async () => {
-  process.env.AGENT_STRACE_BIN = '/nonexistent/agent-strace'
+test('a failure to record is logged and never stops a tool call', async () => {
+  const bin = join(mkdtempSync(join(tmpdir(), 'amp-check-')), 'agent-strace')
+  writeFileSync(bin, '#!/bin/sh\necho "agent-strace hook error: disk full" >&2\n', { mode: 0o755 })
   const { handlers, logs } = host(0, pathToFileURL(tmpdir()).href)
   const event = { thread: ctx.thread, toolUseID: 'TU-1', tool: 'shell_command', input: { command: 'ls' } }
-  assert.deepEqual(await handlers['tool.call'](event, ctx), { action: 'allow' })
-  assert.equal(logs.length, 1)
+  for (process.env.AGENT_STRACE_BIN of ['/nonexistent/agent-strace', bin]) {
+    assert.deepEqual(await handlers['tool.call'](event, ctx), { action: 'allow' })
+  }
+  assert.equal(logs.length, 2)
+  assert.match(logs[1], /disk full/)
 })

@@ -74,7 +74,7 @@ agent-strace review SESSION_ID --commits origin/main..HEAD
 - One thread is one session under `.agent-traces/` in the workspace root. A thread has no end, so each turn is recorded as a start and an end, and the next turn resumes the session. The session ID is the first 16 characters of the thread ID. The session's `conversation_id` holds the full thread ID.
 - For a shell command that runs a known check, the plugin passes [`--code-state`](setup.md#code-state-around-checks), so `review` can tell which code the check ran on.
 - Prompts, commands, file contents and output are recorded, with secrets redacted. To leave them out, add `'--metadata-only'` to `HOOK` in `index.ts`. `review` then cannot tell which commands were tests.
-- Amp waits for the hook around each tool call. A failure to record is logged and never blocks the thread.
+- Amp waits for the hook before and after each tool call, usually about 0.1 seconds and at most 15. A failure to record is logged, and the tool call goes ahead.
 
 Not covered:
 

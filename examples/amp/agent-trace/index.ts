@@ -21,17 +21,20 @@ export default function (amp: PluginAPI) {
     }
   })
 
-  // A failure to record is only logged. It never blocks or changes the thread.
+  // A failure to record is only logged. It never stops or changes a tool call.
   const record = (event: string, thread: string, data: Record<string, unknown>, flags: string[] = []) =>
     new Promise<void>((resolve, reject) => {
       const uri = amp.system.workspaceRoot
       if (!uri) return resolve()
       const cwd = amp.helpers.filePathFromURI(uri)
       const child = spawn(process.env.AGENT_STRACE_BIN || 'agent-strace', [...HOOK, ...flags, event], {
-        cwd, timeout: 15_000, stdio: ['pipe', 'ignore', 'ignore'],
+        cwd, timeout: 15_000, stdio: ['pipe', 'ignore', 'pipe'],
       })
+      let stderr = ''
+      child.stderr.on('data', chunk => { stderr += chunk })
       child.on('error', reject)
-      child.on('close', code => code === 0 ? resolve() : reject(`exit code ${code}`))
+      // The hook exits 0 even when it could not save the event, and says so on stderr.
+      child.on('close', code => code === 0 && !stderr.includes('hook error') ? resolve() : reject(`exit code ${code} ${stderr.trim()}`))
       child.stdin.on('error', () => {})
       child.stdin.end(JSON.stringify({ ...data, session_id: thread, cwd }))
     }).catch(error => amp.logger.log(`agent-trace could not record ${event}: ${error}`))
