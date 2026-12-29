@@ -2185,6 +2185,18 @@ class TestConcurrentAgentIsolation(unittest.TestCase):
         self.assertTrue(active.exists())
         self.assertFalse((Path(self.tmpdir).parent / "outside-marker").exists())
 
+    def test_amp_state_files_name_the_whole_thread(self):
+        thread = "T-019b5f3a-2c41-7d2e-9a10-5b6c7d8e9f01"
+        self.addCleanup(os.environ.pop, "AGENT_TRACE_AMP_SESSION_ID", None)
+        handle_session_start({"session_id": thread, "source": "startup"}, provider="amp")
+        active = _active_session_path("amp")
+        # Deleting a session finds its state files by this part of the name.
+        self.assertEqual(bytes.fromhex(active.name.split(".")[4]).decode(), thread)
+
+        active.unlink()  # the canonical marker is cleared without it too
+        _clear_active_session("amp")
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, ".active-session")))
+
     def test_distinct_raw_provider_ids_cannot_collide(self):
         os.environ["AGENT_TRACE_CLAUDE_SESSION_ID"] = "same/id"
         first = _state_suffix("claude")
