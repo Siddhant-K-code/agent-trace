@@ -201,7 +201,7 @@ _LABEL = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _OWN_LABELS = frozenset({IMPLICIT_SESSION_SOURCE})  # "no session-start"
 # Session fields the metadata tier leaves out: they can carry content or
 # identity.
-CLEARED_META_FIELDS = ("command", "tickets", "team", "workspace_id")
+CLEARED_META_FIELDS = ("command", "inventory_digest", "tickets", "team", "workspace_id")
 # Attribution keys the metadata tier keeps; every other string becomes
 # [OMITTED], as in an event's data.
 KEPT_ATTRIBUTION_KEYS = frozenset({"agent_provider", "agent_version"})

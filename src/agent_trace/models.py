@@ -465,6 +465,9 @@ class SessionMeta:
     conversation_id: str = ""
     # Tickets the session works on, as {"id", "source"} (see tickets.py)
     tickets: list = field(default_factory=list)
+    # Digest of the setup the session last started with: the ``digest`` of
+    # that session_start event's ``config_inventory`` (config_inventory.py)
+    inventory_digest: str = ""
 
     def to_json(self) -> str:
         # asdict and json.dumps recurse, so the depth is checked before either

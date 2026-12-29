@@ -144,6 +144,7 @@ _METADATA_KEYS = frozenset({
     "permission_mode",
     "redaction",
     "hook_config",
+    "config_inventory",
     CAPTURE_MODE_KEY,
     "tool_name",
     "tool_use_id",
@@ -597,16 +598,27 @@ def _redaction_mode(store: TraceStore) -> str:
     return REDACTION_ON if enabled else REDACTION_OFF
 
 
-def _add_hook_config(event_data: dict, input_data: dict, provider: str) -> None:
-    """Add the hook settings the session starts with to its ``session_start`` data."""
-    # Imported here: only a session start needs it.
-    from .hook_config import HOOK_CONFIG_KEY, hook_config
-
+def _start_setup(input_data: dict, provider: str) -> dict:
+    """Return the ``session_start`` fields that say which setup the session starts with."""
+    # Imported here: only a session start needs them. The session start matters
+    # more than either field.
+    fields: dict = {}
+    cwd = _payload_cwd(input_data)
     try:
-        event_data[HOOK_CONFIG_KEY] = hook_config(provider, _payload_cwd(input_data))
+        from .hook_config import HOOK_CONFIG_KEY, hook_config
+
+        fields[HOOK_CONFIG_KEY] = hook_config(provider, cwd)
     except Exception as exc:
-        # The session start matters more than this field.
         sys.stderr.write(f"agent-strace: hook config not recorded: {exc}\n")
+    try:
+        from .config_inventory import CONFIG_INVENTORY_KEY, config_inventory
+
+        inventory = config_inventory(provider, input_data, cwd, fields.get("hook_config", ()))
+        if inventory is not None:
+            fields[CONFIG_INVENTORY_KEY] = inventory
+    except Exception as exc:
+        sys.stderr.write(f"agent-strace: config inventory not recorded: {exc}\n")
+    return fields
 
 
 def _write_session_meta(store: TraceStore, meta: SessionMeta) -> None:
@@ -1146,11 +1158,16 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     session_id = input_data.get("session_id", "")
     agent_name = _PROVIDER_AGENT.get(provider, "agent-cli")
     attr = collect_attribution(cwd=_payload_cwd(input_data), hook_provider=provider)
+    setup = _start_setup(input_data, provider)
+    inventory = setup.get("config_inventory", {})
+    if inventory.get("agent_version", "unknown") != "unknown":
+        attr.agent_version = inventory["agent_version"]
     meta = SessionMeta(
         agent_name=agent_name,
         command=f"{agent_name} ({input_data.get('source', 'startup')})",
         attribution=attr.to_dict(),
         tickets=start_tickets(attr.working_dir, attr.git_branch),
+        inventory_digest=inventory.get("digest", ""),
     )
     # Use Claude Code's session ID as part of our session ID for correlation
     if session_id:
@@ -1165,6 +1182,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         # The store redacts what it writes, so a redacted ID it already has
         # only matches the new one after the same redaction.
         started_tickets = redact_data(meta.tickets) if store.redact else meta.tickets
+        inventory_digest = meta.inventory_digest
 
         def _resume(existing_meta: SessionMeta) -> None:
             existing_meta.ended_at = None
@@ -1172,6 +1190,8 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
                 existing_meta.conversation_id = conversation_id
             if started_tickets:
                 existing_meta.tickets = merge_tickets(existing_meta.tickets, started_tickets)
+            # The setup of the latest start. Each session_start keeps its own.
+            existing_meta.inventory_digest = inventory_digest
 
         try:
             meta = store.mutate_meta(
@@ -1210,7 +1230,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
     event_data[REDACTION_MODE_KEY] = _redaction_mode(store)
-    _add_hook_config(event_data, input_data, provider)
+    event_data.update(setup)
     if redact:
         event_data = redact_data(event_data)
 

@@ -1780,7 +1780,7 @@ class TestOptionalRefusals(unittest.TestCase):
     # Fields that TraceEvent, SessionMeta, trace schema v1 or the Session
     # fields table gained after contract_fields was fixed for v1. They are
     # not contract fields, so their case variants stay unknown names.
-    FIELDS_AFTER_V1 = frozenset()
+    FIELDS_AFTER_V1 = frozenset({"inventory_digest"})
 
     def test_contract_fields_are_fixed_for_v1(self):
         listed = MANIFEST["contract_fields"]

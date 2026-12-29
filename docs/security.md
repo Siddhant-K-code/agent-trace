@@ -78,6 +78,8 @@ For capture without prompts, responses, or tool input and output, use `agent-str
 
 Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files, Codex rollouts and Claude Code Action execution files. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
 
+Claude Code, Codex and Copilot CLI hooks also record the setup a session started with: names, versions and digests of instruction files, skills, plugins, hook settings and MCP servers, including your own user-level ones. Content, paths outside the repository, and MCP server arguments, environment and URLs are not recorded. See [Recorded setup](commands.md#recorded-setup).
+
 ### Local gh-aw firewall grades
 
 [`import --grade-firewall`](gh-aw.md#grade-firewall-evidence-locally) reads

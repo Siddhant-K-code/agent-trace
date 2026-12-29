@@ -1561,7 +1561,7 @@ require `AGENT_STRACE_WORKSPACE` to be unset.
   they are strings, and every other value goes by the rule below: the working
   directory, the OS user and the git author become `[OMITTED]`, and a number
   such as a process ID goes as recorded, with NaN or an infinity as `null`.
-  `command`, `tickets`, `team`,
+  `command`, `inventory_digest`, `tickets`, `team`,
   `workspace_id` and fields this version does not know are left out.
 - Of each event, for `POST /events`: `event_type`, `timestamp`, `event_id`,
   `parent_id`, `duration_ms` and `redacted`, the session's `session_id` and
@@ -1583,7 +1583,8 @@ require `AGENT_STRACE_WORKSPACE` to be unset.
   below a kept key leaves. Every value in `read`
   and in each `hook_config` file goes by the rule below, so `read` keeps its
   numbers and the `summary` flag, and a hook settings file keeps whether an
-  agent-strace hook is in it. `read.sha256` is left out, since a hash can
+  agent-strace hook is in it. `config_inventory` goes by it too, so its lists
+  are empty and its digest is `[OMITTED]`. `read.sha256` is left out, since a hash can
   confirm a guessed file, and so is `prev_hash`, since the collector chains the
   lines it stores, and any event field this version does not know.
 - The rule for every other value: a number, `true`, `false` or `null` goes as
@@ -2328,12 +2329,12 @@ lines, as with any collector.
 - Each event goes as `push`'s line for the line the hook would have written,
   without `seq`, since it has no line number in a local file. So `read.sha256`
   and `prev_hash` are left out, each `hook_config` file's `path` and `digest`
-  become `[OMITTED]`, `source`, `reason`, `stop_reason` and `status` go only
+  become `[OMITTED]`, `config_inventory` keeps no name, version or digest, `source`, `reason`, `stop_reason` and `status` go only
   as a short label (a `decision` event's `reason` never), and a negative
   `duration_ms` is left out. The line names
   the session's `tenant_id` from `meta.json`, as `push`'s lines do.
 - The session metadata goes as `push`'s body, with `upload_tier: "metadata"`:
-  `command`, `tickets`, `team` and `workspace_id` are left out, and in
+  `command`, `inventory_digest`, `tickets`, `team` and `workspace_id` are left out, and in
   `attribution` only `agent_provider` and `agent_version` keep their text. It
   has no `local_chain_ok`, since there is no local copy of the lines to verify.
 - An event or a session that `push` would not send is not sent, and the hook
@@ -2363,7 +2364,7 @@ records the result then adds its own `code_state`, with no flag of its own.
 
 | Event | Recorded data |
 |---|---|
-| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with, and `hook_config`: the hook config files in use, each with `path`, `digest` and `agent_strace` |
+| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with, `hook_config`: the hook config files in use, each with `path`, `digest` and `agent_strace`, and `config_inventory`: the setup of a Claude Code, Codex or Copilot CLI session. See [Recorded setup](#recorded-setup) |
 | `user-prompt` | User prompt text and available provider metadata |
 | `pre-tool` | Tool name and input before execution, plus `agent_id` and `agent_type` when a Codex subagent made the call |
 | `post-tool` | Successful tool result and duration when it can be linked to the call, `read` metadata (`path`/`url`, `start_line`, `end_line`, `total_lines`, `bytes`, `summary`, and `sha256`, which is omitted for sensitive paths or redacted content) on file reads (`Read`, `read_file`, `file_read`, `view`, `open_file`, and their `mcp__<server>__` forms) and web fetches, plus `agent_id` and `agent_type` when a Codex subagent made the call |
@@ -2374,6 +2375,48 @@ records the result then adds its own `code_state`, with no flag of its own.
 | `subagent-stop` | Subagent stop in the parent session, with the same fields and the stop reason when the provider sends one. For Codex, also the subagent's final message as `text` and its `agent_transcript_path`, both redacted |
 | `session-end` | Finish the active session and clear its hook state. Records `duration_ms`, the time since `started_at` in `meta.json`, and stores it as `total_duration_ms`. When `started_at` is not a usable time, or is later than the end, the session still ends, `session_end` has no `duration_ms`, and `total_duration_ms` is 0. A repeated `session-end` for a session that already ended, and was not resumed since, records nothing and keeps the first end time |
 | `post-model-request` | Codex only: one `llm_response` per model request with the model, status, error, turn ID and token usage, plus `agent_id` and `agent_type` for a subagent's request |
+
+#### Recorded setup
+
+A `session-start` hook of Claude Code, Codex or Copilot CLI records which setup
+the session started with, as `config_inventory` in the `session_start` event.
+Sessions with the same setup have the same `digest`, on any machine. `meta.json`
+holds the digest of the latest start as `inventory_digest`.
+
+| Key | Contents |
+|---|---|
+| `schema` | `1`. It changes when the rules for the digests change, and digests of different schemas do not compare |
+| `agent`, `agent_version` | `claude-code`, `codex` or `copilot`, and its version. A version the agent did not report is `unknown`, with an `agent_version_reason` |
+| `files` | Instruction files, rules, the files that `@path` imports name, and hook settings. Each has `kind` (`instructions`, `rules`, `import` or `hooks`), `scope` and `digest`, and `path` for a file in the repository |
+| `skills` | `name`, `scope` and `digest` of each skill. The digest covers every file in the skill's folder |
+| `plugins` | `name`, `scope`, `version` and `digest` of each enabled plugin. The digest covers its folder |
+| `mcp_servers` | `name`, `scope`, `transport`, `program`, `package`, `version` and `pinned` of each server |
+| `unread` | Settings that could not be read, each with a `reason`. Absent when there are none |
+| `complete` | `false` when something has a `reason` in place of a digest, or is in `unread` |
+| `digest` | The digest of all of the above |
+
+- It lists what was present, not what the agent loaded. For example, Claude
+  Code reads `AGENTS.md` only in a project without a `CLAUDE.md`, and both are
+  listed. Files that load later, from a subdirectory, are not listed.
+- `scope` is `project`, `user`, `managed` or `plugin`. A file outside the
+  repository has no path. One from a folder above the repository is `user`.
+- No content is recorded, but a digest can confirm a guessed file. The
+  metadata tier that `push` and `hook --metadata-only` send has no name, path,
+  version or digest of it.
+- An MCP server's arguments, environment and URL are never recorded, since they
+  can hold a token. `pinned` is `true` for an exact version (`npx pkg@1.2.3`,
+  `uvx pkg==1.2.3`, an image with a `sha256` digest) and `false` for one that
+  can change. It is `null` where the settings do not tell, as for a local
+  program or a remote server. Two sessions with the same digest can have run
+  different code of a server that is not pinned. A change to only the arguments
+  or the URL does not change the digest.
+- A digest is the first 32 hex digits of a SHA-256. In text files CRLF counts
+  as LF. `.git`, `node_modules`, `__pycache__` and `.DS_Store` do not count.
+- A file over 1 MiB, or a folder over 16 MiB or 2,000 files, gets no digest.
+- Codex settings are TOML, which Python 3.10 cannot read. There, `unread`
+  names them.
+- Codex does not tell hooks its version, so it is read from the first line of
+  the session's transcript, and is `unknown` on a resume.
 
 For Codex, the local `session-end` hook may check the active rollout for an
 [assertion's original line number](security.md#codex-assertion-locations).

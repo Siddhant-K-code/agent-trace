@@ -2407,7 +2407,7 @@ class TestMetadataTier(PushCase):
         self.assertIs(json.loads(line)["data"]["read"]["summary"], True)
 
     def test_the_notice_and_the_docs_name_every_field_sent_as_recorded(self):
-        as_recorded = hooks._METADATA_KEYS - {hooks.CAPTURE_MODE_KEY, "hook_config"}
+        as_recorded = hooks._METADATA_KEYS - {hooks.CAPTURE_MODE_KEY, "hook_config", "config_inventory"}
         section = COMMANDS_DOC.read_text(encoding="utf-8").split("### `push`", 1)[1].split("\n### ", 1)[0]
         notice = " ".join(login.CONSENT_NOTICE.split())
         # The list itself, not the words anywhere: "agent provider" is not provider.
