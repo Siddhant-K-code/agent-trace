@@ -23,6 +23,7 @@ from typing import Callable, Collection, TextIO
 from .cost import session_cost
 from .event_data import (
     NonObjectEventDataError,
+    editor_access,
     number_field,
     object_field,
     require_object_event_data,
@@ -470,9 +471,11 @@ def _rule_no_output(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
     if final_session_end_index([e.event_type for e in events]) is None:
         return []  # session still in progress, or resumed after its last end
 
+    # A text editor view reads the file (see editor_access).
     has_write = any(
         e.event_type == EventType.TOOL_CALL
         and str_field(e.data, "tool_name", "").lower() in _WRITE_TOOLS
+        and editor_access(e) != "read"
         for e in events
     )
     has_file_write = any(e.event_type == EventType.FILE_WRITE for e in events)

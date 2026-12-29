@@ -2474,9 +2474,10 @@ then as an estimate (see [`cost`](#cost)). Otherwise the comment says `not
 captured`; GitHub Copilot CLI hooks, for example, carry neither. The model row
 says `not captured` when no event names a model. Files read and modified use
 the same evidence as the reviewability Scope finding: file and edit tool events
-plus the files shell commands read or wrote. Paths are shown relative to the
-session's working directory (`/tmp` and `/private/tmp` are the same directory
-on macOS); paths outside it keep only their last three components.
+plus the files shell commands read or wrote. A text editor `view` counts as a
+read, not a modified file. Paths are shown relative to the session's working
+directory (`/tmp` and `/private/tmp` are the same directory on macOS); paths
+outside it keep only their last three components.
 
 | Flag | Description |
 |---|---|

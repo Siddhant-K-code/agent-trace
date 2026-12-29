@@ -504,5 +504,122 @@ class TestChangePaths(unittest.TestCase):
                 self.assertEqual(change_paths(changes), [])
 
 
+_EDITOR_NAMES = (
+    "str_replace_editor", "Str_Replace_Editor", " STR_REPLACE_EDITOR ",
+    "str_replace_based_edit_tool", "Str_Replace_Based_Edit_Tool",
+    "mcp__editor__str_replace_editor", "MCP__Editor__Str_Replace_Based_Edit_Tool",
+    "mcp__a__b__str_replace_editor",
+)
+
+
+class TestEditorAccess(unittest.TestCase):
+    """editor_access reads a text editor call's command: view reads, the rest write."""
+
+    def test_each_command_of_each_editor_name(self):
+        from agent_trace.event_data import editor_access
+
+        commands = (
+            ("view", "read"), ("create", "write"), ("str_replace", "write"),
+            ("insert", "write"), ("undo_edit", "write"),
+        )
+        for name in _EDITOR_NAMES:
+            for command, expected in commands:
+                with self.subTest(name=name, command=command):
+                    event = _tool_call({"tool_name": name, "arguments": {"command": command, "path": "a.py"}})
+                    self.assertEqual(editor_access(event), expected)
+
+    def test_a_view_of_a_directory_is_a_read(self):
+        from agent_trace.event_data import editor_access
+
+        for path in ("src", "src/", "/work/repo"):
+            with self.subTest(path=path):
+                event = _tool_call({"tool_name": "str_replace_editor",
+                                    "arguments": {"command": "view", "path": path}})
+                self.assertEqual(editor_access(event), "read")
+
+    def test_an_unknown_or_missing_command_is_left_to_the_caller(self):
+        from agent_trace.event_data import editor_access
+
+        for arguments in (
+            {"command": "View", "path": "a.py"}, {"command": "delete", "path": "a.py"},
+            {"command": "rename", "path": "a.py"}, {"command": " view", "path": "a.py"},
+            {"command": "", "path": "a.py"}, {"command": None, "path": "a.py"},
+            {"command": ["view"], "path": "a.py"}, {"command": {"view": 1}, "path": "a.py"},
+            {"path": "a.py"}, {},
+        ):
+            with self.subTest(arguments=arguments):
+                event = _tool_call({"tool_name": "str_replace_editor", "arguments": arguments})
+                self.assertEqual(editor_access(event), "")
+
+    def test_stored_argument_shapes(self):
+        from agent_trace.event_data import editor_access
+
+        view = {"command": "view", "path": "a.py"}
+        create = {"command": "create", "path": "a.py"}
+        for data, expected in (
+            ({"arguments": json.dumps(view)}, "read"),
+            ({"arguments": repr(create)}, "write"),
+            ({"tool_input": view}, "read"),
+            ({"tool_input": json.dumps(create)}, "write"),
+        ):
+            with self.subTest(data=data):
+                event = _tool_call({"tool_name": "str_replace_editor", **data})
+                self.assertEqual(editor_access(event), expected)
+
+    def test_other_tools_and_events_are_left_to_the_caller(self):
+        from agent_trace.event_data import editor_access
+
+        # A write command as well as a view: is_editor_view checks the name
+        # and the event type again for a view, but not for a write.
+        commands = ({"command": "view", "path": "a.py"}, {"command": "create", "path": "a.py"})
+        for name in ("view", "Edit", "edit", "str_replace", "create", "bash",
+                     "mcp__str_replace_editor", "mcp_x__str_replace_editor", "mcp__x__view",
+                     "plugin__str_replace_editor", "my_str_replace_editor",
+                     "str_replace_editor_v2", "x__str_replace_editor", "", None, 3):
+            for arguments in commands:
+                with self.subTest(name=name, arguments=arguments):
+                    event = _tool_call({"tool_name": name, "arguments": arguments})
+                    self.assertEqual(editor_access(event), "")
+        for kind in (EventType.FILE_READ, EventType.FILE_WRITE, EventType.TOOL_RESULT):
+            for arguments in commands:
+                with self.subTest(kind=kind, arguments=arguments):
+                    event = TraceEvent(event_type=kind, timestamp=1.0,
+                                       data={"tool_name": "str_replace_editor", "arguments": arguments})
+                    self.assertEqual(editor_access(event), "")
+        for data in ("text", ["str_replace_editor"], None, 4):
+            with self.subTest(data=data):
+                self.assertEqual(editor_access(_tool_call(data)), "")
+
+    def test_it_agrees_with_is_editor_view_and_is_edit(self):
+        from agent_trace.event_data import editor_access, is_edit, is_editor_view
+
+        commands = ("view", "View", " view", "create", "str_replace", "insert", "undo_edit",
+                    "rename", "", None, ["view"])
+        for name in ("str_replace_editor", "str_replace_based_edit_tool",
+                     "mcp__x__str_replace_editor", "mcp__a__b__str_replace_based_edit_tool"):
+            # The name audit and compliance-report classify the call by.
+            suffix = name.split("__")[-1]
+            for command in commands:
+                for data in ({"arguments": {"command": command, "path": "a.py"}},
+                             {"tool_input": {"command": command, "path": "a.py"}},
+                             {"arguments": json.dumps({"command": command, "path": "a.py"})}):
+                    with self.subTest(name=name, command=command, data=data):
+                        event = _tool_call({"tool_name": name, **data})
+                        access = editor_access(event)
+                        self.assertEqual(access == "read", is_editor_view(event, suffix))
+                        if access == "write":
+                            self.assertTrue(is_edit(event, suffix))
+
+    def test_a_given_tool_name_is_used_instead_of_the_event_field(self):
+        from agent_trace.event_data import editor_access
+
+        event = _tool_call({"tool": "str_replace_editor", "arguments": {"command": "view", "path": "a.py"}})
+        self.assertEqual(editor_access(event), "")
+        self.assertEqual(editor_access(event, "str_replace_editor"), "read")
+        self.assertEqual(editor_access(event, "Mcp__x__Str_Replace_Editor"), "read")
+        named = _tool_call({"tool_name": "str_replace_editor", "arguments": {"command": "create"}})
+        self.assertEqual(editor_access(named, "edit"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -496,6 +496,40 @@ class ContextAndBehaviorDiffTests(unittest.TestCase):
             {(item.kind, item.text) for item in diff.likely_dropped},
         )
 
+    def test_a_text_editor_view_is_not_a_modified_file(self):
+        def editor(timestamp: float, command: str, path: str) -> TraceEvent:
+            return _event(EventType.TOOL_CALL, timestamp, tool_name="Str_Replace_Based_Edit_Tool",
+                          arguments={"command": command, "path": path})
+
+        events = [
+            _event(EventType.USER_PROMPT, 1, prompt="Implement middleware."),
+            editor(2, "view", "src/viewed.py"),
+            editor(3, "view", "src"),
+            editor(4, "create", "src/made.py"),
+            editor(5, "undo_edit", "src/undone.py"),
+            _request(6, 180_000),
+            _request(7, 10_000, context_summary="Implement middleware."),
+        ]
+
+        diff = context_diff_for_compaction(events, detect_compactions(events)[0])
+        modified = [item.text for item in diff.likely_dropped + diff.survived
+                    if item.kind == "File modified"]
+        self.assertEqual(modified, ["src/made.py", "src/undone.py"])
+        checkpoint = build_checkpoint_markdown(events, "session-1", timestamp=8)
+        self.assertIn("src/made.py", checkpoint)
+        self.assertNotIn("src/viewed.py", checkpoint)
+
+    def test_a_text_editor_call_with_another_command_keeps_the_old_rule(self):
+        # Only a view changes: an unknown or missing command is still a write.
+        events = [
+            _event(EventType.TOOL_CALL, 1, tool_name="str_replace_based_edit_tool",
+                   arguments={"command": "rename", "path": "src/renamed.py"}),
+            _event(EventType.TOOL_CALL, 2, tool_name="str_replace_based_edit_tool",
+                   arguments={"path": "src/no_command.py"}),
+        ]
+        checkpoint = build_checkpoint_markdown(events, "session-1", timestamp=3)
+        self.assertIn("Modified files: src/renamed.py, src/no_command.py", checkpoint)
+
     def test_behavior_diff_flags_rereads_redundancy_and_reexploration(self):
         behavior = behavior_diff_for_compaction(
             self.events,

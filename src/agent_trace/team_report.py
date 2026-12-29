@@ -23,7 +23,7 @@ from typing import TextIO
 from .attribution import EXPLICIT_IDENTITY_FIELDS
 from .budget_report import _parse_date
 from .cost import session_cost
-from .event_data import require_object_event_data
+from .event_data import editor_access, require_object_event_data
 from .inert import escape_surrogates, inert
 from .models import EventType, SessionMeta, TraceEvent, usable_count, usable_text, usable_time
 from .store import TraceStore
@@ -191,7 +191,10 @@ def _modified_files(events: list[TraceEvent]) -> list[str]:
         elif ev.event_type == EventType.TOOL_CALL:
             tool = str(ev.data.get("tool_name", "")).lower()
             args = ev.data.get("arguments", {})
-            if isinstance(args, dict) and (tool in write_tools or "write" in tool or "edit" in tool):
+            access = editor_access(ev) or (
+                "write" if tool in write_tools or "write" in tool or "edit" in tool else ""
+            )
+            if isinstance(args, dict) and access == "write":
                 path = str(args.get("file_path") or args.get("path") or "")
         if path and path not in seen:
             seen.add(path)
