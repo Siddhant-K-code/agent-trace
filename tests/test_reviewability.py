@@ -197,13 +197,19 @@ class TestClassifyValidation(unittest.TestCase):
             "go vet ./... ; go test ./...": [("go vet", "check"), ("go test", "test")],
             "/usr/bin/pytest": [("pytest", "test")],
             "bundle exec rspec": [("rspec", "test")],
+            "xcodebuild -project A.xcodeproj -scheme test build | tail -5": [("xcodebuild build", "check")],
+            "cd App && xcodebuild test-without-building -scheme App": [("xcodebuild test", "test")],
+            "xcodebuild -scheme App build test": [("xcodebuild test", "test")],
+            "xcodebuild test -scheme App": [("xcodebuild test", "test")],
+            "swift build -c release && swift test": [("swift build", "check"), ("swift test", "test")],
         }
         for command, expected in cases.items():
             with self.subTest(command=command):
                 self.assertEqual(classify_validation(command), expected)
 
     def test_non_validation_commands(self):
-        for command in ("echo pytest", "ls -la", "git status", "cat pytest.ini", ""):
+        for command in ("echo pytest", "ls -la", "git status", "cat pytest.ini", "xcodebuild -version",
+                        "xcodebuild -list -scheme test", ""):
             with self.subTest(command=command):
                 self.assertEqual(classify_validation(command), [])
 
