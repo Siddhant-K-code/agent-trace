@@ -145,6 +145,7 @@ class TestPayloadWorkingDir(unittest.TestCase):
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test"}):
             attr = collect_attribution(hook_provider="copilot")
         self.assertEqual(attr.agent_provider, "copilot")
+        self.assertEqual(collect_attribution(hook_provider="amp").agent_provider, "amp")
 
     def test_unknown_hook_provider_keeps_environment_guess(self):
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test"}):

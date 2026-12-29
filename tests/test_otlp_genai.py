@@ -370,6 +370,7 @@ class TestGenAIAgentProductProvider(unittest.TestCase):
             ("github-copilot", "copilot", "gpt-5", ("openai", "openai", "openai", "copilot")),
             ("cursor-agent", "cursor", "gemini-2.5-pro",
              ("gcp.gen_ai", "gcp.gen_ai", "gcp.gen_ai", "cursor")),
+            ("amp", "amp", "gpt-5.5", ("openai", "openai", "openai", "amp")),
         ]
         for agent, provider, model, expected in cases:
             with self.subTest(provider=provider, model=model):
