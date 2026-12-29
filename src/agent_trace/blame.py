@@ -480,6 +480,11 @@ def _plain(rows: Sequence[str | None]) -> list[str | None]:
     return plain
 
 
+def _plain_text(line: BlamedLine) -> str:
+    """The text of *line*, as ``_plain`` gives it for a row of the file."""
+    return (line.text.removeprefix("\ufeff") if line.number == 1 else line.text).rstrip()
+
+
 class _Copies:
     """The copies of one line's text in a file, followed through the recorded writes.
 
@@ -490,8 +495,7 @@ class _Copies:
 
     def __init__(self, line: BlamedLine) -> None:
         context, at = _plain(line.context), line.number - 1
-        text = line.text.removeprefix("\ufeff") if line.number == 1 else line.text
-        self.text = text.rstrip()
+        self.text = _plain_text(line)
         # Without the commit's own file, the line stands alone.
         if not 0 <= at < len(context) or context[at] != self.text:
             context, at = [self.text], 0
@@ -642,8 +646,8 @@ def _writes(session: _Session, data: _SessionData, context: _LinkContext, path: 
 
 def _equal_lines(line: BlamedLine) -> int:
     """Count the lines of the file that have this line's text, the line included."""
-    text = line.text.rstrip()
-    return max(1, sum(row.rstrip() == text for row in line.context))
+    text = _plain_text(line)
+    return max(1, sum(row == text for row in _plain(line.context)))
 
 
 @dataclass(frozen=True)
@@ -823,7 +827,7 @@ def _rival(line: BlamedLine) -> int:
     Counted as ``agreeing`` is: the adjoining equal lines, the line included.
     """
     context, at = _plain(line.context), line.number - 1
-    text = (line.text.removeprefix("\ufeff") if line.number == 1 else line.text).rstrip()
+    text = _plain_text(line)
     if not 0 <= at < len(context) or context[at] != text:
         return 1
     best = 1

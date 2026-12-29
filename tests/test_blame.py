@@ -377,6 +377,24 @@ class TestBlame(BlameCase):
         self.assertEqual((result.confidence, result.session_id), ("unknown", ""))
         self.assertIn("equally well", result.reason)
 
+    def test_a_first_line_after_a_byte_order_mark_counts_as_equal(self):
+        self.commit("\ufeffimport os\nx = 1\ny = 2\nimport os\n")
+        self.session("s1", "p", ("Write", {
+            "file_path": "calc.py", "content": "\ufeffx = 1\ny = 2\nimport os\n"}))
+        # A person typed line 1.
+        result = self.blame(1)
+        self.assertEqual((result.confidence, result.equal), ("commit_linked", 2))
+        self.assert_event(4, "s1", 3)
+
+    def test_a_later_line_equal_to_one_after_a_byte_order_mark(self):
+        self.commit("\ufeffimport os\nx = 1\ny = 2\nimport os\n")
+        self.session("s1", "p", ("Write", {
+            "file_path": "calc.py", "content": "\ufeffimport os\nx = 1\ny = 2\n"}))
+        # A person typed line 4.
+        result = self.blame(4)
+        self.assertEqual((result.confidence, result.equal), ("commit_linked", 2))
+        self.assert_event(1, "s1", 3)
+
     def test_an_earlier_write_in_another_worktree_is_not_the_line(self):
         self.commit("base = 0\n", when=COMMIT_TIME - 200_000)
         other = self.root / "wt-b"
@@ -408,6 +426,16 @@ class TestBlame(BlameCase):
         self.assertEqual((result.confidence, result.session_id, result.also),
                          ("commit_linked", "here", ("there",)))
         self.assertIn("equally well", result.reason)
+
+    def test_two_writes_of_one_session_in_two_worktrees_still_tie(self):
+        self.commit("a = 1\n", when=COMMIT_TIME - 200_000)
+        other = self.root / "wt-b"
+        self.git("worktree", "add", "-q", "-b", "feature-b", str(other))
+        self.commit("a = 1\nb = 2\n")
+        self.session("s1", "start",
+                     ("Write", {"file_path": str(self.repo / "calc.py"), "content": "a = 1\nb = 2\n"}),
+                     ("Write", {"file_path": str(other / "calc.py"), "content": "a = 1\nb = 2\n"}))
+        self.assertEqual(self.blame(2).confidence, "commit_linked")
 
     def test_one_patch_that_changes_the_file_in_two_worktrees(self):
         self.commit("a = 1\n", when=COMMIT_TIME - 200_000)
