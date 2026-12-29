@@ -1139,6 +1139,8 @@ schedule or an event sent are counted and not stored, so `review` does not take
 them for human turns. The export has no steps for a `Task` subagent and no
 results for calls made inside `code_exec`; the summary counts both. A command
 that went on in the background, or timed out on a Mac, has no exit code.
+[`health`](#health) grades the session `partial` at best: see
+[Amp thread export](capture-matrix.md#amp-thread-export).
 
 #### Claude Code GitHub Action runs
 

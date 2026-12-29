@@ -21,8 +21,10 @@ try:
 except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
+from agent_trace.health import assess_session, load_capture_matrix
 from agent_trace.jsonl_import import NotClaudeTranscript, cmd_import, import_jsonl
 from agent_trace.models import EventType
+from agent_trace.reviewability import LinkedSession, Threshold, build_report
 from agent_trace.store import TraceStore
 from agent_trace.validation import validate_trace_directory
 
@@ -182,6 +184,19 @@ class TestImport(_Case):
                 self.assertEqual(cmd_import(argparse.Namespace(
                     path=path, trace_dir=str(self.store.base_dir), discover=False)), 0)
             self.assertIn(expected, err.getvalue())
+
+
+class TestHealthAndReview(_Case):
+    def test_health_is_partial_and_review_reads_the_checks(self):
+        self.say("user", {"type": "text", "text": "Test it."})
+        self.call("shell_command", {"command": "go test ./..."}, _done({"output": "ok", "exitCode": 0}))
+        events = self.events()
+        report = assess_session(self.store, SID, self.store.load_meta(SID), events, load_capture_matrix())
+        self.assertEqual((report.provider.provider, report.to_dict()["status"]), ("amp-export", "partial"))
+        review = build_report(self.store, [LinkedSession(SID, "explicit")], Threshold())
+        findings = {finding.name: finding for finding in review.findings}
+        self.assertEqual(findings["validation"].status, "present")
+        self.assertEqual(findings["stewardship"].facts["human_turns"], 1)
 
 
 if __name__ == "__main__":
