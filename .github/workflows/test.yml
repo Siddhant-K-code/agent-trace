@@ -78,7 +78,8 @@ jobs:
     # under cp1252, and `export --output` writing its file as UTF-8 with the
     # csv module's own line endings, and the event index that keeps each
     # (session, seq) once (binary reads, file IDs and mtimes, and the store
-    # lock across processes), and the git capture behind
+    # lock across processes), and the normalized session-directory check
+    # under ntpath, and the git capture behind
     # `setup --code-state`, and `login`, `logout` and `login --status`
     # refusing a push.json that is a directory before opening it, without
     # O_NOFOLLOW, which the Linux jobs never run natively. Only these tests
@@ -117,6 +118,7 @@ jobs:
           tests.test_compliance_report.TestJunctionsAreRefused
           tests.test_assignment
           tests.test_store.TestTraceStore
+          tests.test_store.TestSessionDirContainment
           tests.test_store.TestStoreWriteLock
           tests.test_store.TestStoredSeq
           tests.test_store.TestSeqRuns

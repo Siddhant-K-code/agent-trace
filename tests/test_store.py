@@ -1562,6 +1562,41 @@ class TestInvalidSessionArgument(unittest.TestCase):
                     )
 
 
+class TestSessionDirContainment(unittest.TestCase):
+    """_session_dir checks the normalized path against the store on its own,
+    and returns the store's own spelling of the path."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "a").mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+
+    def test_the_path_is_the_store_directory_joined_with_the_id(self):
+        for base in ("traces", "a/../dotted", ".", str(self.root / "absolute")):
+            with self.subTest(base=base):
+                store = TraceStore(base, use_workspace_env=False)
+                store.create_session(SessionMeta(session_id="run1", started_at=1.0))
+                self.assertEqual(store._session_dir("run1"), Path(base) / "run1")
+                self.assertEqual(store.load_meta("run1").session_id, "run1")
+
+    def test_a_path_that_leaves_the_store_is_refused_without_the_id_check(self):
+        store = TraceStore("traces", use_workspace_env=False)
+        outside = str(self.root / "outside")
+        # The last two stay in the store but normalize to another name.
+        values = ("../outside", "a/../../outside", outside, "a/../run1", "./run1")
+        with patch("agent_trace.store.validate_session_argument", side_effect=str):
+            for value in values:
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(
+                        ValueError, "^session path escapes the trace store$"
+                    ):
+                        store._session_dir(value)
+        self.assertFalse((self.root / "outside").exists())
+
+
 class TestSessionTheStoreRefusesToRead(unittest.TestCase):
     """A session whose directory or meta.json is a symlink, or whose meta.json
     is not a regular file, reads as missing. Writes still refuse it."""
