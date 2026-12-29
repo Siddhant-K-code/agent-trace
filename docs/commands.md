@@ -1261,11 +1261,10 @@ agent-strace login --endpoint URL [--machine-name NAME] [--yes]
 agent-strace login --status
 ```
 Sign this machine in to a collector and save its key in
-`~/.agent-strace/push.json`. [`push`](#push) uploads sessions with this key,
-from the projects left on, when you run it. The hooks send events to a
-collector only when `AGENT_STRACE_ENDPOINT` is set, with
-`AGENT_STRACE_AUTH_KEY`, as before. `--endpoint` is required, except with
-`--status`, since `login` has no default collector.
+`~/.agent-strace/push.json`. [`push`](#push) uses this key for manual uploads
+and, if you opt in, automatic uploads of new hook sessions. Live hook
+streaming uses separate settings, `AGENT_STRACE_ENDPOINT` and
+`AGENT_STRACE_AUTH_KEY`. Supply `--endpoint` except with `--status`.
 
 `login` gets the key from the collector's
 [sign-in](collector-contract.md#sign-in):
@@ -1332,6 +1331,14 @@ working directory a session recorded; a session that recorded none belongs
 to the directory that holds the store. A project turned off at an earlier
 login starts off, and typing its number turns it back on. Enter keeps the
 list as shown.
+
+The interactive prompt then offers automatic uploads for new hook sessions
+in all projects except those turned off. Only `y` or `yes` enables them.
+Enter, `--yes`, `--key-stdin` and noninteractive login leave them off.
+If you signed in from home and saw no projects, your key still works.
+Run `agent-strace push on --all` to opt in later, or
+`agent-strace push --discover DIR` to review previous recordings. Neither
+requires a second sign-in.
 
 `login` writes the key and the project choices together at the end, so when
 it stops early, nothing is saved. When sign-in made a key that `login` did
@@ -1428,7 +1435,11 @@ choices, and says `It was not a usable key, so there is nothing to revoke.`
 | `key_id` | The key's ID in the collector's list of keys. Only for a key from sign-in |
 | `machine_name` | The machine name |
 | `saved_at` | When `login` saved the file, in Unix seconds |
-| `projects` | Each project directory `login` has listed, with `upload` set to `false` when the user turned it off and `true` otherwise. A directory that is not in `projects` was never listed, so the user has made no choice for it |
+| `projects` | Each project directory with a saved choice. `upload` is `false` for a project turned off, `true` for one turned on |
+
+The optional `auto_push` records consent for new hook sessions. The optional
+`project_stores` records reviewed projects for manual `push --all`. A new
+login keeps project choices but requires a fresh review and a fresh opt-in.
 
 [push-files.md](push-files.md) has this format for other clients, with how
 `push` reads it.
@@ -1462,21 +1473,72 @@ a regular file, or cannot be written or removed.
 
 ### `push`
 ```
-agent-strace push [--endpoint URL] [--dry-run [--show]]
+agent-strace push [--all] [--endpoint URL] [--dry-run [--show]]
+agent-strace push --discover DIR [--discover DIR ...] [--dry-run]
+agent-strace push on [--all]
+agent-strace push off [--all]
 ```
 Upload the sessions of the trace store (`--trace-dir`, see
 [Global options](#global-options)) to the collector this machine signed in
 to with [`login`](#login), and confirm each one by count. `push` runs once,
 when you run it.
 
-**Which sessions.** A session goes when its project is on in `push.json`. A
-project is the working directory the session recorded, as `login` lists it.
-A project turned off at `login`, or one that `login` has not listed, such as
-one with no session in the 30 days before `login`, sends nothing; `push`
-says how many sessions it left out for each reason. To choose for a project
-`login` has not listed, run `login` again. A project whose `upload` in
-`push.json` is neither `true` nor `false` sends nothing either, and is
-counted apart.
+**Which sessions.** A manual push includes existing sessions of any age
+whose project has `"upload": true` in `push.json`. The project is the exact
+working directory recorded for the session, or the directory holding the
+store if none was recorded. Run `agent-strace push off` there to exclude it
+from both manual and automatic uploads. Run `agent-strace push on` there to
+enable it again after confirmation. This also allows manual pushes of its
+history. Neither command changes what the hooks record locally.
+
+**Automatic uploads.** Run `agent-strace push on --all` in a terminal and
+confirm the saved collector. This covers new hook sessions across all
+projects, including future ones, except directories turned off. Older
+sessions stay local until a manual push. Check with
+`agent-strace login --status`. Run `agent-strace push off --all` to stop automatic uploads
+without changing manual choices.
+
+Hook activity queues the session. The first hook after opt-in can start a
+detached upload process immediately. The next hook at least five minutes
+after the last trigger starts another upload, as does a session end or Stop
+hook. A later trigger retries pending uploads. There is no idle timer,
+daemon or `--watch` command. The local queue in
+`~/.agent-strace/push-pending.json` contains paths and IDs and no key.
+Automatic uploads require the default `.agent-traces/` in the recorded
+working directory. Shared stores, an explicit `AGENT_TRACE_DIR` and
+`AGENT_STRACE_WORKSPACE` require manual review. A recording with events
+from a disabled hook, or a session ID reused across projects, may stay
+local even after you turn uploads on. Use a new session for automatic
+uploads and review the old one manually.
+Set `AGENT_STRACE_PUSH=0` in the process running the hooks or `push` to
+disable uploads in that environment.
+
+**Review existing recordings across repositories.** From any directory,
+name each root to search. Replace these examples with your own directories.
+
+```bash
+agent-strace push --discover ~/src --discover ~/work --dry-run
+agent-strace push --discover ~/src --discover ~/work
+agent-strace push --all --dry-run --show
+agent-strace push --all
+```
+
+Discovery lists projects of all ages in flat `.agent-traces/` stores under
+the named roots, skipping symlinks, hidden directories and common dependency
+or build directories. It sends nothing. With `--dry-run` it also saves
+nothing and needs no login. Otherwise use the project numbers to toggle
+choices, or press Enter to keep them as shown. New projects start on and
+previous exclusions start off. If several names refer to the same directory,
+turning any one off keeps them all off in both discovery and login.
+An accepted review replaces the previous set of stores. Cancellation or an
+empty result leaves it unchanged.
+
+Only the last command above sends data. It uses each store's own ledger
+and includes only enabled projects reviewed for that store. Later sessions
+in those same projects can go on the next `push --all`. Review again to
+add stores or projects. If the same session ID appears in multiple reviewed
+stores, `--all` skips every copy and warns. Both discovery and `--all`
+require `AGENT_STRACE_WORKSPACE` to be unset.
 
 **What is sent: the metadata tier.** Exactly this, and the two fields
 `push` adds below:
@@ -1670,14 +1732,24 @@ push:
   endpoint: https://collector.example.com
 ```
 
-`push` reads only the config file of the directory it runs in, once per run,
-not one in each session's project, and only when neither `--endpoint` nor
+To select the endpoint, `push` reads the config file of the directory it
+runs in once per run, and only when neither `--endpoint` nor
 `AGENT_STRACE_PUSH_ENDPOINT` is set. A config file there that it cannot read
 stops it before any request, since it could name another collector. So does
 one that is not valid JSON, or whose `push` is not an object (JSON) or a
 block of `key: value` lines with the URL on the `endpoint:` line (YAML),
 and a YAML file with an explicit `? key`. `push:` with nothing, `null`, `~`
 or `{}` after it names no endpoint.
+
+Discovery, `push --all` and automatic uploads also check the directory
+holding the store and the recorded project. Set `push.enabled` to `false`
+in the project's config to exclude it from these operations and from a manual
+push run in that directory. An explicit endpoint override cannot bypass this choice or redirect uploads from a
+project configured for another collector.
+
+Use one YAML document with consistent indentation for top-level keys.
+Write the settings directly under `push:` and avoid YAML merges or duplicate
+keys. Ambiguous configuration can stop uploads.
 
 `push` reads `push.json` as `login --status` does: a symlinked
 `~/.agent-strace` or `push.json`, or a `push.json` that is not a regular
@@ -1869,8 +1941,10 @@ lines posts it.
 | Flag | Default | Description |
 |---|---|---|
 | `--endpoint URL` | see above | The collector to push to. It must be the endpoint in `push.json`, in any spelling of it |
-| `--dry-run` | off | Print what would be sent, and send nothing |
-| `--show` | off | With `--dry-run`, also print each body and line that would be sent |
+| `--all` | off | Upload from reviewed stores. With `on` or `off`, change automatic uploads for this login instead |
+| `--discover DIR` | off | Review existing projects under DIR without uploading. Repeat for more roots. Cannot combine with `--all` |
+| `--dry-run` | off | Print the upload plan or list discovered projects without saving or sending |
+| `--show` | off | With a manual upload dry run, also print each body and line that would be sent |
 
 | Exit code | Meaning |
 |---|---|

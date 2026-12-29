@@ -17,16 +17,15 @@ saves it in ``~/.agent-strace/push.json``. ``logout`` removes it.
   from the last 30 days, all on, and asks which to turn off. The key and the
   choices are written together, so a ``push.json`` with a key always has them.
 
-``agent-strace push`` (push.py) uploads the sessions of the projects left on
-with this key, when the user runs it. The hooks send events to a collector
-only when AGENT_STRACE_ENDPOINT is set, with AGENT_STRACE_AUTH_KEY, as before.
+``agent-strace push`` (push.py) uploads sessions manually. Automatic uploads
+for future hook sessions require a separate opt-in, saved with this key.
+The AGENT_STRACE_ENDPOINT event stream is configured separately.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
-import errno
 import getpass
 import http.client
 import json
@@ -48,14 +47,22 @@ from .fileutil import file_lock, write_atomic
 from .http_post import no_redirect_opener
 from .inert import inert
 from .models import usable_number
+from .push_settings import (
+    PUSH_FILE_NAME as PUSH_FILE_NAME,
+    LoginError,
+    _UnreadablePushFile,
+    push_file,
+    read_push_file,
+)
 from .server import CONTRACT_HEADER, CONTRACT_VERSION, REQUEST_ID_HEADER, request_id_from
 from .store import TraceStore, default_trace_dir
 
 # The notice login shows before the projects step. It is one constant, so
 # the text changes in one place.
 CONSENT_NOTICE = (
-    "agent-strace push uploads the sessions of the projects left on to this collector, "
-    "only when you run it. It sends each session's IDs (the conversation ID too), tenant, "
+    "Run agent-strace push to upload saved sessions of the projects left on to this collector. "
+    "Automatic uploads require a separate opt-in. Both send each session's IDs "
+    "(the conversation ID too), tenant, "
     "times, counts, depth, trace flags, redaction flag, agent name, agent provider and version, "
     "upload tier and whether its hash chain verifies, and each event's type, time, IDs, line "
     "number, duration, redaction flag and the session's tenant, a capture: metadata-only "
@@ -73,7 +80,6 @@ CONSENT_NOTICE = (
     "agent-strace push --dry-run --show prints what would be sent."
 )
 
-PUSH_FILE_NAME = "push.json"
 PUSH_FILE_VERSION = 1
 PROJECT_WINDOW_DAYS = 30
 LOCK_TIMEOUT = 2.0
@@ -121,14 +127,6 @@ EXIT_USAGE = 2
 EXIT_INTERRUPTED = 130
 
 
-class LoginError(Exception):
-    """A problem that stops login or logout. Its text never holds the key."""
-
-    def __init__(self, message: str, code: int = 1) -> None:
-        super().__init__(message)
-        self.code = code
-
-
 class _KeyRefused(LoginError):
     """The collector answered the key check with 401 or 403."""
 
@@ -159,11 +157,6 @@ class _Unreachable(Exception):
 # ---------------------------------------------------------------------------
 # push.json
 # ---------------------------------------------------------------------------
-
-
-def push_file() -> Path:
-    """Return ``~/.agent-strace/push.json``, read from HOME on every call."""
-    return Path.home() / ".agent-strace" / PUSH_FILE_NAME
 
 
 def _private_directory(directory: Path) -> None:
@@ -197,59 +190,6 @@ def _locked(path: Path, command: str) -> contextlib.ExitStack:
     except OSError as exc:
         raise LoginError(f"could not lock {inert(path)}: {inert(exc)}") from None
     return stack
-
-
-class _UnreadablePushFile(Exception):
-    """push.json exists but is not a readable JSON object."""
-
-
-def read_push_file(path: Path) -> dict | None:
-    """Return the saved settings, or None when there is no push.json.
-
-    Raises LoginError when push.json is a symlink or not a regular file,
-    such as a FIFO or a directory, and _UnreadablePushFile when it is not a
-    JSON object, including JSON nested too deep to parse.
-    """
-    try:
-        mode = os.lstat(path).st_mode
-    except FileNotFoundError:
-        return None
-    except OSError:
-        raise _UnreadablePushFile() from None
-    if stat.S_ISLNK(mode):
-        raise LoginError(f"refusing to read a symlinked {inert(path)}")
-    if not stat.S_ISREG(mode):
-        raise LoginError(f"refusing to read {inert(path)}: not a regular file")
-    # O_NONBLOCK, so a FIFO put there since the lstat does not block the
-    # open; the fstat below then refuses it.
-    flags = (
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    try:
-        fd = os.open(path, flags)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise LoginError(f"refusing to read a symlinked {inert(path)}") from None
-        raise _UnreadablePushFile() from None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise LoginError(f"refusing to read {inert(path)}: not a regular file")
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            raw = handle.read()
-    except OSError:
-        raise _UnreadablePushFile() from None
-    finally:
-        os.close(fd)
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError):
-        raise _UnreadablePushFile() from None
-    if not isinstance(data, dict):
-        raise _UnreadablePushFile()
-    return data
 
 
 def _has_key(data: dict | None) -> bool:
@@ -861,17 +801,15 @@ def _ask(prompt: str, out) -> str | None:
 
 
 def choose_projects(
-    projects: list[Project], trace_dir: str, *, accept: bool, out,
+    projects: list[Project], trace_dir: str, *, accept: bool, out, all_history: bool = False,
 ) -> None:
     """Show the projects and let the user turn some off, in place."""
     out.write(f"\n{CONSENT_NOTICE}\n\n")
+    scope = "saved sessions" if all_history else f"sessions from the last {PROJECT_WINDOW_DAYS} days"
     if not projects:
-        out.write(
-            f"No project in {inert(trace_dir)} has sessions from the last "
-            f"{PROJECT_WINDOW_DAYS} days.\n"
-        )
+        out.write(f"No project in {inert(trace_dir)} has {scope}.\n")
         return
-    out.write(f"Projects with sessions from the last {PROJECT_WINDOW_DAYS} days in {inert(trace_dir)}:\n")
+    out.write(f"Projects with {scope} in {inert(trace_dir)}:\n")
     out.write("\n".join(_project_lines(projects)) + "\n")
     if accept:
         out.write("Kept the list as shown (--yes).\n")
@@ -883,6 +821,8 @@ def choose_projects(
             out,
         )
         if answer is None:
+            if all_history:
+                raise LoginError("no answer to the projects question")
             raise LoginError("no answer to the projects question; use --yes to keep the list as shown")
         tokens = [token for token in re.split(r"[\s,]+", answer) if token]
         numbers = []
@@ -897,6 +837,16 @@ def choose_projects(
         for number in set(numbers):
             projects[number - 1].upload = not projects[number - 1].upload
         break
+    # A store can contain several spellings of one directory. Resolve
+    # conflicts before displaying the result or saving any row, so a later
+    # spelling cannot silently turn an excluded project back on.
+    from .push_controls import excluded
+
+    denied = {p.directory: {"upload": False} for p in projects if not p.upload}
+    for project in projects:
+        if project.upload and excluded(denied, project.directory):
+            project.upload = False
+            out.write(f"Keeping {inert(project.directory)} off because another name for it is off.\n")
     off = [project for project in projects if not project.upload]
     if numbers:
         out.write("\n".join(_project_lines(projects)) + "\n")
@@ -959,6 +909,8 @@ def run_login(
     """Run ``agent-strace login``. Tests pass their own *clock* and *read_secret*."""
     if getattr(args, "status", False):
         return run_login_status(args)
+    from . import push_controls
+
     out, err = sys.stdout, sys.stderr
     yes = bool(getattr(args, "yes", False))
     # What to say about a key the collector made for this sign-in, when
@@ -1036,11 +988,11 @@ def run_login(
 
             saved = _saved_projects(existing)
             for project in projects:
-                if saved.get(project.directory, {}).get("upload") is False:
+                if push_controls.excluded(saved, project.directory):
                     project.upload = False
             choose_projects(projects, trace_dir, accept=yes, out=out)
             for project in projects:
-                saved[project.directory] = {"upload": project.upload}
+                push_controls.set_project(saved, project.directory, project.upload)
 
             data = {
                 "version": PUSH_FILE_VERSION,
@@ -1051,9 +1003,20 @@ def run_login(
                 "saved_at": int(time.time()),
                 "projects": saved,
             }
+            if not yes and not getattr(args, "key_stdin", False):
+                push_controls.offer(data, out)
             written = data
             _write_push_file(path, data)
         out.write(f"Saved this machine's key for {inert(endpoint)} in {inert(path)}.\n")
+        if "auto_push" in data:
+            out.write(push_controls.AUTO_ON + "\n")
+        else:
+            out.write(
+                "Automatic uploads are off. Run agent-strace push on --all "
+                "to enable them without signing in again.\n"
+            )
+        if not projects:
+            out.write("To review older recordings or other projects, run agent-strace push --discover DIR.\n")
         return 0
     except KeyboardInterrupt:
         out.write("\n")
@@ -1230,6 +1193,11 @@ def run_login_status(args: argparse.Namespace) -> int:
     named = f"the key {key_id}" if key_id else "a key"
     where = f" for {inert(endpoint)}" if endpoint else ""
     out.write(f"Logged in: this machine has {named}{where} in {inert(path)}.\n")
+    if "auto_push" in data:
+        from . import push_controls
+
+        if push_controls.auto_config(data):
+            out.write(push_controls.AUTO_ON + "\n")
     if len(data["key"]) < KEY_MIN_LENGTH:
         # An older login saved any key; push does not send this one.
         out.write(

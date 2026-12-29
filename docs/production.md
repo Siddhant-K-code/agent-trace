@@ -1,5 +1,11 @@
 # Production tracing (OTLP export)
 
+For an [agent-strace collector](collector-contract.md), see
+[Upload sessions across repositories](setup.md#upload-sessions-across-repositories).
+That workflow supports automatic metadata uploads for new hook sessions
+and manual review of saved recordings. OTLP export below uses its own
+endpoint and credentials.
+
 ## Quick demo (no signup required)
 
 Spin up Jaeger locally with one Docker command and a browser trace UI:
