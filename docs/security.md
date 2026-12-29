@@ -172,7 +172,9 @@ name in any case, the others as recorded), and `/Users/<os_user>` and
 `/home/<os_user>` become `~`, so it does not matter
 which machine runs the export. Values shorter than 3 characters are only
 replaced in `attribution` and in those two paths. Home paths, user names and
-hostnames of the machine that runs the export are replaced too.
+hostnames of the machine that runs the export are replaced too, the same way: the host name as a
+whole word in any case, and the home path only where its last folder name ends, so
+`/Users/alice2` is kept.
 
 Add custom patterns via `.agent-strace/anonymize.yaml`:
 
