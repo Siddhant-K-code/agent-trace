@@ -1,25 +1,27 @@
 // Run with Node 24+ using node --test examples/amp/check.mjs. No Amp account needed.
 import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
 import plugin from './agent-trace/index.ts'
 
-function host(exitCode = 0) {
-  let prompt, tool
-  const calls = []
+function host(exitCode = 0, workspaceRoot = 'file:///work/my%20project') {
+  let tool
+  const calls = [], handlers = {}, logs = []
   plugin({
-    on(name, handler) {
-      assert.equal(name, 'changes.prompt')
-      prompt = handler
-    },
+    on(name, handler) { handlers[name] = handler },
+    logger: { log: message => logs.push(message) },
     registerTool(definition) { tool = definition },
-    system: { workspaceRoot: 'file:///work/my%20project' },
+    system: { workspaceRoot },
     helpers: { filePathFromURI: uri => decodeURI(new URL(uri).pathname) },
     $(strings, ...args) {
       calls.push(args)
       return { exitCode, stdout: '{"action":"stop"}\n', stderr: 'private test details' }
     },
   })
-  return { prompt, tool, calls }
+  return { prompt: handlers['changes.prompt'], handlers, logs, tool, calls }
 }
 
 const ctx = { thread: { id: 'T-example' }, signal: new AbortController().signal }
@@ -57,4 +59,45 @@ test('cancelling during a check discards the reply', async () => {
   const pending = tool.execute({ mode: 'test' }, { ...ctx, signal: controller.signal })
   controller.abort()
   await assert.rejects(pending, /Cancelled during the check/)
+})
+
+test('a turn reaches agent-strace hook in order', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'amp-check-'))
+  const log = join(root, 'log')
+  process.env.AGENT_STRACE_BIN = join(root, 'agent-strace')
+  writeFileSync(process.env.AGENT_STRACE_BIN, `#!/bin/sh\necho "$*" >> '${log}'\ncat >> '${log}'\necho >> '${log}'\n`, { mode: 0o755 })
+  const { handlers, logs } = host(0, pathToFileURL(root).href)
+  const thread = { id: 'T-example', messages: async () => [{ id: 1 }] }
+  const run = (name, event) => handlers[name]({ thread, ...event }, { thread })
+  const shell = { toolUseID: 'TU-1', tool: 'shell_command', input: { command: 'make test' } }
+  const mac = { ...shell, toolUseID: 'TU-2', tool: 'mac_shell' }
+
+  await run('agent.start', { id: 1, message: 'fix it' })
+  assert.deepEqual(await run('tool.call', shell), { action: 'allow' })
+  await run('tool.result', { ...shell, status: 'done', output: { output: 'no', exitCode: 2 } })
+  await run('tool.result', { ...shell, status: 'done', output: { output: 'ok', exitCode: 0 } })
+  await run('tool.call', mac)
+  await run('tool.result', { ...mac, status: 'done', output: 'Exit code 0' })
+  await run('agent.end', { status: 'done', messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Fixed.' }] }] })
+  await run('agent.start', { id: 9, message: 'again' })
+
+  const lines = readFileSync(log, 'utf8').trim().split('\n')
+  const sent = lines.filter((_, i) => i % 2).map(line => JSON.parse(line))
+  assert.deepEqual(lines.filter((_, i) => i % 2 === 0).map(line => line.replace('hook --provider amp ', '')), [
+    'session-start', 'user-prompt', '--code-state pre-tool', '--code-state post-tool-failure',
+    '--code-state post-tool', 'pre-tool', 'post-tool', 'stop', 'session-end', 'session-start', 'user-prompt',
+  ])
+  assert.ok(sent.every(data => data.session_id === 'T-example' && data.cwd === root))
+  assert.deepEqual(sent.slice(3, 5).map(data => [data.exit_code, data.tool_response]), [[2, 'no'], [0, 'ok']])
+  assert.equal(sent[7].last_assistant_message, 'Fixed.')
+  assert.deepEqual([sent[0].source, sent[9].source], ['startup', 'resume'])
+  assert.deepEqual(logs, [])
+})
+
+test('a failure to record never blocks a tool call', async () => {
+  process.env.AGENT_STRACE_BIN = '/nonexistent/agent-strace'
+  const { handlers, logs } = host(0, pathToFileURL(tmpdir()).href)
+  const event = { thread: ctx.thread, toolUseID: 'TU-1', tool: 'shell_command', input: { command: 'ls' } }
+  assert.deepEqual(await handlers['tool.call'](event, ctx), { action: 'allow' })
+  assert.equal(logs.length, 1)
 })

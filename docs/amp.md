@@ -2,7 +2,7 @@
 
 A checkout test passes. Before the push lands, someone changes the free shipping threshold in another file. Git rebases the branch cleanly. Does the earlier test still describe the commit about to ship?
 
-The [Amp project plugin example](https://github.com/Siddhant-K-code/agent-trace/tree/main/examples/amp/agent-trace) records one Python test run and checks it against the current commit. It adds an editable reminder to [Ship](https://ampcode.com/docs/orbs/shipping#the-default-ship-flow) to compare again before each push attempt. You can also [read existing traces over MCP](#read-existing-traces-in-amp) independently.
+The [Amp project plugin example](https://github.com/Siddhant-K-code/agent-trace/tree/main/examples/amp/agent-trace) records one Python test run and checks it against the current commit. It also [records each thread](#record-threads), so `review` can read its ordinary test runs in any language. It adds an editable reminder to [Ship](https://ampcode.com/docs/orbs/shipping#the-default-ship-flow) to compare again before each push attempt. You can also [read existing traces over MCP](#read-existing-traces-in-amp) independently.
 
 ## Install the Ship example
 
@@ -62,12 +62,34 @@ python3 .amp/plugins/agent-trace/probe.py compare T-demo
 
 For a second check, rebase a disposable branch onto a base that changed the threshold and ask for `compare` again in the **same thread**. Expect `surroundings_changed` when the changed setting is outside the branch diff. If the next run fails on the new commit, the result can be both `exact` and `failed`.
 
+## Record threads
+
+The plugin sends each prompt, tool call, tool result and final reply to [`agent-strace hook --provider amp`](commands.md#hook), as the other [agent CLI hooks](integrations.md#agent-cli-hooks) do. The agent does not have to call anything. `agent-strace` must be on the executor's `PATH`, or set `AGENT_STRACE_BIN` to its path.
+
+```sh
+agent-strace list
+agent-strace review SESSION_ID --commits origin/main..HEAD
+```
+
+- One thread is one session under `.agent-traces/` in the workspace root. A thread has no end, so each turn is recorded as a start and an end, and the next turn resumes the session. The session ID is the first 16 characters of the thread ID. The session's `conversation_id` holds the full thread ID.
+- For a shell command that runs a known check, the plugin passes [`--code-state`](setup.md#code-state-around-checks), so `review` can tell which code the check ran on.
+- Prompts, commands, file contents and output are recorded, with secrets redacted. To leave them out, add `'--metadata-only'` to `HOOK` in `index.ts`. `review` then cannot tell which commands were tests.
+- Amp waits for the hook around each tool call. A failure to record is logged and never blocks the thread.
+
+Not covered:
+
+- Tools that run on Amp's servers, such as `web_search`, `code_exec`, `read_thread`, `create_thread` and `Task`. Amp sends plugins no event for them. A `Task` subagent's own commands and edits are recorded in the thread's session, without marking them as the subagent's.
+- The code a check ran on when it runs on a Mac satellite. The satellite has its own copy of the files. A `mac_shell` call and its output are recorded, but its outcome can be unknown.
+- The outcome of a command that continues in the background.
+- Model names, token counts and cost.
+- Threads that ran without the plugin.
+
 ## Limits and storage
 
 - [`changes.prompt`](https://ampcode.com/docs/customize/plugins#changes-prompt) adds instructions to **Ship** only. Open the dialog to inspect them before sending. The agent can skip a step. Keep required CI checks on the final commit.
-- Only calls to this tool record tests. Ordinary shell runs, prompts and other Amp actions are outside the example. Run one check at a time per thread. Ignored files, installed dependencies and test coverage are outside the comparison.
+- `compare` reads only the tests that this tool ran, never ordinary shell runs. Run one check at a time per thread. Ignored files, installed dependencies and test coverage are outside the comparison.
 - The worktree's Git directory holds `amp-agent-trace/<SHA-256 of thread ID>/`. Each test creates a local AgentTrace session. It can contain file paths and Git object IDs. The tool returns a summary to the Amp thread and discards raw test output. Run the suite directly to debug a failure.
-- To remove the example, remove the two plugin files and reload configuration. Local evidence stays in the Git directory until you remove it or discard the checkout.
+- To remove the example, remove the two plugin files and reload configuration. Local evidence stays in the Git directory and `.agent-traces/` until you remove it or discard the checkout.
 
 ## Read existing traces in Amp
 

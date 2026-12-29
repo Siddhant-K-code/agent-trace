@@ -1,6 +1,10 @@
+import { spawn } from 'node:child_process'
 import type { PluginAPI } from '@ampcode/plugin'
 
-export const description = 'Compare the last unittest run in this thread with the commit about to ship.'
+export const description = 'Record threads with agent-strace, and compare the last unittest run with the commit about to ship.'
+
+// Add '--metadata-only' to record no prompts, commands, file contents or output.
+const HOOK = ['hook', '--provider', 'amp']
 
 export default function (amp: PluginAPI) {
   amp.on('changes.prompt', event => {
@@ -15,6 +19,49 @@ export default function (amp: PluginAPI) {
         'A match applies only to this test run. Follow all existing push and review requirements.',
       ].join(' '),
     }
+  })
+
+  // A failure to record is only logged. It never blocks or changes the thread.
+  const record = (event: string, thread: string, data: Record<string, unknown>, flags: string[] = []) =>
+    new Promise<void>((resolve, reject) => {
+      const uri = amp.system.workspaceRoot
+      if (!uri) return resolve()
+      const cwd = amp.helpers.filePathFromURI(uri)
+      const child = spawn(process.env.AGENT_STRACE_BIN || 'agent-strace', [...HOOK, ...flags, event], {
+        cwd, timeout: 15_000, stdio: ['pipe', 'ignore', 'ignore'],
+      })
+      child.on('error', reject)
+      child.on('close', code => code === 0 ? resolve() : reject(`exit code ${code}`))
+      child.stdin.on('error', () => {})
+      child.stdin.end(JSON.stringify({ ...data, session_id: thread, cwd }))
+    }).catch(error => amp.logger.log(`agent-trace could not record ${event}: ${error}`))
+  // The Mac satellite runs mac_shell on its own copy of the files, so this checkout says nothing about it.
+  const codeState = (tool: string) => tool === 'shell_command' ? ['--code-state'] : []
+
+  // A thread has no end, so each turn is one start and end. A later turn resumes the same session.
+  amp.on('agent.start', async ({ thread, id, message }, ctx) => {
+    const [first] = await ctx.thread.messages({ full: true, from: 'start', limit: 1 }).catch(() => [])
+    await record('session-start', thread.id, { source: !first || first.id === id ? 'startup' : 'resume' })
+    await record('user-prompt', thread.id, { prompt: message })
+  })
+  amp.on('agent.end', async ({ thread, status, messages }) => {
+    const reply = messages.findLast(message => message.role === 'assistant')
+    const text = reply?.content.map(part => part.type === 'text' ? part.text : '').join('')
+    if (text) await record('stop', thread.id, { last_assistant_message: text })
+    await record('session-end', thread.id, { reason: status })
+  })
+  // Amp waits for this handler, so the code is read before a check can change it.
+  amp.on('tool.call', async ({ thread, toolUseID, tool, input }) => {
+    await record('pre-tool', thread.id, { tool_name: tool, tool_input: input, tool_use_id: toolUseID }, codeState(tool))
+    return { action: 'allow' }
+  })
+  amp.on('tool.result', async ({ thread, toolUseID, tool, input, status, output, error }) => {
+    const shell = output as { output?: unknown; exitCode?: number } | undefined
+    const failed = status !== 'done' || !!shell?.exitCode
+    await record(failed ? 'post-tool-failure' : 'post-tool', thread.id, {
+      tool_name: tool, tool_input: input, tool_use_id: toolUseID, exit_code: shell?.exitCode,
+      tool_response: shell?.output ?? output ?? error ?? '',
+    }, codeState(tool))
   })
 
   amp.registerTool({
