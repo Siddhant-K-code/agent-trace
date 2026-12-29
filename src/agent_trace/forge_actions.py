@@ -577,6 +577,20 @@ def _github_target(arguments: Mapping[str, Any]) -> tuple[str, str]:
     return repository, numbers.pop() if len(numbers) == 1 else ""
 
 
+def _gitlab_target(arguments: Mapping[str, Any]) -> tuple[str, str]:
+    """Keep each part of the target only when its supplied spellings agree.
+
+    A project path is compared decoded, and without case as GitLab resolves it,
+    so ``acme%2Fwidget`` and ``acme/Widget`` name the same project.
+    """
+    projects = [unquote(_argument(arguments, key)) for key in ("project_id", "projectId") if key in arguments]
+    iids = [_argument(arguments, key) for key in ("merge_request_iid", "mergeRequestIid") if key in arguments]
+    return (
+        projects[0] if projects and len({project.lower() for project in projects}) == 1 else "",
+        iids[0] if iids and len(set(iids)) == 1 else "",
+    )
+
+
 def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
     """Return the approval or merge that a call of an MCP tool submits, or None.
 
@@ -586,8 +600,7 @@ def mcp_action(tool_name: str, arguments: Any) -> ForgeAction | None:
     if action is None or not isinstance(arguments, Mapping):
         return None
     if action.forge == "gitlab":
-        repository = unquote(_argument(arguments, "project_id", "projectId"))
-        number = _argument(arguments, "merge_request_iid", "mergeRequestIid")
+        repository, number = _gitlab_target(arguments)
     else:
         if action.action == "approve" and _argument(arguments, "event").upper() != "APPROVE":
             return None

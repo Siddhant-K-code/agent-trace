@@ -389,6 +389,44 @@ class McpActionTest(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertEqual(mcp_action("merge_pull_request", {**target, **extra}), merge("", "acme/widget"))
 
+    def test_gitlab_target_spellings(self):
+        for arguments in (
+            {"project_id": "acme/widget", "merge_request_iid": 17},
+            {"projectId": "acme/widget", "mergeRequestIid": "17"},
+            {"project_id": "acme/widget", "projectId": "acme/widget", "merge_request_iid": 17, "mergeRequestIid": "17"},
+            {"project_id": "acme%2Fwidget", "projectId": "acme/widget", "merge_request_iid": 17, "mergeRequestIid": 17},
+            {"projectId": "acme%2Fwidget", "mergeRequestIid": 17},
+            {"project_id": "acme/widget", "projectId": "Acme/Widget", "merge_request_iid": 17},
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(
+                    mcp_action("mcp__gitlab__merge_merge_request", arguments), merge("17", "acme/widget", "gitlab")
+                )
+                self.assertEqual(
+                    mcp_action("mcp__gitlab__approve_merge_request", arguments),
+                    approve("17", "acme/widget", "gitlab"),
+                )
+
+    def test_gitlab_unknown_or_conflicting_targets(self):
+        for arguments, expected in (
+            ({"project_id": "acme/widget", "projectId": "acme/other", "merge_request_iid": 17},
+             merge("17", "", "gitlab")),
+            ({"project_id": "acme/widget", "merge_request_iid": 17, "mergeRequestIid": 18},
+             merge("", "acme/widget", "gitlab")),
+            ({"project_id": "acme/widget", "projectId": "acme/other", "merge_request_iid": 17, "mergeRequestIid": 18},
+             merge("", "", "gitlab")),
+            ({"merge_request_iid": 17}, merge("17", "", "gitlab")),
+            ({"project_id": "acme/widget"}, merge("", "acme/widget", "gitlab")),
+            ({}, merge("", "", "gitlab")),
+            ({"project_id": True, "merge_request_iid": 17}, merge("17", "", "gitlab")),
+            ({"project_id": "acme/widget", "projectId": True, "merge_request_iid": 17}, merge("17", "", "gitlab")),
+            ({"project_id": "acme/widget", "merge_request_iid": True}, merge("", "acme/widget", "gitlab")),
+            ({"project_id": "acme/widget", "merge_request_iid": 17, "mergeRequestIid": True},
+             merge("", "acme/widget", "gitlab")),
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(mcp_action("mcp__gitlab__merge_merge_request", arguments), expected)
+
     def test_tools(self):
         pull = {"owner": "o", "repo": "r", "pullNumber": 5}
         for tool, arguments, expected in (
