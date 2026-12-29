@@ -187,6 +187,28 @@ class _HealthBase(unittest.TestCase):
 
 
 class TestHookSessions(_HealthBase):
+    def test_short_claude_transcript_lifetime_warns_without_changing_health(self):
+        hook_session("claudeend0000001", "claude")
+        settings_dir = Path(self.trace_dir).parent
+        env = patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(settings_dir))
+        env.start()
+        self.addCleanup(env.stop)
+        managed = patch("agent_trace.hook_config.claude_managed_settings_dir", return_value=settings_dir / "managed")
+        managed.start()
+        self.addCleanup(managed.stop)
+        settings = settings_dir / "settings.json"
+        settings.write_text('{"cleanupPeriodDays": 7, "unrelated": "private value"}')
+        from agent_trace.retention import RetentionConfig
+        policy = RetentionConfig(min_age_days=14)
+        with patch.object(RetentionConfig, "load", return_value=policy):
+            code, payload = self.health_json("claudeend0000001")
+            self.assertEqual(code, 0)
+            self.assertIn("7 days", payload["retention_warning"])
+            self.assertNotIn("private value", json.dumps(payload))
+            self.assertIn("cleanupPeriodDays", self.run_health("claudeend0000001")[1])
+            settings.write_text('{"cleanupPeriodDays": 14}')
+            self.assertNotIn("retention_warning", self.health_json("claudeend0000001")[1])
+
     def test_ended_claude_session_reports_only_declared_limitations(self):
         hook_session("claudeend0000001", "claude")
 

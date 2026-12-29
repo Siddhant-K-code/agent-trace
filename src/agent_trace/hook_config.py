@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,6 +76,55 @@ def claude_config_dir() -> Path:
     if value is None:
         return Path("~/.claude").expanduser()
     return Path(os.path.abspath(value))
+
+
+def claude_managed_settings_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/ClaudeCode")
+    if sys.platform == "win32":
+        return Path(r"C:\Program Files\ClaudeCode")
+    return Path("/etc/claude-code")
+
+
+def claude_retention_warning(floor: int) -> str | None:
+    """Compare the effective cleanup setting without inspecting transcripts."""
+    if floor <= 0:
+        return None
+    try:
+        directory = claude_config_dir()
+        managed = claude_managed_settings_dir()
+        drop_ins = managed / "managed-settings.d"
+        if directory.is_symlink() or managed.is_symlink() or drop_ins.is_symlink():
+            return None
+        paths = [directory / "settings.json", managed / "managed-settings.json"]
+        if drop_ins.is_dir():
+            paths.extend(sorted((p for p in drop_ins.iterdir()
+                                 if p.suffix == ".json" and not p.name.startswith(".")), key=lambda p: p.name))
+        days = 30
+        configured = directory.is_dir()
+        for path in paths:
+            if path.is_symlink():
+                return None
+            if not path.exists():
+                continue
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_BYTES:
+                return None
+            settings = _read_json(path)
+            if not isinstance(settings, dict):
+                return None
+            configured = True
+            days = settings.get("cleanupPeriodDays", days)
+        if not configured:
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if type(days) is int and 0 <= days < floor:
+        return (
+            f"Claude Code cleanupPeriodDays ({days} days) is below the "
+            f"retention floor ({floor} days). Transcripts may expire before import or backfill."
+        )
+    return None
 
 
 def gemini_config_dir() -> Path:
