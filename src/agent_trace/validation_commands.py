@@ -80,6 +80,7 @@ _VALIDATION_PREFIXES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("xcodebuild", "test-without-building"), "xcodebuild test", "test"),
     (("xcodebuild", "build"), "xcodebuild build", "check"),
     (("xcodebuild", "build-for-testing"), "xcodebuild build", "check"),
+    (("xcodebuild", "analyze"), "xcodebuild analyze", "check"),
 )
 # xcodebuild options whose value could read as an action: "-scheme test".
 _XCODE_VALUE_OPTIONS = frozenset({

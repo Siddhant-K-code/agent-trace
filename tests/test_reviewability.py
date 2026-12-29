@@ -201,6 +201,7 @@ class TestClassifyValidation(unittest.TestCase):
             "cd App && xcodebuild test-without-building -scheme App": [("xcodebuild test", "test")],
             "xcodebuild -scheme App build test": [("xcodebuild test", "test")],
             "xcodebuild test -scheme App": [("xcodebuild test", "test")],
+            "xcodebuild -scheme App analyze": [("xcodebuild analyze", "check")],
             "swift build -c release && swift test": [("swift build", "check"), ("swift test", "test")],
         }
         for command, expected in cases.items():
