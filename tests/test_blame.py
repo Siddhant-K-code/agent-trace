@@ -591,6 +591,28 @@ class TestBlame(BlameCase):
         result = self.assert_event(2, "named", 3)
         self.assertEqual((result.link, result.also), ("commit_trailer", ()))
 
+    def test_amp_trailer(self):
+        thread = "T-01a2bd14-2a4c-743b-ba12-3a71603c262a"
+        write = ("Write", {"file_path": "calc.py", "content": SOURCE})
+        self.session("near", "start", write)
+        self.session(thread, "start", write, start=COMMIT_TIME - 900_000)
+        self.commit(SOURCE, message=f"change\n\nAmp-Thread-ID: https://ampcode.com/threads/{thread}")
+        result = self.assert_event(2, thread, 3)
+        self.assertEqual((result.link, result.also), ("commit_trailer", ()))
+        # A thread that was never recorded or imported leaves the line unknown:
+        # the trailer says that the session near the commit is not the one.
+        shutil.rmtree(self.root / "traces" / thread)
+        result = self.blame(2)
+        self.assertEqual((result.confidence, result.session_id), ("unknown", ""))
+        self.assertIn("not in the trace store", result.reason)
+
+    def test_both_trailers_in_one_commit(self):
+        self.session("named", "start", ("Write", {"file_path": "calc.py", "content": SOURCE}))
+        self.commit(SOURCE, message="change\n\nAmp-Thread-ID: https://ampcode.com/threads/T-1\n"
+                                    "Agent-Strace-Session: named")
+        result = self.assert_event(2, "named", 3)
+        self.assertEqual(result.blamed.trailers, ("T-1", "named"))
+
     def test_only_the_first_trailers_are_read(self):
         self.session("named", "start", ("Write", {"file_path": "calc.py", "content": SOURCE}))
         rows = [f"Agent-Strace-Session: none-{number}" for number in range(50)]

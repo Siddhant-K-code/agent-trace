@@ -2283,7 +2283,7 @@ What led to it: agent-strace why a84664242afa4516 14
 ```
 
 1. `git blame` names the commit, with the file and line there. Your git settings apply, such as `blame.ignoreRevsFile`.
-2. The commit is linked to sessions. When it has `Agent-Strace-Session: <session-id>` trailers, only the first 50 sessions they name and their subagents are read. Otherwise the sessions that wrote the file while the commit was made are, as in review's [`file_overlap` link](review.md#how-sessions-are-linked): from 24 hours before the commit to an hour after it. Of the sessions that started before that time ends, the newest 200 are read.
+2. The commit is linked to sessions. When it has `Agent-Strace-Session: <session-id>` trailers, or the `Amp-Thread-ID: https://ampcode.com/threads/<thread-id>` ones Amp writes, only the first 50 sessions they name and their subagents are read. Otherwise the sessions that wrote the file while the commit was made are, as in review's [`file_overlap` link](review.md#how-sessions-are-linked): from 24 hours before the commit to an hour after it. Of the sessions that started before that time ends, the newest 200 are read. When a commit has trailers and none names a session in the trace store, the line is `unknown`, so [record or import](amp.md) an Amp thread first.
 3. The line's text is followed through the write and edit events of those sessions, in time order and up to the commit. An event that moves the line, quotes it, or writes the whole file again did not add it.
 
 | Confidence | Meaning |

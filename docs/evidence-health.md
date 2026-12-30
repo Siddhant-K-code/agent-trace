@@ -346,7 +346,8 @@ it can be missing or reworded. There is one signal per distinct value, and
 **`amp_thread`.** By default, Amp adds an
 `Amp-Thread-ID: https://ampcode.com/threads/T-<uuid>` trailer to the commits
 it makes. There is one signal per distinct value, as for `claude_session`. The
-signal does not say whether the thread is in the trace store.
+signal does not say whether the thread is in the trace store;
+[`blame`](commands.md#blame) uses the trailer to find it there.
 
 **`assisted_by` and `generated_by`.** Some projects ask contributors to
 declare AI assistance with a trailer that names the tool instead of a
