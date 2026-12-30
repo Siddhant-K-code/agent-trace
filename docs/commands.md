@@ -559,7 +559,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.157.0
+  - uses: Siddhant-K-code/agent-trace@v0.158.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -792,10 +792,11 @@ first hook was not SessionStart. Names set with `record --name`, the SDK or an
 importer are not used. A session read from an
 [Entire checkpoint](evidence-health.md#entire-checkpoints), whose
 `session_start` mode is `entire-checkpoint`, applies the `entire` entry when no
-hook evidence names a provider. When no matrix entry applies, no provider
+hook evidence names a provider. An imported [Amp thread](#amp-threads) always
+applies the `amp-export` entry, also when hooks later add to it. When no matrix entry applies, no provider
 limitations are assessed and a note says why. This covers sessions recorded by
 the MCP proxy, exec wrapper or SDK, other imported sessions, providers without
-an entry (Gemini CLI, Cursor) and sessions whose events name more than one
+an entry (Gemini CLI, Cursor, Amp) and sessions whose events name more than one
 provider.
 
 For a session read from an Entire checkpoint, `health` also checks the
@@ -902,7 +903,7 @@ agent-strace import --enrich [--with-text] <events.jsonl>
 agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]
 agent-strace import --claude-action <claude-execution-output.json>
 ```
-Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl`, a Codex rollout or the execution file of a [Claude Code GitHub Action](ci-agents.md#claude-code-github-action) run; see [Claude Code GitHub Action runs](#claude-code-github-action-runs). A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
+Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl`, a Codex rollout, the execution file of a [Claude Code GitHub Action](ci-agents.md#claude-code-github-action) run or an exported [Amp thread](#amp-threads); see [Claude Code GitHub Action runs](#claude-code-github-action-runs). A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
 
 `--grade-firewall` reads the original gh-aw file or standard input (`-`) and
 prints [aggregate firewall grades](gh-aw.md#grade-firewall-evidence-locally).
@@ -915,8 +916,8 @@ Unreadable or invalid input exits 1. Conflicting import modes exit 2.
 
 A file whose first character is `[` and that parses as a Claude Code Action
 execution file is read as one, whatever it is called; see
-[Claude Code GitHub Action runs](#claude-code-github-action-runs). For any
-other file, the first JSON-object line that is not skipped (see below) decides the
+[Claude Code GitHub Action runs](#claude-code-github-action-runs), and so is a
+whole [Amp thread export](#amp-threads). For any other file, the first JSON-object line that is not skipped (see below) decides the
 format. A gh-aw `aw_session.jsonl` file starts with a `session.format` record;
 it is read as described in [Import GitHub Agentic Workflows runs](gh-aw.md),
 never as a Claude Code transcript, and a first line shaped like one of its
@@ -961,8 +962,8 @@ These errors print one line to stderr, exit 1 and write nothing:
   example because it is a directory, a symlink loop or a file you cannot read.
 - `Cannot import <path>: no Claude Code transcript records; import reads
   Claude Code transcripts, gh-aw aw_session.jsonl files, GitHub Copilot
-  events.jsonl files, Codex rollouts and Claude Code Action execution files
-  only`: no line is a Claude Code transcript record and the first record is
+  events.jsonl files, Codex rollouts, Claude Code Action execution files and
+  Amp thread exports only`: no line is a Claude Code transcript record and the first record is
   not a Copilot or Codex one, for example an empty file or another tool's
   JSONL. Earlier versions imported
   such a file as an empty `claude-code` session, named after the file when the
@@ -1120,6 +1121,29 @@ the file is larger or slower, or enrichment fails for any other reason, it
 adds nothing, prints one `agent-strace: enrichment skipped: <reason>` line to
 stderr and the hook still succeeds. With `AGENT_STRACE_ENDPOINT` set, the
 events are in the collector, not the local store, so enrichment is skipped.
+
+#### Amp threads
+
+```bash
+amp threads export T-... > thread.json
+agent-strace import thread.json
+```
+
+Builds a session from a whole [Amp](amp.md) thread, for one that ran without the
+plugin. A thread that the plugin recorded is already in the store, and nothing is
+written. Prompts a person sent, assistant text, token usage, tool
+calls and their results are kept under the full thread ID, with the exit codes Amp recorded for
+`shell_command` and `mac_shell`. Tool names and arguments are Amp's own.
+
+Reasoning and the text Amp injects are never stored. Messages another thread, a
+schedule or an event sent are counted and not stored, so `review` does not take
+them for human turns. The export has no steps for a `Task` subagent and no
+results for calls made inside `code_exec`; the summary counts both. A command
+that went on in the background, or timed out on a Mac, has no exit code, and
+`review` reports its outcome as unknown. So it does for one still running, or
+waiting for approval, when the thread was exported. A file holds one thread.
+[`health`](#health) grades the session `partial` at best, also after hooks add
+to it: see [Amp thread export](capture-matrix.md#amp-thread-export).
 
 #### Claude Code GitHub Action runs
 
@@ -2281,7 +2305,7 @@ Stable commands that agent hooks, the GitHub Action, `share` and other tools cal
 
 ### `hook`
 ```
-agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] [--code-state] <event>
+agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode|amp] [--metadata-only] [--code-state] <event>
 ```
 Internal hook receiver used by the configurations generated by `setup`. It
 reads one provider hook payload as JSON from standard input and appends the
@@ -3803,7 +3827,9 @@ missing or empty one from the same environment variables as [`optimize`](#optimi
 
 The legacy `files_scoped` scorer measures the fraction of file operations inside
 `allowed_paths`. It counts direct file-read calls (`Read`, `View`, `read_file`,
-`file_read` and `open_file`) and files named by edit tools such as `Write`,
+`file_read` and `open_file`), text editor calls (`str_replace_editor` and
+`str_replace_based_edit_tool`, including `view` and MCP-prefixed forms) and
+files named by edit tools such as `Write`,
 `Edit`, `MultiEdit` and `NotebookEdit`. A read can name its file in any path
 argument, such as `file_path`, `path`, `filePath`, `absolute_path` or
 `target_file`. Each file in an `apply_patch` call counts once. Only tool calls
@@ -4525,7 +4551,7 @@ names:
 - A `file_write` or `file_read` event names its `path`, `file_path` or `uri`.
 
 An edit is a `file_write` event or a call to `apply_patch`, `create`,
-`delete_file`, `edit`, `edit_file`, `file_edit`, `insert`, `multiedit`,
+`create_file`, `delete_file`, `edit`, `edit_file`, `file_edit`, `insert`, `multiedit`,
 `notebookedit`, `patch`, `replace`, `search_replace`, `str_replace`,
 `str_replace_based_edit_tool`, `str_replace_editor`, `write`, `write_file`
 or `write_to_file`, in any case. A `str_replace_editor` or

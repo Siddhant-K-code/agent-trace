@@ -89,7 +89,7 @@ activity. Tool names are matched without regard to case.
   when any path it names is one, whichever argument holds it: `file_path`,
   `path`, `absolute_path`, `filePath`, `target_file`, `notebook_path` or
   `uri`.
-- **File write**: `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `create`,
+- **File write**: `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `create`, `create_file`,
   `insert`, `replace`, `str_replace`, `search_replace`, `edit_file`,
   `file_edit`, `write_file`, `write_to_file` and `delete_file`, an editor
   call with any command but `view`, and the patch tools `apply_patch` and

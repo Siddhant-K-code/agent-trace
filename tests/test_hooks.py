@@ -60,6 +60,7 @@ from agent_trace.otlp import session_to_otlp, session_to_otlp_genai
 from agent_trace.redact import redact_data, redaction_marker
 from agent_trace.reviewability import _result_status
 from agent_trace.runner_summary import output_text, summary_outcome
+from agent_trace.session_outcome import tool_result_status
 from agent_trace.store import TraceStore
 from agent_trace.telemetry import SESSION_COMPLETED
 
@@ -2184,6 +2185,18 @@ class TestConcurrentAgentIsolation(unittest.TestCase):
         self.assertTrue(active.exists())
         self.assertFalse((Path(self.tmpdir).parent / "outside-marker").exists())
 
+    def test_amp_state_files_name_the_whole_thread(self):
+        thread = "T-019b5f3a-2c41-7d2e-9a10-5b6c7d8e9f01"
+        self.addCleanup(os.environ.pop, "AGENT_TRACE_AMP_SESSION_ID", None)
+        handle_session_start({"session_id": thread, "source": "startup"}, provider="amp")
+        active = _active_session_path("amp")
+        # Deleting a session finds its state files by this part of the name.
+        self.assertEqual(bytes.fromhex(active.name.split(".")[4]).decode(), thread)
+
+        active.unlink()  # the canonical marker is cleared without it too
+        _clear_active_session("amp")
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, ".active-session")))
+
     def test_distinct_raw_provider_ids_cannot_collide(self):
         os.environ["AGENT_TRACE_CLAUDE_SESSION_ID"] = "same/id"
         first = _state_suffix("claude")
@@ -2868,6 +2881,62 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
                 stdin = f'{{"session_id": "{self.SESSION}", "model": {{"id": "m"}}, "cost": {cost}}}'.encode()
                 self.assertEqual(self.hook(["--provider", "opencode", "post-model-request"], stdin), "")
                 self.assertEqual(self.last().data, {"hook_event": "post_model_request", "provider": "opencode", "model": "m"})
+
+    def test_amp_exit_code_survives_the_cut_and_metadata_only(self):
+        for flags in ((), ("--metadata-only",)):
+            for event, code, outcome in (("post-tool", 0, "passed"), ("post-tool-failure", 2, "failed")):
+                with self.subTest(flags=flags, code=code):
+                    payload = {"session_id": self.SESSION, "tool_name": "shell_command", "exit_code": code,
+                               "tool_input": {"command": "make test"}, "tool_response": "line\n" * 5000}
+                    self.hook(["--provider", "amp", *flags, event], json.dumps(payload).encode())
+                    self.assertEqual(tool_result_status(self.last()), (outcome, code, ""))
+
+    def test_only_a_whole_amp_exit_code_is_stored(self):
+        payload = {"session_id": self.SESSION, "tool_name": "shell_command",
+                   "tool_input": {"command": "make test"}, "tool_response": "ok"}
+        for provider, code in (("amp", True), ("amp", "2"), ("amp", None), ("claude", 2)):
+            with self.subTest(provider=provider, code=code):
+                self.hook(["--provider", provider, "post-tool"], json.dumps({**payload, "exit_code": code}).encode())
+                self.assertNotIn("exit_code", self.last().data)
+
+    def test_an_amp_command_without_an_exit_code_is_unknown(self):
+        # It went on in the background, or timed out on the Mac. The last line is only what it printed.
+        for tool in ("shell_command", "mac_shell"):
+            for flags in ((), ("--metadata-only",)):
+                with self.subTest(tool=tool, flags=flags):
+                    payload = {"session_id": self.SESSION, "tool_name": tool,
+                               "tool_input": {"command": "make test"}, "tool_response": "running\nExit code 0"}
+                    self.hook(["--provider", "amp", *flags, "post-tool"], json.dumps(payload).encode())
+                    self.assertEqual(tool_result_status(self.last()), ("unknown", None, "no exit code recorded"))
+                    # A call that Amp reports as cancelled or failed is not unknown, and other agents' results are read as before.
+                    payload["tool_response"] = "cancelled"
+                    self.hook(["--provider", "amp", *flags, "post-tool-failure"], json.dumps(payload).encode())
+                    self.assertEqual(tool_result_status(self.last())[0], "failed")
+                    self.hook(["--provider", "codex", *flags, "post-tool"], json.dumps(payload).encode())
+                    self.assertNotIn("background_shell", self.last().data)
+
+    def test_amp_threads_keep_their_whole_id(self):
+        # The first 16 characters are the creation time, the same for both.
+        one, two = "T-019b5f3a-2c41-7d2e-9a10-5b6c7d8e9f01", "T-019b5f3a-2c41-7f00-8c11-0a1b2c3d4e02"
+        def send(event, **payload):
+            self.hook(["--provider", "amp", event], json.dumps(payload).encode())
+        store = TraceStore(self.traces)
+        for thread in (one, two):
+            send("session-start", session_id=thread, source="startup")
+            send("user-prompt", session_id=thread, prompt=thread)
+        send("session-end", session_id=one, reason="done")
+        send("session-start", session_id=one, source="resume")
+        for thread in (one, two):
+            meta = store.load_meta(thread)
+            self.assertEqual((meta.conversation_id, meta.ended_at), (thread, None))
+            self.assertEqual([e.data["prompt"] for e in store.load_events(thread)
+                              if e.event_type == EventType.USER_PROMPT], [thread])
+        # A payload cut short names no thread, so it must not end the last one started.
+        for event, stdin in (("user-prompt", b"not json"), ("session-end", b'{"session_id": "T-019b')):
+            self.hook(["--provider", "amp", event], stdin)
+        for thread, events in ((one, 4), (two, 2)):
+            self.assertIsNone(store.load_meta(thread).ended_at)
+            self.assertEqual(len(store.load_events(thread)), events)
 
     def test_payload_too_deep_to_parse(self):
         # Python 3.10 raises RecursionError on JSON past about 1000 levels,

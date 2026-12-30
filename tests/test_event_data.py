@@ -7,6 +7,8 @@ import unittest
 from agent_trace import disclosure
 from agent_trace.event_data import (
     NonObjectEventDataError,
+    edited_paths,
+    is_edit,
     left_out_event_warning,
     list_field,
     number_field,
@@ -589,6 +591,11 @@ class TestEditorAccess(unittest.TestCase):
         for data in ("text", ["str_replace_editor"], None, 4):
             with self.subTest(data=data):
                 self.assertEqual(editor_access(_tool_call(data)), "")
+
+    def test_create_file_is_an_edit(self):
+        event = _tool_call({"tool_name": "create_file", "arguments": {"path": "a.py", "content": "x"}})
+        self.assertTrue(is_edit(event))
+        self.assertEqual(edited_paths(event), ["a.py"])
 
     def test_it_agrees_with_is_editor_view_and_is_edit(self):
         from agent_trace.event_data import editor_access, is_edit, is_editor_view

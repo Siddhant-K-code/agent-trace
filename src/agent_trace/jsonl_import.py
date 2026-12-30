@@ -10,7 +10,7 @@ This module parses those logs and converts them into agent-trace's
 TraceEvent/SessionMeta format, so they can be replayed, exported,
 and analyzed with all existing agent-trace commands. It also routes the
 other logs ``agent-strace import`` reads: gh-aw ``aw_session.jsonl`` files,
-GitHub Copilot ``events.jsonl`` files and Codex rollouts.
+GitHub Copilot ``events.jsonl`` files, Codex rollouts and Amp thread exports.
 """
 
 from __future__ import annotations
@@ -113,7 +113,7 @@ class _UnreadableLog(OSError):
 
 _IMPORT_FORMATS = (
     "Claude Code transcripts, gh-aw aw_session.jsonl files, GitHub Copilot "
-    "events.jsonl files, Codex rollouts and Claude Code Action execution files"
+    "events.jsonl files, Codex rollouts, Claude Code Action execution files and Amp thread exports"
 )
 
 
@@ -220,6 +220,7 @@ def cmd_import(args: argparse.Namespace) -> int:
         return cmd_grade_firewall(args)
 
     from .agent_transcript_import import import_summary as transcript_summary
+    from .amp_import import import_summary as amp_summary
     from .aw_session_import import import_summary
     from .claude_action_import import import_summary as claude_action_summary
 
@@ -297,6 +298,8 @@ def cmd_import(args: argparse.Namespace) -> int:
             )
         elif fmt == "codex":
             hint = "  The Codex hooks may have captured it.\n"
+        elif store.load_meta(session_id).agent_name == "amp":
+            hint = "  The Amp plugin may have captured it.\n"
         sys.stderr.write(
             f"Session {session_id} is already imported; nothing written.\n"
             f"{hint}"
@@ -306,7 +309,7 @@ def cmd_import(args: argparse.Namespace) -> int:
 
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
-    extra = transcript_summary(events)
+    extra = transcript_summary(events) or amp_summary(events)
     if extra:
         counts = f"  {meta.tool_calls} tool calls, {meta.total_tokens} tokens\n"
     else:
@@ -478,8 +481,8 @@ def import_jsonl(
     duplicate its events. With ``merge=True`` the existing session's
     metadata is replaced and this log's events are appended to it instead;
     ``skills --from-claude`` uses this to merge transcripts that share a
-    session ID. With ``agent_transcripts=False`` a Copilot ``events.jsonl``
-    or a Codex rollout raises :class:`NotClaudeTranscript` instead of being
+    session ID. With ``agent_transcripts=False`` a Copilot ``events.jsonl``,
+    a Codex rollout or an Amp thread export raises :class:`NotClaudeTranscript` instead of being
     imported, so ``skills --from-claude`` reads only Claude Code sessions.
 
     Parameters
@@ -538,6 +541,13 @@ def _import_jsonl(
     parsed = sniff_execution_file(path)
     if parsed is not None:
         return import_claude_action(path, store, merge=merge, parsed=parsed)
+
+    if agent_transcripts:
+        from .amp_import import import_amp_thread, sniff_amp_export
+
+        thread = sniff_amp_export(path)
+        if thread is not None:
+            return import_amp_thread(path, store, merge=merge, thread=thread)
 
     # First pass: extract metadata from first entry
     session_id = ""

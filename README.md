@@ -100,7 +100,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.157.0
+      - uses: Siddhant-K-code/agent-trace@v0.158.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
 ```
@@ -141,7 +141,7 @@ The packet leaves out prompts, responses, commands, paths, and tool values unles
 | Copilot cloud agent | Partial and unverified, only through a [collector](docs/copilot-cloud-agent.md). |
 | Claude Code GitHub Action | No hooks. Partial and unverified: tool calls and results [imported](docs/ci-agents.md) from the run's execution file. No prompt. |
 | OpenCode | A [plugin](docs/setup.md#opencode): prompts, tool calls, final replies, subagents. Unverified. |
-| Amp | The [Ship example](docs/amp.md) records a Python test run on request and compares it with the commit about to ship. |
+| Amp | The [plugin example](docs/amp.md) records each thread, and compares a Python test run with the commit about to ship. |
 | Gemini CLI, Cursor (now [Grok Build](https://docs.grok.com/build/)) | Hooks via [setup](docs/setup.md); not in the capture matrix yet. |
 
 Details: [capture matrix](docs/capture-matrix.md). Plugins install the hooks plus a skill that runs `review` before a pull request opens:

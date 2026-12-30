@@ -182,6 +182,7 @@ HOOK_PROVIDERS = {
     "cursor": "cursor",
     "copilot": "copilot",
     "opencode": "opencode",
+    "amp": "amp",
 }
 
 

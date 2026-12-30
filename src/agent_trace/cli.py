@@ -3381,12 +3381,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_import = sub.add_parser(
         "import",
         help="import a Claude Code transcript, gh-aw aw_session.jsonl, GitHub Copilot "
-             "events.jsonl, Codex rollout, Claude Code Action run or Entire checkpoints")
+             "events.jsonl, Codex rollout, Claude Code Action run, Amp thread export or Entire checkpoints")
     p_import.add_argument(
         "path", nargs="?",
         help="path to a Claude Code .jsonl session file, a gh-aw aw_session.jsonl, a GitHub "
-             "Copilot events.jsonl, a Codex rollout-*.jsonl or a Claude Code Action "
-             "execution file")
+             "Copilot events.jsonl, a Codex rollout-*.jsonl, a Claude Code Action "
+             "execution file or the JSON `amp threads export` prints")
     p_import.add_argument(
         "--grade-firewall", action="store_true",
         help="grade an original gh-aw session locally (or - for stdin), print only "
