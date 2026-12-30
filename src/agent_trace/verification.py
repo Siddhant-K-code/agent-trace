@@ -101,7 +101,10 @@ def _empty_go_test(result: TraceEvent) -> bool:
             continue
         if row.get("Action") == "pass" and row.get("Test"):
             return False
-        if row.get("Action") == "skip" and not row.get("Test"):
+        message = row.get("Output")
+        if not row.get("Test") and (row.get("Action") == "skip" or (
+            row.get("Action") == "output" and isinstance(message, str) and message.rstrip().endswith(markers)
+        )):
             skipped_package = True
     if skipped_package:
         return True
@@ -119,7 +122,7 @@ def _empty_run(label: str, result: TraceEvent) -> bool:
     if label == "cargo test":
         counts = re.findall(r"(?m)^test result: ok\. (\d+) passed;", output_text(result) or "")
         return bool(counts) and all(n == "0" for n in counts)
-    if label in ("jest", "vitest"):
+    if label in ("jest", "vitest", "npm test", "pnpm test", "yarn test"):
         return bool(re.search(r"(?im)^no test(?:s| files) found(?:,|$)", output_text(result) or ""))
     return False
 

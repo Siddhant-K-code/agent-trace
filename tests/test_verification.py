@@ -118,11 +118,18 @@ class VerificationTests(unittest.TestCase):
 
     def test_successful_exit_with_no_tests_is_unknown(self):
         go_skip = '{"Action":"skip","Package":"pkg"}'
+        go_empty = '{"Action":"output","Package":"pkg","Output":"ok pkg [no tests to run]\\n"}'
+        go_empty += '\n{"Action":"pass","Package":"pkg"}'
         go_pass = '{"Action":"pass","Package":"pkg2","Test":"TestOne"}'
         empty = "test result: ok. 0 passed; 0 failed; 0 ignored"
         for command, output, status in (
             ("jest --passWithNoTests", "No tests found, exiting with code 0", "unknown"),
             ("vitest run --passWithNoTests", "No test files found, exiting with code 0", "unknown"),
+            ("npm test", "No tests found, exiting with code 0", "unknown"),
+            ("pnpm test", "No test files found, exiting with code 0", "unknown"),
+            ("yarn test", "Tests: 2 passed, 2 total", "passed"),
+            ("go test -json ./...", go_empty, "unknown"),
+            ("go test -json ./...", go_empty + "\n" + go_pass, "passed"),
             ("cargo test", empty, "unknown"),
             ("cargo test", empty + "\ntest result: ok. 1 passed; 0 failed", "passed"),
             ("go test -json ./...", go_skip, "unknown"),
