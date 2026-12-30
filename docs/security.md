@@ -102,10 +102,11 @@ confirmed uploads alone.
 [`push --verification`](commands.md#push) inspects a local session before
 discarding content. The extra object reveals the presence and order of
 checks, the reported outcomes, whether replies were cut, and whether
-arguments or test selections changed. It adds no names, paths, free text
-or fingerprints. Ordinary metadata, including identifiers and timestamps,
-remains visible. The client reserves `data.verification` and ignores
-preexisting values when projecting a batch.
+arguments, the directory a runner ran in or test selections changed. It
+adds no names, paths, free text or fingerprints. Ordinary metadata,
+including identifiers and timestamps, remains visible. The client reserves
+`data.verification` and drops a stored value from every line it sends,
+with or without this option.
 
 Treat these labels as client reports. A command can print a misleading
 summary, and a successful process can skip work. Check the original

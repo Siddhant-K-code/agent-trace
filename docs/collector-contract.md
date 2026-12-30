@@ -491,7 +491,7 @@ on disk and does not list `seq` or the fields above.
 ## Optional verification evidence
 
 A batch client can add `data.verification` to a metadata-only
-`tool_result` with a positive integer `seq` and a nonempty `parent_id`
+`tool_result` or `error` line with a positive integer `seq` and a nonempty `parent_id`
 of at most 128 UTF-8 bytes, without surrounding whitespace or the
 `[OMITTED]` marker. See the [example batch](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/verification.ndjson).
 This is a client observation. The receiver cannot reconstruct the
@@ -504,14 +504,14 @@ command or independently establish its outcome from these labels.
 | `source` | `exit_code`, `runner_summary`, `none`, `conflict` |
 | `reply` | `recorded`, `truncated`, `omitted`, `absent` at the client before projection |
 | `prior_seq` | Integer zero or an earlier tool **call** line number in this session |
-| `invocation` | `same`, `different`, `unknown` for the parsed runner arguments |
-| `selection` | `same`, `different`, `unknown` for the literal test selection |
+| `invocation` | `same`, `different`, `unknown` for the parsed runner arguments; `same` only in the same known directory and environment |
+| `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables and wrappers |
 
 The object has exactly these seven keys. An unknown outcome has source
 `none` or `conflict`. A pass or failure requires a recorded reply and
 source `exit_code` or `runner_summary`. Zero means there is no comparable
 prior call. Both comparisons must then be `unknown`. Otherwise the
-previous call of this runner must have a linked result before this call.
+previous call of this runner must have a linked result or error line before this call.
 A receiver reading one chunk may have neither call in its window.
 
 Missing evidence means unknown. Older metadata may contain only omission

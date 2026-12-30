@@ -1575,11 +1575,18 @@ and replies. Keep the preview private.
 agent-strace push --verification --dry-run --show
 ```
 
-Look for `data.verification` on the **result**. Read `outcome` with
+Look for `data.verification` on the **result**, or on the **error** line
+that hooks record for a failed call. Read `outcome` with
 `source` and `reply`. A zero exit code and a runner's final summary are
 different observations. A conflict or incomplete reply leaves the outcome
 unknown. When a command runs a test and a separate check, only a unique
 test summary can supply evidence about that test.
+Hooks cut a long reply, so a failure with long output often reads unknown.
+A request for help, a listing, an option that skips every test or an
+exit-zero option gets no object. A run that reports no passing test,
+because all were skipped or none matched, reads unknown. Where
+[`review`](#review) reports the exit status, push can report nothing or
+unknown.
 
 For a retry, `prior_seq` identifies the preceding call of that runner.
 Check `invocation` and `selection` separately. Running `pytest -q a.py`
@@ -1597,6 +1604,11 @@ can run the tests in the original directory.
 Output redirection and a following `| tail` do not change the runner's
 arguments. A multiline script can identify a single runner even when its
 exit code cannot establish that runner's outcome.
+`invocation` is unknown when the directory the runner ran in is unknown.
+The same arguments read `unknown`, not `same`, in another directory, or
+under another variable, wrapper, runner path or command such as `export`
+or `source`. Such a difference, or any such command, also leaves
+`selection` unknown.
 The runner arguments alone cannot prove which tests ran on which revision.
 
 Remove `--dry-run --show` only after reviewing what would be sent and

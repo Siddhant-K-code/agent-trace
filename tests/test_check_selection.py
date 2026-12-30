@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import unittest
 
+from agent_trace.check_selection import SelectionReader
+from agent_trace.models import EventType, TraceEvent
+
 try:
     from test_reviewability import CWD, _Builder, _StoreCase
 except ImportError:
@@ -191,6 +194,30 @@ class TestUncoveredFailures(_StoreCase):
         text = json.dumps(report.to_dict())
         for word in ("zebra", "quartz", "onyx", "opal", "topaz", "selection"):
             self.assertNotIn(word, text)
+
+
+class TestRunnerDirectories(unittest.TestCase):
+    """The directory push --verification compares a retry in."""
+
+    def read(self, reader, command):
+        call = TraceEvent(event_type=EventType.TOOL_CALL, timestamp=1700000001, session_id="dirs-0001",
+                          event_id="000000000001", data={"tool_name": "Bash", "command": command})
+        reader.read(call, command, for_verification=True)
+        return reader.ran_in
+
+    def test_each_runner_records_the_directory_it_ran_in(self):
+        for command, ran_in in (
+            ("pytest a.py", {"pytest": "/work"}),
+            ("cd app && pytest a.py", {"pytest": "/work/app"}),
+            ("cd app; pytest a.py", {"pytest": None}),
+            ("pytest a.py && cd app && pytest b.py", {"pytest": None}),
+            ("go test ./... && cd app && pytest a.py", {"go test": "/work", "pytest": "/work/app"}),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.read(SelectionReader("dirs-0001", "/work"), command), ran_in)
+        reader = SelectionReader("dirs-0001", "/work")
+        self.read(reader, "pytest a.py")
+        self.assertEqual(self.read(reader, "pytest $(cat list)"), {})
 
 
 if __name__ == "__main__":

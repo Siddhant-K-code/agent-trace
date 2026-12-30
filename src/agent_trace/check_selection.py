@@ -143,6 +143,8 @@ class SelectionReader:
     def __init__(self, session_id: str, cwd: str) -> None:
         # Without a recorded directory, runs compare within the session only.
         self._here: str | None = cwd or session_id
+        # The directory each runner of the last call ran in, or None when unknown.
+        self.ran_in: dict[str, str | None] = {}
 
     def start(self, event: TraceEvent) -> None:
         """Follow a resumed session into the directory it recorded."""
@@ -163,6 +165,7 @@ class SelectionReader:
             )
         commands = simple_commands(command)
         found: dict[str, Selection | None] = {}
+        self.ran_in = {}
         guarded_cd = False
         preceding = ""
         for words, separator in commands or ():
@@ -187,6 +190,9 @@ class SelectionReader:
                 directory = None
             preceding = separator
             label = (segment_label(words) or ("",))[0]
+            if label:
+                # A runner started twice in one call has no single directory.
+                self.ran_in[label] = None if label in self.ran_in else directory
             if label in RUNNERS:
                 # Two runs of one runner in a call share a single outcome.
                 found[label] = (

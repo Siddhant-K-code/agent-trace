@@ -11,6 +11,7 @@ from typing import Sequence
 from .check_selection import Selection, SelectionReader, ran_no_tests
 from .event_data import event_arguments
 from .health import tool_evidence_for
+from .hooks import CAPTURE_METADATA_ONLY, CAPTURE_MODE_KEY, OMITTED
 from .models import EventType, TraceEvent
 from .opencode_shell import shell_evidence
 from .runner_summary import NoPass, output_text, summary_evidence
@@ -20,18 +21,21 @@ from .shell_split import has_quoted_operator, simple_commands
 from .validation_commands import ShellShape, segment_label, shell_shape, strip_prefixes
 
 
-# A successful request for help, discovery or compilation can run zero tests.
+# A successful request for help, discovery or compilation can run zero tests,
+# and a check told to exit zero cannot fail.
 _INSPECT_FLAGS = frozenset({
     "--help", "-h", "--version", "--collect-only", "--co", "--fixtures", "--fixtures-per-test",
     "--setup-only", "--setup-plan", "--list", "--list-tests", "--listtests", "--showconfig",
-    "--dry-run", "--no-run", "--show-files", "--show-settings",
+    "--dry-run", "--no-run", "--show-files", "--show-settings", "--exit-zero",
 })
 
 
 def _inspection(label: str, words: tuple[str, ...]) -> bool:
     args = strip_prefixes(words)
     flags = {arg.partition("=")[0].lower() for arg in args}
-    if not _INSPECT_FLAGS.isdisjoint(flags) or "-V" in args:
+    maven = label in ("mvn test", "mvn verify")
+    # Maven's -V prints its version and goes on to build.
+    if not _INSPECT_FLAGS.isdisjoint(flags) or ("-V" in args and not maven):
         return True
     if label == "pytest":
         return not {"--collectonly", "--markers", "--funcargs", "--setuponly", "--setupplan"}.isdisjoint(flags)
@@ -41,19 +45,26 @@ def _inspection(label: str, words: tuple[str, ...]) -> bool:
         return not {"-l", "--list-sessions"}.isdisjoint(flags)
     if label == "tox":
         return (len(args) > 1 and args[1] in {"list", "config", "c", "devenv"}) or not {
-            "-l", "--listenvs", "--showconfig", "--notest",
+            "-l", "-a", "--listenvs", "--listenvs-all", "--showconfig", "--notest",
         }.isdisjoint(flags)
-    if label in ("mvn test", "mvn verify"):
-        return any(arg.lower() in ("-dskiptests", "-dskiptests=true", "-dmaven.test.skip", "-dmaven.test.skip=true")
-                   for arg in args)
+    if maven:
+        return "-v" in args or any(arg.lower() in (
+            "-dskiptests", "-dskiptests=true", "-dmaven.test.skip", "-dmaven.test.skip=true",
+            "-dmaven.test.skip.exec", "-dmaven.test.skip.exec=true",
+        ) for arg in args)
     if label == "golangci-lint":
         return args[1:2] != ["run"]
     if label == "swift test":
         return args[2:3] == ["list"]
     if label == "jest":
-        return "--clearcache" in flags
+        return not {"--clearcache", "--init"}.isdisjoint(flags)
+    if label == "eslint":
+        return not {"--print-config", "--init", "--env-info"}.isdisjoint(flags)
+    if label == "gradle test":
+        return "-m" in flags
     if label == "go test":
-        return not {"-list", "-test.list", "-c", "-n"}.isdisjoint(flags)
+        # Go flags are case sensitive: -C changes directory and still runs.
+        return not {"-list", "-test.list", "-c", "-n"}.isdisjoint(arg.partition("=")[0] for arg in args)
     if label in ("make test", "make check", "make lint"):
         return not {"-n", "--just-print", "--recon"}.isdisjoint(flags)
     if label == "ruff":
@@ -63,12 +74,39 @@ def _inspection(label: str, words: tuple[str, ...]) -> bool:
     return label == "vitest" and "list" in args[1:]
 
 
+# hooks.handle_post_tool stores this in place of a failure with no output.
+_NO_FAILURE_TEXT = "tool call failed"
+
+
+def _error_reply(result: TraceEvent) -> str:
+    """Read an error event's capture markers as health reads a result's.
+
+    Hooks record a failed call, such as a Claude Code PostToolUseFailure, as
+    an error event whose text is in ``error``.
+    """
+    data = result.data
+    texts = [data.get(key) for key in ("error", "result", "output", "stdout", "stderr")]
+    if data.get("content_omitted") is True or data.get(CAPTURE_MODE_KEY) == CAPTURE_METADATA_ONLY or OMITTED in texts:
+        return "omitted"
+    if (data.get("output_truncated") is True or data.get("truncated") is True
+            or any(isinstance(text, str) and text.rstrip().endswith("... (truncated)") for text in texts)):
+        return "truncated"
+    return "recorded" if any(text not in (None, "", [], {}, _NO_FAILURE_TEXT) for text in texts) else "absent"
+
+
 @dataclass(frozen=True)
 class _Run:
     call_seq: int
     result_index: int
     invocation: tuple[str, ...] | None
     selection: Selection | None
+    # The directory the runner ran in, and what it ran under (see _setup).
+    place: str | None
+    setup: tuple | None
+
+
+# A failed call is an error event; health reports no reply for one.
+_LINKED = frozenset({"recorded_result", "recorded_error"})
 
 
 def _stable_id(value: str) -> bool:
@@ -108,15 +146,67 @@ def _invocation(command: str, label: str) -> tuple[str, ...] | None:
     return match
 
 
+# Builtins that change the variables or the shell a later runner inherits.
+_SHELL_STATE = frozenset({"export", "unset", "source", ".", "declare", "typeset", "eval"})
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _setup(command: str, label: str) -> tuple[tuple[tuple[str, ...], ...], tuple[str, ...]] | None:
+    """Return what the runner runs under, or None when that is not literal.
+
+    That is each other command of the call that sets variables or loads a file
+    into the shell, such as ``export`` or ``source``, then the assignments,
+    wrappers and path in front of the runner, such as ``uv run`` or
+    ``.venv/bin/pytest``. A variable or another environment can decide which
+    tests a runner collects or skips.
+    """
+    commands = [tuple(words) for words, _ in simple_commands(command) or ()]
+    runners = [n for n, words in enumerate(commands) if (segment_label(words) or ("",))[0] == label]
+    if len(runners) != 1:
+        return None
+    state = tuple(words for n, words in enumerate(commands) if n != runners[0] and (
+        words[0] in _SHELL_STATE or all(_ASSIGNMENT.match(word) for word in words)
+    ))
+    if any(word.startswith("~") or any(c in word for c in "$`*?[]{}") for words in state for word in words):
+        return None
+    words = commands[runners[0]]
+    rest = strip_prefixes(words)
+    path = tuple(rest[:1]) if rest and "/" in rest[0] else ()
+    return state, (*words[:len(words) - len(rest)], *path)
+
+
+def _compare_invocation(prior: _Run, run: _Run) -> str:
+    """Compare the runner's own words, but call them the same only where and as they ran."""
+    if prior.place is None or run.place is None:
+        return "unknown"
+    words = _compare(prior.invocation, run.invocation)
+    if words == "same" and (prior.place != run.place or prior.setup is None or prior.setup != run.setup):
+        return "unknown"
+    return words
+
+
+def _compare_selection(prior: _Run, run: _Run) -> str:
+    # A selection compares only under the same assignments and wrappers, and
+    # only when no other command, such as export or source, can change them.
+    if prior.setup is None or prior.setup != run.setup or prior.setup[0]:
+        return "unknown"
+    return _compare(prior.selection, run.selection)
+
+
 def _empty_go_test(result: TraceEvent) -> bool:
-    """An empty package in a multi-package run need not describe the rest."""
+    """An empty package in a multi-package run need not describe the rest.
+
+    With -json, every test that passed has its own pass row, also when
+    the result is cached, so rows without one mean that no test passed.
+    A package whose tests were all skipped still ends with a pass row.
+    """
     markers = ("[no test files]", "[no tests to run]")
     text = output_text(result)
     # A lone go test -json event can look like a provider wrapper.
     if text is None and isinstance(raw := result.data.get("result"), str):
         text = raw
     lines = (text or "").splitlines()
-    skipped_package = False
+    json_rows = False
     for line in lines:
         if not line.startswith("{") or '"Action"' not in line:
             continue
@@ -128,12 +218,8 @@ def _empty_go_test(result: TraceEvent) -> bool:
             continue
         if row.get("Action") == "pass" and row.get("Test"):
             return False
-        message = row.get("Output")
-        if not row.get("Test") and (row.get("Action") == "skip" or (
-            row.get("Action") == "output" and isinstance(message, str) and message.rstrip().endswith(markers)
-        )):
-            skipped_package = True
-    if skipped_package:
+        json_rows = True
+    if json_rows:
         return True
     if not any(line.rstrip().endswith(markers) for line in lines):
         return False
@@ -150,8 +236,14 @@ def _empty_run(label: str, result: TraceEvent) -> bool:
         counts = re.findall(r"(?m)^test result: ok\. (\d+) passed;", output_text(result) or "")
         return bool(counts) and all(n == "0" for n in counts)
     if label in ("jest", "vitest", "npm test", "pnpm test", "yarn test"):
-        return bool(re.search(r"(?im)^no test(?:s| files) found(?:,|$)", output_text(result) or ""))
-    return False
+        # Also "No tests found related to files changed since last commit."
+        return bool(re.search(r"(?im)^no test(?:s| files) found\b", output_text(result) or ""))
+    if label == "rspec":
+        # "0 examples, 0 failures", or every example pending.
+        found = re.search(r"(?m)^(\d+) examples?, 0 failures(?:, (\d+) pending)?\s*$", output_text(result) or "")
+        return bool(found) and found.group(1) == (found.group(2) or "0")
+    pattern = {"mocha": r"^\s*0 passing\b", "deno test": r"^ok \| 0 passed \|", "bun test": r"^\s*0 pass$"}.get(label)
+    return bool(pattern and re.search(f"(?m){pattern}", output_text(result) or ""))
 
 
 def _outcome(shape: ShellShape, label: str, result: TraceEvent, *, summary_only: bool) -> tuple[str, str]:
@@ -221,7 +313,7 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
         args = event_arguments(event)
         recorded = args.get("command") or args.get("cmd") or event.data.get("command")
         link = links.get(index)
-        if (not link or link.outcome != "recorded_result" or not link.outcome_event
+        if (not link or link.outcome not in _LINKED or not link.outcome_event
                 or not isinstance(recorded, str) or has_quoted_operator(command) or _inspection(label, words)
                 or kind not in ("test", "check") or event.redacted or event.data.get("input_truncated")
                 or event.data.get("capture") == "metadata-only" or index in background):
@@ -234,17 +326,19 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
         if prior and prior.result_index >= index:
             prior = None
         invocation = _invocation(command, label)
-        run = _Run(seqs[index], end, invocation, selected.get(label) if invocation else None)
+        run = _Run(seqs[index], end, invocation, selected.get(label) if invocation else None,
+                   reader.ran_in.get(label), _setup(command, label))
+        reply = link.reply or _error_reply(result)
         outcome, source = "unknown", "none"
-        if link.reply == "recorded" and not result.redacted:
+        if reply == "recorded" and not result.redacted:
             outcome, source = _outcome(shape, label, result, summary_only=summary_only)
         if summary_only and source != "runner_summary":
             continue
         previous[label] = run
         facts[end] = {
-            "kind": kind, "outcome": outcome, "source": source, "reply": link.reply,
+            "kind": kind, "outcome": outcome, "source": source, "reply": reply,
             "prior_seq": prior.call_seq if prior else 0,
-            "invocation": _compare(prior.invocation, run.invocation) if prior else "unknown",
-            "selection": _compare(prior.selection, run.selection) if prior else "unknown",
+            "invocation": _compare_invocation(prior, run) if prior else "unknown",
+            "selection": _compare_selection(prior, run) if prior else "unknown",
         }
     return facts
