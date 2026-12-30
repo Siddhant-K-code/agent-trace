@@ -107,8 +107,10 @@ class _Reader:
         self.deadline = time.monotonic() + _MAX_SECONDS
 
     def check_time(self) -> None:
+        # A reason of its own: when this limit is reached depends on the machine
+        # and how busy it is, so the same setup can be cut short at another point.
         if time.monotonic() > self.deadline:
-            raise _Unread("too_large")
+            raise _Unread("too_slow")
 
     def count(self) -> None:
         self.check_time()
@@ -596,14 +598,18 @@ class _Collector:
     def _leads_out(self, folder: Path, scope: str) -> Callable[[Path], bool] | None:
         """Return a test for links in *folder* that lead out of its repository.
 
-        Raises when the way to *folder* itself does.
+        A link to a folder may not lead into the agent's own folder either: the
+        names found in it, such as ~/.claude/commands/deploy.md, would be the
+        user's. A link to a file may, as an import may. Raises when the way to
+        *folder* itself leads out.
         """
         bounds = self._bounds(folder, scope)
         if bounds is None:
             return None
-        if os.path.isdir(folder) and not self._inside(folder, bounds):
+        repository = bounds[:1]
+        if os.path.isdir(folder) and not self._inside(folder, repository):
             raise _Unread("outside_repository")
-        return lambda path: not self._inside(path, bounds)
+        return lambda path: not self._inside(path, repository if os.path.isdir(path) else bounds)
 
     def _place(self, path: Path, scope: str) -> dict[str, str]:
         """Return the scope, with the path only for a file in the repository.
@@ -686,7 +692,7 @@ class _Collector:
                 continue
             except _Unread as exc:
                 self.unread.append({"kind": "import", **self._place(source, scope), "reason": str(exc)})
-                if str(exc) == "too_large":  # so is every other one
+                if str(exc) in ("too_large", "too_slow"):  # so is every other one
                     self._imports.clear()
                 continue
             self.file("import", target, scope, imports=True, within=within, hops=hops, counted=True)

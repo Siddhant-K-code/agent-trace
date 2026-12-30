@@ -2472,8 +2472,9 @@ records the result then adds its own `code_state`, with no flag of its own.
 
 A `session-start` hook of Claude Code, Codex or Copilot CLI records which setup
 the session started with, as `config_inventory` in the `session_start` event.
-Sessions with the same setup have the same `digest`, on any machine. `meta.json`
-holds the digest of the latest start as `inventory_digest`.
+Sessions with the same setup have the same `digest`, on any machine, unless the
+time limit below cut the reading short. `meta.json` holds the digest of the
+latest start as `inventory_digest`.
 
 | Key | Contents |
 |---|---|
@@ -2499,8 +2500,11 @@ holds the digest of the latest start as `inventory_digest`.
   such as `~/.claude`. What it imports from elsewhere (`@~/notes.md`), or
   reaches through a link that leads elsewhere, has the `reason`
   `outside_repository`. That includes a rules or skill folder linked to one
-  that projects share. The repository around a worktree or a submodule has the
-  same limit. Your own files can import and link to anything.
+  that projects share. A link to a folder cannot lead into the agent's own
+  folder either, since the names in it, such as those in `~/.claude/commands`,
+  are yours. A link to a file there can. The repository around a worktree or a
+  submodule has the same limit. Your own files can import and link to
+  anything.
 - No content is recorded, but a digest can confirm a guessed file. With
   `hook --metadata-only`, the trace keeps each `kind`, `scope`, `digest`,
   `reason` and `pinned`, with `schema` and `complete`. Every other text, such
@@ -2522,8 +2526,12 @@ holds the digest of the latest start as `inventory_digest`.
   so is a settings file over 1 MiB (8 MiB for `~/.claude.json`) or one that
   names more than 2,000 servers or plugins. One session start reads at most
   64 MiB and 20,000 entries: files, folders, and the names that settings and
-  imports hold. After 2 seconds it stops. What is left out has the `reason`
-  `too_large`, and such a list can have another digest at the next start.
+  imports hold. What is left out at one of these limits has the `reason`
+  `too_large`.
+  After 2 seconds the reading stops, and what is left out has the `reason`
+  `too_slow`. When that happens depends on the machine and how busy it is, so
+  a list cut short by time can have another digest at the next start or on
+  another machine.
 - Codex settings are TOML, which Python 3.10 cannot read. There, `unread`
   names them.
 - Codex does not tell hooks its version, so it is read from the first line of

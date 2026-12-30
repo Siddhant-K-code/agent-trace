@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
+import itertools
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -250,6 +253,33 @@ class TestFiles(InventoryCase):
         self.assertNotIn("client-name", json.dumps([found, copilot]))
 
     @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_a_folder_link_reaches_no_folder_of_the_users(self):
+        # Files of the user's that no setup lists, in the home folder and in each agent's own.
+        digests = set()
+        for name in ("A-private.md", "A-private.instructions.md", "work/private-skill/SKILL.md",
+                     ".claude/commands/private-command.md", ".claude/plans/private-plan.md",
+                     ".copilot/notes/private-notes.instructions.md", ".codex/memories/private-memory/SKILL.md"):
+            self.write(self.home / name, name)
+            digests.add(hashlib.sha256(name.encode()).hexdigest()[:32])
+        targets = (self.home, self.home / ".claude", self.home / ".copilot", self.home / ".codex")
+        for folder in (".claude/rules", ".github/instructions", ".claude/skills", ".github/skills", ".agents/skills"):
+            for link, target in itertools.product((folder, f"{folder}/team"), targets):
+                with self.subTest(link=link, target=target.name):
+                    (self.repo / link).parent.mkdir(parents=True, exist_ok=True)
+                    (self.repo / link).symlink_to(target)
+                    for provider in ("claude", "copilot", "codex"):
+                        text = json.dumps(self.inventory(provider))
+                        self.assertNotIn("private", text)
+                        self.assertFalse(digests & set(re.findall("[0-9a-f]{32}", text)))
+                    (self.repo / link).unlink()
+        # A file in the agent's own folder may still be linked to, as it may be imported.
+        (self.repo / ".claude/rules/plan.md").symlink_to(self.home / ".claude/plans/private-plan.md")
+        self.write(self.repo / ".claude/skills/s/SKILL.md", "x")
+        (self.repo / ".claude/skills/s/plan.md").symlink_to(self.home / ".claude/plans/private-plan.md")
+        found = self.inventory()
+        self.assertEqual([item.get("reason") for item in (*found["files"], *found["skills"])], [None, None])
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
     def test_a_users_own_links_are_followed(self):
         shared = self.write(self.base / "shared/SKILL.md", "x").parent
         for folder in ("skills", "rules"):
@@ -374,8 +404,17 @@ class TestUnread(InventoryCase):
         self.write(self.home / ".claude/CLAUDE.md", "x")
         with patch.object(inventory_module, "_MAX_SECONDS", -1):
             found = self.inventory()
-        self.assertEqual([item["reason"] for item in found["files"]], ["too_large"] * 2)
+        # A reason of its own, since where the time runs out depends on the machine.
+        self.assertEqual([item["reason"] for item in found["files"]], ["too_slow"] * 2)
         self.assertFalse(found["complete"])
+        # Imports left when the time runs out are listed once.
+        self.write(self.repo / "AGENTS.md", "@a.md @b.md")
+        collector = inventory_module._Collector(self.repo, self.home / ".claude")
+        collector.file("instructions", self.repo / "AGENTS.md", "project", imports=True)
+        collector.reader.deadline = 0
+        collector.follow_imports()
+        self.assertEqual(collector.unread, [{"kind": "import", "scope": "project", "path": "AGENTS.md",
+                                             "reason": "too_slow"}])
 
     def test_a_folder_of_slow_entries_stops_at_the_time_limit(self):
         isdir = os.path.isdir
@@ -396,6 +435,7 @@ class TestUnread(InventoryCase):
                     found = self.inventory()
                 self.assertLess(clock[0], 2.8)
                 self.assertFalse(found["complete"])
+                self.assertIn("too_slow", json.dumps(found))
 
     @unittest.skipIf(os.name == "nt", "os.path.realpath is used on Windows")
     def test_a_path_through_links_is_resolved_as_realpath_does(self):
@@ -433,6 +473,19 @@ class TestUnread(InventoryCase):
             found = self.inventory()
         self.assertEqual((len(found["mcp_servers"]), len(found["plugins"])), (2, 2))
         self.assertEqual(found["unread"], [{"kind": "mcp", "scope": "project", "reason": "too_large"},
+                                           {"kind": "plugins", "scope": "user", "reason": "too_large"}])
+
+    @unittest.skipIf(sys.version_info < (3, 11), "needs tomllib")
+    def test_what_codex_settings_name_is_counted(self):
+        names = ["A.md", "B.md", "C.md"]
+        for name in names:
+            self.write(self.repo / name, "x")
+        plugins = "".join(f'[plugins."{name}@m"]\nenabled = true\n' for name in "abc")
+        self.write(self.repo / ".codex/config.toml", f"project_doc_fallback_filenames = {json.dumps(names)}\n{plugins}")
+        with patch.object(inventory_module, "_MAX_FOLDER_ENTRIES", 2):
+            found = self.inventory("codex")
+        self.assertEqual(([item["path"] for item in found["files"]], len(found["plugins"])), (["A.md", "B.md"], 2))
+        self.assertEqual(found["unread"], [{"kind": "instructions", "scope": "project", "reason": "too_large"},
                                            {"kind": "plugins", "scope": "user", "reason": "too_large"}])
 
     @unittest.skipIf(sys.version_info < (3, 11), "needs tomllib")
