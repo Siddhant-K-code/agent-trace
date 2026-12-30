@@ -60,6 +60,115 @@ The text report prints `relative_path` when it is set and `path` otherwise, so a
 
 Malformed trace data, malformed write-tool arguments, malformed local review records, and malformed GitHub review responses fail closed. The command writes no report or badge when input validation fails.
 
+## Outcomes after merge
+
+Review coverage says who looked at a change before it merged. With
+`--outcome-days 14`, the `outcomes` section says what happened to the lines
+in the 14 days afterwards, for each captured session in the window and in
+total:
+
+```
+After merge (first 14 days on the default branch):
+  Sessions: 1 reverted, 1 fixed, 0 rewritten, 1 untouched of 3 judged
+  Not judged: 1 too recent, 1 not merged
+  Lines: 7 of 15 merged lines rewritten (47%), 2 of them by a fix
+  8f2c1d0a94be: reverted, 5 of 5 lines rewritten, 3d after merge by 3b1f0c9d2e44 (#12)
+  51e07c3b6a2d: fixed, 2 of 5 lines rewritten, 1d after merge by a94d7e1f0b35 (#9)
+```
+
+| `outcome` | Meaning |
+|---|---|
+| `reverted` | A later commit says it reverts the session's commit or pull request, and changes one of its files: `This reverts commit SHA`, GitHub's `revert-NUMBER-` branch, `Revert "Title (#NUMBER)"`, `Reverts #NUMBER`, or GitLab's `This reverts merge request`. It counts whenever it came, also after `--outcome-days`. |
+| `fixed` | Within the days, a commit changed lines the session wrote, and its subject or pull request title has fix wording (`fix`, `bugfix`, `hotfix`, `bug` or `regression`, but not a bug report or a regression test), or it names the original pull request |
+| `rewritten` | Within the days, a commit changed lines the session wrote, without either |
+| `untouched` | The days have passed and every line is still as written |
+| `too_recent` | The days since the session's last merge have not passed. Not judged, whatever happened so far |
+| `not_merged` | No commit on the default branch adds the lines |
+| `unknown` | Git history could not be read or has no default branch, a shallow clone may lack the commit that merged the lines, or no recorded write holds the text of a file in the repository |
+
+The first that fits is the session's outcome. The section is off by default,
+because it reads the branch's history commit by commit, and `outcomes` is then
+`null` in the JSON. `--outcome-days N` turns it on and sets the days. The section never changes `status`, the badge, or a
+check that reads the report.
+
+The JSON has `outcomes.days`, `outcomes.totals` and one entry per session in
+`outcomes.sessions`:
+
+| Field | Value |
+|---|---|
+| `session_id`, `outcome`, `reason`, `branch` | `reason` is set for `not_merged` and `unknown` |
+| `merged_lines` | The session's lines that commits on the branch added |
+| `rewritten_lines`, `rewritten_percent` | The lines that anyone but the session changed within the days, by a fix or not |
+| `fixed_lines` | The part of `rewritten_lines` that a fix changed |
+| `untouched_lines` | The other merged lines |
+| `merges` | The commits that added the lines, with `pull_request`, `merged_at`, `lines` and `link`: `run` when three of the lines or more are in a row, `half` when they are only half of what the session wrote |
+| `changes` | The commits that changed them: `kind`, `commit`, `pull_request`, `changed_commit`, `days_after_merge`, `lines` and `by_session`: `true` for lines the session changed itself. Those are not in the counts above |
+
+`totals.sessions` counts every outcome. The line counts in `totals` are of the
+judged sessions only: `reverted`, `fixed`, `rewritten` and `untouched`.
+
+The result can label an [AutoFA export](commands.md#export) with what happened.
+Here a session that fixed its own merged lines fails too:
+
+```bash
+agent-strace cognitive-debt --outcome-days 14 --format json --output debt.json
+jq -r '.outcomes.sessions[]
+  | (if .outcome == "untouched" and any(.changes[]; .by_session and .kind == "fixed")
+     then "fixed" else .outcome end) as $outcome
+  | {reverted: "fail", fixed: "fail", untouched: "pass"}[$outcome] as $label
+  | select($label) | "\(.session_id) \($label)"' debt.json |
+while read -r session label; do
+  agent-strace export "$session" --format autofa --label "$label" >> rollouts.jsonl
+done
+```
+
+### How lines are followed
+
+- The branch is the one `origin` names as its default, else `main` or
+  `master`. Without any of these the outcome is `unknown`. The local branch is
+  read when it has everything `origin`'s has, so fetch first.
+- One step is one commit on that branch: a squash, a direct commit, or a
+  merge with everything it brings. For a merge, the subjects of the commits in
+  it that changed the file are read too. In a merge that `git pull` made, the
+  shared branch is followed, not the local commits.
+- What happens inside a pull request is before the merge and does not count.
+  A rebase merge puts each commit on the branch, and only `--github-token`
+  shows that they are one pull request.
+- Lines are matched by text, so squash and rebase merges work. A commit holds
+  a session's work when it adds at least half of the lines the session had
+  written to that file and that were not in it yet, or three of them in a row.
+  Lines without a word, such as a lone brace, do not link a commit. Lines that
+  were written before such a commit but are not in it are only looked for again
+  in the commits of the next minute, since a rebase merge can hold them.
+- Renamed files are followed. A change of spaces only leaves a line as
+  written. A line moved to another place is rewritten.
+- A line that two sessions wrote belongs to the first. A line the session
+  itself took out again in a later commit is not counted, but the commit is
+  listed in `changes` with `by_session`.
+- With `--github-token`, the title and description of the pull requests that
+  added or changed the lines are read, one request each.
+
+### Outcome limits
+
+- An outcome is an association, not a cause: a fix can touch a correct line,
+  and `untouched` does not mean correct.
+- Not followed: lines written by a shell command or a formatter, redacted
+  lines, sessions recorded without file content, and lines from git-ai notes
+  or Agent Trace records.
+- `merged_lines` can be lower than `agent_written_lines`, which counts every
+  write.
+- A later commit with the same text links a session that never merged, for
+  example three equal imports, or one line of a small session. A `link` of
+  `half` is the weaker sign.
+- A fix in another file or that only adds lines is not found.
+- A write of a whole file counts every line that is new on the branch, also
+  the ones from an unmerged branch the session started from.
+- Work in a linked worktree inside the repository is found while git still
+  lists the worktree. After its removal such a session reads `not_merged`.
+- In a shallow clone, commits before the cut are missing. A session that wrote
+  before the cut and has no merge after it reads `unknown`. `actions/checkout`
+  is shallow unless `fetch-depth: 0` is set.
+
 ## Shields badge
 
 The badge output follows the Shields endpoint schema:

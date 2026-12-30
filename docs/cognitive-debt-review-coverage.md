@@ -43,6 +43,9 @@ Schema v1 reports `schema_version: 1`, `agent_written_lines`, reviewed,
 unreviewed, and unknown line counts and percentages, plus authorship and review
 states. The unreviewed ratio is `null` when review state is unknown.
 
+What happened to the lines after they were merged is a separate section of the
+same report. See [Outcomes after merge](cognitive-debt.md#outcomes-after-merge).
+
 ## Agent-written lines
 
 A write is a `file_write` event or a tool call that `watch` treats as an edit

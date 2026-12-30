@@ -517,6 +517,7 @@ agent-strace cognitive-debt [--session ID] [--since DATE] [--until DATE]
                             [--json-output FILE] [--badge-output FILE]
                             [--github-token TOKEN]
                             [--commits RANGE] [--agent-trace-records FILE]
+                            [--outcome-days N]
 ```
 Measure review coverage for agent-written code from trace write events and git history. The metric is reported at repository and workflow scope. It does not measure code quality, claim causation, or rank individuals. The report works without a GitHub token. When git history is unavailable, affected review state is unknown rather than zero review. See the [cognitive debt badge guide](cognitive-debt.md) for the versioned JSON contract, Shields output, CI upload, and release examples.
 
@@ -536,6 +537,9 @@ Each write counts the lines it adds, read from the argument shapes of Claude Cod
 | `--github-token TOKEN` | Optional GitHub token for merged PR review and comment evidence; local git works without it. Defaults to `AGENT_STRACE_GITHUB_TOKEN`, which keeps the token off the command line. |
 | `--commits RANGE` | Also count agent lines from the [git-ai notes](git-ai-and-agent-trace.md) (`refs/notes/ai`) on the commits in this range |
 | `--agent-trace-records FILE` | Also count agent lines from [Agent Trace](git-ai-and-agent-trace.md) records |
+| `--outcome-days N` | Also follow each session's lines for N days after merge, at most `3650`; default is `0`, which leaves the outcomes out |
+
+The report also says what happened to each session's lines after they were merged: `reverted`, `fixed`, `rewritten` or `untouched`. A session whose days have not passed is `too_recent`, never `untouched`. It reads local git history; with `--github-token` it also reads the titles and descriptions of the pull requests that matter. See [Outcomes after merge](cognitive-debt.md#outcomes-after-merge).
 
 `--json-output` and `--badge-output` let one run write every format, so the reports agree and GitHub is asked once. They are written before the main output; if any file cannot be written, `cognitive-debt` exits 1 with "report output could not be written safely". In one run, each GitHub API request is made at most once and shared by every file that needs it. When a request fails, those files count no GitHub review, and one warning on stderr gives the number of failed requests.
 

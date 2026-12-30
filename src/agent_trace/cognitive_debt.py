@@ -26,7 +26,7 @@ import urllib.request
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 from .budget_report import _parse_date
 from .event_data import (
@@ -49,6 +49,9 @@ from .store import (
     TraceStore,
     _write_atomic,
 )
+
+if TYPE_CHECKING:
+    from .outcomes import OutcomeCollector, OutcomeReport
 
 
 COGNITIVE_DEBT_SCHEMA_VERSION = 1
@@ -182,6 +185,9 @@ class CognitiveDebtReport:
     git_available: bool
     # One entry per --commits or --agent-trace-records source.
     external_attribution: list[dict[str, Any]] = field(default_factory=list)
+    # What happened to the captured sessions' lines after merge. None when it
+    # was not asked for.
+    outcomes: OutcomeReport | None = None
 
     @property
     def total_agent_written_lines(self) -> int:
@@ -1270,8 +1276,9 @@ def analyze_session_debt(
     github_token: str = "",
     *,
     name_session: bool = False,
+    outcomes: OutcomeCollector | None = None,
 ) -> SessionDebt:
-    """Measure one session's cognitive debt.
+    """Measure one session's cognitive debt. *outcomes* is given its writes too.
 
     Raises NonObjectEventDataError when a file_write or tool_call event's
     data is not an object; ``name_session`` adds the session ID to that error.
@@ -1348,6 +1355,8 @@ def analyze_session_debt(
         total_written += lines
         total_reviewed += reviewed
 
+    if outcomes is not None and total_written:
+        outcomes.add(meta.session_id, checkout, toplevel, events)
     return SessionDebt(
         session_id=meta.session_id,
         started_at=meta.started_at,
@@ -1506,10 +1515,12 @@ def build_cognitive_debt_report(
     *,
     commits: str = "",
     agent_trace_records: str = "",
+    outcome_days: int = 0,
 ) -> CognitiveDebtReport:
     """Build the report. ``commits`` and ``agent_trace_records`` add the agent
     lines git-ai notes and Agent Trace records name, one workflow per source,
-    whatever the reporting window."""
+    whatever the reporting window. ``outcome_days`` adds what happened to each
+    captured session's lines in that many days after merge."""
     if not 0.0 <= threshold <= 1.0:
         raise CognitiveDebtInputError("threshold must be between 0 and 1")
     if window_start >= window_end:
@@ -1518,6 +1529,8 @@ def build_cognitive_debt_report(
         group_by = "repository"
     if group_by not in {"repository", "branch"}:
         raise CognitiveDebtInputError("grouping must be repository or branch")
+    if not 0 <= outcome_days <= 3650:
+        raise CognitiveDebtInputError("outcome days must be between 0 and 3650")
 
     try:
         metas = []
@@ -1555,10 +1568,15 @@ def build_cognitive_debt_report(
         if value
     ]
     external_attribution: list[dict[str, Any]] = []
+    collector = None
+    if outcome_days:
+        from .outcomes import OutcomeCollector
+        collector = OutcomeCollector(outcome_days)
     with _github_responses_cached() as github_responses:
         sessions = [
             analyze_session_debt(
-                store, meta, github_token=github_token, name_session=not session_id
+                store, meta, github_token=github_token, name_session=not session_id,
+                outcomes=collector,
             )
             for meta in metas
         ]
@@ -1570,6 +1588,12 @@ def build_cognitive_debt_report(
             if workflow is not None:
                 sessions.append(workflow)
     _warn_github_failures(github_responses)
+    outcomes = collector.report(github_token) if collector is not None else None
+    if collector is not None and collector.failed_requests:
+        sys.stderr.write(
+            f"agent-strace: warning: {collector.failed_requests} GitHub request(s) for pull "
+            "request titles failed, so those outcomes use local git history only\n"
+        )
     rows: dict[str, dict] = {}
     for session in sessions:
         key = _row_key(group_by, session)
@@ -1623,6 +1647,7 @@ def build_cognitive_debt_report(
         rows=rows,
         git_available=all(s.git_available for s in sessions) if sessions else _git_available(os.getcwd()),
         external_attribution=external_attribution,
+        outcomes=outcomes,
     )
 
 
@@ -1748,6 +1773,10 @@ def format_cognitive_debt_text(report: CognitiveDebtReport, out: TextIO = sys.st
                 f"({file_debt.agent_written_lines} lines, workflow {_workflow_label(session)})\n"
             )
 
+    if report.outcomes is not None and report.outcomes.sessions:
+        from .outcomes import format_outcomes_text
+        format_outcomes_text(report.outcomes, out)
+
 
 def _coverage_payload(
     *,
@@ -1858,6 +1887,7 @@ def format_cognitive_debt_json(report: CognitiveDebtReport) -> str:
         "groups": list(report.rows.values()),
         "workflows": workflows,
         "external_attribution": report.external_attribution,
+        "outcomes": report.outcomes.to_dict() if report.outcomes is not None else None,
         "interpretation": {
             "measures_review_coverage": True,
             "measures_code_quality": False,
@@ -1954,6 +1984,7 @@ def cmd_cognitive_debt(args: argparse.Namespace) -> int:
         raise CognitiveDebtInputError("reporting window is invalid") from exc
     threshold = float(getattr(args, "threshold", 0.7))
     group_by = getattr(args, "by", "repository")
+    badge_only = getattr(args, "format", "text") == "badge" and not getattr(args, "json_output", "")
     try:
         report = build_cognitive_debt_report(
             store,
@@ -1966,6 +1997,8 @@ def cmd_cognitive_debt(args: argparse.Namespace) -> int:
                           or os.environ.get("AGENT_STRACE_GITHUB_TOKEN", "")),
             commits=getattr(args, "commits", "") or "",
             agent_trace_records=getattr(args, "agent_trace_records", "") or "",
+            # The badge does not show outcomes.
+            outcome_days=0 if badge_only else getattr(args, "outcome_days", 0),
         )
     except CognitiveDebtSessionNotFoundError as exc:
         sys.stderr.write(f"{exc}\n")
