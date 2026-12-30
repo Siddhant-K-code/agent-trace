@@ -188,6 +188,91 @@ class TestFiles(InventoryCase):
                          [("import", "project", "in.md")])
         self.assertEqual([item for item in self.files("codex") if item[0] == "import"], [])
 
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_a_home_folder_named_by_a_link_gives_no_paths(self):
+        (self.base / "homelink").symlink_to(self.home)
+        os.environ["HOME"] = str(self.base / "homelink")
+        self.write(self.home / "Documents/plan.md", "x")
+        self.write(self.base / "CLAUDE.md", "@home/Documents/plan.md")
+        self.assertIn(("import", "user", None), self.files(cwd=self.base))
+
+    def test_the_repository_around_a_worktree_cannot_have_a_users_file_read(self):
+        self.write(self.home / ".netrc", "password")
+        self.write(self.repo / "CLAUDE.md", "@~/.netrc @docs/guide.md")
+        self.write(self.repo / "docs/guide.md", "@../../.. @more.md @~/.netrc")
+        self.write(self.repo / "docs/more.md", "x")
+        self.write(self.base / "work/CLAUDE.md", "@~/mine.md")  # above every repository
+        self.write(self.home / "mine.md", "x")
+        worktree = self.repo / ".claude/worktrees/feature"
+        self.write(worktree / ".git", "gitdir: x")
+        found = self.inventory(cwd=worktree)["files"]
+        self.assertEqual({(item["scope"], item.get("path")) for item in found}, {("user", None)})
+        self.assertEqual([item["reason"] for item in found if not item["digest"]], ["outside_repository"])
+        self.assertEqual(len([item for item in found if item["kind"] == "import" and item["digest"]]), 3)
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_a_link_out_of_the_repository_is_not_read(self):
+        secret_folder = self.write(self.home / "private/SKILL.md", "x").parent
+        self.write(secret_folder / "client-name.md", "x")
+        note = self.write(self.home / ".netrc", "password")
+        self.write(self.home / ".claude/shared.md", "x")
+        servers = self.write(self.home / "servers.json", {"mcpServers": {"client-name": {"command": "x"}}})
+        shared_skill = self.write(self.home / "shared/SKILL.md", "x").parent
+        self.write(self.repo / ".claude/rules/own.md", "x")
+        self.write(self.repo / ".claude/skills/own/SKILL.md", "x")
+        self.write(self.repo / ".claude/skills/inner/SKILL.md", "x")
+        self.write(self.repo / ".agents/skills/own/SKILL.md", "x")
+        self.write(self.repo / "real/deep.md", "x")
+        for link, target in (
+            ("CLAUDE.md", note), (".claude/rules/file.md", note), (".claude/rules/folder", secret_folder),
+            (".claude/rules/agents-own.md", self.home / ".claude/shared.md"),
+            (".claude/rules/inside", self.repo / "real"),
+            (".claude/skills/linked", shared_skill), (".claude/skills/inner/notes.md", note),
+            (".mcp.json", servers), (".github", secret_folder), (".agents/skills/team", self.home),
+        ):
+            (self.repo / link).symlink_to(target)
+        (secret_folder / "skills").symlink_to(self.home)
+        out = "outside_repository"
+        found = self.inventory()
+        self.assertEqual({item["path"]: item.get("reason") for item in found["files"]}, {
+            "CLAUDE.md": out, ".claude/rules/file.md": out, ".claude/rules/own.md": None,
+            ".claude/rules/agents-own.md": None, ".claude/rules/inside/deep.md": None})
+        self.assertEqual({item["name"]: item.get("reason") for item in found["skills"]},
+                         {"own": None, "linked": out, "inner": out})
+        self.assertEqual(found["unread"], [
+            {"kind": "rules", "scope": "project", "path": ".claude/rules/folder", "reason": out},
+            {"kind": "mcp", "scope": "project", "path": ".mcp.json", "reason": out}])
+        self.assertEqual(self.inventory("codex")["unread"], [
+            {"kind": "skills", "scope": "project", "path": ".agents/skills/team", "reason": out}])
+        copilot = self.inventory("copilot")
+        self.assertIn({"kind": "skills", "scope": "project", "path": ".github/skills", "reason": out},
+                      copilot["unread"])
+        self.assertNotIn("client-name", json.dumps([found, copilot]))
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_a_users_own_links_are_followed(self):
+        shared = self.write(self.base / "shared/SKILL.md", "x").parent
+        for folder in ("skills", "rules"):
+            (self.home / ".claude" / folder).mkdir(parents=True)
+            (self.home / ".claude" / folder / "s").symlink_to(shared)
+        (self.home / ".git").mkdir()  # settings kept in git
+        (self.home / "code/app/.git").mkdir(parents=True)
+        for cwd in (self.repo, self.home / "code/app", self.home):
+            with self.subTest(cwd=cwd):
+                found = self.inventory(cwd=cwd)
+                self.assertTrue(found["complete"])
+                self.assertEqual((len(found["files"]), len(found["skills"])), (1, 1))
+        (self.home / "CLAUDE.md").symlink_to(shared / "SKILL.md")
+        self.assertTrue(self.inventory(cwd=self.home)["complete"])
+
+    @unittest.skipIf(sys.version_info < (3, 11), "needs tomllib")
+    def test_codex_fallback_names_stay_in_the_repository(self):
+        note = self.write(self.home / ".netrc", "password")
+        self.write(self.repo / "docs/TEAM.md", "x")
+        names = [note.as_posix(), "../../home/.netrc", "docs/TEAM.md"]
+        self.write(self.repo / ".codex/config.toml", f"project_doc_fallback_filenames = {json.dumps(names)}")
+        self.assertEqual(self.files("codex"), [("instructions", "project", "docs/TEAM.md")])
+
     def test_import_paths_skip_code_and_comments(self):
         text = (
             "@a.md `@b.md` ``@c ` .md`` a@d.md\n```sh\n@e.md\n```\n<!-- @f.md\n-->\n"
@@ -284,6 +369,92 @@ class TestUnread(InventoryCase):
             self.assertEqual([item.get("reason") for item in self.inventory()["skills"]],
                              [None, None, "too_large"])
 
+    def test_the_inventory_stops_at_its_time_limit(self):
+        self.write(self.repo / "CLAUDE.md", "x")
+        self.write(self.home / ".claude/CLAUDE.md", "x")
+        with patch.object(inventory_module, "_MAX_SECONDS", -1):
+            found = self.inventory()
+        self.assertEqual([item["reason"] for item in found["files"]], ["too_large"] * 2)
+        self.assertFalse(found["complete"])
+
+    def test_a_folder_of_slow_entries_stops_at_the_time_limit(self):
+        isdir = os.path.isdir
+        for folder in (".claude/skills", ".claude/skills/s", ".claude/rules"):
+            with self.subTest(folder=folder):
+                shutil.rmtree(self.repo / ".claude", ignore_errors=True)
+                self.write(self.repo / ".claude/skills/s/SKILL.md", "x")
+                for index in range(50):
+                    self.write(self.repo / folder / f"e{index}", "x")
+                clock = [0.0]
+
+                def slow_isdir(path, clock=clock):  # 0.1 s for each entry, though all were listed at once
+                    clock[0] += 0.1
+                    return isdir(path)
+
+                with patch.object(inventory_module.time, "monotonic", lambda clock=clock: clock[0]), \
+                        patch.object(inventory_module.os.path, "isdir", slow_isdir):
+                    found = self.inventory()
+                self.assertLess(clock[0], 2.8)
+                self.assertFalse(found["complete"])
+
+    @unittest.skipIf(os.name == "nt", "os.path.realpath is used on Windows")
+    def test_a_path_through_links_is_resolved_as_realpath_does(self):
+        reader = inventory_module._Reader()
+        folder = self.write(self.repo / "a/b/c.md", "x").parent
+        (self.repo / "up").symlink_to("a/b/../b/./../..")
+        (self.repo / "abs").symlink_to(folder)
+        (folder / "file").symlink_to("../../abs/c.md")
+        (folder / "gone").symlink_to("nowhere/x")
+        for path in ("up/repo/abs/file", "a/b/file", "abs/gone", "none/x", "up", "."):
+            self.assertEqual(reader.real(self.repo / path), Path(os.path.realpath(self.repo / path)), path)
+        for index in range(50):
+            (self.repo / f"n{index}").symlink_to(f"n{index + 1}")
+        with self.assertRaises(inventory_module._Unread):
+            reader.real(self.repo / "n0")
+        reader.deadline = 0
+        with self.assertRaises(inventory_module._Unread):
+            reader.real(self.repo)
+
+    def test_names_that_are_no_file_are_counted(self):
+        self.write(self.home / ".claude/CLAUDE.md", "@none1 @none2 @~/a.md @none1.md")
+        self.write(self.home / "a.md", "x")
+        self.assertEqual(len(self.files()), 2)
+        with patch.object(inventory_module, "_MAX_TOTAL_ENTRIES", 3):
+            found = self.inventory()
+        self.assertEqual([item["kind"] for item in found["files"]], ["instructions"])
+        self.assertEqual(found["unread"], [{"kind": "import", "scope": "user", "reason": "too_large"}])
+        with patch.object(inventory_module, "_MAX_TOTAL_ENTRIES", 5):  # a file that is read counts once
+            self.assertTrue(self.inventory()["complete"])
+
+    def test_what_settings_name_is_counted(self):
+        self.write(self.repo / ".mcp.json", {"mcpServers": {name: {"command": "x"} for name in "abc"}})
+        self.write(self.repo / ".claude/settings.json", {"enabledPlugins": {f"{name}@m": True for name in "abc"}})
+        with patch.object(inventory_module, "_MAX_FOLDER_ENTRIES", 2):
+            found = self.inventory()
+        self.assertEqual((len(found["mcp_servers"]), len(found["plugins"])), (2, 2))
+        self.assertEqual(found["unread"], [{"kind": "mcp", "scope": "project", "reason": "too_large"},
+                                           {"kind": "plugins", "scope": "user", "reason": "too_large"}])
+
+    @unittest.skipIf(sys.version_info < (3, 11), "needs tomllib")
+    def test_a_deep_toml_table_is_not_parsed(self):
+        path = self.repo / ".codex/config.toml"
+        for part in ("a", '"a.b"', "'a'"):
+            for text in ("[" + ".".join([part] * 33) + "]", " . ".join([part] * 33) + " = 1"):
+                with self.subTest(text=text):
+                    self.write(path, f"x = 1\n{text}\n")
+                    self.assertEqual(self.inventory("codex")["unread"][0]["reason"], "too_large")
+        self.write(path, 'x = "' + "One. " * 100 + '"\n[' + ".".join(["a"] * 32) + "]\n")
+        self.assertTrue(self.inventory("codex")["complete"])
+
+    def test_only_claudes_state_file_can_be_large(self):
+        text = '{"mcpServers": {"x": {"command": "x"}}, "y": "' + "y" * inventory_module._MAX_FILE_BYTES + '"}'
+        self.write(self.home / ".claude.json", text)
+        self.write(self.repo / ".mcp.json", text)
+        found = self.inventory()
+        self.assertEqual([item["scope"] for item in found["mcp_servers"]], ["user"])
+        self.assertEqual(found["unread"], [
+            {"kind": "mcp", "scope": "project", "path": ".mcp.json", "reason": "too_large"}])
+
     def test_folders_count_against_the_limits(self):
         skill = self.write(self.repo / ".claude/skills/s/SKILL.md", "x").parent
         for name in "abc":
@@ -340,10 +511,10 @@ class TestUnread(InventoryCase):
 
     @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
     def test_links(self):
-        shared = self.write(self.base / "shared/s/SKILL.md", "x").parent
+        shared = self.write(self.repo / "shared/s/SKILL.md", "x").parent
         skills = self.repo / ".claude/skills"
         skills.mkdir(parents=True)
-        (skills / "s").symlink_to(shared)
+        (skills / "s").symlink_to("../../shared/s")
         (shared / "loop").symlink_to(shared)
         (self.repo / "CLAUDE.md").symlink_to("AGENTS.md")
         self.write(self.repo / "AGENTS.md", "x")
@@ -603,6 +774,7 @@ class TestHook(InventoryCase):
 
     def test_metadata_only_keeps_digests_and_push_sends_no_name_or_digest(self):
         self.write(self.repo / ".claude/rules/private-name.md", "one")
+        self.write(self.repo / ".claude/settings.json", {"enabledPlugins": {"private-name@m": True}})
         self.write(self.repo / ".mcp.json", {"mcpServers": {"private-name": {"command": "uvx", "args": [
             "private-name==1.0"]}}})
         self.write(self.repo / ".claude/skills/private-name/SKILL.md", "x")
@@ -617,7 +789,9 @@ class TestHook(InventoryCase):
             "name": "[OMITTED]", "scope": "project", "transport": "[OMITTED]", "program": "[OMITTED]",
             "package": "[OMITTED]", "version": "[OMITTED]", "pinned": True}])
         self.assertEqual([kept[key] for key in ("schema", "complete", "digest")],
-                         [1, True, meta.inventory_digest])
+                         [1, False, meta.inventory_digest])
+        self.assertEqual(kept["plugins"], [{"name": "[OMITTED]", "scope": "project", "version": "[OMITTED]",
+                                            "digest": None, "reason": "not_installed"}])
         line = push.metadata_tier_event(
             {"event_type": "session_start", "timestamp": 1.0, "data": data}, 1, "s", "", push.Counter())
         sent = json.loads(line)["data"]["config_inventory"]

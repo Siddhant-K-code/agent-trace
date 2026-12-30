@@ -15,7 +15,9 @@ same setup are found without reading their events.
 * What could not be read has a ``reason`` and makes ``complete`` false.
 
 The agent waits for this hook, so nothing here starts a process, and what is
-read is bounded by size and count, never by time.
+read is bounded by size, count and time. A repository can hold any tree of
+links, so all that it names is counted, and nothing it names outside itself
+and the agent's own folder is read.
 """
 
 from __future__ import annotations
@@ -25,7 +27,9 @@ import json
 import os
 import re
 import stat
-from collections.abc import Collection, Iterable, Iterator, Mapping
+import time
+from collections import deque
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +57,11 @@ _MAX_FOLDER_BYTES = 16 * 1024 * 1024
 _MAX_FOLDER_ENTRIES = 2000
 _MAX_TOTAL_BYTES = 64 * 1024 * 1024
 _MAX_TOTAL_ENTRIES = 20_000
+# A link can lead through any number of folders, so an entry has no fixed cost.
+# Copilot CLI ends a hook after 10 s, and the record of the start with it.
+_MAX_SECONDS = 2.0
+# As many as Linux follows in one path.
+_MAX_LINKS = 40
 # How deep Claude Code follows ``@path`` imports.
 _MAX_IMPORT_HOPS = 4
 _CODEX_SKILL_DEPTH = 6
@@ -95,11 +104,45 @@ class _Reader:
     def __init__(self) -> None:
         self.entries_left = _MAX_TOTAL_ENTRIES
         self.bytes_left = _MAX_TOTAL_BYTES
+        self.deadline = time.monotonic() + _MAX_SECONDS
+
+    def check_time(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise _Unread("too_large")
 
     def count(self) -> None:
+        self.check_time()
         if not self.entries_left:
             raise _Unread("too_large")
         self.entries_left -= 1
+
+    def real(self, path: Path) -> Path:
+        """Return os.path.realpath(path), or raise when that takes too long."""
+        if os.name == "nt":
+            return Path(os.path.realpath(path))
+        current, links = "/", 0
+        rest = os.path.abspath(path).split("/")[::-1]
+        while rest:
+            part = rest.pop()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                current = os.path.dirname(current)
+                continue
+            self.check_time()
+            step = os.path.join(current, part)
+            try:
+                target = os.readlink(step)
+            except OSError:  # not a link
+                current = step
+                continue
+            links += 1
+            if links > _MAX_LINKS:
+                raise _Unread("unreadable")
+            if target.startswith("/"):
+                current = "/"
+            rest.extend(target.split("/")[::-1])
+        return Path(current)
 
     def read(self, path: Path, limit: int = _MAX_FILE_BYTES, *, counted: bool = False) -> bytes | None:
         """Return a file's bytes, or None when there is no such file.
@@ -127,11 +170,14 @@ class _Reader:
         self.bytes_left -= len(data)
         return data
 
-    def folder_digest(self, folder: Path, skip: Collection[str] = ()) -> str:
+    def folder_digest(self, folder: Path, skip: Collection[str] = (),
+                      leads_out: Callable[[Path], bool] | None = None) -> str:
         """Digest the names and contents of every file below *folder*."""
         total = hashlib.sha256()
         size = 0
-        for name, path in _walk(_Listing(self), folder, skip):
+        for name, path, outside in _walk(_Listing(self), folder, skip, leads_out):
+            if outside:
+                raise _Unread("outside_repository")
             data = self.read(path, _MAX_FOLDER_BYTES - size, counted=True)
             if data is None:  # a link to nothing
                 raise _Unread("unreadable")
@@ -142,11 +188,17 @@ class _Reader:
 
 
 class _Listing:
-    """Lists the folders of one search, and counts all it lists against both limits."""
+    """Counts the entries of one search against its own limit and the inventory's."""
 
     def __init__(self, reader: _Reader) -> None:
         self.reader = reader
         self.left = _MAX_FOLDER_ENTRIES
+
+    def count(self) -> None:
+        if not self.left:
+            raise _Unread("too_large")
+        self.left -= 1
+        self.reader.count()
 
     def names(self, folder: Path, skip: Collection[str] = ()) -> list[str]:
         """Return the names in *folder* in order, none when there is no such folder."""
@@ -156,10 +208,7 @@ class _Listing:
                 for entry in entries:
                     if entry.name in _GENERATED or entry.name in skip:
                         continue
-                    if not self.left:
-                        raise _Unread("too_large")
-                    self.left -= 1
-                    self.reader.count()
+                    self.count()
                     names.append(entry.name)
         except (FileNotFoundError, NotADirectoryError):
             return []
@@ -168,23 +217,44 @@ class _Listing:
         return sorted(names)
 
 
-def _walk(listing: _Listing, folder: Path, skip: Collection[str] = ()) -> Iterator[tuple[str, Path]]:
-    """Yield (relative name, path) of each file below *folder*, in name order.
+def _stat(path: Path) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except (OSError, ValueError):
+        return None
+
+
+def _identity(path: Path) -> object:
+    """Return what all names of one file or folder share, or *path* when it has no such thing.
+
+    Unlike realpath, that is one call, however long the way through links is.
+    """
+    info = _stat(path)
+    return (info.st_dev, info.st_ino) if info is not None and info.st_ino else str(path)
+
+
+def _walk(listing: _Listing, folder: Path, skip: Collection[str] = (),
+          leads_out: Callable[[Path], bool] | None = None) -> Iterator[tuple[str, Path, bool]]:
+    """Yield (relative name, path, outside) of each file below *folder*, in name order.
 
     Links are followed, as the agents do, but never back into a folder that
-    holds the link.
+    holds the link. One for which *leads_out* is true is yielded as *outside*,
+    be it to a file or a folder, and not followed.
     """
-    stack = [("", folder, (os.path.realpath(folder),))]
+    stack = [("", folder, (_identity(folder),))]
     while stack:
         prefix, current, parents = stack.pop()
         for name in listing.names(current, () if prefix else skip):
+            listing.reader.check_time()
             path = current / name
-            if os.path.isdir(path):
-                real = os.path.realpath(path)
-                if real not in parents:
-                    stack.append((f"{prefix}{name}/", path, (*parents, real)))
+            if leads_out is not None and os.path.islink(path) and leads_out(path):
+                yield prefix + name, path, True
+            elif os.path.isdir(path):
+                identity = _identity(path)
+                if identity not in parents:
+                    stack.append((f"{prefix}{name}/", path, (*parents, identity)))
             else:
-                yield prefix + name, path
+                yield prefix + name, path, False
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +520,10 @@ def import_paths(text: str) -> list[str]:
     return list(dict.fromkeys(path.replace("\\ ", " ") for path in found))
 
 
+# The folders that a file may have read, None for any.
+_Bounds = tuple[Path, ...] | None
+
+
 class _Collector:
     def __init__(self, cwd: Path, config_dir: Path) -> None:
         self.cwd = cwd
@@ -469,19 +543,67 @@ class _Collector:
         self.plugins: list[dict[str, Any]] = []
         self.servers: list[dict[str, Any]] = []
         self.unread: list[dict[str, Any]] = []
-        self._seen: set[str] = set()
-        self._imports: list[tuple[Path, str, str, Path | None, int]] = []
+        self._seen: set[tuple[object, str]] = set()
+        self._imports: deque[tuple[Path, str, _Bounds, str, Path | None, int]] = deque()
+        self._repositories: dict[Path, Path | None] = {}
+        self._reals: dict[Path, Path] = {}
 
     def _new(self, path: Path) -> bool:
         """False when *path* is already listed, as the home folder's files can be twice.
 
         Two links to one file are two names the agent can read, so both count.
         """
-        key = os.path.join(os.path.realpath(path.parent), path.name)
+        key = self._key(path)
         if key in self._seen:
             return False
         self._seen.add(key)
         return True
+
+    @staticmethod
+    def _key(path: Path) -> tuple[object, str]:
+        return _identity(path.parent), path.name
+
+    # -- what a repository may have read ------------------------------------
+
+    def _bounds(self, folder: Path, scope: str) -> _Bounds:
+        """Return the folders that what is in *folder* may have read, None for any.
+
+        A repository's file can name or link to any file of the user's, such as
+        ~/.netrc, and a digest can confirm a guess of a short one. So a
+        repository gets nothing read but its own files and the agent's folder.
+        That holds for the repository around a worktree or a submodule too.
+        """
+        if scope != "project":
+            return None
+        if folder.is_relative_to(self.root):
+            if any(folder.is_relative_to(home) for home in self.home):
+                return None  # the user's own
+            return self.root, self.config_dir
+        if folder not in self._repositories:
+            self._repositories[folder] = git_root(folder)
+        repository = self._repositories[folder]
+        return None if repository is None else (repository, self.config_dir)
+
+    def _inside(self, path: Path, bounds: _Bounds) -> bool:
+        if bounds is None:
+            return True
+        for folder in bounds:
+            if folder not in self._reals:
+                self._reals[folder] = self.reader.real(folder)
+        real = self.reader.real(path)
+        return any(real.is_relative_to(self._reals[folder]) for folder in bounds)
+
+    def _leads_out(self, folder: Path, scope: str) -> Callable[[Path], bool] | None:
+        """Return a test for links in *folder* that lead out of its repository.
+
+        Raises when the way to *folder* itself does.
+        """
+        bounds = self._bounds(folder, scope)
+        if bounds is None:
+            return None
+        if os.path.isdir(folder) and not self._inside(folder, bounds):
+            raise _Unread("outside_repository")
+        return lambda path: not self._inside(path, bounds)
 
     def _place(self, path: Path, scope: str) -> dict[str, str]:
         """Return the scope, with the path only for a file in the repository.
@@ -500,9 +622,11 @@ class _Collector:
     def file(self, kind: str, path: Path, scope: str, *, imports: bool = False,
              within: Path | None = None, hops: int = 0, counted: bool = False) -> None:
         """List one file if it exists, and queue what it imports."""
-        place = self._place(path, scope)
+        place, bounds = self._place(path, scope), self._bounds(path.parent, scope)
         try:
             data = self.reader.read(path, counted=counted)
+            if data is not None and not self._inside(path, bounds):
+                raise _Unread("outside_repository")
         except _Unread as exc:
             if self._new(path):
                 self.files.append({"kind": kind, **place, "digest": None, "reason": str(exc)})
@@ -513,14 +637,21 @@ class _Collector:
         self.files.append({"kind": kind, **place, "digest": _short(hashlib.sha256(data).hexdigest())})
         if imports and hops < _MAX_IMPORT_HOPS:
             text = data.decode("utf-8", "replace")
-            self._imports.extend((path, place["scope"], name, within, hops + 1)
+            names = "project" if bounds else place["scope"]
+            self._imports.extend((path, names, bounds, name, within, hops + 1)
                                  for name in import_paths(text))
 
     def rules(self, folder: Path, suffix: str, scope: str, *, imports: bool = False) -> None:
         """List each file below *folder* whose name ends in *suffix*."""
+        if not self._new(folder):
+            return
         try:
-            for name, path in _walk(_Listing(self.reader), folder):
-                if name.endswith(suffix):
+            leads_out = self._leads_out(folder, scope)
+            for name, path, outside in _walk(_Listing(self.reader), folder, (), leads_out):
+                if outside and os.path.isdir(path):
+                    self.unread.append({"kind": "rules", **self._place(path, scope),
+                                        "reason": "outside_repository"})
+                elif name.endswith(suffix):
                     self.file("rules", path, scope, imports=imports, counted=True)
         except _Unread as exc:
             self.unread.append({"kind": "rules", **self._place(folder, scope), "reason": str(exc)})
@@ -530,63 +661,74 @@ class _Collector:
 
         *within* is the folder an agent refuses to import from outside of, and
         None when it has no such rule. An import has the scope of the file that
-        names it. A project's file can name any file of the user's, such as
-        ~/.netrc, and a digest can confirm a guess of a short one. So what it
-        names outside the repository and the agent's own folder is not read.
+        names it, and the same bounds. Each name is counted, a file or not.
         """
-        outside: dict[Path, str] = {}
+        outside: dict[tuple[object, str], dict[str, Any]] = {}
         while self._imports:
-            source, scope, name, within, hops = self._imports.pop(0)
+            source, scope, bounds, name, within, hops = self._imports.popleft()
             try:
+                self.reader.count()
                 if within is None:
                     target = Path(os.path.abspath(source.parent / Path(name).expanduser()))
                 elif name.startswith(("/", "~")):
                     continue
                 else:
                     target = Path(os.path.abspath(source.parent / name))
-                    Path(os.path.realpath(target)).relative_to(os.path.realpath(within))
+                    if not self._inside(target, (within,)):
+                        continue
                 # "@name" in running text is a mention, not an import.
                 if not os.path.isfile(target):
                     continue
+                if not self._inside(target, bounds):
+                    outside[self._key(target)] = self._place(target, scope)
+                    continue
             except (OSError, RuntimeError, ValueError):
                 continue
-            if scope == "project" and not self._project_can_import(target):
-                outside[target] = scope
-            else:
-                self.file("import", target, scope, imports=True, within=within, hops=hops)
+            except _Unread as exc:
+                self.unread.append({"kind": "import", **self._place(source, scope), "reason": str(exc)})
+                if str(exc) == "too_large":  # so is every other one
+                    self._imports.clear()
+                continue
+            self.file("import", target, scope, imports=True, within=within, hops=hops, counted=True)
         # Last, since a file of the user's own can import the same file.
-        for target, scope in outside.items():
-            if self._new(target):
-                self.files.append({"kind": "import", **self._place(target, scope), "digest": None,
-                                   "reason": "outside_repository"})
-
-    def _project_can_import(self, target: Path) -> bool:
-        real = Path(os.path.realpath(target))  # a link in the repository can lead out of it
-        return any(real.is_relative_to(os.path.realpath(folder)) for folder in (self.root, self.config_dir))
+        for key, place in outside.items():
+            if key not in self._seen:
+                self._seen.add(key)
+                self.files.append({"kind": "import", **place, "digest": None, "reason": "outside_repository"})
 
     # -- skills and plugins -------------------------------------------------
 
     def skill_folder(self, folder: Path, scope: str, depth: int = 1) -> None:
         """List each skill in a folder of skills."""
         try:
-            self._skills(_Listing(self.reader), folder, scope, depth)
+            self._skills(_Listing(self.reader), folder, scope, depth, self._leads_out(folder, scope))
         except _Unread as exc:
             self.unread.append({"kind": "skills", **self._place(folder, scope), "reason": str(exc)})
 
-    def _skills(self, listing: _Listing, folder: Path, scope: str, depth: int) -> None:
+    def _skills(self, listing: _Listing, folder: Path, scope: str, depth: int,
+                leads_out: Callable[[Path], bool] | None) -> None:
         for name in listing.names(folder):
+            self.reader.check_time()
             path = folder / name
             if name.startswith(".") or not os.path.isdir(path):
                 continue
             if os.path.isfile(path / "SKILL.md"):
                 if self._new(path):
-                    self.skills.append({"name": name, "scope": scope, **self._folder(path)})
+                    self.skills.append({"name": name, "scope": scope,
+                                        **self._folder(path, leads_out=leads_out)})
             elif depth > 1:
-                self._skills(listing, path, scope, depth - 1)
+                if leads_out is not None and os.path.islink(path) and leads_out(path):
+                    self.unread.append({"kind": "skills", **self._place(path, scope),
+                                        "reason": "outside_repository"})
+                else:
+                    self._skills(listing, path, scope, depth - 1, leads_out)
 
-    def _folder(self, path: Path, skip: Collection[str] = ()) -> dict[str, Any]:
+    def _folder(self, path: Path, skip: Collection[str] = (),
+                leads_out: Callable[[Path], bool] | None = None) -> dict[str, Any]:
         try:
-            return {"digest": self.reader.folder_digest(path, skip)}
+            if leads_out is not None and os.path.islink(path) and leads_out(path):
+                raise _Unread("outside_repository")
+            return {"digest": self.reader.folder_digest(path, skip, leads_out)}
         except _Unread as exc:
             return {"digest": None, "reason": str(exc)}
 
@@ -615,12 +757,32 @@ class _Collector:
 
     # -- settings -----------------------------------------------------------
 
-    def config(self, path: Path, kind: str, scope: str) -> dict:
+    def each(self, items: Iterable[Any], kind: str, scope: str) -> Iterator[Any]:
+        """Yield what a settings file names, within the limits."""
+        listing = _Listing(self.reader)
+        try:
+            for item in items:
+                listing.count()
+                yield item
+        except _Unread as exc:
+            self.unread.append({"kind": kind, "scope": scope, "reason": str(exc)})
+
+    def names(self, folder: Path, kind: str, scope: str) -> list[str]:
+        """Return the names in a folder of the user's or the administrator's."""
+        try:
+            return _Listing(self.reader).names(folder)
+        except _Unread as exc:
+            self.unread.append({"kind": kind, "scope": scope, "reason": str(exc)})
+            return []
+
+    def config(self, path: Path, kind: str, scope: str, limit: int = _MAX_FILE_BYTES) -> dict:
         """Return a JSON or TOML settings file's content, {} when there is none."""
         try:
-            data = self.reader.read(path, _MAX_CONFIG_BYTES)
+            data = self.reader.read(path, limit)
             if data is None:
                 return {}
+            if not self._inside(path, self._bounds(path.parent, scope)):
+                raise _Unread("outside_repository")
             value = _parse(path, data)
         except _Unread as exc:
             place = {"scope": scope} if scope == "plugin" else self._place(path, scope)
@@ -632,16 +794,15 @@ class _Collector:
         servers = config.get(key)
         if not isinstance(servers, dict):
             return
-        for name, server in servers.items():
+        for name, server in self.each(servers.items(), "mcp", scope):
             if isinstance(server, dict) and server.get("enabled") is not False:
                 self.servers.append(mcp_server(str(name), scope, server))
 
 
-def _glob(folder: Path, pattern: str) -> list[Path]:
-    try:
-        return sorted(path for path in folder.glob(pattern) if not path.is_dir())
-    except (OSError, ValueError):
-        return []
+# tomllib walks all parts of a table's name again for each key in the table, so
+# 1 MiB can take many seconds. No setting of Codex is this deep.
+_DEEP_TOML_KEY = re.compile(
+    r"""^[ \t]*\[{0,2}[ \t]*(?:(?:[\w-]+|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')[ \t]*\.[ \t]*){32}""", re.MULTILINE)
 
 
 def _parse(path: Path, data: bytes) -> dict:
@@ -652,6 +813,8 @@ def _parse(path: Path, data: bytes) -> dict:
                 import tomllib
             except ModuleNotFoundError:
                 raise _Unread("needs_python_3.11") from None
+            if _DEEP_TOML_KEY.search(text):
+                raise _Unread("too_large")
             value: object = tomllib.loads(text)
         else:
             try:
@@ -696,7 +859,9 @@ def _claude(found: _Collector) -> None:
         sources += [(folder / ".claude" / name, "project")
                     for name in ("settings.json", "settings.local.json")]
     sources.append((managed / "managed-settings.json", "managed"))
-    sources += [(path, "managed") for path in _glob(managed / "managed-settings.d", "*.json")]
+    drop_ins = managed / "managed-settings.d"
+    sources += [(drop_ins / name, "managed") for name in found.names(drop_ins, "settings", "managed")
+                if name.endswith(".json") and not name.startswith(".")]
     for path, scope in sources:
         for name, value in _dict(found.config(path, "settings", scope).get("enabledPlugins")).items():
             enabled[str(name)] = (value, scope)
@@ -705,14 +870,14 @@ def _claude(found: _Collector) -> None:
         cache = os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR")
         plugins = Path(cache).expanduser() if cache else user / "plugins"
         installed = _dict(found.config(plugins / "installed_plugins.json", "plugins", "user").get("plugins"))
-        for name, scope in active.items():
+        for name, scope in found.each(active.items(), "plugins", "user"):
             install = _claude_install(installed.get(name), found.folders)
             path = install.get("installPath")
             found.plugin(name, scope, Path(path) if isinstance(path, str) else None, install.get("version"))
 
     found.mcp_servers(found.config(managed / "managed-mcp.json", "mcp", "managed"), "managed")
     home = Path.home() if os.environ.get("CLAUDE_CONFIG_DIR") is None else user
-    state = found.config(home / ".claude.json", "mcp", "user")
+    state = found.config(home / ".claude.json", "mcp", "user", _MAX_CONFIG_BYTES)
     found.mcp_servers(state, "user")
     projects = _dict(state.get("projects"))
     for folder in found.folders:
@@ -740,21 +905,24 @@ def _codex(found: _Collector) -> None:
         if folder / ".codex" != user:
             configs.append((found.config(folder / ".codex" / "config.toml", "config", "project"), "project"))
 
-    names = ["AGENTS.override.md", "AGENTS.md"]
+    names, fallback_names = ["AGENTS.override.md", "AGENTS.md"], []
     plugins: dict[str, tuple[object, str]] = {}
     for config, scope in configs:
         fallback = config.get("project_doc_fallback_filenames")
         if isinstance(fallback, list):
-            names[2:] = [name for name in fallback if isinstance(name, str) and name]
+            # A repository's settings can name them, so not a path out of the folder.
+            fallback_names = [name for name in fallback if isinstance(name, str) and name
+                              and not Path(name).is_absolute() and not Path(name).drive
+                              and ".." not in Path(name).parts]
         for name, value in _dict(config.get("plugins")).items():
             if isinstance(value, dict):
                 plugins[name] = (value.get("enabled", True), scope)
         found.mcp_servers(config, scope, "mcp_servers")
 
-    for name in names[:2]:
+    for name in names:
         found.file("instructions", user / name, "user")
     for folder in found.folders:
-        for name in names:
+        for name in (*names, *found.each(fallback_names, "instructions", "project")):
             found.file("instructions", folder / name, "project")
 
     # $CODEX_HOME/skills/.system is part of the Codex version.
@@ -767,7 +935,7 @@ def _codex(found: _Collector) -> None:
     if any(value is not False for value, _ in plugins.values()):
         from .setup_verify import _codex_active_plugin_dir
 
-        for name, (value, scope) in plugins.items():
+        for name, (value, scope) in found.each(plugins.items(), "plugins", "user"):
             if value is not False:
                 plugin, _, marketplace = name.rpartition("@")
                 usable = all(re.fullmatch(r"[\w.-]+", part) and part.strip(".") for part in (plugin, marketplace))
@@ -785,8 +953,9 @@ def _copilot(found: _Collector) -> None:
             extra = Path(os.path.abspath(Path(value.strip()).expanduser()))
             found.file("instructions", extra / "AGENTS.md", "project", imports=True, within=extra)
             found.rules(extra / ".github" / "instructions", ".instructions.md", "project")
-            for path in _glob(extra, "*.instructions.md"):
-                found.file("rules", path, "project")
+            for name in found.names(extra, "rules", "user"):
+                if name.endswith(".instructions.md") and not os.path.isdir(extra / name):
+                    found.file("rules", extra / name, "project", counted=True)
     for folder in found.folders:
         for name in (".github/copilot-instructions.md", "AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"):
             found.file("instructions", folder / name, "project", imports=True, within=found.root)
@@ -801,7 +970,10 @@ def _copilot(found: _Collector) -> None:
         for name in (".github/skills", ".claude/skills", ".agents/skills"):
             found.skill_folder(folder / name, "project")
 
-    installed = [path for path in _folders(user / "installed-plugins") for path in _folders(path)]
+    root = user / "installed-plugins"
+    installed = [root / market / name for market in found.names(root, "plugins", "user")
+                 for name in found.names(root / market, "plugins", "user")
+                 if os.path.isdir(root / market / name)]
     if installed:
         from .setup_verify import copilot_disabled_plugins
 
@@ -818,13 +990,6 @@ def _copilot(found: _Collector) -> None:
     for folder in found.folders:
         for name in (".mcp.json", ".github/mcp.json"):
             found.mcp_servers(found.config(folder / name, "mcp", "project"), "project")
-
-
-def _folders(path: Path) -> list[Path]:
-    try:
-        return sorted(child for child in path.iterdir() if child.is_dir())
-    except OSError:
-        return []
 
 
 def _copilot_config_dir() -> Path:

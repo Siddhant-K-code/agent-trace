@@ -2406,8 +2406,9 @@ value (prompts, responses, tool input and output, errors, paths, diffs) with
 `[OMITTED]`. On read/fetch `tool_result` events, `--metadata-only` preserves the
 line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
 `summary` flag, and `sha256` hash inside `read` while replacing `read.path` and
-`read.url` with `[OMITTED]`. The [recorded setup](#recorded-setup) keeps kinds,
-scopes and digests, and no name, path or version. Secret redaction is always on, whatever
+`read.url` with `[OMITTED]`. The [recorded setup](#recorded-setup) keeps each
+`kind`, `scope`, `digest`, `reason` and `pinned`, with `schema` and `complete`,
+and no other text. Secret redaction is always on, whatever
 `AGENT_TRACE_NO_REDACT` says, and each event records `"capture": "metadata-only"`.
 `setup --managed` uses it. See [Platform-team install](platform-install.md#metadata-only-capture).
 
@@ -2494,14 +2495,18 @@ holds the digest of the latest start as `inventory_digest`.
   home folder when the repository, or the working directory outside git, is
   the home folder or a folder above it. An import has the scope of the file
   that names it.
-- What a project's file imports from outside the repository and the agent's own
-  folder, such as `@~/notes.md`, is not read. It has the `reason`
-  `outside_repository`.
+- A repository gets nothing read but its own files and the agent's own folder,
+  such as `~/.claude`. What it imports from elsewhere (`@~/notes.md`), or
+  reaches through a link that leads elsewhere, has the `reason`
+  `outside_repository`. That includes a rules or skill folder linked to one
+  that projects share. The repository around a worktree or a submodule has the
+  same limit. Your own files can import and link to anything.
 - No content is recorded, but a digest can confirm a guessed file. With
-  `hook --metadata-only`, the trace keeps each `kind`, `scope`, `digest` and
-  `pinned`, and every name, path, package and version is `[OMITTED]`. The
-  metadata tier that `push` and `hook --metadata-only` send has no digest
-  either.
+  `hook --metadata-only`, the trace keeps each `kind`, `scope`, `digest`,
+  `reason` and `pinned`, with `schema` and `complete`. Every other text, such
+  as a name, path, package, version, `transport` or `program`, is
+  `[OMITTED]`. The metadata tier that `push` and `hook --metadata-only` send
+  has no digest either.
 - An MCP server's arguments, environment and URL are never recorded, since they
   can hold a token. `pinned` is `true` for an exact version (`npx pkg@1.2.3`,
   `uvx pkg==1.2.3`, an image with a `sha256` digest) and `false` for one that
@@ -2513,8 +2518,12 @@ holds the digest of the latest start as `inventory_digest`.
   as LF. A commit SHA in a version is cut to 32 digits too. `.git`, `node_modules`, `__pycache__` and `.DS_Store` do not count.
 - A file over 1 MiB, or a folder over 16 MiB or 2,000 files and folders, gets
   no digest. A linked folder counts each time a link leads to it. A folder of
-  skills or rules with more than 2,000 files and folders is in `unread`. One
-  session start reads at most 64 MiB and 20,000 files and folders.
+  skills or rules with more than 2,000 files and folders is in `unread`, and
+  so is a settings file over 1 MiB (8 MiB for `~/.claude.json`) or one that
+  names more than 2,000 servers or plugins. One session start reads at most
+  64 MiB and 20,000 entries: files, folders, and the names that settings and
+  imports hold. After 2 seconds it stops. What is left out has the `reason`
+  `too_large`, and such a list can have another digest at the next start.
 - Codex settings are TOML, which Python 3.10 cannot read. There, `unread`
   names them.
 - Codex does not tell hooks its version, so it is read from the first line of

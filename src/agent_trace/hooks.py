@@ -197,12 +197,13 @@ def _metadata_only_read(read: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     return result, changed
 
 
-# What ``config_inventory`` keeps: enough to match a digest with a known file.
-_INVENTORY_SAFE_KEYS = frozenset({"kind", "scope", "digest"})
+# The texts ``config_inventory`` keeps: enough to match a digest with a known
+# file, and to say why one is missing. All but the digests are fixed words.
+_INVENTORY_SAFE_KEYS = frozenset({"kind", "scope", "digest", "reason"})
 
 
 def _metadata_only_inventory(inventory: Mapping[str, Any]) -> dict[str, Any]:
-    """Return ``config_inventory`` without names, paths, packages and versions."""
+    """Return ``config_inventory`` with every other text omitted."""
     def kept(entry: Mapping[str, Any]) -> dict[str, Any]:
         return {
             key: value if key in _INVENTORY_SAFE_KEYS or value is None or isinstance(value, (bool, int))
@@ -223,7 +224,7 @@ def metadata_only_data(data: dict, *, event_type: str = "") -> tuple[dict, bool]
     empty. Numbers, Booleans and nulls are kept. Within ``read``, paths and
     URLs become ``OMITTED`` while line ranges, byte counts, summaries and
     content hashes are preserved. ``config_inventory`` keeps its lists, with
-    the kind, scope and digest of each entry. Callers supplying an event type
+    the kind, scope, digest and reason of each entry. Callers supplying an event type
     can also opt in to fixed Boolean annotations via AGENT_STRACE_METADATA_FACTS.
     """
     result: dict = {}

@@ -121,9 +121,10 @@ hook process. The setting does not turn on capture, upload or streaming.
 - token counts when the provider reports them;
 - the names and digests of the agent's hook config files at session start;
 - the kinds, scopes and digests of the agent's instruction files, skills,
-  plugins and hook settings at session start, and whether each MCP server is
-  pinned, without their names, paths, packages or versions. See
-  [Recorded setup](commands.md#recorded-setup);
+  plugins and hook settings at session start, the reason for each digest that
+  is missing, whether each MCP server is pinned, and whether the list is
+  complete. Every other text in it, such as a name, path, package or version,
+  is `[OMITTED]`. See [Recorded setup](commands.md#recorded-setup);
 - the key names of tool input objects (for example `command`), without their
   values.
 
