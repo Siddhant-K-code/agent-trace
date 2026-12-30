@@ -186,6 +186,33 @@ class VerificationTests(unittest.TestCase):
                 fact = reports(pair(command=command) + pair(1, command))[3]
                 self.assertEqual((fact["invocation"], fact["selection"]), ("unknown", "unknown"))
 
+    def test_hidden_launch_or_redirected_arguments_do_not_match_a_single_run(self):
+        for first, second in (
+            ("pytest a.py >|out b.py", "pytest a.py"),
+            ("pytest a.py", "pytest a.py && env pytest other.py"),
+            ("pytest a.py", "pytest a.py || python -I -m pytest b.py"),
+            ("python -m unittest a", "env python -m unittest b && python -m unittest a"),
+            ("python -m unittest a", "python -m unittest a && ./python -munittest b"),
+        ):
+            with self.subTest(second=second):
+                fact = reports(pair(command=first) + pair(1, second))[3]
+                self.assertEqual((fact["invocation"], fact["selection"]), ("unknown", "unknown"))
+
+    def test_repeated_pytest_filters_cannot_be_compared_as_an_unordered_set(self):
+        for flag in ("-k", "-m"):
+            first, second = f"pytest {flag} a {flag} b", f"pytest {flag} b {flag} a"
+            fact = reports(pair(command=first) + pair(1, second))[3]
+            self.assertEqual((fact["invocation"], fact["selection"]), ("different", "unknown"))
+
+    def test_prefixed_directory_changes_do_not_reuse_the_previous_directory(self):
+        run = "python -m unittest discover -s tests -p test_cart.py"
+        for change in ("command cd", "builtin cd", "CDPATH= cd"):
+            with self.subTest(change=change):
+                events = pair(command="cd /work && " + run)
+                events += pair(1, f"cd /work && {change} /other && {run}")
+                fact = reports(events)[3]
+                self.assertEqual((fact["invocation"], fact["selection"]), ("same", "unknown"))
+
     def test_literal_unittest_discovery_comparison(self):
         first = "cd /work && python -m unittest discover -s tests -p test_cart.py"
         for second, invocation, selection in (
@@ -208,6 +235,7 @@ class VerificationTests(unittest.TestCase):
     def test_discovery_requires_known_directory_and_literal_unambiguous_options(self):
         run = "python -m unittest discover -s tests -p test_cart.py"
         for command in (
+            "true || cd /work && " + run, "echo | cd /work && " + run,
             run, "cd /work; " + run, "cd /work && prepare; " + run, "cd $ROOT && " + run,
             "cd /work && " + run.replace("tests", "$DIR"),
             "cd /work && " + run.replace("test_cart.py", "test*.py"),

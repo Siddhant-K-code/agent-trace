@@ -95,7 +95,7 @@ def _discovery(options: Sequence[str], directory: str) -> Selection | None:
     return Selection(directory, frozenset(), frozenset(values.items()))
 
 
-def _parse(label: str, words: Sequence[str], directory: str, *, compare_discovery: bool = False) -> Selection | None:
+def _parse(label: str, words: Sequence[str], directory: str, *, for_verification: bool = False) -> Selection | None:
     """Read one runner command, or return None when any part is not understood."""
     words = strip_prefixes(words)
     # segment_label matched either ``pytest ...`` or ``python -m pytest ...``.
@@ -105,7 +105,7 @@ def _parse(label: str, words: Sequence[str], directory: str, *, compare_discover
         rest = rest[1:]
         if any(not word.startswith("-") for word in rest):
             # Equality of discovery options is not a coverage rule for review.
-            return _discovery(rest, directory) if compare_discovery else None
+            return _discovery(rest, directory) if for_verification else None
     targets: set[str] = set()
     filters: set[tuple[str, str]] = set()
     index = 0
@@ -118,6 +118,9 @@ def _parse(label: str, words: Sequence[str], directory: str, *, compare_discover
             if index == len(rest):
                 return None
             if word in _FILTERS[label]:
+                # pytest keeps the last -k or -m. A set loses this ordering.
+                if for_verification and label == "pytest" and any(key == word for key, _ in filters):
+                    return None
                 filters.add((word, rest[index]))
             index += 1
             continue
@@ -145,7 +148,7 @@ class SelectionReader:
         """Follow a resumed session into the directory it recorded."""
         self._here = session_cwd((event,)) or self._here
 
-    def read(self, event: TraceEvent, command: str, *, compare_discovery: bool = False) -> dict[str, Selection]:
+    def read(self, event: TraceEvent, command: str, *, for_verification: bool = False) -> dict[str, Selection]:
         """Return ``{runner label: selection}`` for the runs that are understood."""
         arguments = event_arguments(event)
         given = next((
@@ -161,23 +164,34 @@ class SelectionReader:
         commands = simple_commands(command)
         found: dict[str, Selection | None] = {}
         guarded_cd = False
+        preceding = ""
         for words, separator in commands or ():
             if words[0] == "cd":
                 # For retry comparisons a failed cd must not look like a known cwd.
-                guarded_cd = compare_discovery
+                guarded_cd = for_verification
                 literal = len(words) == 2 and is_literal_word(words[1]) and separator in ("&&", ";", "\n", "")
+                # A cd on the right of || can be skipped. One in a pipeline
+                # can run in a subshell without changing the runner's cwd.
+                if for_verification and "|" in preceding:
+                    literal = False
                 if not literal or (directory is None and not words[1].startswith("/")):
                     directory = None
                 else:
                     directory = posixpath.normpath(posixpath.join(directory or "", words[1]))
             elif words[0] in ("pushd", "popd"):
                 directory = None
+            elif (for_verification and (words[0] in ("command", "builtin", "time") or "=" in words[0])
+                  and any(word in ("cd", "pushd", "popd") for word in words[1:])):
+                # Prefixed shell builtins such as "command cd" or "CDPATH= cd"
+                # can move the shell without starting a segment with "cd".
+                directory = None
+            preceding = separator
             label = (segment_label(words) or ("",))[0]
             if label in RUNNERS:
                 # Two runs of one runner in a call share a single outcome.
                 found[label] = (
                     None if label in found or directory is None
-                    else _parse(label, words, directory, compare_discovery=compare_discovery)
+                    else _parse(label, words, directory, for_verification=for_verification)
                 )
             if guarded_cd and separator != "&&":
                 # In "cd dir && prepare; test", test can run even if cd failed.

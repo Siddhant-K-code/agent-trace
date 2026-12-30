@@ -88,13 +88,18 @@ def _invocation(command: str, label: str) -> tuple[str, ...] | None:
     attribution. Neither decides which words are arguments to the runner.
     """
     match = None
-    for words, _ in simple_commands(command) or ():
+    for words, separator in simple_commands(command) or ():
+        # A clobber redirect (>|) can look like a pipeline and hide later arguments.
+        if ">" in separator or "<" in separator:
+            return None
         if (segment_label(words) or ("",))[0] != label:
-            # A versioned interpreter can also launch this runner. It has
-            # no label of its own, so don't compare just the other launch.
-            args = strip_prefixes(words)
-            if (label in ("pytest", "unittest") and args[1:3] == ["-m", label]
-                    and re.fullmatch(r"python[0-9.]+", args[0].rsplit("/", 1)[-1])):
+            # An unrecognized wrapper, interpreter flag or versioned Python
+            # can launch a second test. Do not isolate just the visible run.
+            if label in ("pytest", "unittest") and any(
+                word.rsplit("/", 1)[-1] in ("pytest", "py.test", "-mpytest", "-munittest")
+                or (word == "unittest" and i > 0 and words[i - 1] == "-m")
+                for i, word in enumerate(words)
+            ):
                 return None
             continue
         if match is not None or any(word.startswith("~") or any(c in word for c in "$`*?[]{}") for word in words):
@@ -194,7 +199,7 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
         if not runs_command(event):
             continue
         command = command_text(event)
-        selected = reader.read(event, command, compare_discovery=True)
+        selected = reader.read(event, command, for_verification=True)
         shape = shell_shape(command)
         runs = [(words, runner) for words in shape.segments if (runner := segment_label(words))]
         if not runs:

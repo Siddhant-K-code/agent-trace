@@ -1589,7 +1589,10 @@ inspection. Literal pytest and unittest selections can be compared.
 For example, `python -m unittest discover -s tests -p test_cart.py`
 selects the same pattern with or without `-v`. Discovery comparisons
 require a known working directory and a literal start directory and pattern.
-Globs, substitutions and ambiguous commands can leave comparisons unknown.
+Repeated pytest filters, globs and substitutions can leave comparisons
+unknown. A directory change must guard the test run. For example,
+`cd app && pytest` requires `cd` to succeed, while `cd app; pytest`
+can run the tests in the original directory.
 
 Output redirection and a following `| tail` do not change the runner's
 arguments. A multiline script can identify a single runner even when its
