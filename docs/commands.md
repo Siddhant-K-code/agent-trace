@@ -1537,7 +1537,8 @@ a regular file, or cannot be written or removed.
 
 ### `push`
 ```
-agent-strace push [--all] [--endpoint URL] [--verification] [--dry-run [--show]]
+agent-strace push [--all] [--endpoint URL] [--verification [--revision] [--github-run URL]]
+                  [--dry-run [--show]]
 agent-strace push --discover DIR [--discover DIR ...] [--dry-run]
 agent-strace push on [--all]
 agent-strace push off [--all]
@@ -1606,6 +1607,41 @@ It does not enable hook uploads, restore omitted content or update
 confirmed lines. Keep the same options on retries. This mode holds one
 session in memory for pairing and skips sessions over 64 MiB or 50,000
 events. The two Boolean annotations above are independent.
+
+**Which revision did the check see?** Enable [code state around checks](setup.md#code-state-around-checks)
+before recording. For a manual batch, first inspect the local evidence offline.
+
+```bash
+agent-strace push --verification --revision --dry-run --show
+```
+
+Look for `data.verification_revision` beside `data.verification` on the result.
+A `local` state includes the commit and tree IDs from matching clean snapshots
+at the start and end of the check. Missing snapshots cannot be reconstructed
+from the current checkout. [Other states](collector-contract.md#optional-revision-evidence)
+explain gaps and mismatches. Git IDs can identify a project. Inspect them
+before sharing.
+
+To compare with a specific GitHub Actions run, supply its run URL.
+
+```bash
+agent-strace push --verification --github-run https://github.com/OWNER/REPO/actions/runs/ID --dry-run --show
+```
+
+**This preview contacts GitHub.** `--github-run` implies `--revision` and
+looks up the run once per command, even with `--all`. The lookup uses
+`GITHUB_TOKEN` or, if absent, `GH_TOKEN` when available. If the lookup fails,
+the batch stops before upload. Use a run whose head and base repositories
+are the same. A `matched` result includes the repository ID, run ID, attempt,
+event and CI outcome. This compares the run's repository to the session's
+recorded Git origin and its head and tree to both check snapshots. A shell
+can switch directories. These fields cannot identify which clone it used.
+Read the CI outcome separately from the local check outcome. A workflow can
+check out a merge commit or run a different suite. Verify the actual checkout,
+jobs, tests, current PR head and authorization before closing a review.
+
+Both options require `--verification` and work only on manual uploads and
+previews. They leave previously confirmed lines unchanged.
 
 **Which sessions.** A manual push includes existing sessions of any age
 whose project has `"upload": true` in `push.json`. The project is the exact
@@ -1884,7 +1920,7 @@ over 2048 characters.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
 streaming. Hooks run with `--metadata-only` stream with these rules: see
-[`hook`](#hook). Without a key in `push.json`, `push` makes no network request, and a
+[`hook`](#hook). Without a key in `push.json`, `push` makes no collector request, and a
 key shorter than 16 characters stops it the same way: `push` does not send
 one, so get a longer key from the collector, then run `login` again. Text from
 the collector that `push` shows is one line of at most 200 characters, with
@@ -2054,7 +2090,8 @@ goes unseen.
 **`--dry-run`** prints the endpoint and where it came from, why a push would
 stop if it would, the tier, each session with the lines and bytes that would
 leave, the values left out or replaced by field, and the sessions left out.
-It sends nothing, writes nothing, and works without a key. `--show` also
+It makes no collector request, writes nothing and works without a collector
+key. Only an explicit `--github-run` contacts GitHub. `--show` also
 prints each `POST /sessions` body and `POST /events` line as it would be
 sent, on your own terminal. For a session `push` would read the counts for
 first, the dry run cannot know what the collector has for it, and shows the
@@ -2068,15 +2105,17 @@ lines posts it.
 | `--endpoint URL` | see above | The collector to push to. It must be the endpoint in `push.json`, in any spelling of it |
 | `--all` | off | Upload from reviewed stores. With `on` or `off`, change automatic uploads for this login instead |
 | `--discover DIR` | off | Review existing projects under DIR without uploading. Repeat for more roots. Cannot combine with `--all` |
-| `--dry-run` | off | Print the upload plan or list discovered projects without saving or sending |
+| `--dry-run` | off | Print the plan or discovered projects without saving or uploading. An explicit `--github-run` still queries GitHub |
 | `--verification` | off | Include client-reported check outcomes and retry comparisons on linked results in a batch or preview |
+| `--revision` | off | With `--verification`, include local revision evidence and, for a clean match, commit and tree IDs |
+| `--github-run URL` | off | With `--verification`, query a GitHub Actions run even during preview. Implies `--revision` |
 | `--show` | off | With a manual upload dry run, also print each body and line that would be sent |
 
 | Exit code | Meaning |
 |---|---|
 | `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run printed |
-| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, another `push` running on the store, or a ledger of another version |
-| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or `--show` without `--dry-run` |
+| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, a requested GitHub run could not be read, another `push` running on the store, or a ledger of another version |
+| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or an invalid combination of push options |
 | `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger |
 
 ---
