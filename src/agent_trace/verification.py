@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Sequence
@@ -31,6 +33,25 @@ def _inspection(label: str, words: tuple[str, ...]) -> bool:
     flags = {arg.partition("=")[0].lower() for arg in args}
     if not _INSPECT_FLAGS.isdisjoint(flags) or "-V" in args:
         return True
+    if label == "pytest":
+        return not {"--collectonly", "--markers", "--funcargs", "--setuponly", "--setupplan"}.isdisjoint(flags)
+    if label == "tsc":
+        return not {"-v", "--init", "--listfilesonly", "--all"}.isdisjoint(flags)
+    if label == "nox":
+        return not {"-l", "--list-sessions"}.isdisjoint(flags)
+    if label == "tox":
+        return (len(args) > 1 and args[1] in {"list", "config", "c", "devenv"}) or not {
+            "-l", "--listenvs", "--showconfig", "--notest",
+        }.isdisjoint(flags)
+    if label in ("mvn test", "mvn verify"):
+        return any(arg.lower() in ("-dskiptests", "-dskiptests=true", "-dmaven.test.skip", "-dmaven.test.skip=true")
+                   for arg in args)
+    if label == "golangci-lint":
+        return args[1:2] != ["run"]
+    if label == "swift test":
+        return args[2:3] == ["list"]
+    if label == "jest":
+        return "--clearcache" in flags
     if label == "go test":
         return not {"-list", "-test.list", "-c", "-n"}.isdisjoint(flags)
     if label in ("make test", "make check", "make lint"):
@@ -63,7 +84,27 @@ def _compare(left: object, right: object) -> str:
 def _empty_go_test(result: TraceEvent) -> bool:
     """An empty package in a multi-package run need not describe the rest."""
     markers = ("[no test files]", "[no tests to run]")
-    lines = (output_text(result) or "").splitlines()
+    text = output_text(result)
+    # A lone go test -json event can look like a provider wrapper.
+    if text is None and isinstance(raw := result.data.get("result"), str):
+        text = raw
+    lines = (text or "").splitlines()
+    skipped_package = False
+    for line in lines:
+        if not line.startswith("{") or '"Action"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(row, dict) or not row.get("Package"):
+            continue
+        if row.get("Action") == "pass" and row.get("Test"):
+            return False
+        if row.get("Action") == "skip" and not row.get("Test"):
+            skipped_package = True
+    if skipped_package:
+        return True
     if not any(line.rstrip().endswith(markers) for line in lines):
         return False
     return not any(
@@ -72,13 +113,24 @@ def _empty_go_test(result: TraceEvent) -> bool:
     )
 
 
+def _empty_run(label: str, result: TraceEvent) -> bool:
+    if label == "go test":
+        return _empty_go_test(result)
+    if label == "cargo test":
+        counts = re.findall(r"(?m)^test result: ok\. (\d+) passed;", output_text(result) or "")
+        return bool(counts) and all(n == "0" for n in counts)
+    if label in ("jest", "vitest"):
+        return bool(re.search(r"(?im)^no test(?:s| files) found(?:,|$)", output_text(result) or ""))
+    return False
+
+
 def _outcome(shape: ShellShape, label: str, result: TraceEvent, *, summary_only: bool) -> tuple[str, str]:
     status, code, reason = tool_result_status(result, read_exit_text=True)
     if reason == "conflicting status":
         return "unknown", "conflict"
     if status == "unknown" and reason != "no exit status":
         return "unknown", "none"
-    if label == "go test" and status == "passed" and _empty_go_test(result):
+    if status == "passed" and _empty_run(label, result):
         return "unknown", "none"
     summary = summary_evidence([label], result).get(label)
     if isinstance(summary, NoPass) or ran_no_tests(label, code if shape.single else None, result):

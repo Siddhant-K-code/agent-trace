@@ -101,11 +101,35 @@ class VerificationTests(unittest.TestCase):
         for command in (
             "pytest --help", "pytest --version", "pytest --co", "pytest --collect-only",
             "pytest --fixtures", "go test -list=.", "go test -c", "python -m unittest --help",
+            "pytest --collectonly", "pytest --markers", "tsc -v", "tox list", "nox -l",
+            "nox --list-sessions", "swift test list", "golangci-lint version", "jest --clearCache",
+            "mvn test -DskipTests", "mvn verify -Dmaven.test.skip=true", "tsc --listFilesOnly",
             "cargo test --no-run", "vitest list", "ruff check --help", "ruff version", "make -n test",
         ):
             with self.subTest(command=command):
                 self.assertFalse(reports(pair(command=command, exit_code=0)))
         self.assertEqual(reports(pair(command="pytest -n 4", exit_code=0))[1]["outcome"], "passed")
+
+    def test_similarly_named_flags_and_positive_controls_still_run_checks(self):
+        for command in ("pytest -v", "pytest -l", "tsc --noEmit", "mvn test -DskipTests=false",
+                        "golangci-lint run", "tox run", "nox -s tests"):
+            with self.subTest(command=command):
+                self.assertEqual(reports(pair(command=command, exit_code=0))[1]["outcome"], "passed")
+
+    def test_successful_exit_with_no_tests_is_unknown(self):
+        go_skip = '{"Action":"skip","Package":"pkg"}'
+        go_pass = '{"Action":"pass","Package":"pkg2","Test":"TestOne"}'
+        empty = "test result: ok. 0 passed; 0 failed; 0 ignored"
+        for command, output, status in (
+            ("jest --passWithNoTests", "No tests found, exiting with code 0", "unknown"),
+            ("vitest run --passWithNoTests", "No test files found, exiting with code 0", "unknown"),
+            ("cargo test", empty, "unknown"),
+            ("cargo test", empty + "\ntest result: ok. 1 passed; 0 failed", "passed"),
+            ("go test -json ./...", go_skip, "unknown"),
+            ("go test -json ./...", go_skip + "\n" + go_pass, "passed"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(reports(pair(command=command, result=output, exit_code=0))[1]["outcome"], status)
 
     def test_go_package_without_tests_does_not_establish_a_pass(self):
         empty = "?  one  [no test files]\nok\ttwo\t0.01s [no tests to run]"
