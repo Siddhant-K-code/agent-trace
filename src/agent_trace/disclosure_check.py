@@ -42,6 +42,7 @@ from .external_evidence import (
     agent_coauthors,
     agent_identity,
     aider_name,
+    amp_thread_urls,
     assisted_by_tools,
     claude_session_urls,
     copilot_agent_coauthored,
@@ -151,6 +152,10 @@ COMMIT_DECLARATIONS: tuple[CommitDeclaration, ...] = (
     CommitDeclaration(
         "claude_session", "Claude-Session trailer",
         lambda commit: bool(claude_session_urls(commit.message)), True,
+    ),
+    CommitDeclaration(
+        "amp_thread", "Amp-Thread-ID trailer",
+        lambda commit: bool(amp_thread_urls(commit.message)), True,
     ),
     CommitDeclaration(
         "assisted_by", "Assisted-by trailer",

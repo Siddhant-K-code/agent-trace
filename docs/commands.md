@@ -181,7 +181,7 @@ it is short plain text; see
 | `--cognitive-debt FILE` | JSON from `cognitive-debt --format json`. Reads `schema_version` 1 and `status`. `unknown` is unavailable, never a pass. |
 | `--cognitive-debt-mode report\|check` | `report` adds the result. `check` also fails unless the result is a pass (default: `report`). |
 | `--artifact-url URL` | https URL of the uploaded artifact. Without it, files are shown as not uploaded. |
-| `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
+| `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records to read line attribution from |
 | `--publish-note` | Write the findings to a git note on HEAD in `refs/notes/agent-strace`. Needs a session named on the command line or matched by branch. A branch match whose sessions wrote none of the pull request's files (`branch_unverified`) is refused: name the session. See [review notes](review.md#review-notes). |
@@ -752,7 +752,7 @@ declares known gaps, so their sessions are at least `partial`.
 |---|---|
 | `--format text\|json` | Output format (default: `text`) |
 | `--tool-evidence` | List each tool call, its linked result or error, and whether the trace kept the reply |
-| `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
+| `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records (one record, a JSON array, or JSON Lines) to read line attribution from |
 
@@ -2284,7 +2284,7 @@ What led to it: agent-strace why a84664242afa4516 14
 ```
 
 1. `git blame` names the commit, with the file and line there. Your git settings apply, such as `blame.ignoreRevsFile`.
-2. The commit is linked to sessions. When it has `Agent-Strace-Session: <session-id>` trailers, only the first 50 sessions they name and their subagents are read. Otherwise the sessions that wrote the file while the commit was made are, as in review's [`file_overlap` link](review.md#how-sessions-are-linked): from 24 hours before the commit to an hour after it. Of the sessions that started before that time ends, the newest 200 are read.
+2. The commit is linked to sessions. When it has `Agent-Strace-Session: <session-id>` trailers, or the `Amp-Thread-ID: https://ampcode.com/threads/<thread-id>` ones Amp writes, only the first 50 sessions they name and their subagents are read. Otherwise the sessions that wrote the file while the commit was made are, as in review's [`file_overlap` link](review.md#how-sessions-are-linked): from 24 hours before the commit to an hour after it. Of the sessions that started before that time ends, the newest 200 are read. When a commit has trailers and none names a session in the trace store, the line is `unknown`, so [record or import](amp.md) an Amp thread first.
 3. The line's text is followed through the write and edit events of those sessions, in time order and up to the commit. An event that moves the line, quotes it, or writes the whole file again did not add it.
 
 | Confidence | Meaning |

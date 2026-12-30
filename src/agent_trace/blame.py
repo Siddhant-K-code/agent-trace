@@ -1,10 +1,11 @@
 """Find the session and event that wrote a line: ``agent-strace blame FILE:LINE``.
 
 1. ``git blame`` names the commit the line comes from.
-2. The commit is linked to sessions: by its ``Agent-Strace-Session`` trailers
-   when it has any, else as ``review`` links a pull request to the sessions
-   that wrote its files (see :class:`agent_trace.reviewability._LinkContext`),
-   here for one file and one commit.
+2. The commit is linked to sessions: by its ``Agent-Strace-Session`` and
+   ``Amp-Thread-ID`` trailers when it has any, else as ``review`` links a pull
+   request to the sessions that wrote its files (see
+   :class:`agent_trace.reviewability._LinkContext`), here for one file and one
+   commit.
 3. The writes those sessions made to the file before the commit are followed
    in time order, to find the one that added the line (see :class:`_Copies`).
 
@@ -46,6 +47,7 @@ from .event_data import (
     str_field,
     tool_arguments,
 )
+from .external_evidence import AMP_THREAD_TRAILER, AMP_THREAD_URL
 from .fileutil import split_lf_lines
 from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_text, usable_time
@@ -69,11 +71,11 @@ from .store import TraceStore
 
 SCHEMA_VERSION = 1
 EXACT, COMMIT_LINKED, UNKNOWN = "exact", "commit_linked", "unknown"
-TRAILER = "Agent-Strace-Session"
+TRAILERS = ("Agent-Strace-Session", AMP_THREAD_TRAILER)
 TRAILER_LINK = "commit_trailer"
 
 _LABELS = {
-    TRAILER_LINK: f"named by an {TRAILER} trailer in the commit",
+    TRAILER_LINK: "named by a trailer in the commit",
     "file_overlap": "session wrote the file",
     "file_overlap_unverified": "session wrote the file, but its repository is not known",
 }
@@ -228,7 +230,8 @@ def blame_line(path: str, line: int) -> BlamedLine:
     blob = _run_git(["cat-file", "blob", f"{commit}:{name}"], cwd=cwd)
     trailers = _git_text(
         ["-c", "log.showSignature=false", "show", "-s",
-         f"--format=%(trailers:key={TRAILER},valueonly)", commit, "--"],
+         f"--format=%(trailers:{','.join(f'key={key}' for key in TRAILERS)},valueonly)",
+         commit, "--"],
         cwd=cwd,
     )
     # The oldest commit of a shallow clone is given every line older than it.
@@ -240,8 +243,10 @@ def blame_line(path: str, line: int) -> BlamedLine:
         (float(min(times) - _WINDOW_BEFORE), float(times[1] + _WINDOW_AFTER)),
         _lines(blob.stdout) if blob is not None and blob.returncode == 0 else (),
         _namesakes(name, commit, cwd),
+        # Amp links the thread. A recorded or imported thread's session ID is the thread ID.
         tuple(dict.fromkeys(
-            value.strip() for value in (trailers or "").split("\n") if value.strip()
+            value.strip().removeprefix(AMP_THREAD_URL)
+            for value in (trailers or "").split("\n") if value.strip()
         ))[:MAX_SESSIONS],
         cut,
     )
@@ -904,7 +909,7 @@ def blame(store: TraceStore, path: str, line: int) -> BlameResult:
         return BlameResult(path, line, blamed, COMMIT_LINKED, reason, session.session_id,
                            session.link, also=tuple(other.session_id for other in others))
     if missing:
-        reason = f"the {TRAILER} trailer names a session that is not in the trace store"
+        reason = "the commit's trailer names a session that is not in the trace store"
     elif linked:
         reason = unsure or "a session wrote the file, but no recorded write added the line's text"
         if not strong:

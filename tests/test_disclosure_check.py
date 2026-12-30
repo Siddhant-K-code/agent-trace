@@ -409,6 +409,13 @@ class TestCommits(unittest.TestCase):
         undeclared = self.assess(body="no ai here", sources=("pr_body",))
         self.assertEqual(undeclared.state, "evidence_not_declared")
 
+    def test_amp_thread_is_declared_and_evidence(self):
+        self.commit("feat: a\n\nAmp-Thread-ID: https://ampcode.com/threads/T-01a2bd14-2a4c-743b-ba12-3a71603c262a\n")
+        result = self.assess()
+        self.assertEqual(result.state, "consistent")
+        self.assertEqual(result.commits.kinds, {"amp_thread": 1})
+        self.assertEqual(result.signals, ("amp_thread",))
+
     def test_trailer_declarations_are_not_evidence(self):
         self.commit("feat: a\n\nAssisted-by: Claude Code\n")
         self.commit("feat: b\n\nGenerated-by: Claude Code (Claude Opus 5.5)\n")
