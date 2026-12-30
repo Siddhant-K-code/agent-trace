@@ -84,6 +84,11 @@ class TestRecordedFiles(HookConfigCase):
         self.project("export const Other = {}\n", ".opencode/plugins/other.js")
         self.assertEqual(self.entries("opencode"), {".opencode/plugins/agent-strace.js": True})
 
+    def test_amp_plugin_files_are_not_called_unchanged(self):
+        hooks.handle_session_start({"session_id": "T-1", "cwd": str(self.repo), "source": "resume"}, provider="amp")
+        (start,) = TraceStore(self.store_dir).load_events("T-1")
+        self.assertNotIn("hook_config", start.data)
+
     def test_claude_plugin_counts_as_an_entry(self):
         self.project(json.dumps({"enabledPlugins": {"agent-strace@market": True, "x@y": True}}))
         self.assertEqual(self.entries(), {".claude/settings.json": True})

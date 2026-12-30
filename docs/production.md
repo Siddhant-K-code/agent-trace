@@ -436,7 +436,7 @@ omit the attribute.
 | Claude Code OTel (`session.id`) | `gen_ai.conversation.id` = `session.id` |
 
 Do not join on `session.id` from agent-strace: it is the local agent-strace
-session ID, which is truncated to 16 characters for hook sessions.
+session ID, which is truncated to 16 characters for hook sessions of every agent but Amp.
 
 #### Version skew
 

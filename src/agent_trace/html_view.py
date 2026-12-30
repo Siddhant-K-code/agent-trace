@@ -771,6 +771,7 @@ _AGENT_NAMES = {
     "gemini-cli": "Gemini CLI",
     "cursor": "Cursor",
     "entire": "Entire",
+    "amp": "Amp",
 }
 
 
