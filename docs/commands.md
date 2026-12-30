@@ -2627,6 +2627,7 @@ compare it with the file events.
   ],
   "tree_digest": "9b2f6c0d4e8a71335c1f0a9be27d6641",
   "since_start": [{"path": "invoice.py", "added": 7, "removed": 4}],
+  "state_digest": "51d0c7e2a94b6f3808be4d17c2f59a60",
   "duration_ms": 82
 }
 ```
@@ -2639,6 +2640,7 @@ compare it with the file events.
 | `directory` | The session's directory in the repository, when it is not the root |
 | `root` | The real path of the repository, only when the session's directory was reached through a symlink |
 | `since_start` | Only at the end: the files whose content is not what it was at the start. It has no counts for a file that was already changed at the start, or when `HEAD` moved. `links` names the tracked symlinks that lead to the file, so an edit through one counts |
+| `state_digest` | The first 32 hex digits of a SHA-256 of the state file described below, as the start wrote it and as the end read it. When the two differ, something else changed the file and the session is not compared: `health` shows `state changed` |
 | `unavailable` | In place of the others, why there is no state: a [code state reason](setup.md#code-state-around-checks), such as `timeout` or `unsupported` |
 
 - A file that was changed before the session and not touched since is not in
@@ -2650,7 +2652,10 @@ compare it with the file events.
   so its files are listed.
 - A file on the [sensitive list](#audit) that was already changed at the start is
   compared by its size and time.
-- Each `resume` starts from a new state. `compact` keeps the first one.
+- A `resume` starts from a new state, unless the run before it never ended.
+  Then, and with `compact`, the first state is kept.
+- The end records nothing when there is no state of the start, such as after a
+  start that was `unavailable`.
 - No file content is stored. The start hook keeps the content IDs in a state
   file in the trace directory, readable only by you, until the session ends.
 - Git runs under the rules of the [code state](setup.md#code-state-around-checks)
@@ -2658,6 +2663,8 @@ compare it with the file events.
   command that the repository's own config names, and with the same
   unsupported repositories. Its limits are 1 second at the start, 0.8 seconds
   at the end and 1,000 changed files.
+- Set `AGENT_STRACE_WORKING_TREE=0` in the environment of the hooks to turn it
+  off, such as in a very large repository.
 - Nothing is recorded outside a git repository, for a directory that no longer
   exists, with `--metadata-only`, or when
   `AGENT_STRACE_ENDPOINT` sends events to a collector. `share`, HTML replays,

@@ -862,6 +862,9 @@ def _clear_run_start(session_id: str) -> None:
         pass
 
 
+_WORKING_TREE_OFF = {"0", "false", "no", "off", "disabled"}
+
+
 def _working_tree_path(session_id: str) -> Path:
     """Return where the state of the working tree at *session_id*'s start is kept until its end."""
     return _get_state_dir() / f".working-tree.{session_id.encode('utf-8').hex()}.json"
@@ -870,17 +873,22 @@ def _working_tree_path(session_id: str) -> Path:
 def _add_working_tree(event_data: dict, store: TraceStore, session_id: str, input_data: dict, *, end: bool) -> None:
     """Add the state of the working tree to a session's start or end. See working_tree.py.
 
-    A compact start is in the middle of a run, so the run keeps its first state.
+    A compact start is in the middle of a run, so the run keeps its first
+    state. So does a resume after a run that never ended: an end removes the
+    state file.
     """
-    if not _keeps_code_state():
+    if not _keeps_code_state() or os.environ.get("AGENT_STRACE_WORKING_TREE", "").strip().lower() in _WORKING_TREE_OFF:
         return
     try:
         from .working_tree import record_end, record_start
 
         path = _working_tree_path(session_id)
-        keep = not end and input_data.get("source") == "compact" and path.exists()
+        kept = path.exists()
+        if end and not kept:
+            return  # nothing to compare the end with
+        keep = kept and input_data.get("source") in ("compact", "resume")
         cwd = _payload_cwd(input_data)
-        if cwd is None and input_data.get("cwd") and not (end and path.exists()):
+        if cwd is None and input_data.get("cwd") and not end:
             return  # the session's directory is gone, and this process can be in another repository
         state = (record_end if end else record_start)(cwd, store.storage_root, None if keep else path)
         if state is not None:
@@ -1337,8 +1345,13 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
     run_duration_ms: float | None = None
     run_started = _read_run_start(session_id)
     meta = _load_meta_or_none(store, session_id)
+    working_tree: dict = {}
     if meta:
         ended_at = time.time()
+        if meta.ended_at is None:
+            # Before the claim: when the agent stops this hook during the
+            # capture, the session is still open and a retry can end it.
+            _add_working_tree(working_tree, store, session_id, input_data, end=True)
 
         # Claim the end under the store lock. A session that already ended,
         # and was not resumed since, keeps its first end: a retried or second
@@ -1386,7 +1399,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
 
             if locations := codex_patch_lines(store, session_id, input_data):
                 event_data["codex_patch_lines"] = locations
-        _add_working_tree(event_data, store, session_id, input_data, end=True)
+        event_data.update(working_tree)
 
         _write_event(
             store,

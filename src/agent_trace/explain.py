@@ -295,7 +295,7 @@ def format_explain(result: ExplainResult, out: TextIO = sys.stdout) -> None:
     w(f"Files touched: {files_read_total} read, {files_written_total} written\n")
     if result.unrecorded:
         shown = ", ".join(inert(change.path) + change.describe() for change in result.unrecorded[:5])
-        more = f" +{len(result.unrecorded) - 5} more" if len(result.unrecorded) > 5 else ""
+        more = f" (+{len(result.unrecorded) - 5} more)" if len(result.unrecorded) > 5 else ""
         w(f"Changed with no file event ({len(result.unrecorded)}): {shown}{more}\n")
 
     if result.total_retries > 0:

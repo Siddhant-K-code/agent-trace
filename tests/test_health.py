@@ -1351,8 +1351,7 @@ class TestOutput(_HealthBase):
 
         _, payload = self.health_json("codexsession0002")
 
-        # The hooks record a working tree only when the tests run in a git checkout.
-        self.assertEqual(set(payload) - {"working_tree"}, TOP_LEVEL_KEYS | {"hook_config"})
+        self.assertEqual(set(payload), TOP_LEVEL_KEYS | {"hook_config"})
         self.assertEqual(payload["session_id"], "codexsession0002")
         keys = list(payload)
         self.assertEqual(

@@ -480,8 +480,9 @@ wrote, under `Changed during the session with no recorded write`. Each one is in
 It does not change the status, so no check result changes. A shell redirect
 target is not listed, since Scope counts it as written, and neither is a file
 that a subagent's session wrote. With `--commits RANGE`, only files that the
-range changes are listed. A person or another program can also have made
-the change. A session that has not ended is not compared.
+range changes and files that were deleted are listed. A person or another
+program can also have made the change. A session that has not ended is not
+compared.
 
 ### Packages the session installed
 

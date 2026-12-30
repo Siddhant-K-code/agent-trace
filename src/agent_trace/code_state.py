@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -276,36 +277,54 @@ def _capture(directory: Path, trace_dir: Path, deadline: float) -> dict[str, Any
     with tempfile.TemporaryDirectory(prefix="agent-strace-", ignore_cleanup_errors=True) as temporary:
         git = _Git(str(found), Path(temporary), deadline)
         root, base = git.open()
-        changed = _index_working_files(git, root, trace_dir)
-        files = _files_since(git, base) if changed else []
+        changes = _working_changes(git, root, trace_dir)
+        _index_working_files(git, changes)
+        files = _files_since(git, base) if changes.any() else []
         tree = _object_id(git.run("write-tree", "--missing-ok").strip())
     return {"base": base, "tree": tree, "files": files}
 
 
-def _index_working_files(git: _Git, root: str, trace_dir: Path) -> bool:
-    """Make the temporary index match the working files, and return whether any differs from HEAD."""
+@dataclass(frozen=True)
+class _Changes:
+    """The paths that differ from HEAD, and the ``--index-info`` lines that put trace files back as they are in it."""
+
+    tracked: list[bytes]
+    untracked: list[bytes]
+    deleted: list[bytes]
+    staged_traces: list[bytes]
+
+    def any(self) -> bool:
+        return bool(self.tracked or self.untracked or self.deleted)
+
+
+def _working_changes(git: _Git, root: str, trace_dir: Path) -> _Changes:
+    """Return what differs from HEAD. This does not change the temporary index."""
     traces = _inside(root, trace_dir)
     if _HIDDEN_ENTRY.search(git.run("ls-files", "-s", "-v")):
         raise _Unavailable(UNSUPPORTED)
 
-    paths, deleted, staged_traces = _changes(git.run(
+    changes = _changes(git.run(
         "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all",
     ), traces)
-    if len(paths) + len(deleted) > MAX_FILES:
+    if len(changes.tracked) + len(changes.untracked) + len(changes.deleted) > MAX_FILES:
         raise _Unavailable(TOO_MANY_FILES)
-    if staged_traces:
-        git.run("update-index", "-z", "--index-info", stdin=b"".join(staged_traces))
-    if deleted:
+    return changes
+
+
+def _index_working_files(git: _Git, changes: _Changes) -> None:
+    """Make the temporary index match the working files."""
+    if changes.staged_traces:
+        git.run("update-index", "-z", "--index-info", stdin=b"".join(changes.staged_traces))
+    if changes.deleted:
         # First, and without looking at the disk: a symlink or a file can
         # stand where the directory of a deleted file was.
-        git.run("update-index", "--force-remove", "-z", "--stdin", stdin=b"\0".join(deleted) + b"\0")
-    if paths:
+        git.run("update-index", "--force-remove", "-z", "--stdin", stdin=b"\0".join(changes.deleted) + b"\0")
+    if paths := changes.tracked + changes.untracked:
         # --info-only computes the IDs without storing any content.
         git.run(
             "update-index", "--info-only", "--add", "--remove", "--replace", "-z", "--stdin",
             stdin=b"\0".join(paths) + b"\0",
         )
-    return bool(paths or deleted)
 
 
 def _files_since(git: _Git, commit: str) -> list[dict[str, Any]]:
@@ -383,13 +402,9 @@ def _is_under(path: bytes, directory: bytes) -> bool:
     return bool(directory) and (path == directory or path.startswith(directory + b"/"))
 
 
-def _changes(status: bytes, traces: bytes) -> tuple[list[bytes], list[bytes], list[bytes]]:
-    """Read ``status --porcelain=v2 -z --no-renames`` output.
-
-    Returns the changed paths, the paths deleted from the working tree, and
-    the ``--index-info`` lines that put trace files back as they are in HEAD.
-    """
-    paths, deleted, staged_traces = [], [], []
+def _changes(status: bytes, traces: bytes) -> _Changes:
+    """Read ``status --porcelain=v2 -z --no-renames`` output."""
+    tracked, untracked, deleted, staged_traces = [], [], [], []
     for record in status.split(b"\0"):
         if record.startswith((b"1 ", b"u ")):
             # In a conflict, stage 2 is the file in HEAD.
@@ -401,12 +416,12 @@ def _changes(status: bytes, traces: bytes) -> tuple[list[bytes], list[bytes], li
             elif len(fields) == 9 and fields[1].endswith(b"D"):
                 deleted.append(path)
             else:
-                paths.append(path)
+                tracked.append(path)
         elif record.startswith(b"? ") and not record.endswith(b"/") and not _is_under(record[2:], traces):
             # A trailing "/" is another repository inside this one. Its files
             # are not part of this one.
-            paths.append(record[2:])
-    return paths, deleted, staged_traces
+            untracked.append(record[2:])
+    return _Changes(tracked, untracked, deleted, staged_traces)
 
 
 def _file_entries(raw: bytes) -> list[dict[str, Any]]:

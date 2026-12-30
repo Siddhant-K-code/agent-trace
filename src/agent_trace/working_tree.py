@@ -29,6 +29,8 @@ brought in was not written by the session.
 
 :func:`working_tree_report` compares ``since_start`` with the file events of the
 session. ``explain``, ``health`` and ``review`` show the paths no event names.
+The agent can write the state file, so both events have its ``state_digest``,
+and a session whose two digests differ is not compared.
 
 Git runs as :mod:`agent_trace.code_state` runs it: on a temporary index and a
 copy of the config, with a time limit, and never with a command that the
@@ -61,6 +63,7 @@ from .code_state import (
     _is_under,
     _unavailable,
     _Unavailable,
+    _working_changes,
 )
 from .event_data import WORKING_TREE_KEY, edited_paths, object_field, str_list_field
 from .fileutil import open_regular_file, write_atomic
@@ -80,6 +83,7 @@ _MAX_STATE = 4 * 1024 * 1024  # bytes
 _MAX_LINKS = 1000
 _HEAD_DIGITS = 12
 _DIGEST_DIGITS = 32  # 40 or more would be redacted as a secret
+_STATE_CHANGED = "state_changed"
 
 # A reflog line of a commit made here. Git writes "commit (merge)" and
 # "commit (cherry-pick)" for work that came from somewhere else.
@@ -101,6 +105,7 @@ def record_start(directory: str | None, trace_dir: Path, state_file: Path | None
         if kept is None:
             state_file.unlink(missing_ok=True)
         else:
+            state["state_digest"] = _state_digest(kept)
             write_atomic(state_file, json.dumps(kept), mode=0o600)
     except (OSError, ValueError):
         pass  # the end then has no since_start
@@ -110,8 +115,29 @@ def record_start(directory: str | None, trace_dir: Path, state_file: Path | None
 def record_end(directory: str | None, trace_dir: Path, state_file: Path) -> dict[str, Any] | None:
     """Return the state a session ends with, compared with the one in *state_file*."""
     start = _read_state(state_file)
+    if start is not None and not _holds(start["directory"], directory, trace_dir):
+        start = None
     # The agent can have changed directory since, even to another repository.
-    return _record(start["directory"] if start else directory, trace_dir, END_TIME_LIMIT, start)[0]
+    state = _record(start["directory"] if start else directory, trace_dir, END_TIME_LIMIT, start)[0]
+    if state is not None and "since_start" in state:
+        state["state_digest"] = _state_digest(start)
+    return state
+
+
+def _holds(started: str, directory: str | None, trace_dir: Path) -> bool:
+    """Return True when the repository of *started* also holds the end's directory or the traces.
+
+    *started* is from the state file, and must not lead git to a repository
+    the session has nothing to do with.
+    """
+    root = git_root(Path(os.path.realpath(started)))
+    return root is not None and any(
+        Path(os.path.realpath(path)).is_relative_to(root) for path in (directory or os.getcwd(), trace_dir)
+    )
+
+
+def _state_digest(kept: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(kept, sort_keys=True).encode("utf-8")).hexdigest()[:_DIGEST_DIGITS]
 
 
 def _read_state(path: Path) -> dict[str, Any] | None:
@@ -129,12 +155,17 @@ def _read_state(path: Path) -> dict[str, Any] | None:
             and type(state["reflog"]) is int and state["reflog"] >= 0
             and usable_time(state["time"]) is not None
             and isinstance(state["files"], dict)
-            and all(isinstance(value, str) for value in state["files"].values())
+            and all(isinstance(value, str) and _in_repository(path) for path, value in state["files"].items())
         ):
             return state
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         pass
     return None
+
+
+def _in_repository(path: str) -> bool:
+    """Return True for a path as git lists it, which cannot lead out of the repository."""
+    return path[1:2] != ":" and "\\" not in path and not {"", ".", ".."}.intersection(path.split("/"))
 
 
 def _record(
@@ -167,11 +198,14 @@ def _capture(
         # Before open(): its copy of the repository has no reflog.
         reflog = os.path.join(found, os.fsdecode(git.run("rev-parse", "--git-path", "logs/HEAD").rstrip(b"\r\n")))
         root, head = git.open()
-        # Also before the index has blob IDs whose content git does not have.
+        changed = _working_changes(git, root, trace_dir)
+        # The slowest call, so only when it has something to count, and before
+        # the index has blob IDs whose content git does not have.
         counts = _line_counts(git.run(
             "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", head, "--",
-        ))
-        files = _by_path(_files_since(git, head), root) if _index_working_files(git, root, trace_dir) else {}
+        )) if changed.tracked or changed.deleted else {}
+        _index_working_files(git, changed)
+        files = _by_path(_files_since(git, head), root) if changed.any() else {}
         changes = [
             {"path": path, **counts.get(path, {}), **({"deleted": True} if state == _DELETED else {})}
             for path, state in sorted(files.items())
@@ -386,7 +420,8 @@ class WorkingTreeReport:
     """What the recorded states say about one session.
 
     ``compared`` is true when an end was compared with its start. If not,
-    ``unavailable`` can say why.
+    ``unavailable`` can say why: a reason of ``code_state``, or
+    ``state_changed`` when the state file was not the one the start wrote.
     """
 
     compared: bool
@@ -414,13 +449,21 @@ def working_tree_report(
     if not states:
         return None
     changed: dict[str, Mapping[str, Any]] = {}
-    ends = [state for state in states if isinstance(state.get("since_start"), list)]
+    ends, reasons, digest = [], [], None
+    for state in states:
+        if reason := _text(state.get("unavailable")):
+            reasons.append(reason)
+        if not isinstance(state.get("since_start"), list):
+            digest = state.get("state_digest", digest)  # a start that kept the first state has none
+        elif state.get("state_digest") == digest:
+            ends.append(state)
+        else:
+            reasons.append(_STATE_CHANGED)
     for state in ends:
         changed.update(
             (entry["path"], entry) for entry in state["since_start"]
             if isinstance(entry, Mapping) and isinstance(entry.get("path"), str)
         )
-    reasons = [reason for state in states if (reason := _text(state.get("unavailable")))]
     unrecorded: list[UnrecordedChange] = []
     if changed:
         edited, targets = _Paths(), _Paths()

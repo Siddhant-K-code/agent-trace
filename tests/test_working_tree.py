@@ -44,6 +44,7 @@ class SessionCase(RepoCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.cwd = self.repo
+        os.environ.pop("AGENT_STRACE_WORKING_TREE", None)  # off in the other tests
         os.environ["AGENT_TRACE_DIR"] = str(self.traces)
         self.write(".gitignore", ".agent-traces/\n")
         self.write("invoice.py", "a = 1\nb = 2\nc = 3\n")
@@ -73,6 +74,10 @@ class SessionCase(RepoCase):
         return [event.data.get("working_tree") for event in self.store().load_events(session)
                 if event.event_type in (EventType.SESSION_START, EventType.SESSION_END)]
 
+    def change_state_file(self, **change):
+        path = next(self.traces.glob(".working-tree.*.json"))
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **change}), encoding="utf-8")
+
     def since_start(self):
         return self.states()[-1]["since_start"]
 
@@ -96,8 +101,11 @@ class TestCapture(SessionCase):
         head = self.git("rev-parse", "HEAD")
         self.assertEqual(start, {
             "version": 1, "head": head[:12], "changes": [{"path": "price.py", "added": 2, "removed": 1}],
-            "tree_digest": start["tree_digest"], "duration_ms": start["duration_ms"],
+            "tree_digest": start["tree_digest"], "state_digest": start["state_digest"],
+            "duration_ms": start["duration_ms"],
         })
+        self.assertRegex(start["state_digest"], r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(start["state_digest"], end["state_digest"])
         changed = [
             {"path": "invoice.py", "added": 2, "removed": 1},
             {"path": "notes.txt"},
@@ -139,6 +147,9 @@ class TestCapture(SessionCase):
         self.write("notes.txt", "two\n")
         self.end()
         self.assertEqual(self.since_start(), [{"path": "notes.txt"}, {"path": "price.py"}])
+        start, end = self.states()
+        self.assertEqual(start["changes"], end["changes"])
+        self.assertNotEqual(start["tree_digest"], end["tree_digest"])
 
     def test_a_change_from_before_the_session_that_is_undone(self):
         self.write("price.py", "PRICE = 2\n")
@@ -191,6 +202,24 @@ class TestCapture(SessionCase):
                 self.git("checkout", "-q", "-f", branch)
                 self.git("reset", "-q", "--hard", before)
 
+    def test_a_merge_with_a_conflict_does_not_count(self):
+        branch = self.git("branch", "--show-current")
+        self.git("checkout", "-qb", "theirs")
+        self.write("price.py", "PRICE = 7\n")
+        self.commit()
+        self.git("checkout", "-q", branch)
+        self.write("price.py", "PRICE = 5\n")
+        self.commit()
+        self.start()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("merge", "theirs")
+        self.git("checkout", "--theirs", "price.py")
+        self.git("add", "price.py")
+        self.git("commit", "-q", "--no-edit")
+        self.end()
+        self.assertNotEqual(self.states()[0]["head"], self.states()[1]["head"])
+        self.assertEqual(self.since_start(), [])
+
     def test_a_reset_that_keeps_the_files_changes_nothing(self):
         self.write("price.py", "PRICE = 2\n")
         self.commit()
@@ -242,16 +271,81 @@ class TestCapture(SessionCase):
         end = self.states()[-1]
         self.assertEqual(end, {"version": 1, "unavailable": "too_many_files", "duration_ms": end["duration_ms"]})
 
+    def test_a_diff_runs_only_when_it_has_something_to_count(self):
+        ran = []
+        run = code_state._Git.run
+
+        def spy(git, *args, **kwargs):
+            ran.append(args[0])
+            return run(git, *args, **kwargs)
+
+        self.write("notes.txt", "x\n")
+        with patch.object(code_state._Git, "run", spy):
+            self.start()
+            self.assertIn("status", ran)
+            self.assertNotIn("diff", ran)
+            self.write("price.py", "PRICE = 2\n")
+            with patch.object(code_state, "MAX_FILES", 1):
+                self.end()
+            self.assertEqual(self.states()[-1]["unavailable"], "too_many_files")
+            self.assertNotIn("diff", ran)
+            self.start(source="resume")
+            self.assertIn("diff", ran)
+
     def test_a_capture_that_takes_too_long_still_records_the_session(self):
-        with patch.object(working_tree, "START_TIME_LIMIT", 0.0), patch.object(working_tree, "END_TIME_LIMIT", 0.0):
+        with patch.object(working_tree, "END_TIME_LIMIT", 0.0):
             self.start()
             self.end()
-        self.assertEqual([state["unavailable"] for state in self.states()], ["timeout", "timeout"])
+        self.assertEqual(self.states()[-1]["unavailable"], "timeout")
 
-    def test_metadata_only_and_collector_hooks_do_not_capture(self):
-        self.hook("--metadata-only", "session-start")
-        self.hook("--metadata-only", "session-end")
+    def test_an_end_without_a_state_to_compare_with_is_not_captured(self):
+        with patch.object(working_tree, "START_TIME_LIMIT", 0.0):
+            self.start()
+        with patch.object(working_tree, "record_end") as record_end:
+            self.end()
+        record_end.assert_not_called()
+        start, end = self.states()
+        self.assertEqual((start["unavailable"], end), ("timeout", None))
+
+    def test_an_end_that_is_stopped_during_the_capture_can_be_retried(self):
+        class Stopped(BaseException):
+            pass
+
+        self.start()
+        self.write("price.py", "PRICE = 2\n")
+        with patch.object(working_tree, "record_end", side_effect=Stopped), self.assertRaises(Stopped):
+            self.end()
+        self.assertIsNone(self.store().load_meta(LOCAL).ended_at)
+        self.assertEqual(len(self.states()), 1)
+        self.end()
+        self.assertEqual(self.since_start(), [{"path": "price.py", "added": 1, "removed": 1}])
+        self.end()
+        self.assertEqual(len(self.states()), 2)
+
+    def assertNoCapture(self, *options):
+        with patch.object(working_tree, "record_start") as record_start, \
+                patch.object(working_tree, "record_end") as record_end:
+            self.hook(*options, "session-start")
+            # With a state file, so that only the mode can stop the end.
+            state_dir = self.traces
+            state_dir.mkdir(exist_ok=True)
+            (state_dir / f".working-tree.{LOCAL.encode().hex()}.json").write_text("{}", encoding="utf-8")
+            self.hook(*options, "session-end")
+        record_start.assert_not_called()
+        record_end.assert_not_called()
+
+    def test_metadata_only_hooks_do_not_capture(self):
+        self.assertNoCapture("--metadata-only")
         self.assertEqual(self.states(), [None, None])
+
+    def test_collector_hooks_do_not_capture(self):
+        with patch("agent_trace.hooks._get_remote_endpoint", return_value="http://127.0.0.1:9"):
+            self.assertNoCapture()
+
+    def test_the_capture_can_be_turned_off(self):
+        for value in ("0", " OFF "):
+            with self.subTest(value=value), patch.dict(os.environ, AGENT_STRACE_WORKING_TREE=value):
+                self.assertNoCapture()
 
     def test_a_filter_of_the_repository_is_not_run(self):
         marker = self.tmp / "ran"
@@ -259,6 +353,15 @@ class TestCapture(SessionCase):
         self.write(".gitattributes", "*.py filter=x\n")
         self.start()
         self.assertEqual(self.states()[0]["unavailable"], "unsupported")
+        self.assertFalse(marker.exists())
+
+    def test_an_fsmonitor_command_of_the_repository_is_not_run(self):
+        marker = self.tmp / "ran"
+        self.git("config", "core.fsmonitor", f"touch '{marker}'; false")
+        self.start()
+        self.write("price.py", "PRICE = 2\n")
+        self.end()
+        self.assertEqual(self.since_start(), [{"path": "price.py", "added": 1, "removed": 1}])
         self.assertFalse(marker.exists())
 
     def test_a_diff_command_of_the_repository_is_not_run(self):
@@ -340,12 +443,13 @@ class TestSinceStart(SessionCase):
         victim = self.tmp / "victim"
         victim.write_text("precious\n", encoding="utf-8")
         for change in ({"head": f"--output={victim}"}, {"head": 1}, {"reflog": -1}, {"reflog": True},
-                       {"files": {"a": 1}}, {"files": []}, {"directory": None}, {"time": "x"}):
+                       {"files": {"a": 1}}, {"files": []}, {"directory": None}, {"time": "x"},
+                       {"files": {str(victim): "deleted"}}, {"files": {"../victim": "deleted"}},
+                       {"files": {"lib/../../victim": "deleted"}}, {"files": {"C:/victim": "deleted"}},
+                       {"files": {"..\\victim": "deleted"}}):
             with self.subTest(change=change):
                 self.start()
-                path = next(self.traces.glob(".working-tree.*.json"))
-                path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **change}),
-                                encoding="utf-8")
+                self.change_state_file(**change)
                 self.write("price.py", f"{change}\n")
                 self.git("commit", "-qam", "x")
                 self.end()
@@ -353,6 +457,29 @@ class TestSinceStart(SessionCase):
                 self.assertNotIn("since_start", state)
                 self.assertNotIn("unavailable", state)
         self.assertEqual(victim.read_text(encoding="utf-8"), "precious\n")
+
+    def test_a_state_file_that_names_another_repository_is_not_used(self):
+        other = self.tmp / "other"
+        shutil.copytree(self.repo, other)
+        self.start()
+        (other / "private.txt").write_text("x\n", encoding="utf-8")
+        self.change_state_file(directory=str(other), files={})
+        self.write("notes.txt", "x\n")
+        self.end()
+        end = self.states()[-1]
+        self.assertNotIn("since_start", end)
+        self.assertEqual(end["changes"], [{"path": "notes.txt"}])
+
+    def test_a_state_file_with_other_content_is_not_compared(self):
+        self.start()
+        self.write("price.py", "PRICE = 2\n")
+        self.change_state_file(files={"price.py": f"100644 {self.git('hash-object', 'price.py')}"})
+        self.end()
+        start, end = self.states()
+        self.assertEqual(end["since_start"], [])
+        self.assertNotEqual(start["state_digest"], end["state_digest"])
+        report = self.report()
+        self.assertEqual((report.compared, report.unavailable), (False, "state_changed"))
 
     def test_git_reads_no_option_from_a_commit_name(self):
         victim = self.tmp / "victim"
@@ -386,6 +513,15 @@ class TestRuns(SessionCase):
         self.end()
         self.assertEqual([entry["path"] for entry in self.since_start()], ["lib/a.py"])
         self.assertEqual(self.unrecorded(), ["lib/a.py", "price.py"])
+
+    def test_a_resume_after_a_run_that_never_ended_keeps_its_state(self):
+        self.start()
+        self.write("first_run.py", "x\n")
+        self.start(source="resume")
+        self.write("second_run.py", "x\n")
+        self.end()
+        self.assertEqual(self.unrecorded(), ["first_run.py", "second_run.py"])
+        self.assertTrue(self.report().compared)
 
     def test_an_end_without_a_start_state_is_not_compared(self):
         self.start()
@@ -589,6 +725,13 @@ class TestReaders(SessionCase):
             self.explain(),
         )
 
+    def test_explain_shows_five_files(self):
+        self.start()
+        for number in range(7):
+            self.write(f"new{number}.txt", "x\n")
+        self.end()
+        self.assertIn("(7): new0.txt, new1.txt, new2.txt, new3.txt, new4.txt (+2 more)\n", self.explain())
+
     def test_explain_is_unchanged_without_a_finding(self):
         self.start()
         self.end()
@@ -647,6 +790,19 @@ class TestReaders(SessionCase):
         )
         scope = next(finding for finding in report.findings if finding.name == "scope")
         self.assertEqual(scope.facts["unrecorded_change"], [{"path": "invoice.py", "session_id": LOCAL}])
+
+    def test_review_of_a_pull_request_lists_a_deleted_file(self):
+        self.start()
+        self.git("rm", "-q", "old.py")
+        self.write("invoice.py", "changed\n")
+        self.git("commit", "-qam", "x")
+        self.end()
+        # The changed files of a pull request leave deleted ones out.
+        report = build_report(
+            self.store(), [LinkedSession(LOCAL, "explicit")], Threshold(), changed_files=["invoice.py"],
+        )
+        scope = next(finding for finding in report.findings if finding.name == "scope")
+        self.assertEqual([entry["path"] for entry in scope.facts["unrecorded_change"]], ["invoice.py", "old.py"])
 
     def test_review_counts_the_write_of_another_linked_session(self):
         self.start()

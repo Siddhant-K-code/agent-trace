@@ -2843,7 +2843,8 @@ def _with_unrecorded(
 
     A shell redirect target is left out: Scope already counts it as written.
     With the PR's *changed_files*, only those are listed, so a comment on the
-    PR does not name a file that is not in it.
+    PR does not name a file that is not in it. They leave out deleted files,
+    so a deleted one is always listed: git tracked it, so it is no scratch file.
     """
     listed = None if changed_files is None else set(changed_files)
     unrecorded = []
@@ -2853,7 +2854,7 @@ def _with_unrecorded(
         unrecorded.extend(
             {"path": _display_path(change.path), "session_id": session.session_id}
             for change in (report.unrecorded if report else ())
-            if not change.shell_target and (listed is None or change.path in listed)
+            if not change.shell_target and (listed is None or change.path in listed or change.deleted)
         )
     if not unrecorded:
         return finding
