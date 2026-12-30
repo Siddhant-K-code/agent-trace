@@ -11,7 +11,7 @@ Use a trusted Git project where the workspace root is the Git root, the base is 
 In the environment Amp uses for the project, install the tested package version alongside the project's test dependencies. Use Python 3.10 or newer. For an orb, install it **inside the orb** or in the project's orb setup.
 
 ```sh
-python3 -m pip install 'agent-strace==0.157.0'
+python3 -m pip install 'agent-strace==0.158.0'
 python3 -c 'from agent_trace import code_state, code_match'
 git rev-parse --verify refs/remotes/origin/main
 ```
@@ -64,7 +64,7 @@ For a second check, rebase a disposable branch onto a base that changed the thre
 
 ## Record threads
 
-The plugin sends each prompt, tool call, tool result and final reply to [`agent-strace hook --provider amp`](commands.md#hook), as the other [agent CLI hooks](integrations.md#agent-cli-hooks) do. The agent does not have to call anything. This needs an `agent-strace` release after 0.157.0. `agent-strace` must be on the executor's `PATH`, or set `AGENT_STRACE_BIN` to its path.
+The plugin sends each prompt, tool call, tool result and final reply to [`agent-strace hook --provider amp`](commands.md#hook), as the other [agent CLI hooks](integrations.md#agent-cli-hooks) do. The agent does not have to call anything. This needs `agent-strace` 0.158.0 or later. `agent-strace` must be on the executor's `PATH`, or set `AGENT_STRACE_BIN` to its path.
 
 ```sh
 agent-strace list
