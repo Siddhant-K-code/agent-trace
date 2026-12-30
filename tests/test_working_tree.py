@@ -470,6 +470,18 @@ class TestSinceStart(SessionCase):
         self.assertNotIn("since_start", end)
         self.assertEqual(end["changes"], [{"path": "notes.txt"}])
 
+    def test_a_state_file_that_names_an_outer_repository_is_not_used(self):
+        # self.tmp holds the repository, as a home directory kept in git would.
+        self.git("init", "-q", cwd=self.tmp)
+        self.git("commit", "-q", "--allow-empty", "-m", "dotfiles", cwd=self.tmp)
+        (self.tmp / "dotfile.txt").write_text("x\n", encoding="utf-8")
+        self.start()
+        self.change_state_file(directory=str(self.tmp), head=self.git("rev-parse", "HEAD", cwd=self.tmp), files={})
+        self.end()
+        end = self.states()[-1]
+        self.assertNotIn("since_start", end)
+        self.assertNotIn("dotfile.txt", json.dumps(end))
+
     def test_a_state_file_with_other_content_is_not_compared(self):
         self.start()
         self.write("price.py", "PRICE = 2\n")
@@ -538,6 +550,20 @@ class TestRuns(SessionCase):
         self.cwd = self.tmp
         self.end()
         self.assertEqual([entry["path"] for entry in self.since_start()], ["price.py"])
+
+    def test_the_end_reads_the_start_with_the_traces_elsewhere(self):
+        self.traces = self.tmp / "traces"
+        os.environ["AGENT_TRACE_DIR"] = str(self.traces)
+        self.start()
+        self.write("price.py", "PRICE = 2\n")
+        self.end()
+        self.assertEqual(self.since_start(), [{"path": "price.py", "added": 1, "removed": 1}])
+
+    def test_an_end_with_a_source_is_compared(self):
+        self.start()
+        self.write("price.py", "PRICE = 2\n")
+        self.end(source="resume")
+        self.assertEqual(self.since_start(), [{"path": "price.py", "added": 1, "removed": 1}])
 
     def test_an_erased_session_leaves_no_state(self):
         self.start()

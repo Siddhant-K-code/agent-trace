@@ -886,7 +886,7 @@ def _add_working_tree(event_data: dict, store: TraceStore, session_id: str, inpu
         kept = path.exists()
         if end and not kept:
             return  # nothing to compare the end with
-        keep = kept and input_data.get("source") in ("compact", "resume")
+        keep = not end and kept and input_data.get("source") in ("compact", "resume")
         cwd = _payload_cwd(input_data)
         if cwd is None and input_data.get("cwd") and not end:
             return  # the session's directory is gone, and this process can be in another repository

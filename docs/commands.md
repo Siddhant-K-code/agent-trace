@@ -2656,6 +2656,8 @@ compare it with the file events.
   Then, and with `compact`, the first state is kept.
 - The end records nothing when there is no state of the start, such as after a
   start that was `unavailable`.
+- With `AGENT_TRACE_DIR` outside the repository, a session that ends in another
+  repository, such as one nested in the first, is not compared.
 - No file content is stored. The start hook keeps the content IDs in a state
   file in the trace directory, readable only by you, until the session ends.
 - Git runs under the rules of the [code state](setup.md#code-state-around-checks)

@@ -125,15 +125,16 @@ def record_end(directory: str | None, trace_dir: Path, state_file: Path) -> dict
 
 
 def _holds(started: str, directory: str | None, trace_dir: Path) -> bool:
-    """Return True when the repository of *started* also holds the end's directory or the traces.
+    """Return True when *started* is in the same repository as the end's directory or the traces.
 
     *started* is from the state file, and must not lead git to a repository
-    the session has nothing to do with.
+    the session has nothing to do with, such as one that only contains the
+    session's repository.
     """
     root = git_root(Path(os.path.realpath(started)))
-    return root is not None and any(
-        Path(os.path.realpath(path)).is_relative_to(root) for path in (directory or os.getcwd(), trace_dir)
-    )
+    return root is not None and root in {
+        git_root(Path(os.path.realpath(path))) for path in (directory or os.getcwd(), trace_dir)
+    }
 
 
 def _state_digest(kept: Mapping[str, Any]) -> str:
