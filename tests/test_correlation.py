@@ -55,7 +55,6 @@ class TestToolCorrelation(unittest.TestCase):
         self.assertEqual(result.outcome_calls, {})
         self.assertEqual(result.quality["ambiguous_results"], 1)
         self.assertEqual(result.quality["duplicate_call_ids"], 2)
-        self.assertEqual(result.ambiguous_calls, {0, 1})
         self.assertEqual(result.quality["missing_results"], 2)
 
     def test_multiple_outcomes_remove_the_first_tentative_match(self):
@@ -80,7 +79,6 @@ class TestToolCorrelation(unittest.TestCase):
         self.assertEqual(result.call_outcomes, {0: "ambiguous_result"})
         self.assertEqual(result.outcome_calls, {})
         self.assertEqual(result.quality["multiple_results"], 1)
-        self.assertEqual(result.ambiguous_calls, {0})
 
     def test_result_before_call_stays_unresolved(self):
         events = [
@@ -149,7 +147,9 @@ class TestToolCorrelation(unittest.TestCase):
         result = correlate_tool_events(events)
         self.assertEqual(result.outcome_calls, {})
         self.assertEqual(result.quality["ambiguous_results"], 1)
-        self.assertEqual(result.ambiguous_calls, {0, 1})
+        self.assertEqual(correlate_tool_events(events, strict=True).call_outcomes, {
+            0: "ambiguous_result", 1: "ambiguous_result",
+        })
 
     def test_duplicate_tool_use_ids_do_not_implicate_an_unrelated_call(self):
         events = [
@@ -158,9 +158,26 @@ class TestToolCorrelation(unittest.TestCase):
             _event(EventType.TOOL_CALL, 3, event_id="c", tool_use_id="use"),
             _event(EventType.TOOL_RESULT, 4, event_id="r", tool_use_id="use"),
         ]
-        result = correlate_tool_events(events)
+        result = correlate_tool_events(events, strict=True)
         self.assertEqual(result.outcome_calls, {})
-        self.assertEqual(result.ambiguous_calls, {0, 2})
+        self.assertEqual(result.call_outcomes, {
+            0: "ambiguous_result", 1: "result_unobserved", 2: "ambiguous_result",
+        })
+
+    def test_strict_links_do_not_change_default_correlation(self):
+        call = _event(EventType.TOOL_CALL, 1, event_id="a", tool_use_id="use")
+        outcome = _event(EventType.TOOL_RESULT, 2, event_id="r", parent_id="a")
+        for events in (
+            [call, _event(EventType.TOOL_RESULT, 2, event_id="r", parent_id="unknown", tool_use_id="use")],
+            [call, outcome, _event(EventType.TOOL_CALL, 3, event_id="b", tool_use_id="use")],
+            [call, outcome, _event(EventType.DECISION, 3, event_id="a")],
+            [call, outcome, _event(EventType.DECISION, 3, event_id="r")],
+        ):
+            with self.subTest(events=events):
+                self.assertEqual(correlate_tool_events(events).outcome_calls, {1: 0})
+                strict = correlate_tool_events(events, strict=True)
+                self.assertEqual(strict.outcome_calls, {})
+                self.assertEqual(strict.call_outcomes[0], "ambiguous_result")
 
     def test_invalid_or_regressing_times_never_confirm_a_link(self):
         for timestamp in (None, [], 10**400, "3", 1):
@@ -169,7 +186,7 @@ class TestToolCorrelation(unittest.TestCase):
                     _event(EventType.TOOL_CALL, 2, event_id="call"),
                     _event(EventType.TOOL_RESULT, timestamp, event_id="r", parent_id="call"),
                 ]
-                self.assertEqual(correlate_tool_events(events).outcome_calls, {})
+                self.assertEqual(correlate_tool_events(events, strict=True).outcome_calls, {})
 
 
 if __name__ == "__main__":

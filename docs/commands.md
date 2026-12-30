@@ -764,12 +764,14 @@ Tool evidence (events numbered from 1):
   call #8: ambiguous
 ```
 
-Like `review`, the rows link a result or error to an earlier call by
+The rows link a result or error to an earlier call by
 `parent_id` or a unique `tool_use_id`. A matching tool name alone never
 links events. `missing` means no valid link was found so far, including when
 the only result came before the call. `ambiguous` means multiple outcomes,
-conflicting IDs or duplicate IDs prevented a unique match. Health
-still checks `parent_id` separately, so a link by `tool_use_id` alone can
+conflicting IDs or duplicate IDs prevented a unique match. A conflicting
+link rules out even a separate match for the same call. A `tool_use_id`
+cannot override an explicit parent that names a different or unknown call.
+Health still checks `parent_id` separately, so a link by `tool_use_id` alone can
 appear alongside `unpaired_tool_call`. The flag leaves the status, reasons
 and exit code unchanged.
 

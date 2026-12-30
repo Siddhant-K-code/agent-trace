@@ -471,14 +471,14 @@ def _reply_state(event: TraceEvent) -> str:
 
 
 def tool_evidence_for(events: Sequence[TraceEvent]) -> tuple[ToolEvidence, ...]:
-    """Describe the same explicit, unique links as review, independently of the health grade."""
-    links = correlate_tool_events(events)
+    """Describe only uncontested links, independently of the health grade."""
+    links = correlate_tool_events(events, strict=True)
     outcomes = {call: result for result, call in links.outcome_calls.items()}
     rows = []
     for call, state in links.call_outcomes.items():
         outcome = outcomes.get(call)
         if outcome is None:
-            reason = "ambiguous" if call in links.ambiguous_calls else "missing"
+            reason = "ambiguous" if state == "ambiguous_result" else "missing"
             rows.append(ToolEvidence(call + 1, reason))
         else:
             reply = _reply_state(events[outcome]) if state == "recorded_result" else None

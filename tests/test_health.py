@@ -1290,6 +1290,22 @@ class TestToolEvidence(_HealthBase):
         ])
         self.assertIn("  call #3: missing\n  call #5: ambiguous\n", self.run_health("--tool-evidence")[1])
 
+    def test_conflict_overrides_an_otherwise_unique_result_for_either_call(self):
+        a = event(EventType.TOOL_CALL, 1, {"tool_use_id": "a"})
+        b = event(EventType.TOOL_CALL, 2, {"tool_use_id": "b"})
+        write_session(self.trace_dir, "toolevidence0006", [
+            event(EventType.SESSION_START, 0), a, b,
+            replace(event(EventType.TOOL_RESULT, 3, {"result": "ok"}), parent_id=a.event_id),
+            replace(event(EventType.ERROR, 4, {"tool_use_id": "b"}), parent_id=a.event_id),
+            replace(event(EventType.TOOL_RESULT, 5), parent_id=b.event_id),
+            event(EventType.SESSION_END, 6),
+        ])
+        _, report = self.health_json("--tool-evidence")
+        self.assertEqual(report["tool_evidence"], [
+            {"call_event": n, "outcome": "ambiguous", "outcome_event": None, "reply": None}
+            for n in (2, 3)
+        ])
+
     def test_duplicate_call_ids_are_ambiguous_and_still_invalid(self):
         call = event(EventType.TOOL_CALL, 1)
         write_session(self.trace_dir, "toolevidence0004", [
