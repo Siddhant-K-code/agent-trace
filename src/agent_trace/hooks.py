@@ -197,6 +197,25 @@ def _metadata_only_read(read: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     return result, changed
 
 
+# The texts ``config_inventory`` keeps: enough to match a digest with a known
+# file, and to say why one is missing. All but the digests are fixed words.
+_INVENTORY_SAFE_KEYS = frozenset({"kind", "scope", "digest", "reason"})
+
+
+def _metadata_only_inventory(inventory: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``config_inventory`` with every other text omitted."""
+    def kept(entry: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: value if key in _INVENTORY_SAFE_KEYS or value is None or isinstance(value, (bool, int))
+            else OMITTED
+            for key, value in entry.items()
+        }
+
+    lists = {key: [kept(entry) for entry in value if isinstance(entry, Mapping)]
+             for key, value in inventory.items() if isinstance(value, list)}
+    return {**kept(inventory), **lists}
+
+
 def metadata_only_data(data: dict, *, event_type: str = "") -> tuple[dict, bool]:
     """Return (data without content values, whether anything was omitted).
 
@@ -204,8 +223,9 @@ def metadata_only_data(data: dict, *, event_type: str = "") -> tuple[dict, bool]
     ``OMITTED``, an object keeps only its key names, and a list becomes
     empty. Numbers, Booleans and nulls are kept. Within ``read``, paths and
     URLs become ``OMITTED`` while line ranges, byte counts, summaries and
-    content hashes are preserved. Callers supplying an event type can
-    also opt in to fixed Boolean annotations via AGENT_STRACE_METADATA_FACTS.
+    content hashes are preserved. ``config_inventory`` keeps its lists, with
+    the kind, scope, digest and reason of each entry. Callers supplying an event type
+    can also opt in to fixed Boolean annotations via AGENT_STRACE_METADATA_FACTS.
     """
     result: dict = {}
     changed = False
@@ -214,6 +234,9 @@ def metadata_only_data(data: dict, *, event_type: str = "") -> tuple[dict, bool]
             sanitized_read, read_changed = _metadata_only_read(value)
             result[key] = sanitized_read
             changed = changed or read_changed
+        elif key == "config_inventory" and isinstance(value, Mapping):
+            result[key] = _metadata_only_inventory(value)
+            changed = changed or result[key] != value
         elif key == "opencode_shell_ref" and isinstance(value, str) and re.fullmatch("[0-9a-f]{24}", value):
             result[key] = value
         elif key in _METADATA_KEYS or value is None or isinstance(value, (bool, int, float)):
@@ -605,19 +628,29 @@ def _redaction_mode(store: TraceStore) -> str:
     return REDACTION_ON if enabled else REDACTION_OFF
 
 
-def _add_hook_config(event_data: dict, input_data: dict, provider: str) -> None:
-    """Add the hook settings the session starts with to its ``session_start`` data."""
-    if provider == "amp":
-        # hook_config does not read Amp's plugin files, and health would call them unchanged.
-        return
-    # Imported here: only a session start needs it.
-    from .hook_config import HOOK_CONFIG_KEY, hook_config
-
+def _start_setup(input_data: dict, provider: str) -> dict:
+    """Return the ``session_start`` fields that say which setup the session starts with."""
+    # Imported here: only a session start needs them. The session start matters
+    # more than either field.
+    fields: dict = {}
+    cwd = _payload_cwd(input_data)
     try:
-        event_data[HOOK_CONFIG_KEY] = hook_config(provider, _payload_cwd(input_data))
+        # hook_config does not read Amp's plugin files, and health would call them unchanged.
+        if provider != "amp":
+            from .hook_config import HOOK_CONFIG_KEY, hook_config
+
+            fields[HOOK_CONFIG_KEY] = hook_config(provider, cwd)
     except Exception as exc:
-        # The session start matters more than this field.
         sys.stderr.write(f"agent-strace: hook config not recorded: {exc}\n")
+    try:
+        from .config_inventory import CONFIG_INVENTORY_KEY, config_inventory
+
+        inventory = config_inventory(provider, input_data, cwd, fields.get("hook_config", ()))
+        if inventory is not None:
+            fields[CONFIG_INVENTORY_KEY] = inventory
+    except Exception as exc:
+        sys.stderr.write(f"agent-strace: config inventory not recorded: {exc}\n")
+    return fields
 
 
 def _write_session_meta(store: TraceStore, meta: SessionMeta) -> None:
@@ -1166,11 +1199,16 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     session_id = input_data.get("session_id", "")
     agent_name = _PROVIDER_AGENT.get(provider, "agent-cli")
     attr = collect_attribution(cwd=_payload_cwd(input_data), hook_provider=provider)
+    setup = _start_setup(input_data, provider)
+    inventory = setup.get("config_inventory", {})
+    if inventory.get("agent_version", "unknown") != "unknown":
+        attr.agent_version = inventory["agent_version"]
     meta = SessionMeta(
         agent_name=agent_name,
         command=f"{agent_name} ({input_data.get('source', 'startup')})",
         attribution=attr.to_dict(),
         tickets=start_tickets(attr.working_dir, attr.git_branch),
+        inventory_digest=inventory.get("digest", ""),
     )
     # Use Claude Code's session ID as part of our session ID for correlation
     if session_id:
@@ -1185,6 +1223,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         # The store redacts what it writes, so a redacted ID it already has
         # only matches the new one after the same redaction.
         started_tickets = redact_data(meta.tickets) if store.redact else meta.tickets
+        inventory_digest = meta.inventory_digest
 
         def _resume(existing_meta: SessionMeta) -> None:
             existing_meta.ended_at = None
@@ -1192,6 +1231,8 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
                 existing_meta.conversation_id = conversation_id
             if started_tickets:
                 existing_meta.tickets = merge_tickets(existing_meta.tickets, started_tickets)
+            # The setup of the latest start. Each session_start keeps its own.
+            existing_meta.inventory_digest = inventory_digest
 
         try:
             meta = store.mutate_meta(
@@ -1230,7 +1271,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
     event_data[REDACTION_MODE_KEY] = _redaction_mode(store)
-    _add_hook_config(event_data, input_data, provider)
+    event_data.update(setup)
     if redact:
         event_data = redact_data(event_data)
 

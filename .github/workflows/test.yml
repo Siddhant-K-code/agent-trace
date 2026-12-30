@@ -80,7 +80,8 @@ jobs:
     # (session, seq) once (binary reads, file IDs and mtimes, and the store
     # lock across processes), and the normalized session-directory check
     # under ntpath, and the git capture behind
-    # `setup --code-state`, and `login`, `logout` and `login --status`
+    # `setup --code-state`, and the setup recorded at session start (paths
+    # and digests that must match other machines), and `login`, `logout` and `login --status`
     # refusing a push.json that is a directory before opening it, without
     # O_NOFOLLOW, which the Linux jobs never run natively. Only these tests
     # run here: the full suite does not yet pass on Windows (POSIX signals
@@ -140,6 +141,7 @@ jobs:
           tests.test_global_scope
           tests.test_code_state
           tests.test_code_match
+          tests.test_config_inventory
         env:
           PYTHONPATH: src
           # Redirected stdout defaults to cp1252, which cannot print the

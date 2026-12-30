@@ -120,6 +120,11 @@ hook process. The setting does not turn on capture, upload or streaming.
 - subagent IDs, types, and names, and parent links;
 - token counts when the provider reports them;
 - the names and digests of the agent's hook config files at session start;
+- the kinds, scopes and digests of the agent's instruction files, skills,
+  plugins and hook settings at session start, the reason for each digest that
+  is missing, whether each MCP server is pinned, and whether the list is
+  complete. Every other text in it, such as a name, path, package or version,
+  is `[OMITTED]`. See [Recorded setup](commands.md#recorded-setup);
 - the key names of tool input objects (for example `command`), without their
   values.
 
@@ -137,7 +142,7 @@ The session's `meta.json` still holds the attribution agent-trace records for
 every session: OS user, hostname, process ancestry, git remote URL, branch,
 commit, and working directory. Treat traces as identifying data. A collector
 the hooks stream to gets none of that text, nor the hook config files' names
-and digests, nor `read.sha256`: it gets what
+and digests, nor the digests of the recorded setup, nor `read.sha256`: it gets what
 [`push`](commands.md#push) sends. See [`hook`](commands.md#hook).
 
 ## Install
