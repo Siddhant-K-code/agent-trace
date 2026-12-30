@@ -8,6 +8,7 @@ a source, a status, and a confidence:
 - Copilot cloud agent: the ``Agent-Logs-Url`` commit trailer, and commits the
   agent authored or co-authored when no trailer is present.
 - Claude Code sessions: the ``Claude-Session`` commit trailer.
+- Amp threads: the ``Amp-Thread-ID`` commit trailer.
 - Declared assistance: ``Assisted-by``, ``Generated-by`` and ``Made-with``
   trailers, ``Co-authored-by`` lines that name a known agent (including
   aider's ``aider@aider.chat`` and VS Code's ``copilot@github.com``, which is
@@ -50,6 +51,7 @@ SOURCE_COPILOT = "copilot_agent_logs"
 SOURCE_CLAUDE_OTEL = "claude_code_otel"
 SOURCE_COMMITS = "commit_trailers"
 SOURCE_CLAUDE_SESSION = "claude_session"
+SOURCE_AMP_THREAD = "amp_thread"
 SOURCE_ASSISTED_BY = "assisted_by"
 SOURCE_GENERATED_BY = "generated_by"
 SOURCE_AGENT_COAUTHOR = "agent_coauthor"
@@ -64,6 +66,7 @@ SOURCE_LABELS = {
     SOURCE_CLAUDE_OTEL: "Claude Code OTel",
     SOURCE_COMMITS: "Commit trailers",
     SOURCE_CLAUDE_SESSION: "Claude Code session",
+    SOURCE_AMP_THREAD: "Amp thread",
     SOURCE_ASSISTED_BY: "Assisted-by trailer",
     SOURCE_GENERATED_BY: "Generated-by trailer",
     SOURCE_AGENT_COAUTHOR: "Agent co-author",
@@ -126,6 +129,8 @@ COPILOT_AGENT_ID = "198982749"
 JULES_AGENT_NAME = "google-labs-jules[bot]"
 JULES_AGENT_ID = "161369871"
 CLAUDE_SESSION_TRAILER = "Claude-Session"
+AMP_THREAD_TRAILER = "Amp-Thread-ID"
+AMP_THREAD_URL = "https://ampcode.com/threads/"
 ASSISTED_BY_TRAILER = "Assisted-by"
 GENERATED_BY_TRAILER = "Generated-by"
 MADE_WITH_TRAILER = "Made-with"
@@ -174,6 +179,12 @@ _CLAUDE_SESSION_LINE_RE = re.compile(
     r"^\s*(?:[*-]\s+)?" + CLAUDE_SESSION_TRAILER + r":\s*(\S.*)$", re.IGNORECASE
 )
 _CLAUDE_SESSION_URL_RE = re.compile(r"^https://claude\.ai/code/session_[A-Za-z0-9_-]{1,128}/?$")
+_AMP_THREAD_LINE_RE = re.compile(
+    r"^\s*(?:[*-]\s+)?" + AMP_THREAD_TRAILER + r":\s*(\S.*)$", re.IGNORECASE
+)
+_AMP_THREAD_URL_RE = re.compile(
+    "^" + re.escape(AMP_THREAD_URL) + r"T-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+)
 _ASSISTED_BY_LINE_RE = re.compile(
     r"^\s*(?:[*-]\s+)?" + ASSISTED_BY_TRAILER + r":\s*(\S.*)$", re.IGNORECASE
 )
@@ -494,6 +505,11 @@ def _trailer_values(message: str, pattern: re.Pattern[str]) -> list[str]:
 def claude_session_urls(message: str) -> list[str]:
     """Return every ``Claude-Session`` value, including squash-merge bodies."""
     return _trailer_values(message, _CLAUDE_SESSION_LINE_RE)
+
+
+def amp_thread_urls(message: str) -> list[str]:
+    """Return every ``Amp-Thread-ID`` value, including squash-merge bodies."""
+    return _trailer_values(message, _AMP_THREAD_LINE_RE)
 
 
 def assisted_by_tools(message: str) -> list[str]:
@@ -847,11 +863,11 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
     is ``inconclusive``, not ``missing``: the agent was involved, and the
     session log is not linked from the commits.
 
-    ``Claude-Session``, ``Assisted-by``, ``Generated-by``, ``Made-with``,
-    agent co-author lines, a Google Jules author or committer, and aider's
-    `` (aider)`` name suffix add signals only when found. They are optional
-    and easy to strip, so a range without them gets no ``missing`` signal for
-    them.
+    ``Claude-Session``, ``Amp-Thread-ID``, ``Assisted-by``, ``Generated-by``,
+    ``Made-with``, agent co-author lines, a Google Jules author or committer,
+    and aider's `` (aider)`` name suffix add signals only when found. They are
+    optional and easy to strip, so a range without them gets no ``missing``
+    signal for them.
     """
     commits = read_commit_records(rev_range, cwd)
     if commits is None:
@@ -880,6 +896,7 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
     agent_commits: list[str] = []
     agent_authored = agent_coauthored = 0
     session_commits: dict[str, list[str]] = {}
+    thread_commits: dict[str, list[str]] = {}
     assisted_commits: dict[str, list[str]] = {}
     generated_commits: dict[str, list[str]] = {}
     made_commits: dict[str, list[str]] = {}
@@ -906,6 +923,8 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
             url_commits.setdefault(url, []).append(sha)
         for url in claude_session_urls(message):
             session_commits.setdefault(url, []).append(sha)
+        for url in amp_thread_urls(message):
+            thread_commits.setdefault(url, []).append(sha)
         for declared, values in (
             (assisted_commits, assisted_by_tools(message)),
             (generated_commits, generated_by_tools(message)),
@@ -997,22 +1016,28 @@ def assess_commits(rev_range: str, cwd: str | None = None) -> list[ExternalSigna
             "", {"commits_read": len(commits), "truncated": truncated},
         ))
 
-    for url, shas in session_commits.items():
-        facts = {"commits": shas}
-        in_commits = f"{CLAUDE_SESSION_TRAILER} in {_plural(len(shas), 'commit')}"
-        if _CLAUDE_SESSION_URL_RE.match(url):
-            signals.append(ExternalSignal(
-                SOURCE_CLAUDE_SESSION, "present", "low",
-                f"{in_commits}. The session is on claude.ai and was not read; it may be "
-                "private, and the trailer alone does not show complete evidence.",
-                url, facts,
-            ))
-        else:
-            signals.append(ExternalSignal(
-                SOURCE_CLAUDE_SESSION, "inconclusive", "medium",
-                f"{in_commits} is not a claude.ai session link.",
-                url if _SAFE_URL_RE.match(url) else "", facts,
-            ))
+    for source, trailer, url_re, linked_commits, where, link in (
+        (SOURCE_CLAUDE_SESSION, CLAUDE_SESSION_TRAILER, _CLAUDE_SESSION_URL_RE, session_commits,
+         "The session is on claude.ai", "a claude.ai session link"),
+        (SOURCE_AMP_THREAD, AMP_THREAD_TRAILER, _AMP_THREAD_URL_RE, thread_commits,
+         "The thread is on ampcode.com", "an ampcode.com thread link"),
+    ):
+        for url, shas in linked_commits.items():
+            facts = {"commits": shas}
+            in_commits = f"{trailer} in {_plural(len(shas), 'commit')}"
+            if url_re.match(url):
+                signals.append(ExternalSignal(
+                    source, "present", "low",
+                    f"{in_commits}. {where} and was not read; it may be "
+                    "private, and the trailer alone does not show complete evidence.",
+                    url, facts,
+                ))
+            else:
+                signals.append(ExternalSignal(
+                    source, "inconclusive", "medium",
+                    f"{in_commits} is not {link}.",
+                    url if _SAFE_URL_RE.match(url) else "", facts,
+                ))
     for source, trailer, declared in (
         (SOURCE_ASSISTED_BY, ASSISTED_BY_TRAILER, assisted_commits),
         (SOURCE_GENERATED_BY, GENERATED_BY_TRAILER, generated_commits),
@@ -1343,7 +1368,7 @@ def add_external_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--commits", default="", metavar="RANGE",
         help="git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, "
-             "Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud "
+             "Amp-Thread-ID, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud "
              "agent authors, and git-ai notes (refs/notes/ai) from, such as "
              "origin/main..HEAD (reported, not graded)",
     )
@@ -1393,6 +1418,7 @@ __all__ = [
     "SOURCE_AGENT_AUTHOR",
     "SOURCE_AGENT_COAUTHOR",
     "SOURCE_AIDER_NAME",
+    "SOURCE_AMP_THREAD",
     "SOURCE_ASSISTED_BY",
     "SOURCE_CLAUDE_SESSION",
     "SOURCE_GENERATED_BY",
@@ -1402,6 +1428,7 @@ __all__ = [
     "agent_coauthors",
     "agent_identity",
     "aider_name",
+    "amp_thread_urls",
     "assess_commits",
     "assess_entire_checkpoint",
     "assess_otel_logs",
