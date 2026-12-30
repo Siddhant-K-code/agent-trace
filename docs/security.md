@@ -97,6 +97,22 @@ or a complete result. Existing numeric and Boolean values can already be
 present. Changing the setting leaves previously captured markers and
 confirmed uploads alone.
 
+### Verification on a manual push
+
+[`push --verification`](commands.md#push) inspects a local session before
+discarding content. The extra object reveals the presence and order of
+checks, the reported outcomes, whether replies were cut, and whether
+arguments or test selections changed. It adds no names, paths, free text
+or fingerprints. Ordinary metadata, including identifiers and timestamps,
+remains visible. The client reserves `data.verification` and ignores
+preexisting values when projecting a batch.
+
+Treat these labels as client reports. A command can print a misleading
+summary, and a successful process can skip work. Check the original
+evidence, the final revision and authorization separately before clearing
+an exception. A missing object says nothing about success. Live hooks
+and previously confirmed lines cannot supply these facts retroactively.
+
 ### Local gh-aw firewall grades
 
 [`import --grade-firewall`](gh-aw.md#grade-firewall-evidence-locally) reads

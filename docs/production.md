@@ -3,7 +3,8 @@
 For an [agent-strace collector](collector-contract.md), see
 [Upload sessions across repositories](setup.md#upload-sessions-across-repositories).
 That workflow supports automatic metadata uploads for new hook sessions
-and manual review of saved recordings. OTLP export below uses its own
+and manual review of saved recordings. For opt-in test outcomes and retry
+comparisons on a batch, see [`push --verification`](commands.md#push). OTLP export below uses its own
 endpoint and credentials.
 
 ## Quick demo (no signup required)

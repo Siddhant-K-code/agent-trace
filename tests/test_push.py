@@ -534,9 +534,9 @@ class TestUpload(PushCase):
         order = []
         plan, request = push.plan_session, push.Client.request
 
-        def planning(store, meta, project):
+        def planning(store, meta, project, **options):
             order.append(("plan", meta.session_id))
-            return plan(store, meta, project)
+            return plan(store, meta, project, **options)
 
         def requesting(client, method, path, **kwargs):
             order.append((method, path))

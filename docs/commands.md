@@ -1537,7 +1537,7 @@ a regular file, or cannot be written or removed.
 
 ### `push`
 ```
-agent-strace push [--all] [--endpoint URL] [--dry-run [--show]]
+agent-strace push [--all] [--endpoint URL] [--verification] [--dry-run [--show]]
 agent-strace push --discover DIR [--discover DIR ...] [--dry-run]
 agent-strace push on [--all]
 agent-strace push off [--all]
@@ -1566,6 +1566,35 @@ absent flag means unknown. Existing fields follow the normal metadata rules.
 `--show` prints the actual outgoing metadata, which can include identifiers.
 Keep that preview private. To apply the same choice on a subsequent push,
 set the same variable for that invocation. A preview never saves the choice.
+
+**Optional verification evidence.** To investigate what happened after a
+test failed, preview a batch from a store that still has its commands
+and replies. Keep the preview private.
+
+```bash
+agent-strace push --verification --dry-run --show
+```
+
+Look for `data.verification` on the **result**. Read `outcome` with
+`source` and `reply`. A zero exit code and a runner's final summary are
+different observations. A conflict or incomplete reply leaves the outcome
+unknown. When a command runs a test and a separate check, only a unique
+test summary can supply evidence about that test.
+
+For a retry, `prior_seq` identifies the preceding call of that runner.
+Check `invocation` and `selection` separately. Running `pytest -q a.py`
+after `pytest a.py` changes the arguments but can retain the selection.
+A different target, an unsupported selector or a later edit warrants
+inspection. Literal pytest and unittest selections can be compared.
+The runner arguments alone cannot prove which tests ran on which revision.
+
+Remove `--dry-run --show` only after reviewing what would be sent and
+checking the receiver supports the [optional field](collector-contract.md#optional-verification-evidence).
+This option applies to one batch, including a reviewed `--all` batch.
+It does not enable hook uploads, restore omitted content or update
+confirmed lines. Keep the same options on retries. This mode holds one
+session in memory for pairing and skips sessions over 64 MiB or 50,000
+events. The two Boolean annotations above are independent.
 
 **Which sessions.** A manual push includes existing sessions of any age
 whose project has `"upload": true` in `push.json`. The project is the exact
@@ -2029,6 +2058,7 @@ lines posts it.
 | `--all` | off | Upload from reviewed stores. With `on` or `off`, change automatic uploads for this login instead |
 | `--discover DIR` | off | Review existing projects under DIR without uploading. Repeat for more roots. Cannot combine with `--all` |
 | `--dry-run` | off | Print the upload plan or list discovered projects without saving or sending |
+| `--verification` | off | Include client-reported check outcomes and retry comparisons on linked results in a batch or preview |
 | `--show` | off | With a manual upload dry run, also print each body and line that would be sent |
 
 | Exit code | Meaning |

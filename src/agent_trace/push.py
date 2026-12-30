@@ -686,7 +686,7 @@ def metadata_tier_meta(meta: SessionMeta, omitted: Counter, written: dict | None
 
 
 def metadata_tier_event(record: dict, seq: int | None, session_id: str, tenant_id: str,
-                        omitted: Counter) -> str:
+                        omitted: Counter, *, _verification: dict | None = None) -> str:
     """Return one local event line as the metadata tier sends it, with ``seq``.
 
     *record* is the decoded line. Its ``data`` goes through
@@ -702,6 +702,8 @@ def metadata_tier_event(record: dict, seq: int | None, session_id: str, tenant_i
     data = record.get("data")
     data = data if isinstance(data, dict) else {}
     sent, _changed = metadata_only_data(data, event_type=record.get("event_type", ""))
+    # Only the paired, local analysis can populate this reserved object.
+    sent.pop("verification", None)
     # log_decision's reason is the agent's own words even when it is one word.
     if record.get("event_type") == EventType.DECISION.value and isinstance(sent.get("reason"), str) and sent["reason"]:
         sent["reason"] = "[OMITTED]"
@@ -745,6 +747,9 @@ def metadata_tier_event(record: dict, seq: int | None, session_id: str, tenant_i
     for name in record:
         if name not in known:
             omitted[str(name)] += 1
+    # This object comes only from verification_for, never the stored data.
+    if _verification is not None:
+        sent["verification"] = _verification
     duration = usable_number(record.get("duration_ms"))
     event_id = record.get("event_id")
     parent_id = record.get("parent_id")
@@ -804,12 +809,8 @@ def _meta_digest(body: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _send_line(text: str, number: int | None, session_id: str, tenant_id: str, omitted: Counter) -> str:
-    """Return line *number* of events.ndjson as the metadata tier sends it, or raise _Unreadable.
-
-    A *number* of None is a line a hook streams (stream_line): it goes
-    without ``seq``.
-    """
+def _validated_line(text: str, number: int | None, session_id: str) -> dict:
+    """Validate one line before projection. Hooks supply no line number."""
     where = "the event" if number is None else f"line {number} of events.ndjson"
     record, problem = _read_event_record(text.rstrip("\r"))
     if problem:
@@ -823,9 +824,15 @@ def _send_line(text: str, number: int | None, session_id: str, tenant_id: str, o
     if not isinstance(event_id, str) or not event_id:
         # The contract: a client does not send a line without event_id.
         raise _Unreadable(f"{where} has no event_id")
+    return record
+
+
+def _project_line(record: dict, number: int | None, session_id: str, tenant_id: str,
+                  omitted: Counter, fact: dict | None = None) -> str:
     try:
-        return metadata_tier_event(record, number, session_id, tenant_id, omitted)
+        return metadata_tier_event(record, number, session_id, tenant_id, omitted, _verification=fact)
     except (TypeError, ValueError) as exc:
+        where = "the event" if number is None else f"line {number} of events.ndjson"
         raise _Unreadable(f"{where} cannot be sent: {inert(exc)}") from None
 
 
@@ -846,12 +853,41 @@ def _session_body(store: TraceStore, meta: SessionMeta, omitted: Counter) -> tup
     return body, body.get("tenant_id", "")
 
 
-def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionPlan:
+_VERIFICATION_MAX_BYTES = 64 * 1024 * 1024
+_VERIFICATION_MAX_EVENTS = 50_000
+
+
+def _verified_lines(records: list[tuple[int, dict]], session_id: str, tenant_id: str,
+                    omitted: Counter) -> list[Line]:
+    """Derive only closed labels before omitting any event content."""
+    from .verification import verification_for
+
+    try:
+        events = [
+            TraceEvent.from_record({
+                **record, "session_id": session_id,
+                "data": record["data"] if isinstance(record.get("data"), dict) else {},
+            })
+            for _, record in records
+        ]
+        facts = verification_for(events, [seq for seq, _ in records])
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        # Parser diagnostics may contain input. Never display them in push.
+        raise _Unreadable("could not derive verification evidence") from None
+    return [
+        Line(seq, _project_line(record, seq, session_id, tenant_id, omitted, facts.get(i)))
+        for i, (seq, record) in enumerate(records)
+    ]
+
+
+def plan_session(store: TraceStore, meta: SessionMeta, project: str, *,
+                 verification: bool = False) -> SessionPlan:
     """Read one session and prepare what the metadata tier sends of it.
 
     Only full lines count: the bytes after the last LF can be a line a hook
     is still writing. The file is read one line at a time, up to its size
-    when it was opened, so only the lines to send are held, not the file.
+    when it was opened. Only --verification retains the original events
+    during planning, bounded to one session of at most 64 MiB / 50k events.
     A blank line keeps its number, so ``seq`` stays the line number. Raises
     _Unreadable when a line is not an event this version can read, names
     another session, or has no usable timestamp or ``event_id``, or when the
@@ -864,6 +900,7 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
     omitted: Counter = Counter()
     body, tenant_id = _session_body(store, meta, omitted)
     lines: list[Line] = []
+    originals: list[tuple[int, dict]] = []
     chain = ChainVerifier()
     size = 0
     try:
@@ -871,6 +908,8 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
         with contextlib.ExitStack() as stack:
             handle = stack.enter_context(path.open("rb")) if path.exists() else None
             end = os.fstat(handle.fileno()).st_size if handle is not None else 0
+            if verification and end > _VERIFICATION_MAX_BYTES:
+                raise _Unreadable("session exceeds the verification size limit")
             number = 0
             while size < end:
                 chunk = handle.readline(end - size)
@@ -886,9 +925,17 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str) -> SessionP
                 text = chunk[:-1].decode("utf-8", "surrogateescape")
                 if not text.strip(_BLANK):
                     continue
-                lines.append(Line(number, _send_line(text, number, session_id, tenant_id, omitted)))
+                record = _validated_line(text, number, session_id)
+                if verification:
+                    if len(originals) >= _VERIFICATION_MAX_EVENTS:
+                        raise _Unreadable("session exceeds the verification event limit")
+                    originals.append((number, record))
+                else:
+                    lines.append(Line(number, _project_line(record, number, session_id, tenant_id, omitted)))
     except (OSError, ValueError) as exc:
         raise _Unreadable(f"events.ndjson cannot be read: {inert(exc)}") from None
+    if verification:
+        lines = _verified_lines(originals, session_id, tenant_id, omitted)
     chain = chain.result()
     meta_sha256 = _meta_digest(body)
     body = {**body, "upload_tier": TIER_METADATA}
@@ -979,7 +1026,8 @@ def stream_line(store: TraceStore, session_id: str, event: TraceEvent) -> str:
     if event.tenant_id and tenant_id and event.tenant_id != tenant_id:
         raise NotSent("the event names a tenant other than the session's")
     try:
-        return _send_line(event.to_json(), None, session_id, tenant_id, Counter())
+        record = _validated_line(event.to_json(), None, session_id)
+        return _project_line(record, None, session_id, tenant_id, Counter())
     except _Unreadable as exc:
         raise NotSent(str(exc)) from None
 
@@ -1829,7 +1877,7 @@ def select_sessions(store: TraceStore, settings: Settings, ledger: dict, *,
     return selection
 
 
-def plans(store: TraceStore, selection: _Selection):
+def plans(store: TraceStore, selection: _Selection, *, verification: bool = False):
     """Yield the plan of each candidate with something to send, reading one session at a time.
 
     A session that cannot be sent goes to ``selection.unreadable``. One whose
@@ -1837,7 +1885,7 @@ def plans(store: TraceStore, selection: _Selection):
     """
     for candidate in selection.candidates:
         try:
-            plan = plan_session(store, candidate.meta, candidate.project)
+            plan = plan_session(store, candidate.meta, candidate.project, verification=verification)
         except _Unreadable as exc:
             selection.unreadable.append((candidate.meta.session_id, str(exc)))
             continue
@@ -1942,7 +1990,7 @@ def _summary_tail(selection: _Selection, out) -> None:
 
 
 def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger: dict, show: bool,
-            out) -> int:
+            out, *, verification: bool = False) -> int:
     """Print what a run would send. Nothing is sent and nothing is written.
 
     Only with *show* are the lines kept until the end, since they are printed.
@@ -1959,7 +2007,7 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
     total_bytes = 0
     omitted: Counter = Counter()
     rows = []
-    for plan in plans(store, selection):
+    for plan in plans(store, selection, verification=verification):
         entry = ledger_entry(ledger, settings.endpoint, plan.session_id) if settings.endpoint else None
         # As a run whose counts read first find nothing of the session: one
         # that reads none first claims no passed chain.
@@ -2226,7 +2274,7 @@ def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict,
 
 
 def push_store(store: TraceStore, settings: Settings, out, err, done: list[str], *,
-               dry_run=False, show=False, clock=None, opener=None,
+               dry_run=False, show=False, verification=False, clock=None, opener=None,
                allowed: dict[str, str] | None = None, started: float | None = None,
                authorized_tip: str = "") -> int:
     """Send one store through the same locked ledger for hooks and manual uploads."""
@@ -2234,7 +2282,7 @@ def push_store(store: TraceStore, settings: Settings, out, err, done: list[str],
     if dry_run:
         ledger = read_ledger(path, err, dry_run=True)
         selection = select_sessions(store, settings, ledger, allowed=allowed, started=started)
-        return run_dry(settings, store, selection, ledger, show, out)
+        return run_dry(settings, store, selection, ledger, show, out, verification=verification)
     if not store.base_dir.is_dir():
         out.write(f"No sessions in {inert(store.base_dir)}; nothing to push. Review other projects with agent-strace push --discover DIR.\n")
         return 0
@@ -2256,7 +2304,7 @@ def push_store(store: TraceStore, settings: Settings, out, err, done: list[str],
         order = {candidate.meta.session_id: number for number, candidate in enumerate(selection.candidates)}
         # The next candidate's entry, written with this session's (see _place_ahead).
         placed = None
-        for plan in plans(store, selection):
+        for plan in plans(store, selection, verification=verification):
             if started is not None:
                 # Automatic consent covers a contiguous chain of approved
                 # local hook writes. A later append, disabled hook or reused
@@ -2307,8 +2355,11 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
     out, err = _Redacting(sys.stdout), _Redacting(sys.stderr)
     dry_run = bool(getattr(args, "dry_run", False))
     show = bool(getattr(args, "show", False))
+    verification = bool(getattr(args, "verification", False))
     done: list[str] = []
     try:
+        if verification and (getattr(args, "push_action", None) or getattr(args, "discover", None)):
+            raise PushError("--verification is for batch uploads and previews only", EXIT_USAGE)
         if getattr(args, "push_action", None):
             from .push_controls import change
             return change(args, out, err)
@@ -2331,7 +2382,7 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
             if not stores:
                 out.write("No sessions in reviewed projects to push.\n")
             for store, allowed in stores:
-                code = push_store(store, settings, out, err, done, dry_run=dry_run, show=show,
+                code = push_store(store, settings, out, err, done, dry_run=dry_run, show=show, verification=verification,
                                   clock=clock, opener=opener, allowed=allowed)
                 if code:
                     return code
@@ -2343,7 +2394,7 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
             raise PushError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
         if not dry_run and not project_allows_upload(Path.cwd(), ""):
             raise PushError("uploads are disabled by project configuration")
-        return push_store(store, settings, out, err, done, dry_run=dry_run, show=show,
+        return push_store(store, settings, out, err, done, dry_run=dry_run, show=show, verification=verification,
                           clock=clock, opener=opener)
     except KeyboardInterrupt:
         out.write("\n")

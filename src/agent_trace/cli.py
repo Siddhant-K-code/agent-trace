@@ -4341,6 +4341,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --dry-run, also print each body and event line that would be sent",
     )
 
+    p_push.add_argument(
+        "--verification", action="store_true",
+        help="include local check outcomes and retry comparisons on linked metadata results",
+    )
+
     # auth (SSO login/logout/status)
     p_auth = sub.add_parser("auth", help="authenticate with a hosted collector via SSO")
     auth_sub = p_auth.add_subparsers(dest="auth_cmd")
