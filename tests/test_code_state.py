@@ -618,6 +618,8 @@ _SLOW_TO_EXIT = (
     'trap \'sleep 0.1; test -d "$1" && echo there > "$2"; exit 0\' TERM; '
     "sleep 30 & echo ready; wait"
 )
+# Never exits on SIGTERM, so only SIGKILL ends it.
+_IGNORES_SIGTERM = 'trap "" TERM; echo ready; while :; do sleep 0.1; done'
 
 
 @unittest.skipUnless(POSIX, "needs POSIX signals, process groups and FIFOs")
@@ -673,18 +675,19 @@ class TestStoppedHook(RepoCase):
             time.sleep(0.02)
         return True
 
-    def stop_capture(self, signum):
+    def stop_capture(self, signum, name=None, env=None):
         """Send *signum* to a hook while its git waits.
 
-        Returns the hook's exit status, its output, git's PID and the
-        hook's own temporary directory.
+        The hook's temporary directory is *name* in the test's, and *env*
+        adds to its environment. Returns the hook's exit status, its output,
+        git's PID and that directory.
         """
         after = len(self.logged())
-        temporary = self.tmp / f"tmp-{signum.name}"
+        temporary = self.tmp / (name or f"tmp-{signum.name}")
         temporary.mkdir()
         hook = subprocess.Popen(
             [sys.executable, "-I", "-c", _STOPPED_HOOK, SRC, str(self.repo), str(self.traces)],
-            env={**self.env, "TMPDIR": str(temporary)},
+            env={**self.env, "TMPDIR": str(temporary), **(env or {})},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.addCleanup(self.end, hook)
@@ -714,12 +717,45 @@ class TestStoppedHook(RepoCase):
         self.assertTrue(self.wait_until(lambda: not running(git)), "git outlived the hook")
         self.assertTrue(self.wait_until(lambda: not os.listdir(temporary)), os.listdir(temporary))
 
+    def test_after_sigkill_only_the_directory_goes_whatever_its_name(self):
+        decoy = self.tmp / "tmp"  # what the path would split into at its space
+        decoy.mkdir()
+        returncode, _, git, temporary = self.stop_capture(signal.SIGKILL, "tmp 'x\"$HOME")
+        self.assertEqual(returncode, -signal.SIGKILL)
+        self.assertTrue(self.wait_until(lambda: not os.listdir(temporary)), os.listdir(temporary))
+        self.assertTrue(decoy.is_dir())
+
+    def test_after_sigkill_the_environment_does_not_change_the_watchdog(self):
+        # Where /bin/sh is bash, as on macOS, it reads SHELLOPTS and exported
+        # functions from the environment. Dash does not.
+        returncode, _, git, temporary = self.stop_capture(signal.SIGKILL, env={
+            "SHELLOPTS": "errexit", "BASH_FUNC_kill%%": "() { :; }", "BASH_FUNC_rm%%": "() { :; }",
+        })
+        self.assertEqual(returncode, -signal.SIGKILL)
+        self.assertTrue(self.wait_until(lambda: not running(git)), "git outlived the hook")
+        self.assertTrue(self.wait_until(lambda: not os.listdir(temporary)), os.listdir(temporary))
+
+    def test_after_sigkill_a_process_that_ignores_sigterm_is_killed(self):
+        needle = str(self.tmp / "ignores")
+        hook = subprocess.Popen(
+            [sys.executable, "-I", "-c", _KILLED_HOOK, SRC, _IGNORES_SIGTERM, needle],
+            env={**self.env, "TMPDIR": str(self.tmp)}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,  # the member must not hold a pipe of this test
+        )
+        self.addCleanup(self.end, hook)
+        output, _ = hook.communicate(timeout=self.WAIT)
+        self.assertEqual(hook.returncode, -signal.SIGKILL)
+        member, temporary = output.decode().split(maxsplit=1)
+        self.addCleanup(self.kill_left, [int(member)], needle)
+        self.assertTrue(self.wait_until(lambda: not running(int(member))), "it outlived the watchdog")
+        self.assertTrue(self.wait_until(lambda: not os.path.exists(temporary.strip())))
+
     def test_after_sigkill_git_has_a_moment_to_exit_before_the_directory_goes(self):
         marker = self.tmp / "marker"
         hook = subprocess.Popen(
             [sys.executable, "-I", "-c", _KILLED_HOOK, SRC, _SLOW_TO_EXIT, str(marker)],
             env={**self.env, "TMPDIR": str(self.tmp)}, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,  # the member must not hold a pipe of this test
         )
         self.addCleanup(self.end, hook)
         output, _ = hook.communicate(timeout=self.WAIT)
@@ -759,13 +795,15 @@ class TestStoppedHook(RepoCase):
         self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
 
     def test_a_capture_kills_and_waits_for_its_group(self):
-        spawn, started = subprocess.Popen, []
+        spawn, started, environments = subprocess.Popen, [], []
 
         def record(*args, **kwargs):
             started.append(spawn(*args, **kwargs))
+            environments.append(kwargs.get("env"))
             return started[-1]
 
         os.unlink(self.fifo)
+        os.environ["PATH"] = os.pathsep.join(("relative", os.environ["PATH"]))
         with patch.object(code_state.subprocess, "Popen", side_effect=record):
             self.assertIn("tree", self.capture())
         watchdog, *gits = started
@@ -774,6 +812,12 @@ class TestStoppedHook(RepoCase):
         self.assertFalse(os.path.exists(watchdog.args[-1]))
         self.assertEqual([git.returncode for git in gits], [0] * len(gits))
         self.assertGreater(len(gits), 3)
+        # The shell gets a PATH only, and git the environment it had.
+        absolute = [entry for entry in os.environ["PATH"].split(os.pathsep) if os.path.isabs(entry)]
+        self.assertEqual(environments[0], {"PATH": os.pathsep.join([os.defpath, *absolute])})
+        for env in environments[1:]:
+            self.assertEqual({key: env[key] for key in ("PATH", "HOME")},
+                             {key: os.environ[key] for key in ("PATH", "HOME")})
 
     def test_handlers_replace_only_default_actions_and_only_during_a_capture(self):
         names = ("SIGTERM", "SIGHUP", "SIGINT")
@@ -821,6 +865,25 @@ class TestStoppedHook(RepoCase):
             quiet.interrupt()
             quiet.restore()
         self.assertEqual(kill.call_args_list, [call(os.getpid(), signal.SIGTERM)] * 2)
+
+
+@unittest.skipUnless(POSIX, "needs POSIX process groups")
+class TestKillGroup(unittest.TestCase):
+    def test_never_the_group_of_this_process_or_of_init(self):
+        for group in (0, 1, os.getpgrp()):
+            with self.subTest(group=group):
+                process = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
+                self.addCleanup(self.end, process)
+                # Mocked, so nothing is signalled if the check is gone.
+                with patch.object(code_state.os, "killpg") as killpg:
+                    code_state._kill_group(process, group)
+                killpg.assert_not_called()
+                self.assertEqual(process.returncode, -signal.SIGKILL)
+
+    def end(self, process):
+        if process.poll() is None:
+            process.kill()
+        process.wait()
 
 
 # ---------------------------------------------------------------------------

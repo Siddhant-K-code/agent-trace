@@ -565,7 +565,13 @@ def _kill_group(process: subprocess.Popen, group: int | None = None) -> None:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIME_LIMIT, check=False,
             )
         else:
-            os.killpg(process.pid if group is None else group, signal.SIGKILL)
+            target = process.pid if group is None else group
+            # Never 0 or the group of this process, which would also reach
+            # the agent that started the hook, nor init's.
+            if target <= 1 or target == os.getpgrp():
+                process.kill()
+            else:
+                os.killpg(target, signal.SIGKILL)
     except (OSError, subprocess.SubprocessError):
         process.kill()
     try:
@@ -607,11 +613,17 @@ def _workspace() -> Iterator[tuple[Path, int | None]]:
             watchdog = None
             try:
                 if os.name == "posix":
+                    # Bash, which /bin/sh is on some systems, reads options and
+                    # functions from the environment, so the shell gets a PATH
+                    # only. The system's directories come first, so sleep and
+                    # rm are the system's own, and then the absolute ones of
+                    # the hook's PATH, for a system that keeps them elsewhere.
+                    path = [os.defpath, *filter(os.path.isabs, os.environ.get("PATH", "").split(os.pathsep))]
                     with contextlib.suppress(OSError, subprocess.SubprocessError):
                         watchdog = subprocess.Popen(
                             ["/bin/sh", "-c", _WATCHDOG, "sh", temporary],
                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            **_in_group(0),
+                            env={"PATH": os.pathsep.join(path)}, **_in_group(0),
                         )
                 stop.interrupt()
                 yield Path(temporary), None if watchdog is None else watchdog.pid
