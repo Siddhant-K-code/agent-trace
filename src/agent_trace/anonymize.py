@@ -31,7 +31,9 @@ from typing import Any, Callable, TextIO
 
 from .attribution import ATTRIBUTION_IDENTITY_FIELDS
 from .event_data import without_code_state
-from .models import TraceEvent
+from .models import TraceEvent, extra_fields
+from .redact import redact_data
+from .relative_tags import RelativeTags, TagError
 from .store import TraceStore
 
 
@@ -436,14 +438,22 @@ def _anonymize_value(
     value: Any,
     rules: list[AnonymizationRule],
     result: AnonymizationResult,
+    tags: RelativeTags | None = None,
 ) -> Any:
     """Recursively anonymize a value (str, dict, list, or scalar)."""
     if isinstance(value, str):
-        return _apply_rules_to_string(value, rules, result)
+        try:
+            text = _apply_rules_to_string(value, rules, result)
+        except (re.error, IndexError, OverflowError):
+            if tags:
+                # Invalid replacement group names can include private text.
+                raise TagError("cannot apply project anonymization before --relative-tags") from None
+            raise
+        return tags.replace(text) if tags else text
     if isinstance(value, dict):
-        return {k: _anonymize_value(v, rules, result) for k, v in value.items()}
+        return {k: _anonymize_value(v, rules, result, tags) for k, v in value.items()}
     if isinstance(value, list):
-        return [_anonymize_value(item, rules, result) for item in value]
+        return [_anonymize_value(item, rules, result, tags) for item in value]
     return value
 
 
@@ -451,14 +461,26 @@ def anonymize_event(
     event: TraceEvent,
     rules: list[AnonymizationRule],
     result: AnonymizationResult,
+    *,
+    tags: RelativeTags | None = None,
 ) -> TraceEvent:
     """Return a new TraceEvent with anonymized data. Original is unchanged."""
     # The commit ID in code_state names the repository when it is public.
-    new_data = _anonymize_value(without_code_state(event.data), rules, result)
-    # Build a new event with the same fields but anonymized data
+    data = without_code_state(event.data)
     import copy
-    new_event = copy.copy(event)
-    new_event.data = new_data
+    new_event = copy.deepcopy(event) if tags and extra_fields(event) else copy.copy(event)
+    if tags:
+        # Recheck even a session captured without secret redaction. Preserve
+        # the same validated evidence digests as TraceStore does at capture.
+        from .read_context import pop_content_digests, restore_content_digests
+
+        data, saved = pop_content_digests(event.event_type, data)
+        data = restore_content_digests(redact_data(data), saved)
+    new_event.data = _anonymize_value(data, rules, result, tags)
+    if tags:
+        new_event.tenant_id = _anonymize_value(redact_data(event.tenant_id), rules, result, tags)
+        extra = extra_fields(new_event)
+        extra.update(_anonymize_value(redact_data(extra), rules, result, tags))
     return new_event
 
 
@@ -466,6 +488,8 @@ def anonymize_session(
     store: TraceStore,
     session_id: str,
     custom_config: str | Path | None = None,
+    *,
+    tags: RelativeTags | None = None,
 ) -> tuple[list[TraceEvent], AnonymizationResult]:
     """Load and anonymize all events for a session.
 
@@ -475,7 +499,7 @@ def anonymize_session(
     attribution = store.load_meta(session_id).attribution
     rules = _build_builtin_rules(attribution) + _load_custom_rules(custom_config)
     result = AnonymizationResult()
-    anonymized = [anonymize_event(ev, rules, result) for ev in events]
+    anonymized = [anonymize_event(ev, rules, result, tags=tags) for ev in events]
     return anonymized, result
 
 
@@ -484,6 +508,8 @@ def anonymize_meta(
     session_id: str,
     result: AnonymizationResult,
     custom_config: str | Path | None = None,
+    *,
+    tags: RelativeTags | None = None,
 ) -> dict[str, Any]:
     """Return the session metadata as a dict with every rule applied.
 
@@ -503,7 +529,7 @@ def anonymize_meta(
                 attribution[key] = None
                 markers[key] = marker
                 result.record(description)
-    meta = _anonymize_value(meta, rules, result)
+    meta = _anonymize_value(redact_data(meta) if tags else meta, rules, result, tags)
     # Set the markers after the rules, so no rule matches inside one.
     if markers:
         meta["attribution"].update(markers)
@@ -536,17 +562,30 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
     custom_config = getattr(args, "anonymize_config", None)
     dry_run = getattr(args, "dry_run", False)
 
-    anonymized_events, result = anonymize_session(store, session_id, custom_config)
-    anonymized_meta = anonymize_meta(store, session_id, result, custom_config)
+    paths = getattr(args, "relative_tags", None)
+    try:
+        tags = RelativeTags(paths[0]) if paths is not None else None
+        anonymized_events, result = anonymize_session(store, session_id, custom_config, tags=tags)
+        anonymized_meta = anonymize_meta(store, session_id, result, custom_config, tags=tags)
+    except TagError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
 
-    if dry_run:
+    def summary() -> None:
+        if tags:
+            # Project rule descriptions can include the pattern itself.
+            out.write(f"Relative tag matches\t{tags.matches}\nDistinct values\t{tags.distinct}\n")
+            return
         out.write(f"Anonymizing session {session_id[:16]}...\n\n")
         if result.total_replacements == 0:
             out.write("Nothing to anonymize.\n")
         else:
-            out.write("Would redact:\n")
+            out.write("Would redact:\n" if dry_run else "Redacted:\n")
             for desc, count in sorted(result.rules_applied.items()):
                 out.write(f"  {count:3d} {desc}\n")
+
+    if dry_run:
+        summary()
         return 0
 
     output_path = getattr(args, "output", "") or f"session-{session_id[:12]}-anon.json"
@@ -559,17 +598,14 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
     }
 
     try:
+        if tags and Path(output_path).exists() and Path(output_path).samefile(paths[0]):
+            sys.stderr.write("Error: --output would overwrite the --relative-tags file\n")
+            return 1
         Path(output_path).write_text(json.dumps(export_data, indent=2))
     except OSError as exc:
         sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
         return 1
 
-    out.write(f"Anonymizing session {session_id[:16]}...\n\n")
-    if result.total_replacements == 0:
-        out.write("Nothing to anonymize.\n")
-    else:
-        out.write("Redacted:\n")
-        for desc, count in sorted(result.rules_applied.items()):
-            out.write(f"  {count:3d} {desc}\n")
+    summary()
     out.write(f"\nExported anonymized trace to {output_path}\n")
     return 0

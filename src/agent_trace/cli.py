@@ -535,6 +535,14 @@ def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
     --scores, --metrics and --backend send the session as recorded, so the
     flag is refused there instead of dropped.
     """
+    tags = getattr(args, "relative_tags", None)
+    if tags is not None:
+        if not getattr(args, "anonymize", False) or getattr(args, "format", "json") != "json":
+            return "--relative-tags requires --anonymize with --format json"
+        if len(tags) != 1:
+            return "give --relative-tags only once"
+        if getattr(args, "anonymize_config", None) is not None:
+            return "--relative-tags cannot be combined with --anonymize-config"
     if not getattr(args, "anonymize", False):
         return None
     for flag in ("scores", "metrics", "backend"):
@@ -3251,6 +3259,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="strip identifying information (paths, hostnames, emails, usernames) from the export")
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
+    p_export.add_argument("--relative-tags", action="append", metavar="FILE",
+                          help="use local JSON rules to number repeated identifiers within one "
+                               "export (requires --anonymize with --format json)")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
                           help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa and atif "
                                "default to stdout; "
@@ -5204,6 +5215,10 @@ def main() -> None:
 
     if args.command == "telemetry":
         sys.exit(_product_telemetry.cmd_telemetry(args))
+
+    # Keep private tag policies local, including previews and failed requests.
+    if args.command == "export" and args.relative_tags is not None:
+        sys.exit(_run_handler(args, cmd_export))
 
     # Even failed grade-only requests must bypass notice, telemetry and invitations.
     if args.command == "import" and (args.grade_firewall or args.format is not None):

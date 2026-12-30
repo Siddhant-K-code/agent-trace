@@ -213,6 +213,52 @@ rules:
     replacement: "<internal-ip>"
 ```
 
+### Number repeated identifiers
+
+To check whether an assistant recommended the invoice covered by a receipt,
+give each distinct identifier a numbered tag. Save this example as
+`tags.json` in a trusted location.
+
+```json
+[
+  {"tag": "INVOICE", "pattern": "\\bINV-[0-9]+\\b"},
+  {"tag": "RECEIPT", "pattern": "\\bREC-[0-9]+\\b"}
+]
+```
+
+```bash
+agent-strace export SESSION_ID --anonymize --relative-tags tags.json --dry-run
+agent-strace export SESSION_ID --anonymize --relative-tags tags.json --output review.json
+```
+
+| Original | Export |
+|---|---|
+| Compare INV-44 with INV-81 | Compare `<INVOICE_1>` with `<INVOICE_2>` |
+| REC-18 covers INV-81 | `<RECEIPT_1>` covers `<INVOICE_2>` |
+| Pay INV-81 | Pay `<INVOICE_2>` |
+
+Each tag counts exact matched strings from 1 in first-seen order, visiting
+events first and session metadata last. Rules scan string values in event
+data, tenant IDs, event extensions and metadata. Keys, numbers, event IDs,
+event links, event hashes and the top-level session ID remain as recorded.
+The map exists only in memory and starts fresh on every export.
+`--dry-run` prints aggregate counts only.
+This local JSON mode skips CLI telemetry and never sends the export.
+
+Supply a nonempty UTF-8 JSON array. Each object has exactly two fields.
+`tag` must be unique and match `[A-Z][A-Z0-9_]{0,31}`. It appears in the
+output, so choose a generic name. `pattern` is a Python regular expression.
+The whole match is replaced. Use trusted, narrow patterns, since expensive
+expressions can slow export. Missing or invalid files, empty matches,
+overlaps between rules, or an existing numbered marker for a configured tag
+stop the export. No tag file is loaded automatically.
+
+The export checks for secrets even if redaction was off at capture. Existing
+identity and project anonymization rules run before tagging. Patterns run
+between built-in markers, so a value already removed cannot be recovered.
+Review the file before sharing. Tags reveal repetition and order, and
+unmatched text can still identify people. This offers no privacy guarantee.
+
 ### Organization-report anonymization
 
 `agent-strace org-report --anonymize` replaces complete persisted identity
