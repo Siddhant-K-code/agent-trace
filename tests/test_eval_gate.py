@@ -258,6 +258,13 @@ class TestBuiltInMetrics(GateTestCase):
             ]
             self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.5)
 
+        with self.subTest(case="file_read_wrong_typed_and_whitespace_paths"):
+            events = [
+                _event(EventType.FILE_READ, 1.0, path=123, file_path="src/a.py"),
+                _event(EventType.FILE_READ, 2.0, path="  src/a.py  "),
+            ]
+            self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.5)
+
         with self.subTest(case="tool_result_with_view_command_is_ignored"):
             events = [
                 _event(
