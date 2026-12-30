@@ -36,9 +36,11 @@ from agent_trace.store import TraceStore
 
 try:
     from test_cost import _codex_events
+    from _write_calls import listed_write_calls, patch_text
     from test_store import OTHER_SESSION, event_line, write_session_lines
 except ImportError:  # pragma: no cover - package-style test discovery
     from tests.test_cost import _codex_events
+    from tests._write_calls import listed_write_calls, patch_text
     from tests.test_store import OTHER_SESSION, event_line, write_session_lines
 
 
@@ -735,6 +737,42 @@ class TestRuleNoOutput(unittest.TestCase):
                 for command in ("create", "str_replace", "insert", "undo_edit", "rename"):
                     write = _tool_call(name, command=command, path="a.py")
                     self.assertEqual(_rule_no_output([view, write, _session_end()], self._cfg()), [])
+
+    def test_every_write_tool_is_output(self):
+        for name, arguments in listed_write_calls("src/a.py"):
+            with self.subTest(name=name):
+                call = _ev(EventType.TOOL_CALL, tool_name=name, arguments=arguments)
+                self.assertEqual(_rule_no_output([call, _session_end()], self._cfg()), [])
+
+    def test_a_patch_is_output_unless_its_result_says_it_failed(self):
+        arguments = {"command": patch_text(("Update", "a.py"))}
+        patch_call = TraceEvent(event_type=EventType.TOOL_CALL, timestamp=1.0, event_id="c1",
+                                data={"tool_name": "apply_patch", "arguments": arguments})
+
+        def result(event_type=EventType.TOOL_RESULT, **data):
+            return TraceEvent(event_type=event_type, timestamp=2.0, parent_id="c1", data=data)
+
+        for outcome in ([], [result(exit_code=0)], [result(output="Success")]):
+            with self.subTest(result=[event.data for event in outcome]):
+                self.assertEqual(_rule_no_output([patch_call, *outcome, _session_end()], self._cfg()), [])
+        for outcome in ([result(is_error=True)], [result(EventType.ERROR, error="no match")]):
+            with self.subTest(result=[(event.event_type.value, event.data) for event in outcome]):
+                self.assertEqual(len(_rule_no_output([patch_call, *outcome, _session_end()], self._cfg())), 1)
+
+    def test_a_patch_result_whose_data_is_not_an_object_refuses_the_session(self):
+        arguments = {"command": patch_text(("Update", "a.py"))}
+        only_no_output = {name: {"enabled": name == "no-output"} for name in DEFAULT_CONFIG}
+        for event_type in (EventType.TOOL_RESULT, EventType.ERROR):
+            with self.subTest(event_type=event_type.value):
+                events = [
+                    TraceEvent(event_type=EventType.TOOL_CALL, timestamp=1.0, event_id="c1",
+                               data={"tool_name": "apply_patch", "arguments": arguments}),
+                    TraceEvent(event_type=event_type, timestamp=2.0, parent_id="c1", data=["ok"]),
+                    _session_end(),
+                ]
+                store, session_id = _make_store_with_events(events)
+                with self.assertRaises(NonObjectEventDataError):
+                    lint_session(store, session_id, only_no_output)
 
     def test_no_trigger_without_session_end(self):
         # Session still in progress — don't flag

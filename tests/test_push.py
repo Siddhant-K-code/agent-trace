@@ -2569,6 +2569,35 @@ class TestDryRun(PushCase):
     def content_like(self):
         self.make_session("sess-0001", 3, command="claude --secret")
 
+    def test_selected_metadata_facts_in_exact_preview(self):
+        sid = "sess-0001"
+        self.make_session(sid)
+        self.save_login("http://127.0.0.1:9")
+        self.store.append_events(sid, [
+            TraceEvent(event_type=EventType.TOOL_CALL, timestamp=NOW, session_id=sid, tenant_id="",
+                       data={"tool_name": "shell", "arguments": {"cmd": "go test ./private_case"}}),
+            TraceEvent(event_type=EventType.TOOL_RESULT, timestamp=NOW + 1, session_id=sid, tenant_id="",
+                       data={"result": "private_output... (truncated)", "output_chars": 12000}),
+        ])
+        before = self.local_files()
+        for selection, tests, truncated in (
+            ("", False, False), ("tests", True, False), ("truncation", False, True),
+            ("tests, truncation", True, True), ("tests,unknown", False, False),
+        ):
+            with self.subTest(selection=selection), no_network(), mock.patch.dict(
+                os.environ, {"AGENT_STRACE_METADATA_FACTS": selection},
+            ):
+                code, out, err = self.run_push("--dry-run", "--show")
+                self.assertEqual(code, 0, err)
+                call, reply = [json.loads(line)["data"] for line in out.splitlines()
+                               if line.startswith("{") and '"event_type"' in line]
+                self.assertIs(call.get("is_test"), True if tests else None)
+                self.assertIs(reply.get("output_truncated"), True if truncated else None)
+                self.assertIn("[OMITTED]", out)
+                self.assertNotIn("private_", out + err)
+                self.assertNotIn("go test", out + err)
+                self.assertEqual(before, self.local_files())
+
     def test_show_prints_what_would_leave(self):
         self.content_like()
         self.save_login("http://127.0.0.1:9")

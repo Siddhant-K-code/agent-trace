@@ -215,7 +215,7 @@ def _metadata_only_inventory(inventory: Mapping[str, Any]) -> dict[str, Any]:
     return {**kept(inventory), **lists}
 
 
-def metadata_only_data(data: dict) -> tuple[dict, bool]:
+def metadata_only_data(data: dict, *, event_type: str = "") -> tuple[dict, bool]:
     """Return (data without content values, whether anything was omitted).
 
     Keys in ``_METADATA_KEYS`` keep their values. A string value becomes
@@ -223,7 +223,8 @@ def metadata_only_data(data: dict) -> tuple[dict, bool]:
     empty. Numbers, Booleans and nulls are kept. Within ``read``, paths and
     URLs become ``OMITTED`` while line ranges, byte counts, summaries and
     content hashes are preserved. ``config_inventory`` keeps its lists, with
-    the kind, scope and digest of each entry.
+    the kind, scope and digest of each entry. Callers supplying an event type
+    can also opt in to fixed Boolean annotations via AGENT_STRACE_METADATA_FACTS.
     """
     result: dict = {}
     changed = False
@@ -252,6 +253,10 @@ def metadata_only_data(data: dict) -> tuple[dict, bool]:
             result[key] = OMITTED
             changed = True
     result[CAPTURE_MODE_KEY] = CAPTURE_METADATA_ONLY
+    if event_type and (facts := os.environ.get("AGENT_STRACE_METADATA_FACTS")):
+        from .metadata_facts import annotate_metadata
+
+        annotate_metadata(facts, event_type, data, result)
     return result, changed
 
 _PROVIDER_ENV = {
@@ -538,7 +543,7 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
         _cut_deep_values(event.data, depth=2, limit=MAX_EVENT_DEPTH)
     metadata_only = _HOOK_METADATA_ONLY.get()
     if metadata_only:
-        event.data, omitted = metadata_only_data(event.data)
+        event.data, omitted = metadata_only_data(event.data, event_type=event.event_type.value)
         if omitted:
             event.redacted = True
     endpoint = _get_remote_endpoint()

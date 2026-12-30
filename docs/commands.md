@@ -517,6 +517,7 @@ agent-strace cognitive-debt [--session ID] [--since DATE] [--until DATE]
                             [--json-output FILE] [--badge-output FILE]
                             [--github-token TOKEN]
                             [--commits RANGE] [--agent-trace-records FILE]
+                            [--outcome-days N]
 ```
 Measure review coverage for agent-written code from trace write events and git history. The metric is reported at repository and workflow scope. It does not measure code quality, claim causation, or rank individuals. The report works without a GitHub token. When git history is unavailable, affected review state is unknown rather than zero review. See the [cognitive debt badge guide](cognitive-debt.md) for the versioned JSON contract, Shields output, CI upload, and release examples.
 
@@ -536,6 +537,9 @@ Each write counts the lines it adds, read from the argument shapes of Claude Cod
 | `--github-token TOKEN` | Optional GitHub token for merged PR review and comment evidence; local git works without it. Defaults to `AGENT_STRACE_GITHUB_TOKEN`, which keeps the token off the command line. |
 | `--commits RANGE` | Also count agent lines from the [git-ai notes](git-ai-and-agent-trace.md) (`refs/notes/ai`) on the commits in this range |
 | `--agent-trace-records FILE` | Also count agent lines from [Agent Trace](git-ai-and-agent-trace.md) records |
+| `--outcome-days N` | Also follow each session's lines for N days after merge, at most `3650`; default is `0`, which leaves the outcomes out |
+
+The report also says what happened to each session's lines after they were merged: `reverted`, `fixed`, `rewritten` or `untouched`. A session whose days have not passed is `too_recent`, never `untouched`. It reads local git history; with `--github-token` it also reads the titles and descriptions of the pull requests that matter. See [Outcomes after merge](cognitive-debt.md#outcomes-after-merge).
 
 `--json-output` and `--badge-output` let one run write every format, so the reports agree and GitHub is asked once. They are written before the main output; if any file cannot be written, `cognitive-debt` exits 1 with "report output could not be written safely". In one run, each GitHub API request is made at most once and shared by every file that needs it. When a request fails, those files count no GitHub review, and one warning on stderr gives the number of failed requests.
 
@@ -714,7 +718,7 @@ evidence health return non-zero with a diagnostic. See
 
 ### `health`
 ```
-agent-strace health [session-id] [--format text|json]
+agent-strace health [session-id] [--format text|json] [--tool-evidence]
                     [--commits RANGE] [--otel-logs FILE]
                     [--agent-trace-records FILE]
 ```
@@ -747,9 +751,44 @@ declares known gaps, so their sessions are at least `partial`.
 | Flag | Description |
 |---|---|
 | `--format text\|json` | Output format (default: `text`) |
+| `--tool-evidence` | List each tool call, its linked result or error, and whether the trace kept the reply |
 | `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records (one record, a JSON array, or JSON Lines) to read line attribution from |
+
+Use `agent-strace health --tool-evidence` to find calls with gaps. Numbers
+count **all** events in stored order, starting at 1. The extra rows use
+only these positions and fixed labels.
+
+```
+Tool evidence (events numbered from 1):
+  call #3: result #5 (reply omitted)
+  call #4: error #6
+  call #7: missing
+  call #8: ambiguous
+```
+
+The rows link a result or error to an earlier call by
+`parent_id` or a unique `tool_use_id`. A matching tool name alone never
+links events. `missing` means no valid link was found so far, including when
+the only result came before the call. `ambiguous` means multiple outcomes,
+conflicting IDs or duplicate IDs prevented a unique match. When present on
+both events, session IDs, tenant IDs and tool names must agree. Recorded
+sequence numbers must be unique and the call's must precede the reply's.
+A conflicting link or a second reply, even one with an invalid time,
+rules out a separate match for the same call. A `tool_use_id`
+cannot override an explicit parent that names a different or unknown call.
+Health still checks `parent_id` separately, so a link by `tool_use_id` alone can
+appear alongside `unpaired_tool_call`. The flag leaves the status, reasons
+and exit code unchanged.
+
+For a linked result, `omitted` means metadata-only capture, `content_omitted`
+set to true or an `[OMITTED]` marker. `truncated` requires `output_truncated`
+or `truncated` set to true, or the hook suffix `... (truncated)`. Otherwise
+the reply is `recorded` if any of `result`, `output`, `content_preview`,
+`stdout` or `stderr` has a value, and `absent` if all are missing, null or
+empty. A recorded reply can still be redacted or incomplete. A result event
+alone does not establish that the tool succeeded or that its reply was used.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals after the health result. Each signal has a source, a status
@@ -880,6 +919,7 @@ Hooks:     changed since session abc123def456ghij
 | `session_finalized` | `true`, `false` (active) or `null` (not known) |
 | `provider_source` | `hook_events`, `hook_metadata`, `checkpoint_import` (an Entire checkpoint session), `action_output_import` (a Claude Code Action run) or `null` |
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
+| `tool_evidence` | Only with `--tool-evidence`. One row per call in order, or `[]` if none. Each has `call_event`, `outcome` (`recorded_result`, `recorded_error`, `missing`, `ambiguous`), `outcome_event` (event number or `null` without a match), and `reply` (`omitted`, `truncated`, `absent` or `recorded` for results, otherwise `null`) |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `hook_config` | Only when the session's hooks recorded it, even if this copy omits it: `compared_with` (the earlier session, or `null`), `changes`, each with `path` and `change` (`changed`, `added`, `removed` or `agent_strace_entry_removed`), and `omitted` (`true` only on a metadata-tier copy that omits the hook file paths, digests or directory) |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
@@ -1506,6 +1546,26 @@ Upload the sessions of the trace store (`--trace-dir`, see
 [Global options](#global-options)) to the collector this machine signed in
 to with [`login`](#login), and confirm each one by count. `push` runs once,
 when you run it.
+
+**Optional metadata facts.** To see which calls look like tests and which
+replies were cut, choose either or both facts in the environment of the
+process doing the projection. Preview locally before sending anything.
+
+```bash
+AGENT_STRACE_METADATA_FACTS=tests,truncation agent-strace push --dry-run --show
+```
+
+- `tests` adds `data.is_test: true` on recognized shell tool calls, for
+  example `go test` or `/path/to/pytest`. It does not say the command ran or passed.
+- `truncation` adds `data.output_truncated: true` on a tool result with
+  the hook's cut suffix and a recorded original character count larger
+  than the stored preview. This can coexist with `result: "[OMITTED]"`.
+
+An unset variable, an empty item or an unknown item adds no facts. An
+absent flag means unknown. Existing fields follow the normal metadata rules.
+`--show` prints the actual outgoing metadata, which can include identifiers.
+Keep that preview private. To apply the same choice on a subsequent push,
+set the same variable for that invocation. A preview never saves the choice.
 
 **Which sessions.** A manual push includes existing sessions of any age
 whose project has `"upload": true` in `push.json`. The project is the exact
@@ -2311,6 +2371,12 @@ Internal hook receiver used by the configurations generated by `setup`. It
 reads one provider hook payload as JSON from standard input and appends the
 normalized event to the active session. `--provider` defaults to `claude`.
 
+With `--metadata-only`, set [AGENT_STRACE_METADATA_FACTS](#push) in the
+hook process to derive fixed Boolean facts before discarding content.
+This also applies to metadata-only streaming. It does not enable redaction
+for a full-content hook. Set the variable before capture if the local
+recording itself is metadata-only. A later push cannot restore omitted text.
+
 A payload the hook cannot use reads as an empty one, as text that is not JSON
 always has: bytes that are not valid UTF-8 under a UTF-8 locale, JSON nested
 too deeply to parse or holding an integer with more digits than Python reads,
@@ -2607,7 +2673,8 @@ its comments follow a redirect only to the same scheme, host and port.
 agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|ocsf|aw-session|autofa|atif]
                     [--endpoint URL] [--header 'NAME: VALUE'] [--service-name NAME]
                     [--protocol http/json|http/protobuf] [--agent-id ID]
-                    [--include-subagents] [--anonymize] [--label pass|fail]
+                    [--include-subagents] [--anonymize] [--anonymize-config FILE | --relative-tags FILE]
+                    [--dry-run] [--label pass|fail]
                     [--label-from review] [--output FILE]
 agent-strace export --format eu-ai-act --all [--since DURATION_OR_DATE]
                     [--until DURATION_OR_DATE] [--output FILE]
@@ -2804,6 +2871,14 @@ that names it. The file holds the same text stdout gets. `--format otlp`,
 file, it prints one line such as `Error: cannot write out.json: No such file or
 directory` on stderr and exits 1. `--scores`, `--metrics` and `--backend` do
 not read `--output`.
+
+With `--anonymize` and the default `--format json`, use
+[`--relative-tags FILE`](security.md#number-repeated-identifiers) to replace
+matching identifiers with numbered tags within one local export. Give one
+JSON file explicitly. `--dry-run` prints only match and distinct value counts.
+The flag cannot be combined with another format, `--anonymize-config`,
+`--endpoint`, `--scores`, `--metrics` or `--backend`. Invalid rules stop
+the command before it writes the output file.
 
 `--format json` and `ndjson` write strict JSON. A number in an event that
 reads as NaN or infinity, such as `NaN` or `1e400`, is written as `null`, as
@@ -3421,6 +3496,22 @@ model event that names a model or records a limit, and the finding shows the
 tokens with `~`. Earlier versions always used the estimate, against 200,000
 tokens.
 
+`no-output` warns when a finished session has no `file_write` event and no
+call of a tool that writes files, such as `Write`, `Edit`, `MultiEdit`,
+`NotebookEdit`, `write_file`, `edit_file`, `create_file`, `create`, `replace`,
+`delete_file`, `apply_patch`, `patch`, or a text editor command other than
+`view`. Names match in any letter case. They also count after an MCP prefix
+such as `mcp__filesystem__`, except `Write`, `Edit`, `create`, `replace` and
+`patch`. A patch whose result says it failed or was declined wrote nothing.
+Nor did a call whose `dryRun` argument is true, such as a preview with the
+MCP filesystem server's `edit_file`. Compaction's modified files and the
+[`team-report`](#team-report) files count the same calls. Earlier versions
+counted only `Write`, `Edit`, `MultiEdit`, `create`, `str_replace`,
+`str_replace_based_edit_tool` and `notebook_edit` (which no longer counts), so
+they warned about sessions that wrote files with `apply_patch`, `write_file`,
+`NotebookEdit`, `str_replace_editor`, Amp's `edit_file` and `create_file`, or
+an MCP tool.
+
 `lint` refuses a session in which an event the enabled rules read has data
 that is not a JSON object, with the same `Error: session event data must be
 an object: ...` message on stderr and exit code 1 as `cost`, `stats` and the
@@ -3839,10 +3930,11 @@ missing or empty one from the same environment variables as [`optimize`](#optimi
 
 The legacy `files_scoped` scorer measures the fraction of file operations inside
 `allowed_paths`. It counts direct file-read calls (`Read`, `View`, `read_file`,
-`file_read` and `open_file`), text editor calls (`str_replace_editor` and
-`str_replace_based_edit_tool`, including `view` and MCP-prefixed forms) and
-files named by edit tools such as `Write`,
-`Edit`, `MultiEdit` and `NotebookEdit`. A read can name its file in any path
+`file_read` and `open_file`), files named by edit tools such as `Write`,
+`Edit`, `MultiEdit` and `NotebookEdit`, and text editor calls
+(`str_replace_editor` or `str_replace_based_edit_tool`, also after an
+`mcp__<server>__` prefix). A text editor `view` of a file or a directory
+counts as a read. A read can name its file in any path
 argument, such as `file_path`, `path`, `filePath`, `absolute_path` or
 `target_file`. Each file in an `apply_patch` call counts once. Only tool calls
 count. Searches such as
@@ -5261,6 +5353,8 @@ Weekly spend digest: total cost, top sessions, cost by tool, watchdog savings.
 agent-strace team-report [--since DATE] [--until DATE] [--by author|branch|pr] [--export text|csv|json] [--outlier-threshold N]
 ```
 Team cost attribution across recorded sessions. By default it groups spend by git author, using the last author of modified files when git is available. If git is unavailable or a file has no history, it falls back to session attribution and the local user.
+
+A session's modified files are those its write calls and `file_write` events name, as [`lint`'s `no-output`](#lint) counts writes, plus the files of any other call whose name contains `write` or `edit`, unless it is a text editor `view` or a dry run. Earlier versions read only a call's `file_path` or `path` argument, so they missed the `notebook_path` of `NotebookEdit`, and missed `apply_patch`, `patch`, `create`, `insert`, `str_replace`, `search_replace` and `delete_file` calls.
 
 | Flag | Description |
 |---|---|

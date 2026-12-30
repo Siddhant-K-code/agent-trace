@@ -535,6 +535,14 @@ def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
     --scores, --metrics and --backend send the session as recorded, so the
     flag is refused there instead of dropped.
     """
+    tags = getattr(args, "relative_tags", None)
+    if tags is not None:
+        if not getattr(args, "anonymize", False) or getattr(args, "format", "json") != "json":
+            return "--relative-tags requires --anonymize with --format json"
+        if len(tags) != 1:
+            return "give --relative-tags only once"
+        if getattr(args, "anonymize_config", None) is not None:
+            return "--relative-tags cannot be combined with --anonymize-config"
     if not getattr(args, "anonymize", False):
         return None
     for flag in ("scores", "metrics", "backend"):
@@ -3251,6 +3259,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="strip identifying information (paths, hostnames, emails, usernames) from the export")
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
+    p_export.add_argument("--relative-tags", action="append", metavar="FILE",
+                          help="use local JSON rules to number repeated identifiers within one "
+                               "export (requires --anonymize with --format json)")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
                           help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa and atif "
                                "default to stdout; "
@@ -3538,6 +3549,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_health.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
     p_health.add_argument("--format", choices=["text", "json"], default="text")
+    p_health.add_argument(
+        "--tool-evidence", action="store_true",
+        help="show each tool call's linked result or error and whether reply content was recorded",
+    )
     add_external_arguments(p_health)
 
     # share
@@ -3883,6 +3898,9 @@ def build_parser() -> argparse.ArgumentParser:
                         metavar="FILE",
                         help="also count the agent lines these Agent Trace (agent-trace.dev) "
                              "records attribute: JSON, a JSON array, or JSON Lines")
+    p_debt.add_argument("--outcome-days", dest="outcome_days", type=int, default=0, metavar="N",
+                        help="also follow each session's lines for N days after merge: "
+                             "reverted, fixed, rewritten or untouched (default: 0, off)")
 
     # context-score
     p_context_score = sub.add_parser(
@@ -5204,6 +5222,10 @@ def main() -> None:
 
     if args.command == "telemetry":
         sys.exit(_product_telemetry.cmd_telemetry(args))
+
+    # Keep private tag policies local, including previews and failed requests.
+    if args.command == "export" and args.relative_tags is not None:
+        sys.exit(_run_handler(args, cmd_export))
 
     # Even failed grade-only requests must bypass notice, telemetry and invitations.
     if args.command == "import" and (args.grade_firewall or args.format is not None):

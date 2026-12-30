@@ -31,8 +31,10 @@ from typing import Any, Callable, TextIO
 
 from .attribution import ATTRIBUTION_IDENTITY_FIELDS
 from .event_data import without_code_state
-from .models import TraceEvent
-from .store import TraceStore
+from .models import EventType, TraceEvent, extra_fields, usable_time
+from .redact import redact_data
+from .relative_tags import RelativeTags, TagError
+from .store import TraceStore, validate_session_id
 
 
 # ---------------------------------------------------------------------------
@@ -332,15 +334,15 @@ def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
     return rules + recorded_later + later
 
 
+_PROJECT_RULE_PATHS = (Path(".agent-strace/anonymize.yaml"), Path(".agent-strace/anonymize.yml"))
+
+
 def _load_custom_rules(config_path: str | Path | None = None) -> list[AnonymizationRule]:
     """Load custom rules from .agent-strace/anonymize.yaml or the given path."""
     paths = []
     if config_path:
         paths.append(Path(config_path))
-    paths += [
-        Path(".agent-strace/anonymize.yaml"),
-        Path(".agent-strace/anonymize.yml"),
-    ]
+    paths.extend(_PROJECT_RULE_PATHS)
 
     for p in paths:
         if p.exists():
@@ -436,14 +438,16 @@ def _anonymize_value(
     value: Any,
     rules: list[AnonymizationRule],
     result: AnonymizationResult,
+    tags: RelativeTags | None = None,
 ) -> Any:
     """Recursively anonymize a value (str, dict, list, or scalar)."""
     if isinstance(value, str):
-        return _apply_rules_to_string(value, rules, result)
+        text = _apply_rules_to_string(value, rules, result)
+        return tags.replace(text) if tags else text
     if isinstance(value, dict):
-        return {k: _anonymize_value(v, rules, result) for k, v in value.items()}
+        return {k: _anonymize_value(v, rules, result, tags) for k, v in value.items()}
     if isinstance(value, list):
-        return [_anonymize_value(item, rules, result) for item in value]
+        return [_anonymize_value(item, rules, result, tags) for item in value]
     return value
 
 
@@ -451,14 +455,46 @@ def anonymize_event(
     event: TraceEvent,
     rules: list[AnonymizationRule],
     result: AnonymizationResult,
+    *,
+    tags: RelativeTags | None = None,
 ) -> TraceEvent:
     """Return a new TraceEvent with anonymized data. Original is unchanged."""
     # The commit ID in code_state names the repository when it is public.
-    new_data = _anonymize_value(without_code_state(event.data), rules, result)
-    # Build a new event with the same fields but anonymized data
+    data = without_code_state(event.data)
     import copy
-    new_event = copy.copy(event)
-    new_event.data = new_data
+    new_event = copy.deepcopy(event) if tags and extra_fields(event) else copy.copy(event)
+    if tags:
+        # Recheck even a session captured without secret redaction. Preserve
+        # the same validated evidence digests as TraceStore does at capture.
+        from .read_context import pop_content_digests, restore_content_digests
+
+        data, saved = pop_content_digests(event.event_type, data)
+        data = redact_data(data)
+        fixed = {}
+        if (event.event_type == EventType.TOOL_CALL and isinstance(data, dict)
+                and "agent_trace_authorization" in data and usable_time(event.timestamp) is not None):
+            from .compliance_report import _recorded_authorization
+
+            authorization = _recorded_authorization(event)
+            if authorization and authorization[0] == "recorded_event":
+                # Work on the redacted copy. The rule ID is free text and
+                # still takes part in tagging in its original position.
+                record = data["agent_trace_authorization"]
+                fixed = {k: record.pop(k) for k in ("schema", "mode", "decision", "policy_sha256")}
+        data = _anonymize_value(data, rules, result, tags)
+        if fixed:
+            data["agent_trace_authorization"].update(_anonymize_value(fixed, rules, result))
+        if saved:
+            # Apply existing masks but keep digit rules from numbering parts
+            # of valid evidence digests as if they were business identifiers.
+            read, output, ids = saved
+            saved = (_anonymize_value(read, rules, result), _anonymize_value(output, rules, result), ids)
+        new_event.data = restore_content_digests(data, saved)
+        new_event.tenant_id = _anonymize_value(redact_data(event.tenant_id), rules, result, tags)
+        extra = extra_fields(new_event)
+        extra.update(_anonymize_value(redact_data(extra), rules, result, tags))
+    else:
+        new_event.data = _anonymize_value(data, rules, result)
     return new_event
 
 
@@ -466,6 +502,8 @@ def anonymize_session(
     store: TraceStore,
     session_id: str,
     custom_config: str | Path | None = None,
+    *,
+    tags: RelativeTags | None = None,
 ) -> tuple[list[TraceEvent], AnonymizationResult]:
     """Load and anonymize all events for a session.
 
@@ -475,7 +513,7 @@ def anonymize_session(
     attribution = store.load_meta(session_id).attribution
     rules = _build_builtin_rules(attribution) + _load_custom_rules(custom_config)
     result = AnonymizationResult()
-    anonymized = [anonymize_event(ev, rules, result) for ev in events]
+    anonymized = [anonymize_event(ev, rules, result, tags=tags) for ev in events]
     return anonymized, result
 
 
@@ -484,6 +522,8 @@ def anonymize_meta(
     session_id: str,
     result: AnonymizationResult,
     custom_config: str | Path | None = None,
+    *,
+    tags: RelativeTags | None = None,
 ) -> dict[str, Any]:
     """Return the session metadata as a dict with every rule applied.
 
@@ -503,7 +543,25 @@ def anonymize_meta(
                 attribution[key] = None
                 markers[key] = marker
                 result.record(description)
-    meta = _anonymize_value(meta, rules, result)
+    if tags:
+        # Only structural IDs skip tagging. Do not exempt arbitrary text or
+        # nested values under a malformed parent link.
+        links = {"session_id"}
+        for key in ("parent_session_id", "parent_event_id"):
+            value = meta.get(key)
+            if not isinstance(value, str) or not value:
+                break
+            try:
+                validate_session_id(value)
+            except ValueError:
+                break
+            links.add(key)
+        meta = {
+            key: _anonymize_value(value, rules, result, None if key in links else tags)
+            for key, value in redact_data(meta).items()
+        }
+    else:
+        meta = _anonymize_value(meta, rules, result)
     # Set the markers after the rules, so no rule matches inside one.
     if markers:
         meta["attribution"].update(markers)
@@ -536,17 +594,36 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
     custom_config = getattr(args, "anonymize_config", None)
     dry_run = getattr(args, "dry_run", False)
 
-    anonymized_events, result = anonymize_session(store, session_id, custom_config)
-    anonymized_meta = anonymize_meta(store, session_id, result, custom_config)
+    paths = getattr(args, "relative_tags", None)
+    try:
+        tags = RelativeTags(paths[0]) if paths is not None else None
+        anonymized_events, result = anonymize_session(store, session_id, custom_config, tags=tags)
+        anonymized_meta = anonymize_meta(store, session_id, result, custom_config, tags=tags)
+    except TagError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+    except (re.error, IndexError, OverflowError):
+        if paths is None:
+            raise
+        # Invalid replacement group names can include private text.
+        sys.stderr.write("Error: cannot apply project anonymization before --relative-tags\n")
+        return 1
 
-    if dry_run:
+    def summary() -> None:
+        if tags:
+            # Project rule descriptions can include the pattern itself.
+            out.write(f"Relative tag matches\t{tags.matches}\nDistinct values\t{tags.distinct}\n")
+            return
         out.write(f"Anonymizing session {session_id[:16]}...\n\n")
         if result.total_replacements == 0:
             out.write("Nothing to anonymize.\n")
         else:
-            out.write("Would redact:\n")
+            out.write("Would redact:\n" if dry_run else "Redacted:\n")
             for desc, count in sorted(result.rules_applied.items()):
                 out.write(f"  {count:3d} {desc}\n")
+
+    if dry_run:
+        summary()
         return 0
 
     output_path = getattr(args, "output", "") or f"session-{session_id[:12]}-anon.json"
@@ -559,17 +636,18 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
     }
 
     try:
-        Path(output_path).write_text(json.dumps(export_data, indent=2))
+        output = Path(output_path)
+        if tags and output.exists():
+            session = store._session_dir(session_id)
+            inputs = (Path(paths[0]), *_PROJECT_RULE_PATHS, session / "meta.json", session / "events.ndjson")
+            if any(p.exists() and output.samefile(p) for p in inputs):
+                sys.stderr.write("Error: --output would overwrite a session or rules file\n")
+                return 1
+        output.write_text(json.dumps(export_data, indent=2))
     except OSError as exc:
         sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
         return 1
 
-    out.write(f"Anonymizing session {session_id[:16]}...\n\n")
-    if result.total_replacements == 0:
-        out.write("Nothing to anonymize.\n")
-    else:
-        out.write("Redacted:\n")
-        for desc, count in sorted(result.rules_applied.items()):
-            out.write(f"  {count:3d} {desc}\n")
+    summary()
     out.write(f"\nExported anonymized trace to {output_path}\n")
     return 0
