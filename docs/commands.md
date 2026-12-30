@@ -1622,6 +1622,13 @@ from the current checkout. [Other states](collector-contract.md#optional-revisio
 explain gaps and mismatches. Git IDs can identify a project. Inspect them
 before sharing.
 
+The snapshots are taken just before and just after the whole shell call.
+A call that edits a file, runs the check and restores the file, such as
+`sed -i s/1/2/ a.py && pytest && git checkout -- a.py`, still reports the
+clean commit, although the check read other code. Files that Git ignores
+are not part of the tree. A session edited with a rebuilt hash chain can
+report any IDs, so treat this as what the machine recorded.
+
 To compare with a specific GitHub Actions run, supply its run URL.
 
 ```bash
@@ -1630,18 +1637,26 @@ agent-strace push --verification --github-run https://github.com/OWNER/REPO/acti
 
 **This preview contacts GitHub.** `--github-run` implies `--revision` and
 looks up the run once per command, even with `--all`. The lookup uses
-`GITHUB_TOKEN` or, if absent, `GH_TOKEN` when available. If the lookup fails,
-the batch stops before upload. Use a run whose head and base repositories
-are the same. A `matched` result includes the repository ID, run ID, attempt,
-event and CI outcome. This compares the run's repository to the session's
-recorded Git origin and its head and tree to both check snapshots. A shell
-can switch directories. These fields cannot identify which clone it used.
+`GITHUB_TOKEN` or, if absent, `GH_TOKEN` when available, and never reads
+the credentials `gh` stores. Any other URL shape, such as a job page,
+exits 2 before any lookup. If the lookup fails, the batch stops before
+upload. Use a run whose head and base repositories are the same. A
+`matched` result includes the repository ID, run ID, attempt, event and
+CI outcome. The run's latest attempt and outcome are read at lookup time,
+so wait for the run to finish before uploading. The collector keeps the
+first copy of each line, so a retry cannot replace a `pending` it stored.
+This compares the run's repository to the session's recorded Git origin
+and its head and tree to both check snapshots. A session origin this
+client cannot read gives `unavailable`. A shell can switch directories.
+These fields cannot identify which clone it used.
 Read the CI outcome separately from the local check outcome. A workflow can
 check out a merge commit or run a different suite. Verify the actual checkout,
 jobs, tests, current PR head and authorization before closing a review.
 
 Both options require `--verification` and work only on manual uploads and
-previews. They leave previously confirmed lines unchanged.
+previews. They leave previously confirmed lines unchanged. `push` takes
+full option names only, so a prefix such as `--rev` or `--dry` is an error
+rather than an opt-in.
 
 **Which sessions.** A manual push includes existing sessions of any age
 whose project has `"upload": true` in `push.json`. The project is the exact
@@ -2115,7 +2130,7 @@ lines posts it.
 |---|---|
 | `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run printed |
 | `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, a requested GitHub run could not be read, another `push` running on the store, or a ledger of another version |
-| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or an invalid combination of push options |
+| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or an invalid combination of push options, or a `--github-run` value that is not a run URL |
 | `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger |
 
 ---

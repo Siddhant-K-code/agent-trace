@@ -20,6 +20,9 @@ _REMOTE = re.compile(
     r"([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,104})/?", re.ASCII | re.IGNORECASE,
 )
 _ERROR = "Cannot verify this GitHub Actions run. Check the run URL and read access."
+_URL_SHAPE = "Expected https://github.com/OWNER/REPO/actions/runs/ID"
+# A run object is a few kilobytes. Stop reading long before memory matters.
+_MAX_RESPONSE = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -79,23 +82,29 @@ def _run(repository: str, run_id: int, response: object) -> GitHubRun:
     )
 
 
+def parse_run_url(url: object) -> tuple[str, int]:
+    """Return the repository and run ID of a run URL, without any request."""
+    match = _RUN_URL.fullmatch(url) if isinstance(url, str) else None
+    if (not match or match[1].split("/")[1] in (".", "..") or not _positive(int(match[2]))):
+        raise ValueError(_URL_SHAPE)
+    return match[1], int(match[2])
+
+
 def read_github_run(url: str) -> GitHubRun:
     """Read one current attempt from the fixed GitHub API origin."""
     from .pr_comment import PRCommentError, _platform_token, _request_json
 
-    match = _RUN_URL.fullmatch(url) if isinstance(url, str) else None
-    if (not match or match[1].split("/")[1] in (".", "..") or not _positive(int(match[2]))):
-        raise ValueError("Expected https://github.com/OWNER/REPO/actions/runs/ID")
-    repository, number = match.groups()
+    repository, number = parse_run_url(url)
     token, _ = _platform_token("github")
     try:
         response = _request_json(
             "GET", f"https://api.github.com/repos/{repository}/actions/runs/{number}", token, platform="github",
+            max_bytes=_MAX_RESPONSE,
         )
     except (PRCommentError, ValueError, RecursionError):
         # Neither an error page nor the supplied URL belongs in a push diagnostic.
         raise ValueError(_ERROR) from None
-    return _run(repository, int(number), response)
+    return _run(repository, number, response)
 
 
 def _snapshot(state: object, *, before: bool) -> bool:
@@ -121,7 +130,11 @@ def _compare(before: object, after: object, remote: object, run: GitHubRun | Non
     if run is None:
         return {"state": "local", "commit": commit, "tree": tree}
     origin = _REMOTE.fullmatch(remote) if isinstance(remote, str) else None
-    if (not origin or origin[1].lower() not in (run.repository, run.repository + ".git")
+    if not origin:
+        # No recorded origin, or one this client cannot read, is missing
+        # evidence. "different" claims a mismatch it never saw.
+        return {"state": "unavailable"}
+    if (origin[1].lower() not in (run.repository, run.repository + ".git")
             or commit != run.commit or tree != run.tree):
         return {"state": "different"}
     return {

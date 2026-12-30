@@ -122,6 +122,19 @@ class TestPushRevision(PushCase):
         self.assertFalse(self.ledger_file.exists())
         self.assertEqual(self.push_json.read_bytes(), before)
 
+    def test_malformed_run_url_is_a_usage_error_before_any_read(self):
+        self.record()
+        self.save_login("http://127.0.0.1:9")
+        # A job page URL is what the Actions UI usually shows.
+        for url in (URL + "/job/7", URL.replace("https", "http"), "https://x@github.com/example/repo/actions/runs/345"):
+            with self.subTest(url=url), no_network(), \
+                    mock.patch.object(push, "load_settings", side_effect=AssertionError("read settings")):
+                code, out, err = self.run_push("--verification", "--github-run", url, "--dry-run")
+                self.assertEqual(code, push.EXIT_USAGE, err)
+                self.assertIn("https://github.com/OWNER/REPO/actions/runs/ID", err)
+                self.assertNotIn(url, out + err)
+        self.assertFalse(self.ledger_file.exists())
+
     def test_background_push_cannot_include_revision_evidence(self):
         with no_network(), self.assertRaises(push.PushError):
             push.push_store(self.store, None, None, None, [], started=123, verification=True, revision=True)

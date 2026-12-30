@@ -2392,6 +2392,14 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
     try:
         if revision and not verification:
             raise PushError("--revision and --github-run require --verification", EXIT_USAGE)
+        if run_url is not None:
+            from .revision_evidence import parse_run_url
+
+            try:
+                parse_run_url(run_url)
+            except ValueError as exc:
+                # The shape is fixed, so a usage error says what to pass.
+                raise PushError(f"--github-run: {exc}", EXIT_USAGE) from None
         if verification and (getattr(args, "push_action", None) or getattr(args, "discover", None)):
             raise PushError("--verification is for batch uploads and previews only", EXIT_USAGE)
         if getattr(args, "push_action", None):
