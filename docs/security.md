@@ -78,6 +78,23 @@ For capture without prompts, responses, or tool input and output, use `agent-str
 
 Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files, Codex rollouts, Claude Code Action execution files and Amp thread exports. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
 
+### Choosing what survives metadata omission
+
+For `hook --metadata-only` and `push`, the optional
+[`AGENT_STRACE_METADATA_FACTS`](commands.md#push) setting can retain
+a test-command hint, a cut-output marker, or both. These disclose something
+about the work even without its content. No extra fact is derived by default.
+Neither option allows arbitrary fields or command text through the filter.
+
+Test detection checks simple shell commands up to 4,096 characters and
+recognizes a limited set of runners. It skips commands containing an
+argument that looks like a shell operator after quote removal, such as
+`echo ';' pytest`. Names can be misleading. A recorded
+marker is a hint to check the original source, never proof of execution
+or a complete result. Existing numeric and Boolean values can already be
+present. Changing the setting leaves previously captured markers and
+confirmed uploads alone.
+
 ### Local gh-aw firewall grades
 
 [`import --grade-firewall`](gh-aw.md#grade-firewall-evidence-locally) reads

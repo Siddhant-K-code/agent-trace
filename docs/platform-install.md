@@ -106,6 +106,10 @@ at. It writes nothing. The printed hooks:
 
 ### Metadata-only capture
 
+For optional test and output-cut markers, set
+[`AGENT_STRACE_METADATA_FACTS`](commands.md#push) in the environment of the
+hook process. The setting does not turn on capture, upload or streaming.
+
 `agent-strace hook --metadata-only` records:
 
 - event types, timestamps, and event IDs;

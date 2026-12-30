@@ -641,6 +641,30 @@ def is_operator(token: str) -> bool:
     return bool(token) and set(token) <= set(PUNCTUATION)
 
 
+def has_quoted_operator(command: str) -> bool:
+    """Check whether quote removal could turn an argument into an operator.
+
+    After shlex, a quoted semicolon in ``echo ';' pytest`` is indistinguishable
+    from a real separator. Check the original words before classifying them.
+    """
+    if not any(char in command for char in "'\"\\"):
+        return False
+    text = _rewrite(strip_heredocs(command.replace("\r\n", "\n")), fold=True)
+    pos = 0
+    while pos < len(text):
+        if text[pos] in _SEPARATOR:
+            pos = _SEPARATORS.match(text, pos).end()
+            continue
+        try:
+            end = _word_end(text, pos)
+        except _Unclosed:
+            return True
+        if is_operator(_word_value(text, pos, end)):
+            return True
+        pos = end
+    return False
+
+
 def is_break(token: str) -> bool:
     """Return True for a token that separates two simple commands.
 

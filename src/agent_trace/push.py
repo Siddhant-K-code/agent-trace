@@ -701,7 +701,7 @@ def metadata_tier_event(record: dict, seq: int | None, session_id: str, tenant_i
     """
     data = record.get("data")
     data = data if isinstance(data, dict) else {}
-    sent, _changed = metadata_only_data(data)
+    sent, _changed = metadata_only_data(data, event_type=record.get("event_type", ""))
     # log_decision's reason is the agent's own words even when it is one word.
     if record.get("event_type") == EventType.DECISION.value and isinstance(sent.get("reason"), str) and sent["reason"]:
         sent["reason"] = "[OMITTED]"
