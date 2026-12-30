@@ -1021,6 +1021,8 @@ class TestHooksMetadataOnly(unittest.TestCase):
         with patch.dict(os.environ, {"AGENT_STRACE_METADATA_FACTS": "tests,truncation"}):
             for name, command in [
                 ("Bash", "echo 'pytest tests'"), ("Bash", "# go test ./..."),
+                ("Bash", "echo ';' pytest"), ("Bash", 'echo "&&" go test'),
+                ("Bash", r"echo \; pytest"), ("Bash", r"printf $'\x3b' pytest"),
                 ("Bash", "pytest " + "a" * 4096),
                 ("Bash", "BIN=/private/bin/pytest"), ("Bash", "echo $(pytest)"),
                 ("Bash", "cat <<EOF\npytest test_file.py\nEOF"),
@@ -1029,6 +1031,8 @@ class TestHooksMetadataOnly(unittest.TestCase):
                 data = {"tool_name": name, "arguments": {"command": command}}
                 sent, _ = metadata_only_data(data, event_type="tool_call")
                 self.assertNotIn("is_test", sent)
+            data = {"tool_name": "Bash", "arguments": {"command": "cd 'test folder' && pytest -k 'happy path'"}}
+            self.assertIs(metadata_only_data(data, event_type="tool_call")[0]["is_test"], True)
             for name in ("output_chars", "result"):
                 payload = {"output_chars": 4000, "result": "x... (truncated)"}
                 del payload[name]

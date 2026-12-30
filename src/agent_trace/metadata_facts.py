@@ -26,8 +26,10 @@ def _test_command(data: dict) -> bool:
     # Use review's recognizer on simple commands only. Strip the executable
     # path here, before the metadata transform discards the command.
     from .review import is_test_argv
-    from .shell_split import is_literal_word, simple_commands
+    from .shell_split import has_quoted_operator, is_literal_word, simple_commands
 
+    if has_quoted_operator(command):
+        return False
     for words, _separator in simple_commands(command) or ():
         # Never turn an assignment like BIN=/path/to/pytest into an invocation.
         executable = words[0]

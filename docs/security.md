@@ -87,7 +87,9 @@ about the work even without its content. No extra fact is derived by default.
 Neither option allows arbitrary fields or command text through the filter.
 
 Test detection checks simple shell commands up to 4,096 characters and
-recognizes a limited set of runners. Names can be misleading. A recorded
+recognizes a limited set of runners. It skips commands containing an
+argument that looks like a shell operator after quote removal, such as
+`echo ';' pytest`. Names can be misleading. A recorded
 marker is a hint to check the original source, never proof of execution
 or a complete result. Existing numeric and Boolean values can already be
 present. Changing the setting leaves previously captured markers and
