@@ -37,6 +37,7 @@ from .event_data import (
 )
 from .explain import explain_session
 from .failures import count_session_errors
+from .file_writes import patch_refused as _patch_refused
 from .http_post import no_redirect_opener, printable_ascii, redirect_hint, same_origin_opener
 from .inert import inert
 from .lint import lint_session
@@ -139,24 +140,6 @@ def _is_apply_patch(event: TraceEvent) -> bool:
         event.event_type == EventType.TOOL_CALL
         and str(event.data.get("tool_name", "")).lower() in PATCH_TOOLS
     )
-
-
-def _patch_refused(result: TraceEvent) -> bool:
-    """True when a patch result says it failed or was declined, and nothing
-    in it says it applied."""
-    data = result.data
-    code = data.get("exit_code")
-    code = code if isinstance(code, int) and not isinstance(code, bool) else None
-    passed = data.get("success") is True or data.get("ok") is True or code == 0
-    refused = (
-        result.event_type == EventType.ERROR
-        or data.get("is_error") is True
-        or data.get("declined") is True
-        or data.get("success") is False
-        or data.get("ok") is False
-        or (code is not None and code != 0)
-    )
-    return refused and not passed
 
 
 def _unapplied_patches(events: list[TraceEvent]) -> set[int]:

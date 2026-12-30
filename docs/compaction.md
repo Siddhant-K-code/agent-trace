@@ -60,6 +60,10 @@ When provider usage reaches the configured fraction of the model context,
 `watch` writes `.agent-traces/checkpoints/SESSION_ID.md`. The sidecar captures
 the task, constraints, files read, decisions, modified files, and current
 state. It is written once per growth cycle and rearms after compaction.
+Modified files, here and in `--diff`, are the files named by `file_write`
+events and by the write calls that
+[`lint`'s `no-output` rule](commands.md#lint) counts, such as `apply_patch`
+and `write_file`.
 
 Checkpoint files can contain trace-derived project context and should receive
 the same access controls as `.agent-traces/`. Retention cleanup removes a

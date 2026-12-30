@@ -23,13 +23,13 @@ from typing import Callable, Collection, TextIO
 from .cost import session_cost
 from .event_data import (
     NonObjectEventDataError,
-    editor_access,
     number_field,
     object_field,
     require_object_event_data,
     str_field,
 )
 from .explain import PHASE_DATA_EVENT_TYPES
+from .file_writes import PATCH_RESULT_DATA_EVENT_TYPES, session_writes
 from .inert import inert
 from .masked_exit import DEFAULT_RUNNERS, rule_masked_exit_code, rule_unread_pass_claim
 from .models import EventType, TraceEvent, usable_number, usable_time
@@ -147,10 +147,6 @@ DEFAULT_CONFIG: dict = {
         "runners": DEFAULT_RUNNERS,
     },
 }
-
-_WRITE_TOOLS = {"write", "edit", "create", "str_replace", "str_replace_based_edit_tool",
-                "multiedit", "notebook_edit"}
-
 
 # ---------------------------------------------------------------------------
 # Rules
@@ -471,16 +467,10 @@ def _rule_no_output(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
     if final_session_end_index([e.event_type for e in events]) is None:
         return []  # session still in progress, or resumed after its last end
 
-    # A text editor view reads the file (see editor_access).
-    has_write = any(
-        e.event_type == EventType.TOOL_CALL
-        and str_field(e.data, "tool_name", "").lower() in _WRITE_TOOLS
-        and editor_access(e) != "read"
-        for e in events
-    )
-    has_file_write = any(e.event_type == EventType.FILE_WRITE for e in events)
-
-    if not has_write and not has_file_write:
+    # Writes as session_writes counts them: a text editor view only reads, a
+    # patch whose result says it failed wrote nothing, and a write call counts
+    # even when it names no file.
+    if not session_writes(events):
         return [LintResult(
             rule="no-output",
             level=level,
@@ -535,7 +525,10 @@ _RULE_DATA_EVENT_TYPES: dict[str, frozenset[EventType] | None] = {
     "post-compaction-regression": None,
     "redundant-read": frozenset({EventType.TOOL_CALL, EventType.FILE_READ}),
     "error-retry-loop": frozenset({EventType.TOOL_CALL, EventType.TOOL_RESULT}),
-    "no-output": frozenset({EventType.TOOL_CALL}),
+    # Calls, and the results and errors that correlation links to patch calls
+    # (see file_writes.write_data_event_types). A file write event counts
+    # whatever its data is.
+    "no-output": frozenset({EventType.TOOL_CALL}) | PATCH_RESULT_DATA_EVENT_TYPES,
     # Shell calls, and the results and errors that correlation links to them.
     "masked-exit-code": frozenset({EventType.TOOL_CALL, EventType.TOOL_RESULT, EventType.ERROR}),
     # The same, plus the task notifications in user prompts and the replies.
