@@ -66,6 +66,10 @@ _ANY_HTTP_WS_URL_RE = re.compile(
     rf"(?:https?|wss?)://(?:[^{_URL_EXCLUDED_CHARS}]|\[[^\s<>\"'\[\]]*\])+", re.IGNORECASE,
 )
 _URL_TRAILING_STRIP = ".,;:!?)'\"`*，。；：！？）》」』】"
+_URL_WRAP_PAIRS = {
+    "(": ")", "[": "]", "{": "}", '"': '"', "'": "'", "`": "`",
+    "（": "）", "「": "」", "『": "』", "《": "》", "【": "】",
+}
 _AUTHORITY_SPLIT_RE = re.compile(r"[/?#]")
 _WHATWG_SPLIT_RE = re.compile(r"[/?#\\]")
 _WHATWG_SCHEMES = frozenset({"http", "https", "ws", "wss"})
@@ -484,6 +488,9 @@ class _ShellSegment:
     input_redirects: list[str]
     piped_in: bool
     substitutions: list[list[str]] = field(default_factory=list)
+    subshell_opens: int = 0
+    subshell_closes: int = 0
+    isolated_cwd: bool = False
 
 
 @dataclass
@@ -522,26 +529,56 @@ def _is_segment_break(token: str) -> bool:
     return is_break(token) and token != ">|"
 
 
-def _is_pipe_break(token: str) -> bool:
-    if token == ">|":
-        return False
-    ops = _operators(token)
-    while ops and ops[-1] == "(":
-        ops.pop()
-    return ops[-1:] in (["|"], ["|&"])
-
-
 def _extract_segments_from_tokens(tokens: Sequence[str]) -> list[_ShellSegment]:
     """Build ordered simple-command segments with pipe flags and unquoted ``$(...)``."""
-    segments, cur, cur_subs, piped_in, idx, count = [], [], [], False, 0, len(tokens)
+    segments: list[_ShellSegment] = []
+    cur: list[str] = []
+    cur_subs: list[list[str]] = []
+    piped_in, pending_opens, idx, count = False, 0, 0, len(tokens)
 
-    def flush(next_piped: bool) -> None:
-        nonlocal cur, cur_subs, piped_in
+    def add_closes(n: int) -> None:
+        nonlocal pending_opens
+        if n <= 0:
+            return
+        if pending_opens >= n:
+            pending_opens -= n
+            return
+        n -= pending_opens
+        pending_opens = 0
+        if segments:
+            segments[-1].subshell_closes += n
+
+    def flush(next_piped: bool, *, isolated_cwd: bool = False) -> None:
+        nonlocal cur, cur_subs, piped_in, pending_opens
         if cur or cur_subs:
             words, inputs = _strip_redirects(cur)
             if words or inputs or cur_subs:
-                segments.append(_ShellSegment(words, inputs, piped_in, cur_subs))
+                segments.append(_ShellSegment(
+                    words, inputs, piped_in, cur_subs,
+                    subshell_opens=pending_opens, isolated_cwd=isolated_cwd,
+                ))
+                pending_opens = 0
         cur, cur_subs, piped_in = [], [], next_piped
+
+    def handle_break(tok: str) -> None:
+        nonlocal pending_opens
+        ops = _operators(tok)
+        closes = 0
+        while closes < len(ops) and ops[closes] == ")":
+            closes += 1
+        opens = 0
+        while opens < len(ops) - closes and ops[-1 - opens] == "(":
+            opens += 1
+        mid = ops[closes : len(ops) - opens]
+        isolated = bool(mid) and mid[0] in ("|", "|&", "&")
+        next_piped = bool(mid) and mid[-1] in ("|", "|&")
+        if cur or cur_subs or mid:
+            flush(next_piped, isolated_cwd=isolated)
+        elif closes:
+            flush(False)
+        if closes:
+            add_closes(closes)
+        pending_opens += opens
 
     while idx < count:
         tok, nxt = tokens[idx], (tokens[idx + 1] if idx + 1 < count else "")
@@ -561,16 +598,20 @@ def _extract_segments_from_tokens(tokens: Sequence[str]) -> list[_ShellSegment]:
                 cur_subs.append(inner)
             cur.append(tok + "(...)")
             if pos < count and is_operator(tokens[pos]):
-                if tail := tokens[pos].lstrip(")"):
+                extra_closes = max(0, -depth)
+                tail = tokens[pos].lstrip(")")
+                if extra_closes:
+                    flush(False)
+                    add_closes(extra_closes)
+                if tail:
                     if _is_segment_break(tail):
-                        flush(_is_pipe_break(tail))
+                        handle_break(tail)
                     else:
                         cur.append(tail)
                 pos += 1
             idx = pos
         elif _is_segment_break(tok):
-            if cur or cur_subs or _operators(tok) != ["("]:
-                flush(_is_pipe_break(tok))
+            handle_break(tok)
             idx += 1
         else:
             cur.append(tok)
@@ -727,9 +768,7 @@ _CURL_LONG_VALUES = _words(
     " --sasl-authzid --sigalgs --socks5-gssapi-service --ssl-sessions --telnet-option --tlsauthtype"
     " --trace-config --upload-flags"
 )
-_CURL_DATA_FILE_FLAGS = _words(
-    "-d --data --data-ascii --data-binary --data-urlencode --json --expand-data --expand-json"
-)
+_CURL_DATA_FILE_FLAGS = _words("-d --data --data-ascii --data-binary --data-urlencode --json")
 _WGET_SHORT_VALUES = "OPUiTtaolQwBDRIAXe"
 _WGET_LONG_VALUES = _words(
     "--output-document --directory-prefix --user-agent --header --post-data --post-file --body-data --body-file"
@@ -756,6 +795,7 @@ _HTTPIE_LONG_VALUES = _words(
     " --boundary --raw --response-charset --response-mime --pretty --history-print"
 )
 _HTTPIE_FILE_ITEM_RE = re.compile(r"^[^=@:]+(?:=|:?=)?@(.+)$")
+_HTTPIE_QUERY_ITEM_RE = re.compile(r"^[^=@:]+==")
 _NC_SHORT_VALUES = "GIOXegiopqswxPmbKTV"
 _NCAT_SHORT_VALUES = _NC_SHORT_VALUES + "c"
 _NC_LONG_VALUES = _words(
@@ -821,8 +861,12 @@ def _parse_curl_group(words: Sequence[str], stdin_files: Sequence[str], sub_labe
         start=0, short_values=_CURL_SHORT_VALUES, long_values=_CURL_LONG_VALUES, long_prefixes=("--expand-",),
     )
     raw_uploads: list[tuple[str, str | None]] = []
-    for flag, val in parsed.options:
-        if flag in ("--data-raw", "--form-string"):
+    targets: list[str] = []
+    for raw_flag, val in parsed.options:
+        flag = f"--{raw_flag[9:]}" if raw_flag.startswith("--expand-") else raw_flag
+        if flag == "--url":
+            targets.append(val)
+        elif flag in ("--data-raw", "--form-string"):
             raw_uploads.extend(_body_uploads(val, sub_labels))
         elif flag in _CURL_DATA_FILE_FLAGS:
             at = val.find("@") if flag == "--data-urlencode" else (0 if val.startswith("@") else -1)
@@ -850,7 +894,7 @@ def _parse_curl_group(words: Sequence[str], stdin_files: Sequence[str], sub_labe
                 raw_uploads.extend(_file_uploads(files))
             else:
                 raw_uploads.extend(_path_upload(val, stdin_files))
-    targets = [val for flag, val in parsed.options if flag in ("--url", "--expand-url")] + parsed.positionals
+    targets.extend(parsed.positionals)
     return _effect((_extract_host_or_url(a, allow_bare_host=True) for a in targets), raw_uploads)
 
 
@@ -940,7 +984,7 @@ def _parse_httpie(words: Sequence[str], stdin_files: Sequence[str], sub_labels: 
         target, allow_bare_host=True, allow_single_label=True,
     )
     for item in pos[idx + 1 :]:
-        if "==" in item:
+        if _HTTPIE_QUERY_ITEM_RE.match(item):
             continue
         if item.startswith("@") and len(item) > 1:
             raw_uploads.extend(_path_upload(item[1:].split(";", 1)[0], stdin_files))
@@ -1330,7 +1374,10 @@ def _analyse_tokens(
 ) -> list[_ShellStep]:
     steps, segments, piped_files, remaining = [], _extract_segments_from_tokens(tokens), [], list(live_bodies)
     dir_stack: list[str] = []
+    cwd_stack: list[tuple[str, list[str]]] = []
     for seg in segments:
+        for _ in range(seg.subshell_opens):
+            cwd_stack.append((shell_cwd, list(dir_stack)))
         if not seg.piped_in:
             piped_files = []
         sub_labels: list[str] = []
@@ -1356,7 +1403,7 @@ def _analyse_tokens(
         effect, nested_steps = _analyse_shell_segment_words(
             seg.words, seg.input_redirects, piped_files, sub_labels, git_ctx, depth, shell_cwd=shell_cwd,
         )
-        if not seg.piped_in:
+        if not seg.isolated_cwd and (not seg.piped_in or seg.subshell_opens > 0):
             _, cmd, chdir = _unwrap_command(seg.words)
             if not chdir and cmd and cmd[0].rsplit("/", 1)[-1].lower() in ("cd", "pushd", "popd"):
                 shell_cwd = _update_shell_cwd(cmd, shell_cwd, dir_stack)
@@ -1367,6 +1414,9 @@ def _analyse_tokens(
         if reads or effect.hosts or effect.uploads:
             steps.append(_ShellStep(reads, effect.hosts, effect.uploads))
         steps.extend(nested_steps)
+        for _ in range(seg.subshell_closes):
+            if cwd_stack:
+                shell_cwd, dir_stack = cwd_stack.pop()
 
     if depth < _MAX_SHELL_DEPTH and remaining:
         if extra := [
@@ -1399,16 +1449,38 @@ _READ_TOOLS = _words(
     "read read_file file_read view open_file read_many_files read_multiple_files read_text_file"
     " get_file_contents view_file grep ripgrep search_files grep_search"
 )
+_LOCAL_NON_READ_TOOLS = _words("glob find_files ls list_dir todowrite agent askuserquestion")
 _MCP_UPLOAD_TOOL_NAMES = _words("upload upload_file send_file post_file create_gist")
 _MCP_URL_KEYS = ("url", "remote_url", "server_url", "serverUrl", "httpUrl", "endpoint")
 
 
 def _extract_urls_from_text(text: str, *, allow_ws: bool = False, whatwg: bool = False) -> list[str]:
     pattern = _ANY_HTTP_WS_URL_RE if allow_ws else _HTTP_URL_IN_TEXT_RE
-    return list(dict.fromkeys(
-        h for m in pattern.finditer(text)
-        if (h := _extract_url_host(m.group(0).rstrip(_URL_TRAILING_STRIP), allow_single_label=True, whatwg=whatwg))
-    ))
+    auth_stop = _WHATWG_SPLIT_RE if whatwg else _AUTHORITY_SPLIT_RE
+    hosts: list[str] = []
+    for m in pattern.finditer(text):
+        raw = m.group(0)
+        scheme, _, rest = raw.partition("://")
+        if not auth_stop.search(rest) and m.end() < len(text):
+            nxt = text[m.end()]
+            prev = text[m.start() - 1] if m.start() > 0 else ""
+            if not nxt.isspace() and _URL_WRAP_PAIRS.get(prev) != nxt:
+                end = m.end()
+                while (
+                    end < len(text)
+                    and not text[end].isspace()
+                    and text[end] not in ("<", ">")
+                    and not auth_stop.match(text[end])
+                ):
+                    end += 1
+                tail = text[m.end() : end]
+                if "@" in tail:
+                    after_at = tail.rsplit("@", 1)[1]
+                    rematch = pattern.match(f"{scheme}://{after_at}")
+                    raw = rematch.group(0) if rematch else ""
+        if raw and (h := _extract_url_host(raw.rstrip(_URL_TRAILING_STRIP), allow_single_label=True, whatwg=whatwg)):
+            _add_unique(hosts, [h])
+    return hosts
 
 
 def _extract_arg_uploads(
@@ -1737,7 +1809,7 @@ class _SessionTracker:
             _add_unique(mcp_hosts, [self._lookup_mcp_server(srv)])
         elif not mcp_hosts and self._proxy_mcp:
             is_local_tool = (
-                base_tool in _READ_TOOLS or base_tool in _FETCH_TOOLS
+                base_tool in _READ_TOOLS or base_tool in _LOCAL_NON_READ_TOOLS or base_tool in _FETCH_TOOLS
                 or event.data.get("event_subtype") == "a2a_call"
                 or is_edit(event) or is_editor_view(event) or editor_access(event) == "read"
                 or runs_command(event) or raw_tool == "task" or raw_tool in SLASH_COMMAND_TOOLS

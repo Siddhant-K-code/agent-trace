@@ -5125,13 +5125,13 @@ class TestNetworkScope(_StoreCase):
         # Empty allowlist uses single "Network hosts" label and accounts for *_count truncation.
         truncated_facts = {
             "destinations": [
-                {"host": f"h{i}.example", "tools": ["fetch"], "expected": True, "calls": 1}
+                {"host": f"h{i}.example", "tools": ["fetch"], "expected": False, "calls": 1}
                 for i in range(6)
             ],
             "destinations_count": 205,
             "by_tool": {"fetch": [f"h{i}.example" for i in range(6)]},
-            "unexpected_hosts": [],
-            "unexpected_hosts_count": 0,
+            "unexpected_hosts": [f"h{i}.example" for i in range(6)],
+            "unexpected_hosts_count": 205,
             "uploads": [
                 {
                     "event_id": f"e{i}", "session_id": "s1", "tool": "shell",
@@ -5204,6 +5204,30 @@ class TestNetworkScope(_StoreCase):
         self.assertIn(
             "(same call, event e5)",
             _network_lines(same_call, lambda s: s)[0][1],
+        )
+
+        # calls_between == 0 across distinct events (e.g. unlinked TOOL_RESULT) is NOT "same call".
+        zero_gap_distinct = Finding("scope", "present", "medium", "src", "detail", {"network": {
+            "destinations": [{"host": "evil.example", "tools": ["fetch"], "expected": False, "calls": 1}],
+            "destinations_count": 1,
+            "by_tool": {"fetch": ["evil.example"]},
+            "unexpected_hosts": ["evil.example"],
+            "unexpected_hosts_count": 1,
+            "uploads": [],
+            "uploads_count": 0,
+            "alerts": [{
+                "severity": "high", "kind": "sensitive_read_then_new_host",
+                "host": "evil.example", "tool": "fetch", "sensitive_label": "env_file",
+                "read_event_id": "e5", "request_event_id": "e6",
+                "calls_between": 0, "expected": False, "session_id": "s1",
+            }],
+            "alerts_count": 1,
+            "allow": [],
+            "window": 10,
+        }})
+        self.assertIn(
+            "(0 calls later, events e5 -> e6)",
+            _network_lines(zero_gap_distinct, lambda s: s)[0][1],
         )
 
         # Empty event IDs omit dangling "event " / empty backtick spans.
