@@ -259,6 +259,21 @@ class TestReportFromNote(unittest.TestCase):
         # The note does not hold the prompts, so nothing says whether one names it.
         self.assertIn("Dependencies changed: flask ==3.0.0 added\n", text)
 
+    def test_note_report_leaves_network_absent_and_null_in_change_record(self):
+        from agent_trace.review_gate import _CHANGE_KEYS, build_change_record
+
+        report = report_from_note(
+            _evidence(), Threshold(network_allow=("api.github.com",)), branch=BRANCH,
+        )
+        scope = next(finding for finding in report.findings if finding.name == "scope")
+        self.assertNotIn("network", scope.facts)
+        text, markdown = self.render(report)
+        self.assertNotIn("Network hosts", text)
+        self.assertNotIn("Network hosts", markdown)
+        record = build_change_record(report, [], change=dict.fromkeys(_CHANGE_KEYS))
+        self.assertIsNone(record["network"])
+        self.assertNotIn("network", record["evidence"]["scope"]["facts"])
+
     def test_findings_say_the_author_reported_them(self):
         report = report_from_note(_evidence(), Threshold(), branch=BRANCH)
         self.assertTrue(report.passed)
