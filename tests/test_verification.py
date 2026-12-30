@@ -153,6 +153,104 @@ class VerificationTests(unittest.TestCase):
         events = pair(command="go test ./...") + pair(1, "go test ./...")
         self.assertEqual(reports(events)[3]["selection"], "unknown")
 
+    def test_redirections_are_not_runner_arguments(self):
+        examples = [
+            ("pytest one.py 2>&1 | tail", "pytest one.py >out.log", "same", "same"),
+            ("pytest one.py 2 | tail", "pytest one.py 2>&1 | tail", "different", "different"),
+            ("pytest one.py | head", "pytest -q one.py | tail", "different", "same"),
+            ("A=1 pytest one.py | tail", "A=2 pytest one.py | tail", "different", "same"),
+        ]
+        for first, second, invocation, selection in examples:
+            with self.subTest(first=first, second=second):
+                fact = reports(pair(command=first) + pair(1, second, exit_code=0))[3]
+                self.assertEqual((fact["invocation"], fact["selection"]), (invocation, selection))
+                self.assertEqual((fact["outcome"], fact["source"]), ("unknown", "none"))
+
+    def test_a_multiline_invocation_does_not_inherit_the_scripts_exit_code(self):
+        first = "cd /work && python -m unittest tests.test_cart 2>&1 | tail"
+        second = first.replace("tail", "head") + "\necho done"
+        events = pair(command=first, result="Ran 1 test in 0.01s\nFAILED (failures=1)")
+        fact = reports(events + pair(1, second, exit_code=0))[3]
+        self.assertEqual((fact["prior_seq"], fact["invocation"], fact["selection"]), (1, "same", "same"))
+        self.assertEqual((fact["outcome"], fact["source"]), ("unknown", "none"))
+        fact = reports(events + pair(1, second, result="Ran 1 test in 0.01s\nOK", exit_code=0))[3]
+        self.assertEqual((fact["outcome"], fact["source"]), ("passed", "runner_summary"))
+
+    def test_compound_or_expanded_commands_are_not_comparable(self):
+        for command in (
+            "pytest $SUITE", "pytest tests/*.py", "pytest $(find tests)", "pytest one.py\necho $(pwd)",
+            "pytest one.py || python3.12 -m pytest two.py",
+            "python3.12 -m unittest a && python -m unittest b",
+        ):
+            with self.subTest(command=command):
+                fact = reports(pair(command=command) + pair(1, command))[3]
+                self.assertEqual((fact["invocation"], fact["selection"]), ("unknown", "unknown"))
+
+    def test_hidden_launch_or_redirected_arguments_do_not_match_a_single_run(self):
+        for first, second in (
+            ("pytest a.py >|out b.py", "pytest a.py"),
+            ("pytest a.py", "pytest a.py && env pytest other.py"),
+            ("pytest a.py", "pytest a.py || python -I -m pytest b.py"),
+            ("python -m unittest a", "env python -m unittest b && python -m unittest a"),
+            ("python -m unittest a", "python -m unittest a && ./python -munittest b"),
+        ):
+            with self.subTest(second=second):
+                fact = reports(pair(command=first) + pair(1, second))[3]
+                self.assertEqual((fact["invocation"], fact["selection"]), ("unknown", "unknown"))
+
+    def test_repeated_pytest_filters_cannot_be_compared_as_an_unordered_set(self):
+        for flag in ("-k", "-m"):
+            first, second = f"pytest {flag} a {flag} b", f"pytest {flag} b {flag} a"
+            fact = reports(pair(command=first) + pair(1, second))[3]
+            self.assertEqual((fact["invocation"], fact["selection"]), ("different", "unknown"))
+
+    def test_prefixed_directory_changes_do_not_reuse_the_previous_directory(self):
+        run = "python -m unittest discover -s tests -p test_cart.py"
+        for change in ("command cd", "builtin cd", "CDPATH= cd"):
+            with self.subTest(change=change):
+                events = pair(command="cd /work && " + run)
+                events += pair(1, f"cd /work && {change} /other && {run}")
+                fact = reports(events)[3]
+                self.assertEqual((fact["invocation"], fact["selection"]), ("same", "unknown"))
+
+    def test_literal_unittest_discovery_comparison(self):
+        first = "cd /work && python -m unittest discover -s tests -p test_cart.py"
+        for second, invocation, selection in (
+            (first + " 2>&1 | tail\necho end", "same", "same"),
+            (first + " -v", "different", "same"),
+            (first.replace("-s tests -p test_cart.py", "-p test_cart.py -s tests"), "different", "same"),
+            (first.replace("/work", "/elsewhere"), "same", "different"),
+            (first.replace("-s tests", "-s other"), "different", "different"),
+            (first.replace("test_cart.py", "test_order.py"), "different", "different"),
+            (first + " -t root", "different", "different"),
+        ):
+            with self.subTest(second=second):
+                fact = reports(pair(command=first) + pair(1, second))[3]
+                self.assertEqual((fact["invocation"], fact["selection"]), (invocation, selection))
+                self.assertEqual(set(fact), {
+                    "kind", "outcome", "reply", "source", "prior_seq", "invocation", "selection",
+                })
+                self.assertNotIn("test_cart", json.dumps(fact))
+
+    def test_discovery_requires_known_directory_and_literal_unambiguous_options(self):
+        run = "python -m unittest discover -s tests -p test_cart.py"
+        for command in (
+            "true || cd /work && " + run, "echo | cd /work && " + run,
+            run, "cd /work; " + run, "cd /work && prepare; " + run, "cd $ROOT && " + run,
+            "cd /work && " + run.replace("tests", "$DIR"),
+            "cd /work && " + run.replace("test_cart.py", "test*.py"),
+            "cd /work && " + run.replace("-p test_cart.py", ""),
+            "cd /work && " + run + " -p other.py",
+            "cd /work && " + run + " -k extra",
+            "cd /work && " + run + " -t",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(reports(pair(command=command) + pair(1, command))[3]["selection"], "unknown")
+        events = pair(command=run) + pair(1, run)
+        for call in events[::2]:
+            call.data["cwd"] = "/work"
+        self.assertEqual(reports(events)[3]["selection"], "same")
+
     def test_no_jump_over_missing_or_overlapping_run(self):
         a, b, c = pair(), pair(1), pair(2)
         self.assertEqual(reports(a + b[:1] + c)[4]["prior_seq"], 0)

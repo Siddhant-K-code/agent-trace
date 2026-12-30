@@ -16,7 +16,7 @@ from .opencode_shell import shell_evidence
 from .runner_summary import NoPass, output_text, summary_evidence
 from .session_outcome import tool_result_status
 from .session_paths import command_text, runs_command
-from .shell_split import has_quoted_operator
+from .shell_split import has_quoted_operator, simple_commands
 from .validation_commands import ShellShape, segment_label, shell_shape, strip_prefixes
 
 
@@ -79,6 +79,33 @@ def _compare(left: object, right: object) -> str:
     if left is None or right is None:
         return "unknown"
     return "same" if left == right else "different"
+
+
+def _invocation(command: str, label: str) -> tuple[str, ...] | None:
+    """Identify one literal runner, independent of how the shell displays its output.
+
+    ShellShape keeps file descriptor numbers and rejects multiline exit
+    attribution. Neither decides which words are arguments to the runner.
+    """
+    match = None
+    for words, separator in simple_commands(command) or ():
+        # A clobber redirect (>|) can look like a pipeline and hide later arguments.
+        if ">" in separator or "<" in separator:
+            return None
+        if (segment_label(words) or ("",))[0] != label:
+            # An unrecognized wrapper, interpreter flag or versioned Python
+            # can launch a second test. Do not isolate just the visible run.
+            if label in ("pytest", "unittest") and any(
+                word.rsplit("/", 1)[-1] in ("pytest", "py.test", "-mpytest", "-munittest")
+                or (word == "unittest" and i > 0 and words[i - 1] == "-m")
+                for i, word in enumerate(words)
+            ):
+                return None
+            continue
+        if match is not None or any(word.startswith("~") or any(c in word for c in "$`*?[]{}") for word in words):
+            return None
+        match = tuple(words)
+    return match
 
 
 def _empty_go_test(result: TraceEvent) -> bool:
@@ -172,7 +199,7 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
         if not runs_command(event):
             continue
         command = command_text(event)
-        selected = reader.read(event, command)
+        selected = reader.read(event, command, for_verification=True)
         shape = shell_shape(command)
         runs = [(words, runner) for words in shape.segments if (runner := segment_label(words))]
         if not runs:
@@ -206,7 +233,8 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
             continue
         if prior and prior.result_index >= index:
             prior = None
-        run = _Run(seqs[index], end, words if shape.exact else None, selected.get(label))
+        invocation = _invocation(command, label)
+        run = _Run(seqs[index], end, invocation, selected.get(label) if invocation else None)
         outcome, source = "unknown", "none"
         if link.reply == "recorded" and not result.redacted:
             outcome, source = _outcome(shape, label, result, summary_only=summary_only)
