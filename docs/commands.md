@@ -714,7 +714,7 @@ evidence health return non-zero with a diagnostic. See
 
 ### `health`
 ```
-agent-strace health [session-id] [--format text|json]
+agent-strace health [session-id] [--format text|json] [--tool-evidence]
                     [--commits RANGE] [--otel-logs FILE]
                     [--agent-trace-records FILE]
 ```
@@ -747,9 +747,39 @@ declares known gaps, so their sessions are at least `partial`.
 | Flag | Description |
 |---|---|
 | `--format text\|json` | Output format (default: `text`) |
+| `--tool-evidence` | List each tool call, its linked result or error, and whether the trace kept the reply |
 | `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records (one record, a JSON array, or JSON Lines) to read line attribution from |
+
+Use `agent-strace health --tool-evidence` to find calls with gaps. Numbers
+count **all** events in stored order, starting at 1. The extra rows use
+only these positions and fixed labels.
+
+```
+Tool evidence (events numbered from 1):
+  call #3: result #5 (reply omitted)
+  call #4: error #6
+  call #7: missing
+  call #8: ambiguous
+```
+
+Like `review`, the rows link a result or error to an earlier call by
+`parent_id` or a unique `tool_use_id`. A matching tool name alone never
+links events. `missing` means no valid link was found so far, including when
+the only result came before the call. `ambiguous` means multiple outcomes,
+conflicting IDs or duplicate IDs prevented a unique match. Health
+still checks `parent_id` separately, so a link by `tool_use_id` alone can
+appear alongside `unpaired_tool_call`. The flag leaves the status, reasons
+and exit code unchanged.
+
+For a linked result, `omitted` means metadata-only capture, `content_omitted`
+set to true or an `[OMITTED]` marker. `truncated` requires `output_truncated`
+or `truncated` set to true, or the hook suffix `... (truncated)`. Otherwise
+the reply is `recorded` if any of `result`, `output`, `content_preview`,
+`stdout` or `stderr` has a value, and `absent` if all are missing, null or
+empty. A recorded reply can still be redacted or incomplete. A result event
+alone does not establish that the tool succeeded or that its reply was used.
 
 `--commits` and `--otel-logs` add [external evidence](evidence-health.md#external-evidence)
 signals after the health result. Each signal has a source, a status
@@ -880,6 +910,7 @@ Hooks:     changed since session abc123def456ghij
 | `session_finalized` | `true`, `false` (active) or `null` (not known) |
 | `provider_source` | `hook_events`, `hook_metadata`, `checkpoint_import` (an Entire checkpoint session), `action_output_import` (a Claude Code Action run) or `null` |
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
+| `tool_evidence` | Only with `--tool-evidence`. One row per call in order, or `[]` if none. Each has `call_event`, `outcome` (`recorded_result`, `recorded_error`, `missing`, `ambiguous`), `outcome_event` (event number or `null` without a match), and `reply` (`omitted`, `truncated`, `absent` or `recorded` for results, otherwise `null`) |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `hook_config` | Only when the session's hooks recorded it, even if this copy omits it: `compared_with` (the earlier session, or `null`), `changes`, each with `path` and `change` (`changed`, `added`, `removed` or `agent_strace_entry_removed`), and `omitted` (`true` only on a metadata-tier copy that omits the hook file paths, digests or directory) |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |

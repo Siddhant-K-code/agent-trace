@@ -3538,6 +3538,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_health.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
     p_health.add_argument("--format", choices=["text", "json"], default="text")
+    p_health.add_argument(
+        "--tool-evidence", action="store_true",
+        help="show each tool call's linked result or error and whether reply content was recorded",
+    )
     add_external_arguments(p_health)
 
     # share

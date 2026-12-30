@@ -12,7 +12,7 @@ import hashlib
 import json
 import sys
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from importlib import resources
 from typing import Any, Sequence, TextIO
 
@@ -22,6 +22,7 @@ from .amp_import import IMPORT_MODE as AMP_MODE
 from .amp_import import PROVIDER as AMP_PROVIDER
 from .claude_action_import import IMPORT_MODE as CLAUDE_ACTION_MODE
 from .claude_action_import import SOURCE as CLAUDE_ACTION_PROVIDER
+from .correlation import correlate_tool_events
 from .disclosure import count_redacted_events
 from .entire_checkpoint import ENTIRE_MODE, ENTIRE_PROVIDER
 from .entire_signature import (
@@ -55,14 +56,17 @@ from .hook_config import (
     hook_config_report,
 )
 from .hooks import (
+    CAPTURE_METADATA_ONLY,
+    CAPTURE_MODE_KEY,
     IMPLICIT_SESSION_SOURCE,
+    OMITTED,
     REDACTION_MODE_KEY,
     REDACTION_OFF,
     REDACTION_ON,
     _PROVIDER_AGENT,
 )
 from .inert import inert
-from .models import EventType, SessionMeta, TraceEvent, usable_text, usable_time
+from .models import EventType, SessionMeta, TraceEvent, usable_object, usable_text, usable_time
 from .store import (
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
@@ -437,6 +441,52 @@ def redaction_state_for(meta: SessionMeta, events: Sequence[TraceEvent]) -> Reda
 
 
 @dataclass(frozen=True)
+class ToolEvidence:
+    """One call in stream order. Event numbers start at one, including non-tool events."""
+
+    call_event: int
+    outcome: str
+    outcome_event: int | None = None
+    reply: str | None = None
+
+
+def _reply_state(event: TraceEvent) -> str:
+    """Report explicit capture markers without judging the content or the tool."""
+    data = usable_object(event.data)
+    fields = ("result", "output", "content_preview", "stdout", "stderr")
+    values = [data.get(key) for key in fields]
+    if (
+        data.get("content_omitted") is True
+        or data.get(CAPTURE_MODE_KEY) == CAPTURE_METADATA_ONLY
+        or OMITTED in values
+    ):
+        return "omitted"
+    if (
+        data.get("output_truncated") is True
+        or data.get("truncated") is True
+        or any(isinstance(v, str) and v.rstrip().endswith("... (truncated)") for v in values)
+    ):
+        return "truncated"
+    return "recorded" if any(v not in (None, "", [], {}) for v in values) else "absent"
+
+
+def tool_evidence_for(events: Sequence[TraceEvent]) -> tuple[ToolEvidence, ...]:
+    """Describe the same explicit, unique links as review, independently of the health grade."""
+    links = correlate_tool_events(events)
+    outcomes = {call: result for result, call in links.outcome_calls.items()}
+    rows = []
+    for call, state in links.call_outcomes.items():
+        outcome = outcomes.get(call)
+        if outcome is None:
+            reason = "ambiguous" if call in links.ambiguous_calls else "missing"
+            rows.append(ToolEvidence(call + 1, reason))
+        else:
+            reply = _reply_state(events[outcome]) if state == "recorded_result" else None
+            rows.append(ToolEvidence(call + 1, state, outcome + 1, reply))
+    return tuple(rows)
+
+
+@dataclass(frozen=True)
 class HealthReport:
     """An evidence-health result plus the inputs the CLI supplied to the core."""
 
@@ -456,6 +506,7 @@ class HealthReport:
     # Set when the session's hooks recorded the hook settings they ran from.
     hook_config: HookConfigReport | None = None
     retention_warning: str | None = None
+    tool_evidence: tuple[ToolEvidence, ...] | None = None
 
     @property
     def exit_code(self) -> int:
@@ -489,6 +540,8 @@ class HealthReport:
             payload["retention_warning"] = self.retention_warning
         if self.hook_config is not None:
             payload["hook_config"] = self.hook_config.to_dict()
+        if self.tool_evidence is not None:
+            payload["tool_evidence"] = [asdict(row) for row in self.tool_evidence]
         return payload
 
 
@@ -607,6 +660,18 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
         format_signature_text(report.checkpoint_signatures, out)
     if report.external is not None:
         format_external_text(report.external, out)
+    if report.tool_evidence is not None:
+        w("\nTool evidence (events numbered from 1):\n")
+        if not report.tool_evidence:
+            w("  no tool calls recorded\n")
+        for row in report.tool_evidence:
+            detail = row.outcome
+            if row.outcome_event is not None:
+                kind = "result" if row.outcome == "recorded_result" else "error"
+                detail = f"{kind} #{row.outcome_event}"
+            if row.reply is not None:
+                detail += f" (reply {row.reply})"
+            w(f"  call #{row.call_event}: {detail}\n")
 
 
 def format_signature_text(signatures: Sequence[CheckpointSignature], out: TextIO) -> None:
@@ -708,6 +773,8 @@ def cmd_health(args: argparse.Namespace) -> int:
         )
         report = replace(report, checkpoint_signatures=signatures)
     report = replace(report, hook_config=hook_config_report(store, meta, events))
+    if getattr(args, "tool_evidence", False):
+        report = replace(report, tool_evidence=tool_evidence_for(events))
     if getattr(args, "format", "text") == "json":
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
     else:

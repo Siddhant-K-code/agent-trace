@@ -1215,6 +1215,120 @@ class TestRedactionState(unittest.TestCase):
         self.assertIs(redaction_state_for(SessionMeta(), events).metadata_redacted, False)
 
 
+class TestToolEvidence(_HealthBase):
+    def test_opt_in_report_is_value_free_and_preserves_health(self):
+        private = "private-text-\x1b[31m"
+        first = replace(event(EventType.TOOL_CALL, 2, {
+            "tool_name": private, "arguments": {"command": private}, "tool_use_id": private,
+        }), event_id=private)
+        second = event(EventType.TOOL_CALL, 3)
+        write_session(self.trace_dir, "toolevidence0001", [
+            event(EventType.SESSION_START, 0),
+            event(EventType.USER_PROMPT, 1, {"prompt": private}),
+            first, second,
+            replace(event(EventType.ERROR, 4, {"error": private}), parent_id=second.event_id),
+            replace(event(EventType.TOOL_RESULT, 5, {
+                "result": private, "exit_code": 1, "tool_use_id": private,
+            }), event_id=private + "-result", parent_id=first.event_id),
+            event(EventType.SESSION_END, 6),
+        ])
+
+        code, baseline = self.health_json()
+        self.assertEqual((code, baseline["status"]), (0, "healthy"))
+        self.assertNotIn("tool_evidence", baseline)
+        code, report = self.health_json("toolev", "--tool-evidence")
+        self.assertEqual(code, 0)
+        self.assertNotIn("private-text", json.dumps(report))
+        self.assertEqual(report.pop("tool_evidence"), [
+            {"call_event": 3, "outcome": "recorded_result", "outcome_event": 6, "reply": "recorded"},
+            {"call_event": 4, "outcome": "recorded_error", "outcome_event": 5, "reply": None},
+        ])
+        self.assertEqual(report, baseline)
+        _, original, _ = self.run_health()
+        self.assertNotIn("Tool evidence", original)
+        self.assertEqual(self.run_health("--tool-evidence"), (0, original + (
+            "\nTool evidence (events numbered from 1):\n"
+            "  call #3: result #6 (reply recorded)\n"
+            "  call #4: error #5\n"
+        ), ""))
+
+    def test_explicit_tool_use_link_does_not_change_parent_id_grade(self):
+        data = {"tool_use_id": "use"}
+        write_session(self.trace_dir, "toolevidence0002", [
+            event(EventType.SESSION_START, 0),
+            event(EventType.TOOL_CALL, 1, data),
+            event(EventType.TOOL_RESULT, 2, {**data, "result": "[OMITTED]"}),
+            event(EventType.SESSION_END, 3),
+        ])
+        code, report = self.health_json("--tool-evidence")
+        self.assertEqual((code, report["status"]), (0, "partial"))
+        self.assertIn("unpaired_tool_call", self.codes(report, "observed"))
+        self.assertEqual(report.pop("tool_evidence"), [
+            {"call_event": 2, "outcome": "recorded_result", "outcome_event": 3, "reply": "omitted"},
+        ])
+        self.assertEqual((code, report), self.health_json())
+
+    def test_no_guess_for_orphans_early_conflicting_or_multiple_results(self):
+        a = event(EventType.TOOL_CALL, 2, {"tool_name": "Read"})
+        b = event(EventType.TOOL_CALL, 4, {"tool_use_id": "b"})
+        c = event(EventType.TOOL_CALL, 5, {"tool_use_id": "c"})
+        d = event(EventType.TOOL_CALL, 7)
+        write_session(self.trace_dir, "toolevidence0003", [
+            event(EventType.SESSION_START, 0),
+            replace(event(EventType.TOOL_RESULT, 1), parent_id=a.event_id),
+            a, event(EventType.TOOL_RESULT, 3, {"tool_name": "Read"}),
+            b, c, replace(event(EventType.TOOL_RESULT, 6, {"tool_use_id": "b"}), parent_id=c.event_id),
+            d, replace(event(EventType.TOOL_RESULT, 8), parent_id=d.event_id),
+            replace(event(EventType.ERROR, 9), parent_id=d.event_id),
+            event(EventType.SESSION_END, 10),
+        ])
+        _, report = self.health_json("--tool-evidence")
+        self.assertEqual(report["tool_evidence"], [
+            {"call_event": n, "outcome": "missing" if n == 3 else "ambiguous",
+             "outcome_event": None, "reply": None}
+            for n in (3, 5, 6, 8)
+        ])
+        self.assertIn("  call #3: missing\n  call #5: ambiguous\n", self.run_health("--tool-evidence")[1])
+
+    def test_duplicate_call_ids_are_ambiguous_and_still_invalid(self):
+        call = event(EventType.TOOL_CALL, 1)
+        write_session(self.trace_dir, "toolevidence0004", [
+            event(EventType.SESSION_START, 0), call, replace(call, timestamp=T0 + 2),
+            replace(event(EventType.TOOL_RESULT, 3), parent_id=call.event_id),
+            event(EventType.SESSION_END, 4),
+        ])
+        code, report = self.health_json("--tool-evidence")
+        self.assertEqual((code, report["status"]), (1, "invalid"))
+        self.assertEqual([r["outcome"] for r in report.pop("tool_evidence")], ["ambiguous"] * 2)
+        self.assertEqual((code, report), self.health_json())
+
+    def test_empty_session_stays_unknown(self):
+        write_session(self.trace_dir, "toolevidence0005", [], ended=False)
+        code, report = self.health_json("--tool-evidence")
+        self.assertEqual((code, report["status"], report["tool_evidence"]), (1, "unknown", []))
+        self.assertIn("no tool calls recorded", self.run_health("--tool-evidence")[1])
+
+    def test_reply_uses_only_explicit_output_markers(self):
+        call = event(EventType.TOOL_CALL, 1)
+        for data, expected in (
+            ({"content_omitted": True, "output_truncated": True}, "omitted"),
+            ({"capture": "metadata-only", "result": {"key": "[OMITTED]"}}, "omitted"),
+            ({"output_truncated": True}, "truncated"),
+            ({"truncated": True, "result": "head"}, "truncated"),
+            ({"result": "head... (truncated)\n"}, "truncated"),
+            ({"content_preview": "preview..."}, "recorded"),
+            ({"input_truncated": True, "output": "ok"}, "recorded"),
+            ({"truncated": "true", "content_omitted": 1, "stdout": "ok"}, "recorded"),
+            ({"result": False}, "recorded"),
+            ({"result": 0}, "recorded"),
+            ({"result": None, "stderr": "", "exit_code": 0}, "absent"),
+            (["malformed"], "absent"),
+        ):
+            with self.subTest(data=data):
+                result = replace(event(EventType.TOOL_RESULT, 2, data), parent_id=call.event_id)
+                self.assertEqual(health.tool_evidence_for([call, result])[0].reply, expected)
+
+
 class TestOutput(_HealthBase):
     def test_json_shape(self):
         hook_session("codexsession0002", "codex", end=False)

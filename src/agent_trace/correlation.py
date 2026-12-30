@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Iterable, Sequence
 
 from .event_data import event_id_of, parent_id_of
-from .models import EventType, TraceEvent
+from .models import EventType, TraceEvent, usable_object, usable_time
 
 
 @dataclass(frozen=True)
@@ -17,6 +17,9 @@ class ToolCorrelation:
     call_outcomes: dict[int, str]
     outcome_calls: dict[int, int]
     quality: Counter[str]
+    # Candidates of a rejected, non-unique link. Keep the existing outcome
+    # states and quality counts for callers that only need confirmed links.
+    ambiguous_calls: frozenset[int] = frozenset()
 
 
 def correlate_tool_events(
@@ -31,6 +34,7 @@ def correlate_tool_events(
     calls stay unresolved.
     """
     call_outcomes: dict[int, str] = {}
+    ambiguous_calls: set[int] = set()
     quality: Counter[str] = Counter()
     calls_by_id: dict[str, list[int]] = {}
     calls_by_tool_use: dict[str, list[int]] = {}
@@ -40,7 +44,7 @@ def correlate_tool_events(
             event_id = event_id_of(event)
             if event_id:
                 calls_by_id.setdefault(event_id, []).append(index)
-            tool_use = event.data.get("tool_use_id")
+            tool_use = usable_object(event.data).get("tool_use_id")
             if isinstance(tool_use, str) and tool_use:
                 calls_by_tool_use.setdefault(tool_use, []).append(index)
             call_outcomes[index] = "result_unobserved"
@@ -64,6 +68,7 @@ def correlate_tool_events(
             if len(prior_parent) == 1 and not later_parent:
                 matched = prior_parent[0]
             elif len(prior_parent) > 1 or (prior_parent and later_parent):
+                ambiguous_calls.update(parent_candidates)
                 if relevant(index, parent_candidates):
                     quality["ambiguous_results"] += 1
                 continue
@@ -72,8 +77,8 @@ def correlate_tool_events(
                     quality["before_call_results"] += 1
                 continue
         tool_matched: int | None = None
+        tool_use = usable_object(event.data).get("tool_use_id")
         if matched is None:
-            tool_use = event.data.get("tool_use_id")
             if isinstance(tool_use, str) and tool_use:
                 candidates = calls_by_tool_use.get(tool_use, [])
                 prior = [item for item in candidates if item < index]
@@ -81,6 +86,7 @@ def correlate_tool_events(
                 if len(prior) == 1 and not later:
                     tool_matched = prior[0]
                 elif len(prior) > 1 or (prior and later):
+                    ambiguous_calls.update(candidates)
                     if relevant(index, candidates):
                         quality["ambiguous_tool_use_results"] += 1
                     continue
@@ -90,21 +96,27 @@ def correlate_tool_events(
                     continue
             if tool_matched is not None:
                 matched = tool_matched
-        else:
-            tool_use = event.data.get("tool_use_id")
-            if isinstance(tool_use, str) and tool_use:
-                candidates = [
-                    item for item in calls_by_tool_use.get(tool_use, []) if item < index
-                ]
-                if len(candidates) != 1 or candidates[0] != matched:
-                    if relevant(index, [matched, *candidates]):
-                        quality["ambiguous_results"] += 1
-                    continue
+        elif isinstance(tool_use, str) and tool_use:
+            candidates = [
+                item for item in calls_by_tool_use.get(tool_use, []) if item < index
+            ]
+            if len(candidates) != 1 or candidates[0] != matched:
+                ambiguous_calls.add(matched)
+                ambiguous_calls.update(candidates)
+                if relevant(index, [matched, *candidates]):
+                    quality["ambiguous_results"] += 1
+                continue
         if matched is None:
             if relevant(index):
                 quality["orphan_results"] += 1
             continue
-        if float(event.timestamp) < float(events[matched].timestamp):
+        # Health also reads malformed sessions. Do not infer time order
+        # from a missing, non-numeric or overflowing timestamp.
+        started = usable_time(events[matched].timestamp)
+        ended = usable_time(event.timestamp)
+        if started is None or ended is None:
+            continue
+        if ended < started:
             if relevant(index, [matched]):
                 quality["before_call_results"] += 1
             continue
@@ -124,6 +136,7 @@ def correlate_tool_events(
         matched_results[matched] += 1
         result_indices.setdefault(matched, []).append(index)
         if matched_results[matched] > 1:
+            ambiguous_calls.add(matched)
             call_outcomes[matched] = "ambiguous_result"
             if matched in scope:
                 quality["multiple_results"] += 1
@@ -150,4 +163,5 @@ def correlate_tool_events(
         call_outcomes=call_outcomes,
         outcome_calls=outcome_calls,
         quality=quality,
+        ambiguous_calls=frozenset(ambiguous_calls),
     )
