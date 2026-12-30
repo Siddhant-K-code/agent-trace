@@ -49,8 +49,8 @@ With `--commits RANGE` or `--otel-logs FILE`, the evidence health finding also
 lists [external evidence](evidence-health.md#external-evidence): Entire
 checkpoints, including a trailer present but not pushed, Copilot cloud agent
 commits (the `Agent-Logs-Url` trailer, or the agent as commit author or
-co-author when the trailer is absent), Claude Code `Claude-Session` links,
-declared assistance (`Assisted-by`, `Generated-by` and `Made-with` trailers,
+co-author when the trailer is absent), Claude Code `Claude-Session` and Amp
+`Amp-Thread-ID` links, declared assistance (`Assisted-by`, `Generated-by` and `Made-with` trailers,
 agent `Co-authored-by` lines, a Google Jules author or committer, and aider's
 ` (aider)` name suffix), and Claude Code `safety_event` records. Each signal
 has a source, a status and a confidence. They are reported, not graded.
@@ -1523,8 +1523,8 @@ Two sources are read, set by `disclosure_sources`:
   when its author or trailers name an agent: an `Assisted-by`,
   `Generated-by` or `Made-with` trailer, an agent `Co-authored-by` line, a
   Copilot cloud agent or Google Jules author (Jules also as committer), an
-  author name ending in ` (aider)`, or a `Claude-Session`, `Agent-Logs-Url`
-  or `Entire-Checkpoint` trailer. Agent co-authors are known by their
+  author name ending in ` (aider)`, or a `Claude-Session`, `Amp-Thread-ID`,
+  `Agent-Logs-Url` or `Entire-Checkpoint` trailer. Agent co-authors are known by their
   [fixed address](evidence-health.md#claude-code-sessions-and-declared-assistance),
   never by name. A committer name ending in ` (aider)` alone does not declare:
   aider adds it when it commits a user's uncommitted changes. Without
@@ -1575,7 +1575,7 @@ evidence: the `assisted_by`, `generated_by`, `made_with`, `agent_coauthor` and
 `aider_name` signals, and the Copilot signal that rests only on a co-author
 line. A commit that carries its own evidence is both: a Copilot cloud agent
 author, a Google Jules author or committer, or a `Claude-Session`,
-`Agent-Logs-Url` or `Entire-Checkpoint` trailer is evidence, and a
+`Amp-Thread-ID`, `Agent-Logs-Url` or `Entire-Checkpoint` trailer is evidence, and a
 declaration for that commit. When only `pr_body` is a source, commit lines are
 not read as declarations, so those signals count as observed. If they are all
 that was observed, the finding says the commits declare agent assistance and

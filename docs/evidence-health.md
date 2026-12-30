@@ -343,6 +343,11 @@ unless `attribution.sessionUrl` is `false`. Because the model writes the line,
 it can be missing or reworded. There is one signal per distinct value, and
 `facts.commits` lists the commits that carry it.
 
+**`amp_thread`.** By default, Amp adds an
+`Amp-Thread-ID: https://ampcode.com/threads/T-<uuid>` trailer to the commits
+it makes. There is one signal per distinct value, as for `claude_session`. The
+signal does not say whether the thread is in the trace store.
+
 **`assisted_by` and `generated_by`.** Some projects ask contributors to
 declare AI assistance with a trailer that names the tool instead of a
 co-author line. Fedora recommends `Assisted-by:` with free text, such as
@@ -412,6 +417,8 @@ case-sensitive.
 |---|---|---|
 | A `Claude-Session` trailer with a claude.ai session URL | `present` | low. The session is not read, and it may be private. |
 | A `Claude-Session` trailer with any other value | `inconclusive` | medium |
+| An `Amp-Thread-ID` trailer with an ampcode.com thread URL | `present` | low. The thread is not read, and it may be private. |
+| An `Amp-Thread-ID` trailer with any other value | `inconclusive` | medium |
 | An `Assisted-by`, `Generated-by` or `Made-with` trailer | `inconclusive` | medium. It declares assistance but links no session log. |
 | A `Co-authored-by` line with an agent address | `inconclusive` | medium. It shows the agent took part but links no session log. |
 | A `Co-authored-by` line with `copilot@github.com` | `inconclusive` | low. VS Code can add it without Copilot writing the change. |
@@ -422,7 +429,8 @@ case-sensitive.
 At most 500 commits are read, as for the signals above, so a commit count can
 be a floor. JSON output names the source of each signal, so a consumer can
 tell a declaration (`assisted_by`, `generated_by`, `made_with`,
-`agent_coauthor`, `aider_name`) from a link to evidence (`claude_session`).
+`agent_coauthor`, `aider_name`) from a link to evidence (`claude_session`,
+`amp_thread`).
 
 ### Claude Code OpenTelemetry
 
