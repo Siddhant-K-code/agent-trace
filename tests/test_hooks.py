@@ -988,6 +988,61 @@ class TestHooksMetadataOnly(unittest.TestCase):
         self._hook([*args_prefix, "session-end"], {"session_id": session, "reason": "exit"})
         return TraceStore(self.tmpdir, redact=False).load_events(session[:16])
 
+    def test_optional_facts_never_keep_the_command_or_output(self):
+        sid = "metafacts01"
+        call = {"session_id": sid, "tool_name": "Bash", "tool_use_id": "id1"}
+        flags = ["--metadata-only"]
+        with patch.dict(os.environ, {"AGENT_STRACE_METADATA_FACTS": "tests,truncation"}):
+            self._hook([*flags, "session-start"], {"session_id": sid, "source": "startup"})
+            self._hook([*flags, "pre-tool"], {
+                **call, "tool_input": {"command": "/private/bin/pytest private_case.py"},
+            })
+            self._hook([*flags, "post-tool"], {**call, "tool_response": "private_output" * 2000})
+
+        store = TraceStore(self.tmpdir, redact=False)
+        events = {e.event_type: e for e in store.load_events(sid)}
+        request, reply = events[EventType.TOOL_CALL], events[EventType.TOOL_RESULT]
+        self.assertIs(request.data["is_test"], True)
+        self.assertIs(reply.data["output_truncated"], True)
+        self.assertEqual(request.data["arguments"], {"command": "[OMITTED]"})
+        self.assertEqual(reply.data["result"], "[OMITTED]")
+        self.assertEqual(reply.parent_id, request.event_id)
+        # The stream projects an already minimized event a second time.
+        from agent_trace.push import stream_line
+
+        for event in (request, reply):
+            outgoing = json.loads(stream_line(store, sid, event))["data"]
+            self.assertEqual(outgoing, event.data)
+            self.assertNotIn("private", json.dumps(outgoing))
+
+    def test_facts_skip_unrecognized_commands_and_preserve_existing_fields(self):
+        from agent_trace.hooks import metadata_only_data
+
+        with patch.dict(os.environ, {"AGENT_STRACE_METADATA_FACTS": "tests,truncation"}):
+            for name, command in [
+                ("Bash", "echo 'pytest tests'"), ("Bash", "# go test ./..."),
+                ("Bash", "pytest " + "a" * 4096),
+                ("Bash", "BIN=/private/bin/pytest"), ("Bash", "echo $(pytest)"),
+                ("Bash", "cat <<EOF\npytest test_file.py\nEOF"),
+                ("Read", "go test ./..."), ("Bash", ["not", "text"]), (None, "pytest"),
+            ]:
+                data = {"tool_name": name, "arguments": {"command": command}}
+                sent, _ = metadata_only_data(data, event_type="tool_call")
+                self.assertNotIn("is_test", sent)
+            for name in ("output_chars", "result"):
+                payload = {"output_chars": 4000, "result": "x... (truncated)"}
+                del payload[name]
+                sent, _ = metadata_only_data(payload, event_type="tool_result")
+                self.assertNotIn("output_truncated", sent)
+            data = {"tool_name": "shell", "command": "npm test", "is_test": False}
+            sent, _ = metadata_only_data(data, event_type="tool_call")
+            self.assertIs(sent["is_test"], False)
+            del data["is_test"]
+            self.assertNotIn("is_test", metadata_only_data(data, event_type="user_prompt")[0])
+            self.assertNotIn("is_test", metadata_only_data(data)[0])
+            self.assertEqual(data["command"], "npm test")
+            self.assertNotIn("is_test", data)
+
     def test_content_values_are_not_written(self):
         events = self._run_session(["--metadata-only"])
         raw = "".join(json.dumps(event.data) for event in events)
