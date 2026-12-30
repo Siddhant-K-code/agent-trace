@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from typing import Iterable, Sequence
 
 from .event_data import event_id_of, parent_id_of, str_field
-from .models import EventType, TraceEvent, usable_object, usable_time
+from .models import EventType, TraceEvent, extra_fields, usable_object, usable_text, usable_time
+from .store import stored_seq
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,19 @@ class ToolCorrelation:
     call_outcomes: dict[int, str]
     outcome_calls: dict[int, int]
     quality: Counter[str]
+
+
+def _conflicting_context(call: TraceEvent, outcome: TraceEvent) -> bool:
+    """A missing label is fine, but two explicit labels must agree."""
+    for left, right in (
+        (usable_text(call.session_id), usable_text(outcome.session_id)),
+        (usable_text(call.tenant_id), usable_text(outcome.tenant_id)),
+        (str_field(usable_object(call.data), "tool_name"),
+         str_field(usable_object(outcome.data), "tool_name")),
+    ):
+        if left and right and left != right:
+            return True
+    return False
 
 
 def correlate_tool_events(
@@ -53,7 +67,10 @@ def correlate_tool_events(
             call_outcomes[index] = "result_unobserved"
     if strict:
         ambiguous_calls: set[int] = set()
+        claims: Counter[int] = Counter()
         ids = Counter(filter(None, map(event_id_of, events)))
+        seqs = [stored_seq(extra_fields(event).get("seq")) for event in events]
+        seq_counts = Counter(filter(None, seqs))
         for event_id, calls in calls_by_id.items():
             if ids[event_id] > 1:
                 ambiguous_calls.update(calls)
@@ -76,6 +93,11 @@ def correlate_tool_events(
         tool_use = str_field(usable_object(event.data), "tool_use_id")
         uses = calls_by_tool_use.get(tool_use, [])
         if strict:
+            # Even a reply with an unusable time or wrong stream position
+            # competes with a second reply that claims the same call.
+            claimed = parent_candidates or uses
+            if len(claimed) == 1:
+                claims[claimed[0]] += 1
             if ids[event_id_of(event)] > 1 or (parent_id and tool_use and parent_candidates != uses):
                 ambiguous_calls.update(parent_candidates)
                 ambiguous_calls.update(uses)
@@ -119,12 +141,19 @@ def correlate_tool_events(
             if relevant(index):
                 quality["orphan_results"] += 1
             continue
-        # Health also reads malformed sessions. Do not infer time order
-        # from a missing, non-numeric or overflowing timestamp.
-        if strict and (
-            usable_time(event.timestamp) is None or usable_time(events[matched].timestamp) is None
-        ):
-            continue
+        if strict:
+            call_seq, reply_seq = seqs[matched], seqs[index]
+            if (
+                _conflicting_context(events[matched], event)
+                or seq_counts[call_seq] > 1 or seq_counts[reply_seq] > 1
+                or (call_seq is not None and reply_seq is not None and call_seq >= reply_seq)
+            ):
+                ambiguous_calls.add(matched)
+                continue
+            # Health also reads malformed sessions. Do not infer time order
+            # from a missing, non-numeric or overflowing timestamp.
+            if usable_time(event.timestamp) is None or usable_time(events[matched].timestamp) is None:
+                continue
         if float(event.timestamp) < float(events[matched].timestamp):
             if relevant(index, [matched]):
                 quality["before_call_results"] += 1
@@ -153,6 +182,7 @@ def correlate_tool_events(
         else:
             call_outcomes[matched] = "recorded_result"
     if strict:
+        ambiguous_calls.update(call for call, n in claims.items() if n > 1)
         for call in ambiguous_calls:
             call_outcomes[call] = "ambiguous_result"
     quality["missing_results"] = sum(

@@ -1,6 +1,7 @@
 """Tests for fail-closed tool outcome correlation."""
 
 import unittest
+from dataclasses import replace
 
 from agent_trace.correlation import correlate_tool_events
 from agent_trace.models import EventType, TraceEvent
@@ -187,6 +188,55 @@ class TestToolCorrelation(unittest.TestCase):
                     _event(EventType.TOOL_RESULT, timestamp, event_id="r", parent_id="call"),
                 ]
                 self.assertEqual(correlate_tool_events(events, strict=True).outcome_calls, {})
+
+    def test_strict_rejects_conflicting_context_on_parent_and_tool_use_links(self):
+        call = _event(EventType.TOOL_CALL, 1, event_id="a", tool_use_id="use", tool_name="Read")
+        call = replace(call, session_id="one", tenant_id="team")
+        reply = _event(EventType.TOOL_RESULT, 2, event_id="r", parent_id="a", tool_name="Read")
+        for bad in (
+            replace(reply, session_id="two"),
+            replace(reply, tenant_id="other"),
+            replace(reply, data={"tool_name": "Write"}),
+            replace(reply, parent_id="", data={"tool_use_id": "use", "tool_name": "Write"}),
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(correlate_tool_events([call, bad]).outcome_calls, {1: 0})
+                strict = correlate_tool_events([call, bad], strict=True)
+                self.assertEqual(strict.call_outcomes, {0: "ambiguous_result"})
+                self.assertEqual(strict.outcome_calls, {})
+        self.assertEqual(correlate_tool_events([call, reply], strict=True).outcome_calls, {1: 0})
+
+    def test_strict_requires_consistent_sequence_numbers_when_recorded(self):
+        def numbered(kind, event_id, seq, parent=""):
+            return TraceEvent.from_record({
+                "event_type": kind, "event_id": event_id, "timestamp": 1, "seq": seq, "parent_id": parent,
+            })
+
+        call = numbered("tool_call", "call", 3)
+        reply = numbered("tool_result", "r", 4, "call")
+        for events in (
+            [call, numbered("tool_result", "r", 2, "call")],
+            [call, numbered("tool_result", "r", 3, "call")],
+            [call, reply, numbered("decision", "d", 3)],
+            [call, reply, numbered("decision", "d", 4)],
+        ):
+            with self.subTest(events=events):
+                self.assertEqual(correlate_tool_events(events).outcome_calls, {1: 0})
+                strict = correlate_tool_events(events, strict=True)
+                self.assertEqual(strict.call_outcomes, {0: "ambiguous_result"})
+                self.assertEqual(strict.outcome_calls, {})
+        for seq in (4, None, False, 0, "1", [], 1.5):
+            events = [call, numbered("tool_result", "r", seq, "call")]
+            self.assertEqual(correlate_tool_events(events, strict=True).outcome_calls, {1: 0})
+
+    def test_strict_unusable_reply_still_conflicts_with_another_reply(self):
+        call = _event(EventType.TOOL_CALL, 1, event_id="a", tool_use_id="use")
+        reply = _event(EventType.TOOL_RESULT, 2, event_id="r", parent_id="a")
+        early = _event(EventType.ERROR, 0, event_id="e", tool_use_id="use")
+        for events in ([early, call, reply], [call, early, reply], [call, reply, replace(early, timestamp=None)]):
+            strict = correlate_tool_events(events, strict=True)
+            self.assertEqual(strict.outcome_calls, {})
+            self.assertEqual(list(strict.call_outcomes.values()), ["ambiguous_result"])
 
 
 if __name__ == "__main__":

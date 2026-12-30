@@ -768,8 +768,11 @@ The rows link a result or error to an earlier call by
 `parent_id` or a unique `tool_use_id`. A matching tool name alone never
 links events. `missing` means no valid link was found so far, including when
 the only result came before the call. `ambiguous` means multiple outcomes,
-conflicting IDs or duplicate IDs prevented a unique match. A conflicting
-link rules out even a separate match for the same call. A `tool_use_id`
+conflicting IDs or duplicate IDs prevented a unique match. When present on
+both events, session IDs, tenant IDs and tool names must agree. Recorded
+sequence numbers must be unique and the call's must precede the reply's.
+A conflicting link or a second reply, even one with an invalid time,
+rules out a separate match for the same call. A `tool_use_id`
 cannot override an explicit parent that names a different or unknown call.
 Health still checks `parent_id` separately, so a link by `tool_use_id` alone can
 appear alongside `unpaired_tool_call`. The flag leaves the status, reasons
