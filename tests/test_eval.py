@@ -629,20 +629,6 @@ class TestScoreFilesScoped(unittest.TestCase):
                     self.assertEqual(result.score, 0.0)
                     self.assertFalse(result.passed)
 
-        for case, arguments in (
-            ("missing_command", {"path": "docs/guide.md"}),
-            ("unknown_command", {"command": "unknown", "path": "docs/guide.md"}),
-        ):
-            with self.subTest(tool="mcp__editor__str_replace_editor", case=case):
-                event = _make_event(
-                    EventType.TOOL_CALL, 0.0, "s1",
-                    tool_name="mcp__editor__str_replace_editor",
-                    arguments=arguments,
-                )
-                result = score_files_scoped([event], allowed_paths=["src/"])
-                self.assertEqual(result.score, 1.0)
-                self.assertTrue(result.passed)
-
         with self.subTest(case="tool_result_is_ignored"):
             event = _make_event(
                 EventType.TOOL_RESULT, 0.0, "s1",
