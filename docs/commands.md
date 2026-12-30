@@ -1586,6 +1586,14 @@ Check `invocation` and `selection` separately. Running `pytest -q a.py`
 after `pytest a.py` changes the arguments but can retain the selection.
 A different target, an unsupported selector or a later edit warrants
 inspection. Literal pytest and unittest selections can be compared.
+For example, `python -m unittest discover -s tests -p test_cart.py`
+selects the same pattern with or without `-v`. Discovery comparisons
+require a known working directory and a literal start directory and pattern.
+Globs, substitutions and ambiguous commands can leave comparisons unknown.
+
+Output redirection and a following `| tail` do not change the runner's
+arguments. A multiline script can identify a single runner even when its
+exit code cannot establish that runner's outcome.
 The runner arguments alone cannot prove which tests ran on which revision.
 
 Remove `--dry-run --show` only after reviewing what would be sent and

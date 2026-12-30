@@ -19,7 +19,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .event_data import event_arguments, is_redacted
 from .models import TraceEvent
-from .session_paths import session_cwd
+from .session_paths import absolute_cwd, session_cwd
 from .shell_split import is_literal_word, simple_commands
 from .validation_commands import segment_label, strip_prefixes
 
@@ -75,7 +75,27 @@ def _name_target(word: str) -> str | None:
     return word
 
 
-def _parse(label: str, words: Sequence[str], directory: str) -> Selection | None:
+def _discovery(options: Sequence[str], directory: str) -> Selection | None:
+    """Compare literal discovery inputs. Never expand a pattern or walk a directory."""
+    if not absolute_cwd(directory) or not is_literal_word(directory):
+        return None
+    values: dict[str, str] = {}
+    arguments = iter(options)
+    for option in arguments:
+        if option in ("-q", "-v", "--quiet", "--verbose"):
+            continue
+        if option not in ("-s", "-p", "-t") or option in values:
+            return None
+        value = next(arguments, "")
+        if not is_literal_word(value):
+            return None
+        values[option] = value
+    if "-s" not in values or "-p" not in values:
+        return None
+    return Selection(directory, frozenset(), frozenset(values.items()))
+
+
+def _parse(label: str, words: Sequence[str], directory: str, *, compare_discovery: bool = False) -> Selection | None:
     """Read one runner command, or return None when any part is not understood."""
     words = strip_prefixes(words)
     # segment_label matched either ``pytest ...`` or ``python -m pytest ...``.
@@ -84,7 +104,8 @@ def _parse(label: str, words: Sequence[str], directory: str) -> Selection | None
     if label == "unittest" and rest[:1] == ["discover"]:
         rest = rest[1:]
         if any(not word.startswith("-") for word in rest):
-            return None
+            # Equality of discovery options is not a coverage rule for review.
+            return _discovery(rest, directory) if compare_discovery else None
     targets: set[str] = set()
     filters: set[tuple[str, str]] = set()
     index = 0
@@ -124,7 +145,7 @@ class SelectionReader:
         """Follow a resumed session into the directory it recorded."""
         self._here = session_cwd((event,)) or self._here
 
-    def read(self, event: TraceEvent, command: str) -> dict[str, Selection]:
+    def read(self, event: TraceEvent, command: str, *, compare_discovery: bool = False) -> dict[str, Selection]:
         """Return ``{runner label: selection}`` for the runs that are understood."""
         arguments = event_arguments(event)
         given = next((
@@ -139,8 +160,11 @@ class SelectionReader:
             )
         commands = simple_commands(command)
         found: dict[str, Selection | None] = {}
+        guarded_cd = False
         for words, separator in commands or ():
             if words[0] == "cd":
+                # For retry comparisons a failed cd must not look like a known cwd.
+                guarded_cd = compare_discovery
                 literal = len(words) == 2 and is_literal_word(words[1]) and separator in ("&&", ";", "\n", "")
                 if not literal or (directory is None and not words[1].startswith("/")):
                     directory = None
@@ -152,8 +176,12 @@ class SelectionReader:
             if label in RUNNERS:
                 # Two runs of one runner in a call share a single outcome.
                 found[label] = (
-                    None if label in found or directory is None else _parse(label, words, directory)
+                    None if label in found or directory is None
+                    else _parse(label, words, directory, compare_discovery=compare_discovery)
                 )
+            if guarded_cd and separator != "&&":
+                # In "cd dir && prepare; test", test can run even if cd failed.
+                directory = None
         if given is None and (directory != start or (commands is None and re.search(r"\b(?:cd|pushd|popd)\b", command))):
             self._here = None
         if is_redacted(event) or event.data.get("input_truncated") or "PYTEST_ADDOPTS" in command or not isinstance(
