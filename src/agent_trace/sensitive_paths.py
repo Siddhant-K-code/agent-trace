@@ -35,19 +35,32 @@ CAPTURE_CONFIG_FOLDERS: list[str] = sorted({
 _FOLDER_PARTS = [folder.split("/") for folder in CAPTURE_CONFIG_FOLDERS]
 
 SENSITIVE_PATTERNS: list[str] = [
-    ".env", ".env.*", "*.env",
+    ".env", ".env.*", "*.env", ".envrc",
+    # A process's environment, as /proc/<pid>/environ, /proc/self/environ,
+    # /proc/thread-self/environ or a task's, such as
+    # /proc/<pid>/task/<tid>/environ: fnmatch's * also matches a /. A proc
+    # folder in a project, such as docs/proc/pid/environ, is not.
+    "proc/[0-9]*/environ", "proc/self/environ", "proc/self/task/*/environ",
+    "proc/thread-self/environ",
     "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
     "config/secrets*",
     "*.pem", "*.key", "*.p12", "*.pfx",
     "*.jks", "*.keystore",
     ".ssh/*", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
     ".gnupg/*",
-    ".aws/credentials", ".aws/config",
+    ".aws/credentials", ".aws/config", ".aws/sso/cache/*", ".aws/cli/cache/*",
+    # The Azure CLI's token caches and account profile. Its other files, and
+    # the .azure folder the Azure Developer CLI keeps in a project, are not.
+    ".azure/msal_token_cache.*", ".azure/service_principal_entries.*",
+    ".azure/accessTokens.json", ".azure/azureProfile.json",
     ".config/gcloud/*", "application_default_credentials.json",
     ".kube/config", ".docker/config.json",
-    ".netrc", ".npmrc", ".pypirc",
+    ".netrc", "_netrc", ".npmrc", ".pypirc",
+    ".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials",
     ".git-credentials", ".config/gh/hosts.yml",
+    ".pgpass", "pgpass.conf",
     ".vault-token", "*.tfstate", "*.tfstate.backup",
+    ".terraformrc", "terraform.rc", "credentials.tfrc.json",
     ".github/workflows/*",
     *CAPTURE_CONFIG_PATTERNS,
     "*.token", "*.password",

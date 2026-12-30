@@ -249,6 +249,23 @@ class TestCapture(RepoCase):
             {"path": ".env.local", "omitted": "sensitive"}, {"path": "deploy/prod.key", "omitted": "sensitive"},
         ])
 
+    def test_a_direnv_file_has_no_blob_as_a_dotenv_file_has_none(self):
+        self.write(".envrc", "export A=1\n")
+        self.write("svc/.envrc", "dotenv\n")
+        self.write("docs/envrc.md", "notes\n")
+        self.commit()
+        self.write(".envrc", "export A=2\n")
+        self.write("svc/.envrc", "dotenv .env.local\n")
+        self.write("docs/envrc.md", "more notes\n")
+        state = self.capture()
+        files = {entry.pop("path"): entry for entry in state["files"]}
+        self.assertEqual(files, {
+            ".envrc": {"omitted": "sensitive"}, "svc/.envrc": {"omitted": "sensitive"},
+            "docs/envrc.md": {"mode": "100644", "blob": self.git("hash-object", "docs/envrc.md")},
+        })
+        # Only the list leaves the blob out. The tree still holds the file.
+        self.assertEqual(state["tree"], self.commit_all_tree())
+
     def test_the_trace_directory_is_left_out(self):
         clean = self.capture()["tree"]
         self.write(".agent-traces/s1/events.ndjson", "{}\n")
