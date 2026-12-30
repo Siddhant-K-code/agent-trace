@@ -2618,7 +2618,8 @@ its comments follow a redirect only to the same scheme, host and port.
 agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|ocsf|aw-session|autofa|atif]
                     [--endpoint URL] [--header 'NAME: VALUE'] [--service-name NAME]
                     [--protocol http/json|http/protobuf] [--agent-id ID]
-                    [--include-subagents] [--anonymize] [--label pass|fail]
+                    [--include-subagents] [--anonymize] [--anonymize-config FILE | --relative-tags FILE]
+                    [--dry-run] [--label pass|fail]
                     [--label-from review] [--output FILE]
 agent-strace export --format eu-ai-act --all [--since DURATION_OR_DATE]
                     [--until DURATION_OR_DATE] [--output FILE]
@@ -2815,6 +2816,14 @@ that names it. The file holds the same text stdout gets. `--format otlp`,
 file, it prints one line such as `Error: cannot write out.json: No such file or
 directory` on stderr and exits 1. `--scores`, `--metrics` and `--backend` do
 not read `--output`.
+
+With `--anonymize` and the default `--format json`, use
+[`--relative-tags FILE`](security.md#number-repeated-identifiers) to replace
+matching identifiers with numbered tags within one local export. Give one
+JSON file explicitly. `--dry-run` prints only match and distinct value counts.
+The flag cannot be combined with another format, `--anonymize-config`,
+`--endpoint`, `--scores`, `--metrics` or `--backend`. Invalid rules stop
+the command before it writes the output file.
 
 `--format json` and `ndjson` write strict JSON. A number in an event that
 reads as NaN or infinity, such as `NaN` or `1e400`, is written as `null`, as

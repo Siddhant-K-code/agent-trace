@@ -162,6 +162,8 @@ from agent_trace import trace_tool, start_session, end_session
 
 Traces stay local by default in `.agent-traces/`, with secret redaction on ([security](docs/security.md)). Anonymous CLI telemetry is on after a [one-time notice](docs/telemetry.md#when-sending-starts) and off in CI and test environments. It never sends prompts, arguments, paths, repository data, or trace contents. Turn it off with `agent-strace telemetry disable` or `DO_NOT_TRACK=1`.
 
+Use [`export --anonymize --relative-tags`](docs/security.md#number-repeated-identifiers) to follow the same invoice or receipt across a prompt, tool result and recommendation in a local JSON export.
+
 [`agent-strace login`](docs/commands.md#login) saves a machine key for a collector you choose. [Opt in to automatic metadata uploads](docs/setup.md#upload-sessions-across-repositories) for new hook sessions across repositories at login or later with `agent-strace push on --all`. Use [`push`](docs/commands.md#push) to review and upload older recordings. `logout` removes the key.
 
 For a GitHub Agentic Workflows run, [`agent-strace import --grade-firewall aw_session.jsonl`](docs/gh-aw.md#grade-firewall-evidence-locally) checks token coverage and network denials locally without storing the trace or sending telemetry.
