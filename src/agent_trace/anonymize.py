@@ -31,10 +31,10 @@ from typing import Any, Callable, TextIO
 
 from .attribution import ATTRIBUTION_IDENTITY_FIELDS
 from .event_data import without_code_state
-from .models import TraceEvent, extra_fields
+from .models import EventType, TraceEvent, extra_fields, usable_time
 from .redact import redact_data
 from .relative_tags import RelativeTags, TagError
-from .store import TraceStore
+from .store import TraceStore, validate_session_id
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +469,21 @@ def anonymize_event(
         from .read_context import pop_content_digests, restore_content_digests
 
         data, saved = pop_content_digests(event.event_type, data)
-        data = _anonymize_value(redact_data(data), rules, result, tags)
+        data = redact_data(data)
+        fixed = {}
+        if (event.event_type == EventType.TOOL_CALL and isinstance(data, dict)
+                and "agent_trace_authorization" in data and usable_time(event.timestamp) is not None):
+            from .compliance_report import _recorded_authorization
+
+            authorization = _recorded_authorization(event)
+            if authorization and authorization[0] == "recorded_event":
+                # Work on the redacted copy. The rule ID is free text and
+                # still takes part in tagging in its original position.
+                record = data["agent_trace_authorization"]
+                fixed = {k: record.pop(k) for k in ("schema", "mode", "decision", "policy_sha256")}
+        data = _anonymize_value(data, rules, result, tags)
+        if fixed:
+            data["agent_trace_authorization"].update(_anonymize_value(fixed, rules, result))
         if saved:
             # Apply existing masks but keep digit rules from numbering parts
             # of valid evidence digests as if they were business identifiers.
@@ -530,9 +544,20 @@ def anonymize_meta(
                 markers[key] = marker
                 result.record(description)
     if tags:
-        # The export and each event carry this same session ID outside data.
+        # Only structural IDs skip tagging. Do not exempt arbitrary text or
+        # nested values under a malformed parent link.
+        links = {"session_id"}
+        for key in ("parent_session_id", "parent_event_id"):
+            value = meta.get(key)
+            if not isinstance(value, str) or not value:
+                break
+            try:
+                validate_session_id(value)
+            except ValueError:
+                break
+            links.add(key)
         meta = {
-            key: _anonymize_value(value, rules, result, None if key == "session_id" else tags)
+            key: _anonymize_value(value, rules, result, None if key in links else tags)
             for key, value in redact_data(meta).items()
         }
     else:

@@ -188,6 +188,51 @@ class TestRelativeTags(unittest.TestCase):
         data = json.loads(self.output.read_text())["events"][0]["data"]
         self.assertEqual(data, {"output_sha256": "<digest>", "result": "<INVOICE_1>"})
 
+    def test_broad_rules_preserve_authorization_and_parent_links(self):
+        from agent_trace.compliance_report import _recorded_authorization
+
+        self.store.create_session(SessionMeta(session_id="p55"))
+        self.meta = SessionMeta(session_id="demo999", parent_session_id="p55", parent_event_id="e88")
+        self.store.create_session(self.meta)
+        self.config.write_text(json.dumps([{"tag": "NUMBER", "pattern": "[0-9]+"}]))
+        policy = "sha256:" + "a1" * 32
+        record = {
+            "schema": "agent-strace-authorization/v1", "decision": "allowed", "mode": "pre_action",
+            "evaluated_at": 1, "policy_sha256": policy, "rule_id": "review-33",
+        }
+        self.record(EventType.TOOL_CALL, agent_trace_authorization=record, note="INV-44")
+        self.assertEqual(self.export("--anonymize", "--dry-run"),
+                         "Relative tag matches\t2\nDistinct values\t2\n")
+        self.export("--anonymize")
+        doc = json.loads(self.output.read_text())
+        self.assertEqual(doc["meta"]["parent_session_id"], "p55")
+        self.assertEqual(doc["meta"]["parent_event_id"], "e88")
+        event = TraceEvent.from_record(doc["events"][0])
+        self.assertEqual(_recorded_authorization(event), ("recorded_event", "allowed", policy))
+        self.assertEqual(event.data["agent_trace_authorization"]["rule_id"], "review-<NUMBER_1>")
+        self.assertEqual(event.data["note"], "INV-<NUMBER_2>")
+
+        Path(".agent-strace").mkdir()
+        Path(".agent-strace/anonymize.yaml").write_text(
+            'rules:\n  - pattern: "sha256:[a-f0-9]{64}"\n    replacement: "<digest>"\n'
+        )
+        self.export("--anonymize")
+        data = json.loads(self.output.read_text())["events"][0]["data"]
+        self.assertEqual(data["agent_trace_authorization"]["policy_sha256"], "<digest>")
+
+    def test_malformed_evidence_still_gets_tagged(self):
+        self.meta.parent_event_id = "see INV-44"
+        self.store.update_meta(self.meta)
+        self.record(EventType.TOOL_CALL, agent_trace_authorization={
+            "schema": "INV-44", "policy_sha256": "INV-44", "password": "private",
+        })
+        self.export("--anonymize")
+        doc = json.loads(self.output.read_text())
+        self.assertEqual(doc["meta"]["parent_event_id"], "see <INVOICE_1>")
+        self.assertEqual(doc["events"][0]["data"]["agent_trace_authorization"], {
+            "schema": "<INVOICE_1>", "policy_sha256": "<INVOICE_1>", "password": "[REDACTED:sensitive]",
+        })
+
     def test_output_cannot_overwrite_source_session_or_project_rules(self):
         self.record(EventType.USER_PROMPT, prompt="INV-77")
         source = self.store.base_dir / self.meta.session_id
