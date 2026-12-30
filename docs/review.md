@@ -566,21 +566,24 @@ plugin are listed.
 ### Network activity
 
 Scope lists the external hosts, remote MCP servers, outbound uploads, and
-exfiltration warnings observed in the linked sessions. Review never contacts
+high-severity alerts observed in the linked sessions. Review never contacts
 any remote host or reads the contents of uploaded files; it inspects recorded
-session events (plus local git remote configuration and a bounded `.mcp.json`
-in the session directory when resolving named remotes or MCP server URLs).
+session events (resolving named git remotes from `attribution.git_repo`,
+session `git remote add`/`set-url` commands, and the review checkout's remotes,
+omitting unknown remote names, and reading a bounded `.mcp.json` from the
+review checkout root when resolving MCP server URLs).
 
 ```text
-High-severity network alerts (warning only): read private_key then new host paste.evil.example via shell (1 call later, events e12 -> e13)
-Network hosts outside allowlist: paste.evil.example (shell)
+High-severity network alerts (warning only): read private_key then new host paste.example.net via shell (1 call later, events e12 -> e13)
+Network hosts outside allowlist: paste.example.net (shell)
 Network hosts (allowed): api.github.com (fetch), mcp.corp.example (mcp)
-Network uploads: paste.evil.example (file, sensitive: private_key, event e13)
+Network uploads: paste.example.net (file, sensitive: private_key, event e13)
 ```
 
-High-severity alerts print first when a session reads a sensitive file (such as
-a private key, `.env`, or credential store) and then contacts a previously
-unseen host within 10 tool calls. When `review.network.allow` is configured and
+High-severity alerts print first when a session reads or directly uploads a
+sensitive file (such as a private key, `.env`, or credential store) and
+contacts a previously unseen non-loopback host within 10 tool calls. When
+`review.network.allow` is configured and
 at least one host falls outside the allowlist, hosts split into
 `Network hosts outside allowlist` followed by `Network hosts (allowed)`.
 Without an allowlist, or when every host is allowed, `Network hosts` lists all
@@ -616,8 +619,7 @@ or detail, and never fails the review gate, even when high-severity alerts are
 present.
 
 To mark expected hosts, set `review.network.allow` in `.agent-strace.yaml` (see
-[Threshold](#threshold)). Quote wildcard patterns such as `"*.corp.example"` in
-YAML because an unquoted `*` starts a YAML alias:
+[Threshold](#threshold)):
 
 ```yaml
 review:
@@ -631,7 +633,7 @@ Detected:
 
 - fetch tool calls (such as `WebFetch`, `fetch`, and similar URL-taking tools)
 - remote MCP servers (HTTP, SSE, or WebSocket URLs recorded in session start or
-  MCP tool metadata, or in a bounded `.mcp.json` in the session directory)
+  MCP tool metadata, or in a bounded `.mcp.json` at the review checkout root)
 - shell network and upload commands: `curl`, `wget`, `http`, `nc`, `ssh`, `scp`,
   `rsync`, `gh api`, `gh gist create`, and non-origin `git push` or `git remote add`
 

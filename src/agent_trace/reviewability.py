@@ -1435,6 +1435,8 @@ def _with_network(
     finding: Finding,
     sessions: Sequence[_Session],
     allow_hosts: Sequence[str] = (),
+    *,
+    checkout: _Checkout | None = None,
 ) -> Finding:
     """Attach session network activity as ``facts["network"]`` (warning only).
 
@@ -1442,7 +1444,30 @@ def _with_network(
     """
     if not sessions:
         return finding
-    network = _analyse_network(sessions, allow=allow_hosts)
+    if checkout is not None:
+        network = _analyse_network(
+            sessions,
+            allow=allow_hosts,
+            checkout_root=checkout.root,
+            git_remotes=dict(checkout.remote_urls),
+        )
+    else:
+        loaded: list[_Checkout] = []
+
+        def _load() -> _Checkout:
+            if not loaded:
+                loaded.append(_checkout("."))
+            return loaded[0]
+
+        def _root() -> str:
+            return _load().root
+
+        def _remotes() -> dict[str, str]:
+            return dict(_load().remote_urls)
+
+        network = _analyse_network(
+            sessions, allow=allow_hosts, checkout_root=_root, git_remotes=_remotes,
+        )
     if network is None:
         return finding
     return replace(finding, facts={**finding.facts, "network": network})
@@ -2281,14 +2306,15 @@ class _TrackedDirectories:
 @dataclass(frozen=True)
 class _Checkout:
     """The repository the review runs in: its root, its remotes as
-    ``host/owner/repo``, ``(path, branch)`` of each worktree git lists, and
+    ``host/owner/repo``, ``(path, branch)`` of each worktree git lists,
     a function that returns each directory that holds a tracked file, from
-    the root."""
+    the root, and ``(name, url)`` of each configured remote."""
 
     root: str
     remotes: frozenset[str]
     worktrees: tuple[tuple[str, str | None], ...] = ()
     tracked: Callable[[], frozenset[str]] = frozenset
+    remote_urls: tuple[tuple[str, str], ...] = ()
 
 
 def _checkout(cwd: str | Path, *, tracked: bool = False) -> _Checkout:
@@ -2297,15 +2323,23 @@ def _checkout(cwd: str | Path, *, tracked: bool = False) -> _Checkout:
     root = (_git_output(["rev-parse", "--show-toplevel"], str(cwd)) or "").strip()
     raw = _git_output(["config", "--get-regexp", r"^remote\..*\.url$"], str(cwd)) or ""
     remotes = set()
+    remote_urls: dict[str, str] = {}
     for line in raw.splitlines():
         parts = line.split(None, 1)
-        identity = _remote_identity(parts[1]) if len(parts) == 2 else ""
+        if len(parts) != 2:
+            continue
+        key, url = parts
+        if key.startswith("remote.") and key.endswith(".url") and len(key) > 11:
+            remote_urls[key[7:-4]] = url.strip()
+        identity = _remote_identity(url)
         if identity:
             remotes.add(identity)
     worktrees = tuple(listed_worktrees(str(cwd))) if root else ()
     if root and tracked:
-        return _Checkout(root, frozenset(remotes), worktrees, _TrackedDirectories(root))
-    return _Checkout(root, frozenset(remotes), worktrees)
+        return _Checkout(
+            root, frozenset(remotes), worktrees, _TrackedDirectories(root), tuple(remote_urls.items()),
+        )
+    return _Checkout(root, frozenset(remotes), worktrees, remote_urls=tuple(remote_urls.items()))
 
 
 def _real(path: str) -> str:
@@ -2947,7 +2981,8 @@ def build_report(
     scope = _with_pr_files(scope, sessions, changed_files, linked, branch)
     scope = _with_dependencies(scope, sessions, changed_files)
     scope = _with_numeric(scope, sessions, threshold.numeric_paths)
-    scope = _with_network(scope, sessions, threshold.network_allow)
+    checkout = _checkout_for(changed_files, ".") if changed_files else None
+    scope = _with_network(scope, sessions, threshold.network_allow, checkout=checkout)
     findings = (
         _with_tickets(
             assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
@@ -2955,7 +2990,7 @@ def build_report(
         scope,
         assess_validation(
             sessions, ci, changed_files=changed_files, external=external,
-            root=_checkout_for(changed_files, ".").root if changed_files else "",
+            root=checkout.root if checkout is not None else "",
         ),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),

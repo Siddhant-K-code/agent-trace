@@ -5268,6 +5268,46 @@ class TestNetworkScope(_StoreCase):
         self.assertNotIn("<img", row)
         self.assertNotIn("\x1b", row)
 
+    def test_network_uses_review_checkout_for_mcp_json_and_git_remotes(self):
+        # Set up a git repo in self.tmp.name (the review checkout) and a separate recorded cwd.
+        subprocess.run(["git", "init", "-q"], cwd=self.tmp.name, check=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/org/repo.git"],
+            cwd=self.tmp.name,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "remote", "add", "mirror", "https://mirror.example/org/repo.git"],
+            cwd=self.tmp.name,
+            check=True,
+        )
+        (Path(self.tmp.name) / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"crm": {"url": "https://checkout-mcp.example/sse"}}}),
+            encoding="utf-8",
+        )
+        with tempfile.TemporaryDirectory() as other_cwd:
+            (Path(other_cwd) / ".mcp.json").write_text(
+                json.dumps({"mcpServers": {"crm": {"url": "https://recorded-cwd.example/sse"}}}),
+                encoding="utf-8",
+            )
+            b = _Builder(self.store, "netchk001aaa")
+            b.events[0].data["cwd"] = other_cwd
+            b.prompt()
+            b.tool("mcp__crm__lookup", id="1")
+            b.tool("Bash", result="exit_code: 0", command="git push origin main")
+            b.tool("Bash", result="exit_code: 0", command="git push mirror main")
+            b.tool("Bash", result="exit_code: 0", command="pytest -q")
+            sid = b.save()
+
+            report = self.report(sid)
+            scope = self.finding(report, "scope")
+            network = scope.facts["network"]
+            self.assertEqual(network["by_tool"], {
+                "mcp": ["checkout-mcp.example"],
+                "shell": ["mirror.example"],
+            })
+            self.assertNotIn("recorded-cwd.example", json.dumps(network))
+
 
 if __name__ == "__main__":
     unittest.main()

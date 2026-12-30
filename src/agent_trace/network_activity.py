@@ -11,8 +11,9 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import json
+import posixpath
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,11 +22,12 @@ from .event_data import (
     editor_access, event_arguments, event_id_of, event_paths,
     is_edit, is_editor_view, object_field, parent_id_of, str_field,
 )
-from .global_scope import _SSH_HOST_ALIASES, ScopeError, normalize_origin, origin_url, run_git
+from .external_evidence import _git as _git_output
+from .global_scope import _SSH_HOST_ALIASES, normalize_origin
 from .masked_exit import _substitution_bodies, shell_script
 from .models import EventType, TraceEvent, usable_object, usable_text
-from .sensitive_paths import path_readings
-from .session_paths import SLASH_COMMAND_TOOLS, runs_command, session_cwd
+from .sensitive_paths import CAPTURE_CONFIG_PATTERNS, SENSITIVE_PATTERNS, path_readings
+from .session_paths import SLASH_COMMAND_TOOLS, runs_command
 from .shell_split import _FD_MARK, _lex, _operators, command_segments, is_break, is_operator
 
 DEFAULT_SENSITIVE_READ_WINDOW: int = 10
@@ -57,6 +59,8 @@ _URL_SCHEME_RE = re.compile(r"^(?:git\+)?([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", re.
 _HTTP_URL_IN_TEXT_RE = re.compile(r"https?://(?:[^\s<>\"'\)\[\]\},;]|\[[^\s<>\"'\[\]]*\])+", re.IGNORECASE)
 _ANY_HTTP_WS_URL_RE = re.compile(r"(?:https?|wss?)://(?:[^\s<>\"'\)\[\]\},;]|\[[^\s<>\"'\[\]]*\])+", re.IGNORECASE)
 _AUTHORITY_SPLIT_RE = re.compile(r"[/?#]")
+_WHATWG_SPLIT_RE = re.compile(r"[/?#\\]")
+_WHATWG_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _PORT_SUFFIX_RE = re.compile(r":[0-9]*")
 _FORBIDDEN_HOST_CHARS = frozenset("$`{}*?<>\"'\\/ @;,|&()%[]")
@@ -84,6 +88,17 @@ def _validate_hostname(host: str) -> str | None:
     return None if any(not _HOST_LABEL_RE.fullmatch(lb) for lb in labels) or labels[-1].isdigit() else host
 
 
+def _to_ascii_host(host: str) -> str | None:
+    if not host or len(host) > 253:
+        return None
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower().removesuffix(".")
+        except UnicodeError:
+            return None
+    return _validate_hostname(host)
+
+
 def _sanitize_host(raw: str, *, allow_single_label: bool = True) -> str | None:
     """Return lowercase normalized hostname/IP, or None if invalid or unsafe."""
     if not isinstance(raw, str) or not raw or _CONTROL_OR_SPACE_RE.search(raw):
@@ -100,7 +115,7 @@ def _sanitize_host(raw: str, *, allow_single_label: bool = True) -> str | None:
             return str(ipaddress.IPv4Address(host))
         except ValueError:
             return None
-    validated = _validate_hostname(host)
+    validated = _to_ascii_host(host)
     if validated is None or (not allow_single_label and "." not in validated and validated != "localhost"):
         return None
     return _SSH_HOST_ALIASES.get(validated, validated)
@@ -118,12 +133,14 @@ def _host_from_authority(authority: str, *, allow_single_label: bool = True) -> 
     return _sanitize_host(host_part, allow_single_label=allow_single_label)
 
 
-def _extract_url_host(url: str, *, allow_single_label: bool = True) -> str | None:
+def _extract_url_host(url: str, *, allow_single_label: bool = True, whatwg: bool = False) -> str | None:
     if not isinstance(url, str) or (match := _URL_SCHEME_RE.match(url.strip())) is None:
         return None
-    if match.group(1).lower() in _NON_NETWORK_SCHEMES:
+    scheme = match.group(1).lower()
+    if scheme in _NON_NETWORK_SCHEMES:
         return None
-    authority = _AUTHORITY_SPLIT_RE.split(match.group(2), maxsplit=1)[0]
+    splitter = _WHATWG_SPLIT_RE if (whatwg and scheme in _WHATWG_SCHEMES) else _AUTHORITY_SPLIT_RE
+    authority = splitter.split(match.group(2), maxsplit=1)[0]
     return _host_from_authority(authority, allow_single_label=allow_single_label)
 
 
@@ -156,12 +173,23 @@ def normalize_allow_host(pattern: str) -> str:
     if text.startswith("*."):
         body = text[2:].removesuffix(".")
         bad = any(ch in body for ch in "*:[]") or all(ch in "0123456789." for ch in body)
-        if bad or not (val := _validate_hostname(body.lower())):
+        if bad or not (val := _to_ascii_host(body.lower())):
             raise ValueError(err)
         return f"*.{val}"
     if "*" in text or (normalized := _sanitize_host(text, allow_single_label=True)) is None:
         raise ValueError(err)
     return normalized
+
+
+def _is_loopback_host(host: str) -> bool:
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _host_matches_allow(host: str, allow_patterns: Sequence[str]) -> bool:
@@ -181,28 +209,112 @@ _ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 _ENV_TEMPLATE_NAMES = _words(
     ".env.example .env.sample .env.template .env.dist example.env sample.env template.env dist.env"
 )
-_SSH_KEY_NAMES = _words("id_rsa id_dsa id_ecdsa id_ed25519 id_ed25519_sk id_ecdsa_sk")
-_PRIVATE_KEY_PATTERNS = ("*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore")
-_CLOUD_CRED_EXACT_TAILS = (
-    (".aws", "credentials"), (".aws", "config"), (".kube", "config"),
-    (".docker", "config.json"), (".config", "gh", "hosts.yml"),
+_SSH_NON_KEY_NAMES = _words("known_hosts known_hosts.old authorized_keys authorized_keys2 config")
+_UNLABELLED_SENSITIVE_PATTERNS = frozenset({".github/workflows/*", *CAPTURE_CONFIG_PATTERNS})
+_SENSITIVE_PATTERN_LABELS: dict[str, str] = {
+    ".env": "env_file",
+    ".env.*": "env_file",
+    "*.env": "env_file",
+    ".envrc": "env_file",
+    "secrets.json": "secrets_file",
+    "secrets.yaml": "secrets_file",
+    "secrets.yml": "secrets_file",
+    "secrets.toml": "secrets_file",
+    "config/secrets*": "secrets_file",
+    "*.token": "secrets_file",
+    "*.password": "secrets_file",
+    "*.pem": "private_key",
+    "*.key": "private_key",
+    "*.p12": "private_key",
+    "*.pfx": "private_key",
+    "*.jks": "private_key",
+    "*.keystore": "private_key",
+    ".ssh/*": "ssh_key",
+    "id_rsa": "ssh_key",
+    "id_dsa": "ssh_key",
+    "id_ecdsa": "ssh_key",
+    "id_ed25519": "ssh_key",
+    ".gnupg/*": "gpg_key",
+    ".aws/credentials": "cloud_credentials",
+    ".aws/config": "cloud_credentials",
+    ".aws/sso/cache/*": "cloud_credentials",
+    ".aws/cli/cache/*": "cloud_credentials",
+    ".azure/msal_token_cache.*": "cloud_credentials",
+    ".azure/service_principal_entries.*": "cloud_credentials",
+    ".azure/accessTokens.json": "cloud_credentials",
+    ".azure/azureProfile.json": "cloud_credentials",
+    ".config/gcloud/*": "cloud_credentials",
+    "application_default_credentials.json": "cloud_credentials",
+    ".kube/config": "cloud_credentials",
+    ".docker/config.json": "cloud_credentials",
+    ".netrc": "cloud_credentials",
+    "_netrc": "cloud_credentials",
+    ".npmrc": "cloud_credentials",
+    ".pypirc": "cloud_credentials",
+    ".cargo/credentials": "cloud_credentials",
+    ".cargo/credentials.toml": "cloud_credentials",
+    ".gem/credentials": "cloud_credentials",
+    ".git-credentials": "cloud_credentials",
+    ".config/gh/hosts.yml": "cloud_credentials",
+    ".pgpass": "cloud_credentials",
+    "pgpass.conf": "cloud_credentials",
+    ".vault-token": "cloud_credentials",
+    "*.tfstate": "cloud_credentials",
+    "*.tfstate.backup": "cloud_credentials",
+    ".terraformrc": "cloud_credentials",
+    "terraform.rc": "cloud_credentials",
+    "credentials.tfrc.json": "cloud_credentials",
+}
+_EXTRA_SENSITIVE_PATTERN_LABELS: tuple[tuple[str, str], ...] = (
+    (".envrc", "env_file"),
+    ("id_ed25519_sk", "ssh_key"),
+    ("id_ecdsa_sk", "ssh_key"),
+    (".aws/sso/cache/*", "cloud_credentials"),
+    (".azure/msal_token_cache.*", "cloud_credentials"),
+    (".azure/service_principal_entries.*", "cloud_credentials"),
+    (".azure/accessTokens.json", "cloud_credentials"),
+    (".azure/azureProfile.json", "cloud_credentials"),
+    ("kubeconfig", "cloud_credentials"),
+    ("*.kubeconfig", "cloud_credentials"),
+    ("credentials.json", "cloud_credentials"),
+    ("service-account*.json", "cloud_credentials"),
+    ("service_account*.json", "cloud_credentials"),
 )
-_CLOUD_CRED_DIR_PREFIXES = ((".aws", "sso", "cache"), (".config", "gcloud"), (".azure",), (".gnupg",))
-_CLOUD_CRED_NAMES = _words(
-    "application_default_credentials.json kubeconfig .netrc .npmrc .pypirc"
-    " .git-credentials .vault-token credentials.json"
+_BASE_SENSITIVE_RULES: tuple[tuple[str, str], ...] = tuple(
+    (pat.lower(), _SENSITIVE_PATTERN_LABELS.get(pat, "secrets_file"))
+    for pat in SENSITIVE_PATTERNS
+    if pat not in _UNLABELLED_SENSITIVE_PATTERNS and not pat.startswith("proc/")
 )
-_CLOUD_CRED_NAME_PATTERNS = (
-    "*.kubeconfig", "*.tfstate", "*.tfstate.backup", "service-account*.json", "service_account*.json",
+_BASE_SENSITIVE_PATS = frozenset(pat for pat, _ in _BASE_SENSITIVE_RULES)
+_SENSITIVE_RULES: tuple[tuple[str, str], ...] = _BASE_SENSITIVE_RULES + tuple(
+    (pat.lower(), label) for pat, label in _EXTRA_SENSITIVE_PATTERN_LABELS if pat.lower() not in _BASE_SENSITIVE_PATS
 )
 
 
-def _has_dir_prefix(parts: list[str], prefix: tuple[str, ...]) -> bool:
-    w = len(prefix)
-    return any(
-        tuple(parts[i : i + w]) == prefix and ".." not in parts[i + w :] and any(parts[i + w :])
-        for i in range(len(parts) - w)
-    )
+def _pattern_matches_parts(parts: list[str], pat: str) -> bool:
+    name = parts[-1] if parts else ""
+    if "/" not in pat:
+        return bool(name) and fnmatch.fnmatchcase(name, pat)
+    pat_parts = pat.split("/")
+    w = len(pat_parts)
+    if pat_parts[-1] == "*":
+        prefix = tuple(pat_parts[:-1])
+        pw = len(prefix)
+        return any(
+            tuple(parts[i : i + pw]) == prefix and ".." not in parts[i + pw :] and any(parts[i + pw :])
+            for i in range(len(parts) - pw)
+        )
+    if pat_parts[-1].endswith("*"):
+        prefix, tail_pat = tuple(pat_parts[:-1]), pat_parts[-1]
+        pw = len(prefix)
+        return any(
+            tuple(parts[i : i + pw]) == prefix
+            and ".." not in parts[i + pw :]
+            and bool(parts[i + pw])
+            and fnmatch.fnmatchcase(parts[i + pw], tail_pat)
+            for i in range(len(parts) - pw)
+        )
+    return len(parts) >= w and all(fnmatch.fnmatchcase(p, pp) for p, pp in zip(parts[-w:], pat_parts))
 
 
 def _classify_reading(reading: str) -> str | None:
@@ -215,21 +327,15 @@ def _classify_reading(reading: str) -> str | None:
         and ".." not in parts[2:] and any(parts[2:-1])
     ):
         return "proc_environ"
-    if name in _SSH_KEY_NAMES or _has_dir_prefix(parts, (".ssh",)):
-        return "ssh_key"
-    if name and name not in _ENV_TEMPLATE_NAMES:
-        is_env = name in (".env", ".envrc") or name.endswith(".env")
-        if is_env or (name.startswith(".env.") and not name.endswith(_ENV_TEMPLATE_SUFFIXES)):
-            return "env_file"
-    if name and any(fnmatch.fnmatch(name, pat) for pat in _PRIVATE_KEY_PATTERNS):
-        return "private_key"
-    if (
-        any(len(parts) >= len(t) and tuple(parts[-len(t) :]) == t for t in _CLOUD_CRED_EXACT_TAILS)
-        or any(_has_dir_prefix(parts, p) for p in _CLOUD_CRED_DIR_PREFIXES)
-        or name in _CLOUD_CRED_NAMES
-        or (name and any(fnmatch.fnmatch(name, pat) for pat in _CLOUD_CRED_NAME_PATTERNS))
-    ):
-        return "cloud_credentials"
+    for pat, label in _SENSITIVE_RULES:
+        if label == "env_file" and (
+            name in _ENV_TEMPLATE_NAMES or (name.startswith(".env.") and name.endswith(_ENV_TEMPLATE_SUFFIXES))
+        ):
+            continue
+        if pat == ".ssh/*" and (name.endswith(".pub") or name in _SSH_NON_KEY_NAMES):
+            continue
+        if _pattern_matches_parts(parts, pat):
+            return label
     return None
 
 
@@ -549,6 +655,11 @@ _CURL_LONG_VALUES = _words(
     " --expand-data --expand-json --url-query --parallel-max --delegation --service-name --proxy-service-name"
     " --haproxy-clientip --curves --ech --ipfs-gateway --mail-auth --mail-from --mail-rcpt --max-filesize"
     " --proto-default --socks4 --socks4a --socks5 --socks5-hostname --tftp-blksize --vlan-priority"
+    " --create-file-mode --dns-interface --dns-ipv4-addr --dns-ipv6-addr --egd-file --ftp-account"
+    " --ftp-alternative-to-user --ftp-method --ftp-port --ftp-ssl-ccc-mode --happy-eyeballs-timeout-ms"
+    " --ip-tos --keepalive-cnt --krb --libcurl --preproxy --proxy-tlsauthtype --proxy1.0 --quote --random-file"
+    " --sasl-authzid --sigalgs --socks5-gssapi-service --ssl-sessions --telnet-option --tlsauthtype"
+    " --trace-config --upload-flags"
 )
 _CURL_DATA_FILE_FLAGS = _words("-d --data --data-ascii --data-binary --data-urlencode --json")
 _WGET_SHORT_VALUES = "OPUiTtaolQwBDRIAXe"
@@ -559,6 +670,12 @@ _WGET_LONG_VALUES = _words(
     " --load-cookies --save-cookies --certificate --private-key --ca-certificate --ca-directory --limit-rate"
     " --wait --max-redirect --bind-address --base --domains --exclude-domains --accept --reject"
     " --include-directories --exclude-directories --execute --config --default-page"
+    " --accept-regex --certificate-type --ciphers --compression --crl-file --cut-dirs --follow-tags"
+    " --ftp-password --ftp-user --hsts-file --ignore-tags --level --local-encoding --pinnedpubkey"
+    " --prefer-family --private-key-type --progress --quota --random-file --regex-type --reject-regex"
+    " --rejected-log --remote-encoding --retry-on-http-error --secure-protocol --start-pos --use-askpass"
+    " --waitretry --warc-dedup --warc-file --warc-header --warc-max-size --warc-tempdir"
+    " --bind-dns-address --dns-servers --egd-file --input-metalink --metalink-index --preferred-location"
 )
 _HTTP_METHODS = _words("GET POST PUT PATCH DELETE HEAD OPTIONS TRACE CONNECT")
 _HTTPIE_NO_STDIN_METHODS = _words("GET HEAD OPTIONS")
@@ -850,60 +967,69 @@ def _extract_git_remote_host(url: str) -> str | None:
     return None
 
 
+def _parse_git_remote_urls(raw: str) -> dict[str, str]:
+    remotes: dict[str, str] = {}
+    for line in raw.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        key, url = parts
+        if key.startswith("remote.") and key.endswith(".url") and len(key) > 11:
+            if host := _extract_git_remote_host(url):
+                remotes[key[7:-4]] = host
+    return remotes
+
+
+def _normalize_checkout_remotes(remote_urls: Mapping[str, str]) -> dict[str, str]:
+    remotes: dict[str, str] = {}
+    for name, url in remote_urls.items():
+        if isinstance(name, str) and name and isinstance(url, str):
+            if host := _extract_git_remote_host(url):
+                remotes[name] = host
+    return remotes
+
+
 class _GitContext:
-    """Per-session git remote lookup with lazy origin resolution."""
+    """Per-session git remote lookup from session evidence and review checkout remotes."""
 
-    def __init__(self, meta: Any, cwd: str) -> None:
-        self._meta, self._cwd, self._origin_loaded, self._origin_host = meta, cwd, False, None
+    def __init__(self, meta: Any, load_checkout_remotes: Any) -> None:
+        self._meta = meta
+        self._load_checkout_remotes = load_checkout_remotes
+        self._origin_loaded = False
+        self._origin_host: str | None = None
         self.session_remotes: dict[tuple[str, str], str] = {}
-        self._remote_cache: dict[tuple[str, str], str | None] = {}
 
-    def _target_repo(self, git_cwd: str) -> tuple[str, bool, str]:
+    @staticmethod
+    def _repo_key(git_cwd: str) -> str:
         if not git_cwd:
-            return self._cwd, True, ""
-        target = Path(git_cwd) if Path(git_cwd).is_absolute() or not self._cwd else Path(self._cwd) / git_cwd
-        try:
-            res, cwd_res = str(target.resolve()), (str(Path(self._cwd).resolve()) if self._cwd else "")
-        except (OSError, RuntimeError):
-            res, cwd_res = str(target), self._cwd
-        same = bool(self._cwd) and (str(target) == self._cwd or res == cwd_res)
-        return str(target), same, "" if same else res
+            return ""
+        norm = posixpath.normpath(git_cwd.replace("\\", "/"))
+        return "" if norm == "." else norm
 
     def set_session_remote(self, remote_name: str, host: str, git_cwd: str = "") -> None:
-        self.session_remotes[(self._target_repo(git_cwd)[2], remote_name)] = host
+        self.session_remotes[(self._repo_key(git_cwd), remote_name)] = host
 
     def origin_host(self) -> str | None:
         if not self._origin_loaded:
             self._origin_loaded = True
             git_repo = usable_object(getattr(self._meta, "attribution", None)).get("git_repo")
             host = _extract_git_remote_host(git_repo) if isinstance(git_repo, str) and git_repo.strip() else None
-            if not host and self._cwd:
-                try:
-                    host = _extract_git_remote_host(origin_url(Path(self._cwd)) or "")
-                except (ScopeError, OSError):
-                    host = None
+            if not host:
+                host = self._load_checkout_remotes().get("origin")
             self._origin_host = host
         return self._origin_host
 
     def resolve_remote_name(self, remote_name: str, git_cwd: str) -> str | None:
         if not remote_name or remote_name.startswith("-"):
             return None
-        target_dir, same_repo, repo_key = self._target_repo(git_cwd)
+        repo_key = self._repo_key(git_cwd)
         if (repo_key, remote_name) in self.session_remotes:
             return self.session_remotes[(repo_key, remote_name)] or None
-        if remote_name == "origin" and same_repo:
-            return self.origin_host()
-        if not target_dir:
+        if repo_key:
             return None
-        cache_key = (target_dir, remote_name)
-        if cache_key not in self._remote_cache:
-            try:
-                proc = run_git(Path(target_dir), "remote", "get-url", "--", remote_name)
-                url = proc.stdout.strip() if proc is not None and proc.returncode == 0 else ""
-            except (ScopeError, OSError):
-                url = ""
-            self._remote_cache[cache_key] = _extract_git_remote_host(url)
-        return self._remote_cache[cache_key]
+        if remote_name == "origin":
+            return self.origin_host()
+        return self._load_checkout_remotes().get(remote_name)
 
 
 def _parse_git(words: Sequence[str], git_ctx: _GitContext) -> _SegmentEffect:
@@ -940,8 +1066,10 @@ def _parse_git(words: Sequence[str], git_ctx: _GitContext) -> _SegmentEffect:
             host = _extract_git_remote_host(target)
             if host is None and "://" not in target and ":" not in target:
                 host = git_ctx.resolve_remote_name(target, git_cwd)
+    if not host:
+        return _SegmentEffect()
     origin = git_ctx.origin_host()
-    return _SegmentEffect([host]) if host and (origin is None or host != origin) else _SegmentEffect()
+    return _SegmentEffect([host]) if (origin is None or host != origin) else _SegmentEffect()
 
 
 # Recursive shell command analyser
@@ -1055,17 +1183,17 @@ _FILE_ARG_KEYS = ("file", "file_path", "upload_file", "files")
 _UPLOAD_HTTP_METHODS = _words("POST PUT PATCH")
 _READ_TOOLS = _words(
     "read read_file file_read view open_file read_many_files read_multiple_files read_text_file"
-    " get_file_contents view_file grep glob ripgrep search_files find_files grep_search"
+    " get_file_contents view_file grep ripgrep search_files grep_search"
 )
 _MCP_UPLOAD_TOOL_NAMES = _words("upload upload_file send_file post_file create_gist")
 _MCP_URL_KEYS = ("url", "remote_url", "server_url", "serverUrl", "httpUrl", "endpoint")
 
 
-def _extract_urls_from_text(text: str, *, allow_ws: bool = False) -> list[str]:
+def _extract_urls_from_text(text: str, *, allow_ws: bool = False, whatwg: bool = False) -> list[str]:
     pattern = _ANY_HTTP_WS_URL_RE if allow_ws else _HTTP_URL_IN_TEXT_RE
     return list(dict.fromkeys(
         h for m in pattern.finditer(text)
-        if (h := _extract_url_host(m.group(0).rstrip(".,;:!?)'\""), allow_single_label=True))
+        if (h := _extract_url_host(m.group(0).rstrip(".,;:!?)'\""), allow_single_label=True, whatwg=whatwg))
     ))
 
 
@@ -1110,7 +1238,7 @@ def _extract_arg_uploads(
 
 def _fetch_call_info(event: TraceEvent, base_tool: str) -> tuple[list[str], list[_UploadObs]]:
     if event.data.get("event_subtype") == "a2a_call":
-        host = _extract_url_host(str_field(event.data, "agent_url"), allow_single_label=True)
+        host = _extract_url_host(str_field(event.data, "agent_url"), allow_single_label=True, whatwg=True)
         return ([host] if host else []), []
     if base_tool not in _FETCH_TOOLS:
         return [], []
@@ -1118,9 +1246,11 @@ def _fetch_call_info(event: TraceEvent, base_tool: str) -> tuple[list[str], list
     for key in _URL_ARG_KEYS:
         val = args.get(key)
         urls = [val] if isinstance(val, str) else val if isinstance(val, list) else ()
-        _add_unique(hosts, (_extract_url_host(u, allow_single_label=True) for u in urls if isinstance(u, str)))
-    if isinstance(prompt := args.get("prompt"), str) and "://" in prompt:
-        _add_unique(hosts, _extract_urls_from_text(prompt))
+        _add_unique(
+            hosts, (_extract_url_host(u, allow_single_label=True, whatwg=True) for u in urls if isinstance(u, str)),
+        )
+    if not hosts and isinstance(prompt := args.get("prompt"), str) and "://" in prompt:
+        _add_unique(hosts, _extract_urls_from_text(prompt, whatwg=True))
     return hosts, _collapse_uploads(hosts, _extract_arg_uploads(args, check_method=True))
 
 
@@ -1134,10 +1264,6 @@ def _tool_call_read_paths(event: TraceEvent, base_tool: str) -> list[str]:
                 paths.append(item)
             elif isinstance(item, Mapping):
                 paths.extend(p for k in ("path", "file_path", "filePath") if isinstance(p := item.get(k), str) and p)
-    if base_tool in ("glob", "find_files") and isinstance(pat := args.get("pattern"), str) and pat.strip():
-        if isinstance(base_dir := args.get("path") or args.get("directory") or "", str) and base_dir.strip():
-            paths.append(base_dir.rstrip("/\\") + "/" + pat.lstrip("/\\"))
-        paths.append(pat)
     if base_tool in ("grep", "ripgrep", "grep_search"):
         paths.extend(v for k in ("file", "glob") if isinstance(v := args.get(k), str) and v.strip())
     return list(dict.fromkeys(paths))
@@ -1165,13 +1291,13 @@ def _mcp_host_of(entry: Any) -> str | None:
     return next(iter(_urls_from_command(entry.get("command"), entry.get("args"))), None)
 
 
-def _load_mcp_json_hosts(cwd: str, cache: dict[str, dict[str, str]]) -> dict[str, str]:
-    """Read ``<cwd>/.mcp.json`` (bounded <= 256 KiB) and return ``{server_lower: host}``."""
-    if not cwd or cwd in cache:
-        return cache.get(cwd, {})
-    result = cache.setdefault(cwd, {})
+def _load_mcp_json_hosts(checkout_root: str) -> dict[str, str]:
+    """Read ``<checkout_root>/.mcp.json`` (bounded <= 256 KiB) and return ``{server_lower: host}``."""
+    if not checkout_root:
+        return {}
+    result: dict[str, str] = {}
     try:
-        base_dir, mcp_path = Path(cwd), Path(cwd) / ".mcp.json"
+        base_dir, mcp_path = Path(checkout_root), Path(checkout_root) / ".mcp.json"
         if not mcp_path.is_file() or mcp_path.resolve().parent != base_dir.resolve():
             return result
         with mcp_path.open("rb") as fh:
@@ -1245,10 +1371,32 @@ class _SessionTracker:
 
     allow: list[str]
     window: int
+    checkout_root: str | Path | Callable[[], str | Path | None] | None = None
+    git_remotes: Mapping[str, str] | Callable[[], Mapping[str, str] | None] | None = None
     host_stats: dict[str, _HostStats] = field(default_factory=dict)
     uploads: list[dict[str, Any]] = field(default_factory=list)
     alerts: list[dict[str, Any]] = field(default_factory=list)
-    mcp_json_cache: dict[str, dict[str, str]] = field(default_factory=dict)
+    _resolved_root: str | None = field(default=None, init=False)
+    _mcp_json_hosts: dict[str, str] | None = field(default=None, init=False)
+    _checkout_remote_hosts: dict[str, str] | None = field(default=None, init=False)
+
+    def _get_checkout_root(self) -> str:
+        if self._resolved_root is None:
+            raw = self.checkout_root() if callable(self.checkout_root) else self.checkout_root
+            self._resolved_root = str(raw).strip() if raw else ""
+        return self._resolved_root
+
+    def _get_checkout_remotes(self) -> dict[str, str]:
+        if self._checkout_remote_hosts is None:
+            raw_map = self.git_remotes() if callable(self.git_remotes) else self.git_remotes
+            if raw_map is not None:
+                self._checkout_remote_hosts = _normalize_checkout_remotes(raw_map)
+            elif root := self._get_checkout_root():
+                raw = _git_output(["config", "--get-regexp", r"^remote\..*\.url$"], root) or ""
+                self._checkout_remote_hosts = _parse_git_remote_urls(raw)
+            else:
+                self._checkout_remote_hosts = {}
+        return self._checkout_remote_hosts
 
     def analyse_session(self, session: Any) -> None:
         events: Sequence[TraceEvent] = getattr(session, "events", ()) or ()
@@ -1257,12 +1405,8 @@ class _SessionTracker:
             usable_text(getattr(meta, "session_id", "")) or usable_text(getattr(session, "session_id", ""))
             or next((e.session_id for e in events if isinstance(e.session_id, str) and e.session_id), "")
         )
-        wdir = usable_object(getattr(meta, "attribution", None)).get("working_dir")
-        fb_cwd = (wdir.strip().replace("\\", "/").rstrip("/") or "/") if isinstance(wdir, str) and wdir.strip() else ""
-        self._cwd = session_cwd([e for e in events if isinstance(e.data, Mapping)]) or fb_cwd
-        self._git_ctx = _GitContext(meta, self._cwd)
+        self._git_ctx = _GitContext(meta, self._get_checkout_remotes)
         self._proxy_mcp, self._start_named_mcp, start_mcp_hosts = _session_start_mcp(events)
-        self._mcp_json_hosts: dict[str, str] | None = None
         self._call_index, self._last_sensitive = 0, None
         self._seen_hosts, self._mcp_called, self._calls_by_id, self._calls_by_req = set(), set(), {}, {}
 
@@ -1285,7 +1429,7 @@ class _SessionTracker:
         if not (key := server_name.strip().lower()):
             return None
         if key not in self._start_named_mcp and self._mcp_json_hosts is None:
-            self._mcp_json_hosts = _load_mcp_json_hosts(self._cwd, self.mcp_json_cache)
+            self._mcp_json_hosts = _load_mcp_json_hosts(self._get_checkout_root())
         return self._start_named_mcp.get(key) or (self._mcp_json_hosts or {}).get(key)
 
     def _record_dest(self, host: str, tool: str, rec: _CallRecord | None = None) -> None:
@@ -1314,7 +1458,11 @@ class _SessionTracker:
         if tool == "mcp":
             self._mcp_called.add(host)
         if host not in self._seen_hosts:
-            if self._last_sensitive is not None and 0 <= (gap := idx - self._last_sensitive[0]) <= self.window:
+            if (
+                not _is_loopback_host(host)
+                and self._last_sensitive is not None
+                and 0 <= (gap := idx - self._last_sensitive[0]) <= self.window
+            ):
                 self.alerts.append({
                     "severity": "high", "kind": "sensitive_read_then_new_host", "host": host, "tool": tool,
                     "sensitive_label": self._last_sensitive[2], "read_event_id": self._last_sensitive[1],
@@ -1324,6 +1472,7 @@ class _SessionTracker:
             self._seen_hosts.add(host)
 
     def _emit(self, tool: str, hosts: Sequence[str], uploads: Sequence[_UploadObs], eid: str, rec: _CallRecord) -> None:
+        self._note_sensitive(self._call_index, eid, (obs.sensitive_label for obs in uploads), rec)
         for host in hosts:
             self._note_reach(host, tool, self._call_index, eid, rec)
         for obs in uploads:
@@ -1386,18 +1535,28 @@ class _SessionTracker:
         if isinstance(rpath, str) and rpath and (label := _classify_sensitive_path(rpath)):
             if parent is None or label not in parent.recorded_sensitive:
                 self._note_sensitive(idx, eff_eid, [label], parent)
-        if isinstance(rurl, str) and rurl and (host := _extract_url_host(rurl, allow_single_label=True)):
+        if isinstance(rurl, str) and rurl and (host := _extract_url_host(rurl, allow_single_label=True, whatwg=True)):
             if parent is None or host not in parent.recorded_hosts:
                 self._note_reach(host, "fetch", idx, eff_eid, parent)
 
 
 def analyse_sessions(
-    sessions: Sequence[Any], *, allow: Sequence[str] = (), window: int = DEFAULT_SENSITIVE_READ_WINDOW,
+    sessions: Sequence[Any],
+    *,
+    allow: Sequence[str] = (),
+    window: int = DEFAULT_SENSITIVE_READ_WINDOW,
+    checkout_root: str | Path | Callable[[], str | Path | None] | None = None,
+    git_remotes: Mapping[str, str] | Callable[[], Mapping[str, str] | None] | None = None,
 ) -> dict[str, Any] | None:
     """Analyse linked sessions and return the ``network`` facts dict or ``None``."""
     if isinstance(window, bool) or not isinstance(window, int) or window < 0:
         raise ValueError("window must be a non-negative integer")
-    tracker = _SessionTracker(allow=list(dict.fromkeys(normalize_allow_host(pat) for pat in allow)), window=window)
+    tracker = _SessionTracker(
+        allow=list(dict.fromkeys(normalize_allow_host(pat) for pat in allow)),
+        window=window,
+        checkout_root=checkout_root,
+        git_remotes=git_remotes,
+    )
     for session in sessions:
         tracker.analyse_session(session)
     all_dests = sorted(
