@@ -18,6 +18,8 @@ from typing import Any, Sequence, TextIO
 
 from .agent_transcript_import import TRANSCRIPT_START_MODES
 from .backfill import hook_agent_names
+from .amp_import import IMPORT_MODE as AMP_MODE
+from .amp_import import PROVIDER as AMP_PROVIDER
 from .claude_action_import import IMPORT_MODE as CLAUDE_ACTION_MODE
 from .claude_action_import import SOURCE as CLAUDE_ACTION_PROVIDER
 from .disclosure import count_redacted_events
@@ -76,7 +78,7 @@ REDACTION_MIXED = "mixed"
 REDACTION_NOT_RECORDED = "not_recorded"
 _RECORDED_REDACTION_MODES = (REDACTION_ON, REDACTION_OFF)
 # Importer session_start modes that record the redaction mode they applied.
-_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE, CLAUDE_ACTION_MODE}
+_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE, CLAUDE_ACTION_MODE, AMP_MODE}
 _REDACTION_LABELS = {
     REDACTION_ON: "on (recorded at session start)",
     REDACTION_OFF: "off (recorded at session start)",
@@ -99,6 +101,7 @@ _SOURCE_LABELS = {
     "hook_metadata": "hook metadata",
     "checkpoint_import": "Entire checkpoint import",
     "action_output_import": "Claude Code Action output import",
+    "thread_export_import": "Amp thread export import",
 }
 _HOOK_CONFIG_LABELS = {
     CHANGED: "the hook settings changed",
@@ -229,7 +232,13 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
     Code Action reader wrote gets the ``claude-code-action`` entry. Their
     known gaps make the session ``partial`` at best, so the marker can only
     lower a status.
+
+    An Amp thread import gets the ``amp-export`` entry even when hooks wrote
+    to the session too: the plugin resumes an imported thread under the same
+    session ID, and the imported part keeps its gaps.
     """
+    if any(_is_import_start(event, AMP_MODE) for event in events):
+        return ProviderEvidence(AMP_PROVIDER, "thread_export_import")
     providers = sorted({_AGENT_PROVIDER[name] for name in hook_agent_names(list(events))})
     if len(providers) > 1:
         return ProviderEvidence(conflicting=tuple(providers))

@@ -183,7 +183,7 @@ MODIFIED_FILES_DATA_EVENT_TYPES = frozenset({EventType.FILE_WRITE, EventType.TOO
 def _modified_files(events: list[TraceEvent]) -> list[str]:
     files: list[str] = []
     seen: set[str] = set()
-    write_tools = {"write", "edit", "multiedit", "write_file", "edit_file", "replace"}
+    write_tools = {"write", "edit", "multiedit", "write_file", "edit_file", "create_file", "replace"}
     for ev in events:
         path = ""
         if ev.event_type == EventType.FILE_WRITE:

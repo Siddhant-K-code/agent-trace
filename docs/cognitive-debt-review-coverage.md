@@ -47,7 +47,7 @@ states. The unreviewed ratio is `null` when review state is unknown.
 
 A write is a `file_write` event or a tool call that `watch` treats as an edit
 (see [Paths and edits](commands.md#watch)). An MCP tool whose name ends in
-`apply_patch`, `edit_file`, `file_edit`, `search_replace`,
+`apply_patch`, `create_file`, `edit_file`, `file_edit`, `search_replace`,
 `str_replace_editor`, `str_replace_based_edit_tool`, `write_file` or
 `write_to_file`, such as `mcp__filesystem__write_file`, is also a write. These
 are not counted:

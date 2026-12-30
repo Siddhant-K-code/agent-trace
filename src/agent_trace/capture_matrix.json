@@ -293,6 +293,51 @@
         "On pull requests, the run's .claude/ settings come from the base branch.",
         "Not yet checked in a live run: whether the job also leaves Claude Code's native transcript under ~/.claude/projects/, and agent-strace hooks passed through the Action's settings input."
       ]
+    },
+    {
+      "id": "amp-export",
+      "name": "Amp thread export",
+      "capture_method": "thread_export_import",
+      "setup_command": "agent-strace import FILE",
+      "config_location": "The file `amp threads export THREAD_ID` prints",
+      "rollback": "Nothing to roll back: agent-strace reads the exported file and changes nothing in Amp. Delete the session's directory in the trace store to remove an import.",
+      "verification_status": "unverified",
+      "tested_version": null,
+      "last_verified": null,
+      "fixture_test_reference": null,
+      "coverage_status": "partial",
+      "captured_signals": [
+        "Thread ID, working directory, model and Amp version",
+        "Prompts a person sent",
+        "Assistant text, and token usage with that of Task subagents",
+        "Tool calls with tool name and arguments",
+        "Tool results, exit codes, and why a call failed or was cancelled"
+      ],
+      "not_captured_signals": [
+        "Reasoning and the text Amp injects",
+        "Messages from other threads, schedules and events (counted)",
+        "The steps of a Task subagent",
+        "The results of calls made inside code_exec",
+        "Which tools ran on Amp's servers"
+      ],
+      "coverage": {
+        "session_start": "provider_defined",
+        "session_end": "provider_defined",
+        "prompt": "captured",
+        "response": "captured",
+        "tool": "captured",
+        "file": "provider_defined",
+        "command": "provider_defined",
+        "error": "provider_defined",
+        "stop": "unavailable"
+      },
+      "privacy": "The export holds full prompts and tool output. agent-strace runs its secret redaction on import, before any text is cut, unless the trace store turns redaction off.",
+      "known_gaps": [
+        "Read from Amp's export after the run, not captured by agent-strace hooks while it ran. The file is Amp's own record and carries no signature.",
+        "A thread can still be running, so the session ends at its last exported message.",
+        "A command that went on in the background, or timed out on a Mac satellite, has no exit code on its own call.",
+        "The export does not say which code a command ran on."
+      ]
     }
   ]
 }
