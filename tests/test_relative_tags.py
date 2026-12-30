@@ -164,6 +164,46 @@ class TestRelativeTags(unittest.TestCase):
         self.assertEqual(event["future"], {"note": "<INVOICE_1>", "password": "[REDACTED:sensitive]"})
         self.assertEqual(event["data"], {"output_sha256": "a" * 64, "text": "<INVOICE_1>"})
 
+    def test_broad_rules_leave_structural_values_out_of_the_tag_map(self):
+        self.meta = SessionMeta(session_id="demo999")
+        self.store.create_session(self.meta)
+        self.config.write_text(json.dumps([{"tag": "NUMBER", "pattern": "[0-9]+"}]))
+        self.record(EventType.TOOL_RESULT, read={"sha256": "c2" * 32},
+                    output_sha256="a1" * 32, result="Invoice 11")
+        summary = self.export("--anonymize")
+        self.assertIn("Relative tag matches\t1\nDistinct values\t1\n", summary)
+        doc = json.loads(self.output.read_text())
+        self.assertEqual(doc["meta"]["session_id"], doc["session_id"])
+        self.assertEqual(doc["events"][0]["data"], {
+            "read": {"sha256": "c2" * 32}, "output_sha256": "a1" * 32, "result": "Invoice <NUMBER_1>",
+        })
+
+    def test_tagging_keeps_project_masks_on_digests(self):
+        Path(".agent-strace").mkdir()
+        Path(".agent-strace/anonymize.yaml").write_text(
+            'rules:\n  - pattern: "a{64}"\n    replacement: "<digest>"\n'
+        )
+        self.record(EventType.TOOL_RESULT, output_sha256="a" * 64, result="INV-17")
+        self.export("--anonymize")
+        data = json.loads(self.output.read_text())["events"][0]["data"]
+        self.assertEqual(data, {"output_sha256": "<digest>", "result": "<INVOICE_1>"})
+
+    def test_output_cannot_overwrite_source_session_or_project_rules(self):
+        self.record(EventType.USER_PROMPT, prompt="INV-77")
+        source = self.store.base_dir / self.meta.session_id
+        project = Path(".agent-strace/anonymize.yaml")
+        project.parent.mkdir()
+        project.write_text("rules:\n")
+        for path in (source / "meta.json", source / "events.ndjson", project):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                self.output = path
+                self.assertIn("overwrite", self.export("--anonymize", code=1))
+                self.output = Path("linked-" + path.name)
+                self.output.hardlink_to(path)
+                self.assertIn("overwrite", self.export("--anonymize", code=1))
+                self.assertEqual(path.read_bytes(), original)
+
     def test_output_cannot_overwrite_config_via_another_name(self):
         original = self.config.read_text()
         self.output.hardlink_to(self.config)

@@ -334,15 +334,15 @@ def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
     return rules + recorded_later + later
 
 
+_PROJECT_RULE_PATHS = (Path(".agent-strace/anonymize.yaml"), Path(".agent-strace/anonymize.yml"))
+
+
 def _load_custom_rules(config_path: str | Path | None = None) -> list[AnonymizationRule]:
     """Load custom rules from .agent-strace/anonymize.yaml or the given path."""
     paths = []
     if config_path:
         paths.append(Path(config_path))
-    paths += [
-        Path(".agent-strace/anonymize.yaml"),
-        Path(".agent-strace/anonymize.yml"),
-    ]
+    paths.extend(_PROJECT_RULE_PATHS)
 
     for p in paths:
         if p.exists():
@@ -442,13 +442,7 @@ def _anonymize_value(
 ) -> Any:
     """Recursively anonymize a value (str, dict, list, or scalar)."""
     if isinstance(value, str):
-        try:
-            text = _apply_rules_to_string(value, rules, result)
-        except (re.error, IndexError, OverflowError):
-            if tags:
-                # Invalid replacement group names can include private text.
-                raise TagError("cannot apply project anonymization before --relative-tags") from None
-            raise
+        text = _apply_rules_to_string(value, rules, result)
         return tags.replace(text) if tags else text
     if isinstance(value, dict):
         return {k: _anonymize_value(v, rules, result, tags) for k, v in value.items()}
@@ -475,12 +469,18 @@ def anonymize_event(
         from .read_context import pop_content_digests, restore_content_digests
 
         data, saved = pop_content_digests(event.event_type, data)
-        data = restore_content_digests(redact_data(data), saved)
-    new_event.data = _anonymize_value(data, rules, result, tags)
-    if tags:
+        data = _anonymize_value(redact_data(data), rules, result, tags)
+        if saved:
+            # Apply existing masks but keep digit rules from numbering parts
+            # of valid evidence digests as if they were business identifiers.
+            read, output, ids = saved
+            saved = (_anonymize_value(read, rules, result), _anonymize_value(output, rules, result), ids)
+        new_event.data = restore_content_digests(data, saved)
         new_event.tenant_id = _anonymize_value(redact_data(event.tenant_id), rules, result, tags)
         extra = extra_fields(new_event)
         extra.update(_anonymize_value(redact_data(extra), rules, result, tags))
+    else:
+        new_event.data = _anonymize_value(data, rules, result)
     return new_event
 
 
@@ -529,7 +529,14 @@ def anonymize_meta(
                 attribution[key] = None
                 markers[key] = marker
                 result.record(description)
-    meta = _anonymize_value(redact_data(meta) if tags else meta, rules, result, tags)
+    if tags:
+        # The export and each event carry this same session ID outside data.
+        meta = {
+            key: _anonymize_value(value, rules, result, None if key == "session_id" else tags)
+            for key, value in redact_data(meta).items()
+        }
+    else:
+        meta = _anonymize_value(meta, rules, result)
     # Set the markers after the rules, so no rule matches inside one.
     if markers:
         meta["attribution"].update(markers)
@@ -570,6 +577,12 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
     except TagError as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
+    except (re.error, IndexError, OverflowError):
+        if paths is None:
+            raise
+        # Invalid replacement group names can include private text.
+        sys.stderr.write("Error: cannot apply project anonymization before --relative-tags\n")
+        return 1
 
     def summary() -> None:
         if tags:
@@ -598,10 +611,14 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
     }
 
     try:
-        if tags and Path(output_path).exists() and Path(output_path).samefile(paths[0]):
-            sys.stderr.write("Error: --output would overwrite the --relative-tags file\n")
-            return 1
-        Path(output_path).write_text(json.dumps(export_data, indent=2))
+        output = Path(output_path)
+        if tags and output.exists():
+            session = store._session_dir(session_id)
+            inputs = (Path(paths[0]), *_PROJECT_RULE_PATHS, session / "meta.json", session / "events.ndjson")
+            if any(p.exists() and output.samefile(p) for p in inputs):
+                sys.stderr.write("Error: --output would overwrite a session or rules file\n")
+                return 1
+        output.write_text(json.dumps(export_data, indent=2))
     except OSError as exc:
         sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
         return 1

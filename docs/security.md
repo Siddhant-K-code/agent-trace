@@ -241,6 +241,9 @@ Each tag counts exact matched strings from 1 in first-seen order, visiting
 events first and session metadata last. Rules scan string values in event
 data, tenant IDs, event extensions and metadata. Keys, numbers, event IDs,
 event links, event hashes and the top-level session ID remain as recorded.
+Relative tags skip the session ID in metadata and valid `read.sha256` and
+`output_sha256` evidence digests. Existing anonymization rules still apply
+to those fields. The output cannot replace the source session files or rules.
 The map exists only in memory and starts fresh on every export.
 `--dry-run` prints aggregate counts only.
 This local JSON mode skips CLI telemetry and never sends the export.
