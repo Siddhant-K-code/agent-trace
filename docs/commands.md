@@ -910,6 +910,21 @@ Hooks:     changed since session abc123def456ghij
   agent-strace hook runs any more, no session is recorded either. To check the
   current files, run `setup --verify`.
 
+`health` also lists the files that git says changed during the session and that
+no file event names, from the [working tree](#recorded-working-tree) the hooks
+record when the session starts and ends.
+
+```
+Files:     1 file changed with no file event
+  - invoice.py (+7 -4)
+```
+
+- The change was made by a shell command, a script, another program or a
+  person. The trace does not say which.
+- It prints `not compared` when a state is missing, such as for a session that
+  has not ended, with the reason when a hook recorded one.
+- This is a fact, and never changes the status or the exit code.
+
 `--format json` prints the evidence-health result and the inputs supplied to it:
 
 | Key | Contents |
@@ -922,6 +937,7 @@ Hooks:     changed since session abc123def456ghij
 | `tool_evidence` | Only with `--tool-evidence`. One row per call in order, or `[]` if none. Each has `call_event`, `outcome` (`recorded_result`, `recorded_error`, `missing`, `ambiguous`), `outcome_event` (event number or `null` without a match), and `reply` (`omitted`, `truncated`, `absent` or `recorded` for results, otherwise `null`) |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `hook_config` | Only when the session's hooks recorded it, even if this copy omits it: `compared_with` (the earlier session, or `null`), `changes`, each with `path` and `change` (`changed`, `added`, `removed` or `agent_strace_entry_removed`), and `omitted` (`true` only on a metadata-tier copy that omits the hook file paths, digests or directory) |
+| `working_tree` | Only when the session's hooks recorded it: `compared` (`true` when an end was compared with its start), `unavailable` (why not, or `null`) and `unrecorded_change`, each with `path`, and `added` and `removed`, `deleted` or `shell_target` when they apply |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
 | `external` | Only with `--commits`, `--otel-logs` or `--agent-trace-records`: `commits`, `otel_logs` (file name), `agent_trace_records` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `assisted_by`, `generated_by`, `made_with`, `agent_coauthor`, `agent_author`, `aider_name`, `claude_code_otel`, `commit_trailers`, `git_ai_notes` or `agent_trace_records`), `subject`, `status`, `confidence`, `detail` and `facts` |
 | `checkpoint_signatures` | Only for a session read from an Entire checkpoint: one entry per checkpoint with `checkpoint_id`, `state` (see [checkpoint signatures](review.md#checkpoint-signatures)), `commit`, `key`, `checked_by` (`git`, `github` or `null`), `head_commit` and `reason` |
@@ -2263,6 +2279,8 @@ Plain-English phase breakdown: what the agent did, files touched, retries, waste
 
 When the agent gave a `bash` call a `description`, as Claude Code and Copilot CLI do, a `Purpose (agent-stated): <description>` line follows its `Ran:` line. When the session states a goal with Entire's `echo "Entire-Session-Intent: <goal>"`, or was read from an Entire checkpoint that holds one, a `Goal (agent-stated, unverified): <goal>` line follows the `Session:` line, and the echo is not listed as a command. Both are the agent's own words and are shown only when they are [short plain text](review.md#the-agents-stated-goal).
 
+A `Changed with no file event` line after `Files touched` lists the files that git says changed during the session and that no edit is recorded for, such as a file a Python heredoc wrote. `+7 -4` are git's line counts, and `shell redirect` means that a recorded shell command names the file as a `>` or `tee` target. The hooks record the [working tree](#recorded-working-tree) this needs when the session starts and ends.
+
 ### `blame`
 ```
 agent-strace blame FILE:LINE [--json]
@@ -2456,7 +2474,7 @@ records the result then adds its own `code_state`, with no flag of its own.
 
 | Event | Recorded data |
 |---|---|
-| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with, `hook_config`: the hook config files in use, each with `path`, `digest` and `agent_strace`, and `config_inventory`: the setup of a Claude Code, Codex or Copilot CLI session. See [Recorded setup](#recorded-setup) |
+| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with, `hook_config`: the hook config files in use, each with `path`, `digest` and `agent_strace`, and `config_inventory`: the setup of a Claude Code, Codex or Copilot CLI session. See [Recorded setup](#recorded-setup). In a git repository, also `working_tree`: see [Recorded working tree](#recorded-working-tree) |
 | `user-prompt` | User prompt text and available provider metadata |
 | `pre-tool` | Tool name and input before execution, plus `agent_id` and `agent_type` when a Codex subagent made the call |
 | `post-tool` | Successful tool result and duration when it can be linked to the call, `read` metadata (`path`/`url`, `start_line`, `end_line`, `total_lines`, `bytes`, `summary`, and `sha256`, which is omitted for sensitive paths or redacted content) on file reads (`Read`, `read_file`, `file_read`, `view`, `open_file`, and their `mcp__<server>__` forms) and web fetches, plus `agent_id` and `agent_type` when a Codex subagent made the call |
@@ -2465,7 +2483,7 @@ records the result then adds its own `code_state`, with no flag of its own.
 | `stop` | Assistant response or provider stop metadata |
 | `subagent-start` | Subagent start in the parent session: agent type and name, plus the child session ID for GitHub Copilot CLI or the agent ID for Codex |
 | `subagent-stop` | Subagent stop in the parent session, with the same fields and the stop reason when the provider sends one. For Codex, also the subagent's final message as `text` and its `agent_transcript_path`, both redacted |
-| `session-end` | Finish the active session and clear its hook state. Records `duration_ms`, the time since `started_at` in `meta.json`, and stores it as `total_duration_ms`. When `started_at` is not a usable time, or is later than the end, the session still ends, `session_end` has no `duration_ms`, and `total_duration_ms` is 0. A repeated `session-end` for a session that already ended, and was not resumed since, records nothing and keeps the first end time |
+| `session-end` | Finish the active session and clear its hook state. Records `duration_ms`, the time since `started_at` in `meta.json`, and stores it as `total_duration_ms`. When `started_at` is not a usable time, or is later than the end, the session still ends, `session_end` has no `duration_ms`, and `total_duration_ms` is 0. A repeated `session-end` for a session that already ended, and was not resumed since, records nothing and keeps the first end time. In a git repository, also records [`working_tree`](#recorded-working-tree) |
 | `post-model-request` | Codex only: one `llm_response` per model request with the model, status, error, turn ID and token usage, plus `agent_id` and `agent_type` for a subagent's request |
 
 #### Recorded setup
@@ -2589,6 +2607,64 @@ Provider-specific aliases in generated configurations are normalized to these
 events. Prefer `agent-strace setup --cli PROVIDER` over invoking `hook`
 manually. See [setup.md](setup.md) for provider event coverage and generated
 configuration paths.
+
+#### Recorded working tree
+
+An edit made through the shell leaves no file event: `sed -i`, `cp`,
+`python - <<E` and a script can all write a file that the trace never names. So
+the `session-start` and `session-end` hooks record what differs from `HEAD` in
+the git working tree, as `working_tree`. [`explain`](#explain),
+[`health`](#health) and [`review`](review.md#files-changed-with-no-recorded-write)
+compare it with the file events.
+
+```json
+"working_tree": {
+  "version": 1,
+  "head": "1f0c2e9a7b3d",
+  "changes": [
+    {"path": "invoice.py", "added": 7, "removed": 4},
+    {"path": "notes.txt"}
+  ],
+  "tree_digest": "9b2f6c0d4e8a71335c1f0a9be27d6641",
+  "since_start": [{"path": "invoice.py", "added": 7, "removed": 4}],
+  "duration_ms": 82
+}
+```
+
+| Key | Contents |
+|---|---|
+| `head` | The first 12 digits of the `HEAD` commit |
+| `changes` | What differs from `HEAD`, untracked files included, with git's line counts. An untracked or binary file has no counts, and a deleted one has `deleted`. Paths are relative to the root of the repository |
+| `tree_digest` | The first 32 hex digits of a SHA-256 of `changes` and of the content IDs of those files, so an edit that keeps the counts changes it. A file on the [sensitive list](#audit) has no content ID |
+| `directory` | The session's directory in the repository, when it is not the root |
+| `root` | The real path of the repository, only when the session's directory was reached through a symlink |
+| `since_start` | Only at the end: the files whose content is not what it was at the start. It has no counts for a file that was already changed at the start, or when `HEAD` moved. `links` names the tracked symlinks that lead to the file, so an edit through one counts |
+| `unavailable` | In place of the others, why there is no state: a [code state reason](setup.md#code-state-around-checks), such as `timeout` or `unsupported` |
+
+- A file that was changed before the session and not touched since is not in
+  `since_start`.
+- When `HEAD` moved, `since_start` has the uncommitted files, and the files of
+  commits, amended commits and reverts made in this checkout, read from the
+  reflog. What a pull, a merge, a rebase, a cherry-pick or a checkout brought in
+  is left out. `git merge --squash` and then `git commit` looks like any commit,
+  so its files are listed.
+- A file on the [sensitive list](#audit) that was already changed at the start is
+  compared by its size and time.
+- Each `resume` starts from a new state. `compact` keeps the first one.
+- No file content is stored. The start hook keeps the content IDs in a state
+  file in the trace directory, readable only by you, until the session ends.
+- Git runs under the rules of the [code state](setup.md#code-state-around-checks)
+  capture: on a temporary copy of the index and the config, never with a
+  command that the repository's own config names, and with the same
+  unsupported repositories. Its limits are 1 second at the start, 0.8 seconds
+  at the end and 1,000 changed files.
+- Nothing is recorded outside a git repository, for a directory that no longer
+  exists, with `--metadata-only`, or when
+  `AGENT_STRACE_ENDPOINT` sends events to a collector. `share`, HTML replays,
+  `export --anonymize`, and OTLP and EU AI Act exports leave it out.
+- A session that never ends, such as one whose terminal was closed, has nothing
+  to compare. A person, or another session in the same checkout, can also have
+  made the change.
 
 ### `pr-comment`
 ```

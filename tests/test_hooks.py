@@ -160,7 +160,9 @@ class TestHooksSessionLifecycle(unittest.TestCase):
                 ends = [e for e in events if e.event_type == EventType.SESSION_END]
                 self.assertEqual(len(ends), 1)
                 self.assertNotIn("duration_ms", ends[0].data)
-                self.assertEqual(ends[0].data, {"reason": "exit", "cwd": "/repo"})
+                # working_tree is there only when the tests run in a git checkout.
+                data = {key: value for key, value in ends[0].data.items() if key != "working_tree"}
+                self.assertEqual(data, {"reason": "exit", "cwd": "/repo"})
 
                 for line in (root / sid / "events.ndjson").read_text().splitlines():
                     json.loads(line, parse_constant=reject)

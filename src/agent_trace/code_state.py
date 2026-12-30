@@ -276,34 +276,43 @@ def _capture(directory: Path, trace_dir: Path, deadline: float) -> dict[str, Any
     with tempfile.TemporaryDirectory(prefix="agent-strace-", ignore_cleanup_errors=True) as temporary:
         git = _Git(str(found), Path(temporary), deadline)
         root, base = git.open()
-        traces = _inside(root, trace_dir)
-        if _HIDDEN_ENTRY.search(git.run("ls-files", "-s", "-v")):
-            raise _Unavailable(UNSUPPORTED)
-
-        paths, deleted, staged_traces = _changes(git.run(
-            "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all",
-        ), traces)
-        if len(paths) + len(deleted) > MAX_FILES:
-            raise _Unavailable(TOO_MANY_FILES)
-        if staged_traces:
-            git.run("update-index", "-z", "--index-info", stdin=b"".join(staged_traces))
-        if deleted:
-            # First, and without looking at the disk: a symlink or a file can
-            # stand where the directory of a deleted file was.
-            git.run("update-index", "--force-remove", "-z", "--stdin", stdin=b"\0".join(deleted) + b"\0")
-        files: list[dict[str, Any]] = []
-        if paths:
-            # --info-only computes the IDs without storing any content.
-            git.run(
-                "update-index", "--info-only", "--add", "--remove", "--replace", "-z", "--stdin",
-                stdin=b"\0".join(paths) + b"\0",
-            )
-        if paths or deleted:
-            files = _file_entries(git.run(
-                "diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", base,
-            ))
+        changed = _index_working_files(git, root, trace_dir)
+        files = _files_since(git, base) if changed else []
         tree = _object_id(git.run("write-tree", "--missing-ok").strip())
     return {"base": base, "tree": tree, "files": files}
+
+
+def _index_working_files(git: _Git, root: str, trace_dir: Path) -> bool:
+    """Make the temporary index match the working files, and return whether any differs from HEAD."""
+    traces = _inside(root, trace_dir)
+    if _HIDDEN_ENTRY.search(git.run("ls-files", "-s", "-v")):
+        raise _Unavailable(UNSUPPORTED)
+
+    paths, deleted, staged_traces = _changes(git.run(
+        "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all",
+    ), traces)
+    if len(paths) + len(deleted) > MAX_FILES:
+        raise _Unavailable(TOO_MANY_FILES)
+    if staged_traces:
+        git.run("update-index", "-z", "--index-info", stdin=b"".join(staged_traces))
+    if deleted:
+        # First, and without looking at the disk: a symlink or a file can
+        # stand where the directory of a deleted file was.
+        git.run("update-index", "--force-remove", "-z", "--stdin", stdin=b"\0".join(deleted) + b"\0")
+    if paths:
+        # --info-only computes the IDs without storing any content.
+        git.run(
+            "update-index", "--info-only", "--add", "--remove", "--replace", "-z", "--stdin",
+            stdin=b"\0".join(paths) + b"\0",
+        )
+    return bool(paths or deleted)
+
+
+def _files_since(git: _Git, commit: str) -> list[dict[str, Any]]:
+    """Return the ``files`` list of what the temporary index holds that *commit* does not."""
+    return _file_entries(git.run(
+        "diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--end-of-options", commit,
+    ))
 
 
 def _settings(listed: bytes) -> list[tuple[bytes, bytes, bytes | None]]:

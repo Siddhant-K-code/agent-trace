@@ -74,6 +74,7 @@ from .store import (
     RefusedSessionError,
     TraceStore,
 )
+from .working_tree import WorkingTreeReport, session_working_tree
 
 CAPTURE_MATRIX_RESOURCE = "capture_matrix.json"
 CAPTURE_MATRIX_SCHEMA_VERSION = 1
@@ -113,6 +114,7 @@ _HOOK_CONFIG_LABELS = {
     REMOVED: "hook settings removed",
     ENTRY_REMOVED: "the agent-strace entry is gone",
 }
+_UNRECORDED_PREVIEW = 20
 _FINALIZED_LABELS = {
     True: "yes",
     False: "no (active-session marker present)",
@@ -505,6 +507,8 @@ class HealthReport:
     checkpoint_signatures: tuple[CheckpointSignature, ...] | None = None
     # Set when the session's hooks recorded the hook settings they ran from.
     hook_config: HookConfigReport | None = None
+    # Set when the session's hooks recorded the state of the working tree.
+    working_tree: WorkingTreeReport | None = None
     retention_warning: str | None = None
     tool_evidence: tuple[ToolEvidence, ...] | None = None
 
@@ -540,6 +544,8 @@ class HealthReport:
             payload["retention_warning"] = self.retention_warning
         if self.hook_config is not None:
             payload["hook_config"] = self.hook_config.to_dict()
+        if self.working_tree is not None:
+            payload["working_tree"] = self.working_tree.to_dict()
         if self.tool_evidence is not None:
             payload["tool_evidence"] = [asdict(row) for row in self.tool_evidence]
         return payload
@@ -601,6 +607,16 @@ def _hook_config_text(hook_config: HookConfigReport) -> str:
     return f"unchanged since session {earlier}" if earlier else "no earlier session to compare with"
 
 
+def _working_tree_text(working_tree: WorkingTreeReport) -> str:
+    if not working_tree.compared:
+        reason = working_tree.unavailable.replace("_", " ")
+        return f"not compared ({inert(reason)})" if reason else "not compared: no state at both the start and the end"
+    count = len(working_tree.unrecorded)
+    if not count:
+        return "no change without a file event"
+    return f"{count} file{'s' if count != 1 else ''} changed with no file event"
+
+
 def format_health_text(report: HealthReport, out: TextIO) -> None:
     result = report.result
     w = out.write
@@ -626,6 +642,12 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
         w(f"Hooks:     {_hook_config_text(report.hook_config)}\n")
         for change in report.hook_config.changes:
             w(f"  - {inert(change.path)}: {_HOOK_CONFIG_LABELS[change.change]}\n")
+    if report.working_tree is not None:
+        w(f"Files:     {_working_tree_text(report.working_tree)}\n")
+        for changed in report.working_tree.unrecorded[:_UNRECORDED_PREVIEW]:
+            w(f"  - {inert(changed.path)}{changed.describe()}\n")
+        if (more := len(report.working_tree.unrecorded) - _UNRECORDED_PREVIEW) > 0:
+            w(f"  - and {more} more\n")
 
     observed = [r for r in result.reasons if r.kind == EvidenceHealthReasonKind.OBSERVED]
     limitations = [
@@ -772,7 +794,11 @@ def cmd_health(args: argparse.Namespace) -> int:
             entire_checkpoint_ids(events), getattr(args, "commits", None) or "",
         )
         report = replace(report, checkpoint_signatures=signatures)
-    report = replace(report, hook_config=hook_config_report(store, meta, events))
+    report = replace(
+        report,
+        hook_config=hook_config_report(store, meta, events),
+        working_tree=session_working_tree(store, session_id, events),
+    )
     if getattr(args, "tool_evidence", False):
         report = replace(report, tool_evidence=tool_evidence_for(events))
     if getattr(args, "format", "text") == "json":
