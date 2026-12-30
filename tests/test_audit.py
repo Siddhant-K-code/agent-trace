@@ -392,6 +392,46 @@ class TestFilePolicyResolvesDots(unittest.TestCase):
         )
 
 
+class TestCredentialFilesAreFlagged(unittest.TestCase):
+    """A process's environment, direnv files and cloud token caches are flagged, not denied."""
+
+    READS = (
+        "/proc/self/environ", "/proc/4242/environ", "/proc/thread-self/environ", ".envrc",
+        "~/.aws/sso/cache/0a1b2c.json", r"C:\Users\me\.azure\msal_token_cache.json",
+    )
+
+    def _report(self, policy_path: str):
+        events = [
+            _make_event(EventType.TOOL_CALL, float(i), "sess1", tool_name="Read", arguments={"file_path": path})
+            for i, path in enumerate((*self.READS, "src/a.py", "/proc/4242/environment-x"))
+        ]
+        events.append(_make_event(EventType.TOOL_CALL, 9.0, "sess1", tool_name="Write",
+                                  arguments={"file_path": "/home/me/.pgpass", "content": "x"}))
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        return audit_session(store, "sess1", policy_path=policy_path)
+
+    def test_they_are_listed_as_sensitive_files_accessed(self):
+        report = self._report("/nonexistent")
+        self.assertEqual(
+            [entry.action for entry in report.sensitive_accesses],
+            [f"Read {path}" for path in self.READS] + ["Write /home/me/.pgpass"],
+        )
+        self.assertEqual(report.denied, [])
+        out = io.StringIO()
+        format_audit(report, out)
+        self.assertIn("Sensitive files accessed (7):", out.getvalue())
+        self.assertIn("Read /proc/self/environ  (event #1)", out.getvalue())
+        self.assertNotIn("No violations found.", out.getvalue())
+
+    def test_a_policy_verdict_does_not_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = _write_policy({"files": {"read": {"allow": ["**"]}, "write": {"allow": ["**"]}}}, tmp)
+            report = self._report(policy)
+        self.assertEqual({entry.verdict for entry in report.entries}, {"allowed"})
+        self.assertEqual(len(report.sensitive_accesses), 7)
+
+
 class TestAuditPolicyFile(unittest.TestCase):
     """A file named with --policy must be usable. Without --policy, a missing
     .agent-scope.json still means no policy."""

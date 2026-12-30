@@ -847,6 +847,16 @@ class TestToolCallClasses(unittest.TestCase):
         ], SENSITIVE_READ)
         self.assertEqual(_classes("read_file", {"absolute_path": "/repo/src/a.py"}), PLAIN_READ)
 
+    def test_a_process_environment_and_credential_caches_are_sensitive_reads(self):
+        self.assertClasses([
+            ("Read", {"file_path": "/proc/self/environ"}),
+            ("Read", {"file_path": "/proc/4242/environ"}),
+            ("read_file", {"absolute_path": "/repo/.envrc"}),
+            ("Read", {"file_path": "/home/me/.aws/sso/cache/0a1b2c.json"}),
+            ("Read", {"file_path": "/home/me/.azure/msal_token_cache.json"}),
+        ], SENSITIVE_READ)
+        self.assertEqual(_classes("Read", {"file_path": "/proc/4242/environment-x"}), PLAIN_READ)
+
     def test_shell_tools_are_code_execution_and_other_tools_are_not(self):
         self.assertClasses([
             ("exec_command", {"cmd": "ls"}),

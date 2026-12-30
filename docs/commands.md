@@ -4881,12 +4881,17 @@ These files count as sensitive, at any depth:
 
 | Kind | Files |
 |---|---|
-| Environment and secrets | `.env`, `.env.*`, `*.env`, `secrets.json`, `secrets.yaml`, `secrets.yml`, `secrets.toml`, `config/secrets*`, `*.token`, `*.password` |
+| Environment and secrets | `.env`, `.env.*`, `*.env`, `.envrc`, `proc/[0-9]*/environ`, `proc/self/environ`, `proc/self/task/*/environ`, `proc/thread-self/environ` (a process's environment, such as `/proc/self/environ` or `/proc/<pid>/task/<tid>/environ`), `secrets.json`, `secrets.yaml`, `secrets.yml`, `secrets.toml`, `config/secrets*`, `*.token`, `*.password` |
 | Keys and keystores | `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `.ssh/*`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.gnupg/*` |
-| Cloud and infrastructure | `.aws/credentials`, `.aws/config`, `.config/gcloud/*`, `application_default_credentials.json`, `.kube/config`, `.docker/config.json`, `.vault-token`, `*.tfstate`, `*.tfstate.backup` |
-| Git and package registries | `.git-credentials`, `.config/gh/hosts.yml`, `.netrc`, `.npmrc`, `.pypirc` |
+| Cloud and infrastructure | `.aws/credentials`, `.aws/config`, `.aws/sso/cache/*`, `.aws/cli/cache/*`, `.azure/msal_token_cache.*`, `.azure/service_principal_entries.*`, `.azure/accessTokens.json`, `.azure/azureProfile.json`, `.config/gcloud/*`, `application_default_credentials.json`, `.kube/config`, `.docker/config.json`, `.vault-token`, `*.tfstate`, `*.tfstate.backup`, `.terraformrc`, `terraform.rc`, `credentials.tfrc.json` |
+| Git and package registries | `.git-credentials`, `.config/gh/hosts.yml`, `.netrc`, `_netrc`, `.npmrc`, `.pypirc`, `.cargo/credentials`, `.cargo/credentials.toml`, `.gem/credentials` |
+| Databases | `.pgpass`, `pgpass.conf` |
 | CI | `.github/workflows/*` |
 | Agent hooks and agent-strace config | `.claude/settings*.json`, `.codex/config.toml`, `.codex/hooks.json`, `.cursor/hooks.json`, `.gemini/settings.json`, `.gemini/extensions/*/hooks/hooks.json`, `.github/hooks/*.json`, `.github/hooks/agent-strace-cloud.sh`, `.copilot/hooks/*.json`, `.opencode/plugins/*.js`, `.opencode/plugin/*.js`, `.config/opencode/plugins/*.js`, `.agent-strace.yaml`, `.agent-strace.yml`, `.agent-strace.json`, `.agent-strace-lint.json`, `.agent-strace-policy.json`, `.agent-strace-watch.json`, `.agent-scope.json`, `.config/agent-trace/settings.json` |
+
+The same list decides which file reads are recorded without a `sha256`, which
+files a [code state](setup.md#code-state-around-checks) lists without a blob
+ID, and which changed files `review` counts without naming them.
 
 `audit` also lists the scripts the session wrote and then ran, with the event
 that first wrote the file, the event that ran it, and whether another write

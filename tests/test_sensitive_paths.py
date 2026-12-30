@@ -275,5 +275,89 @@ class TestSensitivePathsResolveDots(unittest.TestCase):
         self.assertFalse(is_capture_config_folder(".claude/.."))
 
 
+def _spellings(path: str) -> list[str]:
+    """Return *path* below a home folder as each kind of tool may name it."""
+    return [
+        path, "/home/me/" + path, "~/" + path, "file:///home/me/" + path,
+        "C:\\Users\\me\\" + path.replace("/", "\\"),
+    ]
+
+
+class TestCredentialFiles(unittest.TestCase):
+    """Files that hold credentials, a token cache or a process's environment."""
+
+    def test_a_process_environment_is_sensitive(self):
+        for path in (
+            "/proc/self/environ", "/proc/1/environ", "/proc/4242/environ",
+            "/proc/thread-self/environ", "/proc/4242/task/4243/environ",
+            "/proc/self/task/4243/environ", "file:///proc/self/environ",
+            "/proc//self/environ", "/w/../proc/self/environ", "../../proc/self/environ",
+            # A host's /proc mounted in a container.
+            "/host/proc/1/environ",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(is_sensitive_path(path))
+
+    def test_other_files_named_like_a_process_environment_are_not(self):
+        for path in (
+            "/proc/4242/environment-x", "/proc/self/environment", "/proc/self/environ.bak",
+            "/proc/environ", "/proc/self/cmdline", "/proc/self/status",
+            "docs/proc/environ.md", "docs/proc/self/environ.md", "src/procfs/environ.py",
+            "environ", "src/environ", "tests/environ/proc.py",
+            # A folder named proc in a project, with a part that is not a
+            # pid, self or thread-self.
+            "internal/proc/linux/environ", "docs/proc/pid/environ", "node_modules/proc/lib/environ",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(is_sensitive_path(path))
+
+    def test_credential_files_at_any_depth(self):
+        for path in (
+            ".envrc", "proj/.envrc",
+            ".aws/sso/cache/0a1b2c.json", ".aws/cli/cache/role-session.json",
+            ".azure/msal_token_cache.json", ".azure/msal_token_cache.bin",
+            ".azure/service_principal_entries.json", ".azure/service_principal_entries.bin",
+            ".azure/accessTokens.json", ".azure/azureProfile.json",
+            "_netrc", ".pgpass", "pgpass.conf",
+            ".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials",
+            ".terraformrc", "terraform.rc", ".terraform.d/credentials.tfrc.json",
+        ):
+            for spelling in _spellings(path):
+                with self.subTest(path=spelling):
+                    self.assertTrue(is_sensitive_path(spelling))
+
+    def test_credential_files_where_windows_keeps_them(self):
+        for path in (
+            r"C:\Users\me\AppData\Roaming\postgresql\pgpass.conf",
+            r"C:\Users\me\AppData\Roaming\terraform.rc",
+            r"C:\Users\me\AppData\Roaming\terraform.d\credentials.tfrc.json",
+            r"C:\Users\me\_netrc",
+            r"C:\Users\me\.aws\x\..\sso\cache\0a1b2c.json",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(is_sensitive_path(path))
+
+    def test_files_named_like_the_new_credential_files_are_not(self):
+        for path in (
+            # direnv's file only, not a template or notes about it.
+            "envrc", ".envrc.example", "docs/envrc.md", "src/.envrc.md", "x.envrc",
+            # The Azure CLI's settings and extensions, and the folder the
+            # Azure Developer CLI keeps in a project.
+            ".azure/config", ".azure/clouds.config", ".azure/cliextensions/x/setup.py",
+            ".azure/config.json", ".azure/dev/config.json",
+            "azure/msal_token_cache.json", "src/azureProfile.json",
+            ".aws/cli/alias", ".aws/sso/x.json", "aws/sso/cache/x.json", "docs/aws/sso/cache.md",
+            "netrc", "src/netrc.py", "pgpass.py", "docs/pgpass.md",
+            ".cargo/config.toml", "Cargo.toml", "src/gem/credentials.rb", "credentials.py",
+            "terraform/main.tf", ".terraform.lock.hcl", ".terraform/providers/x", "docs/terraformrc.md",
+            "spec/fixtures/gem/credentials", "deploy/credentials",
+            "src/app.rc", "win/resource.rc", "templates/terraformrc",
+            "lib/_netrc.py", "docs/_netrc.md",
+        ):
+            for spelling in (path, "/home/me/repo/" + path):
+                with self.subTest(path=spelling):
+                    self.assertFalse(is_sensitive_path(spelling))
+
+
 if __name__ == "__main__":
     unittest.main()
