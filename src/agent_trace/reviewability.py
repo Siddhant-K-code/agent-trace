@@ -3149,7 +3149,7 @@ def _network_lines(
         return []
 
     def safe_plain(value: Any) -> str:
-        return plain(str(value)).replace("|", "/")
+        return plain(str(value).replace("|", "/"))
 
     lines: list[tuple[str, str, int]] = []
 

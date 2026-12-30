@@ -13,6 +13,8 @@ import ipaddress
 import json
 import posixpath
 import re
+import stringprep
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +28,7 @@ from .external_evidence import _git as _git_output
 from .global_scope import _SSH_HOST_ALIASES, normalize_origin
 from .masked_exit import _substitution_bodies, shell_script
 from .models import EventType, TraceEvent, usable_object, usable_text
-from .sensitive_paths import CAPTURE_CONFIG_PATTERNS, SENSITIVE_PATTERNS, path_readings
+from .sensitive_paths import CAPTURE_CONFIG_PATTERNS, SENSITIVE_PATTERNS, is_sensitive_path, path_readings
 from .session_paths import SLASH_COMMAND_TOOLS, runs_command
 from .shell_split import _FD_MARK, _lex, _operators, command_segments, is_break, is_operator
 
@@ -56,13 +58,19 @@ _NON_NETWORK_SCHEMES = _words(
 )
 _CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _URL_SCHEME_RE = re.compile(r"^(?:git\+)?([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", re.DOTALL)
-_HTTP_URL_IN_TEXT_RE = re.compile(r"https?://(?:[^\s<>\"'\)\[\]\},;]|\[[^\s<>\"'\[\]]*\])+", re.IGNORECASE)
-_ANY_HTTP_WS_URL_RE = re.compile(r"(?:https?|wss?)://(?:[^\s<>\"'\)\[\]\},;]|\[[^\s<>\"'\[\]]*\])+", re.IGNORECASE)
+_URL_EXCLUDED_CHARS = r"\s<>\"'`*\)\[\]\},;，。；：！？）》」』】"
+_HTTP_URL_IN_TEXT_RE = re.compile(
+    rf"https?://(?:[^{_URL_EXCLUDED_CHARS}]|\[[^\s<>\"'\[\]]*\])+", re.IGNORECASE,
+)
+_ANY_HTTP_WS_URL_RE = re.compile(
+    rf"(?:https?|wss?)://(?:[^{_URL_EXCLUDED_CHARS}]|\[[^\s<>\"'\[\]]*\])+", re.IGNORECASE,
+)
+_URL_TRAILING_STRIP = ".,;:!?)'\"`*，。；：！？）》」』】"
 _AUTHORITY_SPLIT_RE = re.compile(r"[/?#]")
 _WHATWG_SPLIT_RE = re.compile(r"[/?#\\]")
 _WHATWG_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_PORT_SUFFIX_RE = re.compile(r":[0-9]*")
+_IPV6_ZONE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _FORBIDDEN_HOST_CHARS = frozenset("$`{}*?<>\"'\\/ @;,|&()%[]")
 _SCP_STYLE_RE = re.compile(r"^(?:([^@/\\]+)@)?(\[[^\]]+\]|[^/:\\]+):(.*)$", re.DOTALL)
 _RSYNC_DAEMON_RE = re.compile(r"^(?:([^@/\\]+)@)?(\[[^\]]+\]|[^/:\\]+)::(.*)$", re.DOTALL)
@@ -75,10 +83,17 @@ _DQ_UNESCAPE_RE = re.compile(r'\\(["\\$`])')
 def _parse_ipv6(text: str) -> str | None:
     if not text or _CONTROL_OR_SPACE_RE.search(text):
         return None
+    addr, sep, zone = text.partition("%")
+    if sep and not _IPV6_ZONE_RE.fullmatch(zone):
+        return None
     try:
-        return ipaddress.IPv6Address(text.split("%", 1)[0]).compressed
+        return ipaddress.IPv6Address(addr).compressed
     except ValueError:
         return None
+
+
+def _valid_port(port_part: str) -> bool:
+    return not port_part or (port_part.isascii() and port_part.isdigit() and int(port_part) <= 65535)
 
 
 def _validate_hostname(host: str) -> str | None:
@@ -88,27 +103,66 @@ def _validate_hostname(host: str) -> str | None:
     return None if any(not _HOST_LABEL_RE.fullmatch(lb) for lb in labels) or labels[-1].isdigit() else host
 
 
+_IDNA_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
+def _host_lower(text: str) -> str:
+    return text.replace("\u03a3", "\u03c3").lower()
+
+
 def _to_ascii_host(host: str) -> str | None:
     if not host or len(host) > 253:
         return None
-    if not host.isascii():
-        try:
-            host = host.encode("idna").decode("ascii").lower().removesuffix(".")
-        except UnicodeError:
-            return None
-    return _validate_hostname(host)
+    lowered = _host_lower(host)
+    if not lowered.isascii():
+        encoded: list[str] = []
+        for lb in lowered.split("."):
+            if not lb:
+                return None
+            if lb.isascii():
+                encoded.append(lb)
+                continue
+            if lb.startswith("-") or lb.endswith("-") or lb.startswith("xn--"):
+                return None
+            try:
+                probe = lb.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                return None
+            if not _HOST_LABEL_RE.fullmatch(probe):
+                return None
+            mapped = _host_lower("".join(
+                ch for ch in unicodedata.normalize("NFKC", lb)
+                if not stringprep.in_table_b1(ch)
+            ))
+            if not mapped or mapped.startswith("-") or mapped.endswith("-") or mapped.startswith("xn--"):
+                return None
+            if any(ch in "\u00df\u03c2" for ch in mapped):
+                if mapped.isascii():
+                    encoded.append(mapped)
+                else:
+                    try:
+                        encoded.append("xn--" + unicodedata.normalize("NFC", mapped).encode("punycode").decode("ascii"))
+                    except UnicodeError:
+                        return None
+            else:
+                encoded.append(probe)
+        lowered = ".".join(encoded)
+    return _validate_hostname(lowered)
 
 
 def _sanitize_host(raw: str, *, allow_single_label: bool = True) -> str | None:
     """Return lowercase normalized hostname/IP, or None if invalid or unsafe."""
     if not isinstance(raw, str) or not raw or _CONTROL_OR_SPACE_RE.search(raw):
         return None
-    lowered = raw.lower()
+    lowered = _host_lower(raw)
     if "[redacted" in lowered or lowered.startswith("-"):
         return None
     if ":" in raw:
         return _parse_ipv6(raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw)
-    if any(ch in _FORBIDDEN_HOST_CHARS for ch in raw) or not (host := lowered.removesuffix(".")) or len(host) > 253:
+    if any(ch in _FORBIDDEN_HOST_CHARS for ch in raw):
+        return None
+    host = lowered.translate(_IDNA_DOTS).removesuffix(".")
+    if not host or len(host) > 253:
         return None
     if all(ch in "0123456789." for ch in host):
         try:
@@ -126,9 +180,13 @@ def _host_from_authority(authority: str, *, allow_single_label: bool = True) -> 
         return None
     if hostport.startswith("["):
         inner, sep, rest = hostport[1:].partition("]")
-        return _parse_ipv6(inner) if sep and (not rest or _PORT_SUFFIX_RE.fullmatch(rest)) else None
+        if not sep:
+            return None
+        if rest and (not rest.startswith(":") or not _valid_port(rest[1:])):
+            return None
+        return _parse_ipv6(inner)
     host_part, sep, port_part = hostport.partition(":")
-    if sep and port_part and not port_part.isdigit():
+    if sep and not _valid_port(port_part):
         return None
     return _sanitize_host(host_part, allow_single_label=allow_single_label)
 
@@ -156,7 +214,9 @@ def _extract_host_or_url(text: str, *, allow_bare_host: bool = False, allow_sing
     ok_bare = allow_single_label or has_port or has_ipv6
     if not (ok_bare or "." in authority or authority.lower() == "localhost"):
         return None
-    if not has_port and not has_ipv6 and "/" not in value and _classify_sensitive_path(authority):
+    if not has_port and not has_ipv6 and "/" not in value and (
+        _classify_sensitive_path(authority) or _classify_reading(authority)
+    ):
         return None
     return _host_from_authority(authority, allow_single_label=allow_single_label or has_port)
 
@@ -171,9 +231,9 @@ def normalize_allow_host(pattern: str) -> str:
     if _CONTROL_OR_SPACE_RE.search(text) or any(ch in text for ch in "/\\@?#"):
         raise ValueError(err)
     if text.startswith("*."):
-        body = text[2:].removesuffix(".")
+        body = _host_lower(text[2:]).translate(_IDNA_DOTS).removesuffix(".")
         bad = any(ch in body for ch in "*:[]") or all(ch in "0123456789." for ch in body)
-        if bad or not (val := _to_ascii_host(body.lower())):
+        if bad or not (val := _to_ascii_host(body)):
             raise ValueError(err)
         return f"*.{val}"
     if "*" in text or (normalized := _sanitize_host(text, allow_single_label=True)) is None:
@@ -265,30 +325,26 @@ _SENSITIVE_PATTERN_LABELS: dict[str, str] = {
     "terraform.rc": "cloud_credentials",
     "credentials.tfrc.json": "cloud_credentials",
 }
-_EXTRA_SENSITIVE_PATTERN_LABELS: tuple[tuple[str, str], ...] = (
-    (".envrc", "env_file"),
-    ("id_ed25519_sk", "ssh_key"),
-    ("id_ecdsa_sk", "ssh_key"),
-    (".aws/sso/cache/*", "cloud_credentials"),
-    (".azure/msal_token_cache.*", "cloud_credentials"),
-    (".azure/service_principal_entries.*", "cloud_credentials"),
-    (".azure/accessTokens.json", "cloud_credentials"),
-    (".azure/azureProfile.json", "cloud_credentials"),
-    ("kubeconfig", "cloud_credentials"),
-    ("*.kubeconfig", "cloud_credentials"),
-    ("credentials.json", "cloud_credentials"),
-    ("service-account*.json", "cloud_credentials"),
-    ("service_account*.json", "cloud_credentials"),
-)
-_BASE_SENSITIVE_RULES: tuple[tuple[str, str], ...] = tuple(
+_PROC_PATTERNS: tuple[str, ...] = tuple(pat.lower() for pat in SENSITIVE_PATTERNS if pat.startswith("proc/"))
+_SENSITIVE_RULES: tuple[tuple[str, str], ...] = tuple(
     (pat.lower(), _SENSITIVE_PATTERN_LABELS.get(pat, "secrets_file"))
     for pat in SENSITIVE_PATTERNS
     if pat not in _UNLABELLED_SENSITIVE_PATTERNS and not pat.startswith("proc/")
 )
-_BASE_SENSITIVE_PATS = frozenset(pat for pat, _ in _BASE_SENSITIVE_RULES)
-_SENSITIVE_RULES: tuple[tuple[str, str], ...] = _BASE_SENSITIVE_RULES + tuple(
-    (pat.lower(), label) for pat, label in _EXTRA_SENSITIVE_PATTERN_LABELS if pat.lower() not in _BASE_SENSITIVE_PATS
-)
+
+
+def _matches_proc_environ(parts: list[str]) -> bool:
+    if parts[-1] != "environ":
+        return False
+    for i, part in enumerate(parts[:-2]):
+        if part != "proc":
+            continue
+        tail = parts[i + 1 :]
+        if ".." in tail:
+            continue
+        if any(fnmatch.fnmatchcase("/".join(("proc", *tail)), pat) for pat in _PROC_PATTERNS):
+            return True
+    return False
 
 
 def _pattern_matches_parts(parts: list[str], pat: str) -> bool:
@@ -322,10 +378,7 @@ def _classify_reading(reading: str) -> str | None:
         return None
     parts = norm.split("/")
     name = parts[-1] or (parts[-2] if len(parts) >= 2 else "")
-    if (
-        len(parts) >= 4 and parts[:2] == ["", "proc"] and parts[-1] == "environ"
-        and ".." not in parts[2:] and any(parts[2:-1])
-    ):
+    if _matches_proc_environ(parts):
         return "proc_environ"
     for pat, label in _SENSITIVE_RULES:
         if label == "env_file" and (
@@ -343,6 +396,8 @@ def _classify_sensitive_path(path: str) -> str | None:
     if not isinstance(path, str):
         return None
     if not (text := _HOME_VAR_RE.sub("~/", _FILE_URI_PREFIX_RE.sub("", path.strip()).replace("\\", "/"))):
+        return None
+    if not is_sensitive_path(text):
         return None
     readings = path_readings(text)
     return next((lbl for r in readings[1:] + readings[:1] if (lbl := _classify_reading(r)) is not None), None)
@@ -412,14 +467,14 @@ def _scan_options(
 
 _COMPOUND_PREFIX_WORDS = _words("! { } if then elif else fi do done while until coproc")
 _WRAPPER_FLAGS: dict[str, tuple[str, frozenset[str]]] = {
-    "sudo": ("ughpCDrtU", _words("--user --group --host --prompt --other-user")),
+    "sudo": ("ughpCDrtU", _words("--user --group --host --prompt --other-user --chdir")),
     "env": ("uCS", _words("--unset --chdir --split-string")),
     "timeout": ("ks", _words("--kill-after --signal")),
     "nice": ("n", _words("--adjustment")),
     "time": ("fo", _words("--format --output")),
     "exec": ("a", frozenset()),
     "stdbuf": ("ioe", _words("--input --output --error")),
-    **dict.fromkeys(("nohup", "command"), ("", frozenset())),
+    **dict.fromkeys(("nohup", "command", "builtin"), ("", frozenset())),
 }
 
 
@@ -524,8 +579,8 @@ def _extract_segments_from_tokens(tokens: Sequence[str]) -> list[_ShellSegment]:
     return segments
 
 
-def _unwrap_command(words: Sequence[str]) -> tuple[dict[str, str], list[str]]:
-    env, idx, count = {}, 0, len(words)
+def _unwrap_command(words: Sequence[str]) -> tuple[dict[str, str], list[str], str]:
+    env, chdir, idx, count = {}, "", 0, len(words)
     while idx < count:
         word = words[idx]
         if word in _COMPOUND_PREFIX_WORDS:
@@ -536,17 +591,28 @@ def _unwrap_command(words: Sequence[str]) -> tuple[dict[str, str], list[str]]:
             continue
         base = word.rsplit("/", 1)[-1].lower()
         flags = _WRAPPER_FLAGS.get(base)
-        if flags is None or (base == "command" and idx + 1 < count and words[idx + 1] in ("-v", "-V")):
+        if flags is None:
             break
-        rest = _scan_options(
+        parsed = _scan_options(
             words, start=idx + 1, short_values=flags[0], long_values=flags[1], stop_at_positional=True,
-        ).rest_index
+        )
+        if base == "command" and (parsed.seen & {"-v", "-V"}):
+            break
+        rest = parsed.rest_index
         if base == "timeout":
             if rest >= count or not _DURATION_RE.fullmatch(words[rest]):
                 break
             rest += 1
+        if base == "env":
+            for flag, val in parsed.options:
+                if flag in ("-C", "--chdir") and val:
+                    chdir = _combine_cwd(chdir, val)
+        elif base == "sudo":
+            for flag, val in parsed.options:
+                if flag in ("-D", "--chdir") and val:
+                    chdir = _combine_cwd(chdir, val)
         idx = rest
-    return env, list(words[idx:])
+    return env, list(words[idx:]), chdir
 
 
 def _shell_command_text(event: TraceEvent) -> str:
@@ -661,12 +727,15 @@ _CURL_LONG_VALUES = _words(
     " --sasl-authzid --sigalgs --socks5-gssapi-service --ssl-sessions --telnet-option --tlsauthtype"
     " --trace-config --upload-flags"
 )
-_CURL_DATA_FILE_FLAGS = _words("-d --data --data-ascii --data-binary --data-urlencode --json")
+_CURL_DATA_FILE_FLAGS = _words(
+    "-d --data --data-ascii --data-binary --data-urlencode --json --expand-data --expand-json"
+)
 _WGET_SHORT_VALUES = "OPUiTtaolQwBDRIAXe"
 _WGET_LONG_VALUES = _words(
     "--output-document --directory-prefix --user-agent --header --post-data --post-file --body-data --body-file"
     " --input-file --timeout --dns-timeout --connect-timeout --read-timeout --tries --append-output --output-file"
-    " --user --password --http-user --http-password --proxy-user --proxy-password --method --referer"
+    " --user --password --http-user --http-password --http-passwd --proxy-user --proxy-password --proxy-passwd"
+    " --method --referer"
     " --load-cookies --save-cookies --certificate --private-key --ca-certificate --ca-directory --limit-rate"
     " --wait --max-redirect --bind-address --base --domains --exclude-domains --accept --reject"
     " --include-directories --exclude-directories --execute --config --default-page"
@@ -677,21 +746,24 @@ _WGET_LONG_VALUES = _words(
     " --waitretry --warc-dedup --warc-file --warc-header --warc-max-size --warc-tempdir"
     " --bind-dns-address --dns-servers --egd-file --input-metalink --metalink-index --preferred-location"
 )
+_WGET_LONG_BOOL_COLLISIONS = _words("--proxy --hsts")
 _HTTP_METHODS = _words("GET POST PUT PATCH DELETE HEAD OPTIONS TRACE CONNECT")
 _HTTPIE_NO_STDIN_METHODS = _words("GET HEAD OPTIONS")
-_HTTPIE_SHORT_VALUES = "aAopsx"
+_HTTPIE_SHORT_VALUES = "aAopPs"
 _HTTPIE_LONG_VALUES = _words(
     "--auth --auth-type --output --print --style --format-options --session --session-read-only --proxy --verify"
     " --cert --cert-key --cert-key-pass --ssl --ciphers --timeout --max-redirects --max-headers --default-scheme"
-    " --boundary --raw --response-charset --response-mime"
+    " --boundary --raw --response-charset --response-mime --pretty --history-print"
 )
 _HTTPIE_FILE_ITEM_RE = re.compile(r"^[^=@:]+(?:=|:?=)?@(.+)$")
-_NC_SHORT_VALUES = "GIOXcegiopqswx"
+_NC_SHORT_VALUES = "GIOXegiopqswxPmbKTV"
+_NCAT_SHORT_VALUES = _NC_SHORT_VALUES + "c"
 _NC_LONG_VALUES = _words(
     "--exec --sh-exec --lua-exec --source-port --source --wait --delay --proxy --proxy-type --proxy-auth"
-    " --output --append-output --max-conns --allow --deny --ssl-cert --ssl-key --ssl-trustfile --ssl-servername"
+    " --output --append-output --max-conns --allow --deny --allowfile --denyfile"
+    " --ssl-cert --ssl-key --ssl-trustfile --ssl-servername --ssl-ciphers --ssl-alpn"
 )
-_SSH_SHORT_VALUES = "BbcDEeFIiJLlmoOpQRSwW"
+_SSH_SHORT_VALUES = "BbcDEeFIiJLlmoOpPQRSwW"
 _SCP_SHORT_VALUES = "cDFiJloPSX"
 _RSYNC_SHORT_VALUES = "efTBM"
 _RSYNC_LONG_VALUES = _words(
@@ -699,7 +771,7 @@ _RSYNC_LONG_VALUES = _words(
     " --log-file-format --out-format --temp-dir --compare-dest --copy-dest --link-dest --backup-dir --suffix"
     " --password-file --chmod --chown --usermap --groupmap --timeout --contimeout --address --sockopts"
     " --max-size --min-size --modify-window --block-size --compress-level --skip-compress --iconv --rsync-path"
-    " --partial-dir --info --debug --remote-option"
+    " --partial-dir --info --debug --remote-option --copy-as"
 )
 _GH_API_SHORT_VALUES = "XfFHqtp"
 _GH_API_LONG_VALUES = _words(
@@ -744,7 +816,10 @@ def _effect(hosts: Iterable[str | None], raw_uploads: Sequence[tuple[str, str | 
 
 
 def _parse_curl_group(words: Sequence[str], stdin_files: Sequence[str], sub_labels: Sequence[str]) -> _SegmentEffect:
-    parsed = _scan_options(words, start=0, short_values=_CURL_SHORT_VALUES, long_values=_CURL_LONG_VALUES)
+    parsed = _scan_options(
+        words,
+        start=0, short_values=_CURL_SHORT_VALUES, long_values=_CURL_LONG_VALUES, long_prefixes=("--expand-",),
+    )
     raw_uploads: list[tuple[str, str | None]] = []
     for flag, val in parsed.options:
         if flag in ("--data-raw", "--form-string"):
@@ -755,6 +830,13 @@ def _parse_curl_group(words: Sequence[str], stdin_files: Sequence[str], sub_labe
                 _path_upload(val[at + 1 :], stdin_files) if at == 0 or (at > 0 and "=" not in val[:at])
                 else _body_uploads(val, sub_labels)
             )
+        elif flag == "--url-query":
+            qval = val.removeprefix("+")
+            at = qval.find("@")
+            if at == 0 or (at > 0 and "=" not in qval[:at]):
+                raw_uploads.extend(_path_upload(qval[at + 1 :], stdin_files))
+            elif ("$(" in val or "`" in val) and sub_labels:
+                raw_uploads.extend(_body_uploads(val, sub_labels))
         elif flag in ("-F", "--form"):
             _, sep, rhs = val.partition("=")
             raw_uploads.extend(
@@ -768,7 +850,7 @@ def _parse_curl_group(words: Sequence[str], stdin_files: Sequence[str], sub_labe
                 raw_uploads.extend(_file_uploads(files))
             else:
                 raw_uploads.extend(_path_upload(val, stdin_files))
-    targets = [val for flag, val in parsed.options if flag == "--url"] + parsed.positionals
+    targets = [val for flag, val in parsed.options if flag in ("--url", "--expand-url")] + parsed.positionals
     return _effect((_extract_host_or_url(a, allow_bare_host=True) for a in targets), raw_uploads)
 
 
@@ -794,8 +876,48 @@ def _parse_curl(words: Sequence[str], stdin_files: Sequence[str], sub_labels: Se
     return _SegmentEffect(hosts, uploads)
 
 
+def _getopt_long_names(
+    words: Sequence[str], long_values: frozenset[str], *,
+    short_values: str = "", bool_collisions: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Spell out each abbreviation of a value option, as GNU getopt_long reads it."""
+    out = list(words)
+    skip_next = False
+    for i in range(1, len(out)):
+        word = out[i]
+        if skip_next:
+            skip_next = False
+            continue
+        if word == "--":
+            break
+        if word.startswith("--"):
+            opt, eq, val = word.partition("=")
+            if opt in long_values:
+                if not eq:
+                    skip_next = True
+            elif len(opt) > 2 and opt not in bool_collisions:
+                full = sorted(v for v in long_values if v.startswith(opt))
+                if full:
+                    out[i] = full[0] + eq + val
+                    if not eq:
+                        skip_next = True
+        elif word.startswith("-") and len(word) > 1:
+            for pos, ch in enumerate(word[1:], start=1):
+                if ch in short_values:
+                    if pos == len(word) - 1:
+                        skip_next = True
+                    break
+    return out
+
+
 def _parse_wget(words: Sequence[str], stdin_files: Sequence[str], sub_labels: Sequence[str]) -> _SegmentEffect:
-    parsed = _scan_options(words, short_values=_WGET_SHORT_VALUES, long_values=_WGET_LONG_VALUES)
+    parsed = _scan_options(
+        _getopt_long_names(
+            words, _WGET_LONG_VALUES,
+            short_values=_WGET_SHORT_VALUES, bool_collisions=_WGET_LONG_BOOL_COLLISIONS,
+        ),
+        short_values=_WGET_SHORT_VALUES, long_values=_WGET_LONG_VALUES,
+    )
     raw_uploads = [
         u for flag, val in parsed.options
         for u in (
@@ -832,7 +954,9 @@ def _parse_httpie(words: Sequence[str], stdin_files: Sequence[str], sub_labels: 
 
 
 def _parse_netcat(words: Sequence[str], stdin_files: Sequence[str]) -> _SegmentEffect:
-    parsed = _scan_options(words, short_values=_NC_SHORT_VALUES, long_values=_NC_LONG_VALUES)
+    name = words[0].rsplit("/", 1)[-1].lower() if words else ""
+    short_vals = _NCAT_SHORT_VALUES if name == "ncat" else _NC_SHORT_VALUES
+    parsed = _scan_options(words, short_values=short_vals, long_values=_NC_LONG_VALUES)
     if parsed.seen & {"-l", "--listen"} or not parsed.positionals:
         return _SegmentEffect()
     raw = _file_uploads(stdin_files) if stdin_files and "-z" not in parsed.seen else ()
@@ -949,7 +1073,7 @@ def _parse_gh(
 # Git remote / push analysis
 
 _GIT_GLOBAL_LONG_VALUES = _words("--git-dir --work-tree --namespace --exec-path --super-prefix --config-env")
-_GIT_PUSH_LONG_VALUES = _words("--repo --receive-pack --exec --push-option")
+_GIT_PUSH_LONG_VALUES = _words("--repo --receive-pack --exec --push-option --recurse-submodules")
 
 
 def _extract_git_remote_host(url: str) -> str | None:
@@ -1003,7 +1127,11 @@ class _GitContext:
     def _repo_key(git_cwd: str) -> str:
         if not git_cwd:
             return ""
-        norm = posixpath.normpath(git_cwd.replace("\\", "/"))
+        clean = git_cwd.replace("\\", "/")
+        if clean == "~" or clean.startswith("~/"):
+            rest = posixpath.normpath(clean[2:]) if clean.startswith("~/") else "."
+            return "~" if rest == "." else f"~/{rest}"
+        norm = posixpath.normpath(clean)
         return "" if norm == "." else norm
 
     def set_session_remote(self, remote_name: str, host: str, git_cwd: str = "") -> None:
@@ -1032,16 +1160,85 @@ class _GitContext:
         return self._load_checkout_remotes().get(remote_name)
 
 
-def _parse_git(words: Sequence[str], git_ctx: _GitContext) -> _SegmentEffect:
+def _combine_cwd(current: str, target: str) -> str:
+    clean = target.replace("\\", "/")
+    if not clean or clean == ".":
+        return current
+    if (
+        clean in ("-", "~")
+        or clean.startswith(("/", "~/"))
+        or (len(clean) >= 2 and clean[1] == ":" and clean[0].isalpha())
+    ):
+        if clean.startswith("~/"):
+            rest = posixpath.normpath(clean[2:])
+            return "~" if rest == "." else f"~/{rest}"
+        norm = posixpath.normpath(clean)
+        return "" if norm == "." else norm
+    if current == "-":
+        return "-"
+    if current == "~" or current.startswith("~/"):
+        rest = posixpath.normpath(posixpath.join(current[2:], clean)) if current.startswith("~/") else posixpath.normpath(clean)
+        return "~" if rest == "." else f"~/{rest}"
+    joined = posixpath.join(current, clean) if current else clean
+    norm = posixpath.normpath(joined)
+    return "" if norm == "." else norm
+
+
+def _update_shell_cwd(cmd: Sequence[str], shell_cwd: str, dir_stack: list[str]) -> str:
+    name = cmd[0].rsplit("/", 1)[-1].lower()
+    if name == "cd":
+        parsed = _scan_options(cmd, keep_dash=True)
+        target = parsed.positionals[0] if parsed.positionals else "~"
+        return _combine_cwd(shell_cwd, target)
+    if name == "pushd":
+        parsed = _scan_options(cmd, keep_dash=True)
+        if "-n" in parsed.seen:
+            return shell_cwd
+        if not parsed.positionals:
+            if dir_stack:
+                prev = dir_stack.pop()
+                dir_stack.append(shell_cwd)
+                return prev
+            return shell_cwd
+        arg = parsed.positionals[0]
+        if arg.startswith("+") and arg[1:].isascii() and arg[1:].isdigit():
+            full = [shell_cwd, *reversed(dir_stack)]
+            n = int(arg[1:])
+            if n < len(full):
+                rotated = full[n:] + full[:n]
+                dir_stack[:] = list(reversed(rotated[1:]))
+                return rotated[0]
+            return shell_cwd
+        dir_stack.append(shell_cwd)
+        return _combine_cwd(shell_cwd, arg)
+    if name == "popd":
+        parsed = _scan_options(cmd, keep_dash=True)
+        if "-n" in parsed.seen:
+            if dir_stack:
+                dir_stack.pop()
+            return shell_cwd
+        return dir_stack.pop() if dir_stack else shell_cwd
+    return shell_cwd
+
+
+def _parse_git(
+    words: Sequence[str], git_ctx: _GitContext, default_cwd: str = "", env: Mapping[str, str] = (),
+) -> _SegmentEffect:
     g_args = _scan_options(
         words, short_values="Cc", long_values=_GIT_GLOBAL_LONG_VALUES, stop_at_positional=True, strip_short_eq=True,
     )
     if g_args.rest_index >= len(words):
         return _SegmentEffect()
-    git_cwd = ""
+    git_cwd = default_cwd
     for flag, val in g_args.options:
         if flag == "-C" and val:
-            git_cwd = val if (not git_cwd or Path(val).is_absolute()) else str(Path(git_cwd) / val)
+            git_cwd = _combine_cwd(git_cwd, val)
+    gd_opt = next((v for f, v in reversed(g_args.options) if f == "--git-dir"), None)
+    git_dir = gd_opt if gd_opt is not None else (env.get("GIT_DIR", "") if isinstance(env, Mapping) else "")
+    if git_dir:
+        norm_gd = posixpath.normpath(git_dir.replace("\\", "/"))
+        if norm_gd != ".git":
+            git_cwd = _combine_cwd(git_cwd, norm_gd) or f"git-dir:{norm_gd}"
     sub, rest, host = words[g_args.rest_index], words[g_args.rest_index + 1 :], None
     if sub == "remote":
         r_head = _scan_options(rest, start=0, stop_at_positional=True)
@@ -1050,7 +1247,8 @@ def _parse_git(words: Sequence[str], git_ctx: _GitContext) -> _SegmentEffect:
         is_add = action == "add"
         r_args = _scan_options(
             rest, start=r_head.rest_index + 1,
-            short_values="tm" if is_add else "", long_values=_words("--mirror") if is_add else frozenset(),
+            short_values="tm" if is_add else "",
+            long_values=_words("--track --master") if is_add else frozenset(),
         )
         blocked = bool(r_args.seen & {"-h", "--help"}) or (not is_add and "--delete" in r_args.seen)
         if not blocked and len(r_args.positionals) >= 2:
@@ -1101,13 +1299,14 @@ def _consume_body_match(body: str, seg_probe: str) -> str | None:
 
 def _analyse_shell_segment_words(
     words: Sequence[str], input_redirects: Sequence[str], piped_files: Sequence[str],
-    sub_labels: Sequence[str], git_ctx: _GitContext, depth: int,
+    sub_labels: Sequence[str], git_ctx: _GitContext, depth: int, shell_cwd: str = "",
 ) -> tuple[_SegmentEffect, list[_ShellStep]]:
-    env, cmd = _unwrap_command(words)
+    env, cmd, chdir = _unwrap_command(words)
     if not cmd:
         return _SegmentEffect(), []
+    effective_cwd = _combine_cwd(shell_cwd, chdir) if chdir else shell_cwd
     if (nested := shell_script(cmd)) is not None and depth < _MAX_SHELL_DEPTH:
-        return _SegmentEffect(), _analyse_shell_command(nested, git_ctx, depth + 1)
+        return _SegmentEffect(), _analyse_shell_command(nested, git_ctx, depth + 1, shell_cwd=effective_cwd)
     stdin, name = [*input_redirects, *piped_files], cmd[0].rsplit("/", 1)[-1].lower()
     if name in ("curl", "wget", "http", "https"):
         fn = _parse_curl if name == "curl" else _parse_wget if name == "wget" else _parse_httpie
@@ -1121,20 +1320,25 @@ def _analyse_shell_segment_words(
     if name == "gh":
         return _parse_gh(cmd, env, stdin, sub_labels), []
     if name == "git":
-        return _parse_git(cmd, git_ctx), []
+        return _parse_git(cmd, git_ctx, default_cwd=effective_cwd, env=env), []
     return _SegmentEffect(read_files=_shell_read_files(cmd)), []
 
 
 def _analyse_tokens(
     tokens: Sequence[str], git_ctx: _GitContext, depth: int, live_bodies: Sequence[str] = (),
+    shell_cwd: str = "",
 ) -> list[_ShellStep]:
     steps, segments, piped_files, remaining = [], _extract_segments_from_tokens(tokens), [], list(live_bodies)
+    dir_stack: list[str] = []
     for seg in segments:
         if not seg.piped_in:
             piped_files = []
         sub_labels: list[str] = []
         if depth < _MAX_SHELL_DEPTH:
-            sub_steps = [st for sub in seg.substitutions for st in _analyse_tokens(sub, git_ctx, depth + 1)]
+            sub_steps = [
+                st for sub in seg.substitutions
+                for st in _analyse_tokens(sub, git_ctx, depth + 1, shell_cwd=shell_cwd)
+            ]
             if remaining:
                 seg_probe, matched, kept = " ".join(seg.words), [], []
                 for body in remaining:
@@ -1145,13 +1349,17 @@ def _analyse_tokens(
                         kept.append(body)
                 remaining = kept
                 for body in matched:
-                    sub_steps.extend(_analyse_shell_command(body, git_ctx, depth + 1))
+                    sub_steps.extend(_analyse_shell_command(body, git_ctx, depth + 1, shell_cwd=shell_cwd))
             for st in sub_steps:
                 steps.append(st)
                 _add_unique(sub_labels, st.sensitive_reads)
         effect, nested_steps = _analyse_shell_segment_words(
-            seg.words, seg.input_redirects, piped_files, sub_labels, git_ctx, depth,
+            seg.words, seg.input_redirects, piped_files, sub_labels, git_ctx, depth, shell_cwd=shell_cwd,
         )
+        if not seg.piped_in:
+            _, cmd, chdir = _unwrap_command(seg.words)
+            if not chdir and cmd and cmd[0].rsplit("/", 1)[-1].lower() in ("cd", "pushd", "popd"):
+                shell_cwd = _update_shell_cwd(cmd, shell_cwd, dir_stack)
         reads: list[str] = []
         _add_unique(reads, (_classify_sensitive_path(p) for p in (*seg.input_redirects, *effect.read_files)))
         if seg.input_redirects or effect.read_files:
@@ -1161,17 +1369,23 @@ def _analyse_tokens(
         steps.extend(nested_steps)
 
     if depth < _MAX_SHELL_DEPTH and remaining:
-        if extra := [st for body in remaining for st in _analyse_shell_command(body, git_ctx, depth + 1)]:
+        if extra := [
+            st for body in remaining for st in _analyse_shell_command(body, git_ctx, depth + 1, shell_cwd=shell_cwd)
+        ]:
             steps = (extra + steps) if len(segments) <= 1 else (steps + extra)
     return steps
 
 
-def _analyse_shell_command(command: str, git_ctx: _GitContext, depth: int = 0) -> list[_ShellStep]:
+def _analyse_shell_command(
+    command: str, git_ctx: _GitContext, depth: int = 0, shell_cwd: str = "",
+) -> list[_ShellStep]:
     if not command or depth > _MAX_SHELL_DEPTH:
         return []
     tokens, _ = _lex(command)
     has_sub = depth < _MAX_SHELL_DEPTH and ("$(" in command or "`" in command)
-    return _analyse_tokens(tokens, git_ctx, depth, live_bodies=_substitution_bodies(command) if has_sub else ())
+    return _analyse_tokens(
+        tokens, git_ctx, depth, live_bodies=_substitution_bodies(command) if has_sub else (), shell_cwd=shell_cwd,
+    )
 
 
 # Fetch, A2A, read-tool, and MCP host discovery
@@ -1193,7 +1407,7 @@ def _extract_urls_from_text(text: str, *, allow_ws: bool = False, whatwg: bool =
     pattern = _ANY_HTTP_WS_URL_RE if allow_ws else _HTTP_URL_IN_TEXT_RE
     return list(dict.fromkeys(
         h for m in pattern.finditer(text)
-        if (h := _extract_url_host(m.group(0).rstrip(".,;:!?)'\""), allow_single_label=True, whatwg=whatwg))
+        if (h := _extract_url_host(m.group(0).rstrip(_URL_TRAILING_STRIP), allow_single_label=True, whatwg=whatwg))
     ))
 
 
@@ -1276,17 +1490,21 @@ def _urls_from_command(cmd: Any, args: Any = None) -> list[str]:
     )
     if isinstance(args, list):
         tokens.extend(p for p in args if isinstance(p, str))
-    return list(dict.fromkeys(h for tok in tokens if "://" in tok for h in _extract_urls_from_text(tok, allow_ws=True)))
+    return list(dict.fromkeys(
+        h for tok in tokens if "://" in tok for h in _extract_urls_from_text(tok, allow_ws=True, whatwg=True)
+    ))
 
 
 def _mcp_host_of(entry: Any) -> str | None:
     if isinstance(entry, str):
-        return _extract_url_host(entry, allow_single_label=True)
+        return _extract_url_host(entry, allow_single_label=True, whatwg=True)
     if not isinstance(entry, Mapping):
         return None
     for key in _MCP_URL_KEYS:
         val = entry.get(key)
-        if isinstance(val, str) and val.strip() and (host := _extract_url_host(val, allow_single_label=True)):
+        if isinstance(val, str) and val.strip() and (
+            host := _extract_url_host(val, allow_single_label=True, whatwg=True)
+        ):
             return host
     return next(iter(_urls_from_command(entry.get("command"), entry.get("args"))), None)
 
@@ -1321,7 +1539,7 @@ def _session_start_mcp(events: Sequence[TraceEvent]) -> tuple[str | None, dict[s
             continue
         direct = [
             h for h in (
-                _extract_url_host(str_field(event.data, "remote_url"), allow_single_label=True),
+                _extract_url_host(str_field(event.data, "remote_url"), allow_single_label=True, whatwg=True),
                 *_urls_from_command(event.data.get("command")),
             ) if h
         ]
@@ -1511,11 +1729,21 @@ class _SessionTracker:
                 self._emit("shell", step.hosts, step.uploads, eid, rec)
         mcp_hosts: list[str] = []
         _add_unique(mcp_hosts, (
-            _extract_url_host(str_field(event.data, k), allow_single_label=True)
+            _extract_url_host(str_field(event.data, k), allow_single_label=True, whatwg=True)
             for k in ("remote_url", "server_url", "mcp_server_url")
         ))
         srv = str_field(event.data, "mcp_server_name").strip() or (mcp_prefix or "")
-        _add_unique(mcp_hosts, [(self._lookup_mcp_server(srv) or self._proxy_mcp) if srv else self._proxy_mcp])
+        if srv:
+            _add_unique(mcp_hosts, [self._lookup_mcp_server(srv)])
+        elif not mcp_hosts and self._proxy_mcp:
+            is_local_tool = (
+                base_tool in _READ_TOOLS or base_tool in _FETCH_TOOLS
+                or event.data.get("event_subtype") == "a2a_call"
+                or is_edit(event) or is_editor_view(event) or editor_access(event) == "read"
+                or runs_command(event) or raw_tool == "task" or raw_tool in SLASH_COMMAND_TOOLS
+            )
+            if not is_local_tool:
+                _add_unique(mcp_hosts, [self._proxy_mcp])
         raw_mcp = _extract_arg_uploads(event_arguments(event), file_keys=(*_FILE_ARG_KEYS, "path")) if (
             mcp_hosts and base_tool in _MCP_UPLOAD_TOOL_NAMES and base_tool not in _FETCH_TOOLS
         ) else ()

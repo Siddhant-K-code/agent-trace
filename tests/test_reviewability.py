@@ -5233,11 +5233,11 @@ class TestNetworkScope(_StoreCase):
         self.assertNotIn("``", no_eid_md)
         self.assertNotIn("event )", no_eid_md)
 
-        # Untrusted pipe, HTML, and ANSI characters cannot break Markdown table cells.
+        # Untrusted pipe, HTML, and ANSI characters cannot break Markdown table cells or double-escape '|'.
         hostile = Finding("scope", "present", "medium", "src", "detail", {"network": {
             "destinations": [{
                 "host": "bad|host<img src=x>\x1b[31m.example",
-                "tools": ["shell<img src=y>"],
+                "tools": ["shell|pipe<img src=y>"],
                 "expected": False,
                 "calls": 1,
             }],
@@ -5247,7 +5247,7 @@ class TestNetworkScope(_StoreCase):
             "unexpected_hosts_count": 1,
             "uploads": [{
                 "event_id": "e|1", "session_id": "s1", "tool": "shell",
-                "host": "bad|host.example", "kind": "file<img src=z>`@bot",
+                "host": "bad|host.example", "kind": "file|body<img src=z>`@bot",
                 "sensitive_label": "key|secret", "expected": False,
             }],
             "uploads_count": 1,
@@ -5267,6 +5267,35 @@ class TestNetworkScope(_StoreCase):
         self.assertEqual(row.replace("\\|", "").count("|"), 6)
         self.assertNotIn("<img", row)
         self.assertNotIn("\x1b", row)
+        self.assertNotIn("\\/", row)
+        self.assertIn("shell/pipe", row)
+        self.assertIn("file/body", row)
+
+        # Truncated mixed allow/unexpected destinations compute allowed_total from destinations_count.
+        mixed_trunc = Finding("scope", "present", "medium", "src", "detail", {"network": {
+            "destinations": [
+                {"host": f"u{i}.example", "tools": ["fetch"], "expected": False, "calls": 1}
+                for i in range(6)
+            ] + [
+                {"host": f"ok{i}.example", "tools": ["fetch"], "expected": True, "calls": 1}
+                for i in range(6)
+            ],
+            "destinations_count": 30,
+            "by_tool": {"fetch": [f"u{i}.example" for i in range(6)]},
+            "unexpected_hosts": [f"u{i}.example" for i in range(6)],
+            "unexpected_hosts_count": 8,
+            "uploads": [],
+            "uploads_count": 0,
+            "alerts": [],
+            "alerts_count": 0,
+            "allow": ["*.example"],
+            "window": 10,
+        }})
+        mixed_lines = _network_lines(mixed_trunc, lambda s: s)
+        self.assertEqual([(label, more) for label, _, more in mixed_lines], [
+            ("Network hosts outside allowlist", 3),
+            ("Network hosts (allowed)", 17),
+        ])
 
     def test_network_uses_review_checkout_for_mcp_json_and_git_remotes(self):
         # Set up a git repo in self.tmp.name (the review checkout) and a separate recorded cwd.
@@ -5307,6 +5336,32 @@ class TestNetworkScope(_StoreCase):
                 "shell": ["mirror.example"],
             })
             self.assertNotIn("recorded-cwd.example", json.dumps(network))
+
+            # CI path: build_report with changed_files reuses the single checkout in _with_network
+            # without spawning an extra _checkout(".") call for network analysis.
+            real_checkout = reviewability_module._checkout
+            checkout_kwargs: list[dict] = []
+
+            def _counting_checkout(*args, **kwargs):
+                checkout_kwargs.append(dict(kwargs))
+                return real_checkout(*args, **kwargs)
+
+            with patch.object(reviewability_module, "_checkout", side_effect=_counting_checkout):
+                ci_report = build_report(
+                    self.store,
+                    [LinkedSession(sid, "branch")],
+                    Threshold(),
+                    branch=BRANCH,
+                    changed_files=["src/auth.py"],
+                )
+            self.assertTrue(checkout_kwargs)
+            self.assertTrue(all(kw.get("tracked") for kw in checkout_kwargs))
+            ci_network = self.finding(ci_report, "scope").facts["network"]
+            self.assertEqual(ci_network["by_tool"], {
+                "mcp": ["checkout-mcp.example"],
+                "shell": ["mirror.example"],
+            })
+            self.assertNotIn("recorded-cwd.example", json.dumps(ci_network))
 
 
 if __name__ == "__main__":
