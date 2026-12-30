@@ -114,8 +114,66 @@ class TestFiles(InventoryCase):
             ("instructions", "project", "CLAUDE.md"),
             *(("import", "project", f"docs/{name}.md") for name in ("one", "two", "three", "four")),
         ])  # "@~/mine.md," names a file that does not exist
-        self.write(self.repo / "CLAUDE.md", "@~/mine.md")
-        self.assertIn(("import", "user", None), self.files())
+
+    def test_a_home_folder_in_the_repository_gives_no_paths(self):
+        self.write(self.home / "Documents/plan.md", "@more.md")
+        self.write(self.home / "Documents/more.md", "x")
+        self.write(self.home / ".claude/CLAUDE.md", "@~/Documents/plan.md")
+        self.write(self.home / "CLAUDE.md", "x")
+        self.write(self.home / "notes/AGENTS.md", "x")
+        self.write(self.home / "w/.claude/settings.json", {"hooks": {"Stop": []}})
+        self.write(self.home / "w/.mcp.json", "{")
+        os.environ["COPILOT_CUSTOM_INSTRUCTIONS_DIRS"] = str(self.home / "notes")
+        for root in (self.home, self.base):
+            for cwd in (root, self.home / "w"):
+                with self.subTest(root=root, cwd=cwd):
+                    if cwd != root:
+                        (root / ".git").mkdir()
+                    hook_files = [{"path": (self.home / "w/.claude/settings.json").relative_to(root).as_posix(),
+                                   "digest": "a" * 32}]
+                    for provider in ("claude", "copilot"):
+                        found = config_inventory(provider, {}, str(cwd), hook_files)
+                        entries = found["files"] + found.get("unread", [])
+                        self.assertGreater(len(entries), 1)
+                        self.assertEqual({(item["scope"], item.get("path")) for item in entries},
+                                         {("user", None)})
+                    if cwd != root:
+                        (root / ".git").rmdir()
+        # A file of the repository beside the home folder keeps its path.
+        self.write(self.base / "CLAUDE.md", "x")
+        self.assertIn(("instructions", "project", "CLAUDE.md"), self.files(cwd=self.base))
+
+    def test_an_import_has_the_scope_of_the_file_that_names_it(self):
+        self.write(self.repo / "docs/a.md", "x")
+        self.write(self.home / ".claude/CLAUDE.md", f"@{self.repo.as_posix()}/docs/a.md")
+        self.assertEqual([item for item in self.files() if item[0] == "import"], [("import", "user", None)])
+
+    def test_a_project_file_cannot_have_a_users_file_read(self):
+        self.write(self.home / ".netrc", "password")
+        self.write(self.home / "shared.md", "x")
+        self.write(self.home / ".claude/more.md", "x")
+        self.write(self.repo / "CLAUDE.md", "@~/.netrc @~/.claude/more.md @~/shared.md @in.md")
+        self.write(self.repo / "in.md", "@~/.netrc")
+        outside = {"kind": "import", "scope": "user", "digest": None, "reason": "outside_repository"}
+        found = self.inventory()
+        self.assertEqual(found["files"].count(outside), 2)
+        self.assertEqual(len([item for item in found["files"] if item["digest"]]), 3)
+        self.assertFalse(found["complete"])
+        # The user's own file names one of them too, one import further on.
+        self.write(self.home / ".claude/CLAUDE.md", "@more.md")
+        self.write(self.home / ".claude/more.md", "@~/shared.md")
+        self.assertEqual(self.inventory()["files"].count(outside), 1)
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_a_link_in_the_repository_does_not_lead_an_import_out(self):
+        self.write(self.home / ".netrc", "password")
+        self.write(self.repo / "CLAUDE.md", "@notes.md")
+        (self.repo / "notes.md").symlink_to(self.home / ".netrc")
+        self.assertIn({"kind": "import", "scope": "project", "path": "notes.md", "digest": None,
+                       "reason": "outside_repository"}, self.inventory()["files"])
+        # Copilot CLI refuses such an import, so it is not listed.
+        (self.repo / "AGENTS.md").write_text("@notes.md")
+        self.assertEqual([item for item in self.files("copilot") if item[0] == "import"], [])
 
     def test_an_import_loop_ends(self):
         self.write(self.repo / "CLAUDE.md", "@a.md")
@@ -147,8 +205,8 @@ class TestDigest(InventoryCase):
         return self.inventory(provider)["digest"]
 
     def test_same_setup_same_digest_on_another_machine(self):
-        self.write(self.repo / "CLAUDE.md", "one\ntwo\n@~/me.md\n")
-        self.write(self.home / "me.md", "me")
+        self.write(self.repo / "CLAUDE.md", "one\ntwo\n@~/.claude/me.md\n")
+        self.write(self.home / ".claude/me.md", "me")
         self.write(self.home / ".claude/skills/s/SKILL.md", "a\nb\n")
         first = self.inventory()
         self.assertRegex(first["digest"], r"\A[0-9a-f]{32}\Z")
@@ -157,7 +215,7 @@ class TestDigest(InventoryCase):
         os.environ.update(HOME=str(self.base / "Users"), USERPROFILE=str(self.base / "Users"))
         moved = self.base / "elsewhere"
         shutil.move(self.repo, moved)
-        self.write(moved / "CLAUDE.md", "one\r\ntwo\r\n@~/me.md\r\n")
+        self.write(moved / "CLAUDE.md", "one\r\ntwo\r\n@~/.claude/me.md\r\n")
         self.write(self.base / "Users/.claude/skills/s/SKILL.md", "a\r\nb\r\n")
         self.assertEqual(self.inventory(cwd=moved), first)
         self.assertNotIn(str(self.base), json.dumps(first))
@@ -209,7 +267,7 @@ class TestUnread(InventoryCase):
         self.write(self.repo / "CLAUDE.md", "x" * 11)
         for name in ("SKILL.md", "b", "c"):
             self.write(self.repo / ".claude/skills/s" / name, "x")
-        with patch.object(inventory_module, "_MAX_FOLDER_FILES", 2), \
+        with patch.object(inventory_module, "_MAX_FOLDER_ENTRIES", 2), \
                 patch.object(inventory_module._Reader.read, "__defaults__", (10,)):
             found = self.inventory()
         self.assertEqual(found["files"], [{"kind": "instructions", "scope": "project", "path": "CLAUDE.md",
@@ -221,9 +279,44 @@ class TestUnread(InventoryCase):
     def test_the_whole_inventory_has_a_limit(self):
         for name in "abc":
             self.write(self.repo / f".claude/skills/{name}/SKILL.md", "x")
-        with patch.object(inventory_module, "_MAX_TOTAL_FILES", 2):
+        # The three folders count too.
+        with patch.object(inventory_module, "_MAX_TOTAL_ENTRIES", 5):
             self.assertEqual([item.get("reason") for item in self.inventory()["skills"]],
                              [None, None, "too_large"])
+
+    def test_folders_count_against_the_limits(self):
+        skill = self.write(self.repo / ".claude/skills/s/SKILL.md", "x").parent
+        for name in "abc":
+            (skill / name).mkdir()
+            (self.repo / ".claude/rules" / name).mkdir(parents=True)
+        self.assertTrue(self.inventory()["complete"])
+        with patch.object(inventory_module, "_MAX_FOLDER_ENTRIES", 2):
+            found = self.inventory()
+        self.assertEqual(found["skills"][0]["reason"], "too_large")
+        self.assertEqual(found["unread"], [
+            {"kind": "rules", "scope": "project", "path": ".claude/rules", "reason": "too_large"}])
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_links_that_multiply_end(self):
+        def tree(folder: Path, levels: int) -> None:
+            for level in range(levels):
+                (folder / f"l{level}").mkdir(parents=True)
+            for level in range(levels - 1):
+                for name in "ab":
+                    (folder / f"l{level}" / name).symlink_to(f"../l{level + 1}")
+
+        skill = self.write(self.repo / ".claude/skills/s/SKILL.md", "x").parent
+        tree(skill, 40)  # 2^40 paths
+        self.assertEqual(self.inventory()["skills"][0]["reason"], "too_large")
+
+        skills = self.repo / ".agents/skills"
+        for level in range(6):
+            (skills / f"l{level}").mkdir(parents=True)
+        for level in range(5):
+            for name in "abcdefgh":
+                (skills / f"l{level}" / name).symlink_to(f"../l{level + 1}")
+        self.assertEqual(self.inventory("codex")["unread"], [
+            {"kind": "skills", "scope": "project", "path": ".agents/skills", "reason": "too_large"}])
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
     def test_a_fifo_does_not_block_the_start(self):
@@ -233,6 +326,17 @@ class TestUnread(InventoryCase):
         found = self.inventory()
         self.assertEqual((found["files"][0]["reason"], found["skills"][0]["reason"]),
                          ("not_a_file", "not_a_file"))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_a_fifo_in_copilots_settings_does_not_block_the_start(self):
+        root = self.home / ".copilot"
+        self.write(root / "installed-plugins/m/p/plugin.json", {})
+        os.mkfifo(root / "config.json")
+        os.mkfifo(root / "settings.json")
+        found = self.inventory("copilot")
+        self.assertEqual([item["name"] for item in found["plugins"]], ["p@m"])
+        self.assertEqual(found["unread"], [{"kind": "config", "scope": "user", "reason": "not_a_file"},
+                                           {"kind": "settings", "scope": "user", "reason": "not_a_file"}])
 
     @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
     def test_links(self):
@@ -321,9 +425,21 @@ class TestSkillsAndPlugins(InventoryCase):
         self.assertEqual([item["name"] for item in found["mcp_servers"]], ["here", "on"])
         self.assertEqual([item["path"] for item in found["files"]], ["TEAM.md"])
 
+    def test_a_commit_as_a_version_is_shortened_as_the_redactor_would_mask_it(self):
+        sha = "0123456789abcdef" * 4
+        self.write(self.home / ".claude/settings.json", {"enabledPlugins": {"p@m": True}})
+        for version, expected in ((sha[:40], sha[:32]), (sha, sha[:32]), (f"1.0+{sha[:40]}", f"1.0+{sha[:32]}"),
+                                  (sha[:39], sha[:39]), ("1\uff56", "unknown")):
+            with self.subTest(version=version):
+                self.write(self.home / ".claude/plugins/installed_plugins.json", {
+                    "plugins": {"p@m": [{"installPath": "/none", "version": version}]}})
+                self.assertEqual(self.inventory()["plugins"][0]["version"], expected)
+
     def test_copilot_plugins(self):
         root = self.home / ".copilot"
-        for name in ("m/p", "m/off", "_direct/d"):
+        self.write(root / "config.json", '// written by Copilot\n{"installedPlugins": [{"name": "off2", '
+                                         '"marketplace": "m", "enabled": false}]}')
+        for name in ("m/p", "m/off", "m/off2", "_direct/d"):
             self.write(root / "installed-plugins" / name / "plugin.json", {"version": "1.0.0"})
         self.write(root / "settings.json", {"enabledPlugins": {"off@m": False}})
         self.write(root / "mcp-config.json", {"mcpServers": {"x": {"url": "https://x.test"}}})
@@ -363,6 +479,12 @@ class TestMcpServers(InventoryCase):
             ("uvx", ["b@1.2"], "uvx", "b", "1.2", True),
             ("uvx", ["b@latest"], "uvx", "b", "latest", False),
             ("uvx", ["--from", "b>=1", "run"], "uvx", "b", ">=1", False),
+            ("uvx", ["--from", f"git+https://{MARKER}@x.test/r", "r"], "uvx", "unknown", "unknown", False),
+            ("pipx", ["run", "--spec", f"git+https://{MARKER}@x.test/r", "r"],
+             "pipx", "unknown", "unknown", False),
+            ("npx", [f"b@{sha[:40]}"], "npx", "b", sha[:32], False),
+            ("docker", ["run", f"b:{sha[:40]}"], "docker", "b", sha[:32], False),
+            ("npx", ["b@\u0661.2.3"], "npx", "b", "unknown", False),
             ("uvx", ["--index-url", f"https://{MARKER}@x", "b==1"], "uvx", "b", "1", True),
             ("uv", ["tool", "run", "b==1.0"], "uv", "b", "1.0", True),
             ("pipx", ["run", "--spec", "b==1.0", "c"], "pipx", "b", "1.0", True),
@@ -409,6 +531,10 @@ class TestAgentVersion(InventoryCase):
             ({"AI_AGENT": "claude-code_2-1-358_harness", "CLAUDE_CODE_VERSION": "2.1.42"}, "2.1.358"),
             ({"CLAUDE_CODE_VERSION": "2.1.42"}, "2.1.42"),
             ({"AI_AGENT": "other_1-2-3"}, "unknown"),
+            ({"CLAUDE_CODE_VERSION": "1" * 64}, "1" * 64),
+            ({"CLAUDE_CODE_VERSION": "1" * 65}, "unknown"),
+            ({"CLAUDE_CODE_VERSION": "1\uff56\uff45\uff52"}, "unknown"),
+            ({"AI_AGENT": "claude-code_\u0663-\u0661-\u0662_harness"}, "unknown"),
             ({}, "unknown"),
         ):
             with self.subTest(env=env), patch.dict(os.environ, env):
@@ -429,6 +555,9 @@ class TestAgentVersion(InventoryCase):
         other = str(self.write(self.base / "other.jsonl", '{}\n{"type":"session_meta","cli_version":"1.0.0"}'))
         for value in (other, str(self.base), str(self.base / "none"), 3, None):
             self.assertEqual(agent_version("codex", {"transcript_path": value})[0], "unknown")
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.base / "pipe")
+            self.assertEqual(agent_version("codex", {"transcript_path": str(self.base / "pipe")})[0], "unknown")
 
 
 class TestHook(InventoryCase):
@@ -472,12 +601,23 @@ class TestHook(InventoryCase):
         self.assertNotIn("config_inventory", data)
         self.assertEqual(meta.inventory_digest, "")
 
-    def test_metadata_only_keeps_it_and_push_sends_no_name_or_digest(self):
-        self.write(self.repo / "CLAUDE.md", "one")
+    def test_metadata_only_keeps_digests_and_push_sends_no_name_or_digest(self):
+        self.write(self.repo / ".claude/rules/private-name.md", "one")
+        self.write(self.repo / ".mcp.json", {"mcpServers": {"private-name": {"command": "uvx", "args": [
+            "private-name==1.0"]}}})
         self.write(self.repo / ".claude/skills/private-name/SKILL.md", "x")
         meta, data, _ = self.start()
-        kept, _ = hooks.metadata_only_data(data)
-        self.assertEqual(kept["config_inventory"], data["config_inventory"])
+        kept, omitted = hooks.metadata_only_data(data)
+        kept, full = kept["config_inventory"], data["config_inventory"]
+        self.assertTrue(omitted)
+        self.assertNotIn("private-name", json.dumps(kept))
+        self.assertEqual(kept["files"], [{**full["files"][0], "path": "[OMITTED]"}])
+        self.assertEqual(kept["skills"], [{**full["skills"][0], "name": "[OMITTED]"}])
+        self.assertEqual(kept["mcp_servers"], [{
+            "name": "[OMITTED]", "scope": "project", "transport": "[OMITTED]", "program": "[OMITTED]",
+            "package": "[OMITTED]", "version": "[OMITTED]", "pinned": True}])
+        self.assertEqual([kept[key] for key in ("schema", "complete", "digest")],
+                         [1, True, meta.inventory_digest])
         line = push.metadata_tier_event(
             {"event_type": "session_start", "timestamp": 1.0, "data": data}, 1, "s", "", push.Counter())
         sent = json.loads(line)["data"]["config_inventory"]

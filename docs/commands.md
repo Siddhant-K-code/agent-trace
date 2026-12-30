@@ -2340,7 +2340,8 @@ value (prompts, responses, tool input and output, errors, paths, diffs) with
 `[OMITTED]`. On read/fetch `tool_result` events, `--metadata-only` preserves the
 line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
 `summary` flag, and `sha256` hash inside `read` while replacing `read.path` and
-`read.url` with `[OMITTED]`. Secret redaction is always on, whatever
+`read.url` with `[OMITTED]`. The [recorded setup](#recorded-setup) keeps kinds,
+scopes and digests, and no name, path or version. Secret redaction is always on, whatever
 `AGENT_TRACE_NO_REDACT` says, and each event records `"capture": "metadata-only"`.
 `setup --managed` uses it. See [Platform-team install](platform-install.md#metadata-only-capture).
 
@@ -2415,18 +2416,26 @@ holds the digest of the latest start as `inventory_digest`.
 | `skills` | `name`, `scope` and `digest` of each skill. The digest covers every file in the skill's folder |
 | `plugins` | `name`, `scope`, `version` and `digest` of each enabled plugin. The digest covers its folder |
 | `mcp_servers` | `name`, `scope`, `transport`, `program`, `package`, `version` and `pinned` of each server |
-| `unread` | Settings that could not be read, each with a `reason`. Absent when there are none |
+| `unread` | Settings and folders that could not be read, each with a `reason`. Absent when there are none |
 | `complete` | `false` when something has a `reason` in place of a digest, or is in `unread` |
 | `digest` | The digest of all of the above |
 
 - It lists what was present, not what the agent loaded. For example, Claude
   Code reads `AGENTS.md` only in a project without a `CLAUDE.md`, and both are
   listed. Files that load later, from a subdirectory, are not listed.
-- `scope` is `project`, `user`, `managed` or `plugin`. A file outside the
-  repository has no path. One from a folder above the repository is `user`.
-- No content is recorded, but a digest can confirm a guessed file. The
-  metadata tier that `push` and `hook --metadata-only` send has no name, path,
-  version or digest of it.
+- `scope` is `project`, `user`, `managed` or `plugin`. Only a `project` file
+  has a path. A file outside the repository is `user`, and so is one below your
+  home folder when the repository, or the working directory outside git, is
+  the home folder or a folder above it. An import has the scope of the file
+  that names it.
+- What a project's file imports from outside the repository and the agent's own
+  folder, such as `@~/notes.md`, is not read. It has the `reason`
+  `outside_repository`.
+- No content is recorded, but a digest can confirm a guessed file. With
+  `hook --metadata-only`, the trace keeps each `kind`, `scope`, `digest` and
+  `pinned`, and every name, path, package and version is `[OMITTED]`. The
+  metadata tier that `push` and `hook --metadata-only` send has no digest
+  either.
 - An MCP server's arguments, environment and URL are never recorded, since they
   can hold a token. `pinned` is `true` for an exact version (`npx pkg@1.2.3`,
   `uvx pkg==1.2.3`, an image with a `sha256` digest) and `false` for one that
@@ -2435,8 +2444,11 @@ holds the digest of the latest start as `inventory_digest`.
   different code of a server that is not pinned. A change to only the arguments
   or the URL does not change the digest.
 - A digest is the first 32 hex digits of a SHA-256. In text files CRLF counts
-  as LF. `.git`, `node_modules`, `__pycache__` and `.DS_Store` do not count.
-- A file over 1 MiB, or a folder over 16 MiB or 2,000 files, gets no digest.
+  as LF. A commit SHA in a version is cut to 32 digits too. `.git`, `node_modules`, `__pycache__` and `.DS_Store` do not count.
+- A file over 1 MiB, or a folder over 16 MiB or 2,000 files and folders, gets
+  no digest. A linked folder counts each time a link leads to it. A folder of
+  skills or rules with more than 2,000 files and folders is in `unread`. One
+  session start reads at most 64 MiB and 20,000 files and folders.
 - Codex settings are TOML, which Python 3.10 cannot read. There, `unread`
   names them.
 - Codex does not tell hooks its version, so it is read from the first line of

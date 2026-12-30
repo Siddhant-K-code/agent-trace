@@ -145,7 +145,6 @@ _METADATA_KEYS = frozenset({
     "permission_mode",
     "redaction",
     "hook_config",
-    "config_inventory",
     CAPTURE_MODE_KEY,
     "tool_name",
     "tool_use_id",
@@ -198,6 +197,24 @@ def _metadata_only_read(read: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     return result, changed
 
 
+# What ``config_inventory`` keeps: enough to match a digest with a known file.
+_INVENTORY_SAFE_KEYS = frozenset({"kind", "scope", "digest"})
+
+
+def _metadata_only_inventory(inventory: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``config_inventory`` without names, paths, packages and versions."""
+    def kept(entry: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: value if key in _INVENTORY_SAFE_KEYS or value is None or isinstance(value, (bool, int))
+            else OMITTED
+            for key, value in entry.items()
+        }
+
+    lists = {key: [kept(entry) for entry in value if isinstance(entry, Mapping)]
+             for key, value in inventory.items() if isinstance(value, list)}
+    return {**kept(inventory), **lists}
+
+
 def metadata_only_data(data: dict) -> tuple[dict, bool]:
     """Return (data without content values, whether anything was omitted).
 
@@ -205,7 +222,8 @@ def metadata_only_data(data: dict) -> tuple[dict, bool]:
     ``OMITTED``, an object keeps only its key names, and a list becomes
     empty. Numbers, Booleans and nulls are kept. Within ``read``, paths and
     URLs become ``OMITTED`` while line ranges, byte counts, summaries and
-    content hashes are preserved.
+    content hashes are preserved. ``config_inventory`` keeps its lists, with
+    the kind, scope and digest of each entry.
     """
     result: dict = {}
     changed = False
@@ -214,6 +232,9 @@ def metadata_only_data(data: dict) -> tuple[dict, bool]:
             sanitized_read, read_changed = _metadata_only_read(value)
             result[key] = sanitized_read
             changed = changed or read_changed
+        elif key == "config_inventory" and isinstance(value, Mapping):
+            result[key] = _metadata_only_inventory(value)
+            changed = changed or result[key] != value
         elif key == "opencode_shell_ref" and isinstance(value, str) and re.fullmatch("[0-9a-f]{24}", value):
             result[key] = value
         elif key in _METADATA_KEYS or value is None or isinstance(value, (bool, int, float)):

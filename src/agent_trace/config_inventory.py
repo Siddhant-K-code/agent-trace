@@ -7,8 +7,8 @@ same setup are found without reading their events.
 
 * The list says what was present, not what the agent loaded. It holds every
   file the agent can read at a session start by its documentation.
-* No content is recorded. A file outside the repository has a scope and no
-  path. An MCP server has its program, package and version, and never its
+* No content is recorded. A file outside the repository, or the user's own when
+  the repository holds the home folder, has a scope and no path. An MCP server has its program, package and version, and never its
   arguments, URL or environment, which can hold a token.
 * The same setup gives the same digest on every machine: no absolute paths,
   and CRLF counts as LF in text files.
@@ -25,7 +25,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -48,9 +48,11 @@ _MAX_FILE_BYTES = 1024 * 1024
 # ~/.claude.json also holds Claude Code's state for every project.
 _MAX_CONFIG_BYTES = 8 * 1024 * 1024
 _MAX_FOLDER_BYTES = 16 * 1024 * 1024
-_MAX_FOLDER_FILES = 2000
+# Entries count files, folders and links, each time one is reached: links can
+# give a few folders any number of paths.
+_MAX_FOLDER_ENTRIES = 2000
 _MAX_TOTAL_BYTES = 64 * 1024 * 1024
-_MAX_TOTAL_FILES = 20_000
+_MAX_TOTAL_ENTRIES = 20_000
 # How deep Claude Code follows ``@path`` imports.
 _MAX_IMPORT_HOPS = 4
 _CODEX_SKILL_DEPTH = 6
@@ -60,7 +62,8 @@ _GENERATED = frozenset({".git", "node_modules", "__pycache__", ".DS_Store"})
 # Claude Code's own markers in an installed plugin's folder.
 _PLUGIN_MARKERS = frozenset({".orphaned_at", ".in_use"})
 
-_VERSION = re.compile(r"\d[\w.+-]{0,63}")
+_VERSION = re.compile(r"\d[\w.+-]{0,63}", re.ASCII)
+_PLUGIN_VERSION = re.compile(r"[\w.+-]{1,64}", re.ASCII)
 
 
 # ---------------------------------------------------------------------------
@@ -81,15 +84,28 @@ def _short(digest: str) -> str:
     return digest[:_DIGEST_LENGTH]
 
 
+def _short_hex(version: str) -> str:
+    """Shorten a commit SHA in a version, which the secret redactor would mask."""
+    return re.sub(r"[0-9a-f]{40,}", lambda match: _short(match.group()), version)
+
+
 class _Reader:
     """Reads regular files, within limits for the whole inventory."""
 
     def __init__(self) -> None:
-        self.files_left = _MAX_TOTAL_FILES
+        self.entries_left = _MAX_TOTAL_ENTRIES
         self.bytes_left = _MAX_TOTAL_BYTES
 
-    def read(self, path: Path, limit: int = _MAX_FILE_BYTES) -> bytes | None:
-        """Return a file's bytes, or None when there is no such file."""
+    def count(self) -> None:
+        if not self.entries_left:
+            raise _Unread("too_large")
+        self.entries_left -= 1
+
+    def read(self, path: Path, limit: int = _MAX_FILE_BYTES, *, counted: bool = False) -> bytes | None:
+        """Return a file's bytes, or None when there is no such file.
+
+        *counted* is for a file that a folder's listing has counted.
+        """
         try:
             info = os.stat(path)
         except (FileNotFoundError, NotADirectoryError):
@@ -99,26 +115,24 @@ class _Reader:
         # Reading a FIFO or a link to /dev/zero would not end.
         if not stat.S_ISREG(info.st_mode):
             raise _Unread("not_a_file")
-        if info.st_size > min(limit, self.bytes_left) or not self.files_left:
+        if info.st_size > min(limit, self.bytes_left):
             raise _Unread("too_large")
+        if not counted:
+            self.count()
         try:
             with open(path, "rb") as handle:
                 data = handle.read(info.st_size + 1)
         except OSError:
             raise _Unread("unreadable") from None
-        self.files_left -= 1
         self.bytes_left -= len(data)
         return data
 
-    def folder_digest(self, folder: Path, skip: frozenset[str] = frozenset()) -> str:
+    def folder_digest(self, folder: Path, skip: Collection[str] = ()) -> str:
         """Digest the names and contents of every file below *folder*."""
         total = hashlib.sha256()
-        files = size = 0
-        for name, path in _walk(folder, skip):
-            files += 1
-            if files > _MAX_FOLDER_FILES:
-                raise _Unread("too_large")
-            data = self.read(path, _MAX_FOLDER_BYTES - size)
+        size = 0
+        for name, path in _walk(_Listing(self), folder, skip):
+            data = self.read(path, _MAX_FOLDER_BYTES - size, counted=True)
             if data is None:  # a link to nothing
                 raise _Unread("unreadable")
             size += len(data)
@@ -127,7 +141,34 @@ class _Reader:
         return _short(total.hexdigest())
 
 
-def _walk(folder: Path, skip: frozenset[str]) -> Iterator[tuple[str, Path]]:
+class _Listing:
+    """Lists the folders of one search, and counts all it lists against both limits."""
+
+    def __init__(self, reader: _Reader) -> None:
+        self.reader = reader
+        self.left = _MAX_FOLDER_ENTRIES
+
+    def names(self, folder: Path, skip: Collection[str] = ()) -> list[str]:
+        """Return the names in *folder* in order, none when there is no such folder."""
+        names = []
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name in _GENERATED or entry.name in skip:
+                        continue
+                    if not self.left:
+                        raise _Unread("too_large")
+                    self.left -= 1
+                    self.reader.count()
+                    names.append(entry.name)
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except OSError:
+            raise _Unread("unreadable") from None
+        return sorted(names)
+
+
+def _walk(listing: _Listing, folder: Path, skip: Collection[str] = ()) -> Iterator[tuple[str, Path]]:
     """Yield (relative name, path) of each file below *folder*, in name order.
 
     Links are followed, as the agents do, but never back into a folder that
@@ -136,13 +177,7 @@ def _walk(folder: Path, skip: frozenset[str]) -> Iterator[tuple[str, Path]]:
     stack = [("", folder, (os.path.realpath(folder),))]
     while stack:
         prefix, current, parents = stack.pop()
-        try:
-            names = sorted(os.listdir(current))
-        except OSError:
-            raise _Unread("unreadable") from None
-        for name in names:
-            if name in _GENERATED or (not prefix and name in skip):
-                continue
+        for name in listing.names(current, () if prefix else skip):
             path = current / name
             if os.path.isdir(path):
                 real = os.path.realpath(path)
@@ -157,12 +192,12 @@ def _walk(folder: Path, skip: frozenset[str]) -> Iterator[tuple[str, Path]]:
 # ---------------------------------------------------------------------------
 
 _PROGRAM = re.compile(r"[A-Za-z0-9._+-]{1,64}")
-_NPM_NAME = re.compile(r"(?:@[a-z0-9~-][\w.~-]*/)?[a-z0-9~-][\w.~-]*", re.IGNORECASE)
+_NPM_NAME = re.compile(r"(?:@[a-z0-9~-][\w.~-]*/)?[a-z0-9~-][\w.~-]*", re.IGNORECASE | re.ASCII)
 _PYPI_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 _IMAGE_NAME = re.compile(r"[a-z0-9][a-z0-9._/:-]*")
-_VERSION_TEXT = re.compile(r"[\w.^~<>=*+!-]{1,64}")
-_EXACT_SEMVER = re.compile(r"v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?")
-_EXACT_PYPI = re.compile(r"\d+(?:[.!]\w+)*(?:\+[\w.]+)?")
+_VERSION_TEXT = re.compile(r"[\w.^~<>=*+!-]{1,64}", re.ASCII)
+_EXACT_SEMVER = re.compile(r"v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", re.ASCII)
+_EXACT_PYPI = re.compile(r"\d+(?:[.!]\w+)*(?:\+[\w.]+)?", re.ASCII)
 _IMAGE_DIGEST = re.compile(r"sha256:([0-9a-f]{64})")
 
 # Options before the package name, by whether a value follows. After an option
@@ -251,6 +286,10 @@ def _package_word(args: list[str], runner: _Runner) -> str | None:
     return None
 
 
+def _version_text(version: str) -> str:
+    return _short_hex(version) if _VERSION_TEXT.fullmatch(version) else UNKNOWN
+
+
 def _split_package(word: str, kind: str) -> tuple[str, str, bool | None]:
     """Return (package, version, pinned) of a package word."""
     if word.startswith((".", "/", "~", "\\")) or re.match(r"[A-Za-z]:[\\/]", word):
@@ -265,7 +304,7 @@ def _split_package(word: str, kind: str) -> tuple[str, str, bool | None]:
             return UNKNOWN, UNKNOWN, False
         if digest:
             return name, "sha256:" + _short(digest.group(1)), True
-        return name, tag if _VERSION_TEXT.fullmatch(tag) else UNKNOWN, False
+        return name, _version_text(tag), False
     if kind == "npm":
         at = word.find("@", 1)
         name, version = (word, "") if at < 0 else (word[:at], word[at + 1:])
@@ -278,7 +317,7 @@ def _split_package(word: str, kind: str) -> tuple[str, str, bool | None]:
         known, exact = _PYPI_NAME.fullmatch(name), _EXACT_PYPI.fullmatch(version)
     if not known:
         return UNKNOWN, UNKNOWN, False
-    return name, version if _VERSION_TEXT.fullmatch(version) else UNKNOWN, bool(exact)
+    return name, _version_text(version), bool(exact)
 
 
 def mcp_server(name: str, scope: str, config: Mapping[str, Any]) -> dict[str, Any]:
@@ -318,7 +357,7 @@ def mcp_server(name: str, scope: str, config: Mapping[str, Any]) -> dict[str, An
 # Agent version
 # ---------------------------------------------------------------------------
 
-_CLAUDE_AI_AGENT = re.compile(r"claude-code[_/](\d+)[-.](\d+)[-.](\d+)(?:[_/].*)?")
+_CLAUDE_AI_AGENT = re.compile(r"claude-code[_/](\d+)[-.](\d+)[-.](\d+)(?:[_/].*)?", re.ASCII)
 _CODEX_VERSION = re.compile(rb'"cli_version":\s*"([\w.+-]{1,64})"')
 
 
@@ -412,9 +451,14 @@ def import_paths(text: str) -> list[str]:
 
 
 class _Collector:
-    def __init__(self, cwd: Path) -> None:
+    def __init__(self, cwd: Path, config_dir: Path) -> None:
         self.cwd = cwd
+        self.config_dir = config_dir
         self.root = git_root(cwd) or cwd
+        home = Path.home()
+        # The home folder, by each of its names, when the repository holds it.
+        self.home = [path for path in dict.fromkeys((home, home.resolve()))
+                     if path.is_relative_to(self.root)]
         # From the working directory up to the repository root.
         self.folders = [cwd]
         while self.folders[-1] != self.root:
@@ -426,7 +470,7 @@ class _Collector:
         self.servers: list[dict[str, Any]] = []
         self.unread: list[dict[str, Any]] = []
         self._seen: set[str] = set()
-        self._imports: list[tuple[Path, str, Path | None, int]] = []
+        self._imports: list[tuple[Path, str, str, Path | None, int]] = []
 
     def _new(self, path: Path) -> bool:
         """False when *path* is already listed, as the home folder's files can be twice.
@@ -440,45 +484,44 @@ class _Collector:
         return True
 
     def _place(self, path: Path, scope: str) -> dict[str, str]:
-        """Return the scope, with the path only for a file in the repository."""
-        if scope == "project":
-            try:
-                return {"scope": scope, "path": path.relative_to(self.root).as_posix()}
-            except ValueError:
-                return {"scope": "user"}
-        return {"scope": scope}
+        """Return the scope, with the path only for a file in the repository.
+
+        In a repository that holds the home folder, the files below it are the
+        user's own, and a path from above it would name the user.
+        """
+        if scope != "project":
+            return {"scope": scope}
+        if not path.is_relative_to(self.root) or any(path.is_relative_to(home) for home in self.home):
+            return {"scope": "user"}
+        return {"scope": scope, "path": path.relative_to(self.root).as_posix()}
 
     # -- files --------------------------------------------------------------
 
     def file(self, kind: str, path: Path, scope: str, *, imports: bool = False,
-             within: Path | None = None, hops: int = 0) -> None:
+             within: Path | None = None, hops: int = 0, counted: bool = False) -> None:
         """List one file if it exists, and queue what it imports."""
+        place = self._place(path, scope)
         try:
-            data = self.reader.read(path)
+            data = self.reader.read(path, counted=counted)
         except _Unread as exc:
             if self._new(path):
-                self.files.append({"kind": kind, **self._place(path, scope), "digest": None,
-                                   "reason": str(exc)})
+                self.files.append({"kind": kind, **place, "digest": None, "reason": str(exc)})
             return
         if data is None or not self._new(path):
             return
         data = _text_bytes(data)
-        self.files.append({"kind": kind, **self._place(path, scope),
-                           "digest": _short(hashlib.sha256(data).hexdigest())})
+        self.files.append({"kind": kind, **place, "digest": _short(hashlib.sha256(data).hexdigest())})
         if imports and hops < _MAX_IMPORT_HOPS:
             text = data.decode("utf-8", "replace")
-            self._imports.extend((path, name, within, hops + 1) for name in import_paths(text))
+            self._imports.extend((path, place["scope"], name, within, hops + 1)
+                                 for name in import_paths(text))
 
     def rules(self, folder: Path, suffix: str, scope: str, *, imports: bool = False) -> None:
         """List each file below *folder* whose name ends in *suffix*."""
-        if not os.path.isdir(folder):
-            return
         try:
-            for count, (name, path) in enumerate(_walk(folder, frozenset())):
-                if count >= _MAX_FOLDER_FILES:
-                    raise _Unread("too_large")
+            for name, path in _walk(_Listing(self.reader), folder):
                 if name.endswith(suffix):
-                    self.file("rules", path, scope, imports=imports)
+                    self.file("rules", path, scope, imports=imports, counted=True)
         except _Unread as exc:
             self.unread.append({"kind": "rules", **self._place(folder, scope), "reason": str(exc)})
 
@@ -486,10 +529,14 @@ class _Collector:
         """List the imported files, after the files that are read by name.
 
         *within* is the folder an agent refuses to import from outside of, and
-        None when it has no such rule.
+        None when it has no such rule. An import has the scope of the file that
+        names it. A project's file can name any file of the user's, such as
+        ~/.netrc, and a digest can confirm a guess of a short one. So what it
+        names outside the repository and the agent's own folder is not read.
         """
+        outside: dict[Path, str] = {}
         while self._imports:
-            source, name, within, hops = self._imports.pop(0)
+            source, scope, name, within, hops = self._imports.pop(0)
             try:
                 if within is None:
                     target = Path(os.path.abspath(source.parent / Path(name).expanduser()))
@@ -503,29 +550,41 @@ class _Collector:
                     continue
             except (OSError, RuntimeError, ValueError):
                 continue
-            inside = target.is_relative_to(self.root)
-            self.file("import", target, "project" if inside else "user",
-                      imports=True, within=within, hops=hops)
+            if scope == "project" and not self._project_can_import(target):
+                outside[target] = scope
+            else:
+                self.file("import", target, scope, imports=True, within=within, hops=hops)
+        # Last, since a file of the user's own can import the same file.
+        for target, scope in outside.items():
+            if self._new(target):
+                self.files.append({"kind": "import", **self._place(target, scope), "digest": None,
+                                   "reason": "outside_repository"})
+
+    def _project_can_import(self, target: Path) -> bool:
+        real = Path(os.path.realpath(target))  # a link in the repository can lead out of it
+        return any(real.is_relative_to(os.path.realpath(folder)) for folder in (self.root, self.config_dir))
 
     # -- skills and plugins -------------------------------------------------
 
     def skill_folder(self, folder: Path, scope: str, depth: int = 1) -> None:
         """List each skill in a folder of skills."""
         try:
-            names = sorted(os.listdir(folder))
-        except OSError:
-            return
-        for name in names:
+            self._skills(_Listing(self.reader), folder, scope, depth)
+        except _Unread as exc:
+            self.unread.append({"kind": "skills", **self._place(folder, scope), "reason": str(exc)})
+
+    def _skills(self, listing: _Listing, folder: Path, scope: str, depth: int) -> None:
+        for name in listing.names(folder):
             path = folder / name
-            if name.startswith(".") or name in _GENERATED or not os.path.isdir(path):
+            if name.startswith(".") or not os.path.isdir(path):
                 continue
             if os.path.isfile(path / "SKILL.md"):
                 if self._new(path):
                     self.skills.append({"name": name, "scope": scope, **self._folder(path)})
             elif depth > 1:
-                self.skill_folder(path, scope, depth - 1)
+                self._skills(listing, path, scope, depth - 1)
 
-    def _folder(self, path: Path, skip: frozenset[str] = frozenset()) -> dict[str, Any]:
+    def _folder(self, path: Path, skip: Collection[str] = ()) -> dict[str, Any]:
         try:
             return {"digest": self.reader.folder_digest(path, skip)}
         except _Unread as exc:
@@ -551,8 +610,8 @@ class _Collector:
             self.mcp_servers(manifest, "plugin")
         if not isinstance(version, str) or version == UNKNOWN:
             version = manifest.get("version")
-        text = version if isinstance(version, str) and re.fullmatch(r"[\w.+-]{1,64}", version) else UNKNOWN
-        self.plugins.append({"name": name, "scope": scope, "version": text, **found})
+        text = version if isinstance(version, str) and _PLUGIN_VERSION.fullmatch(version) else UNKNOWN
+        self.plugins.append({"name": name, "scope": scope, "version": _short_hex(text), **found})
 
     # -- settings -----------------------------------------------------------
 
@@ -613,7 +672,7 @@ def _dict(value: object) -> dict:
 
 
 def _claude(found: _Collector) -> None:
-    user, managed = claude_config_dir(), claude_managed_settings_dir()
+    user, managed = found.config_dir, claude_managed_settings_dir()
     found.file("instructions", managed / "CLAUDE.md", "managed", imports=True)
     found.file("instructions", user / "CLAUDE.md", "user", imports=True)
     found.rules(user / "rules", ".md", "user", imports=True)
@@ -674,7 +733,7 @@ def _claude_install(installs: object, folders: Iterable[Path]) -> dict:
 
 
 def _codex(found: _Collector) -> None:
-    user, managed = codex_config_dir(), Path("/etc/codex")
+    user, managed = found.config_dir, Path("/etc/codex")
     configs = [(found.config(managed / "config.toml", "config", "managed"), "managed"),
                (found.config(user / "config.toml", "config", "user"), "user")]
     for folder in reversed(found.folders):
@@ -718,9 +777,7 @@ def _codex(found: _Collector) -> None:
 
 
 def _copilot(found: _Collector) -> None:
-    from .transcript_import import default_copilot_dir
-
-    user = Path(default_copilot_dir()).expanduser()
+    user = found.config_dir
     found.file("instructions", user / "copilot-instructions.md", "user", imports=True, within=user)
     found.rules(user / "instructions", ".instructions.md", "user")
     for value in os.environ.get("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", "").split(","):
@@ -746,9 +803,12 @@ def _copilot(found: _Collector) -> None:
 
     installed = [path for path in _folders(user / "installed-plugins") for path in _folders(path)]
     if installed:
-        from .setup_verify import _copilot_disabled_plugins
+        from .setup_verify import copilot_disabled_plugins
 
-        disabled, disabled_paths = _copilot_disabled_plugins(user)
+        disabled, disabled_paths = copilot_disabled_plugins(
+            found.config(user / "settings.json", "settings", "user"),
+            found.config(user / "config.json", "config", "user"),
+        )
         for path in installed:
             name = f"{path.name}@{path.parent.name}"
             if name not in disabled and os.path.normpath(path) not in disabled_paths:
@@ -767,7 +827,18 @@ def _folders(path: Path) -> list[Path]:
         return []
 
 
-_COLLECT = {"claude": _claude, "codex": _codex, "copilot": _copilot}
+def _copilot_config_dir() -> Path:
+    from .transcript_import import default_copilot_dir
+
+    return Path(default_copilot_dir()).expanduser()
+
+
+# Each agent's own folder, and what lists its setup.
+_COLLECT = {
+    "claude": (claude_config_dir, _claude),
+    "codex": (codex_config_dir, _codex),
+    "copilot": (_copilot_config_dir, _copilot),
+}
 
 
 def _sorted(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -790,13 +861,14 @@ def config_inventory(
     """
     if provider not in _COLLECT:
         return None
-    found = _Collector(Path(cwd or os.getcwd()).resolve())
-    _COLLECT[provider](found)
+    config_dir, collect = _COLLECT[provider]
+    found = _Collector(Path(cwd or os.getcwd()).resolve(), config_dir())
+    collect(found)
     for item in hook_files:
         path = str(item["path"])
         # hook_config names the user's own files "~/..." or "user config: ...".
-        place = {"scope": "user"} if path.startswith(("~/", "user config: ")) else {
-            "scope": "project", "path": path}
+        user = path.startswith(("~/", "user config: "))
+        place = {"scope": "user"} if user else found._place(found.root / path, "project")
         found.files.append({"kind": "hooks", **place, "digest": item["digest"]})
 
     version, reason = agent_version(provider, payload)
