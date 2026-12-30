@@ -414,7 +414,9 @@ class TestRuns(SessionCase):
 class TestUnrecorded(SessionCase):
     def test_the_edit_of_a_heredoc_is_reported(self):
         self.start()
-        script = "s=open('invoice.py').read()\nopen('invoice.py','w').write(s.replace('b = 2','b = 5'))\n"
+        # newline keeps Windows from rewriting every line with CRLF.
+        script = ("s=open('invoice.py').read()\n"
+                  "open('invoice.py','w',newline='\\n').write(s.replace('b = 2','b = 5'))\n")
         self.tool("Bash", command=f"python3 - <<'E'\n{script}E\npython3 -m pytest -q 2>&1|tail -3")
         subprocess.run([sys.executable, "-c", script], cwd=self.repo, check=True)
         self.end()
