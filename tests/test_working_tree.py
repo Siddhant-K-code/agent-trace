@@ -5,7 +5,9 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -16,9 +18,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 try:  # keeps product telemetry off in this process and its children
     import _no_telemetry  # noqa: F401
+    import test_code_state
     from test_code_state import RepoCase
 except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
+    from tests import test_code_state
     from tests.test_code_state import RepoCase
 
 from agent_trace import code_state, working_tree
@@ -571,6 +575,95 @@ class TestRuns(SessionCase):
         shutil.rmtree(self.traces / LOCAL)
         self.store()._cleanup_deleted_hook_state({LOCAL})
         self.assertEqual(list(self.traces.glob(".working-tree.*")), [])
+
+
+# A session-end hook whose working-tree capture is still running git when it is stopped.
+_STOPPED_END_HOOK = """\
+import io, signal, sys
+sys.path.insert(0, sys.argv[1])
+from agent_trace import working_tree
+from agent_trace.hooks import hook_main
+for signum in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, signal.SIG_DFL)
+working_tree.END_TIME_LIMIT = 600.0
+sys.stdin = io.StringIO(sys.argv[2])
+hook_main(["session-end"])
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "needs POSIX signals, process groups and FIFOs")
+class TestStoppedEndHook(SessionCase):
+    """Git and the temporary directory do not outlive a session-end hook that the agent stops.
+
+    The helpers are those of ``test_code_state.TestStoppedHook``.
+    """
+
+    WAIT = 8.0  # seconds, for what takes about one
+    logged = test_code_state.TestStoppedHook.logged
+    wait_until = test_code_state.TestStoppedHook.wait_until
+    kill_left = test_code_state.TestStoppedHook.kill_left
+    reap = test_code_state.TestStoppedHook.end
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        # Records the PID and the arguments of every git command of the end hook.
+        self.log = self.tmp / "git.log"
+        commands = self.tmp / "bin"
+        commands.mkdir()
+        (commands / "git").write_text(
+            f'#!/bin/sh\necho "$$ $*" >> {shlex.quote(str(self.log))}\n'
+            f'exec {shlex.quote(shutil.which("git"))} "$@"\n'
+        )
+        (commands / "git").chmod(0o755)
+        self.path = f"{commands}{os.pathsep}{os.environ['PATH']}"
+        # "git status" waits to open it until something opens it to write.
+        self.fifo = self.tmp / "excludes"
+        os.mkfifo(self.fifo)
+        self.git("config", "core.excludesFile", str(self.fifo))
+        self.addCleanup(self.kill_left)
+
+    def stop_end(self, signum):
+        """Send *signum* to a session-end hook while its git waits.
+
+        Returns the hook's exit status, git's PID and the hook's TMPDIR.
+        """
+        temporary = self.tmp / f"tmp-{signum.name}"
+        temporary.mkdir()
+        payload = json.dumps({"session_id": SESSION, "cwd": str(self.cwd)})
+        hook = subprocess.Popen(
+            [sys.executable, "-I", "-c", _STOPPED_END_HOOK, test_code_state.SRC, payload],
+            env={**os.environ, "PATH": self.path, "TMPDIR": str(temporary)},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(self.reap, hook)
+        self.assertTrue(
+            self.wait_until(lambda: any(map(test_code_state.running, self.logged(command="status")))),
+            "git status did not start",
+        )
+        git = self.logged(command="status")[0]
+        hook.send_signal(signum)
+        hook.communicate(timeout=self.WAIT)
+        return hook.returncode, git, temporary
+
+    def left(self, temporary):
+        return [path.name for path in temporary.glob("agent-strace-*")]
+
+    def test_sigterm_ends_the_capture_and_then_the_hook(self):
+        returncode, git, temporary = self.stop_end(signal.SIGTERM)
+        self.assertEqual(returncode, -signal.SIGTERM)
+        self.assertEqual(self.left(temporary), [])  # removed before the hook exits
+        self.assertTrue(self.wait_until(lambda: not test_code_state.running(git)), "git outlived the hook")
+        # The session is still open, so the agent's retry ends it.
+        os.unlink(self.fifo)
+        self.end()
+        self.assertEqual(self.since_start(), [])
+
+    def test_after_sigkill_the_group_does_the_same(self):
+        returncode, git, temporary = self.stop_end(signal.SIGKILL)
+        self.assertEqual(returncode, -signal.SIGKILL)
+        self.assertTrue(self.wait_until(lambda: not test_code_state.running(git)), "git outlived the hook")
+        self.assertTrue(self.wait_until(lambda: not self.left(temporary)), self.left(temporary))
 
 
 class TestUnrecorded(SessionCase):
