@@ -73,8 +73,11 @@ _FIX_WORDS = re.compile(
 )
 # The subject git, GitHub, GitLab or Bitbucket writes for a merge names the branch.
 _MERGE_SUBJECT = re.compile(
-    r"Merge (?:pull request #\d+ (?:from|in) |(?:remote-tracking )?branch(?:es)? |tag |commit )|Merged in "
+    r"Merge (?:pull request #\d+ (?:from|in) |(?:remote-tracking )?branch(?:es)? '|tags? '|commit ')"
+    r"|Merged in \S+ \(pull request #\d+\)"
 )
+# Gitea and Forgejo put the title in the subject, and the branch after it.
+_TITLED_MERGE = re.compile(r"(Merge pull request '.*' \([#!]\d+\)) from \S+ into \S+")
 # The title a revert quotes is not its own wording.
 _QUOTED_TITLE = re.compile(r'\b(?:Revert|Reapply) ".*"')
 # The pull request a commit on the branch came from. Messages are untrusted, so
@@ -266,6 +269,9 @@ class _Step:
         """
         rows = [row for row in self.message.split("\n") if row.strip()]
         named = self.merged and _MERGE_SUBJECT.match(self.message) is not None
+        titled = _TITLED_MERGE.fullmatch(rows[0]) if self.merged and rows else None
+        if titled:
+            rows[0] = titled[1]
         return "\n".join((*(rows[1:2] if named else rows[:1]), self.title))
 
     @property
@@ -477,8 +483,10 @@ class _History:
                 self.cwd, "--literal-pathspecs", "log", "--no-color", "--format=%H",
                 step.commit, f"^{step.parent}", "--", *names,
             ).split()
+            subjects = (step.merged[commit].partition("\n")[0] for commit in listed if commit in step.merged)
+            # A merge inside the pull request names a branch too.
             self._subjects[key] = "\n".join(
-                step.merged[commit].partition("\n")[0] for commit in listed if commit in step.merged
+                _TITLED_MERGE.sub(r"\1", subject) for subject in subjects if not _MERGE_SUBJECT.match(subject)
             )
         return self._subjects[key]
 
@@ -691,12 +699,15 @@ def _follow(step: _Step, session: _Session, history: _History, days: float) -> N
             new = moved.get(path)
             if new is not None:
                 touched.append(new)
+                kept = Counter(text for _, text in lines)
                 lines, gone = _move(lines, history.hunks(step, new, spaces=False))
                 file.replay(step.time + 1)
-                # The session's own change puts in what the session has now, or nothing.
+                # The session's own change puts in nothing, or a line it wrote that this merge does not hold.
+                fresh = file.lines - kept
                 taken_out = sum(
                     1 for text, put in gone
-                    if not file.lines[text] and all(file.lines[row] for row in put if _WORD.search(row))
+                    if not file.lines[text]
+                    and (not _words(put) or any(fresh[row] for row in put if _WORD.search(row)))
                 )
                 merge.lines -= taken_out
                 own += taken_out

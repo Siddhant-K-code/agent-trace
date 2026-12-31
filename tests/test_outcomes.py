@@ -316,6 +316,45 @@ class TestWhoseChange(OutcomesCase):
             "days_after_merge": 1.0, "lines": 1, "by_session": True,
         }])
 
+    def test_a_fix_of_its_own_line_next_to_a_line_someone_else_adds(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 1"}, DAY),
+        )
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        # Someone else adds the line below in the same commit, so git gives both one hunk.
+        self.commit("fix: start at one (#9)", START + DAY + 60, {
+            "app.py": _text([LINES[0], "    amount = 1", "    log.debug('start')", *LINES[2:]]),
+        })
+        found = self.outcome()
+        self.assertOutcome(found, "untouched", 5)
+        self.assertEqual([(change["lines"], change["by_session"]) for change in found.changes], [(1, True)])
+
+    def test_a_blank_line_in_the_sessions_own_change(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 1\n"}, DAY),
+        )
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: start at one (#9)", START + DAY + 60, {
+            "app.py": _text([LINES[0], "    amount = 1", "", *LINES[2:]]),
+        })
+        self.assertEqual(
+            [(change["lines"], change["by_session"]) for change in self.outcome().changes], [(1, True)],
+        )
+
+    def test_someone_elses_fix_that_puts_in_a_line_the_session_has_elsewhere(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            # On a branch that never merges.
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 2"}, DAY),
+        )
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: return early (#9)", START + 2 * DAY, {"app.py": self.changed(1, LINES[4])})
+        found = self.outcome()
+        self.assertOutcome(found, "fixed", 5, 1, 1)
+        self.assertEqual([(change["lines"], change["by_session"]) for change in found.changes], [(1, False)])
+
     def test_the_session_and_someone_else_change_lines_in_one_commit(self):
         self.session(
             ("app.py", {"content": _text(LINES)}, 1),
@@ -515,6 +554,41 @@ class TestLinking(OutcomesCase):
             with self.subTest(message=message):
                 self.setUp()
                 self.assertEqual(self.merge(message), expected)
+
+    def test_more_merge_subjects(self):
+        for message, expected in (
+            ("Merge pull request 'Improve total' (#12) from bugfix/zero into main", "rewritten"),
+            ("Merge pull request 'Fix the zero case' (#12) from x into main", "fixed"),
+            ("Merge tags 'hotfix-1' and 'hotfix-2'", "rewritten"),
+            ("Merge commit 'origin/hotfix~1'", "rewritten"),
+            ("Merge tag handling fix", "fixed"),
+            ("Merged in the zero fix", "fixed"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.assertEqual(self.merge(message), expected)
+
+    def test_a_branch_name_in_a_merge_inside_the_pull_request(self):
+        for message, expected in (
+            ("Merge branch 'main' into bugfix/zero", "rewritten"),
+            ("Merge pull request 'Improve total' (#8) from bugfix/zero into x", "rewritten"),
+            ("Merge main, fix the total", "fixed"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.write()
+                self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+                self.git("checkout", "-q", "-b", "x")
+                self.commit("Add notes", START + 100, {"notes.md": "x\n"})
+                self.git("checkout", "-q", "main")
+                self.commit("Add a guide", START + 200, {"guide.md": "x\n"})
+                self.git("checkout", "-q", "x")
+                # The merge itself changes the file, as one that resolves a conflict does.
+                self.git("merge", "-q", "--no-ff", "--no-commit", "main")
+                self.commit(message, START + 300, {"app.py": self.changed(1, "    amount = 1")})
+                self.git("checkout", "-q", "main")
+                self.git("merge", "-q", "--no-ff", "x", "-m", "Merge pull request #9 from o/x", when=START + DAY)
+                self.assertEqual(self.outcome().outcome, expected)
 
     def test_a_rebase_merge_in_two_commits(self):
         self.write()
