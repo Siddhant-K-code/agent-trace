@@ -44,7 +44,6 @@ import json
 import os
 import posixpath
 import re
-import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -64,6 +63,7 @@ from .code_state import (
     _unavailable,
     _Unavailable,
     _working_changes,
+    _workspace,
 )
 from .event_data import WORKING_TREE_KEY, edited_paths, object_field, str_list_field
 from .fileutil import open_regular_file, write_atomic
@@ -194,8 +194,8 @@ def _capture(
     found = git_root(Path(real))
     if found is None:
         raise _Unavailable(NOT_A_REPOSITORY)
-    with tempfile.TemporaryDirectory(prefix="agent-strace-", ignore_cleanup_errors=True) as temporary:
-        git = _Git(str(found), Path(temporary), deadline)
+    with _workspace() as (temporary, group):
+        git = _Git(str(found), temporary, deadline, group)
         # Before open(): its copy of the repository has no reflog.
         reflog = os.path.join(found, os.fsdecode(git.run("rev-parse", "--git-path", "logs/HEAD").rstrip(b"\r\n")))
         root, head = git.open()
@@ -225,7 +225,7 @@ def _capture(
         if start is not None:
             state["since_start"] = _since_start(
                 git, root, start, head, files, changes,
-                _committed_paths(git, reflog, start["reflog"], _inside(root, trace_dir), Path(temporary) / "reflog")
+                _committed_paths(git, reflog, start["reflog"], _inside(root, trace_dir), temporary / "reflog")
                 if head != start["head"] else set(),
             )
     return state, {"directory": real, "head": head, "reflog": _size(reflog), "time": time.time(), "files": files}

@@ -2705,7 +2705,8 @@ compare it with the file events.
   capture: on a temporary copy of the index and the config, never with a
   command that the repository's own config names, and with the same
   unsupported repositories. Its limits are 1 second at the start, 0.8 seconds
-  at the end and 1,000 changed files.
+  at the end and 1,000 changed files. On Linux and macOS, git and the temporary
+  copy do not outlive a hook that the agent stops or kills.
 - Set `AGENT_STRACE_WORKING_TREE=0` in the environment of the hooks to turn it
   off, such as in a very large repository.
 - Nothing is recorded outside a git repository, for a directory that no longer
