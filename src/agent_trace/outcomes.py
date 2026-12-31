@@ -71,6 +71,10 @@ _FIX_WORDS = re.compile(
     r"|(?:bug|regression)s?\b(?![ -](?:reports?|templates?|trackers?|tests?|testing|suites?)\b))",
     re.IGNORECASE,
 )
+# The subject git, GitHub, GitLab or Bitbucket writes for a merge names the branch.
+_MERGE_SUBJECT = re.compile(
+    r"Merge (?:pull request #\d+ (?:from|in) |(?:remote-tracking )?branch(?:es)? |tag |commit )|Merged in "
+)
 # The title a revert quotes is not its own wording.
 _QUOTED_TITLE = re.compile(r'\b(?:Revert|Reapply) ".*"')
 # The pull request a commit on the branch came from. Messages are untrusted, so
@@ -256,12 +260,12 @@ class _Step:
 
     @property
     def headline(self) -> str:
-        """The subject, or for a merge the title that GitHub and GitLab put below it.
+        """The subject, or for a merge the title that the forges put below it.
 
-        The subject git gives a merge names the branch, which is no wording.
+        The subject git or a forge gives a merge names the branch, which is no wording.
         """
         rows = [row for row in self.message.split("\n") if row.strip()]
-        named = self.merged and self.message.startswith("Merge ")
+        named = self.merged and _MERGE_SUBJECT.match(self.message) is not None
         return "\n".join((*(rows[1:2] if named else rows[:1]), self.title))
 
     @property
@@ -597,10 +601,13 @@ def _match(
 
 def _move(
     lines: Sequence[tuple[int, str]], hunks: Sequence[_Hunk],
-) -> tuple[list[tuple[int, str]], list[str]]:
-    """Return the lines that *hunks* leave, with their new numbers, and the texts they change."""
+) -> tuple[list[tuple[int, str]], list[tuple[str, tuple[str, ...]]]]:
+    """Return the lines that *hunks* leave, with their new numbers, and the ones they change.
+
+    Each changed line is its text and the lines that its hunk adds.
+    """
     kept: list[tuple[int, str]] = []
-    changed: list[str] = []
+    changed: list[tuple[str, tuple[str, ...]]] = []
     at = shift = 0
     for hunk in hunks:
         # A hunk that removes nothing adds its lines after old_start.
@@ -608,7 +615,7 @@ def _move(
         end = bisect_left(lines, (start,), at)
         kept.extend((number + shift, text) for number, text in lines[at:end])
         at = bisect_left(lines, (start + hunk.old_count,), end)
-        changed.extend(text for _, text in lines[end:at])
+        changed.extend((text, hunk.added) for _, text in lines[end:at])
         shift += len(hunk.added) - hunk.old_count
     kept.extend((number + shift, text) for number, text in lines[at:])
     return kept, changed
@@ -686,8 +693,11 @@ def _follow(step: _Step, session: _Session, history: _History, days: float) -> N
                 touched.append(new)
                 lines, gone = _move(lines, history.hunks(step, new, spaces=False))
                 file.replay(step.time + 1)
-                # The session took these out itself.
-                taken_out = sum(1 for text in gone if not file.lines[text])
+                # The session's own change puts in what the session has now, or nothing.
+                taken_out = sum(
+                    1 for text, put in gone
+                    if not file.lines[text] and all(file.lines[row] for row in put if _WORD.search(row))
+                )
                 merge.lines -= taken_out
                 own += taken_out
                 changed += len(gone) - taken_out

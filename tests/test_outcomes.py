@@ -331,6 +331,18 @@ class TestWhoseChange(OutcomesCase):
             [(change["lines"], change["by_session"]) for change in found.changes], [(1, False), (1, True)],
         )
 
+    def test_someone_elses_fix_of_a_line_the_session_edited_again(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            # A day after the merge the session tries another start, on a branch that never merges.
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 2"}, DAY),
+        )
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: start at one (#9)", START + 2 * DAY, {"app.py": self.changed(1, "    amount = 1")})
+        found = self.outcome()
+        self.assertOutcome(found, "fixed", 5, 1, 1)
+        self.assertEqual([(change["lines"], change["by_session"]) for change in found.changes], [(1, False)])
+
     def test_a_session_that_reverts_its_own_work(self):
         self.session(
             ("app.py", {"content": _text([*LINES, "print(1)"])}, 1),
@@ -489,6 +501,20 @@ class TestLinking(OutcomesCase):
 
     def test_a_merge_subject_someone_wrote_is_wording(self):
         self.assertEqual(self.merge("fix: start at one"), "fixed")
+
+    def test_merge_subjects_that_git_and_the_forges_write(self):
+        for message, expected in (
+            ("Merge branch 'bugfix/zero' into 'main'\n\nImprove total", "rewritten"),
+            ("Merge branches 'bugfix/zero' and 'x'\n\nImprove total", "rewritten"),
+            ("Merge remote-tracking branch 'origin/bugfix/zero'\n\nImprove total", "rewritten"),
+            ("Merge tag 'fix-zero'\n\nImprove total", "rewritten"),
+            ("Merge pull request #12 in PROJ/app from bugfix/zero to main\n\nImprove total", "rewritten"),
+            ("Merged in bugfix/zero (pull request #12)\n\nImprove total", "rewritten"),
+            ("Merge fix for the zero case", "fixed"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.assertEqual(self.merge(message), expected)
 
     def test_a_rebase_merge_in_two_commits(self):
         self.write()
@@ -921,7 +947,7 @@ class TestHunks(unittest.TestCase):
         hunks = [_Hunk(0, 0, 1, ("new",)), _Hunk(3, 2, 4, ("x",)), _Hunk(6, 0, 7, ("y", "z"))]
         lines = list(enumerate("abcdefg", 1))
         self.assertEqual(
-            _move(lines, hunks), ([(2, "a"), (3, "b"), (5, "e"), (6, "f"), (9, "g")], ["c", "d"]),
+            _move(lines, hunks), ([(2, "a"), (3, "b"), (5, "e"), (6, "f"), (9, "g")], [("c", ("x",)), ("d", ("x",))]),
         )
         self.assertEqual(_move([], hunks), ([], []))
 
