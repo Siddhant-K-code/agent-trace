@@ -112,6 +112,36 @@ class TestSummary(unittest.TestCase):
         self.assertEqual((summary["errors"], summary["failed"], summary["passed"]), (1, 1, 1))
         self.assertEqual(summary["matched_retries"], 1)
 
+    def test_a_hooked_failure_with_two_checks_is_unclassified_like_a_result(self):
+        command = "ruff check . ; pytest private.py"
+        retry = pair(1, command=command, result="1 passed in 0.1s", exit_code=0)
+        for hooked in (True, False):
+            with self.subTest(hooked=hooked):
+                first = (pair(command=command, result="Exit code 1\n1 failed in 0.1s", failure=True) if hooked
+                         else pair(command=command, result="1 failed in 0.1s", exit_code=1))
+                summary = summarize(first + retry)
+                self.assertEqual((summary["unclassified"], summary["matched_retries"]), (2, 0))
+
+    def test_no_credit_where_the_shell_can_differ(self):
+        failed = pair(result="1 failed in 0.1s", exit_code=1)
+        for between in ("source .venv/bin/activate", "export ENV=stage", "alias pytest='pytest -x'"):
+            with self.subTest(between=between):
+                summary = summarize(failed + pair(1, between, exit_code=0) + pair(2, exit_code=0))
+                self.assertEqual((summary["failed"], summary["passed"], summary["matched_retries"]), (1, 1, 0))
+        # The same command reads the same, but cannot vouch for what export or source set.
+        for command in ("source .venv/bin/activate && pytest private.py", "export ENV=stage && pytest private.py"):
+            with self.subTest(command=command):
+                summary = summarize(pair(command=command, result="1 failed in 0.1s", exit_code=1)
+                                    + pair(1, command=command, exit_code=0))
+                self.assertEqual((summary["failed"], summary["matched_retries"]), (1, 0))
+        summary = summarize(failed + pair(1, "ls", exit_code=0) + pair(2, exit_code=0))
+        self.assertEqual(summary["matched_retries"], 1)
+        # A tool that names each call's directory starts it in a fresh shell.
+        fresh = {"workdir": "/private/project"}
+        events = (pair(result="1 failed in 0.1s", exit_code=1, call_extra=fresh)
+                  + pair(1, "export ENV=stage", exit_code=0, call_extra=fresh) + pair(2, exit_code=0, call_extra=fresh))
+        self.assertEqual(summarize(events)["matched_retries"], 1)
+
     def test_an_untrusted_negative_hint_cannot_hide_a_check(self):
         for command in ("pytest private.py", "ruff check ."):
             events = pair(command=command, exit_code=0)

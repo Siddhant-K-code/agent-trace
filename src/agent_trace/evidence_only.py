@@ -69,9 +69,10 @@ def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool
     for i, state in links.call_outcomes.items():
         if i not in results:
             gaps += 1
-        elif state == "recorded_result":
+        elif state in ("recorded_result", "recorded_error"):
             # A single test summary can describe only part of a shell call.
             # Never let it hide another runner or a failed enclosing command.
+            # A hooked failure is classified like a result, so it is held to the same rule.
             result = results[i]
             fact = facts.get(result)
             checks = _check_count(events[i])

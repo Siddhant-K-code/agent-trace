@@ -381,6 +381,70 @@ class VerificationTests(unittest.TestCase):
         for repeated in ("SKIP_SLOW=1 pytest private.py", "uv run pytest private.py"):
             self.assertEqual(self.comparison((repeated, plain), (repeated, plain)), ("same", "same"))
 
+    def test_other_commands_before_the_runner_must_match(self):
+        plain = {}
+        # A shell function such as conda activate can change the environment.
+        for first, second in [
+            ("conda activate a && pytest private.py", "conda activate b && pytest private.py"),
+            ("pytest private.py", "conda activate a && pytest private.py"),
+            ("pyenv shell 3.11 && pytest private.py", "pyenv shell 3.12 && pytest private.py"),
+            ("deactivate; pytest private.py", "pytest private.py"),
+            ("use_env a; pytest private.py", "use_env b; pytest private.py"),
+            ('conda activate "$ENV" && pytest private.py', 'conda activate "$ENV" && pytest private.py'),
+            ("pytest private.py", "printf -vSKIP_SLOW 1; pytest private.py"),
+            ("pytest private.py", "time source env.sh; pytest private.py"),
+        ]:
+            with self.subTest(first=first, second=second):
+                self.assertEqual(self.comparison((first, plain), (second, plain)), ("unknown", "unknown"))
+        for first, second in [
+            ("conda activate a && pytest private.py", "conda activate a && pytest private.py"),
+            ("ls && pytest private.py", "ls && pytest private.py"),
+            ("pytest private.py && git status", "pytest private.py"),
+        ]:
+            with self.subTest(first=first, second=second):
+                self.assertEqual(self.comparison((first, plain), (second, plain)), ("same", "same"))
+        # The place covers a cd, so the same cd is not compared again.
+        with self.subTest(after="cd"):
+            self.assertEqual(self.comparison(("cd /work && pytest private.py", plain),
+                                             ("cd /work && ls && pytest private.py", plain)), ("unknown", "unknown"))
+            self.assertEqual(self.comparison(("cd /work/ && pytest private.py", plain),
+                                             ("cd /work && pytest private.py", plain)), ("same", "same"))
+        # These set shell state, like export, so even repeated they leave the selection unknown.
+        for setup in ("time source env.sh", "printf -vSKIP_SLOW 1", "time export SKIP_SLOW=1", "readonly SKIP_SLOW=1",
+                      "builtin source env.sh", "command export SKIP_SLOW=1"):
+            repeated = (setup + "; pytest private.py", {"workdir": "/work"})
+            with self.subTest(setup=setup):
+                self.assertEqual(self.comparison(repeated, repeated), ("same", "unknown"))
+
+    def test_a_call_between_that_a_kept_shell_remembers_leaves_the_retry_unknown(self):
+        plain = ("pytest private.py", {})
+        for between in ("export SKIP_SLOW=1", "SKIP_SLOW=1", "alias pytest='pytest -k slow'", "unset SKIP_SLOW",
+                        "printf -vSKIP_SLOW 1", "if [ -f env.sh ]; then export SKIP_SLOW=1; fi",
+                        "if true; then SKIP_SLOW=1; fi", "if true; then printf -v SKIP_SLOW 1; fi",
+                        "case $a in b) export SKIP_SLOW=1;; esac", 'run() { command "$@" -k slow; }',
+                        'function run { command "$@" -k slow; }'):
+            with self.subTest(between=between):
+                self.assertEqual(self.comparison(plain, plain, between), ("unknown", "unknown"))
+                # A failed call can still have changed the shell.
+                events = pair(command=plain[0]) + pair(1, between, failure=True) + pair(2, plain[0])
+                fact = reports(events)[5]
+                self.assertEqual((fact["prior_seq"], fact["invocation"], fact["selection"]), (1, "unknown", "unknown"))
+        for between in ("ls", "git diff", "echo export", "if [ -f x ]; then echo ok; fi", "set -e"):
+            with self.subTest(between=between):
+                self.assertEqual(self.comparison(plain, plain, between), ("same", "same"))
+        # A tool that names each call's directory starts it in a fresh shell.
+        fresh = {"workdir": "/work"}
+        for between in ("export SKIP_SLOW=1", "source env.sh", "{ source env.sh; }"):
+            with self.subTest(fresh=between):
+                events = (pair(command=plain[0], call_extra=fresh) + pair(1, between, call_extra=fresh)
+                          + pair(2, plain[0], call_extra=fresh))
+                fact = reports(events)[5]
+                self.assertEqual((fact["prior_seq"], fact["invocation"], fact["selection"]), (1, "same", "same"))
+        # But a fresh call cannot vouch for a kept shell that follows it.
+        events = (pair(command=plain[0], call_extra=fresh) + pair(1, "export SKIP_SLOW=1")
+                  + pair(2, "cd /work && pytest private.py"))
+        self.assertEqual(reports(events)[5]["invocation"], "unknown")
+
     def test_a_session_start_or_background_shell_breaks_the_chain(self):
         start = TraceEvent(event_type=EventType.SESSION_START, timestamp=1700000003, session_id="example-0001",
                            event_id="00000000000s", data={"cwd": "/other"})

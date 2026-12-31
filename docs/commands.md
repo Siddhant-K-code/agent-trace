@@ -1660,10 +1660,17 @@ arguments. A multiline script can identify a single runner even when its
 exit code cannot establish that runner's outcome.
 `invocation` is unknown when the directory the runner ran in is unknown.
 The same arguments read `unknown`, not `same`, in another directory or
-after a command such as `export` or `source`. Another variable, wrapper or
-program in front of them, such as `python -m pytest` for `pytest`, reads
-`different`. That, or any such command, leaves `selection` unknown. After
-`eval`, `source` or `.`, the next call's directory is unknown.
+after other commands in the call, such as `export`, `source` or
+`conda activate`. The same commands run first both times can still read
+`same`. Another variable, wrapper or program in front of the arguments,
+such as `python -m pytest` for `pytest`, reads `different`. Any of these
+differences, or a command such as `export` or `source` even when
+repeated, leaves `selection` unknown. After `eval`, `source` or `.`, as
+after `cd`, each later call's directory is unknown unless that call or
+its tool names an absolute one. A call between the two runs that sets a
+variable, alias or function leaves both unknown, unless the tool records
+a directory for each call and so starts each in a fresh shell. A shell
+function in a call of its own, such as `conda activate`, goes undetected.
 The runner arguments alone cannot prove which tests ran on which revision.
 
 Remove `--dry-run --show` only after reviewing what would be sent and

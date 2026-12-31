@@ -82,6 +82,9 @@ class _Run:
     # The directory the runner ran in, and what it ran under (see _setup).
     place: str | None
     setup: tuple | None
+    # How many calls changed shell state before and after this one, or None
+    # for a call that names its directory and so starts its own shell.
+    shell: tuple[int, int] | None
 
 
 # A failed call is an error event; health reports no reply for one.
@@ -134,36 +137,67 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 
 def _sets_state(words: tuple[str, ...]) -> bool:
-    """True for a bare assignment or a builtin above, also after ``command``, ``builtin`` or an assignment."""
+    """True for a bare assignment or a builtin above, also after ``command``, ``builtin``, ``time`` or an assignment."""
     rest = list(words)
-    while rest and (_ASSIGNMENT.match(rest[0]) or rest[0] in ("command", "builtin")):
+    while rest and (_ASSIGNMENT.match(rest[0]) or rest[0] in ("command", "builtin", "time")):
         rest.pop(0)
     if not rest:
         return bool(words) and all(_ASSIGNMENT.match(word) for word in words)
-    return rest[0] in _SHELL_STATE or (rest[0] == "printf" and "-v" in rest)
+    # printf -v NAME and printf -vNAME both assign.
+    return rest[0] in _SHELL_STATE or (rest[0] == "printf" and any(word.startswith("-v") for word in rest[1:]))
 
 
-def _setup(command: str, label: str) -> tuple[tuple[tuple[str, ...], ...], tuple[str, ...]] | None:
+# One of those where a command can start, in a call the parser does not split,
+# such as an if, a loop or a case arm, or a function definition.
+_STATE_WORD = re.compile(
+    r"(?:^|[;&|(){\n!]|\b(?:then|do|else|elif|time|command|builtin)\b)\s*(?:[A-Za-z_][A-Za-z0-9_]*="
+    r"|(?:" + "|".join(re.escape(word) for word in sorted(_SHELL_STATE)) + r"|printf\s+-v)(?=[\s;&|)]|$))"
+    r"|\bfunction\s|\(\s*\)\s*[{(]"
+)
+
+
+def _changes_shell(command: str) -> bool:
+    """True when a shell that keeps its variables between calls can keep a change from this call."""
+    commands = simple_commands(command)
+    if commands is None:
+        return _STATE_WORD.search(command) is not None
+    return any(_sets_state(tuple(words)) for words, _ in commands)
+
+
+def _setup(command: str, label: str) -> tuple | None:
     """Return what the runner runs under, or None when that is not literal.
 
     That is each other command of the call that sets variables or loads a file
-    into the shell, such as ``export`` or ``source``, then the assignments,
-    wrappers and program in front of the runner's arguments, such as
-    ``uv run``, ``.venv/bin/pytest`` or ``python3 -m``. A variable or another
-    environment can decide which tests a runner collects or skips.
+    into the shell, such as ``export`` or ``source``, then the other commands
+    before the runner except ``cd``, such as a shell function that activates
+    an environment, then the assignments, wrappers and program in front of the
+    runner's arguments, such as ``uv run``, ``.venv/bin/pytest`` or
+    ``python3 -m``. A variable or another environment can decide which tests
+    a runner collects or skips.
     """
     commands = [tuple(words) for words, _ in simple_commands(command) or ()]
     runners = [n for n, words in enumerate(commands) if (segment_label(words) or ("",))[0] == label]
     if len(runners) != 1:
         return None
     state = tuple(words for n, words in enumerate(commands) if n != runners[0] and _sets_state(words))
-    if any(word.startswith("~") or any(c in word for c in "$`*?[]{}") for words in state for word in words):
+    # The place covers cd. Any other earlier command must match, as conda activate must.
+    earlier = tuple(words for words in commands[:runners[0]] if words[0] != "cd" and not _sets_state(words))
+    if any(word.startswith("~") or any(c in word for c in "$`*?[]{}")
+           for words in state + earlier for word in words):
         return None
     words = commands[runners[0]]
     rest = strip_prefixes(words)
     # The program: pytest, python -m pytest and .venv/bin/pytest can each
     # start another interpreter with other plugins.
-    return state, (*words[:len(words) - len(rest)], *rest[:1])
+    return state, earlier, (*words[:len(words) - len(rest)], *rest[:1])
+
+
+def _same_shell(prior: _Run, run: _Run) -> bool:
+    # A call that starts its own shell keeps nothing from earlier calls.
+    # Otherwise no call between the two may change variables that a shell can keep.
+    if run.shell is None:
+        return True
+    return prior.shell is not None and run.shell[0] == prior.shell[1]
 
 
 def _compare_invocation(prior: _Run, run: _Run) -> str:
@@ -171,15 +205,17 @@ def _compare_invocation(prior: _Run, run: _Run) -> str:
     if prior.place is None or run.place is None:
         return "unknown"
     words = _compare(prior.invocation, run.invocation)
-    if words == "same" and (prior.place != run.place or prior.setup is None or prior.setup != run.setup):
+    if words == "same" and (prior.place != run.place or prior.setup is None or prior.setup != run.setup
+                            or not _same_shell(prior, run)):
         return "unknown"
     return words
 
 
 def _compare_selection(prior: _Run, run: _Run) -> str:
-    # A selection compares only under the same assignments and wrappers, and
-    # only when no other command, such as export or source, can change them.
-    if prior.setup is None or prior.setup != run.setup or prior.setup[0]:
+    # A selection compares only under the same assignments, wrappers and
+    # earlier commands, and only when no command, such as export or source,
+    # can change them in either call or between the two.
+    if prior.setup is None or prior.setup != run.setup or prior.setup[0] or not _same_shell(prior, run):
         return "unknown"
     return _compare(prior.selection, run.selection)
 
@@ -274,6 +310,7 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
     reader = SelectionReader(events[0].session_id, "")
     previous: dict[str, _Run] = {}
     facts = {}
+    changes = 0
     for index, event in enumerate(events):
         if event.event_type == EventType.SESSION_START:
             previous.clear()
@@ -283,6 +320,12 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
             continue
         command = command_text(event)
         selected = reader.read(event, command, for_verification=True)
+        # A terminal that stays open keeps exported variables and aliases
+        # between calls, as it keeps a cd.
+        shell = None
+        if not reader.named_directory:
+            shell = (changes, changes + _changes_shell(command))
+            changes = shell[1]
         shape = shell_shape(command)
         runs = [(words, runner) for words in shape.segments if (runner := segment_label(words))]
         if not runs:
@@ -318,7 +361,7 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
             prior = None
         invocation = _invocation(command, label)
         run = _Run(seqs[index], end, invocation, selected.get(label) if invocation else None,
-                   reader.ran_in.get(label), _setup(command, label))
+                   reader.ran_in.get(label), _setup(command, label), shell)
         reply = link.reply or reply_state(result)
         outcome, source = "unknown", "none"
         if reply == "recorded" and not result.redacted:

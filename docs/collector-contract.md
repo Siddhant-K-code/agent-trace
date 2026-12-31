@@ -165,10 +165,10 @@ The exact members of `evidence` follow.
 | `chain_ok` | Boolean. Local chain consistent, without an external trust anchor |
 | `ended` | Boolean. The last complete event was a session end |
 | `gaps` | Tool calls with no unique outcome plus unpaired result events |
-| `errors` | Recorded error events. One that records a check's outcome also counts in `failed` or `unknown` |
+| `errors` | Recorded error events. One that records a check's outcome also counts in `failed` or `unknown`, and one with incomplete check evidence in `unclassified` |
 | `unclassified` | Calls with incomplete check evidence, including multiple runners or a passing test inside a failed shell command. They can overlap classified results and cannot earn retry credit |
 | `passed`, `failed`, `unknown` | Linked locally classified check outcomes |
-| `matched_retries` | Failures followed directly for that runner by a passing comparison with the same recorded command, explicit context fields and literal test selection |
+| `matched_retries` | Failures followed directly for that runner by a passing comparison with the same recorded command, explicit context fields and literal test selection. Both [comparisons](#optional-verification-evidence) must read `same`, so a command that runs `export` or `source` first, or a retry after such a call in a shell that stays open, earns none |
 | `later_edits` | Matched retries with a visible write after the retry began, including overlapping edits |
 | `clean_passes`, `clean_retries` | Passes and the matched subset with consistent local chains and matching clean before and after snapshots |
 | `stale_passes` | Passes with an overlapping or later visible write |
@@ -552,7 +552,7 @@ command or independently establish its outcome from these labels.
 | `reply` | `recorded`, `truncated`, `omitted`, `absent` at the client before projection |
 | `prior_seq` | Integer zero or an earlier tool **call** line number in this session |
 | `invocation` | `same`, `different`, `unknown` for the parsed runner arguments; `same` only in the same known directory and environment |
-| `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables, wrappers and program |
+| `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables, wrappers, program and earlier commands; `unknown` after a command such as `export` or `source` in the call, or in a call between them when the shell stays open |
 
 The object has exactly these seven keys. An unknown outcome has source
 `none` or `conflict`. A pass or failure requires a recorded reply and

@@ -49,6 +49,12 @@ _FILTERS = {"pytest": frozenset({"-k", "-m"}), "unittest": frozenset({"-k"})}
 _NO_TESTS_RAN = {"pytest": frozenset({4, 5, 126, 127}), "unittest": frozenset({5, 126, 127})}
 _NO_RUNNER_RE = re.compile(r"No module named '?pytest(?![\w.])")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# eval, source or . where a command can start, in a call the parser does not
+# split, such as an if, a loop or a case arm.
+_MOVES_LATER = re.compile(
+    r"(?:^|[;&|(){\n!]|\b(?:then|do|else|elif|time|command|builtin)\b)\s*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:eval|source|\.)(?=[\s;&|)]|$)"
+)
 
 
 @dataclass(frozen=True)
@@ -146,6 +152,8 @@ class SelectionReader:
         self._here: str | None = cwd or session_id
         # The directory each runner of the last call ran in, or None when unknown.
         self.ran_in: dict[str, str | None] = {}
+        # Whether the last call named its own directory, as a tool that starts each call afresh does.
+        self.named_directory = False
 
     def start(self, event: TraceEvent) -> None:
         """Follow a resumed session into the directory it recorded."""
@@ -167,13 +175,14 @@ class SelectionReader:
         commands = simple_commands(command)
         found: dict[str, Selection | None] = {}
         self.ran_in = {}
+        self.named_directory = given is not None
         guarded_cd = False
         # eval, source and . can run a cd that a shell keeps for later calls.
-        moves_later = False
+        moves_later = for_verification and commands is None and _MOVES_LATER.search(command) is not None
         preceding = ""
         for words, separator in commands or ():
             if for_verification and next((
-                word for word in words if word not in ("command", "builtin") and not _ASSIGNMENT.match(word)
+                word for word in words if word not in ("command", "builtin", "time") and not _ASSIGNMENT.match(word)
             ), "") in ("eval", "source", "."):
                 moves_later = True
             if words[0] == "cd":
