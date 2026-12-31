@@ -11,7 +11,7 @@ Use a trusted Git project where the workspace root is the Git root, the base is 
 In the environment Amp uses for the project, install the tested package version alongside the project's test dependencies. Use Python 3.10 or newer. For an orb, install it **inside the orb** or in the project's orb setup.
 
 ```sh
-python3 -m pip install 'agent-strace==0.162.0'
+python3 -m pip install 'agent-strace==0.163.0'
 python3 -c 'from agent_trace import code_state, code_match'
 git rev-parse --verify refs/remotes/origin/main
 ```
