@@ -563,7 +563,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.160.0
+  - uses: Siddhant-K-code/agent-trace@v0.161.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -1555,6 +1555,7 @@ a regular file, or cannot be written or removed.
 ```
 agent-strace push [--all] [--endpoint URL] [--verification [--revision] [--github-run URL]]
                   [--dry-run [--show]]
+agent-strace push --evidence-only SESSION_ID [--endpoint URL] [--dry-run [--show]]
 agent-strace push --discover DIR [--discover DIR ...] [--dry-run]
 agent-strace push on [--all]
 agent-strace push off [--all]
@@ -1563,6 +1564,40 @@ Upload the sessions of the trace store (`--trace-dir`, see
 [Global options](#global-options)) to the collector this machine signed in
 to with [`login`](#login), and confirm each one by count. `push` runs once,
 when you run it.
+
+**Send a check summary without events.** Choose a single recording by
+its full local ID. Previewing works offline without a saved key.
+
+```bash
+agent-strace push --evidence-only SESSION_ID --dry-run --show
+```
+
+The preview shows one [standalone report](collector-contract.md#standalone-check-reports).
+Check the failure count, comparable retries and any overlapping or later edits.
+For example, one failed check and one comparable pass with `later_edits: 1`
+means someone should check what changed and whether a fresh run is needed.
+If no outcome was recorded, look at the original locally. No report can
+reconstruct information that was never captured.
+
+To submit, first confirm that the collector supports `POST /evidence`.
+Use a signed-in machine and a project already allowed for upload. Stop
+automatic metadata uploads with `agent-strace push off --all` if enabled.
+Check any separately configured live streaming or exports as well. Then run
+`agent-strace push --evidence-only SESSION_ID`. Keep the returned case code
+with the local recording if you need to revisit it.
+
+This option is manual. It cannot be combined with `--all`, discovery,
+`on`, `off`, `--verification`, `--revision` or `--github-run`. It never
+queries GitHub. It processes at most 64 MiB and 50,000 events and refuses
+an empty recording, an unfinished final line or conflicting tenant IDs.
+A missing session end and an unverified local chain are visible in the
+summary. Each invocation creates a fresh code, so the preview and a later
+upload have different codes. If the recording grows, the counts can change
+too. Transport retries reuse the same body. A new invocation creates a new
+case. There is no automatic fallback to a session or an event upload.
+
+The ordinary push ledger is unchanged. A later `push` without this flag
+can still upload metadata for this session. See [privacy limits](security.md#standalone-reports).
 
 **Optional metadata facts.** To see which calls look like tests and which
 replies were cut, choose either or both facts in the environment of the
@@ -2137,6 +2172,7 @@ lines posts it.
 | `--all` | off | Upload from reviewed stores. With `on` or `off`, change automatic uploads for this login instead |
 | `--discover DIR` | off | Review existing projects under DIR without uploading. Repeat for more roots. Cannot combine with `--all` |
 | `--dry-run` | off | Print the plan or discovered projects without saving or uploading. An explicit `--github-run` still queries GitHub |
+| `--evidence-only SESSION_ID` | off | Send one standalone check summary with a fresh case code and zero event rows. Preview with `--dry-run --show` |
 | `--verification` | off | Include client-reported check outcomes and retry comparisons on linked results in a batch or preview |
 | `--revision` | off | With `--verification`, include local revision evidence and, for a clean match, commit and tree IDs |
 | `--github-run URL` | off | With `--verification`, query a GitHub Actions run even during preview. Implies `--revision` |

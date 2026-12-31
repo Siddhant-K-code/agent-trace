@@ -1,0 +1,249 @@
+"""End-to-end boundaries of manual evidence-only reporting."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest import mock
+
+try:
+    import _no_telemetry  # noqa: F401
+    from test_push import PushCase, forward, http_answer, no_network
+    from test_verification import pair
+except ImportError:
+    from tests import _no_telemetry  # noqa: F401
+    from tests.test_push import PushCase, forward, http_answer, no_network
+    from tests.test_verification import pair
+
+from agent_trace import cli, push
+from agent_trace.evidence_only import envelope, project
+from agent_trace.models import EventType, TraceEvent
+
+SID = "example-0001"
+FLAG = ("--evidence-only", SID)
+
+
+def summarize(events, intact=True):
+    return project(events, range(1, len(events) + 1), chain_ok=intact)
+
+
+def ending():
+    return TraceEvent(event_type=EventType.SESSION_END, timestamp=1700000090,
+                      session_id=SID, event_id="last", data={})
+
+
+def edit():
+    return TraceEvent(event_type=EventType.FILE_WRITE, timestamp=1700000004,
+                      session_id=SID, event_id="edit", data={"path": "secret-path"})
+
+
+def cases():
+    return pair(exit_code=1) + pair(1, exit_code=0)
+
+
+class TestSummary(unittest.TestCase):
+    def test_same_direct_retry_and_a_later_or_overlapping_edit(self):
+        events = cases()
+        for seq in (events + [edit()], events[:3] + [edit(), events[-1]]):
+            summary = summarize(seq + [ending()])
+            self.assertEqual((summary["failed"], summary["passed"], summary["matched_retries"]), (1, 1, 1))
+            self.assertEqual((summary["later_edits"], summary["stale_passes"], summary["ended"]), (1, 1, True))
+            self.assertEqual(summary["clean_retries"], 0)
+            self.assertNotIn("secret", json.dumps(summary))
+
+    def test_fixture_and_no_transitive_credit(self):
+        events = cases() + [edit(), ending()]
+        fixture = Path(__file__).parent / "fixtures" / "evidence-only.json"
+        doc = json.loads(fixture.read_text(encoding="utf-8"))
+        self.assertEqual(doc, {**envelope(summarize(events)), "session_id": doc["session_id"]})
+        fail_twice = pair(exit_code=1) + pair(1, exit_code=1) + pair(2, exit_code=0)
+        summary = summarize(fail_twice)
+        self.assertEqual((summary["failed"], summary["matched_retries"]), (2, 1))
+
+    def test_changed_target_missing_reply_and_injected_fields(self):
+        events = pair(exit_code=1) + pair(1, command="pytest different.py", exit_code=0) + pair(2)[:1]
+        events[1].data["verification"] = {"outcome": "passed"}
+        events[1].data["verification_revision"] = {"state": "local"}
+        events[1].data["evidence"] = {"failed": 0}
+        summary = summarize(events)
+        self.assertEqual((summary["gaps"], summary["failed"], summary["matched_retries"]), (1, 1, 0))
+        self.assertFalse(summary["ended"])
+        self.assertEqual(summary["clean_passes"], 0)
+
+    def test_snapshot_counts_withhold_ids_and_never_override_a_later_edit(self):
+        events = cases()
+        state = {"version": 1, "duration_ms": 123, "base": "a" * 40, "tree": "b" * 40}
+        events[2].data["code_state"] = dict(state, files=[])
+        events[3].data["code_state"] = state
+        for intact in (True, False):
+            summary = summarize(events + [edit()], intact)
+            self.assertEqual((summary["clean_passes"], summary["clean_retries"]), (int(intact), int(intact)))
+            self.assertEqual(summary["later_edits"], 1)
+            self.assertNotIn(state["base"], json.dumps(summary))
+        events[2].data["code_state"]["files"] = [{"path": "a"}]
+        self.assertEqual(summarize(events)["clean_passes"], 0)
+
+    def test_compound_result_cannot_clear_a_failure_on_one_runner_summary(self):
+        for command, code in (("pytest && ruff check .", 1), ("pytest && ruff check .", 0),
+                              ("pytest && ./next-step", 1)):
+            with self.subTest(command=command, code=code):
+                events = pair(command=command, result="1 failed in 0.1s", exit_code=1)
+                retry = pair(1, command=command, result="1 passed in 0.1s", exit_code=code)
+                report = summarize(events + retry + [ending()])
+                self.assertEqual(report["passed"], 1)
+                self.assertGreaterEqual(report["unclassified"], 1)
+                self.assertEqual(report["matched_retries"], 0)
+
+    def test_unclassified_errors_and_unknown_are_visible(self):
+        events = pair(exit_code=0) + pair(1) + pair(2)
+        events[0].redacted = True
+        events[-1].event_type = EventType.ERROR
+        summary = summarize(events)
+        self.assertEqual((summary["unclassified"], summary["unknown"], summary["errors"]), (1, 1, 1))
+
+    def test_an_untrusted_negative_hint_cannot_hide_a_check(self):
+        for command in ("pytest private.py", "ruff check ."):
+            events = pair(command=command, exit_code=0)
+            events[0].data["is_test"] = False
+            events[0].redacted = True
+            self.assertEqual(summarize(events)["unclassified"], 1)
+
+    def test_do_not_credit_the_same_test_in_another_setup(self):
+        events = cases()
+        events[0].data["workdir"] = "/private/project"
+        self.assertEqual(summarize(events)["matched_retries"], 0)
+        setup = pair(command="export ENV=stage && pytest private.py", result="1 failed in 0.1s", exit_code=1)
+        summary = summarize(setup + pair(1, exit_code=0))
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["matched_retries"], 0)
+
+    def test_refuse_empty_mixed_and_disordered_inputs(self):
+        events = cases()
+        with self.assertRaises(ValueError):
+            summarize([])
+        with self.assertRaises(ValueError):
+            project(events, [1, 2, 2, 4], chain_ok=True)
+        events[2].session_id = "other"
+        with self.assertRaises(ValueError):
+            summarize(events)
+
+
+class TestEvidenceOnlyPush(PushCase):
+    def record(self):
+        self.make_session(SID)
+        self.store.append_events(SID, cases() + [edit(), ending()])
+
+    def test_main_bypasses_product_telemetry_for_previews_refusals_and_uploads(self):
+        self.record()
+        argv = ["agent-strace", "--trace-dir", str(self.traces), "push", *FLAG]
+        with mock.patch.object(cli, "_product_telemetry") as telemetry, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with no_network():
+                for flags, succeeds in [(["--dry-run", "--show"], True), ([], False)]:
+                    with mock.patch.object(sys, "argv", argv + flags), self.assertRaises(SystemExit) as stop:
+                        cli.main()
+                    self.assertEqual(stop.exception.code == 0, succeeds)
+            proxy, _, _ = self.proxied(forward)
+            with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as stop:
+                cli.main()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertEqual([s.path for s in proxy.seen], ["/evidence"])
+            self.assertFalse(telemetry.mock_calls)
+
+    def test_preview_and_wire_differ_only_by_fresh_code(self):
+        self.record()
+        self.make_session("unrelated", events=3)
+        proxy, _, _ = self.proxied(forward)
+        before = self.local_files()
+        with no_network():
+            code, out, err = self.run_push(*FLAG, "--dry-run", "--show")
+        self.assertEqual(code, 0, err)
+        preview = json.loads(out.splitlines()[-1])
+        code, out, err = self.run_push(*FLAG)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(s.method, s.path) for s in proxy.seen], [("POST", "/evidence")])
+        raw = proxy.seen[0].body.decode()
+        body = json.loads(raw)
+        self.assertIn(body["session_id"], out)
+        self.assertNotEqual(preview["session_id"], body["session_id"])
+        self.assertEqual(preview, {**body, "session_id": preview["session_id"]})
+        self.assertEqual(body["evidence"]["failed"], 1)
+        for secret in (SID, "private", "secret-path", "pytest", "Bash", "timestamp", "tenant_id",
+                       "event_id", "unrelated", "working_dir", "claude-code", "result"):
+            self.assertNotIn(secret, raw)
+        self.assertNotIn("1700000", json.dumps(body["evidence"]))
+        self.assertEqual(self.local_files(), before)
+        self.assertFalse(self.ledger_file.exists())
+
+    def test_no_metadata_fallback_on_refusal_or_wrong_receipt(self):
+        self.record()
+        for status in (200, 404):
+            proxy, _, _ = self.proxied(lambda *_: ("answer", http_answer(status, {
+                "status": "ok", "session_id": "private-response",
+            })))
+            code, out, err = self.run_push(*FLAG)
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("private-response", out + err)
+            self.assertEqual([s.path for s in proxy.seen], ["/evidence"])
+
+    def test_interrupt_has_no_ordinary_ledger_claim(self):
+        self.record()
+        with mock.patch.object(push, "evidence_body", side_effect=KeyboardInterrupt):
+            code, out, err = self.run_push(*FLAG, "--dry-run")
+            self.assertEqual(code, push.EXIT_INTERRUPTED)
+            self.assertNotIn("ledger", out + err)
+            self.assertIn("case code", err)
+
+    def test_no_evidence_from_a_different_event_tenant(self):
+        self.record()
+        path = self.events_path(SID)
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[-1]["tenant_id"] = "private-other-tenant"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        with no_network():
+            code, out, err = self.run_push(*FLAG, "--dry-run", "--show")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("private-other-tenant", out + err)
+
+    def test_retry_reuses_the_same_body(self):
+        self.record()
+        proxy, _, _ = self.proxied(lambda req, _: "forward_then_cut" if req.number == 1 else "forward")
+        self.assertEqual(self.run_push(*FLAG)[0], 0)
+        self.assertEqual(len(proxy.seen), 2)
+        self.assertEqual(proxy.seen[0].body, proxy.seen[1].body)
+
+    def test_local_preview_needs_no_key_and_never_ignores_partial_line(self):
+        self.record()
+        with no_network():
+            self.assertEqual(self.run_push(*FLAG, "--dry-run")[0], 0)
+            self.assertNotEqual(self.run_push(*FLAG)[0], 0)
+            with self.events_path(SID).open("ab") as f:
+                f.write(b'{"private-pending"')
+            code, out, err = self.run_push(*FLAG, "--dry-run", "--show")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("private-pending", out + err)
+
+    def test_respect_project_and_global_gates(self):
+        self.record()
+        with no_network():
+            for choices in ({}, {self.project: {"upload": False}}):
+                self.save_login("http://127.0.0.1:9", projects=choices)
+                self.assertNotEqual(self.run_push(*FLAG)[0], 0)
+            self.save_login("http://127.0.0.1:9")
+            with mock.patch.dict(os.environ, AGENT_STRACE_PUSH="0"):
+                self.assertNotEqual(self.run_push(*FLAG)[0], 0)
+            login = json.loads(self.push_json.read_text())
+            login["auto_push"] = {"id": "a" * 32, "since": 100}
+            self.push_json.write_text(json.dumps(login))
+            self.assertIn("automatic", self.run_push(*FLAG)[2])
+
+    def test_no_abbreviation_discovery_ordinary_modes_or_github_lookup(self):
+        with no_network(), contextlib.redirect_stderr(io.StringIO()):
+            for args in (("--evid", SID), (*FLAG, "--all"), (*FLAG, "--discover", ".")):
+                with self.assertRaises(SystemExit):
+                    self.run_push(*args)
+            for args in (("--revision",), ("--verification",), ("--github-run", "https://invalid"), ("on",)):
+                self.assertEqual(self.run_push(*FLAG, *args)[0], push.EXIT_USAGE)

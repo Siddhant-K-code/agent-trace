@@ -1,0 +1,20 @@
+{
+  "session_id": "ev1_0123456789abcdef0123456789abcdef",
+  "upload_tier": "evidence-only",
+  "evidence": {
+    "version": 1,
+    "chain_ok": true,
+    "ended": true,
+    "gaps": 0,
+    "errors": 0,
+    "unclassified": 0,
+    "passed": 1,
+    "failed": 1,
+    "unknown": 0,
+    "matched_retries": 1,
+    "later_edits": 1,
+    "clean_retries": 0,
+    "clean_passes": 0,
+    "stale_passes": 1
+  }
+}
