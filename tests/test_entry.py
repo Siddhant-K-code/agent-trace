@@ -336,7 +336,10 @@ class TestEntryMain(unittest.TestCase):
     def run_main(self, main, argv):
         out, err = io.StringIO(), io.StringIO()
         code = "returned"
+        # An empty stdin, so a hook that is not patched out reads no payload
+        # instead of waiting on the terminal that runs the tests.
         with patch.object(sys, "argv", ["agent-strace", *argv]), \
+                patch.object(sys, "stdin", io.StringIO("")), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 main()
@@ -365,9 +368,14 @@ class TestEntryMain(unittest.TestCase):
                 patch.dict(os.environ, {"AGENT_TRACE_DIR": tmp}), \
                 patch("agent_trace.telemetry.maybe_show_telemetry_notice") as notice, \
                 patch("agent_trace.telemetry.capture") as capture, \
-                patch("agent_trace.hooks.hook_main"):
+                patch("agent_trace.hooks.hook_main") as entry_hook, \
+                patch("agent_trace.cli.hook_main") as cli_hook:
+            # cli imports hook_main by name, so cli.main calls its own
+            # reference and needs its own patch.
             for main in (entry.main, cli.main):
                 self.assertEqual(self.run_main(main, ["hook", "--provider", "copilot", "pre-tool"])[0], 0)
+            entry_hook.assert_called_once_with(["--provider", "copilot", "pre-tool"])
+            cli_hook.assert_called_once_with(["--provider", "copilot", "pre-tool"])
             notice.assert_not_called()
             capture.assert_not_called()
             # Control: other commands still show it, through either entry point.
